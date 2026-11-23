@@ -132,6 +132,16 @@ pub mod clock {
     }
 
     impl ClockEntropyRealm {
+        /// Explicit constructor combining `clock` and `entropy` policies.
+        #[must_use]
+        pub fn new(clock: ClockRealmMode, entropy: EntropyRealmMode) -> Self {
+            Self {
+                clock,
+                entropy,
+                last_now_us: Arc::new(AtomicI64::new(0)),
+            }
+        }
+
         /// Coarsened host clock (`quantum_us >= 1`, e.g. `100 µs` default for `SandboxedIsolate`)
         /// paired with host OS CSPRNG entropy.
         #[must_use]

@@ -97,9 +97,46 @@ struct Block {
     bins: Arc<LiteralBinCache>,
 }
 
+enum ArenaWords {
+    StaticCow(&'static [RawWord]),
+    SharedCow(Arc<[RawWord]>),
+    Owned(Vec<RawWord>),
+}
+
+impl ArenaWords {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::StaticCow(s) => s.len(),
+            Self::SharedCow(s) => s.len(),
+            Self::Owned(v) => v.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[RawWord] {
+        match self {
+            Self::StaticCow(s) => s,
+            Self::SharedCow(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    fn make_mut(&mut self) -> &mut Vec<RawWord> {
+        if !matches!(self, Self::Owned(_)) {
+            let owned = self.as_slice().to_vec();
+            *self = Self::Owned(owned);
+        }
+        match self {
+            Self::Owned(v) => v,
+            Self::StaticCow(_) | Self::SharedCow(_) => unreachable!(),
+        }
+    }
+}
+
 struct PoolState {
     /// Every word of every block. Index `0` is a reserved `[]`.
-    words: Vec<RawWord>,
+    words: ArenaWords,
     /// The version of the latest publication.
     version: u64,
     /// Words changed since that publication.
@@ -162,6 +199,7 @@ impl PoolShared {
 
 enum LiteralWords {
     Static(&'static [RawWord]),
+    Shared(Arc<[RawWord]>),
     Boxed(Box<[RawWord]>),
 }
 
@@ -170,6 +208,7 @@ impl LiteralWords {
     fn as_slice(&self) -> &[RawWord] {
         match self {
             Self::Static(s) => s,
+            Self::Shared(s) => s,
             Self::Boxed(b) => b,
         }
     }
@@ -177,8 +216,10 @@ impl LiteralWords {
 
 /// Backing word slice used to rehydrate a [`LiteralPool`] from a [`PrevalidatedBootImage`].
 pub enum LiteralWordsSource {
-    /// Zero-copy `.rodata` static slice (`0` heap allocations for `LiteralSnapshot`!).
+    /// Zero-copy `.rodata` static slice (`0` heap allocations for `LiteralSnapshot` and `PoolState`!).
     Static(&'static [RawWord]),
+    /// Shared immutable slice decoded from serialized snapshot bytes (`0` per-isolate copies!).
+    Shared(Arc<[RawWord]>),
     /// Owned vector decoded from serialized snapshot bytes.
     Owned(Vec<RawWord>),
 }
@@ -246,6 +287,19 @@ impl LiteralSnapshot {
         };
         Self(Arc::new(SnapshotInner {
             words: LiteralWords::Static(slice),
+            version: 0,
+            pool: None,
+        }))
+    }
+
+    /// Zero-copy `Arc<[RawWord]>` literal snapshot outside any pool.
+    #[must_use]
+    pub fn from_shared_words(words: Arc<[RawWord]>) -> Self {
+        if words.is_empty() {
+            return Self::empty();
+        }
+        Self(Arc::new(SnapshotInner {
+            words: LiteralWords::Shared(words),
             version: 0,
             pool: None,
         }))
@@ -438,7 +492,7 @@ impl LiteralPool {
             hazard_floor: AtomicU64::new(0),
             notifications: AtomicUsize::new(0),
             state: Mutex::new(PoolState {
-                words: words.clone(),
+                words: ArenaWords::Owned(words.clone()),
                 version: 1,
                 dirty: false,
                 blocks: BTreeMap::new(),
@@ -486,24 +540,37 @@ impl LiteralPool {
         source: LiteralWordsSource,
         live_blocks: Vec<(usize, usize, Arc<[ColdRef]>)>,
     ) -> Self {
-        let (arena_vec, pub_words) = match source {
+        let (arena_words, pub_words) = match source {
             LiteralWordsSource::Static(slice) => {
                 let s: &'static [RawWord] = if slice.is_empty() {
                     &NIL_LITERAL_SLICE
                 } else {
                     slice
                 };
-                (s.to_vec(), LiteralWords::Static(s))
+                (ArenaWords::StaticCow(s), LiteralWords::Static(s))
+            }
+            LiteralWordsSource::Shared(arc) => {
+                if arc.is_empty() {
+                    (
+                        ArenaWords::StaticCow(&NIL_LITERAL_SLICE),
+                        LiteralWords::Static(&NIL_LITERAL_SLICE),
+                    )
+                } else {
+                    (
+                        ArenaWords::SharedCow(Arc::clone(&arc)),
+                        LiteralWords::Shared(arc),
+                    )
+                }
             }
             LiteralWordsSource::Owned(mut vec) => {
                 if vec.is_empty() {
                     vec.push(RawWord::nil());
                 }
                 let boxed: Box<[RawWord]> = vec.as_slice().into();
-                (vec, LiteralWords::Boxed(boxed))
+                (ArenaWords::Owned(vec), LiteralWords::Boxed(boxed))
             }
         };
-        let total_len = arena_vec.len();
+        let total_len = arena_words.len();
         let mut blocks = BTreeMap::new();
         let mut cursor = 1usize;
         let mut free = BTreeMap::new();
@@ -535,7 +602,7 @@ impl LiteralPool {
             hazard_floor: AtomicU64::new(0),
             notifications: AtomicUsize::new(0),
             state: Mutex::new(PoolState {
-                words: arena_vec,
+                words: arena_words,
                 version: 1,
                 dirty: false,
                 blocks,
@@ -648,12 +715,13 @@ impl LiteralPool {
             };
         }
         let reused = take_free(&mut state, len);
+        let words_vec = state.words.make_mut();
         let base = reused.unwrap_or_else(|| {
-            let base = state.words.len();
-            state.words.resize(base + len, RawWord::nil());
+            let base = words_vec.len();
+            words_vec.resize(base + len, RawWord::nil());
             base
         });
-        place(base, &mut state.words[base..base + len]);
+        place(base, &mut words_vec[base..base + len]);
         let born = state.version + 1;
         state.dirty = true;
         state.blocks.insert(
@@ -823,7 +891,7 @@ fn reclaim(state: &mut PoolState, base: usize, shared: bool) {
         len += next_len;
     }
     if start + len == state.words.len() {
-        state.words.truncate(start);
+        state.words.make_mut().truncate(start);
     } else {
         add_free(state, start, len);
     }

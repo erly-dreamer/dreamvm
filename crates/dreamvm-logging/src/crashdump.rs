@@ -195,6 +195,41 @@ pub struct CrashDump {
     /// Explicit `{dreamvm_truncated, Reason, OmittedBytes}` markers emitted during capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncations: Vec<TruncationMarker>,
+    /// Optional sandboxed-isolate forensic section (`ISO-1`), partitioned strictly to the
+    /// owning isolate and redacting heap/stack/dictionary/mailbox details to `"<redacted>"`
+    /// for processes with `process_flag(sensitive, true)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate_forensics: Option<IsolateForensicsSection>,
+}
+
+/// Partitioned forensic metadata for a single process in an isolate crashdump (`ISO-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsolateProcessForensics {
+    /// Process identifier string (`<0.N.0>`).
+    pub pid: String,
+    /// `true` when `process_flag(sensitive, true)` suppressed stack, dictionary, and mailbox contents.
+    pub sensitive_redacted: bool,
+    /// Rendered call stack or `"<redacted>"`.
+    pub stack_dump: String,
+    /// Rendered process dictionary or `"<redacted>"`.
+    pub dictionary_dump: String,
+    /// Rendered unread mailbox summary or `"<redacted>"`.
+    pub messages_dump: String,
+}
+
+/// Isolate-partitioned forensic summary embedded in [`CrashDump`] (`ISO-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsolateForensicsSection {
+    /// Numeric `IsolateId` when captured from a `VmProfile::SandboxedIsolate`.
+    pub isolate_id: Option<u64>,
+    /// Shared `FrozenAtomBase` count (`0..N_frozen`).
+    pub frozen_atom_count: usize,
+    /// Private delta atoms (`N_frozen..`) interned by this isolate.
+    #[serde(default)]
+    pub delta_atoms: Vec<String>,
+    /// Per-process forensic dumps with `sensitive` redaction applied.
+    #[serde(default)]
+    pub processes: Vec<IsolateProcessForensics>,
 }
 
 impl CrashDump {
@@ -234,6 +269,7 @@ impl CrashDump {
             native_actors: Vec::new(),
             shadow_stacks: Vec::new(),
             truncations: Vec::new(),
+            isolate_forensics: None,
         }
     }
 

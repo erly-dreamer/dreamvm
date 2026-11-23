@@ -16,6 +16,7 @@ c-pcre2 = ["dreamvm-bif-erlang/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
+ciborium = { workspace = true }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
@@ -41,6 +42,9 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

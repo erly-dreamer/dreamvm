@@ -334,6 +334,7 @@ pub struct CoreVm {
     config: CoreVmConfig,
     kernel_io_ready: bool,
     os_signals: Option<dreamvm_os_signal::OsSignalOwner>,
+    isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
 }
 
 impl Default for CoreVm {
@@ -360,6 +361,15 @@ impl CoreVm {
     pub fn with_config(config: CoreVmConfig) -> Self {
         let _ = retain_core_bif_registrations();
         let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
+        Self::with_config_and_atoms(config, atoms, None)
+    }
+
+    pub(crate) fn with_config_and_atoms(
+        config: CoreVmConfig,
+        atoms: Arc<AtomTable>,
+        isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
+    ) -> Self {
+        let _ = retain_core_bif_registrations();
         let code_path = Arc::new(RwLock::new(CodePath::new()));
         let mut cs = CodeServer::new();
         atoms.attach_node_table(Arc::clone(&cs.nodes));
@@ -479,7 +489,144 @@ impl CoreVm {
             config,
             kernel_io_ready: false,
             os_signals: None,
+            isolate_state,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble_from_restored_parts(
+        sim: SimCluster,
+        atoms: Arc<AtomTable>,
+        shared_cs: Arc<CodeServer>,
+        code_path: Arc<RwLock<CodePath>>,
+        ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+        config: CoreVmConfig,
+        kernel_io_ready: bool,
+        isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
+    ) -> Self {
+        let shared_resources = shared_cs.resources.clone();
+        let res_key = shared_resources.table_id();
+        let shared_lits = shared_cs.global_literals();
+        let ets_guard = dreamvm_ets::core_rehost::bind_core_ets_registry(
+            &shared_cs.ets,
+            Arc::clone(&ets_registry),
+        );
+        let sched_count = config.schedulers.max(1);
+        let dir = Arc::clone(&sim.dir);
+        dir.set_process_limit(config.process_limit);
+        let code_view = sim.code_server_view();
+        let cluster = CoreClusterBackend::Single(sim);
+        install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
+
+        let file_registry = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
+        install_file_virtual_fs_hooks(&file_registry, &code_path);
+
+        let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
+        install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
+        {
+            let files = Arc::clone(&file_registry);
+            socket_registry.set_sendfile_source_lookup(Some(Arc::new(move |file| {
+                files.duplicate_sendfile_source(file)
+            })));
+        }
+        install_tty_select_sink(&dir, &atoms);
+
+        let vm_context =
+            dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
+        let port_code = code_view.clone();
+        let port_files = Arc::clone(&file_registry);
+        let port_host = Arc::new(
+            dreamvm_port::core_port_host::CorePortHost::new(
+                Arc::clone(&dir),
+                &atoms,
+                Arc::new(move || port_code.current()),
+                dreamvm_core_exec::beam_ops::default_port_limit(),
+                64 * 1024 * 1024,
+            )
+            .with_environment(Arc::clone(vm_context.env()))
+            .with_sendfile_source_lookup(Arc::new(move |file| {
+                port_files.duplicate_sendfile_source(file)
+            })),
+        );
+        let rustler_lease = attach_rustler_lease_to_core_vm(
+            res_key,
+            &shared_cs,
+            code_view,
+            &dir,
+            &atoms,
+            &shared_resources,
+            &shared_lits,
+        );
+        let subsystems = Arc::new(CoreVmSubsystems {
+            dir: Arc::downgrade(&dir),
+            ets_registry: Arc::clone(&ets_registry),
+            file_registry: Arc::clone(&file_registry),
+            socket_registry: Arc::clone(&socket_registry),
+            port_host: Arc::clone(&port_host),
+            rustler_lease: rustler_lease.clone(),
+            atoms: Arc::clone(&atoms),
+            resources: shared_resources,
+            ext_hooks: std::sync::OnceLock::new(),
+            os_signal_scope: RwLock::new(None),
+            vm_context,
+            tty_output: {
+                let cs = Arc::clone(&shared_cs);
+                Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
+            },
+        });
+        dir.set_subsystems(Some(
+            Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
+        ));
+
+        Self {
+            cluster,
+            dir,
+            atoms,
+            shared_cs,
+            code_path,
+            ets_registry,
+            _ets_guard: ets_guard,
+            file_registry,
+            socket_registry,
+            port_host,
+            rustler_lease,
+            subsystems,
+            jit_backend: None,
+            config,
+            kernel_io_ready,
+            os_signals: None,
+            isolate_state,
+        }
+    }
+
+    pub(crate) fn sim_cluster_mut(&mut self) -> Option<&mut SimCluster> {
+        match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => Some(sim),
+            CoreClusterBackend::Multi(_) => None,
+        }
+    }
+
+    pub(crate) fn sim_cluster_ref(&self) -> Option<&SimCluster> {
+        match &self.cluster {
+            CoreClusterBackend::Single(sim) => Some(sim),
+            CoreClusterBackend::Multi(_) => None,
+        }
+    }
+
+    pub(crate) fn isolate_state(&self) -> Option<&Arc<crate::isolate::ActiveIsolateState>> {
+        self.isolate_state.as_ref()
+    }
+
+    /// Returns whether kernel I/O servers (`user`, `init`) were started in this VM.
+    #[must_use]
+    pub const fn is_kernel_io_ready(&self) -> bool {
+        self.kernel_io_ready
+    }
+
+    /// Borrows this VM's [`CoreVmConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &CoreVmConfig {
+        &self.config
     }
 
     /// Returns the shared process directory (`PidSlotDirectory`).
@@ -760,37 +907,45 @@ impl CoreVm {
         let ets_reg = Arc::clone(&self.ets_registry);
         let budget = dreamvm_core_actor::CONTEXT_REDS;
         let max_turns = self.config.max_turns;
+        let iso_st = self.isolate_state.clone();
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                dreamvm_os_signal::with_thread_scope(os_scope, || {
-                    dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
-                        Some(Arc::clone(&tty_output)),
-                        || {
-                            dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                                &ets_reg,
-                                || {
-                                    dreamvm_bif_file::core_file::with_core_file_registry(
-                                        file_reg,
-                                        || {
-                                            dreamvm_bif_inet::core_inet::with_core_socket_registry(
-                                                sock_reg,
-                                                || {
-                                                    sim.load_beam_module(
-                                                        code_mod, budget, max_turns,
-                                                    )
-                                                    .map_err(|e| CoreVmError::BeamLoad {
-                                                        label: mod_name.clone(),
-                                                        detail: format!("{e:?}"),
-                                                    })
-                                                },
-                                            )
-                                        },
-                                    )
-                                },
-                            )
-                        },
-                    )
-                })?;
+                let run_load = || {
+                    dreamvm_os_signal::with_thread_scope(os_scope, || {
+                        dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+                            Some(Arc::clone(&tty_output)),
+                            || {
+                                dreamvm_ets::core_rehost::with_active_core_ets_registry(
+                                    &ets_reg,
+                                    || {
+                                        dreamvm_bif_file::core_file::with_core_file_registry(
+                                            file_reg,
+                                            || {
+                                                dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                                                    sock_reg,
+                                                    || {
+                                                        sim.load_beam_module(
+                                                            code_mod, budget, max_turns,
+                                                        )
+                                                        .map_err(|e| CoreVmError::BeamLoad {
+                                                            label: mod_name.clone(),
+                                                            detail: format!("{e:?}"),
+                                                        })
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    })
+                };
+                if let Some(st) = iso_st {
+                    st.enter_scope(run_load)?;
+                } else {
+                    run_load()?;
+                }
             }
             CoreClusterBackend::Multi(pool) => {
                 pool.load_beam_module(code_mod, std::time::Duration::from_secs(30))
@@ -1713,41 +1868,126 @@ impl CoreVm {
         let tty_output = Arc::clone(&self.subsystems.tty_output);
         let budget = dreamvm_core_actor::CONTEXT_REDS;
         let max_turns = self.config.max_turns;
+        let iso_st = self.isolate_state.clone();
         let res = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                dreamvm_os_signal::with_thread_scope(os_scope, || {
-                    dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
-                        Some(Arc::clone(&tty_output)),
-                        || {
-                            dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                                &ets_reg,
-                                || {
-                                    dreamvm_bif_file::core_file::with_core_file_registry(
-                                        file_reg,
-                                        || {
-                                            dreamvm_bif_inet::core_inet::with_core_socket_registry(
-                                                sock_reg,
-                                                || {
-                                                    if let Some(jit) = &mut self.jit_backend {
-                                                        jit.run_cluster_until_quiescent(
-                                                            sim, budget, max_turns,
-                                                        )
-                                                        .map_err(CoreVmError::Jit)
-                                                    } else {
-                                                        Ok(sim
-                                                            .run_until_quiescent(budget, max_turns))
-                                                    }
-                                                },
-                                            )
-                                        },
-                                    )
-                                },
-                            )
-                        },
-                    )
-                })
+                let run_drive = || {
+                    dreamvm_os_signal::with_thread_scope(os_scope, || {
+                        dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+                            Some(Arc::clone(&tty_output)),
+                            || {
+                                dreamvm_ets::core_rehost::with_active_core_ets_registry(
+                                    &ets_reg,
+                                    || {
+                                        dreamvm_bif_file::core_file::with_core_file_registry(
+                                            file_reg,
+                                            || {
+                                                dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                                                    sock_reg,
+                                                    || {
+                                                        if let Some(jit) = &mut self.jit_backend {
+                                                            jit.run_cluster_until_quiescent(
+                                                                sim, budget, max_turns,
+                                                            )
+                                                            .map_err(CoreVmError::Jit)
+                                                        } else {
+                                                            Ok(sim.run_until_quiescent(
+                                                                budget, max_turns,
+                                                            ))
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    })
+                };
+                if let Some(st) = iso_st {
+                    st.enter_scope(run_drive)
+                } else {
+                    run_drive()
+                }
             }
             CoreClusterBackend::Multi(_) => Ok(0),
+        };
+        self.drain_resource_finalizers();
+        res
+    }
+
+    pub(crate) fn drive_cluster_with_fuel(
+        &mut self,
+        max_reds: u64,
+    ) -> Result<dreamvm_core_exec::cluster::ClusterFuelStep, CoreVmError> {
+        let ets_reg = Arc::clone(&self.ets_registry);
+        let file_reg = Arc::clone(&self.file_registry);
+        let sock_reg = Arc::clone(&self.socket_registry);
+        let os_scope = self.subsystems.os_signal_scope();
+        let _vm_context =
+            dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
+        let tty_output = Arc::clone(&self.subsystems.tty_output);
+        let slice_budget = self
+            .isolate_state
+            .as_ref()
+            .map_or(dreamvm_core_actor::CONTEXT_REDS, |st| {
+                st.config.fuel.reds_per_slice.clamp(1, 4_000)
+            });
+        let iso_st = self.isolate_state.clone();
+        let jit_factory = self
+            .jit_backend
+            .as_ref()
+            .and_then(|j| j.multi_pool_beam_factory(slice_budget));
+        let res = match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => {
+                let run_step = || {
+                    dreamvm_os_signal::with_thread_scope(os_scope, || {
+                        dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+                            Some(Arc::clone(&tty_output)),
+                            || {
+                                dreamvm_ets::core_rehost::with_active_core_ets_registry(
+                                    &ets_reg,
+                                    || {
+                                        dreamvm_bif_file::core_file::with_core_file_registry(
+                                            file_reg,
+                                            || {
+                                                dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                                                    sock_reg,
+                                                    || {
+                                                        if let Some(factory) = jit_factory {
+                                                            let mut runner = factory();
+                                                            Ok(sim.run_with_fuel_and_quota(
+                                                                max_reds,
+                                                                Some(
+                                                                    &mut *runner
+                                                                        as &mut dreamvm_core_exec::cluster::CustomBeamFn<'_>,
+                                                                ),
+                                                            ))
+                                                        } else {
+                                                            Ok(sim.run_with_fuel_and_quota(
+                                                                max_reds, None,
+                                                            ))
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    })
+                };
+                if let Some(st) = iso_st {
+                    st.enter_scope(run_step)
+                } else {
+                    run_step()
+                }
+            }
+            CoreClusterBackend::Multi(_) => Ok(dreamvm_core_exec::cluster::ClusterFuelStep::Quiescent {
+                consumed_reds: 0,
+            }),
         };
         self.drain_resource_finalizers();
         res
@@ -1761,6 +2001,10 @@ impl CoreVm {
         if let Some(lease) = &self.rustler_lease {
             lease.drain_finalizers(1_024);
         }
+    }
+
+    pub(crate) fn project_completed_actor_pub(&self, pid: RawWord) -> CoreExecOutcome {
+        self.project_completed_actor(pid)
     }
 
     fn project_completed_actor(&self, pid: RawWord) -> CoreExecOutcome {
@@ -1796,7 +2040,7 @@ impl CoreVm {
     }
 }
 
-fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>>) {
+pub(crate) fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>>) {
     let cp_loader = Arc::clone(code_path);
     cs.set_autoloader(Arc::new(move |mod_name: &str, dyn_paths: &[String]| {
         let cp = cp_loader.read().unwrap_or_else(|e| e.into_inner());
@@ -1875,7 +2119,7 @@ fn etf_to_raw_word_in_fresh_owner(
     root
 }
 
-fn etf_to_detached(
+pub(crate) fn etf_to_detached(
     atoms: &AtomTable,
     lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
     term: &EtfTerm,
@@ -2183,7 +2427,7 @@ fn normalize_bigint_etf(is_neg: bool, digits: Vec<u8>) -> EtfTerm {
     EtfTerm::BigInt(BigInt { sign, digits })
 }
 
-fn raw_word_to_etf_with_code(
+pub(crate) fn raw_word_to_etf_with_code(
     read: &TurnRead<'_, '_>,
     atoms: &AtomTable,
     cs: Option<&CodeServer>,

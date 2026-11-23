@@ -1,0 +1,1955 @@
+#![forbid(unsafe_code)]
+
+//! Multi-tenant sandboxed [`CoreVm`] isolates, memory quotas, reduction fuel preemption,
+//! default-deny [`VirtualIoRealm`], Ed25519-signed code admission, append-only CBOR
+//! [`AuditSink`], explicit [`IsolateBridge`] channels, [`IsolateSchedulerPool`], and
+//! partitioned redacted isolate crashdumps (`ISO-1`).
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use dreamvm_bif_file::core_file::{BoundedMemFs, CoreVfsPolicy};
+use dreamvm_bif_inet::core_inet::{CoreNetPolicy, IpCidr};
+use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
+use dreamvm_core_actor::{ActorStatus, ExecutionHome, SignalEnvelope};
+use dreamvm_core_exec::cluster::ClusterFuelStep;
+use dreamvm_core_heap::clock::{
+    ClockEntropyRealm, ClockRealmMode, EntropyRealmMode, with_clock_entropy_realm,
+};
+pub use dreamvm_core_heap::quota::{
+    ExhaustionPolicy, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateQuotaAccount,
+    IsolateQuotaAuditEvent, IsolateQuotaKind,
+};
+use dreamvm_core_heap::quota::with_isolate_quota;
+use dreamvm_core_word::{
+    ATOM_BADARG, AtomLimit, AtomTable, FrozenAtomBase, IsolateAtomDeltaPolicy, RawWord,
+};
+use dreamvm_logging::crashdump::{
+    CrashDump, EtsTableInfo, IsolateForensicsSection, IsolateProcessForensics, MemoryStats,
+    ModuleInfo, ProcessInfo, SchedulerInfo,
+};
+use dreamvm_port::core_port_host::CorePortPolicy;
+use erly_etf::Term as EtfTerm;
+use erly_symbols::Atom;
+use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::core_vm::{CoreExecOutcome, CoreVm, CoreVmConfig, CoreVmError};
+use crate::snapshot::{PrevalidatedBootImage, SnapshotDecodeError, fresh_os_csprng_u64};
+
+/// Domain-separated prefix bound into Ed25519 `.beam` module signatures (`ISO-1`).
+pub const ED25519_BEAM_SIG_DOMAIN: &[u8] = b"DREAMVM_ISO_BEAM_ED25519_V1\0";
+/// Optional trailing trailer magic (`"DRMSIG01" || [u8; 64]`) permitting inline signed `.beam` blobs.
+pub const ED25519_BEAM_TRAILER_MAGIC: &[u8; 8] = b"DRMSIG01";
+
+/// Unique numeric tenant/isolate identifier stamped on audit events and partitioned crashdumps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IsolateId(pub u64);
+
+/// Execution trust profile for a [`CoreVm`] instance.
+#[derive(Clone, Debug, Default)]
+pub enum VmProfile {
+    /// Standard unrestricted host node (`dreamvm run`, `erl`, `elixir`, `daemon`).
+    #[default]
+    TrustedNode,
+    /// Multi-tenant sandboxed isolate governed by memory quotas, fuel budgets, and a default-deny [`VirtualIoRealm`].
+    SandboxedIsolate(IsolateConfig),
+}
+
+/// Preemptive CPU reduction fuel configuration for a sandboxed isolate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsolateFuelBudget {
+    /// Reductions granted per scheduler turn slice (`<= 4_000` recommended).
+    pub reds_per_slice: u32,
+    /// Maximum reductions replenished per scheduling window in [`IsolateSchedulerPool`].
+    pub max_reds_per_window: u64,
+    /// Replenishment window duration for [`IsolateSchedulerPool`].
+    pub window: Duration,
+}
+
+impl Default for IsolateFuelBudget {
+    fn default() -> Self {
+        Self {
+            reds_per_slice: 4_000,
+            max_reds_per_window: 200_000,
+            window: Duration::from_millis(10),
+        }
+    }
+}
+
+/// Terminal reason when a sandboxed isolate exits or is killed by its resource policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IsolateExitReason {
+    /// Clean exit.
+    Normal,
+    /// Explicit `erlang:halt(Status)` inside the isolate (confined to the isolate, never `std::process::exit`).
+    Halted(i32),
+    /// Hard [`IsolateMemoryQuota`] limit tripped under [`ExhaustionPolicy::TerminateIsolate`].
+    MemoryQuotaExceeded(Option<IsolateQuotaKind>),
+    /// Uncaught root actor exception.
+    UncaughtException {
+        /// Exception class (`"error"`, `"exit"`, `"throw"`).
+        class: String,
+        /// Exception reason term.
+        reason: EtfTerm,
+    },
+}
+
+/// Structured result of stepping a sandboxed [`CoreVm`] under a finite reduction fuel budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IsolateOutcome {
+    /// The watched entry call completed before exhausting `max_reds`.
+    Completed(CoreExecOutcome),
+    /// All runnable processes inside the isolate reached quiescence (`WaitingRecv` / `WaitingTimer` / exited).
+    Idle {
+        /// Reductions consumed during this tranche.
+        consumed_reds: u64,
+    },
+    /// Preempted cleanly at a turn boundary after exhausting `max_reds`; call [`CoreVm::resume_with_fuel`]
+    /// or [`CoreVm::run_with_fuel`] to grant another fuel tranche.
+    FuelExhausted {
+        /// Reductions consumed before preemption.
+        consumed_reds: u64,
+    },
+    /// Isolate terminated due to `erlang:halt` or [`ExhaustionPolicy::TerminateIsolate`].
+    Terminated(IsolateExitReason),
+}
+
+// ============================================================================
+// Structured CBOR Audit Sink
+// ============================================================================
+
+/// Structured security and quota event emitted by a sandboxed isolate (`ISO-1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuditEvent {
+    /// Dynamic atom delta table (`N_frozen..N_cap`) reached `N_cap`.
+    AtomDeltaExhausted {
+        /// Number of delta atoms currently interned.
+        delta_len: usize,
+        /// Configured `max_delta_atoms` cap.
+        max_delta_atoms: usize,
+    },
+    /// Isolate memory crossed 90% of `max_total_bytes`.
+    MemorySoftWatermark {
+        /// Live total bytes.
+        used_bytes: usize,
+        /// Configured `max_total_bytes`.
+        max_total_bytes: usize,
+    },
+    /// Hard memory or count limit refused an allocation/spawn/table.
+    MemoryHardRefusal {
+        /// Category name (`"total_bytes"`, `"binary_bytes"`, `"ets_bytes"`, `"ets_tables"`, `"processes"`, `"atom_bytes"`).
+        category: String,
+        /// Requested increment.
+        requested: usize,
+        /// Live value prior to refusal.
+        current: usize,
+        /// Configured ceiling.
+        limit: usize,
+    },
+    /// Excess inbound message dropped (or isolate terminated) at `max_mailbox_messages`.
+    MailboxOverflow {
+        /// Receiver raw PID word.
+        target_pid_raw: u64,
+        /// Unread queue length.
+        unread_len: usize,
+        /// Configured `max_mailbox_messages`.
+        limit: u32,
+    },
+    /// Filesystem operation denied by [`VfsProvider`].
+    VfsDenied {
+        /// Operation name (`"open"`, `"read_file"`, `"make_dir"`, etc.).
+        op: String,
+        /// Requested path.
+        path: String,
+    },
+    /// Socket / network operation denied by [`SocketProvider`].
+    NetEgressDenied {
+        /// Operation name (`"open"`, `"bind"`, `"connect"`, `"sendto"`).
+        op: String,
+        /// Target address or family description.
+        target: String,
+    },
+    /// Port / subprocess operation denied by [`PortCapability`].
+    PortDenied {
+        /// Port kind (`"spawn"`, `"spawn_executable"`, `"fd"`, etc.).
+        kind: String,
+        /// Target command or descriptor string.
+        target: String,
+    },
+    /// Dynamic code load (`code:load_binary`, `prepare_loading`) denied by [`CodeLoadPolicy`].
+    CodeLoadRejected {
+        /// Module name.
+        module: String,
+        /// Rejection reason (`"frozen_boot_only"`, `"boot_module_shadow"`, `"invalid_ed25519_signature"`).
+        reason: String,
+    },
+    /// Dynamic native library load (`erlang:load_nif/2`) denied inside a sandboxed isolate.
+    NifLoadRejected {
+        /// Requested NIF library path.
+        path: String,
+    },
+    /// Cross-isolate [`IsolateBridge`] message transfer or size refusal.
+    BridgeTransfer {
+        /// Source isolate ID.
+        from_isolate: u64,
+        /// Destination isolate ID.
+        to_isolate: u64,
+        /// Encoded ETF byte size.
+        encoded_bytes: usize,
+        /// `true` if delivered, `false` if refused (`max_message_bytes` or closed/quota).
+        accepted: bool,
+    },
+}
+
+/// Envelope stamping an [`AuditEvent`] with its [`IsolateId`] and monotonic sequence number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    /// Owning isolate ID.
+    pub isolate_id: u64,
+    /// Per-sink monotonic sequence number (`1..`).
+    pub seq: u64,
+    /// Structured event payload.
+    pub event: AuditEvent,
+}
+
+/// Trait implemented by host audit sinks receiving structured [`AuditRecord`]s.
+pub trait AuditSink: Send + Sync {
+    /// Records `record` into the audit log.
+    fn record(&self, record: AuditRecord);
+}
+
+/// Append-only CBOR (RFC 8949) byte-stream [`AuditSink`] backed by `ciborium`.
+#[derive(Default)]
+pub struct CborVecAuditSink {
+    next_seq: AtomicU64,
+    cbor_stream: Mutex<Vec<u8>>,
+}
+
+impl core::fmt::Debug for CborVecAuditSink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let len = self
+            .cbor_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        f.debug_struct("CborVecAuditSink")
+            .field("encoded_bytes", &len)
+            .finish()
+    }
+}
+
+impl CborVecAuditSink {
+    /// Creates an empty append-only CBOR audit sink.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_seq: AtomicU64::new(1),
+            cbor_stream: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Returns a snapshot of the raw concatenated RFC 8949 CBOR byte stream.
+    #[must_use]
+    pub fn to_cbor_bytes(&self) -> Vec<u8> {
+        self.cbor_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Decodes all appended [`AuditRecord`] frames from the CBOR byte stream.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string if any CBOR frame is malformed.
+    pub fn decode_records(&self) -> Result<Vec<AuditRecord>, String> {
+        let bytes = self.to_cbor_bytes();
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let mut out = Vec::new();
+        while (cursor.position() as usize) < bytes.len() {
+            let rec: AuditRecord = ciborium::from_reader(&mut cursor)
+                .map_err(|e| format!("CBOR audit decode error: {e}"))?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn emit(&self, isolate_id: IsolateId, event: AuditEvent) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.record(AuditRecord {
+            isolate_id: isolate_id.0,
+            seq,
+            event,
+        });
+    }
+}
+
+impl AuditSink for CborVecAuditSink {
+    fn record(&self, mut record: AuditRecord) {
+        if record.seq == 0 {
+            record.seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut guard = self
+            .cbor_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = ciborium::into_writer(&record, &mut *guard);
+    }
+}
+
+// ============================================================================
+// Capability-Gated `VirtualIoRealm` Providers
+// ============================================================================
+
+/// Filesystem capability provider inside a [`VirtualIoRealm`].
+#[derive(Clone, Debug, Default)]
+pub enum VfsProvider {
+    /// Reject every filesystem operation with `{error, eacces}` (default).
+    #[default]
+    DenyAll,
+    /// Read-only access strictly to embedded virtual bundle archives; all host paths & writes fail with `eacces`.
+    ReadOnlyBundle,
+    /// Ephemeral per-isolate in-memory filesystem bounded by `fs.max_bytes()` (`enospc` when full).
+    BoundedMemFs {
+        /// Backing bounded in-memory filesystem.
+        fs: Arc<BoundedMemFs>,
+        /// Whether embedded read-only OTP/app bundle files remain visible.
+        allow_bundle_reads: bool,
+    },
+    /// Confine host filesystem access strictly inside `root` (`..` and symlink escape rejected with `eacces`).
+    PreopenDir {
+        /// Host root directory (canonicalized when installed).
+        root: PathBuf,
+        /// Disallow all mutations when `true`.
+        read_only: bool,
+    },
+}
+
+/// Bounded in-memory host<->isolate duplex byte pipe (`SocketProvider::VirtualPipes`).
+#[derive(Default)]
+pub struct VirtualDuplexPipe {
+    max_buffer_bytes: usize,
+    host_to_guest: Mutex<VecDeque<u8>>,
+    guest_to_host: Mutex<VecDeque<u8>>,
+    closed: AtomicBool,
+}
+
+impl core::fmt::Debug for VirtualDuplexPipe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VirtualDuplexPipe")
+            .field("max_buffer_bytes", &self.max_buffer_bytes)
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl VirtualDuplexPipe {
+    /// Creates a bounded in-memory duplex byte pipe.
+    #[must_use]
+    pub fn new(max_buffer_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_buffer_bytes: max_buffer_bytes.max(64),
+            host_to_guest: Mutex::new(VecDeque::new()),
+            guest_to_host: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Writes bytes from the Rust host to the isolate's readable side (`Err(())` if full or closed).
+    pub fn host_write(&self, data: &[u8]) -> Result<(), ()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let mut q = self
+            .host_to_guest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.len().saturating_add(data.len()) > self.max_buffer_bytes {
+            return Err(());
+        }
+        q.extend(data);
+        Ok(())
+    }
+
+    /// Drains up to `max_bytes` written by the isolate to the Rust host.
+    #[must_use]
+    pub fn host_read(&self, max_bytes: usize) -> Vec<u8> {
+        let mut q = self
+            .guest_to_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = q.len().min(max_bytes);
+        q.drain(..n).collect()
+    }
+
+    /// Writes bytes from inside the isolate to the host (`Err(())` if full or closed).
+    pub fn guest_write(&self, data: &[u8]) -> Result<(), ()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let mut q = self
+            .guest_to_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.len().saturating_add(data.len()) > self.max_buffer_bytes {
+            return Err(());
+        }
+        q.extend(data);
+        Ok(())
+    }
+
+    /// Drains up to `max_bytes` sent by the host to the isolate.
+    #[must_use]
+    pub fn guest_read(&self, max_bytes: usize) -> Vec<u8> {
+        let mut q = self
+            .host_to_guest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = q.len().min(max_bytes);
+        q.drain(..n).collect()
+    }
+
+    /// Closes both directions of the pipe.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// Named registry of [`VirtualDuplexPipe`]s exposed inside a sandboxed isolate.
+#[derive(Default, Debug)]
+pub struct VirtualPipeRegistry {
+    pipes: RwLock<HashMap<String, Arc<VirtualDuplexPipe>>>,
+}
+
+impl VirtualPipeRegistry {
+    /// Creates an empty virtual pipe registry.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Registers a named [`VirtualDuplexPipe`].
+    pub fn insert(&self, name: impl Into<String>, pipe: Arc<VirtualDuplexPipe>) {
+        self.pipes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.into(), pipe);
+    }
+
+    /// Looks up a named [`VirtualDuplexPipe`].
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Arc<VirtualDuplexPipe>> {
+        self.pipes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+}
+
+/// Network / socket capability provider inside a [`VirtualIoRealm`].
+#[derive(Clone, Debug, Default)]
+pub enum SocketProvider {
+    /// Reject all OS socket operations (`socket:open`, `gen_tcp`, `gen_udp`) with `eacces` (default).
+    #[default]
+    DenyAll,
+    /// Deny all OS sockets while exposing in-memory [`VirtualDuplexPipe`]s (accessible from Rust and [`VirtualPortRegistry`]).
+    VirtualPipes {
+        /// Registry of host<->isolate pipes.
+        pipes: Arc<VirtualPipeRegistry>,
+    },
+    /// Permit outbound IP sockets strictly to allowlisted CIDRs/ports, blocking loopback, RFC1918,
+    /// and cloud metadata (`169.254.169.254`) prior to `connect` / `sendto` unless explicitly matched by a non-`/0` CIDR.
+    EgressAllowlist {
+        /// Allowlisted destination CIDRs.
+        cidrs: Vec<IpCidr>,
+        /// Optional destination port allowlist (empty = all ports).
+        allow_ports: Vec<u16>,
+        /// Allow ephemeral loopback binds when needed for local testing.
+        allow_loopback_bind: bool,
+        /// Maximum outbound connect/sendto checks (`u64::MAX` = unlimited).
+        max_connects: u64,
+    },
+}
+
+type VirtualControlHandler = Arc<dyn Fn(u32, &[u8]) -> Result<Vec<u8>, ()> + Send + Sync>;
+
+struct VirtualRustPortDriver {
+    control_fn: Option<VirtualControlHandler>,
+    pipe: Option<Arc<VirtualDuplexPipe>>,
+}
+
+impl PortDriver for VirtualRustPortDriver {
+    fn driver_name(&self) -> &'static str {
+        "virtual_rust_port"
+    }
+
+    fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        if let Some(ref pipe) = self.pipe {
+            return match pipe.guest_write(data) {
+                Ok(()) => SyncWriteOutcome::Completed,
+                Err(()) => SyncWriteOutcome::Closed(0),
+            };
+        }
+        SyncWriteOutcome::Completed
+    }
+
+    fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        if let Some(ref cb) = self.control_fn {
+            return cb(command, data).map_err(|()| ATOM_BADARG);
+        }
+        if let Some(ref pipe) = self.pipe {
+            // Command 1 = write `data` to pipe, Command 2 = read up to 64 KiB from pipe.
+            return match command {
+                1 => pipe.guest_write(data).map(|()| Vec::new()).map_err(|()| ATOM_BADARG),
+                2 => Ok(pipe.guest_read(65_536)),
+                _ => Err(ATOM_BADARG),
+            };
+        }
+        Err(ATOM_BADARG)
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.control(command, data)
+    }
+
+    fn close(&self) {
+        if let Some(ref pipe) = self.pipe {
+            pipe.close();
+        }
+    }
+
+    fn control_returns_binary(&self) -> bool {
+        true
+    }
+}
+
+/// Registry of safe in-process Rust port drivers permitted via `open_port({spawn, Name}, [binary])`
+/// inside a sandboxed isolate (`0` OS subprocesses).
+#[derive(Default)]
+pub struct VirtualPortRegistry {
+    handlers: RwLock<HashMap<String, Arc<dyn Fn() -> Box<dyn PortDriver> + Send + Sync>>>,
+}
+
+impl core::fmt::Debug for VirtualPortRegistry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let count = self
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        f.debug_struct("VirtualPortRegistry")
+            .field("registered_ports", &count)
+            .finish()
+    }
+}
+
+impl VirtualPortRegistry {
+    /// Creates an empty [`VirtualPortRegistry`].
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Registers a stateless synchronous request/response handler invoked via `erlang:port_control(Port, Cmd, Data)`.
+    pub fn register_control_fn(
+        &self,
+        spawn_name: impl Into<String>,
+        handler: impl Fn(u32, &[u8]) -> Result<Vec<u8>, ()> + Send + Sync + 'static,
+    ) {
+        let h: VirtualControlHandler = Arc::new(handler);
+        self.handlers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                spawn_name.into(),
+                Arc::new(move || {
+                    Box::new(VirtualRustPortDriver {
+                        control_fn: Some(Arc::clone(&h)),
+                        pipe: None,
+                    })
+                }),
+            );
+    }
+
+    /// Binds `{spawn, spawn_name}` directly onto a [`VirtualDuplexPipe`] (`port_command` writes to host;
+    /// `port_control(Port, 2, <<>>)` reads from host).
+    pub fn register_pipe(&self, spawn_name: impl Into<String>, pipe: Arc<VirtualDuplexPipe>) {
+        self.handlers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                spawn_name.into(),
+                Arc::new(move || {
+                    Box::new(VirtualRustPortDriver {
+                        control_fn: None,
+                        pipe: Some(Arc::clone(&pipe)),
+                    })
+                }),
+            );
+    }
+
+    pub(crate) fn instantiate(&self, cmd_str: &str) -> Option<Box<dyn PortDriver>> {
+        let f = self
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cmd_str)
+            .cloned()?;
+        Some(f())
+    }
+}
+
+/// Port / subprocess capability policy inside a [`VirtualIoRealm`].
+#[derive(Clone, Debug, Default)]
+pub enum PortCapability {
+    /// Reject all OS subprocesses (`spawn`, `spawn_executable`, `fd`) with `eperm` (default).
+    #[default]
+    DenySubprocess,
+    /// Reject all OS subprocesses while allowing registered in-process [`VirtualPortRegistry`] drivers.
+    VirtualRustPorts {
+        /// Registered in-process virtual ports.
+        registry: Arc<VirtualPortRegistry>,
+    },
+}
+
+/// Clock and entropy capability policy inside a [`VirtualIoRealm`].
+#[derive(Clone, Copy, Debug)]
+pub enum ClockEntropyProvider {
+    /// Unmodified host clock and OS CSPRNG.
+    HostDefault,
+    /// Quantize `monotonic_time` and `system_time` to `resolution_ns` (e.g. `100_000` = `100 µs`
+    /// to mitigate microarchitectural timing side-channels) with fresh OS CSPRNG entropy.
+    CoarsenedClock {
+        /// Clock quantization step in nanoseconds.
+        resolution_ns: u64,
+    },
+    /// Deterministic virtual monotonic/system clock and seeded `SplitMix64` entropy for reproducible simulation.
+    DeterministicSim {
+        /// Initial clock reading in nanoseconds.
+        initial_ns: i64,
+        /// Nanoseconds advanced on each clock query.
+        step_ns: u64,
+        /// Seed for deterministic `crypto:strong_rand_bytes/1` and scheduler PRNG.
+        entropy_seed: u64,
+    },
+}
+
+impl Default for ClockEntropyProvider {
+    fn default() -> Self {
+        Self::CoarsenedClock {
+            resolution_ns: 100_000,
+        }
+    }
+}
+
+/// Signs `(mod_name, beam_bytes)` with an Ed25519 keypair for [`CodeLoadPolicy::Ed25519Signed`].
+#[must_use]
+pub fn sign_beam_ed25519(
+    keypair: &Ed25519KeyPair,
+    mod_name: &str,
+    beam_bytes: &[u8],
+) -> [u8; 64] {
+    let msg = ed25519_signing_message(mod_name, beam_bytes);
+    let sig = keypair.sign(&msg);
+    let mut out = [0u8; 64];
+    out.copy_from_slice(sig.as_ref());
+    out
+}
+
+/// Appends an inline `"DRMSIG01" || sig[64]` trailer onto `beam_bytes` (`IFF` `FOR1` parsers ignore
+/// trailing bytes past the `FOR1` chunk length while `Ed25519Signed` verifies the stripped `.beam`!).
+#[must_use]
+pub fn attach_signed_beam_envelope(beam_bytes: &[u8], sig: &[u8; 64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(beam_bytes.len() + 8 + 64);
+    out.extend_from_slice(beam_bytes);
+    out.extend_from_slice(ED25519_BEAM_TRAILER_MAGIC);
+    out.extend_from_slice(sig);
+    out
+}
+
+fn ed25519_signing_message(mod_name: &str, raw_beam: &[u8]) -> Vec<u8> {
+    let digest = Sha256::digest(raw_beam);
+    let mut msg = Vec::with_capacity(ED25519_BEAM_SIG_DOMAIN.len() + 4 + mod_name.len() + 32);
+    msg.extend_from_slice(ED25519_BEAM_SIG_DOMAIN);
+    msg.extend_from_slice(&(mod_name.len() as u32).to_le_bytes());
+    msg.extend_from_slice(mod_name.as_bytes());
+    msg.extend_from_slice(&digest);
+    msg
+}
+
+/// Registry of detached Ed25519 signatures + trusted public keys for [`CodeLoadPolicy::Ed25519Signed`].
+#[derive(Default)]
+pub struct SignedCodeVerifier {
+    trusted_public_keys: Vec<[u8; 32]>,
+    detached_sigs: RwLock<HashMap<(String, [u8; 32]), [u8; 64]>>,
+}
+
+impl core::fmt::Debug for SignedCodeVerifier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignedCodeVerifier")
+            .field("trusted_key_count", &self.trusted_public_keys.len())
+            .finish()
+    }
+}
+
+impl SignedCodeVerifier {
+    /// Creates a verifier trusting the given 32-byte Ed25519 public keys.
+    #[must_use]
+    pub fn new(trusted_public_keys: Vec<[u8; 32]>) -> Arc<Self> {
+        Arc::new(Self {
+            trusted_public_keys,
+            detached_sigs: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Registers a detached 64-byte Ed25519 signature for `(mod_name, beam_bytes)` so unmodified
+    /// `code:load_binary(Mod, File, BeamBytes)` calls can be verified without altering `BeamBytes`.
+    pub fn register_detached_signature(
+        &self,
+        mod_name: &str,
+        beam_bytes: &[u8],
+        signature: [u8; 64],
+    ) {
+        let digest: [u8; 32] = Sha256::digest(beam_bytes).into();
+        self.detached_sigs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((mod_name.to_owned(), digest), signature);
+    }
+
+    pub(crate) fn verify(&self, mod_name: &str, candidate_bytes: &[u8]) -> bool {
+        if self.trusted_public_keys.is_empty() {
+            return false;
+        }
+        // Check inline `"DRMSIG01" || sig[64]` trailer first, then detached registry.
+        if candidate_bytes.len() > 72 {
+            let trailer_start = candidate_bytes.len() - 72;
+            if &candidate_bytes[trailer_start..trailer_start + 8] == ED25519_BEAM_TRAILER_MAGIC {
+                let raw_beam = &candidate_bytes[..trailer_start];
+                let sig = &candidate_bytes[trailer_start + 8..];
+                let msg = ed25519_signing_message(mod_name, raw_beam);
+                for pk in &self.trusted_public_keys {
+                    if UnparsedPublicKey::new(&ED25519, pk)
+                        .verify(&msg, sig)
+                        .is_ok()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        let digest: [u8; 32] = Sha256::digest(candidate_bytes).into();
+        let sig_opt = self
+            .detached_sigs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(mod_name.to_owned(), digest))
+            .copied();
+        if let Some(sig) = sig_opt {
+            let msg = ed25519_signing_message(mod_name, candidate_bytes);
+            for pk in &self.trusted_public_keys {
+                if UnparsedPublicKey::new(&ED25519, pk)
+                    .verify(&msg, &sig)
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Dynamic code-loading policy inside a [`VirtualIoRealm`].
+///
+/// Dynamic NIF loading (`erlang:load_nif/2`) is unconditionally denied (`{error, capability_denied}`)
+/// across all sandboxed isolates regardless of [`CodeLoadPolicy`].
+#[derive(Clone, Debug, Default)]
+pub enum CodeLoadPolicy {
+    /// Reject all runtime `code:load_binary/3`, `erlang:load_module/2`, and `erlang:prepare_loading/2` calls (default).
+    #[default]
+    FrozenBootOnly,
+    /// Allow loading non-boot `.beam` modules signed by a trusted Ed25519 key; shadowing any boot
+    /// module (`0..N_boot`) is always rejected with `{error, boot_module_shadow}`.
+    Ed25519Signed {
+        /// Ed25519 public-key verifier and optional detached signature table.
+        verifier: Arc<SignedCodeVerifier>,
+    },
+}
+
+/// Complete capability-based I/O, clock, and code-loading realm for a sandboxed [`CoreVm`] isolate.
+#[derive(Clone, Debug, Default)]
+pub struct VirtualIoRealm {
+    /// Filesystem capability policy (`DenyAll` default).
+    pub vfs: VfsProvider,
+    /// Socket / network capability policy (`DenyAll` default).
+    pub net: SocketProvider,
+    /// Port / subprocess capability policy (`DenySubprocess` default).
+    pub ports: PortCapability,
+    /// Clock quantization and CSPRNG / simulation policy (`CoarsenedClock(100 µs)` default).
+    pub clock_entropy: ClockEntropyProvider,
+    /// Dynamic `.beam` loading policy (`FrozenBootOnly` default; dynamic NIFs always denied).
+    pub code_load: CodeLoadPolicy,
+}
+
+/// Full configuration for [`CoreVm::new_sandboxed_isolate`] and [`CoreVm::isolate_from_snapshot`].
+#[derive(Clone)]
+pub struct IsolateConfig {
+    /// Unique tenant/isolate ID.
+    pub id: IsolateId,
+    /// Maximum private delta atoms (`N_frozen..N_frozen + max_delta_atoms`) before `BifErr::SystemLimit`.
+    pub max_delta_atoms: usize,
+    /// Per-isolate byte and object-count ceilings.
+    pub memory_quota: IsolateMemoryQuota,
+    /// Per-turn and per-window reduction fuel budget.
+    pub fuel: IsolateFuelBudget,
+    /// Default-deny capability realm.
+    pub io_realm: VirtualIoRealm,
+    /// Optional structured CBOR / host [`AuditSink`].
+    pub audit_sink: Option<Arc<dyn AuditSink>>,
+}
+
+impl Default for IsolateConfig {
+    fn default() -> Self {
+        Self {
+            id: IsolateId(1),
+            max_delta_atoms: 4_096,
+            memory_quota: IsolateMemoryQuota::default(),
+            fuel: IsolateFuelBudget::default(),
+            io_realm: VirtualIoRealm::default(),
+            audit_sink: None,
+        }
+    }
+}
+
+impl core::fmt::Debug for IsolateConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IsolateConfig")
+            .field("id", &self.id)
+            .field("max_delta_atoms", &self.max_delta_atoms)
+            .field("memory_quota", &self.memory_quota)
+            .field("fuel", &self.fuel)
+            .field("io_realm", &self.io_realm)
+            .field("has_audit_sink", &self.audit_sink.is_some())
+            .finish()
+    }
+}
+
+// ============================================================================
+// Internal Active Isolate State Bound onto `CoreVm`
+// ============================================================================
+
+pub(crate) struct ActiveIsolateState {
+    pub(crate) config: IsolateConfig,
+    pub(crate) quota_account: Arc<IsolateQuotaAccount>,
+    pub(crate) clock_realm: Arc<ClockEntropyRealm>,
+    audit_seq: AtomicU64,
+    pending_call_pid: Mutex<Option<RawWord>>,
+}
+
+impl ActiveIsolateState {
+    fn emit_audit(&self, event: AuditEvent) {
+        if let Some(ref sink) = self.config.audit_sink {
+            let seq = self.audit_seq.fetch_add(1, Ordering::Relaxed);
+            sink.record(AuditRecord {
+                isolate_id: self.config.id.0,
+                seq,
+                event,
+            });
+        }
+    }
+
+    pub(crate) fn enter_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        with_isolate_quota(Some(&self.quota_account), || {
+            with_clock_entropy_realm(Some(&self.clock_realm), f)
+        })
+    }
+
+    pub(crate) fn apply_realm_policies(self: &Arc<Self>, vm: &mut CoreVm) {
+        let this = Arc::clone(self);
+
+        // 1. VFS policy
+        let vfs_audit = {
+            let st = Arc::clone(&this);
+            Some(Arc::new(move |op: &str, path: &Path| {
+                st.emit_audit(AuditEvent::VfsDenied {
+                    op: op.to_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                });
+            }) as dreamvm_bif_file::core_file::VfsAuditCallback)
+        };
+        let vfs_policy = match &self.config.io_realm.vfs {
+            VfsProvider::DenyAll => CoreVfsPolicy::DenyAll { audit: vfs_audit },
+            VfsProvider::ReadOnlyBundle => CoreVfsPolicy::ReadOnlyBundle { audit: vfs_audit },
+            VfsProvider::BoundedMemFs {
+                fs,
+                allow_bundle_reads,
+            } => CoreVfsPolicy::BoundedMemFs {
+                fs: Arc::clone(fs),
+                allow_bundle_reads: *allow_bundle_reads,
+                audit: vfs_audit,
+            },
+            VfsProvider::PreopenDir { root, read_only } => {
+                let canonical_root =
+                    std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                CoreVfsPolicy::PreopenDir {
+                    canonical_root,
+                    read_only: *read_only,
+                    audit: vfs_audit,
+                }
+            }
+        };
+        vm.file_registry().set_vfs_policy(vfs_policy);
+
+        // 2. Socket / Net policy
+        let net_audit = {
+            let st = Arc::clone(&this);
+            Some(Arc::new(move |op: &str, target: &str| {
+                st.emit_audit(AuditEvent::NetEgressDenied {
+                    op: op.to_owned(),
+                    target: target.to_owned(),
+                });
+            }) as dreamvm_bif_inet::core_inet::NetAuditCallback)
+        };
+        let net_policy = match &self.config.io_realm.net {
+            SocketProvider::DenyAll | SocketProvider::VirtualPipes { .. } => {
+                CoreNetPolicy::DenyAll { audit: net_audit }
+            }
+            SocketProvider::EgressAllowlist {
+                cidrs,
+                allow_ports,
+                allow_loopback_bind,
+                max_connects,
+            } => CoreNetPolicy::EgressAllowlist {
+                cidrs: Arc::from(cidrs.as_slice()),
+                allow_ports: Arc::from(allow_ports.as_slice()),
+                allow_loopback_bind: *allow_loopback_bind,
+                max_connects: *max_connects,
+                connect_count: Arc::new(AtomicU64::new(0)),
+                audit: net_audit,
+            },
+        };
+        vm.socket_registry().set_net_policy(net_policy);
+
+        // 3. Port / Subprocess policy
+        let port_audit = {
+            let st = Arc::clone(&this);
+            Some(Arc::new(move |kind: &str, target: &str| {
+                st.emit_audit(AuditEvent::PortDenied {
+                    kind: kind.to_owned(),
+                    target: target.to_owned(),
+                });
+            }) as dreamvm_port::core_port_host::PortAuditCallback)
+        };
+        let virtual_ports = match &self.config.io_realm.ports {
+            PortCapability::DenySubprocess => None,
+            PortCapability::VirtualRustPorts { registry } => {
+                let reg = Arc::clone(registry);
+                Some(Arc::new(move |cmd: &str| reg.instantiate(cmd))
+                    as dreamvm_port::core_port_host::VirtualPortFactory)
+            }
+        };
+        vm.port_host().set_port_policy(CorePortPolicy::Sandboxed {
+            allow_ram_file: true,
+            virtual_ports,
+            audit: port_audit,
+        });
+
+        // 4. Dynamic Code Load & Dynamic NIF Denial Policy
+        let cs = vm.code_server();
+        let boot_atoms: std::collections::HashSet<u32> =
+            cs.loaded_module_atoms().into_iter().collect();
+        let nif_st = Arc::clone(&this);
+        cs.set_deny_dynamic_nifs(
+            true,
+            Some(Arc::new(move |_mod_name: &str, path: &str| {
+                nif_st.emit_audit(AuditEvent::NifLoadRejected {
+                    path: path.to_owned(),
+                });
+            })),
+        );
+        let code_policy = self.config.io_realm.code_load.clone();
+        let atoms_for_code = Arc::clone(vm.atoms());
+        let code_st = Arc::clone(&this);
+        cs.set_code_load_policy(Some(Arc::new(
+            move |mod_name: &str, bytes: &[u8], _already_loaded: bool| {
+                if let Some(ma) = atoms_for_code.lookup(mod_name)
+                    && boot_atoms.contains(&ma)
+                {
+                    code_st.emit_audit(AuditEvent::CodeLoadRejected {
+                        module: mod_name.to_owned(),
+                        reason: "boot_module_shadow".to_owned(),
+                    });
+                    return Err("boot_module_shadow");
+                }
+                match &code_policy {
+                    CodeLoadPolicy::FrozenBootOnly => {
+                        code_st.emit_audit(AuditEvent::CodeLoadRejected {
+                            module: mod_name.to_owned(),
+                            reason: "frozen_boot_only".to_owned(),
+                        });
+                        Err("frozen_boot_only")
+                    }
+                    CodeLoadPolicy::Ed25519Signed { verifier } => {
+                        if verifier.verify(mod_name, bytes) {
+                            Ok(())
+                        } else {
+                            code_st.emit_audit(AuditEvent::CodeLoadRejected {
+                                module: mod_name.to_owned(),
+                                reason: "invalid_ed25519_signature".to_owned(),
+                            });
+                            Err("bad_signature")
+                        }
+                    }
+                }
+            },
+        )));
+    }
+}
+
+pub(crate) fn build_isolate_atoms_and_state(
+    frozen_base: Arc<FrozenAtomBase>,
+    config: IsolateConfig,
+) -> (Arc<AtomTable>, Option<Arc<ActiveIsolateState>>) {
+    let quota_account = IsolateQuotaAccount::new(config.memory_quota);
+    let clock_realm = Arc::new(match config.io_realm.clock_entropy {
+        ClockEntropyProvider::HostDefault => {
+            ClockEntropyRealm::new(ClockRealmMode::Host, EntropyRealmMode::HostOsRng)
+        }
+        ClockEntropyProvider::CoarsenedClock { resolution_ns } => ClockEntropyRealm::new(
+            ClockRealmMode::Coarsened {
+                quantum_ns: resolution_ns.max(1_000) as i64,
+            },
+            EntropyRealmMode::HostOsRng,
+        ),
+        ClockEntropyProvider::DeterministicSim {
+            initial_ns,
+            step_ns,
+            entropy_seed,
+        } => ClockEntropyRealm::new(
+            ClockRealmMode::DeterministicSim {
+                current_ns: Arc::new(std::sync::atomic::AtomicI64::new(initial_ns as i64)),
+                epoch_offset_ns: 1_700_000_000_000_000_000,
+                step_ns: step_ns as i64,
+            },
+            EntropyRealmMode::DeterministicSim(Arc::new(AtomicU64::new(
+                entropy_seed ^ 0x9E37_79B9_7F4A_7C15,
+            ))),
+        ),
+    });
+    let state = Arc::new(ActiveIsolateState {
+        config: config.clone(),
+        quota_account: Arc::clone(&quota_account),
+        clock_realm,
+        audit_seq: AtomicU64::new(1),
+        pending_call_pid: Mutex::new(None),
+    });
+
+    // Install quota audit hook forwarding to `ActiveIsolateState::emit_audit`.
+    {
+        let st = Arc::clone(&state);
+        quota_account.set_audit_hook(Some(Arc::new(move |ev| match ev {
+            IsolateQuotaAuditEvent::MemorySoftWatermark {
+                used_bytes,
+                max_total_bytes,
+            } => st.emit_audit(AuditEvent::MemorySoftWatermark {
+                used_bytes,
+                max_total_bytes,
+            }),
+            IsolateQuotaAuditEvent::MemoryHardRefusal {
+                kind,
+                requested,
+                current,
+                limit,
+            } => st.emit_audit(AuditEvent::MemoryHardRefusal {
+                category: kind.as_str().to_owned(),
+                requested,
+                current,
+                limit,
+            }),
+            IsolateQuotaAuditEvent::MailboxOverflow {
+                target_pid_raw,
+                unread_len,
+                limit,
+            } => st.emit_audit(AuditEvent::MailboxOverflow {
+                target_pid_raw,
+                unread_len,
+                limit,
+            }),
+        })));
+    }
+
+    let charge_acct = Arc::clone(&quota_account);
+    let exhaust_st = Arc::clone(&state);
+    let max_delta = config.max_delta_atoms.min(u32::MAX as usize) as u32;
+    let policy = IsolateAtomDeltaPolicy {
+        max_delta_atoms: max_delta,
+        charge_bytes: Some(Arc::new(move |bytes| charge_acct.try_charge_atom_bytes(bytes))),
+        on_exhausted: Some(Arc::new(move |cap_u32, _rejected_name| {
+            exhaust_st.emit_audit(AuditEvent::AtomDeltaExhausted {
+                delta_len: cap_u32 as usize,
+                max_delta_atoms: cap_u32 as usize,
+            });
+        })),
+    };
+    let atoms = Arc::new(AtomTable::with_split_isolate(frozen_base, policy));
+    (atoms, Some(state))
+}
+
+// ============================================================================
+// `CoreVm` Sandboxed Isolate Constructors, Fuel Stepper, & Redacted Crashdumps
+// ============================================================================
+
+impl CoreVm {
+    /// Creates a fresh sandboxed [`CoreVm`] isolate from `config` (sealing bootstrap atoms into
+    /// a `FrozenAtomBase` and enforcing `SplitAtomTable`, `IsolateMemoryQuota`, and `VirtualIoRealm`).
+    ///
+    /// # Errors
+    /// Returns [`CoreVmError`] if boot support module loading fails.
+    pub fn new_sandboxed_isolate(config: IsolateConfig) -> Result<Self, CoreVmError> {
+        let _ = crate::core_vm::retain_core_bif_registrations();
+        let boot_atoms = AtomTable::with_limit(AtomLimit::DEFAULT);
+        let frozen_base = boot_atoms
+            .seal_to_frozen_base()
+            .map_err(|e| CoreVmError::BeamLoad {
+                label: "frozen_atoms".to_owned(),
+                detail: e.to_string(),
+            })?;
+        let seed = match config.io_realm.clock_entropy {
+            ClockEntropyProvider::DeterministicSim { entropy_seed, .. } => entropy_seed,
+            _ => fresh_os_csprng_u64(),
+        };
+        let proc_limit = dreamvm_core_actor::ProcessLimit::from_request(
+            config.memory_quota.max_processes.clamp(1_024, 1_048_576) as u64,
+        )
+        .unwrap_or(dreamvm_core_actor::ProcessLimit::DEFAULT);
+        let vm_cfg = CoreVmConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            seed,
+            process_limit: proc_limit,
+            ..CoreVmConfig::default()
+        };
+        let (atoms, isolate_state) = build_isolate_atoms_and_state(frozen_base, config);
+        let st = isolate_state.expect("isolate state created");
+        let mut vm = st.enter_scope(|| Self::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st))));
+        st.enter_scope(|| vm.preload_boot_support_modules())?;
+        // Re-apply realm policies so preloaded support modules are recorded as non-shadowable boot modules!
+        st.apply_realm_policies(&mut vm);
+        Ok(vm)
+    }
+
+    /// Instantiates a lightweight sandboxed [`CoreVm`] isolate sharing `image`'s `.rodata`
+    /// `FrozenAtomBase`, `BytecodeStream`, `LiteralPool`, and `OldSpace` slices zero-copy,
+    /// while giving this isolate private mutable `ExportIC`/`MapKeyIC`/`BifIC` side-tables,
+    /// a private `SplitAtomTable` delta, `IsolateMemoryQuota`, and default-deny `VirtualIoRealm`.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotDecodeError`] if snapshot validation or rehydration fails.
+    pub fn isolate_from_snapshot(
+        image: &PrevalidatedBootImage,
+        config: IsolateConfig,
+    ) -> Result<Self, SnapshotDecodeError> {
+        let seed = match config.io_realm.clock_entropy {
+            ClockEntropyProvider::DeterministicSim { entropy_seed, .. } => entropy_seed,
+            _ => fresh_os_csprng_u64(),
+        };
+        let proc_limit = dreamvm_core_actor::ProcessLimit::from_request(
+            config.memory_quota.max_processes.clamp(1_024, 1_048_576) as u64,
+        )
+        .unwrap_or(dreamvm_core_actor::ProcessLimit::DEFAULT);
+        let vm_cfg = CoreVmConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            seed,
+            process_limit: proc_limit,
+            ..CoreVmConfig::default()
+        };
+        Self::restore_from_snapshot_inner(image, vm_cfg, Some(config))
+    }
+
+    /// Returns the isolate's live and peak memory accounting snapshot when running as a `SandboxedIsolate`.
+    #[must_use]
+    pub fn isolate_quota_snapshot(&self) -> Option<IsolateMemorySnapshot> {
+        self.isolate_state().map(|st| st.quota_account.snapshot())
+    }
+
+    /// Returns the isolate's [`IsolateId`] if this VM is a `SandboxedIsolate`.
+    #[must_use]
+    pub fn isolate_id(&self) -> Option<IsolateId> {
+        self.isolate_state().map(|st| st.config.id)
+    }
+
+    /// Spawns `module:function(args...)` and runs up to `max_reds` reductions, preempting cleanly
+    /// with [`IsolateOutcome::FuelExhausted`] if `max_reds` is exhausted before completion.
+    ///
+    /// When [`IsolateOutcome::FuelExhausted`] is returned, call [`Self::resume_with_fuel`] to grant
+    /// additional reduction tranches until [`IsolateOutcome::Completed`] or [`IsolateOutcome::Terminated`].
+    ///
+    /// # Errors
+    /// Returns [`CoreVmError`] if cluster execution fails.
+    pub fn call_with_fuel(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[EtfTerm],
+        max_reds: u64,
+    ) -> Result<IsolateOutcome, CoreVmError> {
+        let pid = if let Some(st) = self.isolate_state().cloned() {
+            let p = st.enter_scope(|| self.spawn_background_beam_mfa(module, function, args));
+            *st.pending_call_pid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
+            p
+        } else {
+            self.spawn_background_beam_mfa(module, function, args)
+        };
+        if let Some(sim) = self.sim_cluster_mut() {
+            sim.clear_halt_status();
+            sim.set_target_actor(Some(pid));
+        }
+        self.step_fuel_internal(max_reds, Some(pid))
+    }
+
+    /// Resumes a previously preempted [`Self::call_with_fuel`] invocation (or steps runnable
+    /// background processes) for up to `max_reds` additional reductions.
+    ///
+    /// # Errors
+    /// Returns [`CoreVmError`] if cluster execution fails.
+    pub fn resume_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, CoreVmError> {
+        let target_pid = self.isolate_state().and_then(|st| {
+            *st.pending_call_pid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(sim) = self.sim_cluster_mut() {
+            sim.set_target_actor(target_pid);
+        }
+        self.step_fuel_internal(max_reds, target_pid)
+    }
+
+    /// Steps all runnable processes in this VM/isolate for up to `max_reds` reductions.
+    ///
+    /// # Errors
+    /// Returns [`CoreVmError`] if cluster execution fails.
+    pub fn run_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, CoreVmError> {
+        let target_pid = self.isolate_state().and_then(|st| {
+            *st.pending_call_pid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(sim) = self.sim_cluster_mut() {
+            sim.set_target_actor(target_pid);
+        }
+        self.step_fuel_internal(max_reds, target_pid)
+    }
+
+    fn step_fuel_internal(
+        &mut self,
+        max_reds: u64,
+        target_pid: Option<RawWord>,
+    ) -> Result<IsolateOutcome, CoreVmError> {
+        let step = self.drive_cluster_with_fuel(max_reds)?;
+        let clear_pending = || {
+            if let Some(st) = self.isolate_state() {
+                *st.pending_call_pid
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        };
+        match step {
+            ClusterFuelStep::QuotaTerminated { .. } => {
+                clear_pending();
+                if let Some(sim) = self.sim_cluster_mut() {
+                    sim.set_target_actor(None);
+                }
+                let kind = self
+                    .isolate_state()
+                    .and_then(|st| st.quota_account.last_refusal_kind());
+                Ok(IsolateOutcome::Terminated(
+                    IsolateExitReason::MemoryQuotaExceeded(kind),
+                ))
+            }
+            ClusterFuelStep::Halted { status, .. } => {
+                clear_pending();
+                if let Some(sim) = self.sim_cluster_mut() {
+                    sim.set_target_actor(None);
+                }
+                Ok(IsolateOutcome::Terminated(IsolateExitReason::Halted(
+                    status,
+                )))
+            }
+            ClusterFuelStep::TargetCompleted { .. } => {
+                clear_pending();
+                if let Some(sim) = self.sim_cluster_mut() {
+                    sim.set_target_actor(None);
+                }
+                let pid = target_pid.unwrap_or(RawWord::NIL);
+                Ok(IsolateOutcome::Completed(
+                    self.project_completed_actor_pub(pid),
+                ))
+            }
+            ClusterFuelStep::FuelExhausted { consumed_reds } => {
+                Ok(IsolateOutcome::FuelExhausted { consumed_reds })
+            }
+            ClusterFuelStep::Quiescent { consumed_reds } => {
+                if let Some(pid) = target_pid
+                    && self
+                        .sim_cluster_ref()
+                        .is_some_and(|s| s.completed_record(pid).is_some())
+                {
+                    clear_pending();
+                    if let Some(sim) = self.sim_cluster_mut() {
+                        sim.set_target_actor(None);
+                    }
+                    return Ok(IsolateOutcome::Completed(
+                        self.project_completed_actor_pub(pid),
+                    ));
+                }
+                Ok(IsolateOutcome::Idle { consumed_reds })
+            }
+        }
+    }
+
+    /// Captures a forensic [`CrashDump`] strictly partitioned to this VM/isolate's own processes,
+    /// atoms (`FrozenAtomBase` + private `delta_atoms`), modules, and ETS tables, redacting
+    /// stack, dictionary, and mailbox dumps to `"<redacted>"` for any process with
+    /// `process_flag(sensitive, true)` (`ISO-1`).
+    #[must_use]
+    pub fn capture_crashdump(&self, slogan: &str) -> CrashDump {
+        let mut dump = CrashDump::new(slogan, "1970-01-01T00:00:00Z", "DREAM 0.1.0-dev [64-bit]");
+        let atoms = self.atoms();
+        dump.atom_count = Some(atoms.len() as u64);
+        let mut all_atom_names = Vec::with_capacity(atoms.len());
+        for idx in 1..=atoms.len() {
+            if let Some(s) = atoms.resolve(idx as u32) {
+                all_atom_names.push(s);
+            }
+        }
+        dump.atoms = all_atom_names;
+
+        let cs = self.code_server();
+        for mod_atom in cs.loaded_module_atoms() {
+            if let Some(name) = atoms.resolve(mod_atom) {
+                let sz = cs
+                    .active_id_of(mod_atom)
+                    .and_then(|id| cs.get_by_id(id))
+                    .map(|m| (m.insns.len() * 8) as u64);
+                dump.modules.push(ModuleInfo {
+                    name,
+                    current_size_bytes: sz,
+                    old_size_bytes: None,
+                });
+            }
+        }
+
+        let (_, ets_snaps) = self.ets_registry().export_boot_snapshot();
+        for t in &ets_snaps {
+            let owner = if let Some((_, _, slot_idx)) = t.owner_pid.as_pid() {
+                format!("<0.{slot_idx}.0>")
+            } else {
+                "<0.0.0>".to_owned()
+            };
+            let name = atoms
+                .resolve(t.name_atom)
+                .unwrap_or_else(|| format!("ets_{}", t.id_num));
+            let table_type = match t.table_type {
+                dreamvm_ets::core_rehost::TableType::Set => "set",
+                dreamvm_ets::core_rehost::TableType::OrderedSet => "ordered_set",
+                dreamvm_ets::core_rehost::TableType::Bag => "bag",
+                dreamvm_ets::core_rehost::TableType::DuplicateBag => "duplicate_bag",
+            }
+            .to_owned();
+            dump.ets_tables.push(EtsTableInfo {
+                owner,
+                name,
+                table_type,
+                object_count: Some(t.rows.len() as u64),
+                words: None,
+            });
+        }
+
+        let reg_map: HashMap<u64, String> = self
+            .dir()
+            .export_registered_names()
+            .into_iter()
+            .filter_map(|(a, p)| atoms.resolve(a).map(|s| (p.0, s)))
+            .collect();
+
+        let mut isolate_procs = Vec::new();
+        if let Some(sim) = self.sim_cluster_ref() {
+            for shard in &sim.shards {
+                dump.schedulers.push(SchedulerInfo {
+                    id: u32::from(shard.sched_id) + 1,
+                    current_process: None,
+                    run_queue_len: Some(shard.run_queue.len() as u64),
+                });
+                let mut active = shard.active_slot_indices.clone();
+                active.sort_unstable();
+                for slot_idx in active {
+                    let Some(Some(actor)) = shard.slots.get(slot_idx as usize) else {
+                        continue;
+                    };
+                    if matches!(
+                        actor.hot.status,
+                        ActorStatus::Completed | ActorStatus::Faulted
+                    ) {
+                        continue;
+                    }
+                    let pid_str = format!("<0.{slot_idx}.0>");
+                    let state = match actor.hot.status {
+                        ActorStatus::Runnable => "Scheduled",
+                        ActorStatus::WaitingRecv | ActorStatus::WaitingTimer => "Waiting",
+                        ActorStatus::Suspended => "Suspended",
+                        ActorStatus::Completed | ActorStatus::Faulted => "Exiting",
+                    }
+                    .to_owned();
+                    let spawned_as = self
+                        .dir()
+                        .slot_for_pid(actor.hot.pid)
+                        .and_then(|s| s.initial_call())
+                        .and_then(|(m, f, a)| {
+                            Some(format!("{}:{}/{a}", atoms.resolve(m)?, atoms.resolve(f)?))
+                        });
+                    let current_function = match &actor.exec.home {
+                        ExecutionHome::Beam(beam) => {
+                            let m = cs.get_by_id(beam.active_mod_id).unwrap_or(&beam.module);
+                            m.function_containing_pc(actor.hot.pc).and_then(|fn_e| {
+                                Some(format!(
+                                    "{}:{}/{}",
+                                    atoms.resolve(m.name_atom)?,
+                                    atoms.resolve(fn_e.fun_atom)?,
+                                    fn_e.arity
+                                ))
+                            })
+                        }
+                        _ => None,
+                    };
+                    let stack_words = match &actor.exec.home {
+                        ExecutionHome::Beam(beam) => beam.saved_words.len(),
+                        _ => 0,
+                    };
+                    let heap_words =
+                        actor.exec.heap.young_top + actor.exec.heap.old_top + stack_words;
+                    let mq_len = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u64;
+                    dump.processes.push(ProcessInfo {
+                        pid: pid_str.clone(),
+                        registered_name: reg_map.get(&actor.hot.pid.0).cloned(),
+                        state,
+                        spawned_as,
+                        current_function: current_function.clone(),
+                        reductions: Some(actor.hot.total_reds),
+                        stack_heap_words: Some(heap_words as u64),
+                        message_queue_len: Some(mq_len),
+                    });
+
+                    let is_sensitive = actor
+                        .exec
+                        .cold_suspended
+                        .as_ref()
+                        .is_some_and(|c| c.sensitive);
+                    if is_sensitive {
+                        isolate_procs.push(IsolateProcessForensics {
+                            pid: pid_str,
+                            sensitive_redacted: true,
+                            stack_dump: "<<\"<redacted>\">>".to_owned(),
+                            dictionary_dump: "<<\"<redacted>\">>".to_owned(),
+                            messages_dump: "<<\"<redacted>\">>".to_owned(),
+                        });
+                    } else {
+                        let stack_dump = current_function.unwrap_or_else(|| "[]".to_owned());
+                        let dict_entries: Vec<String> = actor
+                            .exec
+                            .heap
+                            .process_dict_slice()
+                            .iter()
+                            .map(|&(k, v)| {
+                                let ks = actor
+                                    .exec
+                                    .heap
+                                    .with_turn_read(k, |r, _| {
+                                        format!(
+                                            "{:?}",
+                                            crate::core_vm::raw_word_to_etf_with_code(
+                                                r,
+                                                atoms,
+                                                Some(&cs),
+                                                k
+                                            )
+                                        )
+                                    })
+                                    .unwrap_or_else(|| format!("{:#x}", k.0));
+                                let vs = actor
+                                    .exec
+                                    .heap
+                                    .with_turn_read(v, |r, _| {
+                                        format!(
+                                            "{:?}",
+                                            crate::core_vm::raw_word_to_etf_with_code(
+                                                r,
+                                                atoms,
+                                                Some(&cs),
+                                                v
+                                            )
+                                        )
+                                    })
+                                    .unwrap_or_else(|| format!("{:#x}", v.0));
+                                format!("{ks}=>{vs}")
+                            })
+                            .collect();
+                        let msg_entries: Vec<String> = actor
+                            .exec
+                            .mailbox
+                            .entries
+                            .iter()
+                            .skip(actor.hot.msg_head as usize)
+                            .filter(|&&w| w != RawWord(dreamvm_core_word::ERR_SENTINEL_TAG))
+                            .map(|&w| {
+                                actor
+                                    .exec
+                                    .heap
+                                    .with_turn_read(w, |r, _| {
+                                        format!(
+                                            "{:?}",
+                                            crate::core_vm::raw_word_to_etf_with_code(
+                                                r,
+                                                atoms,
+                                                Some(&cs),
+                                                w
+                                            )
+                                        )
+                                    })
+                                    .unwrap_or_else(|| format!("{:#x}", w.0))
+                            })
+                            .collect();
+                        isolate_procs.push(IsolateProcessForensics {
+                            pid: pid_str,
+                            sensitive_redacted: false,
+                            stack_dump,
+                            dictionary_dump: format!("[{}]", dict_entries.join(", ")),
+                            messages_dump: format!("[{}]", msg_entries.join(", ")),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(snap) = self.isolate_quota_snapshot() {
+            dump.memory = Some(MemoryStats {
+                total: Some(snap.total_bytes() as u64),
+                processes: Some(snap.processes_bytes as u64),
+                processes_used: Some(snap.processes_bytes as u64),
+                system: None,
+                atom: Some(snap.atom_bytes as u64),
+                atom_used: Some(snap.atom_bytes as u64),
+                binary: Some(snap.binary_bytes as u64),
+                code: Some(snap.code_bytes as u64),
+                ets: Some(snap.ets_bytes as u64),
+            });
+        }
+
+        let delta_atoms: Vec<String> = atoms
+            .delta_atoms()
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        dump.isolate_forensics = Some(IsolateForensicsSection {
+            isolate_id: self.isolate_id().map(|i| i.0),
+            frozen_atom_count: atoms.frozen_len(),
+            delta_atoms,
+            processes: isolate_procs,
+        });
+        dump
+    }
+}
+
+// ============================================================================
+// Explicit Cross-Isolate `IsolateBridge` (`CapabilityChannel`)
+// ============================================================================
+
+/// Errors returned by [`IsolateEndpoint::send`] and [`IsolateEndpoint::deliver_next_into`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum IsolateBridgeError {
+    /// Serialized ETF payload exceeded `max_message_bytes`.
+    #[error("cross-isolate message ({actual_bytes} B) exceeds max_message_bytes ({max_bytes} B)")]
+    MessageTooLarge {
+        /// Encoded payload size.
+        actual_bytes: usize,
+        /// Configured channel limit.
+        max_bytes: usize,
+    },
+    /// Peer endpoint was closed.
+    #[error("isolate bridge channel is closed")]
+    Closed,
+    /// Target registered name or PID is not alive in the receiving isolate.
+    #[error("target process or registered name `{0}` is not alive in destination isolate")]
+    NoTarget(String),
+    /// Receiver isolate atom or memory quota rejected materialization of the message.
+    #[error("destination isolate quota rejected message materialization")]
+    QuotaRejected,
+}
+
+struct BridgeQueue {
+    max_message_bytes: usize,
+    messages: Mutex<VecDeque<(IsolateId, Vec<u8>)>>,
+    closed: AtomicBool,
+    audit: Option<Arc<dyn AuditSink>>,
+    audit_seq: Arc<AtomicU64>,
+}
+
+/// Explicit capability-granted cross-isolate channel endpoint alias.
+pub type CapabilityChannel = IsolateEndpoint;
+
+/// One directional/bidirectional endpoint of an explicit [`IsolateBridge`] capability channel.
+///
+/// Messages cross between isolates strictly by value via canonical ETF encoding (`erly_etf`),
+/// ensuring that private delta atoms (`>= N_frozen`) are transmitted by their UTF-8 string names
+/// and interned fresh against the destination isolate's own `SplitAtomTable` and quota (`0` raw
+/// atom ID aliasing, `0` shared heap pointers, `0` forged PIDs/ColdHandles).
+#[derive(Clone)]
+pub struct IsolateEndpoint {
+    owner_id: IsolateId,
+    peer_id: IsolateId,
+    tx: Arc<BridgeQueue>,
+    rx: Arc<BridgeQueue>,
+}
+
+impl core::fmt::Debug for IsolateEndpoint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IsolateEndpoint")
+            .field("owner_id", &self.owner_id)
+            .field("peer_id", &self.peer_id)
+            .finish()
+    }
+}
+
+/// Factory for explicit host-mediated point-to-point channels between two sandboxed isolates (`ISO-1`).
+pub struct IsolateBridge;
+
+impl IsolateBridge {
+    /// Creates a connected bidirectional pair `(endpoint_a, endpoint_b)` bounded by `max_message_bytes`.
+    #[must_use]
+    pub fn pair(
+        isolate_a: IsolateId,
+        isolate_b: IsolateId,
+        max_message_bytes: usize,
+        audit: Option<Arc<dyn AuditSink>>,
+    ) -> (IsolateEndpoint, IsolateEndpoint) {
+        let seq = Arc::new(AtomicU64::new(1));
+        let q_a_to_b = Arc::new(BridgeQueue {
+            max_message_bytes,
+            messages: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            audit: audit.clone(),
+            audit_seq: Arc::clone(&seq),
+        });
+        let q_b_to_a = Arc::new(BridgeQueue {
+            max_message_bytes,
+            messages: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            audit,
+            audit_seq: seq,
+        });
+        (
+            IsolateEndpoint {
+                owner_id: isolate_a,
+                peer_id: isolate_b,
+                tx: Arc::clone(&q_a_to_b),
+                rx: Arc::clone(&q_b_to_a),
+            },
+            IsolateEndpoint {
+                owner_id: isolate_b,
+                peer_id: isolate_a,
+                tx: q_b_to_a,
+                rx: q_a_to_b,
+            },
+        )
+    }
+}
+
+impl IsolateEndpoint {
+    /// Serializes `term` to ETF bytes (resolving all atoms to UTF-8 strings and rejecting
+    /// opaque PIDs/ports/refs if forged) and enqueues it for `peer_id` if `<= max_message_bytes`.
+    ///
+    /// # Errors
+    /// Returns [`IsolateBridgeError`] if `closed` or `encoded.len() > max_message_bytes`.
+    pub fn send(&self, term: &EtfTerm) -> Result<usize, IsolateBridgeError> {
+        if self.tx.closed.load(Ordering::Acquire) {
+            return Err(IsolateBridgeError::Closed);
+        }
+        let sanitized = sanitize_cross_isolate_etf(term);
+        let encoded = erly_etf::encode_with_prefix(&sanitized);
+        let actual_bytes = encoded.len();
+        if actual_bytes > self.tx.max_message_bytes {
+            self.record_audit(self.owner_id, self.peer_id, actual_bytes, false);
+            return Err(IsolateBridgeError::MessageTooLarge {
+                actual_bytes,
+                max_bytes: self.tx.max_message_bytes,
+            });
+        }
+        self.tx
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((self.owner_id, encoded));
+        self.record_audit(self.owner_id, self.peer_id, actual_bytes, true);
+        Ok(actual_bytes)
+    }
+
+    /// Pops the next queued message on this endpoint, decodes it inside `dest_vm`'s `SplitAtomTable`
+    /// and `IsolateQuotaAccount` scope, and delivers it to `registered_target` inside `dest_vm`.
+    ///
+    /// # Errors
+    /// Returns [`IsolateBridgeError`] if no target is registered under `registered_target` or if
+    /// `dest_vm`'s atom/memory quota rejects materializing the message.
+    pub fn deliver_next_to_registered(
+        &self,
+        dest_vm: &mut CoreVm,
+        registered_target: &str,
+    ) -> Result<bool, IsolateBridgeError> {
+        let Some((_sender_iso, bytes)) = self
+            .rx
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+        else {
+            return Ok(false);
+        };
+        let decoded =
+            erly_etf::decode_with_prefix(&bytes).map_err(|_| IsolateBridgeError::Closed)?;
+        let Some(name_atom) = dest_vm.atoms().lookup(registered_target) else {
+            return Err(IsolateBridgeError::NoTarget(registered_target.to_owned()));
+        };
+        let Some(target_pid) = dest_vm.dir().whereis_name(name_atom) else {
+            return Err(IsolateBridgeError::NoTarget(registered_target.to_owned()));
+        };
+
+        // Check that all atoms in `decoded` can be interned within `dest_vm`'s `SplitAtomTable` delta cap!
+        let atoms = Arc::clone(dest_vm.atoms());
+        let lits = dest_vm.code_server().global_literals();
+        let det_res = if let Some(st) = dest_vm.isolate_state().cloned() {
+            st.enter_scope(|| try_etf_to_detached_checked(&atoms, &lits, &decoded))
+        } else {
+            try_etf_to_detached_checked(&atoms, &lits, &decoded)
+        };
+        let Some(payload) = det_res else {
+            return Err(IsolateBridgeError::QuotaRejected);
+        };
+        let sent = dest_vm.dir().send_signal(
+            target_pid,
+            SignalEnvelope::Message {
+                from: RawWord::nil(),
+                payload,
+            },
+        );
+        if !sent {
+            return Err(IsolateBridgeError::NoTarget(registered_target.to_owned()));
+        }
+        Ok(true)
+    }
+
+    /// Closes this bridge channel.
+    pub fn close(&self) {
+        self.tx.closed.store(true, Ordering::Release);
+        self.rx.closed.store(true, Ordering::Release);
+    }
+
+    fn record_audit(&self, from: IsolateId, to: IsolateId, encoded_bytes: usize, accepted: bool) {
+        if let Some(ref sink) = self.tx.audit {
+            let seq = self.tx.audit_seq.fetch_add(1, Ordering::Relaxed);
+            sink.record(AuditRecord {
+                isolate_id: from.0,
+                seq,
+                event: AuditEvent::BridgeTransfer {
+                    from_isolate: from.0,
+                    to_isolate: to.0,
+                    encoded_bytes,
+                    accepted,
+                },
+            });
+        }
+    }
+}
+
+fn sanitize_cross_isolate_etf(term: &EtfTerm) -> EtfTerm {
+    match term {
+        EtfTerm::Pid(_) | EtfTerm::Port(_) | EtfTerm::Reference(_) => {
+            EtfTerm::Atom(Atom::known("undefined"))
+        }
+        EtfTerm::Tuple(elems) => {
+            EtfTerm::Tuple(elems.iter().map(sanitize_cross_isolate_etf).collect())
+        }
+        EtfTerm::List { elements, tail } => EtfTerm::List {
+            elements: elements.iter().map(sanitize_cross_isolate_etf).collect(),
+            tail: Box::new(sanitize_cross_isolate_etf(tail)),
+        },
+        EtfTerm::Map(pairs) => EtfTerm::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| (sanitize_cross_isolate_etf(k), sanitize_cross_isolate_etf(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn check_atoms_internable(atoms: &AtomTable, term: &EtfTerm) -> bool {
+    match term {
+        EtfTerm::Atom(a) => atoms.try_intern(a.as_str()).is_ok(),
+        EtfTerm::Tuple(elems) => elems.iter().all(|e| check_atoms_internable(atoms, e)),
+        EtfTerm::List { elements, tail } => {
+            elements.iter().all(|e| check_atoms_internable(atoms, e))
+                && check_atoms_internable(atoms, tail)
+        }
+        EtfTerm::Map(pairs) => pairs
+            .iter()
+            .all(|(k, v)| check_atoms_internable(atoms, k) && check_atoms_internable(atoms, v)),
+        _ => true,
+    }
+}
+
+fn try_etf_to_detached_checked(
+    atoms: &AtomTable,
+    lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    term: &EtfTerm,
+) -> Option<dreamvm_core_actor::DetachedTerm> {
+    if !check_atoms_internable(atoms, term) {
+        return None;
+    }
+    Some(crate::core_vm::etf_to_detached(atoms, lits, term))
+}
+
+// ============================================================================
+// Multi-Tenant Fair `IsolateSchedulerPool`
+// ============================================================================
+
+struct PoolSlot {
+    vm: CoreVm,
+    remaining_window_reds: u64,
+    terminated: Option<IsolateExitReason>,
+    last_outcome: Option<IsolateOutcome>,
+}
+
+/// Multi-tenant turn-slicing scheduler multiplexing `N` sandboxed [`CoreVm`] isolates
+/// fairly without allowing a runaway loop in one tenant to starve siblings (`ISO-1`).
+#[derive(Default)]
+pub struct IsolateSchedulerPool {
+    slots: Vec<PoolSlot>,
+    cursor: usize,
+}
+
+impl core::fmt::Debug for IsolateSchedulerPool {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IsolateSchedulerPool")
+            .field("isolate_count", &self.slots.len())
+            .finish()
+    }
+}
+
+impl IsolateSchedulerPool {
+    /// Creates an empty [`IsolateSchedulerPool`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a sandboxed [`CoreVm`] in the pool and returns its slot index.
+    pub fn add_isolate(&mut self, vm: CoreVm) -> usize {
+        let max_win = vm
+            .isolate_state()
+            .map_or(200_000, |st| st.config.fuel.max_reds_per_window);
+        let idx = self.slots.len();
+        self.slots.push(PoolSlot {
+            vm,
+            remaining_window_reds: max_win,
+            terminated: None,
+            last_outcome: None,
+        });
+        idx
+    }
+
+    /// Borrows isolate at `slot_idx`.
+    #[must_use]
+    pub fn get(&self, slot_idx: usize) -> Option<&CoreVm> {
+        self.slots.get(slot_idx).map(|s| &s.vm)
+    }
+
+    /// Mutably borrows isolate at `slot_idx`.
+    pub fn get_mut(&mut self, slot_idx: usize) -> Option<&mut CoreVm> {
+        self.slots.get_mut(slot_idx).map(|s| &mut s.vm)
+    }
+
+    /// Most recent [`IsolateOutcome`] recorded for `slot_idx`.
+    #[must_use]
+    pub fn last_outcome(&self, slot_idx: usize) -> Option<&IsolateOutcome> {
+        self.slots.get(slot_idx)?.last_outcome.as_ref()
+    }
+
+    /// Replenishes every non-terminated isolate's token-bucket window up to its configured `max_reds_per_window`.
+    pub fn replenish_window(&mut self) {
+        for slot in &mut self.slots {
+            if slot.terminated.is_none() {
+                slot.remaining_window_reds = slot
+                    .vm
+                    .isolate_state()
+                    .map_or(200_000, |st| st.config.fuel.max_reds_per_window);
+            }
+        }
+    }
+
+    /// Steps one round-robin pass across all active isolates in the pool (`1` slice per isolate),
+    /// returning the number of isolates that executed runnable work during this pass.
+    ///
+    /// # Errors
+    /// Returns [`CoreVmError`] if any isolate encounters an internal JIT/VM error.
+    pub fn step_round(&mut self) -> Result<usize, CoreVmError> {
+        let n = self.slots.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut active_count = 0usize;
+        for offset in 0..n {
+            let idx = (self.cursor + offset) % n;
+            let slot = &mut self.slots[idx];
+            if slot.terminated.is_some() || slot.remaining_window_reds == 0 {
+                continue;
+            }
+            let slice_reds = u64::from(
+                slot.vm
+                    .isolate_state()
+                    .map_or(4_000, |st| st.config.fuel.reds_per_slice),
+            )
+            .min(slot.remaining_window_reds);
+            let outcome = slot.vm.run_with_fuel(slice_reds)?;
+            match &outcome {
+                IsolateOutcome::Completed(_) => {
+                    active_count += 1;
+                }
+                IsolateOutcome::Idle { consumed_reds } => {
+                    slot.remaining_window_reds =
+                        slot.remaining_window_reds.saturating_sub(*consumed_reds);
+                    if *consumed_reds > 0 {
+                        active_count += 1;
+                    }
+                }
+                IsolateOutcome::FuelExhausted { consumed_reds } => {
+                    slot.remaining_window_reds =
+                        slot.remaining_window_reds.saturating_sub(*consumed_reds);
+                    active_count += 1;
+                }
+                IsolateOutcome::Terminated(reason) => {
+                    slot.terminated = Some(reason.clone());
+                }
+            }
+            slot.last_outcome = Some(outcome);
+        }
+        self.cursor = (self.cursor + 1) % n;
+        Ok(active_count)
+    }
+}

@@ -37,9 +37,15 @@
 
 /// Core virtual machine implementation and runtime subsystem wiring.
 pub mod core_vm;
+/// Multi-tenant sandboxed `CoreVm` isolates, quotas, fuel budgets, and `VirtualIoRealm`.
+pub mod isolate;
+/// Build-time `.rodata` heap and code snapshots (`PrevalidatedBootImage` & `CoreVm::from_snapshot`).
+pub mod snapshot;
 
 pub use core_vm::*;
 pub use dreamvm_core_code::CodePath;
+pub use isolate::*;
+pub use snapshot::*;
 
 /// Primary embeddable BEAM virtual machine type.
 pub type Vm = CoreVm;

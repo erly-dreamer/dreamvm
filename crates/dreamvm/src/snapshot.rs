@@ -1,0 +1,2627 @@
+#![forbid(unsafe_code)]
+
+//! Build-time `.rodata` heap and code snapshots (`PrevalidatedBootImage` & `CoreVm::from_snapshot`).
+//!
+//! Captures a booted single-scheduler [`CoreVm`] at the pre-I/O readiness barrier (`before_listen`),
+//! compacting every resident BEAM actor into `SPACE_OLD` (`0` `HDR_MATCH_CTX` words), sealing the
+//! shared [`FrozenAtomBase`], deduplicating off-heap binaries (`BootBinTable`), serializing
+//! typed cold resources (`BootColdDescriptor`), and recording the reference watermark
+//! (`min_next_ref_id`).
+//!
+//! Snapshots support both:
+//! - Static `64 B`-aligned `.rodata` embedding (`AlignedWords`, `AlignedInsns`, `AlignedBytes`)
+//!   emitted by `dreamvm build --snapshot` so resident actors start directly on
+//!   [`OldSpace::StaticBorrowed`] (`0` `OriginAlloc<Processes>` bytes until tenuring or Full GC), and
+//! - Validated binary serialization (`to_bytes` / `from_bytes`) backed by [`OldSpace::SharedSlice`]
+//!   for multi-tenant [`CoreVm`] isolates sharing `Arc<PrevalidatedBootImage>` in memory.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use dreamvm_core_actor::{ActorStatus, MonitorEntry, OriginMonitor, RecvMarkerSlot, RECV_MARKER_SLOTS};
+use dreamvm_core_code::snapshot_codec::{
+    BootSlotEntry, CodeServerRestoreInput, decode_module_meta, encode_module_meta,
+};
+use dreamvm_core_code::{
+    CallFrame, CatchFrame, CodeModule, CodeServer, CodeSlice, ExportRedirect, Insn,
+};
+use dreamvm_core_exec::SimCluster;
+use dreamvm_core_exec::cluster::{
+    ActorColdSnapshotMeta, RestoredActorInput, SnapshotActorError,
+};
+use dreamvm_core_heap::cold_resources::{
+    BootColdDescriptor, ColdHandleId, ColdRef, ColdSnapshotError, SharedColdResourceTable,
+};
+use dreamvm_core_heap::ets_full::{DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec};
+use dreamvm_core_heap::literal_pool::LiteralWordsSource;
+use dreamvm_core_heap::origin_alloc::{Ets, OriginAlloc};
+use dreamvm_core_heap::persistent_term::PersistentSnapshotEntry;
+use dreamvm_core_heap::region::{
+    OldSpace, TrackedBinBox, validate_no_match_ctx_in_old_slice,
+};
+use dreamvm_core_heap::MaxHeapSize;
+use dreamvm_core_word::{
+    AtomTable, FrozenAtomBase, FunIdentity, RawWord, advance_ref_id_past, current_ref_id_watermark,
+};
+use dreamvm_ets::core_rehost::{
+    AccessMode, EtsTableSnapshot, TableType, WriteConcurrency,
+};
+use ring::rand::SecureRandom as _;
+use sha2::{Digest as _, Sha256};
+
+use crate::core_vm::{CoreVm, CoreVmConfig};
+
+/// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
+pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
+/// Current binary format version for [`PrevalidatedBootImage`].
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+
+/// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
+#[repr(C, align(64))]
+pub struct AlignedWords<const N: usize>(pub [RawWord; N]);
+
+/// `64`-byte cache-line-aligned static `.rodata` instruction array for [`CodeModule`] streams.
+#[repr(C, align(64))]
+pub struct AlignedInsns<const N: usize>(pub [Insn; N]);
+
+/// `64`-byte cache-line-aligned static `.rodata` byte array for `BootBinTable` and metadata blobs.
+#[repr(C, align(64))]
+pub struct AlignedBytes<const N: usize>(pub [u8; N]);
+
+/// Static `.rodata` descriptor for one pre-lowered [`CodeModule`] in a generated `boot_snapshot.rs`.
+#[derive(Clone, Copy)]
+pub struct StaticModuleSpec {
+    /// Assigned `mod_id` in `CodeServer`.
+    pub mod_id: u32,
+    /// `64 B`-aligned `.rodata` bytecode instruction stream.
+    pub insns: &'static [Insn],
+    /// Side-table metadata encoded by `dreamvm_core_code::snapshot_codec::encode_module_meta`.
+    pub meta_bytes: &'static [u8],
+}
+
+/// Static `.rodata` descriptor for one resident actor's compacted `SPACE_OLD` heap.
+#[derive(Clone, Copy)]
+pub struct StaticActorOldSpec {
+    /// Index into the snapshot's resident actor table.
+    pub actor_index: usize,
+    /// `64 B`-aligned `.rodata` `SPACE_OLD` words (`0` `HDR_MATCH_CTX` words).
+    pub old_words: &'static [RawWord],
+}
+
+/// Complete static `.rodata` specification emitted by `dreamvm build --snapshot`.
+#[derive(Clone, Copy)]
+pub struct StaticBootImageSpec {
+    /// Validated envelope metadata bytes (everything except static insns, literal words, actor old words, and bin payloads).
+    pub envelope_bytes: &'static [u8],
+    /// `64 B`-aligned `.rodata` `LiteralPool` word slab.
+    pub literal_words: &'static [RawWord],
+    /// Pre-lowered `.rodata` module specs.
+    pub modules: &'static [StaticModuleSpec],
+    /// Resident actor `.rodata` `SPACE_OLD` slices.
+    pub actor_old_slices: &'static [StaticActorOldSpec],
+    /// Deduplicated `BootBinTable` `.rodata` byte slices (`> 64 B` `HDR_REFC_BIN` backings).
+    pub boot_bins: &'static [&'static [u8]],
+}
+
+/// Errors reported by [`CoreVm::capture_snapshot_before_listen`].
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotCaptureError {
+    /// Snapshot capture requires a single-scheduler `SimCluster` VM (`schedulers == 1`, `multi_threaded == false`).
+    #[error("snapshot capture requires single-scheduler pre-listen mode (MultiSchedulerPool active)")]
+    MultiSchedulerActive,
+    /// External OS sockets, ports, or file descriptors were already opened before `before_listen`.
+    #[error(
+        "external I/O handles are open at snapshot barrier (sockets={open_sockets}, ports={open_ports}, files={open_files}); capture must occur at before_listen"
+    )]
+    ExternalIoOpenBeforeSnapshot {
+        /// Open sockets in `CoreSocketRegistry`.
+        open_sockets: u64,
+        /// Active ports in `CorePortHost`.
+        open_ports: usize,
+        /// Open files in `CoreFileRegistry`.
+        open_files: u64,
+    },
+    /// A resident actor could not be compacted into `SPACE_OLD` (`HDR_MATCH_CTX`, non-BEAM home, or mid-trap).
+    #[error("resident actor {pid:?} cannot be frozen into .rodata snapshot: {detail}")]
+    ActorCompactionFailed {
+        /// Failing actor PID word.
+        pid: RawWord,
+        /// Reason detail.
+        detail: String,
+    },
+    /// A live `ColdEntry::Resource` has no registered [`BootColdDescriptor`] serializer.
+    #[error(
+        "unserializable live cold resource (slot={slot_idx}, gen={generation}, type={type_name}) retained by {owner}"
+    )]
+    UnsupportedLiveResource {
+        /// Cold table slot index.
+        slot_idx: u32,
+        /// Cold table generation.
+        generation: u32,
+        /// Concrete Rust resource type name.
+        type_name: String,
+        /// Human-readable owning process PID (`<0.N.0>`) or global table (`persistent_term` / `ets`).
+        owner: String,
+    },
+    /// A cold handle word referenced a retired or missing slot.
+    #[error("dangling cold handle (slot={slot_idx}, gen={generation}) referenced by {owner}")]
+    MissingColdHandle {
+        /// Cold table slot index.
+        slot_idx: u32,
+        /// Cold table generation.
+        generation: u32,
+        /// Human-readable owner label.
+        owner: String,
+    },
+}
+
+/// Errors reported when decoding or validating a [`PrevalidatedBootImage`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotDecodeError {
+    /// Input bytes did not start with [`SNAPSHOT_MAGIC`].
+    #[error("invalid boot snapshot magic header")]
+    BadMagic,
+    /// Snapshot version does not match [`SNAPSHOT_FORMAT_VERSION`].
+    #[error("unsupported boot snapshot version {found} (expected {expected})")]
+    UnsupportedVersion {
+        /// Version found in header.
+        found: u32,
+        /// Supported version.
+        expected: u32,
+    },
+    /// SHA-256 payload digest did not match header digest.
+    #[error("boot snapshot SHA-256 integrity digest mismatch")]
+    DigestMismatch,
+    /// Truncated or malformed binary payload.
+    #[error("corrupted boot snapshot payload: {0}")]
+    CorruptPayload(String),
+    /// A resident actor's `SPACE_OLD` slice contained a forbidden `HDR_MATCH_CTX` header or bad layout.
+    #[error("invalid or mutable HDR_MATCH_CTX object in actor #{actor_index} SPACE_OLD at word {word_idx}")]
+    InvalidOldSpaceSlice {
+        /// Actor index in snapshot.
+        actor_index: usize,
+        /// Offending word offset.
+        word_idx: usize,
+    },
+    /// Rehydrating a cold descriptor or ETS table failed.
+    #[error("failed to rehydrate boot snapshot subsystem: {0}")]
+    RehydrateFailed(String),
+}
+
+#[derive(Clone)]
+enum WordsBacking {
+    Static(&'static [RawWord]),
+    Shared(Arc<[RawWord]>),
+}
+
+impl WordsBacking {
+    fn as_slice(&self) -> &[RawWord] {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s.as_ref(),
+        }
+    }
+
+    fn to_old_space(&self) -> OldSpace {
+        match self {
+            Self::Static(s) => OldSpace::from_static(s),
+            Self::Shared(s) => OldSpace::from_shared(Arc::clone(s)),
+        }
+    }
+
+    fn to_literal_source(&self) -> LiteralWordsSource {
+        match self {
+            Self::Static(s) => LiteralWordsSource::Static(s),
+            Self::Shared(s) => LiteralWordsSource::Shared(Arc::clone(s)),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum InsnsBacking {
+    Static(&'static [Insn]),
+    Shared(CodeSlice<Insn>),
+}
+
+impl InsnsBacking {
+    fn as_slice(&self) -> &[Insn] {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s.as_slice(),
+        }
+    }
+
+    fn to_code_slice(&self) -> CodeSlice<Insn> {
+        match self {
+            Self::Static(s) => CodeSlice::Static(s),
+            Self::Shared(s) => s.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum BytesBacking {
+    Static(&'static [u8]),
+    Shared(Arc<[u8]>),
+}
+
+impl BytesBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s.as_ref(),
+        }
+    }
+
+    fn to_tracked_bin_box(&self) -> Arc<TrackedBinBox> {
+        match self {
+            Self::Static(s) => Arc::new(TrackedBinBox::from_static(s)),
+            Self::Shared(s) => Arc::new(TrackedBinBox::from_shared_slice(Arc::clone(s))),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ModuleBootRecord {
+    mod_id: u32,
+    insns: InsnsBacking,
+    meta_bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct DetachedRowRecord {
+    words: Vec<RawWord>,
+    bin_indices: Vec<u32>,
+    cold_ids: Vec<ColdHandleId>,
+    root: RawWord,
+}
+
+#[derive(Clone)]
+struct EtsTableRecord {
+    id_num: u64,
+    tid_ref_id: u64,
+    table_type: TableType,
+    named_table: bool,
+    name_atom: u32,
+    owner_pid: RawWord,
+    access: AccessMode,
+    keypos_1based: usize,
+    read_concurrency: bool,
+    write_concurrency: WriteConcurrency,
+    compressed: bool,
+    decentralized_counters: bool,
+    heir: Option<(RawWord, Option<DetachedRowRecord>)>,
+    rows: Vec<DetachedRowRecord>,
+}
+
+#[derive(Clone)]
+struct ActorBootRecord {
+    sched_id: u16,
+    slot_idx: u32,
+    generation: u16,
+    initial_call: Option<(u32, u32, u8)>,
+    pid: RawWord,
+    status: ActorStatus,
+    trap_exit: bool,
+    gates: u32,
+    pc: u32,
+    reds: u32,
+    total_reds: u64,
+    timer_remaining_ms: Option<u64>,
+    reply_alias_token: u64,
+    msg_head: u32,
+    save_cursor: u32,
+    x: [RawWord; 6],
+    y_top: u32,
+    x_live: u16,
+    prio_save_cursor: u16,
+    x_ext: Vec<RawWord>,
+    old_words: WordsBacking,
+    bin_slots: Vec<Option<u32>>,
+    cold_handles: Vec<ColdHandleId>,
+    group_leader: RawWord,
+    process_dict: Vec<(RawWord, RawWord)>,
+    mailbox_entries: Vec<RawWord>,
+    mailbox_markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
+    mailbox_unread_count: u32,
+    monitors: Vec<MonitorEntry>,
+    links: Vec<RawWord>,
+    active_mod_id: u32,
+    call_frames: Vec<CallFrame>,
+    catch_frames: Vec<CatchFrame>,
+    saved_words: Vec<RawWord>,
+    cold_meta: Option<ActorColdSnapshotMeta>,
+}
+
+struct CachedBootTemplate {
+    frozen_atoms: Arc<FrozenAtomBase>,
+    modules_by_id: Vec<Option<Arc<CodeModule>>>,
+    static_bins: Vec<Option<Arc<TrackedBinBox>>>,
+}
+
+/// Validated pre-warmed VM snapshot supporting `< 200 µs` `.rodata` cold boot and zero-copy
+/// multi-tenant `SandboxedIsolate` instantiation (`SNAP-1` & `ISO-1`).
+pub struct PrevalidatedBootImage {
+    atoms: Vec<String>,
+    min_next_ref_id: u64,
+    kernel_io_ready: bool,
+    unicode_stdio: bool,
+    epoch: u64,
+    max_mod_id: usize,
+    modules: Vec<ModuleBootRecord>,
+    module_atoms_by_id: Vec<u32>,
+    slots: Vec<BootSlotEntry>,
+    active_export_stubs: HashSet<(u32, u32, u8)>,
+    fun_entries: Vec<((u32, [u8; 16]), u32)>,
+    fun_identities: Vec<(u32, FunIdentity)>,
+    literal_words: WordsBacking,
+    literal_blocks: Vec<(usize, usize, Vec<ColdHandleId>)>,
+    persistent_terms: Vec<PersistentSnapshotEntry>,
+    app_env: Vec<(u64, DetachedRowRecord, DetachedRowRecord)>,
+    started_apps: Vec<u32>,
+    autoload_paths: Vec<(u32, String)>,
+    autoload_handed_off: bool,
+    autoload_kept: bool,
+    code_server_started: bool,
+    boot_started: bool,
+    export_redirect: Option<ExportRedirect>,
+    boot_init: Option<RawWord>,
+    literal_area_collector: Option<RawWord>,
+    init_args: Vec<(String, Vec<Vec<String>>)>,
+    plain_args: Vec<String>,
+    cold_descriptors: Vec<(ColdHandleId, BootColdDescriptor)>,
+    boot_bins: Vec<BytesBacking>,
+    ets_next_id: u64,
+    ets_tables: Vec<EtsTableRecord>,
+    registered_names: Vec<(u32, RawWord)>,
+    actors: Vec<ActorBootRecord>,
+    template_cache: OnceLock<Result<CachedBootTemplate, String>>,
+}
+
+impl core::fmt::Debug for PrevalidatedBootImage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PrevalidatedBootImage")
+            .field("frozen_atom_count", &self.atoms.len())
+            .field("module_count", &self.modules.len())
+            .field("actor_count", &self.actors.len())
+            .field("ets_table_count", &self.ets_tables.len())
+            .field("boot_bin_count", &self.boot_bins.len())
+            .field("min_next_ref_id", &self.min_next_ref_id)
+            .finish()
+    }
+}
+
+struct BinInterner {
+    by_bytes: HashMap<Vec<u8>, u32>,
+    bins: Vec<BytesBacking>,
+}
+
+impl BinInterner {
+    fn new() -> Self {
+        Self {
+            by_bytes: HashMap::new(),
+            bins: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(&idx) = self.by_bytes.get(bytes) {
+            return idx;
+        }
+        let idx = self.bins.len() as u32;
+        self.by_bytes.insert(bytes.to_vec(), idx);
+        self.bins.push(BytesBacking::Shared(Arc::from(bytes)));
+        idx
+    }
+
+    fn record_detached_row(
+        &mut self,
+        row: &DetachedRow,
+        cold_owners: &mut HashMap<ColdHandleId, String>,
+        owner_label: &str,
+    ) -> DetachedRowRecord {
+        let bin_indices = row
+            .shared_bins
+            .iter()
+            .map(|b| self.intern(&b[..]))
+            .collect();
+        let cold_ids: Vec<ColdHandleId> = row
+            .cold_refs
+            .iter()
+            .map(|c| {
+                let id = c.id();
+                cold_owners
+                    .entry(id)
+                    .or_insert_with(|| owner_label.to_owned());
+                id
+            })
+            .collect();
+        DetachedRowRecord {
+            words: row.words.iter().copied().collect(),
+            bin_indices,
+            cold_ids,
+            root: row.root,
+        }
+    }
+}
+
+fn format_pid_label(pid: RawWord) -> String {
+    if let Some((sched, generation, slot_idx)) = pid.as_pid() {
+        format!("<0.{}.{}> (sched={sched})", slot_idx, generation)
+    } else {
+        format!("pid({:#x})", pid.0)
+    }
+}
+
+impl PrevalidatedBootImage {
+    /// Number of frozen boot atoms (`0..N_frozen`) sealed into this snapshot.
+    #[must_use]
+    pub fn frozen_atom_count(&self) -> usize {
+        self.atoms.len()
+    }
+
+    /// Number of pre-lowered BEAM modules stored in this snapshot.
+    #[must_use]
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Number of compacted resident actors stored in this snapshot.
+    #[must_use]
+    pub fn actor_count(&self) -> usize {
+        self.actors.len()
+    }
+
+    /// Monotonic reference watermark recorded at snapshot capture (`alloc_ref_id()` advances past this on restore).
+    #[must_use]
+    pub const fn min_next_ref_id(&self) -> u64 {
+        self.min_next_ref_id
+    }
+
+    /// Returns `true` when every resident actor's `SPACE_OLD` slice and `LiteralPool` are backed by `'static` `.rodata`.
+    #[must_use]
+    pub fn is_static_rodata(&self) -> bool {
+        matches!(self.literal_words, WordsBacking::Static(_))
+            && self
+                .actors
+                .iter()
+                .all(|a| matches!(a.old_words, WordsBacking::Static(_)))
+    }
+
+    /// Returns the shared [`FrozenAtomBase`] (`0..N_frozen`), initializing it on first access.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotDecodeError`] if cached template initialization fails.
+    pub fn frozen_atom_base(&self) -> Result<Arc<FrozenAtomBase>, SnapshotDecodeError> {
+        let tpl = self.ensure_template()?;
+        Ok(Arc::clone(&tpl.frozen_atoms))
+    }
+
+    fn ensure_template(&self) -> Result<&CachedBootTemplate, SnapshotDecodeError> {
+        let res = self.template_cache.get_or_init(|| {
+            let frozen_atoms = Arc::new(
+                FrozenAtomBase::from_ordered_atoms(&self.atoms)
+                    .map_err(|e| format!("FrozenAtomBase: {e}"))?,
+            );
+            let lit_snap = match &self.literal_words {
+                WordsBacking::Static(s) => {
+                    dreamvm_core_heap::literal_pool::LiteralSnapshot::from_static_words(s)
+                }
+                WordsBacking::Shared(s) => {
+                    dreamvm_core_heap::literal_pool::LiteralSnapshot::from_shared_words(
+                        Arc::clone(s),
+                    )
+                }
+            };
+            let mut modules_by_id: Vec<Option<Arc<CodeModule>>> = vec![None; self.max_mod_id];
+            for rec in &self.modules {
+                let code_mod = decode_module_meta(
+                    rec.insns.to_code_slice(),
+                    &rec.meta_bytes,
+                    lit_snap.clone(),
+                )
+                .map_err(|e| format!("decode_module_meta(mod_id={}): {e}", rec.mod_id))?;
+                let idx = rec.mod_id as usize;
+                if idx >= modules_by_id.len() {
+                    modules_by_id.resize(idx + 1, None);
+                }
+                modules_by_id[idx] = Some(Arc::new(code_mod));
+            }
+            let static_bins: Vec<Option<Arc<TrackedBinBox>>> = self
+                .boot_bins
+                .iter()
+                .map(|b| match b {
+                    BytesBacking::Static(s) => Some(Arc::new(TrackedBinBox::from_static(s))),
+                    BytesBacking::Shared(_) => None,
+                })
+                .collect();
+            Ok(CachedBootTemplate {
+                frozen_atoms,
+                modules_by_id,
+                static_bins,
+            })
+        });
+        res.as_ref()
+            .map_err(|e| SnapshotDecodeError::RehydrateFailed(e.clone()))
+    }
+
+    /// Constructs a zero-copy `.rodata`-backed [`PrevalidatedBootImage`] from a generated [`StaticBootImageSpec`].
+    ///
+    /// # Errors
+    /// Returns [`SnapshotDecodeError`] if envelope metadata or any `.rodata` `SPACE_OLD` slice fails validation.
+    pub fn from_static_rodata(spec: StaticBootImageSpec) -> Result<Self, SnapshotDecodeError> {
+        let mut image = Self::decode_envelope_only(spec.envelope_bytes)?;
+        image.literal_words = WordsBacking::Static(spec.literal_words);
+        let mut mod_map: HashMap<u32, &'static [Insn]> = HashMap::with_capacity(spec.modules.len());
+        for m in spec.modules {
+            mod_map.insert(m.mod_id, m.insns);
+        }
+        for rec in &mut image.modules {
+            let Some(&insns) = mod_map.get(&rec.mod_id) else {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "missing static insns for mod_id={}",
+                    rec.mod_id
+                )));
+            };
+            rec.insns = InsnsBacking::Static(insns);
+        }
+        let mut old_map: HashMap<usize, &'static [RawWord]> =
+            HashMap::with_capacity(spec.actor_old_slices.len());
+        for a in spec.actor_old_slices {
+            if let Err(word_idx) = validate_no_match_ctx_in_old_slice(a.old_words) {
+                return Err(SnapshotDecodeError::InvalidOldSpaceSlice {
+                    actor_index: a.actor_index,
+                    word_idx,
+                });
+            }
+            old_map.insert(a.actor_index, a.old_words);
+        }
+        for (idx, actor) in image.actors.iter_mut().enumerate() {
+            let Some(&old_words) = old_map.get(&idx) else {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "missing static old_words for actor #{idx}"
+                )));
+            };
+            actor.old_words = WordsBacking::Static(old_words);
+        }
+        image.boot_bins = spec
+            .boot_bins
+            .iter()
+            .map(|&b| BytesBacking::Static(b))
+            .collect();
+        let _ = image.ensure_template()?;
+        Ok(image)
+    }
+
+    /// Serializes this [`PrevalidatedBootImage`] into a self-contained binary image with SHA-256 integrity verification.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(64 * 1024);
+        self.encode_envelope_into(&mut payload);
+        write_words(&mut payload, self.literal_words.as_slice());
+        write_u32(&mut payload, self.modules.len() as u32);
+        for m in &self.modules {
+            write_u32(&mut payload, m.mod_id);
+            write_insns(&mut payload, m.insns.as_slice());
+        }
+        write_u32(&mut payload, self.actors.len() as u32);
+        for a in &self.actors {
+            write_words(&mut payload, a.old_words.as_slice());
+        }
+        write_u32(&mut payload, self.boot_bins.len() as u32);
+        for b in &self.boot_bins {
+            write_bytes(&mut payload, b.as_slice());
+        }
+
+        let digest = Sha256::digest(&payload);
+        let mut out = Vec::with_capacity(12 + 4 + 32 + payload.len());
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&digest);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Validates and decodes a binary [`PrevalidatedBootImage`] produced by [`Self::to_bytes`].
+    ///
+    /// # Errors
+    /// Returns [`SnapshotDecodeError`] on bad magic, version mismatch, SHA-256 mismatch, or invalid `SPACE_OLD` words.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {
+        if bytes.len() < 48 || &bytes[..12] != SNAPSHOT_MAGIC {
+            return Err(SnapshotDecodeError::BadMagic);
+        }
+        let version = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if version != SNAPSHOT_FORMAT_VERSION {
+            return Err(SnapshotDecodeError::UnsupportedVersion {
+                found: version,
+                expected: SNAPSHOT_FORMAT_VERSION,
+            });
+        }
+        let expected_digest = &bytes[16..48];
+        let payload = &bytes[48..];
+        let actual_digest = Sha256::digest(payload);
+        if actual_digest.as_slice() != expected_digest {
+            return Err(SnapshotDecodeError::DigestMismatch);
+        }
+
+        let mut cur = SnapReader::new(payload);
+        let mut image = Self::decode_envelope_from_reader(&mut cur)?;
+        let lit_words = cur.read_words()?;
+        image.literal_words = WordsBacking::Shared(Arc::from(lit_words));
+
+        let mod_count = cur.read_u32()? as usize;
+        if mod_count != image.modules.len() {
+            return Err(SnapshotDecodeError::CorruptPayload(
+                "module count mismatch".to_owned(),
+            ));
+        }
+        for rec in &mut image.modules {
+            let id = cur.read_u32()?;
+            if id != rec.mod_id {
+                return Err(SnapshotDecodeError::CorruptPayload(
+                    "module id order mismatch".to_owned(),
+                ));
+            }
+            let insns = cur.read_insns()?;
+            rec.insns = InsnsBacking::Shared(CodeSlice::from_slice(&insns));
+        }
+
+        let actor_count = cur.read_u32()? as usize;
+        if actor_count != image.actors.len() {
+            return Err(SnapshotDecodeError::CorruptPayload(
+                "actor count mismatch".to_owned(),
+            ));
+        }
+        for (idx, actor) in image.actors.iter_mut().enumerate() {
+            let words = cur.read_words()?;
+            if let Err(word_idx) = validate_no_match_ctx_in_old_slice(&words) {
+                return Err(SnapshotDecodeError::InvalidOldSpaceSlice {
+                    actor_index: idx,
+                    word_idx,
+                });
+            }
+            actor.old_words = WordsBacking::Shared(Arc::from(words));
+        }
+
+        let bin_count = cur.read_u32()? as usize;
+        let mut bins = Vec::with_capacity(bin_count);
+        for _ in 0..bin_count {
+            let b = cur.read_bytes()?;
+            bins.push(BytesBacking::Shared(Arc::from(b)));
+        }
+        image.boot_bins = bins;
+        let _ = image.ensure_template()?;
+        Ok(image)
+    }
+
+    /// Emits a self-contained safe-Rust module defining `64 B`-aligned `.rodata` arrays and
+    /// `pub static BOOT_SNAPSHOT: std::sync::LazyLock<PrevalidatedBootImage>` for `dreamvm build --snapshot`.
+    #[must_use]
+    pub fn emit_rust_rodata_module(&self, crate_prefix: &str) -> String {
+        use std::fmt::Write as _;
+
+        let mut env_bytes = Vec::new();
+        self.encode_envelope_into(&mut env_bytes);
+
+        let mut out = String::with_capacity(128 * 1024);
+        let _ = writeln!(out, "// @generated by `dreamvm build --snapshot` — DO NOT EDIT.");
+        let _ = writeln!(out, "#![forbid(unsafe_code)]");
+        let _ = writeln!(out, "#![allow(clippy::all, missing_docs)]");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "use {crate_prefix}::{{AlignedBytes, AlignedInsns, AlignedWords, Insn, PrevalidatedBootImage, RawWord, StaticActorOldSpec, StaticBootImageSpec, StaticModuleSpec}};"
+        );
+        let _ = writeln!(out);
+
+        write_rust_aligned_bytes(&mut out, "ENVELOPE_BYTES", &env_bytes);
+        write_rust_aligned_words(&mut out, "LITERAL_WORDS", self.literal_words.as_slice());
+
+        for (i, m) in self.modules.iter().enumerate() {
+            write_rust_aligned_insns(&mut out, &format!("MOD_INSNS_{i}"), m.insns.as_slice());
+            write_rust_aligned_bytes(&mut out, &format!("MOD_META_{i}"), &m.meta_bytes);
+        }
+        let _ = writeln!(
+            out,
+            "static STATIC_MODULES: [StaticModuleSpec; {}] = [",
+            self.modules.len()
+        );
+        for (i, m) in self.modules.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "    StaticModuleSpec {{ mod_id: {}, insns: &MOD_INSNS_{i}.0, meta_bytes: &MOD_META_{i}.0 }},",
+                m.mod_id
+            );
+        }
+        let _ = writeln!(out, "];\n");
+
+        for (i, a) in self.actors.iter().enumerate() {
+            write_rust_aligned_words(&mut out, &format!("ACTOR_OLD_{i}"), a.old_words.as_slice());
+        }
+        let _ = writeln!(
+            out,
+            "static STATIC_ACTORS: [StaticActorOldSpec; {}] = [",
+            self.actors.len()
+        );
+        for i in 0..self.actors.len() {
+            let _ = writeln!(
+                out,
+                "    StaticActorOldSpec {{ actor_index: {i}, old_words: &ACTOR_OLD_{i}.0 }},"
+            );
+        }
+        let _ = writeln!(out, "];\n");
+
+        for (i, b) in self.boot_bins.iter().enumerate() {
+            write_rust_aligned_bytes(&mut out, &format!("BOOT_BIN_{i}"), b.as_slice());
+        }
+        let _ = writeln!(
+            out,
+            "static STATIC_BINS: [&[u8]; {}] = [",
+            self.boot_bins.len()
+        );
+        for i in 0..self.boot_bins.len() {
+            let _ = writeln!(out, "    &BOOT_BIN_{i}.0,");
+        }
+        let _ = writeln!(out, "];\n");
+
+        let _ = writeln!(
+            out,
+            "pub static BOOT_SNAPSHOT: std::sync::LazyLock<PrevalidatedBootImage> = std::sync::LazyLock::new(|| {{"
+        );
+        let _ = writeln!(
+            out,
+            "    PrevalidatedBootImage::from_static_rodata(StaticBootImageSpec {{"
+        );
+        let _ = writeln!(out, "        envelope_bytes: &ENVELOPE_BYTES.0,");
+        let _ = writeln!(out, "        literal_words: &LITERAL_WORDS.0,");
+        let _ = writeln!(out, "        modules: &STATIC_MODULES,");
+        let _ = writeln!(out, "        actor_old_slices: &STATIC_ACTORS,");
+        let _ = writeln!(out, "        boot_bins: &STATIC_BINS,");
+        let _ = writeln!(out, "    }}).expect(\"valid compile-time PrevalidatedBootImage\")");
+        let _ = writeln!(out, "}});");
+        out
+    }
+
+    fn decode_envelope_only(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {
+        let mut cur = SnapReader::new(bytes);
+        Self::decode_envelope_from_reader(&mut cur)
+    }
+
+    fn encode_envelope_into(&self, out: &mut Vec<u8>) {
+        write_u64(out, self.min_next_ref_id);
+        write_bool(out, self.kernel_io_ready);
+        write_bool(out, self.unicode_stdio);
+        write_u64(out, self.epoch);
+        write_u32(out, self.max_mod_id as u32);
+
+        write_u32(out, self.atoms.len() as u32);
+        for a in &self.atoms {
+            write_str(out, a);
+        }
+
+        write_u32(out, self.modules.len() as u32);
+        for m in &self.modules {
+            write_u32(out, m.mod_id);
+            write_bytes(out, &m.meta_bytes);
+        }
+
+        write_u32(out, self.module_atoms_by_id.len() as u32);
+        for &a in &self.module_atoms_by_id {
+            write_u32(out, a);
+        }
+
+        write_u32(out, self.slots.len() as u32);
+        for s in &self.slots {
+            write_u32(out, s.mod_atom);
+            write_u64(out, s.epoch);
+            write_opt_u32(out, s.curr_mod_id);
+            write_opt_u32(out, s.old_mod_id);
+        }
+
+        let mut stubs: Vec<(u32, u32, u8)> = self.active_export_stubs.iter().copied().collect();
+        stubs.sort_unstable();
+        write_u32(out, stubs.len() as u32);
+        for (m, f, a) in stubs {
+            write_u32(out, m);
+            write_u32(out, f);
+            out.push(a);
+        }
+
+        write_u32(out, self.fun_entries.len() as u32);
+        for ((m, uniq), id) in &self.fun_entries {
+            write_u32(out, *m);
+            out.extend_from_slice(uniq);
+            write_u32(out, *id);
+        }
+
+        write_u32(out, self.fun_identities.len() as u32);
+        for (mod_id, fi) in &self.fun_identities {
+            write_u32(out, *mod_id);
+            write_u32(out, fi.module_atom);
+            write_u32(out, fi.lambdas.len() as u32);
+            for &(idx, ou) in fi.lambdas.iter() {
+                write_i32(out, idx);
+                write_i32(out, ou);
+            }
+        }
+
+        write_u32(out, self.literal_blocks.len() as u32);
+        for (base, len, cids) in &self.literal_blocks {
+            write_u32(out, *base as u32);
+            write_u32(out, *len as u32);
+            write_cold_ids(out, cids);
+        }
+
+        write_u32(out, self.persistent_terms.len() as u32);
+        for pt in &self.persistent_terms {
+            write_u64(out, pt.hash);
+            write_u64(out, pt.key.0);
+            write_u64(out, pt.value.0);
+            write_u32(out, pt.words_len as u32);
+            write_u32(out, pt.base as u32);
+            write_cold_ids(out, &pt.cold_ids);
+        }
+
+        write_u32(out, self.app_env.len() as u32);
+        for (k, kr, vr) in &self.app_env {
+            write_u64(out, *k);
+            write_detached_row_rec(out, kr);
+            write_detached_row_rec(out, vr);
+        }
+
+        write_u32(out, self.started_apps.len() as u32);
+        for &a in &self.started_apps {
+            write_u32(out, a);
+        }
+
+        write_u32(out, self.autoload_paths.len() as u32);
+        for (a, p) in &self.autoload_paths {
+            write_u32(out, *a);
+            write_str(out, p);
+        }
+
+        write_bool(out, self.autoload_handed_off);
+        write_bool(out, self.autoload_kept);
+        write_bool(out, self.code_server_started);
+        write_bool(out, self.boot_started);
+
+        match &self.export_redirect {
+            None => write_bool(out, false),
+            Some(er) => {
+                write_bool(out, true);
+                write_u32(out, er.module);
+                write_u32(out, er.target_module);
+                write_u32(out, er.functions.len() as u32);
+                for &(f, a) in &er.functions {
+                    write_u32(out, f);
+                    out.push(a);
+                }
+            }
+        }
+        write_opt_u64(out, self.boot_init.map(|w| w.0));
+        write_opt_u64(out, self.literal_area_collector.map(|w| w.0));
+
+        write_u32(out, self.init_args.len() as u32);
+        for (flag, groups) in &self.init_args {
+            write_str(out, flag);
+            write_u32(out, groups.len() as u32);
+            for g in groups {
+                write_u32(out, g.len() as u32);
+                for s in g {
+                    write_str(out, s);
+                }
+            }
+        }
+        write_u32(out, self.plain_args.len() as u32);
+        for s in &self.plain_args {
+            write_str(out, s);
+        }
+
+        write_u32(out, self.cold_descriptors.len() as u32);
+        for (id, desc) in &self.cold_descriptors {
+            write_u32(out, id.slot_idx);
+            write_u32(out, id.generation);
+            out.push(id.kind as u8);
+            encode_cold_descriptor(out, desc);
+        }
+
+        write_u64(out, self.ets_next_id);
+        write_u32(out, self.ets_tables.len() as u32);
+        for t in &self.ets_tables {
+            encode_ets_table_rec(out, t);
+        }
+
+        write_u32(out, self.registered_names.len() as u32);
+        for &(a, p) in &self.registered_names {
+            write_u32(out, a);
+            write_u64(out, p.0);
+        }
+
+        write_u32(out, self.actors.len() as u32);
+        for a in &self.actors {
+            encode_actor_meta(out, a);
+        }
+    }
+
+    fn decode_envelope_from_reader(cur: &mut SnapReader<'_>) -> Result<Self, SnapshotDecodeError> {
+        let min_next_ref_id = cur.read_u64()?;
+        let kernel_io_ready = cur.read_bool()?;
+        let unicode_stdio = cur.read_bool()?;
+        let epoch = cur.read_u64()?;
+        let max_mod_id = cur.read_u32()? as usize;
+
+        let atom_len = cur.read_u32()? as usize;
+        let mut atoms = Vec::with_capacity(atom_len);
+        for _ in 0..atom_len {
+            atoms.push(cur.read_str()?);
+        }
+
+        let mod_len = cur.read_u32()? as usize;
+        let mut modules = Vec::with_capacity(mod_len);
+        for _ in 0..mod_len {
+            let mod_id = cur.read_u32()?;
+            let meta_bytes = cur.read_bytes()?;
+            modules.push(ModuleBootRecord {
+                mod_id,
+                insns: InsnsBacking::Static(&[]),
+                meta_bytes,
+            });
+        }
+
+        let ma_len = cur.read_u32()? as usize;
+        let mut module_atoms_by_id = Vec::with_capacity(ma_len);
+        for _ in 0..ma_len {
+            module_atoms_by_id.push(cur.read_u32()?);
+        }
+
+        let slot_len = cur.read_u32()? as usize;
+        let mut slots = Vec::with_capacity(slot_len);
+        for _ in 0..slot_len {
+            slots.push(BootSlotEntry {
+                mod_atom: cur.read_u32()?,
+                epoch: cur.read_u64()?,
+                curr_mod_id: cur.read_opt_u32()?,
+                old_mod_id: cur.read_opt_u32()?,
+            });
+        }
+
+        let stub_len = cur.read_u32()? as usize;
+        let mut active_export_stubs = HashSet::with_capacity(stub_len);
+        for _ in 0..stub_len {
+            let m = cur.read_u32()?;
+            let f = cur.read_u32()?;
+            let a = cur.read_u8()?;
+            active_export_stubs.insert((m, f, a));
+        }
+
+        let fe_len = cur.read_u32()? as usize;
+        let mut fun_entries = Vec::with_capacity(fe_len);
+        for _ in 0..fe_len {
+            let m = cur.read_u32()?;
+            let uniq = cur.read_arr16()?;
+            let id = cur.read_u32()?;
+            fun_entries.push(((m, uniq), id));
+        }
+
+        let fi_len = cur.read_u32()? as usize;
+        let mut fun_identities = Vec::with_capacity(fi_len);
+        for _ in 0..fi_len {
+            let mod_id = cur.read_u32()?;
+            let module_atom = cur.read_u32()?;
+            let l_len = cur.read_u32()? as usize;
+            let mut lambdas = Vec::with_capacity(l_len);
+            for _ in 0..l_len {
+                lambdas.push((cur.read_i32()?, cur.read_i32()?));
+            }
+            fun_identities.push((
+                mod_id,
+                FunIdentity {
+                    module_atom,
+                    lambdas: lambdas.into_boxed_slice(),
+                },
+            ));
+        }
+
+        let lb_len = cur.read_u32()? as usize;
+        let mut literal_blocks = Vec::with_capacity(lb_len);
+        for _ in 0..lb_len {
+            let base = cur.read_u32()? as usize;
+            let len = cur.read_u32()? as usize;
+            let cids = cur.read_cold_ids()?;
+            literal_blocks.push((base, len, cids));
+        }
+
+        let pt_len = cur.read_u32()? as usize;
+        let mut persistent_terms = Vec::with_capacity(pt_len);
+        for _ in 0..pt_len {
+            persistent_terms.push(PersistentSnapshotEntry {
+                hash: cur.read_u64()?,
+                key: RawWord(cur.read_u64()?),
+                value: RawWord(cur.read_u64()?),
+                words_len: cur.read_u32()? as usize,
+                base: cur.read_u32()? as usize,
+                cold_ids: cur.read_cold_ids()?,
+            });
+        }
+
+        let ae_len = cur.read_u32()? as usize;
+        let mut app_env = Vec::with_capacity(ae_len);
+        for _ in 0..ae_len {
+            let k = cur.read_u64()?;
+            let kr = read_detached_row_rec(cur)?;
+            let vr = read_detached_row_rec(cur)?;
+            app_env.push((k, kr, vr));
+        }
+
+        let sa_len = cur.read_u32()? as usize;
+        let mut started_apps = Vec::with_capacity(sa_len);
+        for _ in 0..sa_len {
+            started_apps.push(cur.read_u32()?);
+        }
+
+        let ap_len = cur.read_u32()? as usize;
+        let mut autoload_paths = Vec::with_capacity(ap_len);
+        for _ in 0..ap_len {
+            autoload_paths.push((cur.read_u32()?, cur.read_str()?));
+        }
+
+        let autoload_handed_off = cur.read_bool()?;
+        let autoload_kept = cur.read_bool()?;
+        let code_server_started = cur.read_bool()?;
+        let boot_started = cur.read_bool()?;
+
+        let export_redirect = if cur.read_bool()? {
+            let module = cur.read_u32()?;
+            let target_module = cur.read_u32()?;
+            let f_len = cur.read_u32()? as usize;
+            let mut functions = Vec::with_capacity(f_len);
+            for _ in 0..f_len {
+                functions.push((cur.read_u32()?, cur.read_u8()?));
+            }
+            Some(ExportRedirect {
+                module,
+                functions,
+                target_module,
+            })
+        } else {
+            None
+        };
+        let boot_init = cur.read_opt_u64()?.map(RawWord);
+        let literal_area_collector = cur.read_opt_u64()?.map(RawWord);
+
+        let ia_len = cur.read_u32()? as usize;
+        let mut init_args = Vec::with_capacity(ia_len);
+        for _ in 0..ia_len {
+            let flag = cur.read_str()?;
+            let g_len = cur.read_u32()? as usize;
+            let mut groups = Vec::with_capacity(g_len);
+            for _ in 0..g_len {
+                let s_len = cur.read_u32()? as usize;
+                let mut g = Vec::with_capacity(s_len);
+                for _ in 0..s_len {
+                    g.push(cur.read_str()?);
+                }
+                groups.push(g);
+            }
+            init_args.push((flag, groups));
+        }
+        let pa_len = cur.read_u32()? as usize;
+        let mut plain_args = Vec::with_capacity(pa_len);
+        for _ in 0..pa_len {
+            plain_args.push(cur.read_str()?);
+        }
+
+        let cd_len = cur.read_u32()? as usize;
+        let mut cold_descriptors = Vec::with_capacity(cd_len);
+        for _ in 0..cd_len {
+            let slot_idx = cur.read_u32()?;
+            let generation = cur.read_u32()?;
+            let kind_byte = cur.read_u8()?;
+            let kind = dreamvm_core_heap::cold_resources::ColdKind::from_u8(kind_byte)
+                .ok_or_else(|| {
+                    SnapshotDecodeError::CorruptPayload(format!("invalid ColdKind {kind_byte}"))
+                })?;
+            let id = ColdHandleId {
+                slot_idx,
+                generation,
+                kind,
+            };
+            let desc = decode_cold_descriptor(cur)?;
+            cold_descriptors.push((id, desc));
+        }
+
+        let ets_next_id = cur.read_u64()?;
+        let et_len = cur.read_u32()? as usize;
+        let mut ets_tables = Vec::with_capacity(et_len);
+        for _ in 0..et_len {
+            ets_tables.push(decode_ets_table_rec(cur)?);
+        }
+
+        let rn_len = cur.read_u32()? as usize;
+        let mut registered_names = Vec::with_capacity(rn_len);
+        for _ in 0..rn_len {
+            registered_names.push((cur.read_u32()?, RawWord(cur.read_u64()?)));
+        }
+
+        let ac_len = cur.read_u32()? as usize;
+        let mut actors = Vec::with_capacity(ac_len);
+        for _ in 0..ac_len {
+            actors.push(decode_actor_meta(cur)?);
+        }
+
+        Ok(Self {
+            atoms,
+            min_next_ref_id,
+            kernel_io_ready,
+            unicode_stdio,
+            epoch,
+            max_mod_id,
+            modules,
+            module_atoms_by_id,
+            slots,
+            active_export_stubs,
+            fun_entries,
+            fun_identities,
+            literal_words: WordsBacking::Static(&[]),
+            literal_blocks,
+            persistent_terms,
+            app_env,
+            started_apps,
+            autoload_paths,
+            autoload_handed_off,
+            autoload_kept,
+            code_server_started,
+            boot_started,
+            export_redirect,
+            boot_init,
+            literal_area_collector,
+            init_args,
+            plain_args,
+            cold_descriptors,
+            boot_bins: Vec::new(),
+            ets_next_id,
+            ets_tables,
+            registered_names,
+            actors,
+            template_cache: OnceLock::new(),
+        })
+    }
+}
+
+impl CoreVm {
+    /// Captures a [`PrevalidatedBootImage`] at the pre-I/O readiness barrier (`before_listen`).
+    ///
+    /// # Errors
+    /// Returns [`SnapshotCaptureError`] if external sockets/ports/files are open, if `MultiSchedulerPool`
+    /// is active, if any resident actor holds a live `HDR_MATCH_CTX` or non-BEAM home, or if any
+    /// retained `ColdEntry::Resource` lacks a registered [`BootColdDescriptor`] serializer.
+    pub fn capture_snapshot_before_listen(
+        &mut self,
+    ) -> Result<PrevalidatedBootImage, SnapshotCaptureError> {
+        let _ = crate::core_vm::retain_core_bif_registrations();
+        let open_sockets = self.socket_registry().open_socket_count();
+        let open_ports = self.port_host().active_external_port_count();
+        let open_files = self.file_registry().open_handle_count();
+        if open_sockets > 0 || open_ports > 0 || open_files > 0 {
+            return Err(SnapshotCaptureError::ExternalIoOpenBeforeSnapshot {
+                open_sockets,
+                open_ports,
+                open_files,
+            });
+        }
+
+        let actor_snaps = match self.sim_cluster_mut() {
+            Some(sim) => sim.compact_and_export_snapshot_actors().map_err(|err| match err {
+                SnapshotActorError::NonBeamHome { pid } => {
+                    SnapshotCaptureError::ActorCompactionFailed {
+                        pid,
+                        detail: "non-BEAM execution home cannot be frozen into .rodata".to_owned(),
+                    }
+                }
+                SnapshotActorError::LiveMatchContextOnHeap { pid, word_idx } => {
+                    SnapshotCaptureError::ActorCompactionFailed {
+                        pid,
+                        detail: format!(
+                            "live HDR_MATCH_CTX bitstring cursor on heap at word {word_idx}"
+                        ),
+                    }
+                }
+                SnapshotActorError::TransientSuspensionActive { pid } => {
+                    SnapshotCaptureError::ActorCompactionFailed {
+                        pid,
+                        detail: "transient ParkedBif or same-pid continuation active".to_owned(),
+                    }
+                }
+                SnapshotActorError::MigratedSlotUnsupported { pid } => {
+                    SnapshotCaptureError::ActorCompactionFailed {
+                        pid,
+                        detail: "process migrated off home scheduler shard".to_owned(),
+                    }
+                }
+            })?,
+            None => return Err(SnapshotCaptureError::MultiSchedulerActive),
+        };
+
+        let cs = self.code_server();
+        let cs_snap = cs.export_boot_snapshot();
+        let (ets_next_id, ets_snaps) = self.ets_registry().export_boot_snapshot();
+        let registered_names = self.dir().export_registered_names();
+        let frozen_base = self
+            .atoms()
+            .seal_to_frozen_base()
+            .map_err(|e| SnapshotCaptureError::ActorCompactionFailed {
+                pid: RawWord::NIL,
+                detail: e.to_string(),
+            })?;
+        let atoms: Vec<String> = frozen_base.iter().map(|(_, s)| s.to_owned()).collect();
+
+        let mut bin_interner = BinInterner::new();
+        let mut cold_owners: HashMap<ColdHandleId, String> = HashMap::new();
+
+        for (_, _, cids) in &cs_snap.literal_blocks {
+            for &id in cids {
+                cold_owners
+                    .entry(id)
+                    .or_insert_with(|| "literal_pool".to_owned());
+            }
+        }
+        for pt in &cs_snap.persistent_terms {
+            for &id in &pt.cold_ids {
+                cold_owners
+                    .entry(id)
+                    .or_insert_with(|| "persistent_term".to_owned());
+            }
+        }
+
+        let mut app_env = Vec::with_capacity(cs_snap.app_env.len());
+        for (k, kr, vr) in &cs_snap.app_env {
+            let kr_rec = bin_interner.record_detached_row(kr, &mut cold_owners, "application_env");
+            let vr_rec = bin_interner.record_detached_row(vr, &mut cold_owners, "application_env");
+            app_env.push((*k, kr_rec, vr_rec));
+        }
+
+        let mut ets_tables = Vec::with_capacity(ets_snaps.len());
+        for t in ets_snaps {
+            let owner_label = format!("ets(owner={})", format_pid_label(t.owner_pid));
+            let heir = t.heir.map(|(hp, opt_row)| {
+                (
+                    hp,
+                    opt_row.map(|r| {
+                        bin_interner.record_detached_row(&r, &mut cold_owners, &owner_label)
+                    }),
+                )
+            });
+            let rows = t
+                .rows
+                .iter()
+                .map(|r| bin_interner.record_detached_row(r, &mut cold_owners, &owner_label))
+                .collect();
+            ets_tables.push(EtsTableRecord {
+                id_num: t.id_num,
+                tid_ref_id: t.tid_ref_id,
+                table_type: t.table_type,
+                named_table: t.named_table,
+                name_atom: t.name_atom,
+                owner_pid: t.owner_pid,
+                access: t.access,
+                keypos_1based: t.keypos_1based,
+                read_concurrency: t.read_concurrency,
+                write_concurrency: t.write_concurrency,
+                compressed: t.compressed,
+                decentralized_counters: t.decentralized_counters,
+                heir,
+                rows,
+            });
+        }
+
+        let mut actors = Vec::with_capacity(actor_snaps.len());
+        for a in actor_snaps {
+            let pid_label = format_pid_label(a.pid);
+            for &cid in &a.cold_handles {
+                cold_owners.insert(cid, pid_label.clone());
+            }
+            let bin_slots = a
+                .bins
+                .iter()
+                .map(|opt| opt.as_ref().map(|arc| bin_interner.intern(&arc[..])))
+                .collect();
+            actors.push(ActorBootRecord {
+                sched_id: a.sched_id,
+                slot_idx: a.slot_idx,
+                generation: a.generation,
+                initial_call: a.initial_call,
+                pid: a.pid,
+                status: a.status,
+                trap_exit: a.trap_exit,
+                gates: a.gates,
+                pc: a.pc,
+                reds: a.reds,
+                total_reds: a.total_reds,
+                timer_remaining_ms: a.timer_remaining_ms,
+                reply_alias_token: a.reply_alias_token,
+                msg_head: a.msg_head,
+                save_cursor: a.save_cursor,
+                x: a.x,
+                y_top: a.y_top,
+                x_live: a.x_live,
+                prio_save_cursor: a.prio_save_cursor,
+                x_ext: a.x_ext,
+                old_words: WordsBacking::Shared(Arc::from(a.old_words)),
+                bin_slots,
+                cold_handles: a.cold_handles,
+                group_leader: a.group_leader,
+                process_dict: a.process_dict,
+                mailbox_entries: a.mailbox_entries,
+                mailbox_markers: a.mailbox_markers,
+                mailbox_unread_count: a.mailbox_unread_count,
+                monitors: a.monitors,
+                links: a.links,
+                active_mod_id: a.active_mod_id,
+                call_frames: a.call_frames,
+                catch_frames: a.catch_frames,
+                saved_words: a.saved_words,
+                cold_meta: a.cold_meta,
+            });
+        }
+
+        let mut sorted_cold_ids: Vec<ColdHandleId> = cold_owners.keys().copied().collect();
+        sorted_cold_ids.sort_unstable_by_key(|id| (id.slot_idx, id.generation));
+        let mut cold_descriptors = Vec::with_capacity(sorted_cold_ids.len());
+        for id in sorted_cold_ids {
+            let owner = cold_owners
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_owned());
+            match cs.resources.capture_boot_descriptor(id) {
+                Ok(desc) => cold_descriptors.push((id, desc)),
+                Err(ColdSnapshotError::UnsupportedResource {
+                    handle_id,
+                    type_name,
+                }) => {
+                    return Err(SnapshotCaptureError::UnsupportedLiveResource {
+                        slot_idx: handle_id.slot_idx,
+                        generation: handle_id.generation,
+                        type_name: type_name.to_owned(),
+                        owner,
+                    });
+                }
+                Err(ColdSnapshotError::UnsupportedMagicRef { handle_id, kind }) => {
+                    return Err(SnapshotCaptureError::UnsupportedLiveResource {
+                        slot_idx: handle_id.slot_idx,
+                        generation: handle_id.generation,
+                        type_name: format!("MagicRef::{kind}"),
+                        owner,
+                    });
+                }
+                Err(ColdSnapshotError::DeadHandle(handle_id)) => {
+                    return Err(SnapshotCaptureError::MissingColdHandle {
+                        slot_idx: handle_id.slot_idx,
+                        generation: handle_id.generation,
+                        owner,
+                    });
+                }
+            }
+        }
+
+        let mut modules = Vec::new();
+        for (mod_id, opt_mod) in cs_snap.modules_by_id.iter().enumerate() {
+            if let Some(m) = opt_mod {
+                modules.push(ModuleBootRecord {
+                    mod_id: mod_id as u32,
+                    insns: InsnsBacking::Shared(m.insns.clone()),
+                    meta_bytes: encode_module_meta(m),
+                });
+            }
+        }
+
+        let min_next_ref_id = current_ref_id_watermark();
+        let image = PrevalidatedBootImage {
+            atoms,
+            min_next_ref_id,
+            kernel_io_ready: self.is_kernel_io_ready(),
+            unicode_stdio: self.config().unicode_stdio,
+            epoch: cs_snap.epoch,
+            max_mod_id: cs_snap.modules_by_id.len(),
+            modules,
+            module_atoms_by_id: cs_snap.module_atoms_by_id,
+            slots: cs_snap.slots,
+            active_export_stubs: cs_snap.active_export_stubs,
+            fun_entries: cs_snap.fun_entries,
+            fun_identities: cs_snap.fun_identities,
+            literal_words: WordsBacking::Shared(Arc::from(cs_snap.literal_words)),
+            literal_blocks: cs_snap.literal_blocks,
+            persistent_terms: cs_snap.persistent_terms,
+            app_env,
+            started_apps: cs_snap.started_apps,
+            autoload_paths: cs_snap.autoload_paths,
+            autoload_handed_off: cs_snap.autoload_handed_off,
+            autoload_kept: cs_snap.autoload_kept,
+            code_server_started: cs_snap.code_server_started,
+            boot_started: cs_snap.boot_started,
+            export_redirect: cs_snap.export_redirect,
+            boot_init: cs_snap.boot_init,
+            literal_area_collector: cs_snap.literal_area_collector,
+            init_args: cs_snap.init_args,
+            plain_args: cs_snap.plain_args,
+            cold_descriptors,
+            boot_bins: bin_interner.bins,
+            ets_next_id,
+            ets_tables,
+            registered_names,
+            actors,
+            template_cache: OnceLock::new(),
+        };
+        let _ = image
+            .ensure_template()
+            .map_err(|e| SnapshotCaptureError::ActorCompactionFailed {
+                pid: RawWord::NIL,
+                detail: e.to_string(),
+            })?;
+        Ok(image)
+    }
+
+    /// Instantiates a fresh [`CoreVm`] from a [`PrevalidatedBootImage`] in `< 200 µs` with
+    /// default single-scheduler configuration, advancing `alloc_ref_id()` past `min_next_ref_id`
+    /// and reseeding fresh OS CSPRNG entropy.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
+    pub fn from_snapshot(image: &PrevalidatedBootImage) -> Result<Self, SnapshotDecodeError> {
+        let mut cfg = CoreVmConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            unicode_stdio: image.unicode_stdio,
+            ..CoreVmConfig::default()
+        };
+        cfg.seed = fresh_os_csprng_u64();
+        Self::from_snapshot_with_config(image, cfg)
+    }
+
+    /// Instantiates a [`CoreVm`] from `image` with explicit [`CoreVmConfig`], reseeding fresh OS
+    /// CSPRNG entropy so cloned VMs never share PRNG trajectories.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
+    pub fn from_snapshot_with_config(
+        image: &PrevalidatedBootImage,
+        mut config: CoreVmConfig,
+    ) -> Result<Self, SnapshotDecodeError> {
+        config.seed = fresh_os_csprng_u64();
+        Self::restore_from_snapshot_inner(image, config, None)
+    }
+
+    pub(crate) fn restore_from_snapshot_inner(
+        image: &PrevalidatedBootImage,
+        config: CoreVmConfig,
+        isolate_cfg: Option<crate::isolate::IsolateConfig>,
+    ) -> Result<Self, SnapshotDecodeError> {
+        let _ = crate::core_vm::retain_core_bif_registrations();
+        advance_ref_id_past(image.min_next_ref_id);
+        let tpl = image.ensure_template()?;
+
+        let is_isolate = isolate_cfg.is_some();
+        let (atoms, isolate_state) = if let Some(iso) = isolate_cfg {
+            crate::isolate::build_isolate_atoms_and_state(Arc::clone(&tpl.frozen_atoms), iso)
+        } else {
+            let at = Arc::new(AtomTable::with_frozen_base_and_limit(
+                Arc::clone(&tpl.frozen_atoms),
+                config.atom_limit,
+            ));
+            (at, None)
+        };
+
+        let run_in_scope = |f: &mut dyn FnMut() -> Result<Self, SnapshotDecodeError>| {
+            if let Some(ref st) = isolate_state {
+                st.enter_scope(f)
+            } else {
+                f()
+            }
+        };
+
+        let mut built_opt: Option<Result<Self, SnapshotDecodeError>> = None;
+        let _ = run_in_scope(&mut || {
+            let resources = SharedColdResourceTable::new();
+            let mut cold_map: HashMap<ColdHandleId, ColdRef> =
+                HashMap::with_capacity(image.cold_descriptors.len());
+            for (id, desc) in &image.cold_descriptors {
+                let cref = resources
+                    .restore_boot_descriptor_at(*id, desc)
+                    .ok_or_else(|| {
+                        SnapshotDecodeError::RehydrateFailed(format!(
+                            "failed to restore BootColdDescriptor at {:?}",
+                            id
+                        ))
+                    })?;
+                cold_map.insert(*id, cref);
+            }
+
+            let rehydrated_bins: Vec<Arc<TrackedBinBox>> = image
+                .boot_bins
+                .iter()
+                .enumerate()
+                .map(|(idx, b)| {
+                    if let Some(Some(arc)) = tpl.static_bins.get(idx) {
+                        Arc::clone(arc)
+                    } else {
+                        b.to_tracked_bin_box()
+                    }
+                })
+                .collect();
+
+            let resolve_row = |rec: &DetachedRowRecord| -> DetachedRow {
+                let mut words: EtsWordVec =
+                    Vec::with_capacity_in(rec.words.len(), OriginAlloc::<Ets>::new());
+                words.extend_from_slice(&rec.words);
+                let mut shared_bins: EtsBinVec =
+                    Vec::with_capacity_in(rec.bin_indices.len(), OriginAlloc::<Ets>::new());
+                for &bi in &rec.bin_indices {
+                    if let Some(arc) = rehydrated_bins.get(bi as usize) {
+                        shared_bins.push(Arc::clone(arc));
+                    }
+                }
+                let mut cold_refs: EtsColdVec =
+                    Vec::with_capacity_in(rec.cold_ids.len(), OriginAlloc::<Ets>::new());
+                for cid in &rec.cold_ids {
+                    if let Some(c) = cold_map.get(cid) {
+                        cold_refs.push(c.clone());
+                    }
+                }
+                DetachedRow {
+                    words,
+                    shared_bins,
+                    cold_refs,
+                    root: rec.root,
+                }
+            };
+
+            let literal_blocks = image
+                .literal_blocks
+                .iter()
+                .map(|(base, len, cids)| {
+                    let crefs: Vec<ColdRef> =
+                        cids.iter().filter_map(|id| cold_map.get(id).cloned()).collect();
+                    (*base, *len, Arc::from(crefs))
+                })
+                .collect();
+
+            let app_env = image
+                .app_env
+                .iter()
+                .map(|(k, kr, vr)| (*k, resolve_row(kr), resolve_row(vr)))
+                .collect();
+
+            let cs_input = CodeServerRestoreInput {
+                epoch: image.epoch,
+                modules_by_id: &tpl.modules_by_id,
+                module_atoms_by_id: &image.module_atoms_by_id,
+                slots: &image.slots,
+                active_export_stubs: &image.active_export_stubs,
+                fun_entries: &image.fun_entries,
+                fun_identities: &image.fun_identities,
+                literal_source: image.literal_words.to_literal_source(),
+                literal_blocks,
+                persistent_terms: &image.persistent_terms,
+                app_env,
+                started_apps: &image.started_apps,
+                autoload_paths: &image.autoload_paths,
+                autoload_handed_off: image.autoload_handed_off,
+                autoload_kept: image.autoload_kept,
+                code_server_started: image.code_server_started,
+                boot_started: image.boot_started,
+                export_redirect: image.export_redirect.clone(),
+                boot_init: image.boot_init,
+                literal_area_collector: image.literal_area_collector,
+                init_args: image.init_args.clone(),
+                plain_args: image.plain_args.clone(),
+                isolate_fresh_ics: is_isolate,
+            };
+
+            let mut cs =
+                CodeServer::from_boot_snapshot(cs_input, resources, |id| cold_map.get(&id).cloned());
+            let code_path = Arc::new(RwLock::new(dreamvm_core_code::CodePath::new()));
+            atoms.attach_node_table(Arc::clone(&cs.nodes));
+            atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
+            crate::core_vm::install_code_path_hooks(&mut cs, &code_path);
+
+            let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
+                Arc::clone(&atoms),
+            ));
+            let ets_snaps: Vec<EtsTableSnapshot> = image
+                .ets_tables
+                .iter()
+                .map(|t| EtsTableSnapshot {
+                    id_num: t.id_num,
+                    tid_ref_id: t.tid_ref_id,
+                    table_type: t.table_type,
+                    named_table: t.named_table,
+                    name_atom: t.name_atom,
+                    owner_pid: t.owner_pid,
+                    access: t.access,
+                    keypos_1based: t.keypos_1based,
+                    read_concurrency: t.read_concurrency,
+                    write_concurrency: t.write_concurrency,
+                    compressed: t.compressed,
+                    decentralized_counters: t.decentralized_counters,
+                    heir: t
+                        .heir
+                        .as_ref()
+                        .map(|(hp, opt_r)| (*hp, opt_r.as_ref().map(&resolve_row))),
+                    rows: t.rows.iter().map(&resolve_row).collect(),
+                })
+                .collect();
+            ets_registry
+                .restore_boot_snapshot(image.ets_next_id, ets_snaps)
+                .map_err(|e| {
+                    SnapshotDecodeError::RehydrateFailed(format!("ETS restore failed: {e:?}"))
+                })?;
+
+            let max_actor_sched = image
+                .actors
+                .iter()
+                .map(|a| usize::from(a.sched_id) + 1)
+                .max()
+                .unwrap_or(1);
+            let mut effective_cfg = config.clone();
+            effective_cfg.schedulers = effective_cfg.schedulers.max(max_actor_sched);
+            effective_cfg.multi_threaded = false;
+
+            let cs_arc = Arc::new(cs);
+            let mut sim = SimCluster::with_code_and_atoms(
+                effective_cfg.schedulers,
+                effective_cfg.seed,
+                Arc::clone(&cs_arc),
+                Arc::clone(&atoms),
+            );
+            let fallback_mod = tpl
+                .modules_by_id
+                .iter()
+                .flatten()
+                .next()
+                .cloned();
+            let mut restored_actors = Vec::with_capacity(image.actors.len());
+            for a in &image.actors {
+                let mod_arc = cs_arc
+                    .get_arc_by_id(a.active_mod_id)
+                    .cloned()
+                    .or_else(|| fallback_mod.clone())
+                    .ok_or_else(|| {
+                        SnapshotDecodeError::RehydrateFailed(format!(
+                            "missing active_mod_id={} for actor {:?}",
+                            a.active_mod_id, a.pid
+                        ))
+                    })?;
+                let bins = a
+                    .bin_slots
+                    .iter()
+                    .map(|opt| {
+                        opt.and_then(|bi| rehydrated_bins.get(bi as usize).cloned())
+                    })
+                    .collect();
+                let cold_carriers = a
+                    .cold_handles
+                    .iter()
+                    .filter_map(|id| cold_map.get(id).cloned())
+                    .collect();
+                restored_actors.push(RestoredActorInput {
+                    sched_id: a.sched_id,
+                    slot_idx: a.slot_idx,
+                    generation: a.generation,
+                    initial_call: a.initial_call,
+                    pid: a.pid,
+                    status: a.status,
+                    trap_exit: a.trap_exit,
+                    gates: a.gates,
+                    pc: a.pc,
+                    reds: a.reds,
+                    total_reds: a.total_reds,
+                    timer_remaining_ms: a.timer_remaining_ms,
+                    reply_alias_token: a.reply_alias_token,
+                    msg_head: a.msg_head,
+                    save_cursor: a.save_cursor,
+                    x: a.x,
+                    y_top: a.y_top,
+                    x_live: a.x_live,
+                    prio_save_cursor: a.prio_save_cursor,
+                    x_ext: a.x_ext.clone(),
+                    old_space: a.old_words.to_old_space(),
+                    bins,
+                    cold_carriers,
+                    group_leader: a.group_leader,
+                    process_dict: a.process_dict.clone(),
+                    mailbox_entries: a.mailbox_entries.clone(),
+                    mailbox_markers: a.mailbox_markers,
+                    mailbox_unread_count: a.mailbox_unread_count,
+                    monitors: a.monitors.clone(),
+                    links: a.links.clone(),
+                    module: mod_arc,
+                    active_mod_id: a.active_mod_id,
+                    call_frames: a.call_frames.clone(),
+                    catch_frames: a.catch_frames.clone(),
+                    saved_words: a.saved_words.clone(),
+                    cold_meta: a.cold_meta.clone(),
+                });
+            }
+            sim.restore_snapshot_actors(restored_actors, &image.registered_names);
+
+            let mut vm = Self::assemble_from_restored_parts(
+                sim,
+                Arc::clone(&atoms),
+                cs_arc,
+                code_path,
+                ets_registry,
+                effective_cfg,
+                image.kernel_io_ready,
+                isolate_state.clone(),
+            );
+            if let Some(ref st) = isolate_state {
+                st.apply_realm_policies(&mut vm);
+            }
+            Ok(vm)
+        })
+        .map(|v| {
+            built_opt = Some(Ok(v));
+        })
+        .unwrap_or_else(|e| {
+            built_opt = Some(Err(e));
+        });
+
+        built_opt.expect("restore closure ran")
+    }
+}
+
+pub(crate) fn fresh_os_csprng_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if ring::rand::SystemRandom::new().fill(&mut buf).is_ok() {
+        u64::from_le_bytes(buf)
+    } else {
+        0x9E37_79B9_7F4A_7C15
+    }
+}
+
+// ============================================================================
+// Compact Binary Reader / Writer & Rust `.rodata` Codegen Helpers
+// ============================================================================
+
+fn write_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(u8::from(v));
+}
+
+fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_opt_u32(out: &mut Vec<u8>, v: Option<u32>) {
+    match v {
+        None => write_bool(out, false),
+        Some(n) => {
+            write_bool(out, true);
+            write_u32(out, n);
+        }
+    }
+}
+
+fn write_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        None => write_bool(out, false),
+        Some(n) => {
+            write_bool(out, true);
+            write_u64(out, n);
+        }
+    }
+}
+
+fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    write_u32(out, b.len() as u32);
+    out.extend_from_slice(b);
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    write_bytes(out, s.as_bytes());
+}
+
+fn write_words(out: &mut Vec<u8>, words: &[RawWord]) {
+    write_u32(out, words.len() as u32);
+    for &w in words {
+        write_u64(out, w.0);
+    }
+}
+
+fn write_insns(out: &mut Vec<u8>, insns: &[Insn]) {
+    write_u32(out, insns.len() as u32);
+    for &i in insns {
+        write_u64(out, i.0);
+    }
+}
+
+fn write_cold_ids(out: &mut Vec<u8>, ids: &[ColdHandleId]) {
+    write_u32(out, ids.len() as u32);
+    for id in ids {
+        write_u32(out, id.slot_idx);
+        write_u32(out, id.generation);
+        out.push(id.kind as u8);
+    }
+}
+
+fn write_detached_row_rec(out: &mut Vec<u8>, rec: &DetachedRowRecord) {
+    write_words(out, &rec.words);
+    write_u32(out, rec.bin_indices.len() as u32);
+    for &bi in &rec.bin_indices {
+        write_u32(out, bi);
+    }
+    write_cold_ids(out, &rec.cold_ids);
+    write_u64(out, rec.root.0);
+}
+
+fn read_detached_row_rec(cur: &mut SnapReader<'_>) -> Result<DetachedRowRecord, SnapshotDecodeError> {
+    let words = cur.read_words()?;
+    let b_len = cur.read_u32()? as usize;
+    let mut bin_indices = Vec::with_capacity(b_len);
+    for _ in 0..b_len {
+        bin_indices.push(cur.read_u32()?);
+    }
+    let cold_ids = cur.read_cold_ids()?;
+    let root = RawWord(cur.read_u64()?);
+    Ok(DetachedRowRecord {
+        words,
+        bin_indices,
+        cold_ids,
+        root,
+    })
+}
+
+fn encode_cold_descriptor(out: &mut Vec<u8>, desc: &BootColdDescriptor) {
+    match desc {
+        BootColdDescriptor::Counters {
+            size,
+            stripes,
+            values,
+        } => {
+            out.push(1);
+            write_u32(out, *size as u32);
+            write_u32(out, *stripes as u32);
+            write_u32(out, values.len() as u32);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        BootColdDescriptor::Atomics { signed, words } => {
+            out.push(2);
+            write_bool(out, *signed);
+            write_u32(out, words.len() as u32);
+            for &v in words {
+                write_u64(out, v);
+            }
+        }
+        BootColdDescriptor::CompiledRegex { spec_bytes } => {
+            out.push(3);
+            write_bytes(out, spec_bytes);
+        }
+        BootColdDescriptor::PrimBuffer { bytes } => {
+            out.push(4);
+            write_bytes(out, bytes);
+        }
+        BootColdDescriptor::Tty { spec_bytes } => {
+            out.push(5);
+            write_bytes(out, spec_bytes);
+        }
+        BootColdDescriptor::CompiledPattern { is_bm, patterns } => {
+            out.push(6);
+            write_bool(out, *is_bm);
+            write_u32(out, patterns.len() as u32);
+            for p in patterns {
+                write_bytes(out, p);
+            }
+        }
+        BootColdDescriptor::MagicCounters { values } => {
+            out.push(7);
+            write_u32(out, values.len() as u32);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        BootColdDescriptor::MagicAtomics { signed, words } => {
+            out.push(8);
+            write_bool(out, *signed);
+            write_u32(out, words.len() as u32);
+            for &v in words {
+                write_u64(out, v);
+            }
+        }
+    }
+}
+
+fn decode_cold_descriptor(
+    cur: &mut SnapReader<'_>,
+) -> Result<BootColdDescriptor, SnapshotDecodeError> {
+    match cur.read_u8()? {
+        1 => {
+            let size = cur.read_u32()? as usize;
+            let stripes = cur.read_u32()? as usize;
+            let n = cur.read_u32()? as usize;
+            let mut values = Vec::with_capacity(n);
+            for _ in 0..n {
+                values.push(cur.read_u64()? as i64);
+            }
+            Ok(BootColdDescriptor::Counters {
+                size,
+                stripes,
+                values,
+            })
+        }
+        2 => {
+            let signed = cur.read_bool()?;
+            let n = cur.read_u32()? as usize;
+            let mut words = Vec::with_capacity(n);
+            for _ in 0..n {
+                words.push(cur.read_u64()?);
+            }
+            Ok(BootColdDescriptor::Atomics { signed, words })
+        }
+        3 => Ok(BootColdDescriptor::CompiledRegex {
+            spec_bytes: cur.read_bytes()?,
+        }),
+        4 => Ok(BootColdDescriptor::PrimBuffer {
+            bytes: cur.read_bytes()?,
+        }),
+        5 => Ok(BootColdDescriptor::Tty {
+            spec_bytes: cur.read_bytes()?,
+        }),
+        6 => {
+            let is_bm = cur.read_bool()?;
+            let n = cur.read_u32()? as usize;
+            let mut patterns = Vec::with_capacity(n);
+            for _ in 0..n {
+                patterns.push(cur.read_bytes()?);
+            }
+            Ok(BootColdDescriptor::CompiledPattern { is_bm, patterns })
+        }
+        7 => {
+            let n = cur.read_u32()? as usize;
+            let mut values = Vec::with_capacity(n);
+            for _ in 0..n {
+                values.push(cur.read_u64()? as i64);
+            }
+            Ok(BootColdDescriptor::MagicCounters { values })
+        }
+        8 => {
+            let signed = cur.read_bool()?;
+            let n = cur.read_u32()? as usize;
+            let mut words = Vec::with_capacity(n);
+            for _ in 0..n {
+                words.push(cur.read_u64()?);
+            }
+            Ok(BootColdDescriptor::MagicAtomics { signed, words })
+        }
+        tag => Err(SnapshotDecodeError::CorruptPayload(format!(
+            "unknown BootColdDescriptor tag {tag}"
+        ))),
+    }
+}
+
+fn encode_ets_table_rec(out: &mut Vec<u8>, t: &EtsTableRecord) {
+    write_u64(out, t.id_num);
+    write_u64(out, t.tid_ref_id);
+    out.push(match t.table_type {
+        TableType::Set => 0,
+        TableType::OrderedSet => 1,
+        TableType::Bag => 2,
+        TableType::DuplicateBag => 3,
+    });
+    write_bool(out, t.named_table);
+    write_u32(out, t.name_atom);
+    write_u64(out, t.owner_pid.0);
+    out.push(match t.access {
+        AccessMode::Public => 0,
+        AccessMode::Protected => 1,
+        AccessMode::Private => 2,
+    });
+    write_u32(out, t.keypos_1based as u32);
+    write_bool(out, t.read_concurrency);
+    match t.write_concurrency {
+        WriteConcurrency::Off => out.push(0),
+        WriteConcurrency::On => out.push(1),
+        WriteConcurrency::Auto => out.push(2),
+        WriteConcurrency::ExplicitLocks(n) => {
+            out.push(3);
+            write_u32(out, n);
+        }
+    }
+    write_bool(out, t.compressed);
+    write_bool(out, t.decentralized_counters);
+    match &t.heir {
+        None => write_bool(out, false),
+        Some((hp, opt_r)) => {
+            write_bool(out, true);
+            write_u64(out, hp.0);
+            match opt_r {
+                None => write_bool(out, false),
+                Some(r) => {
+                    write_bool(out, true);
+                    write_detached_row_rec(out, r);
+                }
+            }
+        }
+    }
+    write_u32(out, t.rows.len() as u32);
+    for r in &t.rows {
+        write_detached_row_rec(out, r);
+    }
+}
+
+fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, SnapshotDecodeError> {
+    let id_num = cur.read_u64()?;
+    let tid_ref_id = cur.read_u64()?;
+    let table_type = match cur.read_u8()? {
+        0 => TableType::Set,
+        1 => TableType::OrderedSet,
+        2 => TableType::Bag,
+        3 => TableType::DuplicateBag,
+        v => {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "bad EtsTableType {v}"
+            )));
+        }
+    };
+    let named_table = cur.read_bool()?;
+    let name_atom = cur.read_u32()?;
+    let owner_pid = RawWord(cur.read_u64()?);
+    let access = match cur.read_u8()? {
+        0 => AccessMode::Public,
+        1 => AccessMode::Protected,
+        2 => AccessMode::Private,
+        v => {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "bad AccessMode {v}"
+            )));
+        }
+    };
+    let keypos_1based = cur.read_u32()? as usize;
+    let read_concurrency = cur.read_bool()?;
+    let write_concurrency = match cur.read_u8()? {
+        0 => WriteConcurrency::Off,
+        1 => WriteConcurrency::On,
+        2 => WriteConcurrency::Auto,
+        3 => WriteConcurrency::ExplicitLocks(cur.read_u32()?),
+        v => {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "bad WriteConcurrency {v}"
+            )));
+        }
+    };
+    let compressed = cur.read_bool()?;
+    let decentralized_counters = cur.read_bool()?;
+    let heir = if cur.read_bool()? {
+        let hp = RawWord(cur.read_u64()?);
+        let r = if cur.read_bool()? {
+            Some(read_detached_row_rec(cur)?)
+        } else {
+            None
+        };
+        Some((hp, r))
+    } else {
+        None
+    };
+    let r_len = cur.read_u32()? as usize;
+    let mut rows = Vec::with_capacity(r_len);
+    for _ in 0..r_len {
+        rows.push(read_detached_row_rec(cur)?);
+    }
+    Ok(EtsTableRecord {
+        id_num,
+        tid_ref_id,
+        table_type,
+        named_table,
+        name_atom,
+        owner_pid,
+        access,
+        keypos_1based,
+        read_concurrency,
+        write_concurrency,
+        compressed,
+        decentralized_counters,
+        heir,
+        rows,
+    })
+}
+
+fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
+    out.extend_from_slice(&a.sched_id.to_le_bytes());
+    write_u32(out, a.slot_idx);
+    out.extend_from_slice(&a.generation.to_le_bytes());
+    match a.initial_call {
+        None => write_bool(out, false),
+        Some((m, f, ar)) => {
+            write_bool(out, true);
+            write_u32(out, m);
+            write_u32(out, f);
+            out.push(ar);
+        }
+    }
+    write_u64(out, a.pid.0);
+    out.push(match a.status {
+        ActorStatus::Runnable => 0,
+        ActorStatus::WaitingRecv => 1,
+        ActorStatus::WaitingTimer => 2,
+        ActorStatus::Suspended => 3,
+        ActorStatus::Completed => 4,
+        ActorStatus::Faulted => 5,
+    });
+    write_bool(out, a.trap_exit);
+    write_u32(out, a.gates);
+    write_u32(out, a.pc);
+    write_u32(out, a.reds);
+    write_u64(out, a.total_reds);
+    write_opt_u64(out, a.timer_remaining_ms);
+    write_u64(out, a.reply_alias_token);
+    write_u32(out, a.msg_head);
+    write_u32(out, a.save_cursor);
+    for &xw in &a.x {
+        write_u64(out, xw.0);
+    }
+    write_u32(out, a.y_top);
+    out.extend_from_slice(&a.x_live.to_le_bytes());
+    out.extend_from_slice(&a.prio_save_cursor.to_le_bytes());
+    write_words(out, &a.x_ext);
+
+    write_u32(out, a.bin_slots.len() as u32);
+    for opt in &a.bin_slots {
+        write_opt_u32(out, *opt);
+    }
+    write_cold_ids(out, &a.cold_handles);
+    write_u64(out, a.group_leader.0);
+    write_u32(out, a.process_dict.len() as u32);
+    for &(k, v) in &a.process_dict {
+        write_u64(out, k.0);
+        write_u64(out, v.0);
+    }
+    write_words(out, &a.mailbox_entries);
+    for m in &a.mailbox_markers {
+        write_u32(out, m.abs_idx);
+        out.extend_from_slice(&m.ref_tag16.to_le_bytes());
+        write_bool(out, m.active);
+    }
+    write_u32(out, a.mailbox_unread_count);
+
+    write_u32(out, a.monitors.len() as u32);
+    for m in &a.monitors {
+        write_u64(out, m.monitor_ref);
+        write_u64(out, m.observer_pid.0);
+        write_u32(out, m.named_target_atom);
+    }
+    write_words(out, &a.links);
+    write_u32(out, a.active_mod_id);
+
+    write_u32(out, a.call_frames.len() as u32);
+    for cf in &a.call_frames {
+        write_u32(out, cf.caller_mod_id);
+        write_u32(out, cf.ret_pc);
+        write_u32(out, cf.saved_base);
+        out.push(cf.ret_dst);
+        out.push(cf.saved_count);
+    }
+    write_u32(out, a.catch_frames.len() as u32);
+    for kf in &a.catch_frames {
+        write_u32(out, kf.handler_pc);
+        write_u32(out, kf.y_stack_depth);
+        write_u32(out, kf.call_depth);
+        write_u32(out, kf.mod_id);
+        out.push(match kf.kind {
+            dreamvm_core_code::CatchKind::LegacyCatch => 0,
+            dreamvm_core_code::CatchKind::StructuredTry => 1,
+        });
+    }
+    write_words(out, &a.saved_words);
+
+    match &a.cold_meta {
+        None => write_bool(out, false),
+        Some(cm) => {
+            write_bool(out, true);
+            out.extend_from_slice(&cm.bound_scheduler.to_le_bytes());
+            out.push(match cm.priority {
+                dreamvm_core_actor::ProcessPriority::Max => 0,
+                dreamvm_core_actor::ProcessPriority::High => 1,
+                dreamvm_core_actor::ProcessPriority::Normal => 2,
+                dreamvm_core_actor::ProcessPriority::Low => 3,
+            });
+            write_bool(out, cm.system_process);
+            write_u32(out, cm.outbound_monitors.len() as u32);
+            for om in &cm.outbound_monitors {
+                write_u64(out, om.monitor_ref);
+                write_u64(out, om.target.0);
+                write_u32(out, om.name);
+            }
+            write_u32(out, cm.active_aliases.len() as u32);
+            for &al in &cm.active_aliases {
+                write_u64(out, al);
+            }
+            write_u64(out, cm.max_heap.size);
+            write_bool(out, cm.max_heap.kill);
+            write_bool(out, cm.max_heap.error_logger);
+            write_bool(out, cm.max_heap.include_shared_binaries);
+            write_bool(out, cm.off_heap_message_queue);
+            write_u64(out, cm.min_heap_size);
+            write_opt_u32(out, cm.fullsweep_after);
+            write_u64(out, cm.min_bin_vheap_size);
+            write_bool(out, cm.hibernated);
+            write_opt_u32(out, cm.error_handler);
+            write_bool(out, cm.sensitive);
+        }
+    }
+}
+
+fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, SnapshotDecodeError> {
+    let sched_id = cur.read_u16()?;
+    let slot_idx = cur.read_u32()?;
+    let generation = cur.read_u16()?;
+    let initial_call = if cur.read_bool()? {
+        Some((cur.read_u32()?, cur.read_u32()?, cur.read_u8()?))
+    } else {
+        None
+    };
+    let pid = RawWord(cur.read_u64()?);
+    let status = match cur.read_u8()? {
+        0 => ActorStatus::Runnable,
+        1 => ActorStatus::WaitingRecv,
+        2 => ActorStatus::WaitingTimer,
+        3 => ActorStatus::Suspended,
+        4 => ActorStatus::Completed,
+        5 => ActorStatus::Faulted,
+        v => {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "bad ActorStatus {v}"
+            )));
+        }
+    };
+    let trap_exit = cur.read_bool()?;
+    let gates = cur.read_u32()?;
+    let pc = cur.read_u32()?;
+    let reds = cur.read_u32()?;
+    let total_reds = cur.read_u64()?;
+    let timer_remaining_ms = cur.read_opt_u64()?;
+    let reply_alias_token = cur.read_u64()?;
+    let msg_head = cur.read_u32()?;
+    let save_cursor = cur.read_u32()?;
+    let mut x = [RawWord::NIL; 6];
+    for slot in &mut x {
+        *slot = RawWord(cur.read_u64()?);
+    }
+    let y_top = cur.read_u32()?;
+    let x_live = cur.read_u16()?;
+    let prio_save_cursor = cur.read_u16()?;
+    let x_ext = cur.read_words()?;
+
+    let bs_len = cur.read_u32()? as usize;
+    let mut bin_slots = Vec::with_capacity(bs_len);
+    for _ in 0..bs_len {
+        bin_slots.push(cur.read_opt_u32()?);
+    }
+    let cold_handles = cur.read_cold_ids()?;
+    let group_leader = RawWord(cur.read_u64()?);
+    let pd_len = cur.read_u32()? as usize;
+    let mut process_dict = Vec::with_capacity(pd_len);
+    for _ in 0..pd_len {
+        process_dict.push((RawWord(cur.read_u64()?), RawWord(cur.read_u64()?)));
+    }
+    let mailbox_entries = cur.read_words()?;
+    let mut mailbox_markers = [RecvMarkerSlot::default(); RECV_MARKER_SLOTS];
+    for m in &mut mailbox_markers {
+        m.abs_idx = cur.read_u32()?;
+        m.ref_tag16 = cur.read_u16()?;
+        m.active = cur.read_bool()?;
+    }
+    let mailbox_unread_count = cur.read_u32()?;
+
+    let mon_len = cur.read_u32()? as usize;
+    let mut monitors = Vec::with_capacity(mon_len);
+    for _ in 0..mon_len {
+        monitors.push(MonitorEntry {
+            monitor_ref: cur.read_u64()?,
+            observer_pid: RawWord(cur.read_u64()?),
+            named_target_atom: cur.read_u32()?,
+        });
+    }
+    let links = cur.read_words()?;
+    let active_mod_id = cur.read_u32()?;
+
+    let cf_len = cur.read_u32()? as usize;
+    let mut call_frames = Vec::with_capacity(cf_len);
+    for _ in 0..cf_len {
+        call_frames.push(CallFrame {
+            caller_mod_id: cur.read_u32()?,
+            ret_pc: cur.read_u32()?,
+            saved_base: cur.read_u32()?,
+            ret_dst: cur.read_u8()?,
+            saved_count: cur.read_u8()?,
+        });
+    }
+    let kf_len = cur.read_u32()? as usize;
+    let mut catch_frames = Vec::with_capacity(kf_len);
+    for _ in 0..kf_len {
+        catch_frames.push(CatchFrame {
+            handler_pc: cur.read_u32()?,
+            y_stack_depth: cur.read_u32()?,
+            call_depth: cur.read_u32()?,
+            mod_id: cur.read_u32()?,
+            kind: match cur.read_u8()? {
+                0 => dreamvm_core_code::CatchKind::LegacyCatch,
+                _ => dreamvm_core_code::CatchKind::StructuredTry,
+            },
+        });
+    }
+    let saved_words = cur.read_words()?;
+
+    let cold_meta = if cur.read_bool()? {
+        let bound_scheduler = cur.read_u16()?;
+        let priority = match cur.read_u8()? {
+            0 => dreamvm_core_actor::ProcessPriority::Max,
+            1 => dreamvm_core_actor::ProcessPriority::High,
+            2 => dreamvm_core_actor::ProcessPriority::Normal,
+            _ => dreamvm_core_actor::ProcessPriority::Low,
+        };
+        let system_process = cur.read_bool()?;
+        let om_len = cur.read_u32()? as usize;
+        let mut outbound_monitors = Vec::with_capacity(om_len);
+        for _ in 0..om_len {
+            outbound_monitors.push(OriginMonitor {
+                monitor_ref: cur.read_u64()?,
+                target: RawWord(cur.read_u64()?),
+                name: cur.read_u32()?,
+            });
+        }
+        let al_len = cur.read_u32()? as usize;
+        let mut active_aliases = Vec::with_capacity(al_len);
+        for _ in 0..al_len {
+            active_aliases.push(cur.read_u64()?);
+        }
+        let max_heap = MaxHeapSize {
+            size: cur.read_u64()?,
+            kill: cur.read_bool()?,
+            error_logger: cur.read_bool()?,
+            include_shared_binaries: cur.read_bool()?,
+        };
+        let off_heap_message_queue = cur.read_bool()?;
+        let min_heap_size = cur.read_u64()?;
+        let fullsweep_after = cur.read_opt_u32()?;
+        let min_bin_vheap_size = cur.read_u64()?;
+        let hibernated = cur.read_bool()?;
+        let error_handler = cur.read_opt_u32()?;
+        let sensitive = cur.read_bool()?;
+        Some(ActorColdSnapshotMeta {
+            bound_scheduler,
+            priority,
+            system_process,
+            outbound_monitors,
+            active_aliases,
+            max_heap,
+            off_heap_message_queue,
+            min_heap_size,
+            fullsweep_after,
+            min_bin_vheap_size,
+            hibernated,
+            error_handler,
+            sensitive,
+        })
+    } else {
+        None
+    };
+
+    Ok(ActorBootRecord {
+        sched_id,
+        slot_idx,
+        generation,
+        initial_call,
+        pid,
+        status,
+        trap_exit,
+        gates,
+        pc,
+        reds,
+        total_reds,
+        timer_remaining_ms,
+        reply_alias_token,
+        msg_head,
+        save_cursor,
+        x,
+        y_top,
+        x_live,
+        prio_save_cursor,
+        x_ext,
+        old_words: WordsBacking::Static(&[]),
+        bin_slots,
+        cold_handles,
+        group_leader,
+        process_dict,
+        mailbox_entries,
+        mailbox_markers,
+        mailbox_unread_count,
+        monitors,
+        links,
+        active_mod_id,
+        call_frames,
+        catch_frames,
+        saved_words,
+        cold_meta,
+    })
+}
+
+struct SnapReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapReader<'a> {
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], SnapshotDecodeError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| SnapshotDecodeError::CorruptPayload("offset overflow".to_owned()))?;
+        let slice = self.buf.get(self.pos..end).ok_or_else(|| {
+            SnapshotDecodeError::CorruptPayload("unexpected EOF".to_owned())
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, SnapshotDecodeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, SnapshotDecodeError> {
+        Ok(self.read_u8()? != 0)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, SnapshotDecodeError> {
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, SnapshotDecodeError> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, SnapshotDecodeError> {
+        let s = self.take(4)?;
+        Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, SnapshotDecodeError> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_opt_u32(&mut self) -> Result<Option<u32>, SnapshotDecodeError> {
+        if self.read_bool()? {
+            Ok(Some(self.read_u32()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_opt_u64(&mut self) -> Result<Option<u64>, SnapshotDecodeError> {
+        if self.read_bool()? {
+            Ok(Some(self.read_u64()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_arr16(&mut self) -> Result<[u8; 16], SnapshotDecodeError> {
+        let s = self.take(16)?;
+        let mut out = [0u8; 16];
+        out.copy_from_slice(s);
+        Ok(out)
+    }
+
+    fn read_bytes(&mut self) -> Result<Vec<u8>, SnapshotDecodeError> {
+        let len = self.read_u32()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn read_str(&mut self) -> Result<String, SnapshotDecodeError> {
+        let bytes = self.read_bytes()?;
+        String::from_utf8(bytes)
+            .map_err(|e| SnapshotDecodeError::CorruptPayload(format!("invalid UTF-8: {e}")))
+    }
+
+    fn read_words(&mut self) -> Result<Vec<RawWord>, SnapshotDecodeError> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.take(len.checked_mul(8).ok_or_else(|| {
+            SnapshotDecodeError::CorruptPayload("words length overflow".to_owned())
+        })?)?;
+        let mut out = Vec::with_capacity(len);
+        for chunk in bytes.chunks_exact(8) {
+            out.push(RawWord(u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])));
+        }
+        Ok(out)
+    }
+
+    fn read_insns(&mut self) -> Result<Vec<Insn>, SnapshotDecodeError> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.take(len.checked_mul(8).ok_or_else(|| {
+            SnapshotDecodeError::CorruptPayload("insns length overflow".to_owned())
+        })?)?;
+        let mut out = Vec::with_capacity(len);
+        for chunk in bytes.chunks_exact(8) {
+            out.push(Insn(u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])));
+        }
+        Ok(out)
+    }
+
+    fn read_cold_ids(&mut self) -> Result<Vec<ColdHandleId>, SnapshotDecodeError> {
+        let len = self.read_u32()? as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let slot_idx = self.read_u32()?;
+            let generation = self.read_u32()?;
+            let kind_byte = self.read_u8()?;
+            let kind = dreamvm_core_heap::cold_resources::ColdKind::from_u8(kind_byte)
+                .ok_or_else(|| {
+                    SnapshotDecodeError::CorruptPayload(format!("invalid ColdKind {kind_byte}"))
+                })?;
+            out.push(ColdHandleId {
+                slot_idx,
+                generation,
+                kind,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn write_rust_aligned_bytes(out: &mut String, name: &str, bytes: &[u8]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "static {name}: AlignedBytes<{}> = AlignedBytes([", bytes.len());
+    for chunk in bytes.chunks(24) {
+        out.push_str("    ");
+        for b in chunk {
+            let _ = write!(out, "{b},");
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(out, "]);\n");
+}
+
+fn write_rust_aligned_words(out: &mut String, name: &str, words: &[RawWord]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "static {name}: AlignedWords<{}> = AlignedWords([", words.len());
+    for chunk in words.chunks(6) {
+        out.push_str("    ");
+        for w in chunk {
+            let _ = write!(out, "RawWord({:#x}),", w.0);
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(out, "]);\n");
+}
+
+fn write_rust_aligned_insns(out: &mut String, name: &str, insns: &[Insn]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "static {name}: AlignedInsns<{}> = AlignedInsns([", insns.len());
+    for chunk in insns.chunks(6) {
+        out.push_str("    ");
+        for i in chunk {
+            let _ = write!(out, "Insn({:#x}),", i.0);
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(out, "]);\n");
+}
