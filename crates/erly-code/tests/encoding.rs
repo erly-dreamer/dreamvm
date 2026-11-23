@@ -442,7 +442,9 @@ fn del_path_name_variant_encodes_atom() {
 
 #[test]
 fn del_path_name_moves_atom_into_envelope() {
-    let name = make_atom("mnesia");
+    // Use a >22-byte application name so `Atom` is `Shared(Arc<str>)` rather
+    // than stack-inlined, letting `.as_ptr()` verify zero heap reallocation.
+    let name = make_atom("long_application_name_over_inline_limit");
     let name_ptr = name.as_str().as_ptr();
 
     let env = encode_del_path_call(PathNameOrDir::Name(name));

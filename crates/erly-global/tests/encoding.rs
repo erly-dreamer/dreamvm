@@ -300,7 +300,9 @@ fn set_lock_nodes_args_is_list_with_id_and_node_list() {
 
 #[test]
 fn set_lock_nodes_moves_canonical_node_atom_into_envelope() {
-    let node = NodeName::parse("peer@127.0.0.1").expect("valid node name");
+    // Use a >22-byte node name so `Atom` is `Shared(Arc<str>)` rather than
+    // stack-inlined, letting `.as_ptr()` verify zero heap reallocation.
+    let node = NodeName::parse("long_canonical_peer_node@127.0.0.1").expect("valid node name");
     let node_ptr = node.as_atom().as_str().as_ptr();
 
     let env = encode_set_lock_nodes_call(sample_lock_id(), vec![node]);

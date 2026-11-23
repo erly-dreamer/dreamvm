@@ -210,8 +210,12 @@ mod monitor_down_target_tests {
 
     #[test]
     fn decode_name_target() {
+        // Use a >22-byte node name so `Atom` is `Shared(Arc<str>)` rather than
+        // stack-inlined, letting `.as_ptr()` verify shared storage retention.
         let name = atom("worker");
-        let node_atom = atom("node@host");
+        let expected_node =
+            NodeName::parse("long_substrate_node_name@host.example").expect("valid node name");
+        let node_atom = atom("long_substrate_node_name@host.example");
         let node_storage = node_atom.as_str().as_ptr();
         let term = Term::Tuple(vec![Term::Atom(name.clone()), Term::Atom(node_atom)]);
         let target = try_from_down_object(&term).expect("valid name target");
@@ -223,7 +227,7 @@ mod monitor_down_target_tests {
             panic!("expected name target");
         };
         assert_eq!(decoded_name, name);
-        assert_eq!(node, test_node());
+        assert_eq!(node, expected_node);
         assert_eq!(node.as_atom().as_str().as_ptr(), node_storage);
     }
 
@@ -256,9 +260,13 @@ mod monitor_down_target_tests {
 
     #[test]
     fn to_term_round_trip_name() {
+        // Use a >22-byte node name so `Atom` is `Shared(Arc<str>)` rather than
+        // stack-inlined, letting `.as_ptr()` verify shared storage retention.
+        let _ = test_node();
         let target = MonitorDownTarget::Name {
             name: atom("worker"),
-            node: test_node(),
+            node: NodeName::parse("long_substrate_node_name@host.example")
+                .expect("valid node name"),
         };
         let node_storage = target_node_storage(&target);
         let term = target.to_term();

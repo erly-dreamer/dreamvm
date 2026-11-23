@@ -253,7 +253,10 @@ mod tests {
 
     #[test]
     fn named_monitor_term_retains_node_atom_storage() {
-        let node = NodeName::parse("test@host").expect("valid node name");
+        // Use a >22-byte node name so `Atom` is `Shared(Arc<str>)` rather than
+        // stack-inlined, letting `.as_ptr()` verify shared storage retention.
+        let node =
+            NodeName::parse("long_substrate_node_name@host.example").expect("valid node name");
         let node_storage = node.as_atom().as_str().as_ptr();
 
         let term = monitor_target_to_term(&MonitorTarget::Name(Atom::known("worker")), &node);

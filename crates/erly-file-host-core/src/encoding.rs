@@ -24,7 +24,6 @@
 //!   Same logic applies to ctime (i64 from `MetadataExt::ctime()`).
 
 use std::path::Path;
-use std::sync::LazyLock;
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
@@ -32,7 +31,7 @@ use erly_symbols::Atom;
 
 macro_rules! cached_atom {
     ($name:ident, $value:literal) => {
-        static $name: LazyLock<Atom> = LazyLock::new(|| Atom::known($value));
+        const $name: Atom = Atom::from_static($value);
     };
 }
 
@@ -115,8 +114,8 @@ cached_posix_atoms! {
     Exdev => EXDEV_ATOM = "exdev",
 }
 
-fn clone_cached(atom: &LazyLock<Atom>) -> Atom {
-    LazyLock::force(atom).clone()
+fn clone_cached(atom: &Atom) -> Atom {
+    atom.clone()
 }
 
 // ---------------------------------------------------------------------------

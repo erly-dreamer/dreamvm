@@ -79,7 +79,7 @@ fn deep_term_clone_equality_and_hash_are_safe_on_a_128_kib_stack() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn term_layout_remains_stable() {
-    assert_eq!(std::mem::size_of::<Term>(), 56);
+    assert_eq!(std::mem::size_of::<Term>(), 64);
     assert_eq!(std::mem::align_of::<Term>(), 8);
 }
 

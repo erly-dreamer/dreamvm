@@ -565,13 +565,14 @@ canonical helper set every crate is told to import.
     borrowed cursors rather than cloning suffixes. Map ordering uses iterative
     bottom-up merge continuations, retaining `O(n log n)` key sorting. Indices
     and merge scratch use fixed storage through OTP's flatmap limit; larger
-    maps share one heap allocation. Atoms reuse
-    `Arc<str>` from `erly-symbols`, and legacy atom transcoding validates and
+    maps share one heap allocation. Atoms use the 24-byte `erly-symbols`
+    representation (inline up to 22 UTF-8 bytes, borrowed `'static` literals,
+    or shared `Arc<str>` for longer dynamic atoms), and legacy atom transcoding validates and
     emits Latin-1 in one character pass with header backpatching. String
     extraction validates borrowed binary bytes before allocating its owned
     `String`, so malformed UTF-8 has no discarded payload allocation. Rare
     native-record and compiled-fun payloads are boxed so their fields do not
-    inflate every `Term`; the 64-bit layout is pinned at 56 bytes.
+    inflate every `Term`; the 64-bit layout is pinned at 64 bytes (one cache line).
   - Deep compound ordering uses an explicit heap worklist, including
     map-key sorting continuations, so native stack use does not grow
     with term depth.

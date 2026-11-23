@@ -450,7 +450,9 @@ fn encode_process_flag_save_calls_max_value() {
 
 #[test]
 fn encode_process_flag_save_calls_moves_pid_into_envelope() {
-    let pid = synthetic_pid();
+    // Use a >22-byte node name so `Atom` is `Shared(Arc<str>)` rather than
+    // stack-inlined, letting `.as_ptr()` verify zero heap reallocation.
+    let pid = Pid::new(Atom::known("long_canonical_peer_node@127.0.0.1"), 42, 0, 1);
     let node_ptr = pid.node().as_str().as_ptr();
 
     let env = encode_process_flag_save_calls_call(pid, 5);
