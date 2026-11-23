@@ -19,6 +19,7 @@ missing_panics_doc = "warn"
 
 [dependencies]
 dreamvm-core-word = { workspace = true }
+erly-term-hash = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 

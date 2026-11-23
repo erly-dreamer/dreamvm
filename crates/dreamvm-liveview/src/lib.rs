@@ -862,6 +862,8 @@ fn hamt_lookup_atom_budgeted<'a>(
     target_key: RawWord,
     work: &MapLookupBudget,
 ) -> Result<Option<RawWord>, ViewError> {
+    use dreamvm_native::__private::core_heap::hamt::{HamtNodeView, decode_hamt_node};
+
     let Some(hash) = immediate_key_hash(target_key) else {
         return Ok(None);
     };
@@ -869,46 +871,49 @@ fn hamt_lookup_atom_budgeted<'a>(
     loop {
         let tail = object_tail_checked(read, overflow, node, TAG_BOXED)?
             .ok_or(ViewError::ProjectionRefused)?;
-        let hdr = tail.first().ok_or(ViewError::ProjectionRefused)?.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-            return Err(ViewError::ProjectionRefused);
-        }
-        if RawWord::is_hamt_collision(hdr) {
-            let len = RawWord::hamt_child_len(hdr);
-            let pairs = tail.get(1..1 + len).ok_or(ViewError::ProjectionRefused)?;
-            work.admit(len)?;
-            for &leaf in pairs {
-                let Some([k_w, v_w]) = object_tail_checked(read, overflow, leaf, TAG_CONS)?
-                    .and_then(|s| s.first_chunk::<2>())
-                else {
-                    return Err(ViewError::ProjectionRefused);
-                };
-                if *k_w == target_key {
-                    return Ok(Some(*v_w));
+        match decode_hamt_node(tail).ok_or(ViewError::ProjectionRefused)? {
+            HamtNodeView::Collision {
+                pair_cnt,
+                inline_kvs,
+            } => {
+                work.admit(pair_cnt)?;
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[k_w, v_w] in pairs {
+                    if k_w == target_key {
+                        return Ok(Some(v_w));
+                    }
+                }
+                return Ok(None);
+            }
+            HamtNodeView::Champ {
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
+                if (datamap & bit) != 0 {
+                    work.admit(1)?;
+                    let slot = (datamap & (bit - 1)).count_ones() as usize;
+                    let pair = inline_kvs
+                        .get(2 * slot..2 * slot + 2)
+                        .ok_or(ViewError::ProjectionRefused)?;
+                    return Ok((pair[0] == target_key).then_some(pair[1]));
+                }
+                if (nodemap & bit) == 0 {
+                    work.admit(0)?;
+                    return Ok(None);
+                }
+                let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+                node = *subnodes
+                    .get(node_slot)
+                    .ok_or(ViewError::ProjectionRefused)?;
+                shift += 5;
+                if shift > 65 {
+                    return Ok(None);
                 }
             }
-            return Ok(None);
-        }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
-        let bitmap = RawWord::hamt_bitmap(hdr);
-        if (bitmap & bit) == 0 {
-            work.admit(0)?;
-            return Ok(None);
-        }
-        let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let entry = *tail
-            .get(RawWord::hamt_children_offset(hdr) + slot)
-            .ok_or(ViewError::ProjectionRefused)?;
-        if let Some([k_w, v_w]) =
-            object_tail_checked(read, overflow, entry, TAG_CONS)?.and_then(|s| s.first_chunk::<2>())
-        {
-            work.admit(1)?;
-            return Ok((*k_w == target_key).then_some(*v_w));
-        }
-        node = entry;
-        shift += 5;
-        if shift > 65 {
-            return Ok(None);
         }
     }
 }
@@ -921,55 +926,60 @@ fn hamt_lookup_binary_budgeted<'a>(
     needle: &[u8],
     work: &MapLookupBudget,
 ) -> Result<Option<RawWord>, ViewError> {
+    use dreamvm_native::__private::core_heap::hamt::{HamtNodeView, decode_hamt_node};
+
     let hash = binary_key_hash(needle);
     let mut shift = 0u32;
     loop {
         let tail = object_tail_checked(read, overflow, node, TAG_BOXED)?
             .ok_or(ViewError::ProjectionRefused)?;
-        let hdr = tail.first().ok_or(ViewError::ProjectionRefused)?.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-            return Err(ViewError::ProjectionRefused);
-        }
-        if RawWord::is_hamt_collision(hdr) {
-            let len = RawWord::hamt_child_len(hdr);
-            let pairs = tail.get(1..1 + len).ok_or(ViewError::ProjectionRefused)?;
-            work.admit(len)?;
-            for &leaf in pairs {
-                let Some([k_w, v_w]) = object_tail_checked(read, overflow, leaf, TAG_CONS)?
-                    .and_then(|s| s.first_chunk::<2>())
-                else {
-                    return Err(ViewError::ProjectionRefused);
-                };
-                if binary_key_eq(read, overflow, bins, *k_w, needle)? {
-                    return Ok(Some(*v_w));
+        match decode_hamt_node(tail).ok_or(ViewError::ProjectionRefused)? {
+            HamtNodeView::Collision {
+                pair_cnt,
+                inline_kvs,
+            } => {
+                work.admit(pair_cnt)?;
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[k_w, v_w] in pairs {
+                    if binary_key_eq(read, overflow, bins, k_w, needle)? {
+                        return Ok(Some(v_w));
+                    }
+                }
+                return Ok(None);
+            }
+            HamtNodeView::Champ {
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
+                if (datamap & bit) != 0 {
+                    work.admit(1)?;
+                    let slot = (datamap & (bit - 1)).count_ones() as usize;
+                    let pair = inline_kvs
+                        .get(2 * slot..2 * slot + 2)
+                        .ok_or(ViewError::ProjectionRefused)?;
+                    return Ok(if binary_key_eq(read, overflow, bins, pair[0], needle)? {
+                        Some(pair[1])
+                    } else {
+                        None
+                    });
+                }
+                if (nodemap & bit) == 0 {
+                    work.admit(0)?;
+                    return Ok(None);
+                }
+                let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+                node = *subnodes
+                    .get(node_slot)
+                    .ok_or(ViewError::ProjectionRefused)?;
+                shift += 5;
+                if shift > 65 {
+                    return Ok(None);
                 }
             }
-            return Ok(None);
-        }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
-        let bitmap = RawWord::hamt_bitmap(hdr);
-        if (bitmap & bit) == 0 {
-            work.admit(0)?;
-            return Ok(None);
-        }
-        let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let entry = *tail
-            .get(RawWord::hamt_children_offset(hdr) + slot)
-            .ok_or(ViewError::ProjectionRefused)?;
-        if let Some([k_w, v_w]) =
-            object_tail_checked(read, overflow, entry, TAG_CONS)?.and_then(|s| s.first_chunk::<2>())
-        {
-            work.admit(1)?;
-            return Ok(if binary_key_eq(read, overflow, bins, *k_w, needle)? {
-                Some(*v_w)
-            } else {
-                None
-            });
-        }
-        node = entry;
-        shift += 5;
-        if shift > 65 {
-            return Ok(None);
         }
     }
 }

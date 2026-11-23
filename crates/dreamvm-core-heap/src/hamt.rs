@@ -1,16 +1,20 @@
-//! Large map (`HDR_HAMT_NODE`): a 32-way bitmap-compressed persistent hash trie keyed by
-//! DREAM's zero-transcode 64-bit value hash (`dream_map_hash64`), consuming 5 hash bits per
-//! level (`13` bitmap levels + collision leaf nodes).
+//! Large map (`HDR_HAMT_NODE`): a 32-way dual-bitmap **CHAMP** (Compressed Hash-Array Mapped
+//! Prefix-tree) keyed by DREAM's zero-transcode 64-bit value hash (`dream_map_hash64`), consuming
+//! 5 hash bits per level (`13` CHAMP levels + inline collision nodes).
 //!
-//! Layout:
-//! - Head node (`2 + n` words): `[hamt_head_header(bitmap: u32), small(size), children...]`
-//! - Inner node (`1 + n` words): `[hamt_inner_header(bitmap: u32), children...]`
-//! - Collision node (`1 + n` words): `[hamt_collision_header(n), leaf_0..leaf_{n-1}]`
-//! - Leaves are `[K | V]` cons cells.
+//! Layout (`100%` Cheney-GC, `OverflowScratch`, literal-loader, and JIT `map_size` compatible;
+//! **zero `TAG_CONS` leaf allocations**):
+//! - **Head CHAMP node** (`3 + 2 * data_cnt + node_cnt` words):
+//!   `[champ_header(true, datamap, nodemap), small(size), champ_meta_word(nodemap), k_0, v_0, .., sub_0, ..]`
+//! - **Inner CHAMP node** (`2 + 2 * data_cnt + node_cnt` words):
+//!   `[champ_header(false, datamap, nodemap), champ_meta_word(nodemap), k_0, v_0, .., sub_0, ..]`
+//! - **Inline Collision node** (`2 + 2 * pair_cnt` words, `shift >= 65`):
+//!   `[champ_collision_header(pair_cnt), champ_collision_meta_word(pair_cnt), k_0, v_0, ..]`
 //!
 //! Maps of `<= 32` keys stay `FlatMap`; inserting a 33rd distinct key promotes directly to a
-//! 32-way `HAMT`. Path-copying inserts and removals copy children through fixed `[RawWord; 33]`
-//! stack buffers with zero heap `Vec` allocations.
+//! 32-way CHAMP trie. Path-copying inserts, updates, and removals copy node bodies through fixed
+//! `[RawWord; 66]` stack buffers with zero heap `Vec` allocations on CHAMP nodes, and single-entry
+//! inner/collision subtries compact upward into their parent's `datamap` so trie shape is canonical.
 
 use core::hint::cold_path;
 use std::collections::HashMap;
@@ -37,11 +41,243 @@ const HAMT_MASK: u64 = (HAMT_FANOUT as u64) - 1; // 31
 const HAMT_MAX_SHIFT: u32 = 65;
 const HAMT_MAX_LEVEL: usize = 13;
 
+/// Max words after `hdr` in any CHAMP bitmap node: `[size?, meta, 32 * (k, v)]` = `66` words.
+const CHAMP_MAX_BODY_WORDS: usize = 2 + 2 * HAMT_FANOUT;
+
 /// The most child steps from a trie's head to a leaf: 13 bitmap levels plus a collision node.
 pub const HAMT_MAX_PATH: usize = 14;
 
 /// Work iterations per reduction for sliced structural `HAMT` merge.
 pub const MAP_MERGE_ITERATIONS_PER_RED: u64 = 16;
+
+const HAMT_COLLISION_FLAG: u64 = 1 << 7;
+const HAMT_HEAD_FLAG: u64 = 1 << 8;
+const CHAMP_HEAD_LOW9: u64 = HAMT_HEAD_FLAG | HAMT_COLLISION_FLAG | HDR_HAMT_NODE;
+const CHAMP_META_KIND: i64 = 1;
+const COLLISION_META_KIND: i64 = 2;
+const CHAMP_META_TAG: i64 = CHAMP_META_KIND << 32;
+const COLLISION_META_TAG: i64 = COLLISION_META_KIND << 32;
+
+// ============================================================================
+// Dual-Bitmap CHAMP Node Encoding & Canonical Decoder
+// ============================================================================
+
+/// Encodes a CHAMP head or inner `HDR_HAMT_NODE` header word.
+///
+/// Pure-data nodes (`nodemap == 0`, >85% of inner nodes) omit the `meta` word completely
+/// (`payload_len = 2 * popcnt(datamap)`). Branch nodes (`nodemap != 0`) store `champ_meta_word`
+/// at `payload[0]` (`payload_len = 1 + 2 * popcnt(datamap) + popcnt(nodemap)`).
+#[inline(always)]
+pub const fn champ_header(is_head: bool, datamap: u32, nodemap: u32) -> RawWord {
+    debug_assert!((datamap & nodemap) == 0);
+    let meta_words = if nodemap == 0 { 0 } else { 1 };
+    let payload_len =
+        meta_words + 2 * (datamap.count_ones() as u64) + (nodemap.count_ones() as u64);
+    let head_bit = if is_head { HAMT_HEAD_FLAG } else { 0 };
+    RawWord(
+        ((datamap as u64) << 32)
+            | (payload_len << 9)
+            | head_bit
+            | HAMT_COLLISION_FLAG
+            | HDR_HAMT_NODE,
+    )
+}
+
+/// Immediate `TAG_SMALL` metadata word stored at `tail[children_offset]` in a CHAMP bitmap node.
+#[inline(always)]
+pub const fn champ_meta_word(nodemap: u32) -> RawWord {
+    RawWord::small(CHAMP_META_TAG | (nodemap as i64))
+}
+
+/// Encodes an inline-pair `HDR_HAMT_NODE` collision bucket header (`1 + 2 * pair_cnt` payload words).
+#[inline(always)]
+pub const fn champ_collision_header(pair_cnt: usize) -> RawWord {
+    let payload_len = (1 + 2 * pair_cnt) as u64;
+    RawWord((payload_len << 9) | HAMT_COLLISION_FLAG | HDR_HAMT_NODE)
+}
+
+/// Immediate `TAG_SMALL` metadata word stored at `tail[1]` in an inline-pair collision node.
+#[inline(always)]
+pub const fn champ_collision_meta_word(pair_cnt: usize) -> RawWord {
+    RawWord::small(COLLISION_META_TAG | (pair_cnt as i64))
+}
+
+/// Borrowed structural view of a CHAMP or Collision `HDR_HAMT_NODE`.
+#[derive(Clone, Copy, Debug)]
+pub enum HamtNodeView<'a> {
+    Champ {
+        is_head: bool,
+        datamap: u32,
+        nodemap: u32,
+        /// `2 * datamap.count_ones()` words: `[k_0, v_0, k_1, v_1, ...]`.
+        inline_kvs: &'a [RawWord],
+        /// `nodemap.count_ones()` child `HDR_HAMT_NODE` pointers.
+        subnodes: &'a [RawWord],
+    },
+    Collision {
+        pair_cnt: usize,
+        /// `2 * pair_cnt` words: `[k_0, v_0, k_1, v_1, ...]` sorted by `beam_cmp_in_heap`.
+        inline_kvs: &'a [RawWord],
+    },
+}
+
+/// Decodes a CHAMP or inline-collision `HDR_HAMT_NODE` from its boxed slice (`tail[0] == hdr`).
+#[inline(always)]
+pub fn decode_hamt_node(tail: &[RawWord]) -> Option<HamtNodeView<'_>> {
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE || !RawWord::is_hamt_collision(hdr) {
+        return None;
+    }
+    let is_head = RawWord::is_hamt_head(hdr);
+    let c_off: usize = if is_head { 2 } else { 1 };
+    let payload_len = RawWord::hamt_child_len(hdr);
+    let payload = tail.get(c_off..c_off.checked_add(payload_len)?)?;
+    let datamap = (hdr >> 32) as u32;
+    let kv_words = 2 * (datamap.count_ones() as usize);
+    if payload_len == kv_words {
+        return Some(HamtNodeView::Champ {
+            is_head,
+            datamap,
+            nodemap: 0,
+            inline_kvs: payload,
+            subnodes: &[],
+        });
+    }
+    let meta = payload.first()?.as_small()?;
+    let kind = meta >> 32;
+    if kind == CHAMP_META_KIND {
+        let nodemap = (meta & 0xFFFF_FFFF) as u32;
+        if nodemap == 0 || (datamap & nodemap) != 0 {
+            return None;
+        }
+        let node_cnt = nodemap.count_ones() as usize;
+        if payload.len() != 1 + kv_words + node_cnt {
+            return None;
+        }
+        Some(HamtNodeView::Champ {
+            is_head,
+            datamap,
+            nodemap,
+            inline_kvs: &payload[1..1 + kv_words],
+            subnodes: &payload[1 + kv_words..],
+        })
+    } else if kind == COLLISION_META_KIND && !is_head && datamap == 0 {
+        let pair_cnt = usize::try_from(meta & 0xFFFF_FFFF).ok()?;
+        let coll_words = pair_cnt.checked_mul(2)?;
+        if payload.len() != 1 + coll_words {
+            return None;
+        }
+        Some(HamtNodeView::Collision {
+            pair_cnt,
+            inline_kvs: &payload[1..],
+        })
+    } else {
+        None
+    }
+}
+
+/// Visits every `(key, val)` pair in `root` in deterministic CHAMP depth-first order
+/// (`inline_kvs` `0..data_cnt`, then `subnodes` `0..node_cnt`), returning `None` if `root` or any
+/// reachable subnode is malformed.
+pub fn for_each_hamt_pair_raw(
+    src: &impl RawWordSource,
+    root: RawWord,
+    mut visit: impl FnMut(RawWord, RawWord),
+) -> Option<()> {
+    let mut stack_buf = [RawWord::nil(); (HAMT_MAX_PATH + 1) * 4];
+    let mut stack_len = 1usize;
+    stack_buf[0] = root;
+    let mut spill: Vec<RawWord> = Vec::new();
+
+    while stack_len > 0 || !spill.is_empty() {
+        let cur = if let Some(w) = spill.pop() {
+            w
+        } else {
+            stack_len -= 1;
+            stack_buf[stack_len]
+        };
+        let ntail = src.read_tail(cur, TAG_BOXED)?;
+        match decode_hamt_node(ntail)? {
+            HamtNodeView::Champ {
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[k, v] in pairs {
+                    visit(k, v);
+                }
+                for &sub in subnodes.iter().rev() {
+                    if spill.is_empty() && stack_len < stack_buf.len() {
+                        stack_buf[stack_len] = sub;
+                        stack_len += 1;
+                    } else {
+                        spill.push(sub);
+                    }
+                }
+            }
+            HamtNodeView::Collision { inline_kvs, .. } => {
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[k, v] in pairs {
+                    visit(k, v);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[inline(always)]
+fn pack_champ_node(
+    heap: &mut HeapMut<'_>,
+    head_size: Option<i64>,
+    datamap: u32,
+    nodemap: u32,
+    inline_kvs: &[RawWord],
+    subnodes: &[RawWord],
+) -> RawWord {
+    debug_assert_eq!(inline_kvs.len(), 2 * (datamap.count_ones() as usize));
+    debug_assert_eq!(subnodes.len(), nodemap.count_ones() as usize);
+    let mut buf = [RawWord::nil(); CHAMP_MAX_BODY_WORDS];
+    let mut pos = 0usize;
+    if let Some(sz) = head_size {
+        buf[0] = RawWord::small(sz);
+        pos = 1;
+    }
+    if nodemap != 0 {
+        buf[pos] = champ_meta_word(nodemap);
+        pos += 1;
+    }
+    buf[pos..pos + inline_kvs.len()].copy_from_slice(inline_kvs);
+    pos += inline_kvs.len();
+    buf[pos..pos + subnodes.len()].copy_from_slice(subnodes);
+    pos += subnodes.len();
+    alloc_hamt_node(
+        heap,
+        champ_header(head_size.is_some(), datamap, nodemap),
+        &buf[..pos],
+    )
+}
+
+fn pack_collision_node(heap: &mut HeapMut<'_>, inline_kvs: &[RawWord]) -> RawWord {
+    debug_assert_eq!(inline_kvs.len() % 2, 0);
+    let pair_cnt = inline_kvs.len() / 2;
+    if inline_kvs.len() < CHAMP_MAX_BODY_WORDS {
+        let mut buf = [RawWord::nil(); CHAMP_MAX_BODY_WORDS];
+        buf[0] = champ_collision_meta_word(pair_cnt);
+        buf[1..1 + inline_kvs.len()].copy_from_slice(inline_kvs);
+        alloc_hamt_node(
+            heap,
+            champ_collision_header(pair_cnt),
+            &buf[..1 + inline_kvs.len()],
+        )
+    } else {
+        let mut words = Vec::with_capacity(1 + inline_kvs.len());
+        words.push(champ_collision_meta_word(pair_cnt));
+        words.extend_from_slice(inline_kvs);
+        alloc_hamt_node(heap, champ_collision_header(pair_cnt), &words)
+    }
+}
 
 // ============================================================================
 // Zero-Transcode 64-bit Value Hash (`dream_map_hash64`)
@@ -169,7 +405,6 @@ fn hash_sub_bin_state(src: &impl RawWordSource, tail: &[RawWord], hdr: u64) -> O
         }
     }
 
-    // Cold path: unaligned or non-byte-multiple bitstring.
     let total_bits = byte_len.checked_mul(8)?.checked_add(bit_len_rem as usize)?;
     let out_bytes = total_bits.div_ceil(8);
     let mut stack_orig = [0u8; crate::binary::ON_HEAP_BIN_LIMIT];
@@ -237,21 +472,12 @@ pub fn binary_key_hash(bytes: &[u8]) -> u64 {
     splitmix64(hash_bytes_state(bytes, bytes.len().wrapping_mul(8)))
 }
 
-/// Zero-transcode 64-bit value hash for DREAM's 32-way `HAMT`.
-///
-/// Properties:
-/// - Immediates (`(key.0 & 0b110) == 0`): 5-op `splitmix64(key.0)` with zero heap reads.
-/// - Floats: hashes IEEE-754 `to_bits()` (`-0.0` != `+0.0`, matching `=:=`).
-/// - Byte-aligned `HeapBin` / `RefcBin` / `SubBin`: hashes identical words with zero `Vec<u8>` allocs.
-/// - Equal values in different arenas (`Young`/`Old`/`Literal`/`Overflow`) always hash identically.
-/// - Compound keys use a 16-entry inline stack worklist (heap spill only past depth 16) and hash
-///   nested maps order-independently in `O(1)` Rust call stack.
+/// Zero-transcode 64-bit value hash for DREAM's 32-way CHAMP `HAMT`.
 #[inline]
 pub fn dream_map_hash64(src: &impl RawWordSource, key: RawWord) -> u64 {
     if (key.0 & 0b110) == 0 {
         return splitmix64(key.0);
     }
-    // Fast leaf path for top-level binaries and floats (zero worklist setup).
     if let Some(tail) = src.read_tail(key, TAG_BOXED)
         && let Some(&hdr_w) = tail.first()
     {
@@ -563,50 +789,12 @@ fn dream_map_hash64_compound(src: &impl RawWordSource, root: RawWord) -> u64 {
                                 });
                                 state = 0x517C_C1B7_2722_0A95u64;
                                 stack.push(HashWork::MapEnd);
-                                let mut nodes = [RawWord::nil(); HAMT_MAX_PATH + 1];
-                                let mut nlen = 1usize;
-                                nodes[0] = term;
-                                let mut spill_nodes: Vec<RawWord> = Vec::new();
-                                while nlen > 0 || !spill_nodes.is_empty() {
-                                    let node = if let Some(n) = spill_nodes.pop() {
-                                        n
-                                    } else {
-                                        nlen -= 1;
-                                        nodes[nlen]
-                                    };
-                                    let Some(ntail) = src.read_tail(node, TAG_BOXED) else {
-                                        continue;
-                                    };
-                                    let Some(&nhdr) = ntail.first() else {
-                                        continue;
-                                    };
-                                    if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                                        continue;
-                                    }
-                                    let Some(children) = ntail.get(
-                                        RawWord::hamt_children_offset(nhdr.0)
-                                            ..RawWord::hamt_node_words(nhdr.0),
-                                    ) else {
-                                        continue;
-                                    };
-                                    for &c in children {
-                                        if is_leaf(c) {
-                                            if let Some(kv) =
-                                                src.read_tail(c, TAG_CONS).and_then(|s| s.get(..2))
-                                            {
-                                                stack.push(HashWork::MapPairEnd);
-                                                stack.push(HashWork::Term(kv[1]));
-                                                stack.push(HashWork::MapPairKeyDone);
-                                                stack.push(HashWork::Term(kv[0]));
-                                            }
-                                        } else if spill_nodes.is_empty() && nlen < nodes.len() {
-                                            nodes[nlen] = c;
-                                            nlen += 1;
-                                        } else {
-                                            spill_nodes.push(c);
-                                        }
-                                    }
-                                }
+                                let _ = for_each_hamt_pair_raw(src, term, |k, v| {
+                                    stack.push(HashWork::MapPairEnd);
+                                    stack.push(HashWork::Term(v));
+                                    stack.push(HashWork::MapPairKeyDone);
+                                    stack.push(HashWork::Term(k));
+                                });
                             }
                             HDR_CLOSURE => {
                                 let env_len = RawWord::header_payload(hdr);
@@ -678,10 +866,11 @@ fn dream_map_hash64_compound(src: &impl RawWordSource, root: RawWord) -> u64 {
 }
 
 // ============================================================================
-// 32-Way `popcnt` `HAMT` Lookup
+// 32-Way Dual-Bitmap CHAMP Lookup (`0` Leaf Pointer Chases)
 // ============================================================================
 
-/// Inline lookup in a large map, resolving a key in the head node without a call.
+/// Inline CHAMP lookup in a large map, resolving head inline `(K, V)` pairs in the same cache line
+/// without chasing a `TAG_CONS` leaf pointer.
 #[inline(always)]
 pub fn hamt_get<'a, 'turn>(
     read: &TurnRead<'a, 'turn>,
@@ -694,31 +883,36 @@ pub fn hamt_get<'a, 'turn>(
     }
     let tail = read.space_slice(w).get((w >> 5) as usize..)?;
     let hdr = tail.first()?.0;
-    // Verifies `TAG_HEADER`, the `HDR_HAMT_NODE` subtag and a non-collision node at once.
-    if (hdr & 0xFF) != HDR_HAMT_NODE {
+    if (hdr & 0x1FF) != CHAMP_HEAD_LOW9 {
         return None;
     }
-    let offset = RawWord::hamt_children_offset(hdr);
     let hash = dream_map_hash64(read, key.raw());
     let bit = 1u32 << (hash & HAMT_MASK);
-    let bitmap = RawWord::hamt_bitmap(hdr);
-    if (bitmap & bit) == 0 {
-        return None;
-    }
-    let slot = (bitmap & (bit - 1)).count_ones() as usize;
-    let entry = *tail.get(offset + slot)?;
-    if (entry.0 & TAG_MASK) == TAG_CONS {
-        let pair = read
-            .space_slice(entry.0)
-            .get((entry.0 >> 5) as usize..)?
-            .get(..2)?;
+    let datamap = (hdr >> 32) as u32;
+    let kv_words = 2 * (datamap.count_ones() as usize);
+    let has_meta = usize::from(RawWord::hamt_child_len(hdr) != kv_words);
+    if (datamap & bit) != 0 {
+        let slot = (datamap & (bit - 1)).count_ones() as usize;
+        let kv_idx = 2 + has_meta + 2 * slot;
+        let pair = tail.get(kv_idx..kv_idx + 2)?;
         return if hamt_keys_eq(read, pair[0], key.raw()) {
             Some(BrandWord::from_raw_unchecked_brand(pair[1]))
         } else {
             None
         };
     }
-    hamt_get_deeper(read, entry, key.raw(), hash, HAMT_BITS)
+    if has_meta == 0 {
+        return None;
+    }
+    let meta = tail.get(2)?.as_small()?;
+    let nodemap = (meta & 0xFFFF_FFFF) as u32;
+    if (nodemap & bit) == 0 {
+        return None;
+    }
+    let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+    let sub_idx = 3 + kv_words + node_slot;
+    let subnode = *tail.get(sub_idx)?;
+    hamt_get_deeper(read, subnode, key.raw(), hash, HAMT_BITS)
         .map(BrandWord::from_raw_unchecked_brand)
 }
 
@@ -741,49 +935,39 @@ fn hamt_get_deeper(
             return None;
         }
         let tail = read.space_slice(node.0).get((node.0 >> 5) as usize..)?;
-        let hdr = tail.first()?.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-            return None;
-        }
-        if RawWord::is_hamt_collision(hdr) {
-            let len = RawWord::hamt_child_len(hdr);
-            let pairs = tail.get(1..1 + len)?;
-            for &leaf in pairs {
-                if (leaf.0 & TAG_MASK) != TAG_CONS {
-                    continue;
+        match decode_hamt_node(tail)? {
+            HamtNodeView::Collision { inline_kvs, .. } => {
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[k, v] in pairs {
+                    if hamt_keys_eq(read, k, target_key) {
+                        return Some(v);
+                    }
                 }
-                let kv = read
-                    .space_slice(leaf.0)
-                    .get((leaf.0 >> 5) as usize..)?
-                    .get(..2)?;
-                if hamt_keys_eq(read, kv[0], target_key) {
-                    return Some(kv[1]);
+                return None;
+            }
+            HamtNodeView::Champ {
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
+                if (datamap & bit) != 0 {
+                    let slot = (datamap & (bit - 1)).count_ones() as usize;
+                    let pair = inline_kvs.get(2 * slot..2 * slot + 2)?;
+                    return hamt_keys_eq(read, pair[0], target_key).then_some(pair[1]);
+                }
+                if (nodemap & bit) == 0 {
+                    return None;
+                }
+                let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+                node = *subnodes.get(node_slot)?;
+                shift += HAMT_BITS;
+                if shift > HAMT_MAX_SHIFT {
+                    return None;
                 }
             }
-            return None;
-        }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
-        let bitmap = RawWord::hamt_bitmap(hdr);
-        if (bitmap & bit) == 0 {
-            return None;
-        }
-        let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let entry = *tail.get(RawWord::hamt_children_offset(hdr) + slot)?;
-        if (entry.0 & TAG_MASK) == TAG_CONS {
-            let kv = read
-                .space_slice(entry.0)
-                .get((entry.0 >> 5) as usize..)?
-                .get(..2)?;
-            return if hamt_keys_eq(read, kv[0], target_key) {
-                Some(kv[1])
-            } else {
-                None
-            };
-        }
-        node = entry;
-        shift += HAMT_BITS;
-        if shift > HAMT_MAX_SHIFT {
-            return None;
         }
     }
 }
@@ -798,7 +982,7 @@ pub fn hamt_head_size(head: &[RawWord]) -> Option<usize> {
     usize::try_from(head.get(1)?.as_small()?).ok()
 }
 
-/// HAMT lookup inside a `HeapMut` (supports `Young`, `Old`, `Literal`, and `OverflowScratch`).
+/// CHAMP lookup inside a `HeapMut` (supports `Young`, `Old`, `Literal`, and `OverflowScratch`).
 pub fn hamt_get_in_heap(
     heap: &HeapMut<'_>,
     map_raw: RawWord,
@@ -828,67 +1012,68 @@ pub fn hamt_get_in_heap_with_hash(
         let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
             return Err(HeapErr::BadMap);
         };
-        let Some(&hdr_w) = tail.first() else {
+        let Some(view) = decode_hamt_node(tail) else {
             return Err(HeapErr::BadMap);
         };
-        let hdr = hdr_w.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-            return Err(HeapErr::BadMap);
-        }
-        if RawWord::is_hamt_collision(hdr) {
-            let len = RawWord::hamt_child_len(hdr);
-            let Some(pairs) = tail.get(1..1 + len) else {
-                return Err(HeapErr::BadMap);
-            };
-            for &leaf in pairs {
-                let Some(kv) = heap.object_tail(leaf, TAG_CONS).and_then(|s| s.get(..2)) else {
+        match view {
+            HamtNodeView::Collision { inline_kvs, .. } => {
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[k, v] in pairs {
+                    if hamt_keys_eq_in_heap(heap, k, target_key) {
+                        return Ok(v);
+                    }
+                }
+                return Err(HeapErr::BadKey);
+            }
+            HamtNodeView::Champ {
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
+                if (datamap & bit) != 0 {
+                    let slot = (datamap & (bit - 1)).count_ones() as usize;
+                    let Some(pair) = inline_kvs.get(2 * slot..2 * slot + 2) else {
+                        return Err(HeapErr::BadMap);
+                    };
+                    return if hamt_keys_eq_in_heap(heap, pair[0], target_key) {
+                        Ok(pair[1])
+                    } else {
+                        Err(HeapErr::BadKey)
+                    };
+                }
+                if (nodemap & bit) == 0 {
+                    return Err(HeapErr::BadKey);
+                }
+                let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+                let Some(&sub) = subnodes.get(node_slot) else {
                     return Err(HeapErr::BadMap);
                 };
-                if hamt_keys_eq_in_heap(heap, kv[0], target_key) {
-                    return Ok(kv[1]);
+                node = sub;
+                shift += HAMT_BITS;
+                if shift > HAMT_MAX_SHIFT {
+                    return Err(HeapErr::BadKey);
                 }
             }
-            return Err(HeapErr::BadKey);
-        }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
-        let bitmap = RawWord::hamt_bitmap(hdr);
-        if (bitmap & bit) == 0 {
-            return Err(HeapErr::BadKey);
-        }
-        let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let Some(&entry) = tail.get(RawWord::hamt_children_offset(hdr) + slot) else {
-            return Err(HeapErr::BadMap);
-        };
-        if is_leaf(entry) {
-            let Some(kv) = heap.object_tail(entry, TAG_CONS).and_then(|s| s.get(..2)) else {
-                return Err(HeapErr::BadMap);
-            };
-            return if hamt_keys_eq_in_heap(heap, kv[0], target_key) {
-                Ok(kv[1])
-            } else {
-                Err(HeapErr::BadKey)
-            };
-        }
-        node = entry;
-        shift += HAMT_BITS;
-        if shift > HAMT_MAX_SHIFT {
-            return Err(HeapErr::BadKey);
         }
     }
 }
 
 // ============================================================================
-// 32-Way `HamtWalk` (`erts_internal:map_next/3` & `maps:keys`/`maps:values`)
+// 32-Way CHAMP `HamtWalk` (`erts_internal:map_next/3` & `maps:keys`/`maps:values`)
 // ============================================================================
 
-/// A hash trie walked a few leaves at a time across slices: depth first, each node's children in
-/// slot order (or last-first when `backward`).
+/// A CHAMP trie walked a few entries at a time across slices: depth first, each node's inline
+/// `(K, V)` pairs (`0..data_cnt`) followed by its child `subnodes` (`0..node_cnt`), or last-first
+/// when `backward`.
 ///
-/// The walk stores only the 5-bit slot steps from the trie's head to its next leaf (at most 14
-/// levels = 70 bits, fitting in `u128`). The trie stays rooted by its caller.
+/// Stores the 5-bit slot index at each of the `<= 13` CHAMP levels plus up to `63` bits for a
+/// level-13 collision bucket index inside a compact `u128` path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HamtWalk {
-    steps: [u8; HAMT_MAX_PATH + 1],
+    steps: [u32; HAMT_MAX_PATH + 1],
     depth: u8,
     backward: bool,
     done: bool,
@@ -896,15 +1081,59 @@ pub struct HamtWalk {
 
 const PATH_ELEM_BITS: u32 = 5;
 const PATH_ELEM_MASK: u128 = (1u128 << PATH_ELEM_BITS) - 1;
+const COLLISION_PATH_SHIFT: u32 = PATH_ELEM_BITS * (HAMT_MAX_LEVEL as u32); // 65
+
+enum WalkSlot {
+    Pair(RawWord, RawWord),
+    Subnode(RawWord),
+}
+
+fn champ_slot_count_and_get(
+    heap: &HeapMut<'_>,
+    node: RawWord,
+    idx: Option<usize>,
+) -> Result<(usize, Option<WalkSlot>), HeapErr> {
+    let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+    match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+        HamtNodeView::Champ {
+            inline_kvs,
+            subnodes,
+            ..
+        } => {
+            let data_cnt = inline_kvs.len() / 2;
+            let total = data_cnt + subnodes.len();
+            let slot = match idx {
+                Some(i) if i < data_cnt => {
+                    Some(WalkSlot::Pair(inline_kvs[2 * i], inline_kvs[2 * i + 1]))
+                }
+                Some(i) if i < total => Some(WalkSlot::Subnode(subnodes[i - data_cnt])),
+                _ => None,
+            };
+            Ok((total, slot))
+        }
+        HamtNodeView::Collision {
+            pair_cnt,
+            inline_kvs,
+        } => {
+            let slot = match idx {
+                Some(i) if i < pair_cnt => {
+                    Some(WalkSlot::Pair(inline_kvs[2 * i], inline_kvs[2 * i + 1]))
+                }
+                _ => None,
+            };
+            Ok((pair_cnt, slot))
+        }
+    }
+}
 
 impl HamtWalk {
-    /// A walk from the trie's first leaf.
+    /// A walk from the trie's first entry.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A walk from the trie's last leaf towards its first.
+    /// A walk from the trie's last entry towards its first.
     #[must_use]
     pub fn backward() -> Self {
         Self {
@@ -913,18 +1142,18 @@ impl HamtWalk {
         }
     }
 
-    /// Whether every leaf has been visited.
+    /// Whether every entry has been visited.
     #[must_use]
     pub fn is_done(&self) -> bool {
         self.done
     }
 
-    fn slot(&self, len: usize, step: u8) -> Option<usize> {
-        let step = usize::from(step);
+    fn slot(&self, len: usize, step: u32) -> Option<usize> {
+        let step = step as usize;
         (step < len).then(|| if self.backward { len - 1 - step } else { step })
     }
 
-    /// Resumes a walk at the 5-bit-per-level encoded path `path` in `root`.
+    /// Resumes a walk at the encoded `u128` `path` in `root`.
     pub fn at_path(
         heap: &HeapMut<'_>,
         root: RawWord,
@@ -938,37 +1167,52 @@ impl HamtWalk {
         let mut node = root;
         loop {
             let d = usize::from(walk.depth);
-            let step = (path & PATH_ELEM_MASK) as u8;
-            path >>= PATH_ELEM_BITS;
-            let children = hamt_children(heap, node)?;
-            let idx = walk.slot(children.len(), step).ok_or(HeapErr::BadMap)?;
+            let step = if d < HAMT_MAX_LEVEL {
+                let s = (path & PATH_ELEM_MASK) as u32;
+                path >>= PATH_ELEM_BITS;
+                s
+            } else {
+                let s = u32::try_from(path).map_err(|_| HeapErr::BadMap)?;
+                path = 0;
+                s
+            };
+            let (total, _) = champ_slot_count_and_get(heap, node, None)?;
+            let idx = walk.slot(total, step).ok_or(HeapErr::BadMap)?;
+            let (_, resolved) = champ_slot_count_and_get(heap, node, Some(idx))?;
             walk.steps[d] = step;
-            let child = children[idx];
-            if is_leaf(child) {
-                return Ok(walk);
+            match resolved.ok_or(HeapErr::BadMap)? {
+                WalkSlot::Pair(_, _) => return Ok(walk),
+                WalkSlot::Subnode(child) => {
+                    if d >= HAMT_MAX_PATH {
+                        return Err(HeapErr::BadMap);
+                    }
+                    node = child;
+                    walk.depth += 1;
+                }
             }
-            if d >= HAMT_MAX_PATH {
-                return Err(HeapErr::BadMap);
-            }
-            node = child;
-            walk.depth += 1;
         }
     }
 
-    /// Encodes the walk's settled position as a compact 5-bit-per-level `u128` path.
+    /// Encodes the walk's settled position as a compact `u128` path.
     #[must_use]
     pub fn path(&self) -> Option<u128> {
         let mut path = 0u128;
         for (d, &step) in self.steps[..=usize::from(self.depth)].iter().enumerate() {
-            if u128::from(step) > PATH_ELEM_MASK {
+            if d < HAMT_MAX_LEVEL {
+                if u128::from(step) > PATH_ELEM_MASK {
+                    return None;
+                }
+                path |= u128::from(step) << (PATH_ELEM_BITS * d as u32);
+            } else if d == HAMT_MAX_LEVEL {
+                path |= u128::from(step) << COLLISION_PATH_SHIFT;
+            } else {
                 return None;
             }
-            path |= u128::from(step) << (PATH_ELEM_BITS * d as u32);
         }
         Some(path)
     }
 
-    /// Visits up to `max` leaves of `root` in order.
+    /// Visits up to `max` `(key, val)` entries of `root` in order.
     pub fn next_leaves(
         &mut self,
         heap: &HeapMut<'_>,
@@ -979,7 +1223,7 @@ impl HamtWalk {
         self.run(heap, root, max, false, leaf)
     }
 
-    /// Advances onto the next leaf without visiting it so [`Self::path`] names that leaf.
+    /// Advances onto the next entry without visiting it so [`Self::path`] names that entry.
     pub fn settle(&mut self, heap: &HeapMut<'_>, root: RawWord) -> Result<(), HeapErr> {
         self.run(heap, root, usize::MAX, true, |_, _| {})
             .map(|_| ())
@@ -999,17 +1243,19 @@ impl HamtWalk {
         let mut nodes = [RawWord::nil(); HAMT_MAX_PATH + 1];
         nodes[0] = root;
         for d in 0..usize::from(self.depth) {
-            let children = hamt_children(heap, nodes[d])?;
-            let idx = self
-                .slot(children.len(), self.steps[d])
-                .ok_or(HeapErr::BadMap)?;
-            nodes[d + 1] = children[idx];
+            let (total, _) = champ_slot_count_and_get(heap, nodes[d], None)?;
+            let idx = self.slot(total, self.steps[d]).ok_or(HeapErr::BadMap)?;
+            let (_, resolved) = champ_slot_count_and_get(heap, nodes[d], Some(idx))?;
+            match resolved {
+                Some(WalkSlot::Subnode(sub)) => nodes[d + 1] = sub,
+                _ => return Err(HeapErr::BadMap),
+            }
         }
         let mut visited = 0;
         while visited < max {
             let d = usize::from(self.depth);
-            let children = hamt_children(heap, nodes[d])?;
-            let Some(idx) = self.slot(children.len(), self.steps[d]) else {
+            let (total, _) = champ_slot_count_and_get(heap, nodes[d], None)?;
+            let Some(idx) = self.slot(total, self.steps[d]) else {
                 if d == 0 {
                     self.done = true;
                     break;
@@ -1018,58 +1264,55 @@ impl HamtWalk {
                 self.steps[d - 1] += 1;
                 continue;
             };
-            let child = children[idx];
-            if let Some(&[k, v]) = heap.object_tail(child, TAG_CONS).and_then(|c| c.get(..2)) {
-                if stop_at_leaf {
-                    break;
+            let (_, resolved) = champ_slot_count_and_get(heap, nodes[d], Some(idx))?;
+            match resolved.ok_or(HeapErr::BadMap)? {
+                WalkSlot::Pair(k, v) => {
+                    if stop_at_leaf {
+                        break;
+                    }
+                    leaf(k, v);
+                    visited += 1;
+                    self.steps[d] += 1;
                 }
-                leaf(k, v);
-                visited += 1;
-                self.steps[d] += 1;
-            } else {
-                if d >= HAMT_MAX_PATH {
-                    return Err(HeapErr::BadMap);
+                WalkSlot::Subnode(child) => {
+                    if d >= HAMT_MAX_PATH {
+                        return Err(HeapErr::BadMap);
+                    }
+                    nodes[d + 1] = child;
+                    self.steps[d + 1] = 0;
+                    self.depth += 1;
                 }
-                nodes[d + 1] = child;
-                self.steps[d + 1] = 0;
-                self.depth += 1;
             }
         }
         Ok(visited)
     }
 }
 
-#[inline(always)]
-pub(crate) fn is_leaf(w: RawWord) -> bool {
-    (w.0 & TAG_MASK) == TAG_CONS || w.as_overflow_ref().map(|(t, _)| t) == Some(TAG_CONS)
-}
-
-/// The children of `node`: slots after a head's size word, or after an inner/collision header.
+/// Child `HDR_HAMT_NODE` subnodes of a CHAMP bitmap node (empty for collision nodes).
 pub fn hamt_children<'h>(heap: &'h HeapMut<'_>, node: RawWord) -> Result<&'h [RawWord], HeapErr> {
     let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-    let hdr = tail.first().ok_or(HeapErr::BadMap)?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-        return Err(HeapErr::BadMap);
+    match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+        HamtNodeView::Champ { subnodes, .. } => Ok(subnodes),
+        HamtNodeView::Collision { .. } => Ok(&[]),
     }
-    tail.get(RawWord::hamt_children_offset(hdr)..RawWord::hamt_node_words(hdr))
-        .ok_or(HeapErr::BadMap)
 }
 
-/// Allocates an empty trie head (`size = 0`, no children).
+/// Allocates an empty CHAMP trie head (`size = 0`, `datamap = 0`, `nodemap = 0`).
 pub fn alloc_empty_hamt_raw(heap: &mut HeapMut<'_>) -> RawWord {
-    alloc_hamt_node(heap, RawWord::hamt_head_header(0), &[RawWord::small(0)])
+    alloc_hamt_node(heap, champ_header(true, 0, 0), &[RawWord::small(0)])
 }
 
-/// Builds a 32-way trie from unique `(key, val)` pairs.
+/// Builds a 32-way CHAMP trie from unique `(key, val)` pairs.
 pub fn alloc_hamt_from_pairs(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
     crate::etf_wire::build_hamt_in_heap(heap, pairs)
 }
 
 // ============================================================================
-// Zero-`Vec` Path-Copying Insert & Remove (`O(log_32 N)`)
+// Zero-`Vec` Path-Copying CHAMP Insert, Update, & Canonical Remove (`O(log_32 N)`)
 // ============================================================================
 
-/// Path-copying persistent insert into a 32-way trie (`O(log_32 N)` copied nodes, `0` `Vec` allocs).
+/// Path-copying persistent insert into a 32-way CHAMP trie (`0` `Vec` allocs on CHAMP nodes,
+/// `0` `TAG_CONS` leaf allocations).
 pub fn hamt_insert_raw(
     heap: &mut HeapMut<'_>,
     root: RawWord,
@@ -1097,8 +1340,8 @@ pub fn hamt_insert_with_custom_hash_raw(
 
 /// Unified functional `maps:put(Key, Val, Map)`:
 /// - Updates or grows `FlatMap` up to `32` keys using stack buffers (`0` `Vec` allocs).
-/// - Automatically promotes **`FlatMap(32) -> HAMT(33)`** when inserting a 33rd distinct key.
-/// - Path-copies 32-way `HAMT` for all maps of size `>= 33`.
+/// - Automatically promotes **`FlatMap(32) -> CHAMP HAMT(33)`** when inserting a 33rd distinct key.
+/// - Path-copies 32-way CHAMP `HAMT` for all maps of size `>= 33`.
 pub fn map_put_raw(
     heap: &mut HeapMut<'_>,
     map: RawWord,
@@ -1185,7 +1428,6 @@ pub fn map_put_raw(
     }
 }
 
-/// Inserts `(key, val)` into a 32-way HAMT node with zero `Vec` allocations for bitmap nodes.
 fn hamt_insert_rec(
     heap: &mut HeapMut<'_>,
     node: RawWord,
@@ -1195,116 +1437,114 @@ fn hamt_insert_rec(
     shift: u32,
     forced_leaf_hash: Option<u64>,
 ) -> Result<Option<(RawWord, bool)>, HeapErr> {
-    let (hdr, size, is_collision, child_len) = {
-        let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
-            return Err(HeapErr::BadMap);
-        };
-        let Some(&hdr_w) = tail.first() else {
-            return Err(HeapErr::BadMap);
-        };
-        let hdr = hdr_w.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-            return Err(HeapErr::BadMap);
+    let mut kvs_buf = [RawWord::nil(); 2 * HAMT_FANOUT];
+    let mut subs_buf = [RawWord::nil(); HAMT_FANOUT];
+    let (head_size, mut datamap, mut nodemap, mut kv_len, mut sub_len) = {
+        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+            HamtNodeView::Collision { pair_cnt, .. } => {
+                return hamt_insert_collision(heap, node, key, val, pair_cnt);
+            }
+            HamtNodeView::Champ {
+                is_head,
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+            } => {
+                let sz = if is_head {
+                    Some(
+                        tail.get(1)
+                            .and_then(|w| w.as_small())
+                            .ok_or(HeapErr::BadMap)?,
+                    )
+                } else {
+                    None
+                };
+                kvs_buf[..inline_kvs.len()].copy_from_slice(inline_kvs);
+                subs_buf[..subnodes.len()].copy_from_slice(subnodes);
+                (sz, datamap, nodemap, inline_kvs.len(), subnodes.len())
+            }
         }
-        let size = if RawWord::is_hamt_head(hdr) {
-            let Some(size) = tail.get(1).and_then(|w| w.as_small()) else {
-                return Err(HeapErr::BadMap);
-            };
-            Some(size)
-        } else {
-            None
-        };
-        let offset = RawWord::hamt_children_offset(hdr);
-        let words = RawWord::hamt_node_words(hdr);
-        if tail.len() < words || words < offset {
-            return Err(HeapErr::BadMap);
-        }
-        (hdr, size, RawWord::is_hamt_collision(hdr), words - offset)
     };
 
-    if is_collision {
-        return hamt_insert_collision(heap, node, key, val, child_len);
-    }
-
-    // Bitmap node: copy at most 32 children onto a fixed stack buffer (`0` heap `Vec` allocs).
-    let offset = usize::from(size.is_some());
-    let mut buf = [RawWord::nil(); HAMT_FANOUT + 1];
-    {
-        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        let c_off = RawWord::hamt_children_offset(hdr);
-        let slice = tail.get(c_off..c_off + child_len).ok_or(HeapErr::BadMap)?;
-        if child_len > HAMT_FANOUT {
-            return Err(HeapErr::BadMap);
-        }
-        buf[offset..offset + child_len].copy_from_slice(slice);
-    }
-
-    let bitmap = RawWord::hamt_bitmap(hdr);
     let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
-    let slot = (bitmap & (bit - 1)).count_ones() as usize;
-
-    let (next_bitmap, new_len, inserted) = if (bitmap & bit) == 0 {
-        let leaf = heap.alloc_cons(key, val);
-        buf.copy_within(offset + slot..offset + child_len, offset + slot + 1);
-        buf[offset + slot] = leaf;
-        (bitmap | bit, child_len + 1, true)
-    } else {
-        let existing = buf[offset + slot];
-        let (child, inserted) = if is_leaf(existing) {
-            let (old_k, old_v) = read_leaf_kv(heap, existing)?;
-            if hamt_keys_eq_in_heap(heap, old_k, key) {
-                if old_v == val {
-                    return Ok(None);
-                }
-                (heap.alloc_cons(key, val), false)
-            } else {
-                let old_hash = forced_leaf_hash.unwrap_or_else(|| dream_map_hash64(heap, old_k));
-                let sub = merge_two_leaves(
-                    heap,
-                    old_k,
-                    old_v,
-                    old_hash,
-                    key,
-                    val,
-                    hash,
-                    shift + HAMT_BITS,
-                );
-                (sub, true)
+    let inserted = if (datamap & bit) != 0 {
+        let data_slot = (datamap & (bit - 1)).count_ones() as usize;
+        let kv_off = 2 * data_slot;
+        let old_k = kvs_buf[kv_off];
+        let old_v = kvs_buf[kv_off + 1];
+        if hamt_keys_eq_in_heap(heap, old_k, key) {
+            if old_v == val {
+                return Ok(None);
             }
+            // Note: preserve `key` (`#{0 => 1}#{0.0 => 2}` is distinct because `hamt_keys_eq_in_heap`
+            // uses exact `=:=`).
+            kvs_buf[kv_off] = key;
+            kvs_buf[kv_off + 1] = val;
+            false
         } else {
-            let Some(changed) = hamt_insert_rec(
+            // Migrate inline `(old_k, old_v)` + `(key, val)` into a child subnode (`datamap -> nodemap`)!
+            let old_hash = forced_leaf_hash.unwrap_or_else(|| dream_map_hash64(heap, old_k));
+            let sub = merge_two_leaves(
                 heap,
-                existing,
+                old_k,
+                old_v,
+                old_hash,
                 key,
                 val,
                 hash,
                 shift + HAMT_BITS,
-                forced_leaf_hash,
-            )?
-            else {
-                return Ok(None);
-            };
-            changed
+            );
+            kvs_buf.copy_within(kv_off + 2..kv_len, kv_off);
+            kv_len -= 2;
+            datamap &= !bit;
+
+            let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+            subs_buf.copy_within(node_slot..sub_len, node_slot + 1);
+            subs_buf[node_slot] = sub;
+            sub_len += 1;
+            nodemap |= bit;
+            true
+        }
+    } else if (nodemap & bit) != 0 {
+        let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+        let existing_sub = subs_buf[node_slot];
+        let Some((new_sub, ins)) = hamt_insert_rec(
+            heap,
+            existing_sub,
+            key,
+            val,
+            hash,
+            shift + HAMT_BITS,
+            forced_leaf_hash,
+        )?
+        else {
+            return Ok(None);
         };
-        buf[offset + slot] = child;
-        (bitmap, child_len, inserted)
+        subs_buf[node_slot] = new_sub;
+        ins
+    } else {
+        // Empty slot in both `datamap` and `nodemap` -> insert `(key, val)` inline!
+        let data_slot = (datamap & (bit - 1)).count_ones() as usize;
+        let kv_off = 2 * data_slot;
+        kvs_buf.copy_within(kv_off..kv_len, kv_off + 2);
+        kvs_buf[kv_off] = key;
+        kvs_buf[kv_off + 1] = val;
+        kv_len += 2;
+        datamap |= bit;
+        true
     };
 
-    let new_node = match size {
-        Some(sz) => {
-            buf[0] = RawWord::small(sz + i64::from(inserted));
-            alloc_hamt_node(
-                heap,
-                RawWord::hamt_head_header(next_bitmap),
-                &buf[..1 + new_len],
-            )
-        }
-        None => alloc_hamt_node(
-            heap,
-            RawWord::hamt_inner_header(next_bitmap),
-            &buf[..new_len],
-        ),
-    };
+    let new_head_size = head_size.map(|sz| sz + i64::from(inserted));
+    let new_node = pack_champ_node(
+        heap,
+        new_head_size,
+        datamap,
+        nodemap,
+        &kvs_buf[..kv_len],
+        &subs_buf[..sub_len],
+    );
     Ok(Some((new_node, inserted)))
 }
 
@@ -1315,40 +1555,38 @@ fn hamt_insert_collision(
     node: RawWord,
     key: RawWord,
     val: RawWord,
-    child_len: usize,
+    pair_cnt: usize,
 ) -> Result<Option<(RawWord, bool)>, HeapErr> {
-    let mut updated = {
+    let mut kvs = {
         let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        tail.get(1..1 + child_len).ok_or(HeapErr::BadMap)?.to_vec()
+        tail.get(2..2 + 2 * pair_cnt)
+            .ok_or(HeapErr::BadMap)?
+            .to_vec()
     };
-    let mut at = updated.len();
-    for (i, slot) in updated.iter_mut().enumerate() {
-        let (leaf_key, leaf_val) = read_leaf_kv(heap, *slot)?;
+    let mut at_pair = pair_cnt;
+    for i in 0..pair_cnt {
+        let leaf_key = kvs[2 * i];
+        let leaf_val = kvs[2 * i + 1];
         match crate::compare::beam_cmp_in_heap(heap, key, leaf_key, true) {
             core::cmp::Ordering::Equal if leaf_val == val => return Ok(None),
             core::cmp::Ordering::Equal => {
-                *slot = heap.alloc_cons(key, val);
-                let hdr = RawWord::hamt_collision_header(updated.len());
-                return Ok(Some((alloc_hamt_node(heap, hdr, &updated), false)));
+                kvs[2 * i] = key;
+                kvs[2 * i + 1] = val;
+                return Ok(Some((pack_collision_node(heap, &kvs), false)));
             }
             core::cmp::Ordering::Less => {
-                at = i;
+                at_pair = i;
                 break;
             }
             core::cmp::Ordering::Greater => {}
         }
     }
-    updated.insert(at, heap.alloc_cons(key, val));
-    let hdr = RawWord::hamt_collision_header(updated.len());
-    Ok(Some((alloc_hamt_node(heap, hdr, &updated), true)))
+    kvs.splice(2 * at_pair..2 * at_pair, [key, val]);
+    Ok(Some((pack_collision_node(heap, &kvs), true)))
 }
 
-/// Path-copying persistent update of an existing key in a 32-way trie (`O(log_32 N)` copied
-/// nodes, `0` `Vec` allocs on bitmap nodes):
-/// - Returns `Ok(None)` with zero allocations when `key` is absent.
-/// - Returns `Ok(Some(root))` with zero allocations when the existing value word already equals
-///   `val` (preserving OTP's identical-value map sharing while keeping `0` vs `0.0` distinct).
-/// - Otherwise path-copies only the `O(log_32 N)` spine keeping the head `size` unchanged.
+/// Path-copying persistent update of an existing key in a 32-way CHAMP trie (`0` `Vec` allocs on
+/// CHAMP nodes, `0` `TAG_CONS` leaf allocations).
 pub fn hamt_update_existing_raw(
     heap: &mut HeapMut<'_>,
     root: RawWord,
@@ -1377,91 +1615,69 @@ fn hamt_update_existing_rec(
     hash: u64,
     shift: u32,
 ) -> Result<UpdateExisting, HeapErr> {
-    let (hdr, size, is_collision, child_len) = {
-        let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
-            return Err(HeapErr::BadMap);
-        };
-        let Some(&hdr_w) = tail.first() else {
-            return Err(HeapErr::BadMap);
-        };
-        let hdr = hdr_w.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-            return Err(HeapErr::BadMap);
-        }
-        let size = if RawWord::is_hamt_head(hdr) {
-            let Some(size) = tail.get(1).and_then(|w| w.as_small()) else {
-                return Err(HeapErr::BadMap);
-            };
-            Some(size)
-        } else {
-            None
-        };
-        let offset = RawWord::hamt_children_offset(hdr);
-        let words = RawWord::hamt_node_words(hdr);
-        if tail.len() < words || words < offset {
-            return Err(HeapErr::BadMap);
-        }
-        (hdr, size, RawWord::is_hamt_collision(hdr), words - offset)
-    };
-
-    if is_collision {
-        return hamt_update_existing_collision(heap, node, key, val, child_len);
-    }
-
-    let bitmap = RawWord::hamt_bitmap(hdr);
-    let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
-    if (bitmap & bit) == 0 {
-        return Ok(UpdateExisting::Absent);
-    }
-    let slot = (bitmap & (bit - 1)).count_ones() as usize;
-    if child_len > HAMT_FANOUT || slot >= child_len {
-        return Err(HeapErr::BadMap);
-    }
-
-    let c_off = RawWord::hamt_children_offset(hdr);
-    let existing = {
+    let mut kvs_buf = [RawWord::nil(); 2 * HAMT_FANOUT];
+    let mut subs_buf = [RawWord::nil(); HAMT_FANOUT];
+    let (head_size, datamap, nodemap, kv_len, sub_len) = {
         let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        *tail.get(c_off + slot).ok_or(HeapErr::BadMap)?
+        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+            HamtNodeView::Collision { pair_cnt, .. } => {
+                return hamt_update_existing_collision(heap, node, key, val, pair_cnt);
+            }
+            HamtNodeView::Champ {
+                is_head,
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+            } => {
+                let sz = if is_head {
+                    Some(
+                        tail.get(1)
+                            .and_then(|w| w.as_small())
+                            .ok_or(HeapErr::BadMap)?,
+                    )
+                } else {
+                    None
+                };
+                kvs_buf[..inline_kvs.len()].copy_from_slice(inline_kvs);
+                subs_buf[..subnodes.len()].copy_from_slice(subnodes);
+                (sz, datamap, nodemap, inline_kvs.len(), subnodes.len())
+            }
+        }
     };
 
-    let new_child = if is_leaf(existing) {
-        let (old_k, old_v) = read_leaf_kv(heap, existing)?;
-        if !hamt_keys_eq_in_heap(heap, old_k, key) {
+    let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
+    if (datamap & bit) != 0 {
+        let data_slot = (datamap & (bit - 1)).count_ones() as usize;
+        let kv_off = 2 * data_slot;
+        if !hamt_keys_eq_in_heap(heap, kvs_buf[kv_off], key) {
             return Ok(UpdateExisting::Absent);
         }
-        if old_v == val {
+        if kvs_buf[kv_off + 1] == val {
             return Ok(UpdateExisting::Unchanged);
         }
-        heap.alloc_cons(key, val)
-    } else {
-        match hamt_update_existing_rec(heap, existing, key, val, hash, shift + HAMT_BITS)? {
+        kvs_buf[kv_off] = key;
+        kvs_buf[kv_off + 1] = val;
+    } else if (nodemap & bit) != 0 {
+        let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+        let existing_sub = subs_buf[node_slot];
+        match hamt_update_existing_rec(heap, existing_sub, key, val, hash, shift + HAMT_BITS)? {
             UpdateExisting::Absent => return Ok(UpdateExisting::Absent),
             UpdateExisting::Unchanged => return Ok(UpdateExisting::Unchanged),
-            UpdateExisting::Replaced(child) => child,
+            UpdateExisting::Replaced(new_sub) => subs_buf[node_slot] = new_sub,
         }
-    };
-
-    let offset = usize::from(size.is_some());
-    let mut buf = [RawWord::nil(); HAMT_FANOUT + 1];
-    {
-        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        let slice = tail.get(c_off..c_off + child_len).ok_or(HeapErr::BadMap)?;
-        buf[offset..offset + child_len].copy_from_slice(slice);
+    } else {
+        return Ok(UpdateExisting::Absent);
     }
-    buf[offset + slot] = new_child;
 
-    let new_node = match size {
-        Some(sz) => {
-            buf[0] = RawWord::small(sz);
-            alloc_hamt_node(
-                heap,
-                RawWord::hamt_head_header(bitmap),
-                &buf[..1 + child_len],
-            )
-        }
-        None => alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &buf[..child_len]),
-    };
-    Ok(UpdateExisting::Replaced(new_node))
+    Ok(UpdateExisting::Replaced(pack_champ_node(
+        heap,
+        head_size,
+        datamap,
+        nodemap,
+        &kvs_buf[..kv_len],
+        &subs_buf[..sub_len],
+    )))
 }
 
 #[cold]
@@ -1471,39 +1687,30 @@ fn hamt_update_existing_collision(
     node: RawWord,
     key: RawWord,
     val: RawWord,
-    child_len: usize,
+    pair_cnt: usize,
 ) -> Result<UpdateExisting, HeapErr> {
-    let mut found = None;
-    for i in 0..child_len {
-        let leaf = {
-            let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-            *tail.get(1 + i).ok_or(HeapErr::BadMap)?
-        };
-        let (leaf_key, leaf_val) = read_leaf_kv(heap, leaf)?;
-        if hamt_keys_eq_in_heap(heap, leaf_key, key) {
-            if leaf_val == val {
+    let mut kvs = {
+        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        tail.get(2..2 + 2 * pair_cnt)
+            .ok_or(HeapErr::BadMap)?
+            .to_vec()
+    };
+    for i in 0..pair_cnt {
+        if hamt_keys_eq_in_heap(heap, kvs[2 * i], key) {
+            if kvs[2 * i + 1] == val {
                 return Ok(UpdateExisting::Unchanged);
             }
-            found = Some(i);
-            break;
+            kvs[2 * i] = key;
+            kvs[2 * i + 1] = val;
+            return Ok(UpdateExisting::Replaced(pack_collision_node(heap, &kvs)));
         }
     }
-    let Some(at) = found else {
-        return Ok(UpdateExisting::Absent);
-    };
-    let mut updated = {
-        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        tail.get(1..1 + child_len).ok_or(HeapErr::BadMap)?.to_vec()
-    };
-    updated[at] = heap.alloc_cons(key, val);
-    let hdr = RawWord::hamt_collision_header(updated.len());
-    Ok(UpdateExisting::Replaced(alloc_hamt_node(
-        heap, hdr, &updated,
-    )))
+    Ok(UpdateExisting::Absent)
 }
 
-/// Path-copying persistent removal from a 32-way trie whose size stays above 32 (`O(log_32 N)`
-/// copied nodes, `0` `Vec` allocs on bitmap nodes); `None` when `key` is absent.
+/// Path-copying persistent removal from a 32-way CHAMP trie whose size stays above 32;
+/// compacts single-entry inner/collision subtries upward into their parent's `datamap` so trie
+/// structure stays canonical.
 pub fn hamt_remove_raw(
     heap: &mut HeapMut<'_>,
     root: RawWord,
@@ -1513,15 +1720,12 @@ pub fn hamt_remove_raw(
     Ok(match hamt_remove_rec(heap, root, key, hash, 0)? {
         Removal::Absent => None,
         Removal::Replaced(_, node) => Some(node),
-        Removal::Emptied(_) => return Err(HeapErr::BadMap),
+        Removal::Emptied(_) | Removal::Singleton { .. } => return Err(HeapErr::BadMap),
     })
 }
 
-/// Path-copying persistent `maps:take/2` on a 32-way trie returning `(removed_val, new_map)`, or
-/// `None` when `key` is absent:
-/// - When `size > 33`, removes in a single `O(log_32 N)` path-copying pass (`0` `Vec` allocs).
-/// - When `size <= 33` (shrinking `33 -> 32`), demotes directly into a sorted `FlatMap` using a
-///   stack `[(RawWord, RawWord); 32]` buffer (`0` `Vec` allocs).
+/// Path-copying persistent `maps:take/2` on a 32-way CHAMP trie returning `(removed_val, new_map)`,
+/// or `None` when `key` is absent.
 pub fn hamt_take_raw(
     heap: &mut HeapMut<'_>,
     root: RawWord,
@@ -1547,7 +1751,7 @@ pub fn hamt_take_with_atoms_raw(
         return Ok(match hamt_remove_rec(heap, root, key, hash, 0)? {
             Removal::Absent => None,
             Removal::Replaced(val, new_root) => Some((val, new_root)),
-            Removal::Emptied(_) => return Err(HeapErr::BadMap),
+            Removal::Emptied(_) | Removal::Singleton { .. } => return Err(HeapErr::BadMap),
         });
     }
     let removed_val = match hamt_get_in_heap_with_hash(heap, root, key, hash) {
@@ -1579,6 +1783,11 @@ pub fn hamt_take_with_atoms_raw(
 enum Removal {
     Absent,
     Emptied(RawWord),
+    Singleton {
+        removed_val: RawWord,
+        rem_key: RawWord,
+        rem_val: RawWord,
+    },
     Replaced(RawWord, RawWord),
 }
 
@@ -1589,130 +1798,151 @@ fn hamt_remove_rec(
     hash: u64,
     shift: u32,
 ) -> Result<Removal, HeapErr> {
-    let (hdr, size, is_collision, child_len) = {
-        let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
-            return Err(HeapErr::BadMap);
-        };
-        let Some(&hdr_w) = tail.first() else {
-            return Err(HeapErr::BadMap);
-        };
-        let hdr = hdr_w.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-            return Err(HeapErr::BadMap);
-        }
-        let size = if RawWord::is_hamt_head(hdr) {
-            let Some(size) = tail.get(1).and_then(|w| w.as_small()) else {
-                return Err(HeapErr::BadMap);
-            };
-            Some(size)
-        } else {
-            None
-        };
-        let offset = RawWord::hamt_children_offset(hdr);
-        let words = RawWord::hamt_node_words(hdr);
-        if tail.len() < words || words < offset {
-            return Err(HeapErr::BadMap);
-        }
-        (hdr, size, RawWord::is_hamt_collision(hdr), words - offset)
-    };
-
-    if is_collision {
-        let mut children = {
-            let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-            tail.get(1..1 + child_len).ok_or(HeapErr::BadMap)?.to_vec()
-        };
-        let mut found = None;
-        for (i, &leaf) in children.iter().enumerate() {
-            let (leaf_k, leaf_v) = read_leaf_kv(heap, leaf)?;
-            if hamt_keys_eq_in_heap(heap, leaf_k, key) {
-                found = Some((i, leaf_v));
-                break;
+    let mut kvs_buf = [RawWord::nil(); 2 * HAMT_FANOUT];
+    let mut subs_buf = [RawWord::nil(); HAMT_FANOUT];
+    let (head_size, mut datamap, mut nodemap, mut kv_len, mut sub_len) = {
+        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+            HamtNodeView::Collision { pair_cnt, .. } => {
+                let mut kvs = tail
+                    .get(2..2 + 2 * pair_cnt)
+                    .ok_or(HeapErr::BadMap)?
+                    .to_vec();
+                let mut found = None;
+                for i in 0..pair_cnt {
+                    if hamt_keys_eq_in_heap(heap, kvs[2 * i], key) {
+                        found = Some((i, kvs[2 * i + 1]));
+                        break;
+                    }
+                }
+                let Some((at, removed_val)) = found else {
+                    return Ok(Removal::Absent);
+                };
+                kvs.drain(2 * at..2 * at + 2);
+                return Ok(if kvs.len() == 2 {
+                    Removal::Singleton {
+                        removed_val,
+                        rem_key: kvs[0],
+                        rem_val: kvs[1],
+                    }
+                } else {
+                    Removal::Replaced(removed_val, pack_collision_node(heap, &kvs))
+                });
+            }
+            HamtNodeView::Champ {
+                is_head,
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+            } => {
+                let sz = if is_head {
+                    Some(
+                        tail.get(1)
+                            .and_then(|w| w.as_small())
+                            .ok_or(HeapErr::BadMap)?,
+                    )
+                } else {
+                    None
+                };
+                kvs_buf[..inline_kvs.len()].copy_from_slice(inline_kvs);
+                subs_buf[..subnodes.len()].copy_from_slice(subnodes);
+                (sz, datamap, nodemap, inline_kvs.len(), subnodes.len())
             }
         }
-        let Some((at, removed_val)) = found else {
+    };
+
+    let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
+    let removed_val = if (datamap & bit) != 0 {
+        let data_slot = (datamap & (bit - 1)).count_ones() as usize;
+        let kv_off = 2 * data_slot;
+        if !hamt_keys_eq_in_heap(heap, kvs_buf[kv_off], key) {
             return Ok(Removal::Absent);
-        };
-        children.remove(at);
+        }
+        let v = kvs_buf[kv_off + 1];
+        kvs_buf.copy_within(kv_off + 2..kv_len, kv_off);
+        kv_len -= 2;
+        datamap &= !bit;
+        v
+    } else if (nodemap & bit) != 0 {
+        let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+        let existing_sub = subs_buf[node_slot];
+        match hamt_remove_rec(heap, existing_sub, key, hash, shift + HAMT_BITS)? {
+            Removal::Absent => return Ok(Removal::Absent),
+            Removal::Emptied(v) => {
+                subs_buf.copy_within(node_slot + 1..sub_len, node_slot);
+                sub_len -= 1;
+                nodemap &= !bit;
+                v
+            }
+            Removal::Singleton {
+                removed_val,
+                rem_key,
+                rem_val,
+            } => {
+                // Canonical CHAMP compaction: inline child's sole surviving `(rem_key, rem_val)`
+                // into this node's `datamap` and drop `bit` from `nodemap`!
+                subs_buf.copy_within(node_slot + 1..sub_len, node_slot);
+                sub_len -= 1;
+                nodemap &= !bit;
+
+                let data_slot = (datamap & (bit - 1)).count_ones() as usize;
+                let kv_off = 2 * data_slot;
+                kvs_buf.copy_within(kv_off..kv_len, kv_off + 2);
+                kvs_buf[kv_off] = rem_key;
+                kvs_buf[kv_off + 1] = rem_val;
+                kv_len += 2;
+                datamap |= bit;
+                removed_val
+            }
+            Removal::Replaced(v, new_sub) => {
+                subs_buf[node_slot] = new_sub;
+                v
+            }
+        }
+    } else {
+        return Ok(Removal::Absent);
+    };
+
+    if let Some(sz) = head_size {
         return Ok(Removal::Replaced(
             removed_val,
-            if let [leaf] = children[..] {
-                leaf
-            } else {
-                alloc_hamt_node(
-                    heap,
-                    RawWord::hamt_collision_header(children.len()),
-                    &children,
-                )
-            },
+            pack_champ_node(
+                heap,
+                Some(sz - 1),
+                datamap,
+                nodemap,
+                &kvs_buf[..kv_len],
+                &subs_buf[..sub_len],
+            ),
         ));
     }
 
-    let mut bitmap = RawWord::hamt_bitmap(hdr);
-    let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
-    if (bitmap & bit) == 0 {
-        return Ok(Removal::Absent);
-    }
-    let slot = (bitmap & (bit - 1)).count_ones() as usize;
-
-    let offset = usize::from(size.is_some());
-    let mut buf = [RawWord::nil(); HAMT_FANOUT + 1];
-    {
-        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        let c_off = RawWord::hamt_children_offset(hdr);
-        let slice = tail.get(c_off..c_off + child_len).ok_or(HeapErr::BadMap)?;
-        if child_len > HAMT_FANOUT || slot >= child_len {
-            return Err(HeapErr::BadMap);
-        }
-        buf[offset..offset + child_len].copy_from_slice(slice);
-    }
-
-    let existing = buf[offset + slot];
-    let child = if is_leaf(existing) {
-        let (old_k, old_v) = read_leaf_kv(heap, existing)?;
-        if !hamt_keys_eq_in_heap(heap, old_k, key) {
-            return Ok(Removal::Absent);
-        }
-        Removal::Emptied(old_v)
+    if kv_len == 0 && sub_len == 0 {
+        Ok(Removal::Emptied(removed_val))
+    } else if kv_len == 2 && sub_len == 0 {
+        Ok(Removal::Singleton {
+            removed_val,
+            rem_key: kvs_buf[0],
+            rem_val: kvs_buf[1],
+        })
     } else {
-        hamt_remove_rec(heap, existing, key, hash, shift + HAMT_BITS)?
-    };
-
-    let mut new_len = child_len;
-    let removed_val = match child {
-        Removal::Absent => return Ok(Removal::Absent),
-        Removal::Emptied(v) => {
-            buf.copy_within(offset + slot + 1..offset + child_len, offset + slot);
-            new_len -= 1;
-            bitmap &= !bit;
-            v
-        }
-        Removal::Replaced(v, c) => {
-            buf[offset + slot] = c;
-            v
-        }
-    };
-
-    Ok(match size {
-        Some(sz) => {
-            buf[0] = RawWord::small(sz - 1);
-            Removal::Replaced(
-                removed_val,
-                alloc_hamt_node(heap, RawWord::hamt_head_header(bitmap), &buf[..1 + new_len]),
-            )
-        }
-        None => match new_len {
-            0 => Removal::Emptied(removed_val),
-            1 if is_leaf(buf[0]) => Removal::Replaced(removed_val, buf[0]),
-            _ => Removal::Replaced(
-                removed_val,
-                alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &buf[..new_len]),
+        Ok(Removal::Replaced(
+            removed_val,
+            pack_champ_node(
+                heap,
+                None,
+                datamap,
+                nodemap,
+                &kvs_buf[..kv_len],
+                &subs_buf[..sub_len],
             ),
-        },
-    })
+        ))
+    }
 }
 
-/// The subtrie holding two leaves whose hashes agree below `shift`, using a fixed stack chain
-/// buffer (`0` `Vec` allocs).
+/// The CHAMP subtrie holding two entries whose hashes agree below `shift`, using a fixed stack
+/// chain buffer (`0` `Vec` allocs, `0` `TAG_CONS` leaf allocations).
 #[allow(clippy::too_many_arguments)]
 fn merge_two_leaves(
     heap: &mut HeapMut<'_>,
@@ -1733,39 +1963,31 @@ fn merge_two_leaves(
         chain_len += 1;
         shift += HAMT_BITS;
     }
-    let l1 = heap.alloc_cons(k1, v1);
-    let l2 = heap.alloc_cons(k2, v2);
     let mut node = if shift >= HAMT_MAX_SHIFT {
-        let pair = if crate::compare::beam_cmp_in_heap(heap, k2, k1, true).is_lt() {
-            [l2, l1]
+        let kvs = if crate::compare::beam_cmp_in_heap(heap, k2, k1, true).is_lt() {
+            [k2, v2, k1, v1]
         } else {
-            [l1, l2]
+            [k1, v1, k2, v2]
         };
-        alloc_hamt_node(heap, RawWord::hamt_collision_header(2), &pair)
+        pack_collision_node(heap, &kvs)
     } else {
         let idx1 = h1.unbounded_shr(shift) & HAMT_MASK;
         let idx2 = h2.unbounded_shr(shift) & HAMT_MASK;
-        let bitmap = (1u32 << idx1) | (1u32 << idx2);
-        let pair = if idx1 < idx2 { [l1, l2] } else { [l2, l1] };
-        alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &pair)
+        let datamap = (1u32 << idx1) | (1u32 << idx2);
+        let kvs = if idx1 < idx2 {
+            [k1, v1, k2, v2]
+        } else {
+            [k2, v2, k1, v1]
+        };
+        pack_champ_node(heap, None, datamap, 0, &kvs, &[])
     };
     for &bit in chain[..chain_len].iter().rev() {
-        node = alloc_hamt_node(heap, RawWord::hamt_inner_header(bit), &[node]);
+        node = pack_champ_node(heap, None, 0, bit, &[], &[node]);
     }
     node
 }
 
-pub(crate) fn read_leaf_kv(
-    heap: &HeapMut<'_>,
-    leaf: RawWord,
-) -> Result<(RawWord, RawWord), HeapErr> {
-    let Some(pair) = heap.object_tail(leaf, TAG_CONS).and_then(|s| s.get(..2)) else {
-        return Err(HeapErr::BadMap);
-    };
-    Ok((pair[0], pair[1]))
-}
-
-/// Allocates a trie node: its header, then its words (a head's size word, then children).
+/// Allocates a trie node: its header, then its words.
 pub(crate) fn alloc_hamt_node(heap: &mut HeapMut<'_>, hdr: RawWord, words: &[RawWord]) -> RawWord {
     let any_overflow = words.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
     let total = 1 + words.len();
@@ -1780,7 +2002,7 @@ pub(crate) fn alloc_hamt_node(heap: &mut HeapMut<'_>, hdr: RawWord, words: &[Raw
 }
 
 // ============================================================================
-// Sliced 32-Way Bulk Builder (`HamtBulk`) & Structural Merge (`HamtMerge`)
+// Sliced 32-Way Bulk CHAMP Builder (`HamtBulk`) & Structural Merge (`HamtMerge`)
 // ============================================================================
 
 #[derive(Clone, Copy)]
@@ -1797,8 +2019,10 @@ enum BulkTask {
     },
     Assemble {
         head_size: Option<usize>,
-        bitmap: u32,
-        children: usize,
+        datamap: u32,
+        nodemap: u32,
+        inline_pairs: [u32; HAMT_FANOUT],
+        inline_len: u8,
     },
 }
 
@@ -1821,7 +2045,7 @@ impl Hasher for HashIsKey {
 
 const NO_ENTRY: u32 = u32::MAX;
 
-/// Resumable 32-way bulk HAMT builder for sliced `maps:from_list/1` and `maps:from_keys/2`.
+/// Resumable 32-way bulk CHAMP builder for sliced `maps:from_list/1` and `maps:from_keys/2`.
 #[derive(Default)]
 pub struct HamtBulk {
     entries: Vec<BulkEntry>,
@@ -1895,7 +2119,7 @@ impl HamtBulk {
             .map(move |p| (roots[base + 2 * p], roots[base + 2 * p + 1]))
     }
 
-    /// Builds the 32-way trie bottom-up in bounded slices of `units` work.
+    /// Builds the 32-way CHAMP trie bottom-up in bounded slices of `units` work.
     pub fn build(
         &mut self,
         heap: &mut HeapMut<'_>,
@@ -1915,7 +2139,8 @@ impl HamtBulk {
         }
         let results = base + 2 * self.entries.len();
         let mut spent = 0u64;
-        let mut node_buf = [RawWord::nil(); HAMT_FANOUT + 1];
+        let mut kvs_buf = [RawWord::nil(); 2 * HAMT_FANOUT];
+        let mut subs_buf = [RawWord::nil(); HAMT_FANOUT];
         while let Some(task) = self.tasks.pop() {
             if spent >= units {
                 self.tasks.push(task);
@@ -1924,47 +2149,52 @@ impl HamtBulk {
             match task {
                 BulkTask::Assemble {
                     head_size,
-                    bitmap,
-                    children,
+                    datamap,
+                    nodemap,
+                    inline_pairs,
+                    inline_len,
                 } => {
-                    let split = roots.len() - children;
-                    let (hdr, len) = match head_size {
-                        Some(size) => {
-                            node_buf[0] = RawWord::small(size as i64);
-                            node_buf[1..1 + children].copy_from_slice(&roots[split..]);
-                            (RawWord::hamt_head_header(bitmap), 1 + children)
-                        }
-                        None => {
-                            node_buf[..children].copy_from_slice(&roots[split..]);
-                            (RawWord::hamt_inner_header(bitmap), children)
-                        }
-                    };
+                    let data_cnt = inline_len as usize;
+                    let sub_cnt = nodemap.count_ones() as usize;
+                    for (slot, &pair_idx) in inline_pairs[..data_cnt].iter().enumerate() {
+                        let p = base + 2 * (pair_idx as usize);
+                        kvs_buf[2 * slot] = roots[p];
+                        kvs_buf[2 * slot + 1] = roots[p + 1];
+                    }
+                    let split = roots.len() - sub_cnt;
+                    subs_buf[..sub_cnt].copy_from_slice(&roots[split..]);
                     roots.truncate(split);
-                    roots.push(alloc_hamt_node(heap, hdr, &node_buf[..len]));
+                    let node = pack_champ_node(
+                        heap,
+                        head_size.map(|s| s as i64),
+                        datamap,
+                        nodemap,
+                        &kvs_buf[..2 * data_cnt],
+                        &subs_buf[..sub_cnt],
+                    );
+                    roots.push(node);
+                    self.leaves += data_cnt as u64;
                     spent += 1;
                 }
                 BulkTask::Build { shift, start, end } => {
                     spent += (end - start) as u64;
-                    if shift > 0 && start + 1 == end {
-                        let leaf = self.leaf(heap, roots, base, start);
-                        roots.push(leaf);
-                    } else if shift >= HAMT_MAX_SHIFT {
-                        let mut leaves = Vec::with_capacity(end - start);
-                        for i in start..end {
-                            leaves.push(self.leaf(heap, roots, base, i));
-                        }
-                        leaves.sort_by(|&a, &b| {
-                            let ka = heap.object_tail(a, TAG_CONS).map(|c| c[0]);
-                            let kb = heap.object_tail(b, TAG_CONS).map(|c| c[0]);
-                            match (ka, kb) {
-                                (Some(ka), Some(kb)) => {
-                                    crate::compare::beam_cmp_in_heap(heap, ka, kb, true)
-                                }
-                                _ => core::cmp::Ordering::Equal,
-                            }
+                    if shift >= HAMT_MAX_SHIFT {
+                        let pair_cnt = end - start;
+                        let mut order: Vec<u32> =
+                            self.entries[start..end].iter().map(|e| e.pair).collect();
+                        order.sort_by(|&pa, &pb| {
+                            let ka = roots[base + 2 * (pa as usize)];
+                            let kb = roots[base + 2 * (pb as usize)];
+                            crate::compare::beam_cmp_in_heap(heap, ka, kb, true)
                         });
-                        let hdr = RawWord::hamt_collision_header(leaves.len());
-                        roots.push(alloc_hamt_node(heap, hdr, &leaves));
+                        let mut coll_kvs = Vec::with_capacity(2 * pair_cnt);
+                        for p in order {
+                            let off = base + 2 * (p as usize);
+                            coll_kvs.push(roots[off]);
+                            coll_kvs.push(roots[off + 1]);
+                        }
+                        self.leaves += pair_cnt as u64;
+                        roots.push(pack_collision_node(heap, &coll_kvs));
                     } else {
                         self.split(shift, start, end);
                     }
@@ -1995,22 +2225,38 @@ impl HamtBulk {
             next[b] += 1;
         }
         self.entries[start..end].copy_from_slice(&sorted);
-        let mut bitmap = 0u32;
-        let mut runs = [(0usize, 0usize); HAMT_FANOUT];
-        let mut run_len = 0usize;
+
+        let mut datamap = 0u32;
+        let mut nodemap = 0u32;
+        let mut inline_pairs = [0u32; HAMT_FANOUT];
+        let mut inline_len = 0usize;
+        let mut sub_runs = [(0usize, 0usize); HAMT_FANOUT];
+        let mut sub_len = 0usize;
+
         for b in 0..HAMT_FANOUT {
-            if counts[b] > 0 {
-                bitmap |= 1u32 << b;
-                runs[run_len] = (start + offsets[b], start + offsets[b] + counts[b]);
-                run_len += 1;
+            match counts[b] {
+                0 => {}
+                1 => {
+                    datamap |= 1u32 << b;
+                    inline_pairs[inline_len] = self.entries[start + offsets[b]].pair;
+                    inline_len += 1;
+                }
+                c => {
+                    nodemap |= 1u32 << b;
+                    sub_runs[sub_len] = (start + offsets[b], start + offsets[b] + c);
+                    sub_len += 1;
+                }
             }
         }
+
         self.tasks.push(BulkTask::Assemble {
             head_size: (shift == 0).then_some(end - start),
-            bitmap,
-            children: run_len,
+            datamap,
+            nodemap,
+            inline_pairs,
+            inline_len: inline_len as u8,
         });
-        for &(rs, re) in runs[..run_len].iter().rev() {
+        for &(rs, re) in sub_runs[..sub_len].iter().rev() {
             self.tasks.push(BulkTask::Build {
                 shift: shift + HAMT_BITS,
                 start: rs,
@@ -2018,53 +2264,95 @@ impl HamtBulk {
             });
         }
     }
-
-    fn leaf(
-        &mut self,
-        heap: &mut HeapMut<'_>,
-        roots: &ProcWordVec,
-        base: usize,
-        i: usize,
-    ) -> RawWord {
-        self.leaves += 1;
-        let p = base + 2 * self.entries[i].pair as usize;
-        heap.alloc_cons(roots[p], roots[p + 1])
-    }
 }
 
 #[derive(Clone, Copy)]
 struct MergeSide {
-    word: RawWord,
-    leaf: bool,
-    pos: usize,
-    coll: usize,
+    w0: RawWord,
+    w1: RawWord,
+    is_pair: bool,
+    datamap: u32,
+    nodemap: u32,
+}
+
+#[derive(Clone, Copy)]
+enum SideSlot {
+    Pair(RawWord, RawWord),
+    Subnode(RawWord),
 }
 
 impl MergeSide {
-    fn new(word: RawWord) -> Self {
+    fn from_node(node: RawWord) -> Self {
         Self {
-            word,
-            leaf: false,
-            pos: 0,
-            coll: 0,
+            w0: node,
+            w1: RawWord::nil(),
+            is_pair: false,
+            datamap: 0,
+            nodemap: 0,
         }
     }
 
-    fn next(&self, heap: &HeapMut<'_>) -> Result<RawWord, HeapErr> {
-        if self.leaf {
-            return Ok(self.word);
+    fn from_slot(slot: SideSlot) -> Self {
+        match slot {
+            SideSlot::Pair(k, v) => Self {
+                w0: k,
+                w1: v,
+                is_pair: true,
+                datamap: 0,
+                nodemap: 0,
+            },
+            SideSlot::Subnode(n) => Self::from_node(n),
         }
-        hamt_children(heap, self.word)?
-            .get(self.pos)
-            .copied()
-            .ok_or(HeapErr::BadMap)
     }
 
-    fn collision_leaves(&self, heap: &HeapMut<'_>) -> Result<Vec<RawWord>, HeapErr> {
-        if self.leaf {
-            Ok(vec![self.word])
-        } else {
-            Ok(hamt_children(heap, self.word)?.to_vec())
+    #[inline]
+    fn active_bitmap(&self) -> u32 {
+        self.datamap | self.nodemap
+    }
+
+    fn slot_at(&self, heap: &HeapMut<'_>, bit: u32) -> Result<SideSlot, HeapErr> {
+        if self.is_pair {
+            return Ok(SideSlot::Pair(self.w0, self.w1));
+        }
+        let tail = heap
+            .object_tail(self.w0, TAG_BOXED)
+            .ok_or(HeapErr::BadMap)?;
+        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+            HamtNodeView::Champ {
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                if (datamap & bit) != 0 {
+                    let s = (datamap & (bit - 1)).count_ones() as usize;
+                    let pair = inline_kvs.get(2 * s..2 * s + 2).ok_or(HeapErr::BadMap)?;
+                    Ok(SideSlot::Pair(pair[0], pair[1]))
+                } else if (nodemap & bit) != 0 {
+                    let s = (nodemap & (bit - 1)).count_ones() as usize;
+                    Ok(SideSlot::Subnode(*subnodes.get(s).ok_or(HeapErr::BadMap)?))
+                } else {
+                    Err(HeapErr::BadMap)
+                }
+            }
+            HamtNodeView::Collision { .. } => Err(HeapErr::BadMap),
+        }
+    }
+
+    fn collision_kvs(&self, heap: &HeapMut<'_>) -> Result<Vec<(RawWord, RawWord)>, HeapErr> {
+        if self.is_pair {
+            return Ok(vec![(self.w0, self.w1)]);
+        }
+        let tail = heap
+            .object_tail(self.w0, TAG_BOXED)
+            .ok_or(HeapErr::BadMap)?;
+        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+            HamtNodeView::Collision { inline_kvs, .. } => {
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                Ok(pairs.iter().map(|&[k, v]| (k, v)).collect())
+            }
+            HamtNodeView::Champ { .. } => Err(HeapErr::BadMap),
         }
     }
 }
@@ -2072,23 +2360,27 @@ impl MergeSide {
 struct MergeFrame {
     a: MergeSide,
     b: MergeSide,
-    abm: u32,
-    bbm: u32,
     rbm: u32,
+    clash_bit: u32,
+    res_datamap: u32,
+    res_nodemap: u32,
     mix: u8,
-    built: Vec<RawWord>,
+    built_kvs: Vec<RawWord>,
+    built_subs: Vec<RawWord>,
 }
 
 impl MergeFrame {
-    fn new(a: RawWord, b: RawWord) -> Self {
+    fn new(a: MergeSide, b: MergeSide) -> Self {
         Self {
-            a: MergeSide::new(a),
-            b: MergeSide::new(b),
-            abm: 0,
-            bbm: 0,
+            a,
+            b,
             rbm: 0,
+            clash_bit: 0,
+            res_datamap: 0,
+            res_nodemap: 0,
             mix: 0,
-            built: Vec::new(),
+            built_kvs: Vec::new(),
+            built_subs: Vec::new(),
         }
     }
 }
@@ -2105,7 +2397,7 @@ pub enum MergeSlice {
     Paused,
 }
 
-/// Resumable structural 32-way HAMT merge (`maps:merge(A, B)` where `B` wins on shared keys).
+/// Resumable structural 32-way CHAMP merge (`maps:merge(A, B)` where `B` wins on shared keys).
 pub struct HamtMerge {
     frames: Vec<MergeFrame>,
     phase: MergePhase,
@@ -2116,7 +2408,10 @@ impl HamtMerge {
     #[must_use]
     pub fn new(a: RawWord, b: RawWord, size_a: usize, size_b: usize) -> Self {
         Self {
-            frames: vec![MergeFrame::new(a, b)],
+            frames: vec![MergeFrame::new(
+                MergeSide::from_node(a),
+                MergeSide::from_node(b),
+            )],
             phase: MergePhase::Recurse,
             size: (size_a + size_b) as i64,
         }
@@ -2125,19 +2420,25 @@ impl HamtMerge {
     /// Heap words held across slices so GC relocates them cleanly.
     pub fn words(&self) -> impl Iterator<Item = RawWord> + '_ {
         self.frames.iter().flat_map(|f| {
-            [f.a.word, f.b.word]
+            [f.a.w0, f.a.w1, f.b.w0, f.b.w1]
                 .into_iter()
-                .chain(f.built.iter().copied())
+                .chain(f.built_kvs.iter().copied())
+                .chain(f.built_subs.iter().copied())
         })
     }
 
     /// Writes back relocated words in [`Self::words`] order.
     pub fn set_words(&mut self, mut words: &[RawWord]) {
         for f in &mut self.frames {
-            let (head, rest) = words.split_at(2 + f.built.len());
-            f.a.word = head[0];
-            f.b.word = head[1];
-            f.built.copy_from_slice(&head[2..]);
+            let kv_n = f.built_kvs.len();
+            let sub_n = f.built_subs.len();
+            let (head, rest) = words.split_at(4 + kv_n + sub_n);
+            f.a.w0 = head[0];
+            f.a.w1 = head[1];
+            f.b.w0 = head[2];
+            f.b.w1 = head[3];
+            f.built_kvs.copy_from_slice(&head[4..4 + kv_n]);
+            f.built_subs.copy_from_slice(&head[4 + kv_n..]);
             words = rest;
         }
     }
@@ -2163,16 +2464,16 @@ impl HamtMerge {
                     }
                     let child = self.frames.pop().ok_or(HeapErr::BadMap)?;
                     let parent = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
-                    parent.built.push(r);
+                    parent.res_nodemap |= parent.clash_bit;
+                    parent.built_subs.push(r);
                     parent.mix |= child.mix;
-                    if parent.rbm != 0 {
-                        parent.a.pos += 1;
-                        parent.b.pos += 1;
-                    }
                 } else if lvl < HAMT_MAX_LEVEL {
                     let top = self.top()?;
-                    top.built.clear();
-                    top.rbm = top.abm | top.bbm;
+                    top.built_kvs.clear();
+                    top.built_subs.clear();
+                    top.res_datamap = 0;
+                    top.res_nodemap = 0;
+                    top.rbm = top.a.active_bitmap() | top.b.active_bitmap();
                 } else {
                     res = Some(self.merge_collision(heap)?);
                     self.top()?.mix = 3;
@@ -2185,25 +2486,68 @@ impl HamtMerge {
                 left -= 1;
             }
             resume = false;
-            let top = self.top()?;
+            let mut size_delta = 0i64;
             let mut clash = None;
-            while top.rbm != 0 {
-                let bit = top.rbm & top.rbm.wrapping_neg();
-                top.rbm ^= bit;
-                if top.abm & bit != 0 {
-                    if top.bbm & bit != 0 {
-                        clash = Some(MergeFrame::new(top.a.next(heap)?, top.b.next(heap)?));
-                        break;
+            {
+                let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
+                let abm = top.a.active_bitmap();
+                let bbm = top.b.active_bitmap();
+                while top.rbm != 0 {
+                    let bit = top.rbm & top.rbm.wrapping_neg();
+                    top.rbm ^= bit;
+                    match ((abm & bit) != 0, (bbm & bit) != 0) {
+                        (true, false) => {
+                            match top.a.slot_at(heap, bit)? {
+                                SideSlot::Pair(k, v) => {
+                                    top.res_datamap |= bit;
+                                    top.built_kvs.extend_from_slice(&[k, v]);
+                                }
+                                SideSlot::Subnode(sub) => {
+                                    top.res_nodemap |= bit;
+                                    top.built_subs.push(sub);
+                                }
+                            }
+                            top.mix |= 1;
+                        }
+                        (false, true) => {
+                            match top.b.slot_at(heap, bit)? {
+                                SideSlot::Pair(k, v) => {
+                                    top.res_datamap |= bit;
+                                    top.built_kvs.extend_from_slice(&[k, v]);
+                                }
+                                SideSlot::Subnode(sub) => {
+                                    top.res_nodemap |= bit;
+                                    top.built_subs.push(sub);
+                                }
+                            }
+                            top.mix |= 2;
+                        }
+                        (true, true) => {
+                            let sa = top.a.slot_at(heap, bit)?;
+                            let sb = top.b.slot_at(heap, bit)?;
+                            if let (SideSlot::Pair(ka, va), SideSlot::Pair(kb, vb)) = (sa, sb)
+                                && hamt_keys_eq_in_heap(heap, ka, kb)
+                            {
+                                size_delta -= 1;
+                                top.res_datamap |= bit;
+                                top.built_kvs.extend_from_slice(&[kb, vb]);
+                                if ka != kb || va != vb {
+                                    top.mix |= 2;
+                                }
+                                continue;
+                            }
+                            top.clash_bit = bit;
+                            clash = Some(MergeFrame::new(
+                                MergeSide::from_slot(sa),
+                                MergeSide::from_slot(sb),
+                            ));
+                            break;
+                        }
+                        (false, false) => {}
                     }
-                    top.built.push(top.a.next(heap)?);
-                    top.a.pos += 1;
-                    top.mix |= 1;
-                } else {
-                    top.built.push(top.b.next(heap)?);
-                    top.b.pos += 1;
-                    top.mix |= 2;
                 }
             }
+            self.size += size_delta;
             if let Some(frame) = clash {
                 self.frames.push(frame);
                 res = self.classify(heap)?;
@@ -2221,49 +2565,31 @@ impl HamtMerge {
         let lvl = self.frames.len() - 1;
         let mut size = self.size;
         let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
-        let (a, b) = (top.a.word, top.b.word);
-        let res = if a == b {
-            size -= if is_leaf(b) {
-                1
-            } else {
-                subtree_size(heap, b)? as i64
-            };
-            Some(a)
-        } else {
-            let a_leaf = is_leaf(a);
-            if a_leaf && is_leaf(b) {
-                let (ka, _) = read_leaf_kv(heap, a)?;
-                let (kb, _) = read_leaf_kv(heap, b)?;
-                if hamt_keys_eq_in_heap(heap, ka, kb) {
-                    size -= 1;
-                    top.mix = 2;
-                    self.size = size;
-                    return Ok(Some(b));
-                }
-            }
-            classify_side(heap, &mut top.a, &mut top.abm, lvl)?;
-            classify_side(heap, &mut top.b, &mut top.bbm, lvl)?;
-            None
-        };
-        self.size = size;
-        Ok(res)
+        if !top.a.is_pair && !top.b.is_pair && top.a.w0 == top.b.w0 {
+            size -= subtree_size(heap, top.b.w0)? as i64;
+            self.size = size;
+            return Ok(Some(top.a.w0));
+        }
+        classify_side(heap, &mut top.a, lvl)?;
+        classify_side(heap, &mut top.b, lvl)?;
+        Ok(None)
     }
 
     fn merge_collision(&mut self, heap: &mut HeapMut<'_>) -> Result<RawWord, HeapErr> {
         let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
-        let la = top.a.collision_leaves(heap)?;
-        let lb = top.b.collision_leaves(heap)?;
+        let la = top.a.collision_kvs(heap)?;
+        let lb = top.b.collision_kvs(heap)?;
         let (mut ia, mut ib) = (0, 0);
-        let mut merged = Vec::with_capacity(la.len() + lb.len());
+        let mut merged = Vec::with_capacity(2 * (la.len() + lb.len()));
         while ia < la.len() && ib < lb.len() {
-            let (ka, _) = read_leaf_kv(heap, la[ia])?;
-            let (kb, _) = read_leaf_kv(heap, lb[ib])?;
+            let (ka, va) = la[ia];
+            let (kb, vb) = lb[ib];
             let cmp = crate::compare::beam_cmp_in_heap(heap, ka, kb, true);
             if cmp.is_lt() {
-                merged.push(la[ia]);
+                merged.extend_from_slice(&[ka, va]);
                 ia += 1;
             } else {
-                merged.push(lb[ib]);
+                merged.extend_from_slice(&[kb, vb]);
                 ib += 1;
                 if cmp.is_eq() {
                     ia += 1;
@@ -2271,12 +2597,13 @@ impl HamtMerge {
                 }
             }
         }
-        merged.extend_from_slice(&la[ia..]);
-        merged.extend_from_slice(&lb[ib..]);
-        top.a.coll = 0;
-        top.b.coll = 0;
-        let hdr = RawWord::hamt_collision_header(merged.len());
-        Ok(alloc_hamt_node(heap, hdr, &merged))
+        for &(k, v) in &la[ia..] {
+            merged.extend_from_slice(&[k, v]);
+        }
+        for &(k, v) in &lb[ib..] {
+            merged.extend_from_slice(&[k, v]);
+        }
+        Ok(pack_collision_node(heap, &merged))
     }
 
     fn finish_node(&mut self, heap: &mut HeapMut<'_>) -> Result<RawWord, HeapErr> {
@@ -2284,50 +2611,47 @@ impl HamtMerge {
         let size = self.size;
         let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
         Ok(match top.mix {
-            0 | 1 => top.a.word,
-            2 => top.b.word,
-            _ => {
-                let bitmap = top.abm | top.bbm;
-                if lvl == 0 {
-                    let mut buf = [RawWord::nil(); HAMT_FANOUT + 1];
-                    let n = top.built.len();
-                    buf[0] = RawWord::small(size);
-                    buf[1..1 + n].copy_from_slice(&top.built);
-                    alloc_hamt_node(heap, RawWord::hamt_head_header(bitmap), &buf[..1 + n])
-                } else {
-                    alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &top.built)
-                }
-            }
+            0 | 1 if !top.a.is_pair => top.a.w0,
+            2 if !top.b.is_pair => top.b.w0,
+            _ => pack_champ_node(
+                heap,
+                (lvl == 0).then_some(size),
+                top.res_datamap,
+                top.res_nodemap,
+                &top.built_kvs,
+                &top.built_subs,
+            ),
         })
     }
 }
 
-fn classify_side(
-    heap: &HeapMut<'_>,
-    side: &mut MergeSide,
-    bitmap: &mut u32,
-    lvl: usize,
-) -> Result<(), HeapErr> {
-    if is_leaf(side.word) {
-        side.leaf = true;
+fn classify_side(heap: &HeapMut<'_>, side: &mut MergeSide, lvl: usize) -> Result<(), HeapErr> {
+    if side.is_pair {
         if lvl < HAMT_MAX_LEVEL {
-            let (key, _) = read_leaf_kv(heap, side.word)?;
-            let hash = dream_map_hash64(heap, key);
-            *bitmap = 1u32 << ((hash.unbounded_shr((HAMT_BITS as usize * lvl) as u32)) & HAMT_MASK);
+            let hash = dream_map_hash64(heap, side.w0);
+            let bit = 1u32 << ((hash.unbounded_shr((HAMT_BITS as usize * lvl) as u32)) & HAMT_MASK);
+            side.datamap = bit;
+            side.nodemap = 0;
         } else {
-            side.coll = 1;
+            side.datamap = 0;
+            side.nodemap = 0;
         }
         return Ok(());
     }
     let tail = heap
-        .object_tail(side.word, TAG_BOXED)
+        .object_tail(side.w0, TAG_BOXED)
         .ok_or(HeapErr::BadMap)?;
-    let hdr = tail.first().ok_or(HeapErr::BadMap)?.0;
-    side.pos = 0;
-    if RawWord::is_hamt_collision(hdr) {
-        side.coll = RawWord::hamt_child_len(hdr);
-    } else {
-        *bitmap = RawWord::hamt_bitmap(hdr);
+    match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+        HamtNodeView::Champ {
+            datamap, nodemap, ..
+        } => {
+            side.datamap = datamap;
+            side.nodemap = nodemap;
+        }
+        HamtNodeView::Collision { .. } => {
+            side.datamap = 0;
+            side.nodemap = 0;
+        }
     }
     Ok(())
 }
@@ -2336,11 +2660,18 @@ fn subtree_size(heap: &HeapMut<'_>, node: RawWord) -> Result<usize, HeapErr> {
     let mut size = 0;
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
-        for &child in hamt_children(heap, cur)? {
-            if is_leaf(child) {
-                size += 1;
-            } else {
-                stack.push(child);
+        let tail = heap.object_tail(cur, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+            HamtNodeView::Champ {
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                size += inline_kvs.len() / 2;
+                stack.extend_from_slice(subnodes);
+            }
+            HamtNodeView::Collision { pair_cnt, .. } => {
+                size += pair_cnt;
             }
         }
     }
@@ -2353,13 +2684,9 @@ mod tests {
     use crate::binary::{alloc_binary_raw, alloc_sub_bin_raw};
     use crate::flatmap::flatmap_or_hamt_get_in_heap;
     use crate::region::RegionOwner;
+    use crate::term_size::{TermWords, dream_term_words};
 
     fn same_trie(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
-        if is_leaf(a) || is_leaf(b) {
-            return is_leaf(a)
-                && is_leaf(b)
-                && read_leaf_kv(heap, a).ok() == read_leaf_kv(heap, b).ok();
-        }
         let (Some(ta), Some(tb)) = (
             heap.object_tail(a, TAG_BOXED),
             heap.object_tail(b, TAG_BOXED),
@@ -2370,10 +2697,69 @@ mod tests {
         if hdr != tb[0].0 {
             return false;
         }
-        let offset = RawWord::hamt_children_offset(hdr);
-        let words = RawWord::hamt_node_words(hdr);
-        let (ca, cb) = (ta[offset..words].to_vec(), tb[offset..words].to_vec());
-        ta[1..offset] == tb[1..offset] && ca.iter().zip(&cb).all(|(&x, &y)| same_trie(heap, x, y))
+        match (decode_hamt_node(ta), decode_hamt_node(tb)) {
+            (
+                Some(HamtNodeView::Champ {
+                    is_head: ha,
+                    datamap: da,
+                    nodemap: na,
+                    inline_kvs: kva,
+                    subnodes: sa,
+                }),
+                Some(HamtNodeView::Champ {
+                    is_head: hb,
+                    datamap: db,
+                    nodemap: nb,
+                    inline_kvs: kvb,
+                    subnodes: sb,
+                }),
+            ) => {
+                if ha != hb || da != db || na != nb {
+                    return false;
+                }
+                if ha && ta.get(1) != tb.get(1) {
+                    return false;
+                }
+                let kvs_eq = kva
+                    .iter()
+                    .zip(kvb)
+                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, x, y));
+                let kva_owned = kva.to_vec();
+                let kvb_owned = kvb.to_vec();
+                let sa_owned = sa.to_vec();
+                let sb_owned = sb.to_vec();
+                let _ = kvs_eq;
+                kva_owned
+                    .iter()
+                    .zip(&kvb_owned)
+                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, x, y))
+                    && sa_owned
+                        .iter()
+                        .zip(&sb_owned)
+                        .all(|(&x, &y)| same_trie(heap, x, y))
+            }
+            (
+                Some(HamtNodeView::Collision {
+                    pair_cnt: pa,
+                    inline_kvs: kva,
+                }),
+                Some(HamtNodeView::Collision {
+                    pair_cnt: pb,
+                    inline_kvs: kvb,
+                }),
+            ) => {
+                if pa != pb {
+                    return false;
+                }
+                let kva_owned = kva.to_vec();
+                let kvb_owned = kvb.to_vec();
+                kva_owned
+                    .iter()
+                    .zip(&kvb_owned)
+                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, x, y))
+            }
+            _ => false,
+        }
     }
 
     fn trie_of(heap: &mut HeapMut<'_>, keys: impl Iterator<Item = i64>) -> RawWord {
@@ -2385,12 +2771,52 @@ mod tests {
     }
 
     #[test]
+    fn champ_eliminates_all_cons_leaves_and_packs_pairs_compactly() {
+        let mut owner = RegionOwner::with_capacity(1 << 20, 1 << 10);
+        owner
+            .with_heap_mut(|heap| {
+                for &n in &[64usize, 256, 1_000] {
+                    let trie = trie_of(heap, 1..=(n as i64));
+                    let words = dream_term_words(heap, trie, TermWords::Flat, usize::MAX);
+                    // Legacy Cons-leaf HAMT required `>= 3.2 * n` words (`2 * n` Cons words +
+                    // `>= 1.2 * n` pointer/header words); CHAMP stores `(K, V)` inline (`~2.2 * n` words)
+                    // with ZERO `TAG_CONS` allocations!
+                    assert!(
+                        words <= 2 * n + (n * 7) / 8 + 8,
+                        "expected compact CHAMP layout for n={n}, got {words} words"
+                    );
+                    let mut stack = vec![trie];
+                    while let Some(node) = stack.pop() {
+                        assert_ne!(node.tag(), TAG_CONS);
+                        let tail = heap.object_tail(node, TAG_BOXED).unwrap();
+                        match decode_hamt_node(tail).unwrap() {
+                            HamtNodeView::Champ {
+                                inline_kvs,
+                                subnodes,
+                                ..
+                            } => {
+                                for &w in inline_kvs {
+                                    assert_ne!(w.tag(), TAG_CONS);
+                                }
+                                stack.extend_from_slice(subnodes);
+                            }
+                            HamtNodeView::Collision { inline_kvs, .. } => {
+                                for &w in inline_kvs {
+                                    assert_ne!(w.tag(), TAG_CONS);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn binary_hashes_match_across_heap_bin_refc_bin_and_sub_bin() {
         let mut owner = RegionOwner::with_capacity(4096, 512);
         owner
             .with_heap_mut(|heap| {
-                // Create a >64B RefcBin and slice a 13-byte window out of it; must match a 13-byte
-                // HeapBin and `binary_key_hash(&[..])` bit-for-bit!
                 let mut big = Vec::with_capacity(120);
                 for i in 0..120u8 {
                     big.push(i.wrapping_mul(7).wrapping_add(3));
@@ -2406,7 +2832,6 @@ mod tests {
                 assert_eq!(h_slice, h_heap);
                 assert_eq!(h_slice, h_sub);
 
-                // Also verify `-0.0` vs `+0.0` hash distinctly.
                 let pos0 = heap.alloc_float(0.0);
                 let neg0 = heap.alloc_float(-0.0);
                 assert_ne!(dream_map_hash64(heap, pos0), dream_map_hash64(heap, neg0));
@@ -2440,6 +2865,16 @@ mod tests {
                 }
                 let rebuilt = trie_of(heap, 1..=33);
                 assert!(same_trie(heap, trie, rebuilt));
+
+                // Bulk builder produces the exact same canonical CHAMP trie as incremental insert!
+                let mut roots = ProcWordVec::new_in(crate::OriginAlloc::new());
+                let mut bulk = HamtBulk::new();
+                for k in 1..=300i64 {
+                    bulk.add(heap, &mut roots, 0, RawWord::small(k), RawWord::small(-k))
+                        .unwrap();
+                }
+                let bulk_built = bulk.build(heap, &mut roots, 0, u64::MAX).unwrap().unwrap();
+                assert!(same_trie(heap, full, bulk_built));
             })
             .unwrap();
     }
@@ -2525,8 +2960,6 @@ mod tests {
         let mut r = [coll_root];
         owner.collect_minor(&mut r, ov_c.as_ref());
 
-        // Regression test: multi-element lists of immediates (such as charlists / ebin paths)
-        // and nested compound lists hash deterministically in O(len) and round-trip in HAMTs.
         owner
             .with_heap_mut(|heap| {
                 let mut h = alloc_empty_hamt_raw(heap);
@@ -2555,13 +2988,11 @@ mod tests {
         let mut owner = RegionOwner::with_capacity(1 << 18, 1 << 10);
         owner
             .with_heap_mut(|heap| {
-                // Build a 40-key HAMT with key 0 mapped to integer 0.
                 let mut h = alloc_empty_hamt_raw(heap);
                 for k in 0..40i64 {
                     h = hamt_insert_raw(heap, h, RawWord::small(k), RawWord::small(k)).unwrap();
                 }
 
-                // Absent key returns Ok(None) with zero allocations.
                 let before_absent = heap.young_top;
                 assert_eq!(
                     hamt_update_existing_raw(heap, h, RawWord::small(999), RawWord::small(1))
@@ -2570,7 +3001,6 @@ mod tests {
                 );
                 assert_eq!(heap.young_top, before_absent);
 
-                // Identical immediate value returns the original root with zero allocations.
                 let before_same = heap.young_top;
                 assert_eq!(
                     hamt_update_existing_raw(heap, h, RawWord::small(0), RawWord::small(0))
@@ -2579,7 +3009,6 @@ mod tests {
                 );
                 assert_eq!(heap.young_top, before_same);
 
-                // Updating integer 0 with float 0.0 MUST write 0.0 (exact equality `=:=`).
                 let float_zero = heap.alloc_float(0.0);
                 let updated = hamt_update_existing_raw(heap, h, RawWord::small(0), float_zero)
                     .unwrap()
@@ -2594,7 +3023,6 @@ mod tests {
                     RawWord::small(0)
                 );
 
-                // Taking an absent key returns None with zero allocations.
                 let before_miss = heap.young_top;
                 assert_eq!(
                     hamt_take_raw(heap, updated, RawWord::small(999)).unwrap(),
@@ -2602,7 +3030,6 @@ mod tests {
                 );
                 assert_eq!(heap.young_top, before_miss);
 
-                // Taking keys 39..=32 shrinks 40 -> 33 as HAMT, then 33 -> 32 demotes to FlatMap!
                 let mut cur = updated;
                 for k in (32..=39i64).rev() {
                     let (val, next) = hamt_take_raw(heap, cur, RawWord::small(k))

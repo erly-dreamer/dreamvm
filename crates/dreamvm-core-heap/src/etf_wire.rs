@@ -842,24 +842,9 @@ pub fn collect_map_pairs_iter(
             Some(out)
         }
         HDR_HAMT_NODE => {
-            // OTP's iteration order (`hashmap_iterator_next`): depth first, slots ascending.
-            let mut out = Vec::new();
-            let mut stack = vec![map];
-            while let Some(entry) = stack.pop() {
-                if is_cons_like(entry) {
-                    let kv = src.read_tail(entry, TAG_CONS)?.get(..2)?;
-                    out.push((kv[0], kv[1]));
-                    continue;
-                }
-                let ntail = src.read_tail(entry, TAG_BOXED)?;
-                let nhdr = ntail.first()?.0;
-                if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    return None;
-                }
-                let children = ntail
-                    .get(RawWord::hamt_children_offset(nhdr)..RawWord::hamt_node_words(nhdr))?;
-                stack.extend(children.iter().rev());
-            }
+            let size = crate::hamt::hamt_head_size(tail).unwrap_or(0);
+            let mut out = Vec::with_capacity(size);
+            crate::hamt::for_each_hamt_pair_raw(src, map, |k, v| out.push((k, v)))?;
             Some(out)
         }
         _ => None,
@@ -4559,12 +4544,16 @@ enum HamtBuildTask {
     Assemble {
         /// The map size, for the head (root) node.
         head_size: Option<usize>,
-        bitmap: u32,
-        child_count: usize,
+        datamap: u32,
+        nodemap: u32,
+        inline_pool_start: usize,
+        inline_kv_words: usize,
+        subnode_count: usize,
     },
 }
 
-/// Builds DREAM's 32-way large-map trie over `pairs` (unique keys) without recursion.
+/// Builds DREAM's 32-way CHAMP large-map trie over `pairs` (unique keys) without recursion
+/// and with zero `TAG_CONS` leaf allocations.
 fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -> RawWord {
     let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
@@ -4577,58 +4566,73 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
         end: entries.len(),
     }];
     let mut results: Vec<RawWord> = Vec::new();
-    let mut words = [RawWord::nil(); 33];
+    let mut inline_pool: Vec<RawWord> = Vec::with_capacity(2 * entries.len());
+    let mut words = [RawWord::nil(); 66];
 
     while let Some(task) = tasks.pop() {
         match task {
             HamtBuildTask::Assemble {
                 head_size,
-                bitmap,
-                child_count,
+                datamap,
+                nodemap,
+                inline_pool_start,
+                inline_kv_words,
+                subnode_count,
             } => {
-                let split = results.len().saturating_sub(child_count);
+                let split = results.len().saturating_sub(subnode_count);
                 let child_slice = results.get(split..).unwrap_or(&[]);
                 let n = child_slice.len().min(32);
-                let (hdr, out_len) = match head_size {
-                    Some(size) => {
-                        words[0] = RawWord::small(size as i64);
-                        words[1..1 + n].copy_from_slice(&child_slice[..n]);
-                        (RawWord::hamt_head_header(bitmap), 1 + n)
-                    }
-                    None => {
-                        words[..n].copy_from_slice(&child_slice[..n]);
-                        (RawWord::hamt_inner_header(bitmap), n)
-                    }
-                };
+                let mut pos = 0usize;
+                if let Some(size) = head_size {
+                    words[0] = RawWord::small(size as i64);
+                    pos = 1;
+                }
+                if nodemap != 0 {
+                    words[pos] = crate::hamt::champ_meta_word(nodemap);
+                    pos += 1;
+                }
+                if let Some(inline_slice) =
+                    inline_pool.get(inline_pool_start..inline_pool_start + inline_kv_words)
+                {
+                    words[pos..pos + inline_kv_words].copy_from_slice(inline_slice);
+                }
+                pos += inline_kv_words;
+                words[pos..pos + n].copy_from_slice(&child_slice[..n]);
+                pos += n;
+                let hdr = crate::hamt::champ_header(head_size.is_some(), datamap, nodemap);
+                inline_pool.truncate(inline_pool_start);
                 results.truncate(split);
-                results.push(arena.alloc_hamt_node(hdr, &words[..out_len]));
+                results.push(arena.alloc_hamt_node(hdr, &words[..pos]));
             }
             HamtBuildTask::Build { shift, start, end } => {
-                if shift > 0 && start + 1 == end {
-                    if let Some(&(_, k, v)) = entries.get(start) {
-                        results.push(arena.alloc_cons(k, v));
-                    }
-                    continue;
-                }
                 if shift >= 65 {
-                    let mut leaves = Vec::with_capacity(end - start);
-                    for &(_, k, v) in entries.get(start..end).unwrap_or(&[]) {
-                        leaves.push(arena.alloc_cons(k, v));
+                    let pair_cnt = end.saturating_sub(start);
+                    if let Some(slice) = entries.get_mut(start..end) {
+                        slice.sort_by(|(_, ka, _), (_, kb, _)| {
+                            etf_map_key_cmp(arena, None, *ka, *kb)
+                        });
                     }
-                    let hdr = RawWord::hamt_collision_header(leaves.len());
-                    results.push(arena.alloc_hamt_node(hdr, &leaves));
+                    let mut coll_words = Vec::with_capacity(1 + 2 * pair_cnt);
+                    coll_words.push(crate::hamt::champ_collision_meta_word(pair_cnt));
+                    for &(_, k, v) in entries.get(start..end).unwrap_or(&[]) {
+                        coll_words.push(k);
+                        coll_words.push(v);
+                    }
+                    let hdr = crate::hamt::champ_collision_header(pair_cnt);
+                    results.push(arena.alloc_hamt_node(hdr, &coll_words));
                     continue;
                 }
                 if let Some(slice) = entries.get_mut(start..end) {
                     slice.sort_by_key(|(h, _, _)| h.unbounded_shr(shift) & 31);
                 }
-                let mut runs = [(0usize, 0usize); 32];
-                let mut run_len = 0usize;
-                let mut bitmap = 0u32;
+                let mut sub_runs = [(0usize, 0usize); 32];
+                let mut sub_len = 0usize;
+                let inline_pool_start = inline_pool.len();
+                let mut datamap = 0u32;
+                let mut nodemap = 0u32;
                 let mut cursor = start;
-                while let Some(&(h0, _, _)) = entries.get(cursor).filter(|_| cursor < end) {
+                while let Some(&(h0, k0, v0)) = entries.get(cursor).filter(|_| cursor < end) {
                     let bucket = h0.unbounded_shr(shift) & 31;
-                    bitmap |= 1u32 << bucket;
                     let run_start = cursor;
                     cursor += 1;
                     while entries.get(cursor).is_some_and(|&(hc, _, _)| {
@@ -4636,15 +4640,26 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                     }) {
                         cursor += 1;
                     }
-                    runs[run_len] = (run_start, cursor);
-                    run_len += 1;
+                    if cursor - run_start == 1 {
+                        datamap |= 1u32 << bucket;
+                        inline_pool.push(k0);
+                        inline_pool.push(v0);
+                    } else {
+                        nodemap |= 1u32 << bucket;
+                        sub_runs[sub_len] = (run_start, cursor);
+                        sub_len += 1;
+                    }
                 }
+                let inline_kv_words = inline_pool.len() - inline_pool_start;
                 tasks.push(HamtBuildTask::Assemble {
                     head_size: (shift == 0).then_some(end - start),
-                    bitmap,
-                    child_count: run_len,
+                    datamap,
+                    nodemap,
+                    inline_pool_start,
+                    inline_kv_words,
+                    subnode_count: sub_len,
                 });
-                for &(rs, re) in runs[..run_len].iter().rev() {
+                for &(rs, re) in sub_runs[..sub_len].iter().rev() {
                     tasks.push(HamtBuildTask::Build {
                         shift: shift + 5,
                         start: rs,
@@ -4656,7 +4671,7 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
     }
 
     results.pop().unwrap_or_else(|| {
-        arena.alloc_hamt_node(RawWord::hamt_head_header(0), &[RawWord::small(0)])
+        arena.alloc_hamt_node(crate::hamt::champ_header(true, 0, 0), &[RawWord::small(0)])
     })
 }
 

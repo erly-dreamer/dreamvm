@@ -11,8 +11,10 @@
 //!   4-phase Cheney copying Minor GC + `OverflowScratch` DAG relocation.
 //! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` + shared keys tuple, 100% safe SSE4.1 value-SIMD
 //!   atom scan (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM `update_map_exact_raw`.
-//! - `hamt` (`#[forbid(unsafe_code)]`): OTP's large-map hash trie (16-way nodes over the
-//!   64-bit `erts_internal_hash`) and `FlatMap(32) -> HAMT(33)` promotion.
+//! - `hamt` (`#[forbid(unsafe_code)]`): Dual-bitmap 32-way CHAMP large-map trie (`datamap` +
+//!   `nodemap`, inline `(K, V)` pairs, zero `TAG_CONS` leaf cells) and `FlatMap(32) -> HAMT(33)`.
+//! - `portable_hash` (`#[forbid(unsafe_code)]`): Zero-copy `TurnReadHashSource` adapter onto
+//!   `erly-term-hash` (`erlang:phash2/1,2` and `erlang:phash/2`).
 //! - `binary` (`#[forbid(unsafe_code)]`): `HeapBin`, `RefcBin`, `WritableBin` (`bs_append`), and
 //!   4-word `SubBin` with Rust `1.98` `[u8]::subslice_range` zero-`unsafe` windowing.
 //! - `bs_match` (`#[forbid(unsafe_code)]`): 4-word inline `HDR_MATCH_CTX` (`0` `ColdSlot`s).
@@ -188,6 +190,8 @@ pub mod literal_release;
 pub mod match_spec;
 #[forbid(unsafe_code)]
 pub mod persistent_term;
+#[forbid(unsafe_code)]
+pub mod portable_hash;
 #[forbid(unsafe_code)]
 pub mod region;
 #[forbid(unsafe_code)]

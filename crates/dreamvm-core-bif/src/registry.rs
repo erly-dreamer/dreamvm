@@ -2,15 +2,16 @@
 //! covering hot OTP 29 BIFs across `erlang:*`, `lists:*`, `maps:*`, `binary:*`, and `ets:*`,
 //! returning single-register `BifRet<'call>` (`8 B` in `rax`, `ERR_SENTINEL_TAG = 0x7D`).
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use crate::stdlib_ext::EXT_STDLIB_BIF_TABLE;
+use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw, read_binary,
-    read_binary_bytes_any_offset, read_bits_be_u64,
+    read_binary_bytes_any_offset,
 };
 use dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
@@ -32,17 +33,10 @@ use dreamvm_core_heap::term_cmp::{
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_TUPLE,
 };
-use erly_term_hash::{
-    BigInteger, BitString, HashError, RecordField, RecordValueOrder, TermSource, TermView,
-    make_hash2, phash_range,
-};
-
-use crate::stdlib_ext::EXT_STDLIB_BIF_TABLE;
-use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 
 static FALLBACK_ETS: LazyLock<EtsRegistry> = LazyLock::new(EtsRegistry::new);
 static FALLBACK_RESOURCES: LazyLock<SharedColdResourceTable> =
@@ -1382,16 +1376,12 @@ fn cbif_erlang_phash_2<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let read = env.turn_read();
-    let res = env.atoms.with_read_slice(|atom_slice| {
-        let src = MicroCoreHashSource {
-            read: &read,
-            atoms: atom_slice,
-            funs: env.atoms.fun_table(),
-            root: args[0].raw(),
-        };
-        phash_range(&src, range as u64)
-    });
-    match res {
+    match dreamvm_core_heap::portable_hash::phash_range_turn_read(
+        &read,
+        env.atoms,
+        args[0].raw(),
+        range as u64,
+    ) {
         Ok(Some(h)) => BifRet::ok(BifVal::small(h as i64)),
         _ => BifRet::err(BifErr::BadArg),
     }
@@ -1423,19 +1413,12 @@ fn eval_phash2<'call>(
     range: i64,
 ) -> BifRet<'call> {
     let read = env.turn_read();
-    let res = env.atoms.with_read_slice(|atom_slice| {
-        let src = MicroCoreHashSource {
-            read: &read,
-            atoms: atom_slice,
-            funs: env.atoms.fun_table(),
-            root: term,
-        };
-        make_hash2(&src)
-    });
-    match res {
-        Ok(outcome) => {
+    match dreamvm_core_heap::portable_hash::make_hash2_turn_read(&read, env.atoms, term) {
+        Ok((outcome, fast_bin_bytes)) => {
             let h = (outcome.hash as u64) % (range as u64);
-            let bin_bytes = if outcome.nodes <= 1 && term.tag() == TAG_BOXED {
+            let bin_bytes = if fast_bin_bytes > 0 {
+                fast_bin_bytes
+            } else if outcome.nodes <= 1 && term.tag() == TAG_BOXED {
                 read_binary(&read, read.brand(term)).map_or(0, |v| v.as_slice().len() as u32)
             } else {
                 0
@@ -3344,281 +3327,6 @@ fn cbif_ets_info_2<'call>(
     match ets_info_item_word(env, &entry, &item_name) {
         Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         None => BifRet::err(BifErr::BadArg),
-    }
-}
-
-// ============================================================================
-// `erly-term-hash::TermSource` Adapter Over `TurnRead` (`erlang:phash2/1,2`)
-// ============================================================================
-
-struct MicroCoreHashSource<'a, 'turn> {
-    read: &'a TurnRead<'a, 'turn>,
-    atoms: &'a [String],
-    /// Each generation's fun entries, which a local fun's hash reads.
-    funs: Option<&'a dreamvm_core_word::FunIdentityTable>,
-    root: RawWord,
-}
-
-impl<'a> MicroCoreHashSource<'a, '_> {
-    fn atom_bytes(&self, atom_id: u32) -> Result<&'a [u8], HashError> {
-        self.atoms
-            .get(atom_id as usize)
-            .map(|name| name.as_bytes())
-            .ok_or(HashError::InvalidSource {
-                detail: "unknown atom id",
-            })
-    }
-}
-
-impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
-    type Node = RawWord;
-
-    fn root(&'a self) -> Self::Node {
-        self.root
-    }
-
-    fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
-        if let Some(i) = node.as_small() {
-            return Ok(TermView::Integer(i));
-        }
-        if node.is_nil() {
-            return Ok(TermView::Nil);
-        }
-        if node.0 == EMPTY_TUPLE_RAW {
-            return Ok(TermView::Tuple { arity: 0 });
-        }
-        if let Some(atom_id) = node.as_atom() {
-            return Ok(TermView::Atom(self.atom_bytes(atom_id)?));
-        }
-        if let Some((_, _, local_id)) = node.as_pid() {
-            return Ok(TermView::Pid(local_id));
-        }
-        if let Some(number) = node.as_port_number() {
-            return Ok(TermView::Port(number));
-        }
-        if node.tag() == TAG_CONS {
-            let (h, t) = self
-                .read
-                .as_cons(self.read.brand(node))
-                .ok_or(HashError::InvalidSource { detail: "bad cons" })?;
-            return Ok(TermView::Cons {
-                head: h.raw(),
-                tail: t.raw(),
-            });
-        }
-        if node.tag() == TAG_TUPLE {
-            let hdr = self
-                .read
-                .space_slice(node.0)
-                .get(node.ptr_index())
-                .ok_or(HashError::InvalidSource {
-                    detail: "bad tuple",
-                })?
-                .0;
-            return Ok(TermView::Tuple {
-                arity: RawWord::header_payload(hdr),
-            });
-        }
-        if node.tag() == TAG_BOXED {
-            let s = self.read.space_slice(node.0);
-            let idx = node.ptr_index();
-            let hdr = s
-                .get(idx)
-                .ok_or(HashError::InvalidSource {
-                    detail: "bad boxed",
-                })?
-                .0;
-            match hdr & HDR_SUBTAG_MASK {
-                HDR_FLOAT => {
-                    let bits = s
-                        .get(idx + 1)
-                        .ok_or(HashError::InvalidSource {
-                            detail: "bad float",
-                        })?
-                        .0;
-                    return Ok(TermView::Float(f64::from_bits(bits)));
-                }
-                HDR_BIG_INT => {
-                    let limb_count = RawWord::header_payload(hdr);
-                    let limbs =
-                        s.get(idx + 1..idx + 1 + limb_count)
-                            .ok_or(HashError::InvalidSource {
-                                detail: "bad bigint",
-                            })?;
-                    let mut mag_bytes = Vec::with_capacity(limb_count * 8);
-                    for w in limbs {
-                        mag_bytes.extend_from_slice(&w.0.to_le_bytes());
-                    }
-                    return Ok(TermView::BigInteger(BigInteger {
-                        negative: RawWord::big_int_is_negative(hdr),
-                        magnitude_le: Cow::Owned(mag_bytes),
-                    }));
-                }
-                // `make_hash2` hashes a reference by its first reference number and
-                // a pid or port by its number, on this node or another.
-                HDR_LOCAL_REF | dreamvm_core_word::HDR_COLD_HANDLE => {
-                    let word1 = s
-                        .get(idx + 1)
-                        .ok_or(HashError::InvalidSource { detail: "bad ref" })?
-                        .0;
-                    let [first, _, _] =
-                        dreamvm_core_heap::etf_wire::local_ref_wire_numbers(hdr, word1);
-                    return Ok(TermView::Reference(first));
-                }
-                dreamvm_core_word::HDR_EXTERNAL_ID => {
-                    let tail = s.get(idx..).ok_or(HashError::InvalidSource {
-                        detail: "bad external identity",
-                    })?;
-                    if let Some((_, ids, _)) =
-                        dreamvm_core_word::erly_bridge::external_ref_parts(tail)
-                    {
-                        return Ok(TermView::Reference(ids[0]));
-                    }
-                    let word1 = tail.get(1).ok_or(HashError::InvalidSource {
-                        detail: "bad external identity",
-                    })?;
-                    match dreamvm_core_word::HeaderWord(hdr).flags() & 0b11 {
-                        0 => return Ok(TermView::Pid(word1.0 as u32)),
-                        1 => return Ok(TermView::Port(word1.0)),
-                        _ => {}
-                    }
-                }
-                HDR_FLATMAP | HDR_HAMT_NODE => {
-                    let pairs = collect_map_pairs(self.read, node);
-                    return Ok(TermView::Map { size: pairs.len() });
-                }
-                HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
-                    if let Some(bv) = read_binary(self.read, self.read.brand(node)) {
-                        let bytes = bv.as_slice().to_vec();
-                        let bit_len = bytes.len() * 8;
-                        return Ok(TermView::BitString(BitString {
-                            bytes: Cow::Owned(bytes),
-                            bit_len,
-                        }));
-                    }
-                    // Unaligned or sub-byte bitstring: pack MSB-first into `BitString`.
-                    let (bytes_w, rem_bits) = if (hdr & HDR_SUBTAG_MASK) == HDR_SUB_BIN {
-                        let b = s.get(idx + 3).map(|w| w.0 as usize).unwrap_or(0);
-                        let (r, _) = RawWord::sub_bin_rem_bits(hdr);
-                        (b, r as usize)
-                    } else {
-                        (RawWord::header_payload(hdr), 0)
-                    };
-                    let total_bits = bytes_w * 8 + rem_bits;
-                    let mut packed = Vec::with_capacity(total_bits.div_ceil(8));
-                    let mut pos = 0usize;
-                    while pos < total_bits {
-                        let chunk = (total_bits - pos).min(8);
-                        let v = read_bits_be_u64(self.read, self.read.brand(node), pos, chunk)
-                            .ok_or(HashError::InvalidSource {
-                                detail: "bad bitstring",
-                            })?;
-                        packed.push((v as u8) << (8 - chunk));
-                        pos += chunk;
-                    }
-                    return Ok(TermView::BitString(BitString {
-                        bytes: Cow::Owned(packed),
-                        bit_len: total_bits,
-                    }));
-                }
-                HDR_CLOSURE => {
-                    let flags = ((hdr >> 7) & 0xFF) as u8;
-                    let packed = s.get(idx + 1).map(|w| w.0).unwrap_or(0);
-                    if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
-                        let m_id = (packed >> 32) as usize;
-                        let f_id = (packed as u32) as usize;
-                        let arity = s.get(idx + 2).and_then(|w| w.as_small()).unwrap_or(0) as u32;
-                        let m = self.atoms.get(m_id).map(|s| s.as_bytes()).unwrap_or(b"");
-                        let f = self.atoms.get(f_id).map(|s| s.as_bytes()).unwrap_or(b"");
-                        return Ok(TermView::ExternalFun {
-                            module: m,
-                            function: f,
-                            arity,
-                        });
-                    }
-                    // `make_hash2` hashes a local fun's entry: its module, index and
-                    // `old_uniq` (`erl_term_hashing.c`).
-                    let entry = dreamvm_core_word::local_fun_entry(&s[idx..], self.funs).ok_or(
-                        HashError::InvalidSource {
-                            detail: "unknown fun entry",
-                        },
-                    )?;
-                    return Ok(TermView::LocalFun {
-                        module: self.atom_bytes(entry.module_atom)?,
-                        index: entry.index as u32,
-                        old_uniq: entry.old_uniq.unwrap_or(0) as u32,
-                        env_len: entry.env_len,
-                    });
-                }
-                HDR_NATIVE_REC => {
-                    let packed = s
-                        .get(idx + 1)
-                        .ok_or(HashError::InvalidSource {
-                            detail: "bad native record",
-                        })?
-                        .0;
-                    return Ok(TermView::NativeRecord {
-                        module: self.atom_bytes((packed >> 32) as u32)?,
-                        name: self.atom_bytes(packed as u32)?,
-                        exported: RawWord::native_rec_is_exported(hdr),
-                        field_count: RawWord::header_payload(hdr),
-                        // Field values sit in definition order beside the
-                        // field-name atoms, whose ids are VM atom-table indexes.
-                        value_order: RecordValueOrder::AtomTableIndex,
-                    });
-                }
-                _ => {}
-            }
-        }
-        Err(HashError::UnsupportedTerm { kind: "internal" })
-    }
-
-    fn record_field(
-        &'a self,
-        node: Self::Node,
-        index: usize,
-    ) -> Option<RecordField<'a, Self::Node>> {
-        let record = self.read.space_slice(node.0).get(node.ptr_index()..)?;
-        let keys = *record.get(2)?;
-        let value = *record.get(3 + index)?;
-        let atom_id = self
-            .read
-            .tuple_element_1based(self.read.brand(keys), index + 1)?
-            .raw()
-            .as_atom()?;
-        Some(RecordField {
-            name: self.atom_bytes(atom_id).ok()?,
-            atom_table_index: Some(atom_id),
-            value,
-        })
-    }
-
-    fn tuple_element(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
-        self.read
-            .tuple_element_1based(self.read.brand(node), index + 1)
-            .map(|bw| bw.raw())
-    }
-
-    fn for_each_map_pair<F>(
-        &'a self,
-        node: Self::Node,
-        _size: usize,
-        mut visit: F,
-    ) -> Result<(), HashError>
-    where
-        F: FnMut(Self::Node, Self::Node),
-    {
-        let pairs = collect_map_pairs(self.read, node);
-        for (k, v) in pairs.into_iter().rev() {
-            visit(k, v);
-        }
-        Ok(())
-    }
-
-    fn fun_environment(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
-        let words = self.read.space_slice(node.0).get(node.ptr_index()..)?;
-        let entry = dreamvm_core_word::local_fun_entry(words, self.funs)?;
-        words.get(entry.env_start + index).copied()
     }
 }
 

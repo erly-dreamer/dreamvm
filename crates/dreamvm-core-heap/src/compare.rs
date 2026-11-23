@@ -1656,25 +1656,25 @@ pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
                 let Some(ns) = src.object_tail(node, TAG_BOXED) else {
                     continue;
                 };
-                let Some(&nhdr) = ns.first() else {
-                    continue;
-                };
-                if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    continue;
-                }
-                let Some(children) =
-                    ns.get(RawWord::hamt_children_offset(nhdr.0)..RawWord::hamt_node_words(nhdr.0))
-                else {
-                    continue;
-                };
-                for &c in children {
-                    if src.ptr_tag(c) == Some(TAG_CONS) {
-                        if let Some((k, v)) = read_cons(src, c) {
+                match crate::hamt::decode_hamt_node(ns) {
+                    Some(crate::hamt::HamtNodeView::Champ {
+                        inline_kvs,
+                        subnodes,
+                        ..
+                    }) => {
+                        let (pairs, _) = inline_kvs.as_chunks::<2>();
+                        for &[k, v] in pairs {
                             out.push((k, v));
                         }
-                    } else {
-                        nodes.push(c);
+                        nodes.extend(subnodes.iter().rev().copied());
                     }
+                    Some(crate::hamt::HamtNodeView::Collision { inline_kvs, .. }) => {
+                        let (pairs, _) = inline_kvs.as_chunks::<2>();
+                        for &[k, v] in pairs {
+                            out.push((k, v));
+                        }
+                    }
+                    None => {}
                 }
             }
         }

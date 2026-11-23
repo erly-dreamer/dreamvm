@@ -336,55 +336,81 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
                 items.push(Work::Text(b"}"));
                 self.push_seq(items);
             }
-            HDR_HAMT_NODE => self.hamt_node(term, hdr)?,
+            HDR_HAMT_NODE => self.hamt_node(term)?,
             _ => return Err(Unprintable),
         }
         Ok(Flow::Continue)
     }
 
-    /// A large-map trie node in OTP's physical order. The head opens the map; an inner node
-    /// is itself a printed term, so it costs one unit, while leaves and collision nodes are
-    /// printed in place.
-    fn hamt_node(&mut self, node: RawWord, hdr: u64) -> Result<(), Unprintable> {
+    /// A CHAMP large-map trie node in physical slot order (`inline_kvs`, then `subnodes`).
+    fn hamt_node(&mut self, node: RawWord) -> Result<(), Unprintable> {
+        let words = self.object(node, TAG_BOXED)?;
+        let view = crate::hamt::decode_hamt_node(words).ok_or(Unprintable)?;
         let mut items = Vec::new();
-        if RawWord::is_hamt_head(hdr) {
-            items.push(Work::Text(b"#{"));
-        }
-        let offset = RawWord::hamt_children_offset(hdr);
-        for index in 0..RawWord::hamt_child_len(hdr) {
-            if index != 0 {
-                items.push(Work::Text(b","));
-            }
-            let child = self.word_at(node, offset + index)?;
-            if self.is_cons(child) {
-                self.push_leaf(&mut items, child)?;
-                continue;
-            }
-            let child_hdr = self.word_at(child, 0)?.0;
-            if RawWord::is_hamt_collision(child_hdr) {
-                for leaf in 0..RawWord::hamt_child_len(child_hdr) {
-                    if leaf != 0 {
+        match view {
+            crate::hamt::HamtNodeView::Champ {
+                is_head,
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                if is_head {
+                    items.push(Work::Text(b"#{"));
+                }
+                let mut first = true;
+                let (kv_pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[key, value] in kv_pairs {
+                    if !first {
                         items.push(Work::Text(b","));
                     }
-                    let cell = self.word_at(child, 1 + leaf)?;
-                    self.push_leaf(&mut items, cell)?;
+                    first = false;
+                    items.push(Work::Term(key));
+                    items.push(Work::Text(b"=>"));
+                    items.push(Work::Term(value));
                 }
-            } else {
-                items.push(Work::Term(child));
+                for &child in subnodes {
+                    if !first {
+                        items.push(Work::Text(b","));
+                    }
+                    first = false;
+                    let child_words = self.object(child, TAG_BOXED)?;
+                    match crate::hamt::decode_hamt_node(child_words).ok_or(Unprintable)? {
+                        crate::hamt::HamtNodeView::Collision {
+                            inline_kvs: coll_kvs,
+                            ..
+                        } => {
+                            let (coll_pairs, _) = coll_kvs.as_chunks::<2>();
+                            for (i, &[ck, cv]) in coll_pairs.iter().enumerate() {
+                                if i != 0 {
+                                    items.push(Work::Text(b","));
+                                }
+                                items.push(Work::Term(ck));
+                                items.push(Work::Text(b"=>"));
+                                items.push(Work::Term(cv));
+                            }
+                        }
+                        crate::hamt::HamtNodeView::Champ { .. } => {
+                            items.push(Work::Term(child));
+                        }
+                    }
+                }
+                if is_head {
+                    items.push(Work::Text(b"}"));
+                }
+            }
+            crate::hamt::HamtNodeView::Collision { inline_kvs, .. } => {
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for (i, &[key, value]) in pairs.iter().enumerate() {
+                    if i != 0 {
+                        items.push(Work::Text(b","));
+                    }
+                    items.push(Work::Term(key));
+                    items.push(Work::Text(b"=>"));
+                    items.push(Work::Term(value));
+                }
             }
         }
-        if RawWord::is_hamt_head(hdr) {
-            items.push(Work::Text(b"}"));
-        }
         self.push_seq(items);
-        Ok(())
-    }
-
-    fn push_leaf(&self, items: &mut Vec<Work>, cell: RawWord) -> Result<(), Unprintable> {
-        let (key, value) = self.cons(cell)?;
-        items.push(Work::Term(key));
-        items.push(Work::Text(b"=>"));
-        items.push(Work::Term(value));
         Ok(())
     }
 

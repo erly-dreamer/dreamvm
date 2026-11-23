@@ -2117,7 +2117,7 @@ fn cbif_erts_internal_map_hashmap_children_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let children = {
+    let (inline_kvs, subnodes) = {
         let Some(tail) = env.ctx.heap.object_tail(a0.raw(), TAG_BOXED) else {
             env.bad_culprit = a0.raw();
             return BifRet::err(BifErr::BadMap);
@@ -2125,13 +2125,17 @@ fn cbif_erts_internal_map_hashmap_children_1<'call>(
         let hdr = tail.first().map_or(0, |w| w.0);
         match hdr & HDR_SUBTAG_MASK {
             HDR_FLATMAP => return BifRet::err(BifErr::BadArg),
-            HDR_HAMT_NODE => {
-                let range = RawWord::hamt_children_offset(hdr)..RawWord::hamt_node_words(hdr);
-                let Some(children) = tail.get(range) else {
-                    return BifRet::err(BifErr::BadArg);
-                };
-                children.to_vec()
-            }
+            HDR_HAMT_NODE => match dreamvm_core_heap::hamt::decode_hamt_node(tail) {
+                Some(dreamvm_core_heap::hamt::HamtNodeView::Champ {
+                    inline_kvs,
+                    subnodes,
+                    ..
+                }) => (inline_kvs.to_vec(), subnodes.to_vec()),
+                Some(dreamvm_core_heap::hamt::HamtNodeView::Collision { inline_kvs, .. }) => {
+                    (inline_kvs.to_vec(), Vec::new())
+                }
+                None => return BifRet::err(BifErr::BadArg),
+            },
             _ => {
                 env.bad_culprit = a0.raw();
                 return BifRet::err(BifErr::BadMap);
@@ -2139,8 +2143,13 @@ fn cbif_erts_internal_map_hashmap_children_1<'call>(
         }
     };
     let mut acc = RawWord::nil();
-    for child in children {
-        acc = env.ctx.heap.alloc_cons(child, acc);
+    let (pairs, _) = inline_kvs.as_chunks::<2>();
+    for &[k, v] in pairs {
+        let kv = env.ctx.heap.alloc_cons(k, v);
+        acc = env.ctx.heap.alloc_cons(kv, acc);
+    }
+    for sub in subnodes {
+        acc = env.ctx.heap.alloc_cons(sub, acc);
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(acc))
 }

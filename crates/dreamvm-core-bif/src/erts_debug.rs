@@ -10,8 +10,7 @@ use dreamvm_core_heap::etf_wire::{
     ETF_VERSION_MAGIC, EtfContext, EtfDecodeOpts, VmIdentity, decode_dist_body_to_heap,
 };
 use dreamvm_core_word::{
-    EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS,
-    TAG_TUPLE,
+    EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_TUPLE,
 };
 
 use crate::registry::CoreBifEnv;
@@ -50,36 +49,45 @@ pub(crate) fn map_info_1<'call>(
     let mut max_depth = 0;
     let mut stack = vec![(map, 0usize)];
     while let Some((node, level)) = stack.pop() {
-        if node.0 & 0b111 == TAG_CONS {
-            nleaf += 1;
-            leafs[level.min(HAMT_MAX_LEVEL + 1)] += 1;
-            continue;
-        }
         let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
             continue;
         };
-        let Some(hdr) = tail.first().map(|h| h.0) else {
-            continue;
-        };
-        let (children, offset) = if RawWord::is_hamt_collision(hdr) {
-            let len = RawWord::hamt_child_len(hdr);
-            ncollision += 1;
-            collision_usage[len.clamp(1, 16) - 1] += 1;
-            (len, 1)
-        } else {
-            let len = RawWord::hamt_bitmap(hdr).count_ones() as usize;
-            if RawWord::is_hamt_head(hdr) && len == 16 {
-                narray += 1;
-            } else {
-                nbitmap += 1;
-                bitmap_usage[len.clamp(1, 16) - 1] += 1;
+        let next_level = level + 1;
+        max_depth = max_depth.max(next_level);
+        match dreamvm_core_heap::hamt::decode_hamt_node(tail) {
+            Some(dreamvm_core_heap::hamt::HamtNodeView::Champ {
+                is_head,
+                datamap,
+                nodemap,
+                subnodes,
+                ..
+            }) => {
+                let data_cnt = datamap.count_ones() as usize;
+                let node_cnt = nodemap.count_ones() as usize;
+                let total_slots = data_cnt + node_cnt;
+                nleaf += data_cnt as i64;
+                leafs[next_level.min(HAMT_MAX_LEVEL + 1)] += data_cnt;
+                if is_head && total_slots >= 16 {
+                    narray += 1;
+                } else {
+                    nbitmap += 1;
+                    if total_slots > 0 {
+                        bitmap_usage[total_slots.clamp(1, 16) - 1] += 1;
+                    }
+                }
+                for &child in subnodes {
+                    stack.push((child, next_level));
+                }
             }
-            (len, RawWord::hamt_children_offset(hdr))
-        };
-        let level = level + 1;
-        max_depth = max_depth.max(level);
-        for &child in tail.get(offset..offset + children).unwrap_or_default() {
-            stack.push((child, level));
+            Some(dreamvm_core_heap::hamt::HamtNodeView::Collision { pair_cnt, .. }) => {
+                ncollision += 1;
+                if pair_cnt > 0 {
+                    collision_usage[pair_cnt.clamp(1, 16) - 1] += 1;
+                }
+                nleaf += pair_cnt as i64;
+                leafs[next_level.min(HAMT_MAX_LEVEL + 1)] += pair_cnt;
+            }
+            None => {}
         }
     }
     let heap = &mut env.ctx.heap;
