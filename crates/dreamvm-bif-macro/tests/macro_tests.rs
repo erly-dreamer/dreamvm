@@ -13,6 +13,7 @@ fn compile_fail_tests() {
     t.compile_fail("tests/compile_fail/duplicate_charge_owner.rs");
     t.compile_fail("tests/compile_fail/invalid_charge_owner.rs");
     t.compile_fail("tests/compile_fail/cost_rejected.rs");
+    t.compile_fail("tests/compile_fail/dirty_borrowed_slice.rs");
 }
 
 #[test]

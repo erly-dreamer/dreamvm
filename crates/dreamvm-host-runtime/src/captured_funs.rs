@@ -120,6 +120,19 @@ pub enum CallbackError {
 
 use dreamvm_nif::OwnedTerm;
 
+impl dreamvm_nif::typed_bif::TypedBifRaiseError for CallbackError {
+    #[inline]
+    fn into_bif_err(self) -> dreamvm_core_bif::BifErr {
+        match self {
+            Self::VmStopped => dreamvm_core_bif::BifErr::SystemLimit,
+            Self::ArityOutOfRange(_) | Self::BadArg => dreamvm_core_bif::BifErr::BadArg,
+            Self::Raise { .. } | Self::Host { .. } | Self::Eval(_) => {
+                dreamvm_core_bif::BifErr::BadArg
+            }
+        }
+    }
+}
+
 impl CallbackError {
     /// Constructs a host error (`error:{host_error, Op, Detail}`).
     #[must_use]

@@ -215,6 +215,15 @@ struct BifArgs {
     wants_process: bool,
     capability: Option<String>,
     visibility: Visibility,
+    typed: bool,
+    schedule: TypedSchedule,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypedSchedule {
+    Normal,
+    DirtyCpu,
+    DirtyIo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,9 +261,14 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut seen_charge_owner = false;
     let mut capability: Option<String> = None;
     let mut visibility = Visibility::Public;
+    let mut typed = false;
+    let mut schedule_raw: Option<(Lit, String)> = None;
 
     for meta in &metas {
         match meta {
+            Meta::Path(path) if path.is_ident("typed") => {
+                typed = true;
+            }
             Meta::NameValue(MetaNameValue { path, .. }) if path.is_ident("cost") => {
                 return Err(syn::Error::new_spanned(path, COST_REMOVED_MSG));
             }
@@ -299,6 +313,16 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             ));
                         }
                     }
+                    "typed" => {
+                        if let Lit::Bool(b) = lit {
+                            typed = b.value();
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "typed must be a bare flag (`typed`) or bool literal",
+                            ));
+                        }
+                    }
                     "wants_process" => {
                         if let Lit::Bool(b) = lit {
                             wants_process = b.value();
@@ -310,10 +334,14 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "schedule" => {
-                        return Err(syn::Error::new_spanned(
-                            lit,
-                            "dirty scheduling is managed explicitly on CoreBifEnv; omit `schedule`",
-                        ));
+                        if let Lit::Str(s) = lit {
+                            schedule_raw = Some((lit.clone(), s.value()));
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "schedule must be \"normal\", \"dirty_cpu\", or \"dirty_io\"",
+                            ));
+                        }
                     }
                     "charge_owner" => {
                         if seen_charge_owner {
@@ -399,6 +427,31 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         }
     }
 
+    let schedule = match schedule_raw {
+        None => TypedSchedule::Normal,
+        Some((lit, ref val)) => {
+            if !typed {
+                return Err(syn::Error::new_spanned(
+                    lit,
+                    "`schedule = \"...\"` is only supported with `#[bif(..., typed)]`",
+                ));
+            }
+            match val.as_str() {
+                "normal" => TypedSchedule::Normal,
+                "dirty_cpu" => TypedSchedule::DirtyCpu,
+                "dirty_io" => TypedSchedule::DirtyIo,
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        lit,
+                        format!(
+                            "schedule must be \"normal\", \"dirty_cpu\", or \"dirty_io\", got {other:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+
     let module = module.unwrap_or_else(|| {
         let const_ident = Ident::new(NATIVE_BIF_MODULE_CONST, Span::call_site());
         ModuleName::Path(syn::parse_quote!(crate::#const_ident))
@@ -411,6 +464,8 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         wants_process,
         capability,
         visibility,
+        typed,
+        schedule,
     })
 }
 
@@ -419,30 +474,59 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum TypedLeadingCtx {
+    BifCtx,
+    CoreBifEnv,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CallbackShape {
     V2Stateless,
     V2Env,
     CompatV1Stateless,
     CompatV1Process,
+    Typed {
+        leading_ctx: Option<TypedLeadingCtx>,
+        inferred_arity: u32,
+    },
 }
 
 fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let args = parse_bif_args(attr)?;
-    let Some(shape) = classify_callback_shape(&user_fn, args.wants_process) else {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig,
-            "#[bif] requires a BifCtx/CoreBifEnv -> BifRet or CompatNativeCall -> CompatOutcome callback",
-        ));
+    let shape = if args.typed {
+        classify_typed_callback(&user_fn, args.schedule)?
+    } else {
+        let Some(shape) = classify_callback_shape(&user_fn, args.wants_process) else {
+            return Err(syn::Error::new_spanned(
+                &user_fn.sig,
+                "#[bif] requires a BifCtx/CoreBifEnv -> BifRet or CompatNativeCall -> CompatOutcome callback",
+            ));
+        };
+        shape
     };
-    if args.wants_process && args.capability.is_some() {
+    if (args.wants_process || args.schedule != TypedSchedule::Normal) && args.capability.is_some() {
         return Err(syn::Error::new_spanned(
             &user_fn.sig,
             "capability tags require a stateless callback",
         ));
     }
-    let arity = args.arity.ok_or_else(|| {
-        syn::Error::new_spanned(&user_fn.sig, "#[bif] requires an explicit BEAM `arity = N`")
-    })?;
+    let arity = match shape {
+        CallbackShape::Typed { inferred_arity, .. } => match args.arity {
+            Some(explicit) if explicit != inferred_arity => {
+                return Err(syn::Error::new_spanned(
+                    &user_fn.sig,
+                    format!(
+                        "explicit `arity = {explicit}` does not match inferred BEAM arity {inferred_arity}"
+                    ),
+                ));
+            }
+            Some(explicit) => explicit,
+            None => inferred_arity,
+        },
+        _ => args.arity.ok_or_else(|| {
+            syn::Error::new_spanned(&user_fn.sig, "#[bif] requires an explicit BEAM `arity = N`")
+        })?,
+    };
 
     let resolved_name = args
         .name
@@ -461,6 +545,14 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         CallbackShape::CompatV1Process => {
             build_compat_v1_process_shim_fn(&shim_name, &inner_name, arity)
         }
+        CallbackShape::Typed { leading_ctx, .. } => build_typed_shim_fn(
+            &user_fn,
+            &shim_name,
+            &inner_name,
+            arity,
+            leading_ctx,
+            args.schedule,
+        ),
     };
 
     let module_str = args.module.to_token();
@@ -510,7 +602,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         None => quote! { ::core::option::Option::None },
     };
     let is_public_lit = matches!(args.visibility, Visibility::Public);
-    let wants_process_lit = args.wants_process;
+    let wants_process_lit =
+        args.wants_process || (args.typed && args.schedule != TypedSchedule::Normal);
     let inventory_submit = quote! {
         ::inventory::submit! {
             ::dreamvm_core_bif::CoreBifRegistration {
@@ -655,6 +748,283 @@ fn build_compat_v1_process_shim_fn(
             )
         }
     }
+}
+
+fn classify_typed_callback(
+    user_fn: &ItemFn,
+    schedule: TypedSchedule,
+) -> syn::Result<CallbackShape> {
+    if user_fn.sig.asyncness.is_some() {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "#[bif(typed)] functions cannot be `async`",
+        ));
+    }
+    let mut leading_ctx = None;
+    let mut beam_params: Vec<&syn::PatType> = Vec::new();
+    for (idx, input) in user_fn.sig.inputs.iter().enumerate() {
+        let FnArg::Typed(pat_ty) = input else {
+            return Err(syn::Error::new_spanned(
+                input,
+                "#[bif(typed)] functions cannot take `self`",
+            ));
+        };
+        if idx == 0
+            && let Some(kind) = detect_leading_ctx_kind(&pat_ty.ty)
+        {
+            if schedule != TypedSchedule::Normal {
+                return Err(syn::Error::new_spanned(
+                    pat_ty,
+                    "#[bif(typed, schedule = \"dirty_...\")] runs off the scheduler and cannot borrow `&mut BifCtx` or `&mut CoreBifEnv`",
+                ));
+            }
+            leading_ctx = Some(kind);
+            continue;
+        }
+        if schedule != TypedSchedule::Normal && type_contains_borrowed_str_or_bytes(&pat_ty.ty) {
+            return Err(syn::Error::new_spanned(
+                &pat_ty.ty,
+                "#[bif(typed, schedule = \"dirty_...\")] cannot borrow `&[u8]` or `&str` across off-scheduler `SPACE_DETACHED` staging; use `Bytes` or `Vec<u8>` instead",
+            ));
+        }
+        beam_params.push(pat_ty);
+    }
+    let inferred_arity = u32::try_from(beam_params.len()).map_err(|_| {
+        syn::Error::new_spanned(&user_fn.sig, "#[bif(typed)] supports at most 255 arguments")
+    })?;
+    if inferred_arity > 255 {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "#[bif(typed)] supports at most 255 arguments",
+        ));
+    }
+    Ok(CallbackShape::Typed {
+        leading_ctx,
+        inferred_arity,
+    })
+}
+
+fn detect_leading_ctx_kind(ty: &Type) -> Option<TypedLeadingCtx> {
+    let Type::Reference(r) = ty else {
+        return None;
+    };
+    r.mutability?;
+    if type_path_ends_with(&r.elem, "BifCtx") {
+        Some(TypedLeadingCtx::BifCtx)
+    } else if type_path_ends_with(&r.elem, "CoreBifEnv") || type_path_ends_with(&r.elem, "BifEnv") {
+        Some(TypedLeadingCtx::CoreBifEnv)
+    } else {
+        None
+    }
+}
+
+fn type_contains_borrowed_str_or_bytes(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(r) => {
+            if is_str_or_u8_slice(&r.elem) {
+                return true;
+            }
+            type_contains_borrowed_str_or_bytes(&r.elem)
+        }
+        Type::Tuple(tup) => tup.elems.iter().any(type_contains_borrowed_str_or_bytes),
+        Type::Array(arr) => type_contains_borrowed_str_or_bytes(&arr.elem),
+        Type::Slice(sl) => type_contains_borrowed_str_or_bytes(&sl.elem),
+        Type::Paren(p) => type_contains_borrowed_str_or_bytes(&p.elem),
+        Type::Group(g) => type_contains_borrowed_str_or_bytes(&g.elem),
+        Type::Path(p) => p.path.segments.iter().any(|seg| match &seg.arguments {
+            syn::PathArguments::AngleBracketed(ab) => ab.args.iter().any(|arg| match arg {
+                syn::GenericArgument::Type(inner) => type_contains_borrowed_str_or_bytes(inner),
+                _ => false,
+            }),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn is_str_or_u8_slice(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => p.path.is_ident("str"),
+        Type::Slice(sl) => type_path_ends_with(&sl.elem, "u8"),
+        Type::Paren(p) => is_str_or_u8_slice(&p.elem),
+        Type::Group(g) => is_str_or_u8_slice(&g.elem),
+        _ => false,
+    }
+}
+
+fn build_typed_shim_fn(
+    user_fn: &ItemFn,
+    shim_name: &Ident,
+    inner_name: &Ident,
+    arity: u32,
+    leading_ctx: Option<TypedLeadingCtx>,
+    schedule: TypedSchedule,
+) -> TokenStream2 {
+    let arity_usize = arity as usize;
+    let skip_first = usize::from(leading_ctx.is_some());
+    let beam_params: Vec<&syn::PatType> = user_fn
+        .sig
+        .inputs
+        .iter()
+        .skip(skip_first)
+        .filter_map(|arg| match arg {
+            FnArg::Typed(pt) => Some(pt),
+            FnArg::Receiver(_) => None,
+        })
+        .collect();
+
+    if schedule != TypedSchedule::Normal {
+        let sched_variant = match schedule {
+            TypedSchedule::DirtyCpu => quote!(::dreamvm_nif::typed_bif::TypedDirtySchedule::Cpu),
+            TypedSchedule::DirtyIo => quote!(::dreamvm_nif::typed_bif::TypedDirtySchedule::Io),
+            TypedSchedule::Normal => unreachable!(),
+        };
+        let mut decodes = Vec::with_capacity(beam_params.len());
+        let mut call_args = Vec::with_capacity(beam_params.len());
+        for (idx, param) in beam_params.iter().enumerate() {
+            let ident = format_ident!("__arg_{idx}");
+            let ty = &param.ty;
+            decodes.push(quote! {
+                let #ident: #ty = match ::dreamvm_nif::typed_bif::decode_dirty_slab_arg::<#ty>(
+                    &__slabs[#idx],
+                    __atoms,
+                    __resources,
+                ) {
+                    ::core::result::Result::Ok(__v) => __v,
+                    ::core::result::Result::Err(__e) => {
+                        return ::dreamvm_nif::typed_bif::DirtyTypedOutcome::Err(__e);
+                    }
+                };
+            });
+            call_args.push(ident);
+        }
+        return quote! {
+            /// Dirty `SPACE_DETACHED` typed-BIF shim generated by `#[bif(typed)]`.
+            #[doc(hidden)]
+            pub fn #shim_name<'ctx, 'call, 'vm>(
+                __env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+                __args: &[::dreamvm_core_bif::BifVal<'call>],
+            ) -> ::dreamvm_core_bif::BifRet<'call> {
+                static __CALLSITE_ID: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
+                let __cid = *__CALLSITE_ID.get_or_init(::dreamvm_nif::typed_bif::next_dirty_callsite_id);
+                ::dreamvm_nif::typed_bif::run_typed_dirty_bif(
+                    __env,
+                    __args,
+                    #arity_usize,
+                    __cid,
+                    #sched_variant,
+                    |__slabs, __atoms, __resources| {
+                        use ::dreamvm_nif::typed_bif::{
+                            TypedDirtyEncodeReturn as _, TypedDirtySpecialReturn as _,
+                        };
+                        #(#decodes)*
+                        let __out = #inner_name(#(#call_args),*);
+                        let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
+                        (&__wrap).into_dirty_outcome(__atoms, __resources)
+                    },
+                )
+            }
+        };
+    }
+
+    let mut decodes = Vec::with_capacity(beam_params.len());
+    let mut call_args = Vec::with_capacity(beam_params.len());
+    for (idx, param) in beam_params.iter().enumerate() {
+        let ident = format_ident!("__arg_{idx}");
+        let ty = elide_anonymous_ref_lifetimes(&param.ty);
+        decodes.push(quote! {
+            let #ident: #ty = match ::dreamvm_nif::typed_bif::decode_typed_bif_arg(
+                &__dec,
+                __args[#idx],
+            ) {
+                ::core::result::Result::Ok(__v) => __v,
+                ::core::result::Result::Err(__e) => return ::dreamvm_core_bif::BifRet::err(__e),
+            };
+        });
+        call_args.push(ident);
+    }
+
+    let body = match leading_ctx {
+        None => {
+            if beam_params.is_empty() {
+                quote! {
+                    let __out = #inner_name();
+                }
+            } else {
+                quote! {
+                    let __scratch = ::dreamvm_nif::core_codec::TurnByteScratch::new();
+                    let __out = {
+                        let __read = __env.turn_read();
+                        let __dec = ::dreamvm_nif::core_codec::TurnDecoder::new(
+                            &__read,
+                            __env.atoms,
+                            &__scratch,
+                        )
+                        .with_shared_cold_table(__env.resources);
+                        #(#decodes)*
+                        #inner_name(#(#call_args),*)
+                    };
+                }
+            }
+        }
+        Some(ctx_kind) => {
+            let ctx_arg = match ctx_kind {
+                TypedLeadingCtx::BifCtx => quote!(&mut *__env.ctx),
+                TypedLeadingCtx::CoreBifEnv => quote!(&mut *__env),
+            };
+            if beam_params.is_empty() {
+                quote! {
+                    let __out = #inner_name(#ctx_arg);
+                }
+            } else {
+                quote! {
+                    let __scratch = ::dreamvm_nif::core_codec::TurnByteScratch::new();
+                    let (#(#call_args,)*) = {
+                        let __read = __env.turn_read();
+                        let __dec = ::dreamvm_nif::core_codec::TurnDecoder::new(
+                            &__read,
+                            __env.atoms,
+                            &__scratch,
+                        )
+                        .with_shared_cold_table(__env.resources);
+                        #(#decodes)*
+                        (#(#call_args,)*)
+                    };
+                    let __out = #inner_name(#ctx_arg, #(#call_args),*);
+                }
+            }
+        }
+    };
+
+    quote! {
+        /// Direct zero-alloc typed-BIF shim generated by `#[bif(typed)]`.
+        #[doc(hidden)]
+        pub fn #shim_name<'ctx, 'call, 'vm>(
+            __env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            __args: &[::dreamvm_core_bif::BifVal<'call>],
+        ) -> ::dreamvm_core_bif::BifRet<'call> {
+            use ::dreamvm_nif::typed_bif::{
+                TypedBifEncodeReturn as _, TypedBifSpecialReturn as _,
+            };
+            if __args.len() != #arity_usize {
+                return ::dreamvm_core_bif::BifRet::err(::dreamvm_core_bif::BifErr::BadArity);
+            }
+            #body
+            let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
+            (&__wrap).into_typed_bif_ret(__env)
+        }
+    }
+}
+
+fn elide_anonymous_ref_lifetimes(ty: &Type) -> Type {
+    let mut cloned = ty.clone();
+    if let Type::Reference(r) = &mut cloned
+        && r.lifetime.is_some()
+        && r.lifetime.as_ref().is_none_or(|lt| lt.ident != "static")
+    {
+        r.lifetime = None;
+    }
+    cloned
 }
 
 fn classify_callback_shape(user_fn: &ItemFn, wants_process: bool) -> Option<CallbackShape> {
@@ -1000,6 +1370,60 @@ mod tests {
             cost_rejected
                 .to_string()
                 .contains("adaptive reduction accounting")
+        );
+    }
+
+    #[test]
+    fn typed_bif_infers_arity_and_supports_dirty_schedules() {
+        let pure_typed = expand(
+            quote! { module = "order_rules", typed },
+            syn::parse_quote! {
+                pub fn service_fee(net: u64, tier: u32) -> Result<u64, u32> {
+                    Ok(net + u64::from(tier))
+                }
+            },
+        );
+        assert!(pure_typed.contains("SERVICE_FEE_ARITY : u32 = 2u32"));
+        assert!(pure_typed.contains("decode_typed_bif_arg"));
+        assert!(pure_typed.contains("into_typed_bif_ret"));
+
+        let ctx_typed = expand(
+            quote! { module = "order_rules", typed },
+            syn::parse_quote! {
+                pub fn make_adder(ctx: &mut ::dreamvm_core_bif::BifCtx<'_>, base: i64) -> i64 {
+                    let _ = ctx;
+                    base
+                }
+            },
+        );
+        assert!(ctx_typed.contains("MAKE_ADDER_ARITY : u32 = 1u32"));
+        assert!(ctx_typed.contains("make_adder_inner (& mut * __env . ctx , __arg_0)"));
+
+        let dirty_typed = expand(
+            quote! { module = "order_rules", typed, schedule = "dirty_cpu" },
+            syn::parse_quote! {
+                pub fn crunch(payload: Vec<u8>) -> u64 {
+                    payload.len() as u64
+                }
+            },
+        );
+        assert!(dirty_typed.contains("CRUNCH_ARITY : u32 = 1u32"));
+        assert!(dirty_typed.contains("wants_process : true"));
+        assert!(dirty_typed.contains("run_typed_dirty_bif"));
+
+        let borrowed_dirty = expand_bif(
+            quote! { module = "order_rules", typed, schedule = "dirty_io" },
+            syn::parse_quote! {
+                pub fn bad_slice(input: &str) -> usize {
+                    input.len()
+                }
+            },
+        )
+        .expect_err("dirty typed BIF must reject borrowed &str");
+        assert!(
+            borrowed_dirty
+                .to_string()
+                .contains("cannot borrow `&[u8]` or `&str`")
         );
     }
 }

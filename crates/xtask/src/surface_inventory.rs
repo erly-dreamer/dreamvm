@@ -385,14 +385,18 @@ fn line_is_top_level_dream_bif_attr(line: &str) -> bool {
 
 /// Pull `(module, name, arity, visibility)` out of a `#[bif(...)]` /
 /// `#[dreamvm_bif_macro::bif(...)]` attribute.
-fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, SurfaceVisibility)> {
+fn bif_attr(
+    attrs: &[syn::Attribute],
+    sig: &syn::Signature,
+) -> Option<(String, String, u32, SurfaceVisibility)> {
     let attr = attrs
         .iter()
         .find(|a| a.path().segments.last().is_some_and(|s| s.ident == "bif"))?;
 
     let (mut module, mut name, mut arity) = (None, None, None);
+    let mut is_typed = false;
     let mut visibility = SurfaceVisibility::Public;
-    // Parse every key so unknown ones (`cost_fn = path`, `wants_process = true`)
+    // Parse every key so unknown ones (`cost_fn = path`, `wants_process = true`, `typed`)
     // are consumed rather than aborting the parse; keep only the fields we need.
     attr.parse_nested_meta(|meta| {
         let key = meta
@@ -400,6 +404,12 @@ fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, SurfaceVis
             .get_ident()
             .map(|i| i.to_string())
             .unwrap_or_default();
+        if !meta.input.peek(syn::Token![=]) {
+            if key == "typed" {
+                is_typed = true;
+            }
+            return Ok(());
+        }
         let value = meta.value()?;
         let expr: syn::Expr = value.parse()?;
         if let syn::Expr::Lit(lit) = expr {
@@ -407,6 +417,7 @@ fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, SurfaceVis
                 ("module", syn::Lit::Str(s)) => module = Some(s.value()),
                 ("name", syn::Lit::Str(s)) => name = Some(s.value()),
                 ("arity", syn::Lit::Int(i)) => arity = i.base10_parse::<u32>().ok(),
+                ("typed", syn::Lit::Bool(b)) => is_typed = b.value,
                 ("visibility", syn::Lit::Str(s)) if s.value() == "private_nif" => {
                     visibility = SurfaceVisibility::PrivateNif;
                 }
@@ -417,11 +428,33 @@ fn bif_attr(attrs: &[syn::Attribute]) -> Option<(String, String, u32, SurfaceVis
     })
     .ok()?;
 
-    Some((module?, name?, arity?, visibility))
+    let resolved_name = name.unwrap_or_else(|| sig.ident.to_string());
+    let resolved_arity = arity.or_else(|| is_typed.then(|| infer_typed_bif_arity(sig)))?;
+    Some((module?, resolved_name, resolved_arity, visibility))
+}
+
+fn infer_typed_bif_arity(sig: &syn::Signature) -> u32 {
+    let mut count = 0u32;
+    for (idx, arg) in sig.inputs.iter().enumerate() {
+        if idx == 0
+            && let syn::FnArg::Typed(pt) = arg
+            && let syn::Type::Reference(r) = pt.ty.as_ref()
+            && r.mutability.is_some()
+            && let syn::Type::Path(p) = r.elem.as_ref()
+            && p.path
+                .segments
+                .last()
+                .is_some_and(|s| matches!(s.ident.to_string().as_str(), "BifCtx" | "BifEnv" | "CoreBifEnv"))
+        {
+            continue;
+        }
+        count += 1;
+    }
+    count
 }
 
 fn beam_verb(f: &syn::ItemFn, home: &str, file: &Path) -> Result<Option<BeamVerb>, String> {
-    let Some((module, function, arity, visibility)) = bif_attr(&f.attrs) else {
+    let Some((module, function, arity, visibility)) = bif_attr(&f.attrs, &f.sig) else {
         return Ok(None);
     };
     if !module.starts_with("dream") || visibility == SurfaceVisibility::PrivateNif {

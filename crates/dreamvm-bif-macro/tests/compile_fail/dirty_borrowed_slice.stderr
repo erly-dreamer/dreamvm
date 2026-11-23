@@ -1,0 +1,5 @@
+error: #[bif(typed, schedule = "dirty_...")] cannot borrow `&[u8]` or `&str` across off-scheduler `SPACE_DETACHED` staging; use `Bytes` or `Vec<u8>` instead
+ --> tests/compile_fail/dirty_borrowed_slice.rs:6:22
+  |
+6 | fn hash_slice(input: &[u8]) -> u64 {
+  |                      ^^^^^

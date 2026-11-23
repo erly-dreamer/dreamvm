@@ -18,8 +18,8 @@ use dreamvm_core_word::{ATOM_ERROR, RawWord};
 
 use crate::core_rustler::runtime::{
     CoreHostOps, CoreModuleNifLoader, CoreProcessHost, CoreResourceDomain, DirtyCallOpts,
-    DirtyCoreNifOutcome, DirtyResumeStatus, resume_dirty_core_nif_on_caller,
-    run_core_nif_with_host_ops, run_dirty_core_nif, spawn_dirty_core_nif,
+    DirtyCoreNifOutcome, DirtyResumeStatus, NifCallCtx, resume_dirty_core_nif_on_caller,
+    run_core_nif_on_ctx_with_host_ops, run_dirty_core_nif, spawn_dirty_core_nif,
 };
 use crate::{Encoder, Env, Error, NifResult, OwnedBinary, Resource, Return, SchedulerFlags, Term};
 
@@ -781,25 +781,34 @@ where
         SchedulerFlags::Normal => match &vm_opt {
             Some(vm_state) => {
                 let host = VmProcessHost::new(vm_state, env.self_pid);
-                run_core_nif_with_host_ops(
+                let call_ctx = NifCallCtx::new(
                     env.ctx,
-                    domain,
+                    &domain.atoms,
+                    &domain.table,
+                    Some(env.ets),
                     host.caller_pid,
+                );
+                run_core_nif_on_ctx_with_host_ops(
+                    call_ctx,
+                    domain,
                     Some(&host),
                     args,
                     &mut raised_out,
                     nif_fn,
                 )
             }
-            None => run_core_nif_with_host_ops(
-                env.ctx,
-                domain,
-                None,
-                None,
-                args,
-                &mut raised_out,
-                nif_fn,
-            ),
+            None => {
+                let call_ctx =
+                    NifCallCtx::new(env.ctx, &domain.atoms, &domain.table, Some(env.ets), None);
+                run_core_nif_on_ctx_with_host_ops(
+                    call_ctx,
+                    domain,
+                    None,
+                    args,
+                    &mut raised_out,
+                    nif_fn,
+                )
+            }
         },
         SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => match &vm_opt {
             // The caller parks while its job runs off the scheduler, and the stub

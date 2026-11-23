@@ -2496,7 +2496,7 @@ pub trait DispatchTypedCalls<S: TypedGenServer> {
 
     /// Attempt to decode `req_det` on a serialized async service, returning `(handler_idx, boxed_req)`.
     fn decode_serialized(
-        _inner: &crate::homes::CoreNodeInner,
+        _node: &Node,
         _req_det: &DetachedTerm,
     ) -> Option<(usize, Box<dyn std::any::Any + Send>)> {
         None
@@ -2614,10 +2614,10 @@ where
     }
 
     fn decode_serialized(
-        inner: &crate::homes::CoreNodeInner,
+        node: &Node,
         req_det: &DetachedTerm,
     ) -> Option<(usize, Box<dyn std::any::Any + Send>)> {
-        let req = inner.decode_detached::<R>(req_det).ok()?;
+        let req = node.core.inner.decode_detached::<R>(req_det).ok()?;
         Some((0, Box::new(req)))
     }
 
@@ -2675,10 +2675,10 @@ where
     }
 
     fn decode_serialized(
-        inner: &crate::homes::CoreNodeInner,
+        node: &Node,
         req_det: &DetachedTerm,
     ) -> Option<(usize, Box<dyn std::any::Any + Send>)> {
-        let req = inner.decode_detached::<R>(req_det).ok()?;
+        let req = node.core.inner.decode_detached::<R>(req_det).ok()?;
         Some((0, Box::new(req)))
     }
 
@@ -2736,13 +2736,13 @@ where
     }
 
     fn decode_serialized(
-        inner: &crate::homes::CoreNodeInner,
+        node: &Node,
         req_det: &DetachedTerm,
     ) -> Option<(usize, Box<dyn std::any::Any + Send>)> {
-        if let Some((idx, boxed)) = Head::decode_serialized(inner, req_det) {
+        if let Some((idx, boxed)) = Head::decode_serialized(node, req_det) {
             return Some((idx, boxed));
         }
-        Tail::decode_serialized(inner, req_det).map(|(idx, boxed)| (Head::HANDLER_COUNT + idx, boxed))
+        Tail::decode_serialized(node, req_det).map(|(idx, boxed)| (Head::HANDLER_COUNT + idx, boxed))
     }
 
     fn invoke_serialized<'call, 'ctx>(
@@ -4878,7 +4878,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                 req_det,
             } => {
                 let Some((handler_idx, boxed_req)) =
-                    <S::Calls as DispatchTypedCalls<S>>::decode_serialized(&inner, &req_det)
+                    <S::Calls as DispatchTypedCalls<S>>::decode_serialized(&node, &req_det)
                 else {
                     let req_w = req_det.materialize_into(&mut heap);
                     let bad_call = RawWord::atom(inner.atoms.intern("bad_call"));

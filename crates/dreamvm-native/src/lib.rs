@@ -372,6 +372,7 @@ pub mod bif {
     pub use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv};
     pub use dreamvm_core_code::register_nif_interception;
     pub use dreamvm_nif::core_codec::{BifEnv, BifEnvDecode};
+    pub use dreamvm_nif::typed_bif::TypedBifRaiseError;
 }
 
 pub mod embed {

@@ -11,16 +11,18 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, Weak};
 use dreamvm_core_bif::nif_rustler_bridge::{
     DetachedArena, DetachedTermSlab, ResourceTableRef, with_nif_env,
 };
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifRegistration};
+use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_heap::cold_resources::{
     ResourceArc as ColdResourceArc, ResourceLayoutMeta, ResourceMonitor, SharedColdResourceTable,
 };
+use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_word::{ATOM_BADARG, ATOM_ERROR, AtomTable, RawWord};
 use dreamvm_resources::CaughtDispatch;
 
 use super::{
-    BridgeHolder, CoreArcPinArena, CoreEnvFrame, Decoder, Encoder, Env, ErasedBridge, Error,
-    LocalPid, Monitor, NifResult, Resource, ResourceArc, ResourceInitError, SchedulerFlags, Term,
+    BridgeHolder, CoreArcPinArena, CoreEnvFrame, Decoder, DirectNifCallBridge, Encoder, Env,
+    ErasedBridge, Error, LocalPid, Monitor, NifResult, Resource, ResourceArc, ResourceInitError,
+    SchedulerFlags, Term,
 };
 
 static NEXT_CORE_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
@@ -1493,8 +1495,59 @@ impl CoreModuleNifLoader {
 }
 
 // ============================================================================
-// Normal Synchronous NIF Execution (`BifCtx<'call>` -> `BifRet<'call>` in `%rax`)
+// Normal Synchronous NIF Execution (`NifCallCtx<'call>` -> `BifRet<'call>` in `%rax`)
 // ============================================================================
+
+/// Direct-word normal-scheduler NIF call context borrowing `BifCtx<'call>`,
+/// `AtomTable`, `SharedColdResourceTable`, and optional `EtsRegistry` without
+/// intermediate `DetachedTermSlab` staging.
+pub struct NifCallCtx<'ctx, 'call, 'vm> {
+    /// Active BIF turn heap context (`HeapMut<'call>`).
+    pub ctx: &'ctx mut BifCtx<'call>,
+    /// Shared VM atom table.
+    pub atoms: &'vm AtomTable,
+    /// Shared VM cold resource table.
+    pub resources: &'vm SharedColdResourceTable,
+    /// Optional per-VM ETS registry.
+    pub ets: Option<&'vm EtsRegistry>,
+    /// Calling actor PID word when executing on a BEAM process turn.
+    pub caller_pid: Option<RawWord>,
+}
+
+impl<'ctx, 'call, 'vm> NifCallCtx<'ctx, 'call, 'vm> {
+    /// Construct a direct-word [`NifCallCtx`] from explicit turn and VM references.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(
+        ctx: &'ctx mut BifCtx<'call>,
+        atoms: &'vm AtomTable,
+        resources: &'vm SharedColdResourceTable,
+        ets: Option<&'vm EtsRegistry>,
+        caller_pid: Option<RawWord>,
+    ) -> Self {
+        Self {
+            ctx,
+            atoms,
+            resources,
+            ets,
+            caller_pid,
+        }
+    }
+
+    /// Construct a direct-word [`NifCallCtx`] from an active [`CoreBifEnv`].
+    #[inline(always)]
+    #[must_use]
+    pub fn from_core_bif_env(env: &'ctx mut CoreBifEnv<'_, 'call, 'vm>) -> Self {
+        let caller_pid = env.self_pid.as_pid().map(|_| env.self_pid);
+        Self {
+            ctx: env.ctx,
+            atoms: env.atoms,
+            resources: env.resources,
+            ets: Some(env.ets),
+            caller_pid,
+        }
+    }
+}
 
 #[inline]
 const fn map_raise_atom_to_bif_err(name: &str) -> BifErr {
@@ -1507,6 +1560,39 @@ const fn map_raise_atom_to_bif_err(name: &str) -> BifErr {
         b"badarith" => BifErr::BadArith,
         _ => BifErr::BadArg,
     }
+}
+
+/// Run a synchronous `core_rustler` NIF directly on [`NifCallCtx`], returning
+/// single-register `BifRet<'call>` in `%rax` (`0` `DetachedTermSlab` staging).
+pub fn run_core_nif_on_ctx<'ctx, 'call, 'vm>(
+    call_ctx: NifCallCtx<'ctx, 'call, 'vm>,
+    domain: &Arc<CoreResourceDomain>,
+    host: Option<&mut dyn CoreProcessHost>,
+    args: &[BifVal<'call>],
+    nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
+) -> BifRet<'call> {
+    let mut unused_exc = None;
+    run_core_nif_on_ctx_with_exception(call_ctx, domain, host, args, &mut unused_exc, nif_fn)
+}
+
+/// Extended synchronous `core_rustler` NIF runner on [`NifCallCtx`] also recording custom
+/// raised atoms/terms (`RaiseAtom`, `RaiseTerm`, or `nif_panicked`) in `raised_out`.
+pub fn run_core_nif_on_ctx_with_exception<'ctx, 'call, 'vm>(
+    mut call_ctx: NifCallCtx<'ctx, 'call, 'vm>,
+    domain: &Arc<CoreResourceDomain>,
+    host: Option<&mut dyn CoreProcessHost>,
+    args: &[BifVal<'call>],
+    raised_out: &mut Option<RawWord>,
+    nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
+) -> BifRet<'call> {
+    if call_ctx.caller_pid.is_none() {
+        call_ctx.caller_pid = host.as_ref().and_then(|h| h.self_pid());
+    }
+    let host_adapter = host.map(|h| HostRefAdapter(RefCell::new(h)));
+    let host_ops: Option<&dyn CoreHostOps> = host_adapter
+        .as_ref()
+        .map(|adapter| adapter as &dyn CoreHostOps);
+    run_core_nif_on_ctx_with_host_ops(call_ctx, domain, host_ops, args, raised_out, nif_fn)
 }
 
 /// Run a synchronous `core_rustler` NIF directly on `BifCtx<'call>`, returning
@@ -1550,90 +1636,96 @@ pub(crate) fn run_core_nif_with_host_ops<'call>(
     raised_out: &mut Option<RawWord>,
     nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
 ) -> BifRet<'call> {
+    let call_ctx = NifCallCtx::new(ctx, &domain.atoms, &domain.table, None, caller_pid);
+    run_core_nif_on_ctx_with_host_ops(call_ctx, domain, host_ops, args, raised_out, nif_fn)
+}
+
+#[inline]
+pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
+    call_ctx: NifCallCtx<'ctx, 'call, 'vm>,
+    domain: &Arc<CoreResourceDomain>,
+    host_ops: Option<&dyn CoreHostOps>,
+    args: &[BifVal<'call>],
+    raised_out: &mut Option<RawWord>,
+    nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
+) -> BifRet<'call> {
     *raised_out = None;
+    let caller_pid = call_ctx.caller_pid;
 
     with_core_resource_domain(domain, || {
         dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
-            with_nif_env(
-                ctx,
-                &domain.atoms,
-                ResourceTableRef::Shared(&domain.table),
-                caller_pid,
-                |bridge_env| {
-                    let holder = BridgeHolder { bridge: bridge_env };
-                    let frame = CoreEnvFrame {
-                        bridge: &holder,
-                        atoms: &domain.atoms,
-                        arc_pins: CoreArcPinArena::new(),
-                        ctx: CoreCallContext {
-                            domain_id: domain.domain_id,
-                            caller_pid,
-                            is_dirty: false,
-                            domain: Some(domain.as_ref()),
-                            host: host_ops,
-                            staging: None,
-                        },
-                        _brand: core::marker::PhantomData,
-                    };
-                    let env = Env(&frame);
-                    // A NIF panic becomes `nif_panicked`; OTP writes no crash dump for it.
-                    let _caught = CaughtDispatch::new();
-                    let res = catch_unwind(AssertUnwindSafe(|| match args {
-                        [] => nif_fn(env, &[]),
-                        [a0] => nif_fn(env, &[Term { env, raw: a0.raw() }]),
-                        [a0, a1] => nif_fn(
-                            env,
-                            &[Term { env, raw: a0.raw() }, Term { env, raw: a1.raw() }],
-                        ),
-                        [a0, a1, a2] => nif_fn(
-                            env,
-                            &[
-                                Term { env, raw: a0.raw() },
-                                Term { env, raw: a1.raw() },
-                                Term { env, raw: a2.raw() },
-                            ],
-                        ),
-                        [a0, a1, a2, a3] => nif_fn(
-                            env,
-                            &[
-                                Term { env, raw: a0.raw() },
-                                Term { env, raw: a1.raw() },
-                                Term { env, raw: a2.raw() },
-                                Term { env, raw: a3.raw() },
-                            ],
-                        ),
-                        _ if args.len() <= 8 => {
-                            let mut stack = [Term {
-                                env,
-                                raw: RawWord::nil(),
-                            }; 8];
-                            for (dst, src) in stack.iter_mut().zip(args.iter()) {
-                                dst.raw = src.raw();
-                            }
-                            let slice = stack.get(..args.len()).unwrap_or(&[]);
-                            nif_fn(env, slice)
-                        }
-                        _ => {
-                            let vec_args: Vec<Term<'_>> =
-                                args.iter().map(|a| Term { env, raw: a.raw() }).collect();
-                            nif_fn(env, &vec_args)
-                        }
-                    }));
-
-                    match res {
-                        Ok(Ok(term)) => {
-                            if holder.bridge.is_badarg_marked() {
-                                BifRet::err(BifErr::BadArg)
-                            } else {
-                                BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
-                            }
-                        }
-                        Ok(Err(Error::BadArg)) => BifRet::err(BifErr::BadArg),
-                        Ok(Err(err)) => lower_core_nif_err(env, &holder, raised_out, err),
-                        Err(_) => lower_core_nif_panic(&domain.atoms, raised_out),
-                    }
+            let direct = DirectNifCallBridge::new(call_ctx);
+            let frame = CoreEnvFrame {
+                bridge: &direct,
+                atoms: &domain.atoms,
+                arc_pins: CoreArcPinArena::new(),
+                ctx: CoreCallContext {
+                    domain_id: domain.domain_id,
+                    caller_pid,
+                    is_dirty: false,
+                    domain: Some(domain.as_ref()),
+                    host: host_ops,
+                    staging: None,
                 },
-            )
+                _brand: core::marker::PhantomData,
+            };
+            let env = Env(&frame);
+            // A NIF panic becomes `nif_panicked`; OTP writes no crash dump for it.
+            let _caught = CaughtDispatch::new();
+            let res = catch_unwind(AssertUnwindSafe(|| match args {
+                [] => nif_fn(env, &[]),
+                [a0] => nif_fn(env, &[Term { env, raw: a0.raw() }]),
+                [a0, a1] => nif_fn(
+                    env,
+                    &[Term { env, raw: a0.raw() }, Term { env, raw: a1.raw() }],
+                ),
+                [a0, a1, a2] => nif_fn(
+                    env,
+                    &[
+                        Term { env, raw: a0.raw() },
+                        Term { env, raw: a1.raw() },
+                        Term { env, raw: a2.raw() },
+                    ],
+                ),
+                [a0, a1, a2, a3] => nif_fn(
+                    env,
+                    &[
+                        Term { env, raw: a0.raw() },
+                        Term { env, raw: a1.raw() },
+                        Term { env, raw: a2.raw() },
+                        Term { env, raw: a3.raw() },
+                    ],
+                ),
+                _ if args.len() <= 8 => {
+                    let mut stack = [Term {
+                        env,
+                        raw: RawWord::nil(),
+                    }; 8];
+                    for (dst, src) in stack.iter_mut().zip(args.iter()) {
+                        dst.raw = src.raw();
+                    }
+                    let slice = stack.get(..args.len()).unwrap_or(&[]);
+                    nif_fn(env, slice)
+                }
+                _ => {
+                    let vec_args: Vec<Term<'_>> =
+                        args.iter().map(|a| Term { env, raw: a.raw() }).collect();
+                    nif_fn(env, &vec_args)
+                }
+            }));
+
+            match res {
+                Ok(Ok(term)) => {
+                    if direct.is_badarg_marked() {
+                        BifRet::err(BifErr::BadArg)
+                    } else {
+                        BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
+                    }
+                }
+                Ok(Err(Error::BadArg)) => BifRet::err(BifErr::BadArg),
+                Ok(Err(err)) => lower_core_nif_err(env, &direct, raised_out, err),
+                Err(_) => lower_core_nif_panic(&domain.atoms, raised_out),
+            }
         })
     })
 }
@@ -1642,34 +1734,34 @@ pub(crate) fn run_core_nif_with_host_ops<'call>(
 #[inline(never)]
 fn lower_core_nif_err<'call>(
     env: Env<'_>,
-    holder: &BridgeHolder<'_>,
+    bridge: &dyn ErasedBridge,
     raised_out: &mut Option<RawWord>,
     err: Error,
 ) -> BifRet<'call> {
     match err {
         Error::BadArg => BifRet::err(BifErr::BadArg),
         Error::Atom(name) => {
-            if holder.bridge.is_badarg_marked() {
+            if bridge.is_badarg_marked() {
                 BifRet::err(BifErr::BadArg)
             } else {
-                match holder.bridge.intern_atom(name) {
-                    Ok(a) => BifRet::ok(BifVal::atom(a.as_u32())),
+                match bridge.intern_atom(name) {
+                    Ok(id) => BifRet::ok(BifVal::atom(id)),
                     Err(_) => BifRet::err(BifErr::BadArg),
                 }
             }
         }
         Error::Term(enc) => {
             let payload = enc.encode(env);
-            if holder.bridge.is_badarg_marked() {
+            if bridge.is_badarg_marked() {
                 BifRet::err(BifErr::BadArg)
             } else {
-                let tup = holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
+                let tup = bridge.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
                 BifRet::ok(BifVal::from_raw_unchecked_call(tup))
             }
         }
-        Error::RaiseAtom(name) => match holder.bridge.intern_atom(name) {
-            Ok(a) => {
-                *raised_out = Some(RawWord::atom(a.as_u32()));
+        Error::RaiseAtom(name) => match bridge.intern_atom(name) {
+            Ok(id) => {
+                *raised_out = Some(RawWord::atom(id));
                 BifRet::err(map_raise_atom_to_bif_err(name))
             }
             Err(_) => {
@@ -1679,7 +1771,7 @@ fn lower_core_nif_err<'call>(
         },
         Error::RaiseTerm(enc) => {
             let payload = enc.encode(env);
-            if holder.bridge.is_badarg_marked() {
+            if bridge.is_badarg_marked() {
                 *raised_out = Some(RawWord::atom(ATOM_BADARG));
             } else {
                 *raised_out = Some(payload.raw);

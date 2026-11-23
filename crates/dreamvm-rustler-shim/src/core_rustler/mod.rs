@@ -6,7 +6,7 @@
 //! AST documents.
 
 use core::any::Any;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -18,9 +18,13 @@ use std::sync::{Arc, OnceLock};
 use dreamvm_core_bif::nif_rustler_bridge::{
     DetachedArena, DetachedTermSlab, Env as BridgeEnv, MapIterator as BridgeMapIterator,
     NewBinary as BridgeNewBinary, NifAtom, NifBinary, NifBitstring, NifError as BridgeError,
-    NifTerm, OwnedNifBinary, TermType as BridgeTermType, is_immediate_word,
+    NifTerm, OwnedNifBinary, ResourceTableRef, TermType as BridgeTermType, is_immediate_word,
+    with_nif_env,
 };
 use dreamvm_core_heap::TrackedBinBox;
+#[cfg(feature = "big_integer")]
+use dreamvm_core_heap::bigint::read_bigint_view;
+use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_binary_raw, sub_bitstring_slice_raw};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
@@ -28,16 +32,21 @@ use dreamvm_core_heap::etf_wire::{
     EtfContext, EtfEncodeOpts, ExportEntries, VmIdentity, encode_etf_v131,
 };
 use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
+use dreamvm_core_heap::region::{BinBacking, OffHeapBinTable, TurnRead};
+#[cfg(feature = "big_integer")]
+use dreamvm_core_word::HDR_BIG_INT;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW,
-    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG,
-    NodeIdentityTable, RawWord, SMALL_MAX, SMALL_MIN, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, IMM_ATOM_TAG, IMM_BYTE_MASK,
+    IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG, NodeIdentityTable, RawWord,
+    SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 use dreamvm_etf::core_wire::{
     CoreBinaryToTermOpts, binary_to_term_to_detached_with_exports, local_hash_seed,
 };
 
 pub mod runtime;
+pub use runtime::{NifCallCtx, run_core_nif_on_ctx, run_core_nif_on_ctx_with_exception};
 
 #[cfg(feature = "serde")]
 #[path = "serde_impl.rs"]
@@ -204,6 +213,16 @@ pub(crate) trait ErasedBridge {
     fn decode_f64(&self, raw: RawWord) -> Result<f64, Error>;
     fn hash_phash2(&self, raw: RawWord) -> Result<u32, Error>;
     fn hash_internal(&self, raw: RawWord, salt: u32) -> u32;
+    fn is_badarg_marked(&self) -> bool;
+    fn cons_raw(&self, head: RawWord, tail: RawWord) -> RawWord;
+    fn to_etf_bytes(
+        &self,
+        raw: RawWord,
+        nodes: &NodeIdentityTable,
+        vm_id: &VmIdentity,
+    ) -> Result<Vec<u8>, Error>;
+    #[cfg(feature = "big_integer")]
+    fn decode_bigint_le(&self, raw: RawWord) -> Result<(bool, Vec<u8>), Error>;
     fn detach_to_slab(
         &self,
         raw: RawWord,
@@ -596,6 +615,79 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
         self.bridge.brand_raw(raw).hash_internal(salt)
     }
 
+    #[inline]
+    fn is_badarg_marked(&self) -> bool {
+        self.bridge.is_badarg_marked()
+    }
+
+    fn cons_raw(&self, head: RawWord, tail: RawWord) -> RawWord {
+        if tail.is_nil() {
+            return self.encode_list_raw(&[head]);
+        }
+        let tup_raw = self.tuple2_raw(head, tail);
+        let probe_atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut slab = self
+            .detach_to_slab(tup_raw, &probe_atoms)
+            .expect("BridgeHolder::cons_raw detach succeeded");
+        let base = slab.root.ptr_index();
+        slab.root = RawWord::direct(TAG_CONS, dreamvm_core_word::SPACE_DETACHED, base + 1);
+        self.import_slab(&slab)
+            .expect("BridgeHolder::cons_raw import succeeded")
+    }
+
+    fn to_etf_bytes(
+        &self,
+        raw: RawWord,
+        nodes: &NodeIdentityTable,
+        vm_id: &VmIdentity,
+    ) -> Result<Vec<u8>, Error> {
+        let mut arena = DetachedArena::new();
+        let saved = arena
+            .save(self.bridge.brand_raw(raw))
+            .map_err(map_bridge_err)?;
+        let slab = arena.extract_detached(&saved).map_err(map_bridge_err)?;
+        // Resolve atoms via the caller's BridgeEnv when encoding from an OwnedEnv.
+        let atoms_snap = AtomTable::with_bootstrap();
+        // Copy any non-bootstrap atoms referenced by the term isn't needed when we read via
+        // the active domain's atom table if available; fall back to `current_core_resource_domain`.
+        let domain_atoms = runtime::current_core_resource_domain().map(|d| Arc::clone(&d.atoms));
+        let atoms_ref: &AtomTable = match &domain_atoms {
+            Some(a) => a.as_ref(),
+            None => &atoms_snap,
+        };
+        slab.with_turn_read(&[], |read, root| {
+            encode_etf_v131(
+                read,
+                root.raw(),
+                atoms_ref,
+                nodes,
+                vm_id,
+                EtfEncodeOpts::default(),
+            )
+        })
+        .map_err(|_| Error::BadArg)
+    }
+
+    #[cfg(feature = "big_integer")]
+    fn decode_bigint_le(&self, raw: RawWord) -> Result<(bool, Vec<u8>), Error> {
+        let mut arena = DetachedArena::new();
+        let saved = arena
+            .save(self.bridge.brand_raw(raw))
+            .map_err(map_bridge_err)?;
+        let slab = arena.extract_detached(&saved).map_err(map_bridge_err)?;
+        slab.with_turn_read(&[], |read, root| {
+            let view = read_bigint_view(read, root).ok_or(Error::BadArg)?;
+            let mut bytes = Vec::with_capacity(view.limb_count() * 8);
+            for limb in view.limbs() {
+                bytes.extend_from_slice(&limb.to_le_bytes());
+            }
+            while bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            Ok((view.is_negative, bytes))
+        })
+    }
+
     fn detach_to_slab(
         &self,
         raw: RawWord,
@@ -626,6 +718,732 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
             .brand_raw(raw)
             .decode::<ColdResourceArc<runtime::CoreErasedResource>>()
             .map_err(map_bridge_err)
+    }
+}
+
+// ============================================================================
+// Direct-Word Normal-Scheduler `DirectNifCallBridge` (`0` `DetachedTermSlab`)
+// ============================================================================
+
+const DIRECT_SMALL_PIN_SLOTS: usize = 64;
+const DIRECT_REFC_PIN_SLOTS: usize = 16;
+
+struct DirectSmallPinPage {
+    slots: Box<[OnceLock<[u8; ON_HEAP_BIN_LIMIT]>], OriginAlloc<BinaryOrigin>>,
+    next: OnceLock<Box<DirectSmallPinPage, OriginAlloc<BinaryOrigin>>>,
+}
+
+impl DirectSmallPinPage {
+    fn new() -> Box<Self, OriginAlloc<BinaryOrigin>> {
+        let mut vec: Vec<OnceLock<[u8; ON_HEAP_BIN_LIMIT]>, OriginAlloc<BinaryOrigin>> =
+            Vec::with_capacity_in(DIRECT_SMALL_PIN_SLOTS, OriginAlloc::new());
+        vec.resize_with(DIRECT_SMALL_PIN_SLOTS, OnceLock::new);
+        Box::new_in(
+            Self {
+                slots: vec.into_boxed_slice(),
+                next: OnceLock::new(),
+            },
+            OriginAlloc::new(),
+        )
+    }
+}
+
+enum DirectPinnedBytes {
+    Arc(Arc<TrackedBinBox>),
+    Owned(Box<[u8], OriginAlloc<BinaryOrigin>>),
+}
+
+impl DirectPinnedBytes {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Arc(a) => a.as_ref().as_ref(),
+            Self::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
+struct DirectRefcPinPage {
+    slots: [OnceLock<DirectPinnedBytes>; DIRECT_REFC_PIN_SLOTS],
+    next: OnceLock<Box<DirectRefcPinPage, OriginAlloc<BinaryOrigin>>>,
+}
+
+impl DirectRefcPinPage {
+    fn new() -> Box<Self, OriginAlloc<BinaryOrigin>> {
+        Box::new_in(
+            Self {
+                slots: core::array::from_fn(|_| OnceLock::new()),
+                next: OnceLock::new(),
+            },
+            OriginAlloc::new(),
+        )
+    }
+}
+
+struct DirectBytePinArena {
+    small_head: OnceLock<Box<DirectSmallPinPage, OriginAlloc<BinaryOrigin>>>,
+    small_count: Cell<usize>,
+    refc_head: OnceLock<Box<DirectRefcPinPage, OriginAlloc<BinaryOrigin>>>,
+    refc_count: Cell<usize>,
+}
+
+impl DirectBytePinArena {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            small_head: OnceLock::new(),
+            small_count: Cell::new(0),
+            refc_head: OnceLock::new(),
+            refc_count: Cell::new(0),
+        }
+    }
+
+    fn pin_small(&self, bytes: &[u8]) -> &[u8] {
+        let len = bytes.len();
+        let mut arr = [0u8; ON_HEAP_BIN_LIMIT];
+        if let Some(dst) = arr.get_mut(..len) {
+            dst.copy_from_slice(bytes);
+        }
+        let idx = self.small_count.get();
+        self.small_count.set(idx + 1);
+        let page_idx = idx / DIRECT_SMALL_PIN_SLOTS;
+        let slot_idx = idx % DIRECT_SMALL_PIN_SLOTS;
+        let mut page = self
+            .small_head
+            .get_or_init(DirectSmallPinPage::new)
+            .as_ref();
+        for _ in 0..page_idx {
+            page = page.next.get_or_init(DirectSmallPinPage::new).as_ref();
+        }
+        let slot = page.slots.get(slot_idx).unwrap_or(&page.slots[0]);
+        &slot.get_or_init(|| arr)[..len]
+    }
+
+    fn pin_large(&self, item: DirectPinnedBytes) -> &[u8] {
+        let idx = self.refc_count.get();
+        self.refc_count.set(idx + 1);
+        let page_idx = idx / DIRECT_REFC_PIN_SLOTS;
+        let slot_idx = idx % DIRECT_REFC_PIN_SLOTS;
+        let mut page = self.refc_head.get_or_init(DirectRefcPinPage::new).as_ref();
+        for _ in 0..page_idx {
+            page = page.next.get_or_init(DirectRefcPinPage::new).as_ref();
+        }
+        let slot = page.slots.get(slot_idx).unwrap_or(&page.slots[0]);
+        slot.get_or_init(|| item).as_slice()
+    }
+
+    fn pin_vec(&self, bytes: Vec<u8>) -> &[u8] {
+        if bytes.len() <= ON_HEAP_BIN_LIMIT {
+            return self.pin_small(&bytes);
+        }
+        let mut tracked: Vec<u8, OriginAlloc<BinaryOrigin>> =
+            Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
+        tracked.extend_from_slice(&bytes);
+        self.pin_large(DirectPinnedBytes::Owned(tracked.into_boxed_slice()))
+    }
+}
+
+fn direct_pin_refc_arc<'a>(
+    bins: &mut OffHeapBinTable,
+    pins: &'a DirectBytePinArena,
+    bin_id: u32,
+    total_len: usize,
+) -> Option<&'a [u8]> {
+    let slot = bins.slots.get(bin_id as usize)?;
+    match slot.backing.as_ref()? {
+        BinBacking::Shared(arc) => {
+            let cloned = Arc::clone(arc);
+            let slice = pins.pin_large(DirectPinnedBytes::Arc(cloned));
+            slice.get(..total_len)
+        }
+        BinBacking::Writable(_) => {
+            let arc = bins.freeze_to_shared(bin_id, total_len)?;
+            let slice = pins.pin_large(DirectPinnedBytes::Arc(arc));
+            slice.get(..total_len)
+        }
+    }
+}
+
+fn direct_unpack_heap_bin(words: &[RawWord], byte_off: usize, byte_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(byte_len);
+    for idx in 0..byte_len {
+        let abs = byte_off + idx;
+        let w = words.get(abs >> 3)?.0;
+        out.push(((w >> ((abs & 7) * 8)) & 0xFF) as u8);
+    }
+    Some(out)
+}
+
+struct DirectNifCallState<'ctx, 'call, 'vm> {
+    call_ctx: NifCallCtx<'ctx, 'call, 'vm>,
+    badarg_marked: bool,
+}
+
+pub(crate) struct DirectNifCallBridge<'ctx, 'call, 'vm> {
+    state: RefCell<DirectNifCallState<'ctx, 'call, 'vm>>,
+    pins: DirectBytePinArena,
+}
+
+impl<'ctx, 'call, 'vm> DirectNifCallBridge<'ctx, 'call, 'vm> {
+    #[inline]
+    pub(crate) fn new(call_ctx: NifCallCtx<'ctx, 'call, 'vm>) -> Self {
+        Self {
+            state: RefCell::new(DirectNifCallState {
+                call_ctx,
+                badarg_marked: false,
+            }),
+            pins: DirectBytePinArena::new(),
+        }
+    }
+
+    #[inline]
+    fn with_bridge<R>(&self, f: impl for<'env> FnOnce(BridgeEnv<'env>) -> R) -> R {
+        let mut st = self.state.borrow_mut();
+        let caller_pid = st.call_ctx.caller_pid;
+        let atoms = st.call_ctx.atoms;
+        let resources = st.call_ctx.resources;
+        let mut marked = false;
+        let out = with_nif_env(
+            st.call_ctx.ctx,
+            atoms,
+            ResourceTableRef::Shared(resources),
+            caller_pid,
+            |benv| {
+                let r = f(benv);
+                if benv.is_badarg_marked() {
+                    marked = true;
+                }
+                r
+            },
+        );
+        if marked {
+            st.badarg_marked = true;
+        }
+        out
+    }
+}
+
+impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
+    #[inline]
+    fn pid_raw(&self) -> Option<RawWord> {
+        self.state.borrow().call_ctx.caller_pid
+    }
+
+    #[inline]
+    fn make_ref_raw(&self) -> RawWord {
+        let id = dreamvm_core_word::alloc_ref_id();
+        self.state
+            .borrow_mut()
+            .call_ctx
+            .ctx
+            .heap
+            .alloc_local_ref(id)
+    }
+
+    #[inline]
+    fn intern_atom(&self, name: &str) -> Result<u32, Error> {
+        if name.chars().count() > 255 {
+            return Err(Error::BadArg);
+        }
+        self.state
+            .borrow()
+            .call_ctx
+            .atoms
+            .try_intern(name)
+            .map_err(|_| Error::RaiseAtom("system_limit"))
+    }
+
+    #[inline]
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<u32, Error> {
+        if bytes.len() > 255 {
+            return Err(Error::BadArg);
+        }
+        let mut s = String::with_capacity(bytes.len());
+        for &b in bytes {
+            s.push(b as char);
+        }
+        self.state
+            .borrow()
+            .call_ctx
+            .atoms
+            .try_intern(&s)
+            .map_err(|_| Error::RaiseAtom("system_limit"))
+    }
+
+    #[inline]
+    fn existing_atom(&self, name: &str) -> Option<u32> {
+        if name.chars().count() > 255 {
+            return None;
+        }
+        self.state.borrow().call_ctx.atoms.lookup(name)
+    }
+
+    #[inline]
+    fn make_badarg_raw(&self) -> RawWord {
+        self.state.borrow_mut().badarg_marked = true;
+        RawWord::NON_VALUE
+    }
+
+    #[inline]
+    fn is_badarg_marked(&self) -> bool {
+        self.state.borrow().badarg_marked
+    }
+
+    #[inline]
+    fn tuple2_raw(&self, a: RawWord, b: RawWord) -> RawWord {
+        self.state.borrow_mut().call_ctx.ctx.heap.alloc_tuple2(a, b)
+    }
+
+    #[inline]
+    fn make_tuple_raw(&self, elems: &[RawWord]) -> RawWord {
+        if elems.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
+        self.state
+            .borrow_mut()
+            .call_ctx
+            .ctx
+            .heap
+            .alloc_tuple(elems)
+    }
+
+    fn get_tuple_raw(&self, raw: RawWord) -> Result<Vec<RawWord>, Error> {
+        self.with_bridge(|benv| {
+            let v = benv.brand_raw(raw).get_tuple().map_err(map_bridge_err)?;
+            Ok(v.into_iter().map(NifTerm::raw).collect())
+        })
+    }
+
+    #[inline]
+    fn tuple_arity(&self, raw: RawWord) -> Result<usize, Error> {
+        self.with_bridge(|benv| benv.brand_raw(raw).tuple_arity().map_err(map_bridge_err))
+    }
+
+    #[inline]
+    fn tuple_element_raw(&self, raw: RawWord, idx0: usize) -> Result<RawWord, Error> {
+        self.with_bridge(|benv| {
+            benv.brand_raw(raw)
+                .tuple_element(idx0)
+                .map(NifTerm::raw)
+                .map_err(map_bridge_err)
+        })
+    }
+
+    #[inline]
+    fn boxed_term_type(&self, raw: RawWord) -> TermType {
+        map_bridge_type(self.raw_bridge_type(raw))
+    }
+
+    #[inline]
+    fn raw_bridge_type(&self, raw: RawWord) -> BridgeTermType {
+        self.with_bridge(|benv| benv.brand_raw(raw).get_type())
+    }
+
+    #[inline]
+    fn eq_exact(&self, a: RawWord, b: RawWord) -> bool {
+        self.with_bridge(|benv| benv.brand_raw(a).eq_exact(benv.brand_raw(b)))
+    }
+
+    #[inline]
+    fn cmp_exact(&self, a: RawWord, b: RawWord) -> Ordering {
+        self.with_bridge(|benv| benv.brand_raw(a).cmp_exact(benv.brand_raw(b)))
+    }
+
+    #[inline]
+    fn atom_to_string(&self, raw: RawWord) -> Result<String, Error> {
+        let id = raw.as_atom().ok_or(Error::BadArg)?;
+        self.state
+            .borrow()
+            .call_ctx
+            .atoms
+            .resolve(id)
+            .ok_or(Error::BadArg)
+    }
+
+    #[inline]
+    fn list_length(&self, raw: RawWord) -> Result<usize, Error> {
+        self.with_bridge(|benv| benv.brand_raw(raw).list_length().map_err(map_bridge_err))
+    }
+
+    #[inline]
+    fn list_get_cell(&self, raw: RawWord) -> Result<(RawWord, RawWord), Error> {
+        let st = self.state.borrow();
+        let pair = st
+            .call_ctx
+            .ctx
+            .heap
+            .object_tail(raw, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .ok_or(Error::BadArg)?;
+        Ok((pair[0], pair[1]))
+    }
+
+    #[inline]
+    fn list_reverse(&self, raw: RawWord) -> Result<RawWord, Error> {
+        self.with_bridge(|benv| {
+            benv.brand_raw(raw)
+                .list_reverse()
+                .map(NifTerm::raw)
+                .map_err(map_bridge_err)
+        })
+    }
+
+    #[inline]
+    fn cons_raw(&self, head: RawWord, tail: RawWord) -> RawWord {
+        self.state
+            .borrow_mut()
+            .call_ctx
+            .ctx
+            .heap
+            .alloc_cons(head, tail)
+    }
+
+    fn encode_list_raw(&self, elems: &[RawWord]) -> RawWord {
+        let mut st = self.state.borrow_mut();
+        let mut acc = RawWord::nil();
+        for &w in elems.iter().rev() {
+            acc = st.call_ctx.ctx.heap.alloc_cons(w, acc);
+        }
+        acc
+    }
+
+    #[inline]
+    fn map_new_raw(&self) -> RawWord {
+        self.with_bridge(|benv| NifTerm::map_new(benv).raw())
+    }
+
+    fn map_from_arrays_raw(&self, keys: &[RawWord], vals: &[RawWord]) -> Result<RawWord, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.map_from_arrays_raw(keys, vals))
+    }
+
+    #[inline]
+    fn map_size(&self, raw: RawWord) -> Result<usize, Error> {
+        self.with_bridge(|benv| benv.brand_raw(raw).map_size().map_err(map_bridge_err))
+    }
+
+    #[inline]
+    fn map_get_raw(&self, map: RawWord, key: RawWord) -> Result<RawWord, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.map_get_raw(map, key))
+    }
+
+    #[inline]
+    fn map_put_raw(&self, map: RawWord, key: RawWord, val: RawWord) -> Result<RawWord, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.map_put_raw(map, key, val))
+    }
+
+    #[inline]
+    fn map_remove_raw(&self, map: RawWord, key: RawWord) -> Result<RawWord, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.map_remove_raw(map, key))
+    }
+
+    #[inline]
+    fn map_update_raw(&self, map: RawWord, key: RawWord, val: RawWord) -> Result<RawWord, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.map_update_raw(map, key, val))
+    }
+
+    fn map_pairs_raw(&self, map: RawWord) -> Result<Vec<(RawWord, RawWord)>, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.map_pairs_raw(map))
+    }
+
+    fn pin_binary(&self, raw: RawWord) -> Result<(&[u8], RawWord), Error> {
+        enum FastBin<'a> {
+            Pinned(&'a [u8]),
+            NeedBitShift,
+        }
+        let fast: FastBin<'_> = {
+            let mut st = self.state.borrow_mut();
+            let heap = &mut st.call_ctx.ctx.heap;
+            let tail = heap.object_tail(raw, TAG_BOXED).ok_or(Error::BadArg)?;
+            let hdr = tail.first().ok_or(Error::BadArg)?.0;
+            match hdr & HDR_SUBTAG_MASK {
+                HDR_HEAP_BIN => {
+                    let len = RawWord::header_payload(hdr);
+                    let data_words = len.div_ceil(8);
+                    let words = tail.get(1..1 + data_words).ok_or(Error::BadArg)?;
+                    if len <= ON_HEAP_BIN_LIMIT {
+                        let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                        for i in 0..len {
+                            let w = words.get(i >> 3).map_or(0, |rw| rw.0);
+                            if let Some(slot) = buf.get_mut(i) {
+                                *slot = ((w >> ((i & 7) * 8)) & 0xFF) as u8;
+                            }
+                        }
+                        FastBin::Pinned(self.pins.pin_small(&buf[..len]))
+                    } else {
+                        let unpacked =
+                            direct_unpack_heap_bin(words, 0, len).ok_or(Error::BadArg)?;
+                        FastBin::Pinned(self.pins.pin_vec(unpacked))
+                    }
+                }
+                HDR_REFC_BIN => {
+                    let len = RawWord::header_payload(hdr);
+                    let bin_id = tail.get(1).ok_or(Error::BadArg)?.0 as u32;
+                    let _ = tail;
+                    let slice = direct_pin_refc_arc(heap.bins, &self.pins, bin_id, len)
+                        .ok_or(Error::BadArg)?;
+                    FastBin::Pinned(slice)
+                }
+                HDR_SUB_BIN => {
+                    let sub = tail.get(..4).ok_or(Error::BadArg)?;
+                    let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+                    if bit_len_rem != 0 {
+                        return Err(Error::BadArg);
+                    }
+                    let orig = sub[1];
+                    let byte_off = sub[2].0 as usize;
+                    let byte_len = sub[3].0 as usize;
+                    if bit_off_rem == 0 {
+                        let orig_tail = heap.object_tail(orig, TAG_BOXED).ok_or(Error::BadArg)?;
+                        let orig_hdr = orig_tail.first().ok_or(Error::BadArg)?.0;
+                        match orig_hdr & HDR_SUBTAG_MASK {
+                            HDR_REFC_BIN => {
+                                let total = RawWord::header_payload(orig_hdr);
+                                let end = byte_off.checked_add(byte_len).ok_or(Error::BadArg)?;
+                                if end > total {
+                                    return Err(Error::BadArg);
+                                }
+                                let bin_id = orig_tail.get(1).ok_or(Error::BadArg)?.0 as u32;
+                                let _ = orig_tail;
+                                let _ = tail;
+                                let full =
+                                    direct_pin_refc_arc(heap.bins, &self.pins, bin_id, total)
+                                        .ok_or(Error::BadArg)?;
+                                FastBin::Pinned(full.get(byte_off..end).ok_or(Error::BadArg)?)
+                            }
+                            HDR_HEAP_BIN => {
+                                let total = RawWord::header_payload(orig_hdr);
+                                let end = byte_off.checked_add(byte_len).ok_or(Error::BadArg)?;
+                                if end > total {
+                                    return Err(Error::BadArg);
+                                }
+                                let data_words = total.div_ceil(8);
+                                let words =
+                                    orig_tail.get(1..1 + data_words).ok_or(Error::BadArg)?;
+                                let unpacked = direct_unpack_heap_bin(words, byte_off, byte_len)
+                                    .ok_or(Error::BadArg)?;
+                                FastBin::Pinned(self.pins.pin_vec(unpacked))
+                            }
+                            _ => return Err(Error::BadArg),
+                        }
+                    } else {
+                        FastBin::NeedBitShift
+                    }
+                }
+                _ => return Err(Error::BadArg),
+            }
+        };
+        match fast {
+            FastBin::Pinned(slice) => Ok((slice, raw)),
+            FastBin::NeedBitShift => {
+                let (bytes, out_raw): (Vec<u8>, RawWord) = self.with_bridge(|benv| {
+                    let b = NifBinary::from_term(benv.brand_raw(raw)).map_err(map_bridge_err)?;
+                    Ok::<_, Error>((b.as_slice().to_vec(), b.to_term(benv).raw()))
+                })?;
+                Ok((self.pins.pin_vec(bytes), out_raw))
+            }
+        }
+    }
+
+    fn pin_iolist(&self, raw: RawWord) -> Result<(&[u8], RawWord), Error> {
+        let bin_raw: RawWord = self.with_bridge(|benv| {
+            let b = NifBinary::from_iolist(benv.brand_raw(raw)).map_err(map_bridge_err)?;
+            Ok::<_, Error>(b.to_term(benv).raw())
+        })?;
+        self.pin_binary(bin_raw)
+    }
+
+    fn make_subbinary(
+        &self,
+        bin_raw: RawWord,
+        offset: usize,
+        length: usize,
+    ) -> Result<(&[u8], RawWord), Error> {
+        let (parent_bytes, _) = self.pin_binary(bin_raw)?;
+        let end = offset.checked_add(length).ok_or(Error::BadArg)?;
+        if end > parent_bytes.len() {
+            return Err(Error::BadArg);
+        }
+        let bit_off = offset.checked_mul(8).ok_or(Error::BadArg)?;
+        let bit_len = length.checked_mul(8).ok_or(Error::BadArg)?;
+        let sub_raw = {
+            let mut st = self.state.borrow_mut();
+            sub_bitstring_slice_raw(&mut st.call_ctx.ctx.heap, bin_raw, bit_off, bit_len)
+                .map_err(|_| Error::BadArg)?
+        };
+        Ok((&parent_bytes[offset..end], sub_raw))
+    }
+
+    fn bitstring_meta(&self, raw: RawWord) -> Result<(usize, usize, bool), Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.bitstring_meta(raw))
+    }
+
+    fn bitstring_bit_at(&self, raw: RawWord, rel_bit: usize) -> Option<u8> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.bitstring_bit_at(raw, rel_bit))
+    }
+
+    fn bitstring_read_u64(&self, raw: RawWord, rel_bit: usize, count: usize) -> Option<u64> {
+        self.with_bridge(|benv| {
+            BridgeHolder { bridge: benv }.bitstring_read_u64(raw, rel_bit, count)
+        })
+    }
+
+    fn release_owned_binary(&self, owned: OwnedNifBinary) -> (&[u8], RawWord) {
+        let bin_raw = self.with_bridge(|benv| owned.release(benv).raw());
+        self.pin_binary(bin_raw)
+            .expect("released OwnedNifBinary is a valid binary")
+    }
+
+    fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord {
+        if bytes.len() <= ON_HEAP_BIN_LIMIT {
+            return alloc_binary_raw(&mut self.state.borrow_mut().call_ctx.ctx.heap, bytes);
+        }
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.alloc_bytes_raw(bytes))
+    }
+
+    fn alloc_resource_bytes_raw(&self, bytes: &[u8], resource: ColdRef) -> RawWord {
+        let shared = Arc::new(TrackedBinBox::with_resource(bytes, resource));
+        self.with_bridge(|benv| benv.shared_binary(shared).raw())
+    }
+
+    fn encode_i64_slow(&self, v: i64) -> RawWord {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.encode_i64_slow(v))
+    }
+
+    fn decode_i64_slow(&self, raw: RawWord) -> Result<i64, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.decode_i64_slow(raw))
+    }
+
+    fn encode_u64_slow(&self, v: u64) -> RawWord {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.encode_u64_slow(v))
+    }
+
+    fn decode_u64_slow(&self, raw: RawWord) -> Result<u64, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.decode_u64_slow(raw))
+    }
+
+    fn encode_i128(&self, v: i128) -> RawWord {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.encode_i128(v))
+    }
+
+    fn decode_i128(&self, raw: RawWord) -> Result<i128, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.decode_i128(raw))
+    }
+
+    fn encode_u128(&self, v: u128) -> RawWord {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.encode_u128(v))
+    }
+
+    fn decode_u128(&self, raw: RawWord) -> Result<u128, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.decode_u128(raw))
+    }
+
+    fn encode_f64(&self, v: f64) -> RawWord {
+        self.state.borrow_mut().call_ctx.ctx.heap.alloc_float(v)
+    }
+
+    fn decode_f64(&self, raw: RawWord) -> Result<f64, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.decode_f64(raw))
+    }
+
+    fn hash_phash2(&self, raw: RawWord) -> Result<u32, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.hash_phash2(raw))
+    }
+
+    fn hash_internal(&self, raw: RawWord, salt: u32) -> u32 {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.hash_internal(raw, salt))
+    }
+
+    fn to_etf_bytes(
+        &self,
+        raw: RawWord,
+        nodes: &NodeIdentityTable,
+        vm_id: &VmIdentity,
+    ) -> Result<Vec<u8>, Error> {
+        let st = self.state.borrow();
+        let heap = &st.call_ctx.ctx.heap;
+        if heap.overflow.is_none() {
+            let spaces = [&heap.young[..heap.young_top], heap.old, heap.lit, &[]];
+            let read = TurnRead::new(spaces, heap.bins);
+            return encode_etf_v131(
+                &read,
+                raw,
+                st.call_ctx.atoms,
+                nodes,
+                vm_id,
+                EtfEncodeOpts::default(),
+            )
+            .map_err(|_| Error::BadArg);
+        }
+        let slab = DetachedTermSlab::from_heap(heap, raw).map_err(|_| Error::BadArg)?;
+        slab.with_turn_read(&[], |read, root| {
+            encode_etf_v131(
+                read,
+                root.raw(),
+                st.call_ctx.atoms,
+                nodes,
+                vm_id,
+                EtfEncodeOpts::default(),
+            )
+        })
+        .map_err(|_| Error::BadArg)
+    }
+
+    #[cfg(feature = "big_integer")]
+    fn decode_bigint_le(&self, raw: RawWord) -> Result<(bool, Vec<u8>), Error> {
+        let st = self.state.borrow();
+        let tail = st
+            .call_ctx
+            .ctx
+            .heap
+            .object_tail(raw, TAG_BOXED)
+            .ok_or(Error::BadArg)?;
+        let hdr = tail.first().ok_or(Error::BadArg)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+            return Err(Error::BadArg);
+        }
+        let limb_count = RawWord::header_payload(hdr);
+        if limb_count == 0 {
+            return Err(Error::BadArg);
+        }
+        let limbs = tail.get(1..1 + limb_count).ok_or(Error::BadArg)?;
+        if limbs.last().is_none_or(|w| w.0 == 0) {
+            return Err(Error::BadArg);
+        }
+        let is_negative = RawWord::big_int_is_negative(hdr);
+        let mut bytes = Vec::with_capacity(limb_count * 8);
+        for limb in limbs {
+            bytes.extend_from_slice(&limb.0.to_le_bytes());
+        }
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        Ok((is_negative, bytes))
+    }
+
+    fn detach_to_slab(
+        &self,
+        raw: RawWord,
+        _atoms: &Arc<AtomTable>,
+    ) -> Result<DetachedTermSlab, Error> {
+        let st = self.state.borrow();
+        DetachedTermSlab::from_heap(&st.call_ctx.ctx.heap, raw).map_err(|_| Error::BadArg)
+    }
+
+    fn import_slab(&self, slab: &DetachedTermSlab) -> Result<RawWord, Error> {
+        let mut st = self.state.borrow_mut();
+        slab.copy_into_heap(&mut st.call_ctx.ctx.heap)
+            .map_err(|_| Error::RaiseAtom("system_limit"))
+    }
+
+    fn encode_cold_resource(&self, arc: &ColdResourceArc<runtime::CoreErasedResource>) -> RawWord {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.encode_cold_resource(arc))
+    }
+
+    fn decode_cold_resource(
+        &self,
+        raw: RawWord,
+    ) -> Result<ColdResourceArc<runtime::CoreErasedResource>, Error> {
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.decode_cold_resource(raw))
     }
 }
 
@@ -1190,24 +2008,12 @@ impl<'a> Term<'a> {
     ///
     /// Panics if ETF serialization or buffer allocation fails.
     pub fn to_binary(self) -> OwnedBinary {
-        let slab = self
+        let (nodes, vm_id) = self.env.etf_identity();
+        let bytes = self
             .env
             .0
             .bridge
-            .detach_to_slab(self.raw, self.env.0.atoms)
-            .expect("Term::to_binary detach succeeded");
-        let (nodes, vm_id) = self.env.etf_identity();
-        let bytes = slab
-            .with_turn_read(&[], |read, root| {
-                encode_etf_v131(
-                    read,
-                    root.raw(),
-                    self.env.0.atoms,
-                    &nodes,
-                    &vm_id,
-                    EtfEncodeOpts::default(),
-                )
-            })
+            .to_etf_bytes(self.raw, &nodes, &vm_id)
             .expect("Term::to_binary ETF v131 encode succeeded");
         OwnedBinary::from_slice(&bytes).expect("OwnedBinary within MAX_NIF_BINARY_BYTES")
     }
@@ -1286,26 +2092,11 @@ impl<'a> Term<'a> {
     pub fn list_prepend(self, head: impl Encoder) -> Self {
         let env = self.env;
         let h_raw = head.encode(env).raw;
-        if self.raw.is_nil() {
-            return Self {
-                env,
-                raw: env.0.bridge.encode_list_raw(&[h_raw]),
-            };
+        let t_raw = self.in_env(env).raw;
+        Self {
+            env,
+            raw: env.0.bridge.cons_raw(h_raw, t_raw),
         }
-        let tup_raw = env.0.bridge.tuple2_raw(h_raw, self.raw);
-        let mut slab = env
-            .0
-            .bridge
-            .detach_to_slab(tup_raw, env.0.atoms)
-            .expect("list_prepend detach succeeded");
-        let base = slab.root.ptr_index();
-        slab.root = RawWord::direct(TAG_CONS, dreamvm_core_word::SPACE_DETACHED, base + 1);
-        let raw = env
-            .0
-            .bridge
-            .import_slab(&slab)
-            .expect("list_prepend import succeeded");
-        Self { env, raw }
     }
 
     /// Convert `self` into a [`ListIterator`].
@@ -3539,42 +4330,13 @@ impl<'a> Decoder<'a> for num_bigint::BigInt {
         if let Ok(u) = u128::decode(term) {
             return Ok(num_bigint::BigInt::from(u));
         }
-        let slab = term
-            .env
-            .0
-            .bridge
-            .detach_to_slab(term.raw, term.env.0.atoms)?;
-        let (nodes, vm_id) = term.env.etf_identity();
-        let etf = slab
-            .with_turn_read(&[], |read, root| {
-                encode_etf_v131(
-                    read,
-                    root.raw(),
-                    term.env.0.atoms,
-                    &nodes,
-                    &vm_id,
-                    EtfEncodeOpts::default(),
-                )
-            })
-            .map_err(|_| Error::BadArg)?;
-        let (negative, digits) = match etf.as_slice() {
-            [131, ETF_SMALL_BIG, len, sign, digits @ ..] if digits.len() == usize::from(*len) => {
-                (*sign, digits)
-            }
-            [131, ETF_LARGE_BIG, l0, l1, l2, l3, sign, digits @ ..]
-                if u32::try_from(digits.len()).ok()
-                    == Some(u32::from_be_bytes([*l0, *l1, *l2, *l3])) =>
-            {
-                (*sign, digits)
-            }
-            _ => return Err(Error::BadArg),
-        };
-        let sign = if negative == 0 {
-            num_bigint::Sign::Plus
-        } else {
+        let (is_negative, digits) = term.env.0.bridge.decode_bigint_le(term.raw)?;
+        let sign = if is_negative {
             num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
         };
-        Ok(num_bigint::BigInt::from_bytes_le(sign, digits))
+        Ok(num_bigint::BigInt::from_bytes_le(sign, &digits))
     }
 }
 

@@ -6092,6 +6092,7 @@ pub(crate) struct HostBeamSubsystems {
     socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
     port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
+    _dirty_bif_guard: dreamvm_nif::typed_bif::DirtyBifWakerGuard,
     atoms: Arc<AtomTable>,
     resources: SharedColdResourceTable,
     owners: Arc<CoreResourceOwnerRegistry>,
@@ -7055,12 +7056,25 @@ impl CoreVm {
                     .settings()
                     .set_printable_range(dreamvm_resources::vm_settings::PrintableRange::Unicode);
             }
+            let dirty_bif_waker_key =
+                core::ptr::from_ref::<SharedColdResourceTable>(shared_resources.as_ref()) as usize;
+            let dir_typed_dirty = Arc::clone(&dir);
+            let dirty_bif_guard = dreamvm_nif::typed_bif::register_dirty_bif_waker(
+                dirty_bif_waker_key,
+                Arc::clone(&atoms),
+                Arc::clone(&shared_resources),
+                Arc::new(move |pid| {
+                    dir_typed_dirty
+                        .send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
+                }),
+            );
             let subsystems = Arc::new(HostBeamSubsystems {
                 ets_registry,
                 file_registry,
                 socket_registry,
                 port_host,
                 rustler_lease: lease.clone(),
+                _dirty_bif_guard: dirty_bif_guard,
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
                 owners: Arc::clone(&owners),

@@ -12,6 +12,7 @@ extern crate self as dreamvm_nif;
 
 pub mod core_codec;
 pub mod imports;
+pub mod typed_bif;
 pub mod types;
 
 pub use core_codec::*;
