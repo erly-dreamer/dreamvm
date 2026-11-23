@@ -19,7 +19,7 @@ use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
 
 #[bif(module = "Elixir.Example.Native", arity = 1)]
 pub fn identity<'call>(
-    _ctx: &mut BifCtx<'_, 'call>,
+    _ctx: &mut BifCtx<'call>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let [val] = args else {
@@ -32,8 +32,12 @@ pub fn identity<'call>(
 `module` accepts a string literal or constant path and defaults to
 `crate::__BIF_MODULE`. `bif_module!("erlang");` binds that module constant for
 a group or crate. `name` defaults to the Rust function name. `arity = N`
-declares the BEAM arity. `cost` accepts an integer literal or constant path and
-defaults to `1` reduction.
+declares the BEAM arity. Static `cost = ...` attributes are rejected: live
+execution calibrates `(base_cost, per_kb_cost)` automatically per registered
+slot on `RealDriver`, while callbacks whose output or internal work exceeds
+shallow input headers can add explicit deterministic reductions via
+`BifCtx::charge_bytes`, `BifCtx::charge_items`, or `BifCtx::charge_work` (or
+`CompatNativeCall::charge_extra_reductions`).
 
 `capability = "..."` gates registration behind a VM construction-time
 capability string. `visibility = "private_nif"` marks the entry private so it
@@ -99,6 +103,6 @@ Run unit and compile-fail (`trybuild`) suites with:
 mise exec -- cargo nextest run -p dreamvm-bif-macro
 ```
 
-The `tests/ui/` fixtures verify stateless and process-aware `BifCtx` and
-`CoreBifEnv` expansions, `bif_module!` scoping, and rejection of invalid
-signatures or attributes.
+The `tests/compile_pass/` and `tests/compile_fail/` fixtures verify stateless
+and process-aware `BifCtx` and `CoreBifEnv` expansions, `bif_module!` scoping,
+and rejection of invalid signatures or unsupported attributes (such as `cost`).

@@ -25,10 +25,11 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   and runtime introspection leaves), `erts_internal`, `code` (chunk/module
   inspection via `erly-beam-format` and `dreamvm-core-code`), `os` (`getenv`,
   `putenv`, `unsetenv`, `getpid`, `type`, `version`, `system_time`, `timestamp`,
-  `cmd`), `re`, `zlib`, `atomics`, and `prim_buffer`. `counters` is OTP's own
+  `cmd`), `re`, `zlib`, `atomics` (direct `CoreBifEnv` + 4-way TLS-cached
+  `AtomicsSlot` dispatch), and `prim_buffer`. `counters` is OTP's own
   `counters.erl` over `atomics` and the `erts_internal:counters_*` BIFs of its
   `write_concurrency` backend (`erl_bif_counters.c`), plus direct zero-lock
-  `counters:{add,sub,get,put}` fast paths (declining to `counters.beam` on
+  `counters:{add,sub,get,put}` and `erts_internal:counters_info/1` fast paths (declining to `counters.beam` on
   invalid arguments for exact `erl_erts_errors` `error_info`): signed 64-bit
   cells that wrap across scheduler-scaled (`1..=64`, power-of-two) `128 B`-aligned
   (`#[repr(C, align(128))]`) per-thread stripes with thread-local atom and
@@ -69,9 +70,10 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `set_raw_tty_active`, `set_break_active`, `cook_stdout_nl`) over safe
   `rustix::termios` calls so `dreamvm-cli` exit paths (`erlang:halt`, break menu,
   signals, panics) always restore a raw interactive TTY to cooked mode.
-- **`src/decode_packet.rs`**: pure two-phase OTP `packet_parser.c` decoder
-  (`parse_packet`) covering `raw`, `1`, `2`, `4`, `line`, `asn1`, `sunrm`, `cdr`,
-  `fcgi`, `tpkt`, `ssl_tls`, `http`, `http_bin`, `httph`, and `httph_bin`.
+- **`src/decode_packet.rs`**: thin `RegionOwner` / `CompatNativeCall` term
+  adapter over `erly-packet`'s sans-I/O packet parser covering `raw`, `1`, `2`,
+  `4`, `line`, `asn1`, `sunrm`, `cdr`, `fcgi`, `tpkt`, `ssl_tls`, `http`,
+  `http_bin`, `httph`, and `httph_bin`.
 - **`src/checksum.rs`**: pure `Md5Context`, `crc32_bytes`, `crc32_combine`,
   `adler32_update`, and `adler32_combine` kernels.
 - **`src/os_info.rs` and `src/time_calendar.rs`**: host `os_version_triple()`
@@ -136,8 +138,8 @@ all non-zlib modules. `Cargo.toml` sets `unsafe_code = "deny"` and opens
   metadata.
 - `dreamvm-resources`: the build-provenance and resource-type registries behind
   `dreamvm:build_info/0` and `dreamvm:resource_info/0,1`.
-- `erly-beam-format` and `erly-symbols`: `.beam` chunk inspection and canonical
-  atoms.
+- `erly-beam-format`, `erly-packet`, and `erly-symbols`: `.beam` chunk
+  inspection, sans-I/O packet framing, and canonical atoms.
 - `adler`, `crc32fast`, `chrono`, `fancy-regex`, `flate2`, `libz-sys`, `libc`,
   `rustix`, `inventory`, and optional `pcre2` (`c-pcre2`).
 

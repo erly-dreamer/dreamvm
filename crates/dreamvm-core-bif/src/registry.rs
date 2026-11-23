@@ -959,21 +959,33 @@ impl AdaptiveBifSlot {
         w_bytes: u64,
         elapsed_ns: u64,
     ) -> (u16, u16, bool, Option<FairnessWarningNotice>) {
+        let cur_stage = self.warmup_stage.load(Ordering::Relaxed);
         let prev_ewma = self.ewma_cpu_ns.load(Ordering::Relaxed);
         let new_ewma = if prev_ewma == 0 {
             elapsed_ns
         } else {
             ((prev_ewma.saturating_mul(3)).saturating_add(elapsed_ns)) >> 2
         };
-        self.ewma_cpu_ns.store(new_ewma, Ordering::Relaxed);
-        let prev_max = self.max_cpu_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
-        let max_ns = prev_max.max(elapsed_ns);
+        if prev_ewma == 0
+            || cur_stage < WARMUP_STAGE_WARMED
+            || new_ewma.abs_diff(prev_ewma) > (prev_ewma >> 3)
+        {
+            self.ewma_cpu_ns.store(new_ewma, Ordering::Relaxed);
+        }
+        let prev_max = self.max_cpu_ns.load(Ordering::Relaxed);
+        let max_ns = if elapsed_ns > prev_max {
+            self.max_cpu_ns
+                .fetch_max(elapsed_ns, Ordering::Relaxed)
+                .max(elapsed_ns)
+        } else {
+            prev_max
+        };
 
         let raw_reds = elapsed_ns / TARGET_NS_PER_RED;
         let packed = self.packed_cost.load(Ordering::Relaxed);
         let (old_base, old_kb) = Self::unpack_cost(packed);
 
-        let (new_base, new_kb) = if w_bytes < 512 {
+        let (new_base, new_kb, sample_exceeds_deadband) = if w_bytes < 512 {
             let sample_base = raw_reds.clamp(1, MAX_ADAPTIVE_BIF_REDS as u64) as u16;
             let updated_base = if u32::from(sample_base) > u32::from(old_base) * 4 {
                 let prev_jump = self.pending_base_jump.load(Ordering::Relaxed);
@@ -990,9 +1002,15 @@ impl AdaptiveBifSlot {
                 }
                 Self::ewma_step(old_base, sample_base, 1)
             };
-            (updated_base, old_kb)
+            (
+                updated_base,
+                old_kb,
+                sample_base.abs_diff(old_base) > (old_base >> 3),
+            )
         } else {
-            let sample_kb = ((raw_reds.saturating_sub(u64::from(old_base))).saturating_mul(1024)
+            let sample_kb = ((raw_reds.saturating_sub(u64::from(old_base)))
+                .saturating_mul(1024)
+                .saturating_add(w_bytes >> 1)
                 / w_bytes)
                 .min(MAX_ADAPTIVE_BIF_REDS as u64) as u16;
             let jump_gate = u32::from(old_kb.max(1)) * 4;
@@ -1011,10 +1029,13 @@ impl AdaptiveBifSlot {
                 }
                 Self::ewma_step(old_kb, sample_kb, 0)
             };
-            (old_base, updated_kb)
+            (
+                old_base,
+                updated_kb,
+                sample_kb.abs_diff(old_kb) > (old_kb >> 3),
+            )
         };
 
-        let cur_stage = self.warmup_stage.load(Ordering::Relaxed);
         let next_stage = if cur_stage < WARMUP_STAGE_WARMED {
             let ns = cur_stage + 1;
             let _ = self.warmup_stage.compare_exchange(
@@ -1029,13 +1050,8 @@ impl AdaptiveBifSlot {
         };
 
         let new_packed = Self::pack_cost(new_base, new_kb);
-        if new_packed != packed {
-            let exceeds_deadband = cur_stage < WARMUP_STAGE_WARMED
-                || new_base.abs_diff(old_base) > (old_base >> 3)
-                || new_kb.abs_diff(old_kb) > (old_kb >> 3);
-            if exceeds_deadband {
-                self.packed_cost.store(new_packed, Ordering::Relaxed);
-            }
+        if new_packed != packed && (cur_stage < WARMUP_STAGE_WARMED || sample_exceeds_deadband) {
+            self.packed_cost.store(new_packed, Ordering::Relaxed);
         }
 
         let counted_overrun = elapsed_ns >= 1_000_000;
@@ -1546,6 +1562,10 @@ impl CoreBifRegistry {
                 if prev == 0 {
                     s.ewma_cpu_ns.store(turn_elapsed_ns, Ordering::Relaxed);
                     turn_elapsed_ns
+                } else if count_overrun {
+                    let next = (prev.saturating_mul(3).saturating_add(turn_elapsed_ns)) >> 2;
+                    s.ewma_cpu_ns.store(next, Ordering::Relaxed);
+                    next
                 } else {
                     prev
                 }
@@ -4123,4 +4143,255 @@ fn cbif_ets_all<'call>(
         list = env.ctx.heap.alloc_cons(item, list);
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
+}
+
+#[cfg(test)]
+mod adaptive_cost_tests {
+    use super::*;
+    use crate::RegionOwnerBifExt;
+    use crate::compat_v1_shim::{
+        CompatBifArgs, CompatNativeCall, CompatOutcome, CompatV1BifKind, dispatch_v1_as_core_bif,
+    };
+    use dreamvm_core_heap::RegionOwner;
+    use std::cell::Cell;
+
+    fn compat_charge_19<'call>(
+        call: &mut CompatNativeCall<'call>,
+        _args: CompatBifArgs<'call>,
+    ) -> CompatOutcome<'call> {
+        call.charge_extra_reductions(19);
+        CompatOutcome::ok(BifVal::small(19))
+    }
+
+    thread_local! {
+        static TEST_CLOCK_NS: Cell<u64> = const { Cell::new(0) };
+        static TEST_STEP_NS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn synthetic_clock_ns() -> u64 {
+        TEST_CLOCK_NS.with(|clk| {
+            let cur = clk.get();
+            let step = TEST_STEP_NS.with(Cell::get);
+            clk.set(cur.saturating_add(step));
+            cur
+        })
+    }
+
+    fn cbif_test_extra_reds<'call>(
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        let extra = args.first().and_then(|v| v.as_small()).unwrap_or(0).max(0) as u32;
+        env.ctx.charge_work(extra);
+        BifRet::ok(BifVal::small(i64::from(env.ctx.extra_reds)))
+    }
+
+    #[test]
+    fn adaptive_slot_cache_line_layout_and_overflow_safe_formula() {
+        assert_eq!(core::mem::size_of::<AdaptiveBifSlot>(), 64);
+        assert_eq!(core::mem::align_of::<AdaptiveBifSlot>(), 64);
+        assert_eq!(compute_adaptive_reds(1, 0, 0), 1);
+        assert_eq!(compute_adaptive_reds(1, 0, u64::MAX), 1);
+        assert_eq!(compute_adaptive_reds(10, 4, 1024), 14);
+        assert_eq!(
+            compute_adaptive_reds(10, 4, 4 * 1024 * 1024),
+            MAX_ADAPTIVE_BIF_REDS
+        );
+        assert_eq!(
+            compute_adaptive_reds(4000, 4000, u64::MAX),
+            MAX_ADAPTIVE_BIF_REDS
+        );
+    }
+
+    #[test]
+    fn cold_start_warmup_and_steady_state_write_deadband() {
+        let slot = AdaptiveBifSlot::new(1, false, 0);
+        // 30 us = 200 raw reductions (< 512 B updates base_cost).
+        for expected_stage in 1..=WARMUP_STAGE_WARMED {
+            let _ = slot.record_sample(0, 64, 30_000);
+            assert_eq!(slot.warmup_stage.load(Ordering::Relaxed), expected_stage);
+        }
+        let warmed_stats = slot.snapshot(0, ("test", "warm", 1));
+        assert_eq!(warmed_stats.warmup_stage, WARMUP_STAGE_WARMED);
+        assert!(
+            (150..=200).contains(&warmed_stats.base_cost),
+            "expected converged base_cost near 200, got {}",
+            warmed_stats.base_cost
+        );
+        assert_eq!(warmed_stats.per_kb_cost, 0);
+
+        // Stabilize within the 12.5% write deadband of 200 (`[178..=200]`).
+        for _ in 0..8 {
+            let _ = slot.record_sample(0, 64, 30_000);
+        }
+        let steady_packed = slot.packed_cost.load(Ordering::Relaxed);
+        let (steady_base, _) = AdaptiveBifSlot::unpack_cost(steady_packed);
+        assert!(
+            (178..=200).contains(&steady_base),
+            "expected steady_base within 12.5% deadband of 200, got {steady_base}"
+        );
+
+        // < 12.5% jitter around `steady_base` must NOT write `packed_cost` once `warmup_stage == 8`.
+        let jitter_reds = u64::from(steady_base) + u64::from(steady_base >> 4);
+        let _ = slot.record_sample(0, 64, jitter_reds * TARGET_NS_PER_RED);
+        assert_eq!(
+            slot.packed_cost.load(Ordering::Relaxed),
+            steady_packed,
+            "steady-state < 12.5% jitter must leave packed_cost untouched"
+        );
+
+        // A sustained +30% shift (`260` vs `<= 200`, outside 12.5% deadband) MUST advance `packed_cost`.
+        let _ = slot.record_sample(0, 64, 260 * TARGET_NS_PER_RED);
+        let (shifted_base, _) =
+            AdaptiveBifSlot::unpack_cost(slot.packed_cost.load(Ordering::Relaxed));
+        assert!(
+            shifted_base > steady_base,
+            "shift > 12.5% must advance packed_cost ({steady_base} -> {shifted_base})"
+        );
+    }
+
+    #[test]
+    fn bimodal_unclamped_per_kb_slope_and_two_sample_spike_rejection() {
+        let slot = AdaptiveBifSlot::new(2, false, 0);
+        // Reject a single one-off > 4x spike (2 -> 1000), then decay cleanly if next sample is 2.
+        let (base_after_one_spike, _, _, _) = slot.record_sample(0, 32, 1000 * TARGET_NS_PER_RED);
+        assert_eq!(base_after_one_spike, 2);
+        let (base_after_normal, _, _, _) = slot.record_sample(0, 32, 2 * TARGET_NS_PER_RED);
+        assert_eq!(base_after_normal, 2);
+
+        // Confirm a sustained > 4x jump on two consecutive samples, then decay smoothly back to 1.
+        let _ = slot.record_sample(0, 32, 800 * TARGET_NS_PER_RED);
+        let (confirmed_base, _, _, _) = slot.record_sample(0, 32, 800 * TARGET_NS_PER_RED);
+        assert!(
+            confirmed_base >= 200,
+            "2nd spike sample must confirm jump: {confirmed_base}"
+        );
+        for _ in 0..24 {
+            let _ = slot.record_sample(0, 32, TARGET_NS_PER_RED);
+        }
+        let (decayed_base, _) = slot.snapshot_costs_for_test();
+        assert_eq!(decayed_base, 1, "EWMA must decay back down to floor 1");
+
+        // Unclamped >= 512 B slope fit: 4 MiB taking 16,000 raw reductions (2.4 ms) -> 4 reds/KiB!
+        let w_4mib = 4 * 1024 * 1024;
+        let elapsed_16k_reds = 16_000 * TARGET_NS_PER_RED;
+        for _ in 0..12 {
+            let _ = slot.record_sample(0, w_4mib, elapsed_16k_reds);
+        }
+        let (base_final, kb_final) = slot.snapshot_costs_for_test();
+        assert_eq!(base_final, 1);
+        assert_eq!(
+            kb_final, 4,
+            "unclamped raw_reds must fit per_kb_cost = 4 on 4 MiB"
+        );
+        assert_eq!(
+            compute_adaptive_reds(base_final, kb_final, 256 * 1024),
+            1 + 1024
+        );
+        assert_eq!(
+            compute_adaptive_reds(base_final, kb_final, w_4mib),
+            MAX_ADAPTIVE_BIF_REDS
+        );
+    }
+
+    #[test]
+    fn shallow_byte_weight_and_direct_bif_ctx_charges_and_sim_determinism() {
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+        let atoms = AtomTable::new();
+        let ets = EtsRegistry::new();
+
+        let reg = CoreBifRegistration {
+            module: "dreamvm_adaptive_unit",
+            function: "charge_probe",
+            arity: 1,
+            base_cost: 1,
+            capability: None,
+            is_public: true,
+            wants_process: false,
+            func: cbif_test_extra_reds,
+            native_impl: "dreamvm-core-bif::test",
+            origin: "unit",
+        };
+        let slot = CoreBifRegistry::upsert_dev_bif(&reg, "dreamvm_adaptive_unit", 1)
+            .expect("register test dev bif");
+
+        let _ = owner.with_bif_ctx(|ctx| {
+            ctx.charge_bytes(1024); // +4
+            ctx.charge_items(96); // +3
+            ctx.charge_work(5); // +5
+            assert_eq!(ctx.extra_reds, 12);
+
+            let bin_h = alloc_binary_raw(&mut ctx.heap, &[7u8; 32]);
+            let bin_refc = alloc_binary_raw(&mut ctx.heap, &[9u8; 2048]);
+            let sub_bin =
+                dreamvm_core_heap::binary::sub_binary_slice_raw(&mut ctx.heap, bin_refc, 10, 500)
+                    .unwrap();
+            let tup =
+                ctx.heap
+                    .alloc_tuple(&[RawWord::small(1), RawWord::small(2), RawWord::small(3)]);
+            let fmap = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[
+                    (RawWord::small(1), RawWord::small(10)),
+                    (RawWord::small(2), RawWord::small(20)),
+                ],
+            )
+            .unwrap();
+            let mut hamt =
+                dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+            for i in 0..40 {
+                hamt =
+                    map_put_raw(&mut ctx.heap, hamt, RawWord::small(i), RawWord::small(i)).unwrap();
+            }
+            let cons = ctx.heap.alloc_cons(RawWord::small(1), RawWord::nil());
+
+            let b = |w: RawWord| BifVal::from_raw_unchecked_call(w);
+            assert_eq!(
+                shallow_args_byte_weight(&ctx.heap, &[BifVal::small(42), b(cons)]),
+                0
+            );
+            assert_eq!(shallow_args_byte_weight(&ctx.heap, &[b(bin_h)]), 32);
+            assert_eq!(shallow_args_byte_weight(&ctx.heap, &[b(bin_refc)]), 2048);
+            assert_eq!(shallow_args_byte_weight(&ctx.heap, &[b(sub_bin)]), 500);
+            assert_eq!(shallow_args_byte_weight(&ctx.heap, &[b(tup)]), 3 * 16);
+            assert_eq!(shallow_args_byte_weight(&ctx.heap, &[b(fmap)]), 2 * 16);
+            assert_eq!(shallow_args_byte_weight(&ctx.heap, &[b(hamt)]), 40 * 16);
+
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            let _ = dispatch_v1_as_core_bif(
+                &mut env,
+                &[],
+                CompatV1BifKind::Stateless(compat_charge_19),
+                None,
+            );
+            assert_eq!(env.ctx.extra_reds, 12 + 19);
+
+            // Calibrate `slot` on RealDriver synthetic clock (`45 us = 300 reds`).
+            TEST_CLOCK_NS.with(|c| c.set(1_000));
+            TEST_STEP_NS.with(|s| s.set(45_000));
+            for tick in 0..16u32 {
+                let _ = CoreBifRegistry::call_adaptive(
+                    slot,
+                    &mut env,
+                    &[BifVal::small(7)],
+                    Some((tick * 256, synthetic_clock_ns)),
+                );
+            }
+            let stats = CoreBifRegistry::adaptive_stats(slot).expect("stats present");
+            assert!(stats.base_cost > 100);
+
+            // SimDriver (`real_sample = None`) MUST still charge exact `1 + extra_reds` (1 + 7 = 8)!
+            let (_ret, sim_reds, overrun, warn) =
+                CoreBifRegistry::call_adaptive(slot, &mut env, &[BifVal::small(7)], None);
+            assert_eq!(sim_reds, 8);
+            assert!(!overrun);
+            assert!(warn.is_none());
+        });
+    }
+
+    impl AdaptiveBifSlot {
+        fn snapshot_costs_for_test(&self) -> (u16, u16) {
+            Self::unpack_cost(self.packed_cost.load(Ordering::Relaxed))
+        }
+    }
 }

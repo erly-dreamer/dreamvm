@@ -66,11 +66,26 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   allocation and charge `encoded_bytes >> 8` reductions. Larger terms suspend
   the live encoder workstack as a `CoreYieldingBif` continuation and resume in
   bounded chunks across turns.
-- **Uniform BIF call reductions.** Every function call and BIF/NIF call costs
-  one reduction uniformly (including `put/2`, `erase/1`, tail-called BIFs, and
-  indirect calls through `apply` or funs), with zero `CANONICAL_BIFS` runtime
-  billing lookups. Process dictionary entries stay off-heap and `call_memory`
-  reports DREAM's actual heap word delta.
+- **Adaptive BIF reduction calibration, `SimDriver` determinism, and `SliceOverrun` protection.**
+  Ordinary function calls, guard BIFs (`0` in guard context), and inline SSA BIFs
+  keep their fixed reduction contracts, while synchronous `CoreBifRegistry` BIFs
+  and NIFs run two-tier hardware calibration on `RealDriver`: exponential
+  cold-start sampling (`warmup_stage` `0..=8`) followed by scheduler-local
+  non-atomic `1-in-4096` maintenance ticks (`WorkerScratch::bif_sample_tick` and
+  `SchedulerShard::bif_sample_tick`) measured with `rustix::time::clock_gettime(ThreadCPUTime)`
+  on Unix (monotonic `Instant` off Unix), plus explicit `BifCtx::extra_reds`
+  charges. `SimDriver` and virtual-clock `SimCluster` never read host clocks or
+  calibrated slot atomics, charging deterministic `1 + extra_reds` per call.
+  On `RealDriver`, turns exceeding `2 ms` (`SLICE_OVERRUN_THRESHOLD_NS`) force
+  immediate cooperative yield (`actor.hot.reds = 0`), reset `warmup_stage = 0`
+  when unbilled reductions remained, append `FlightKind::SliceOverrun` to
+  `FlightRing`, deliver armed `erlang:system_monitor` `{long_schedule, Ms}`
+  notifications, and emit hysteresis-gated `tracing::warn!(target: "dreamvm::fairness", ...)`
+  guidance when a warm native function routinely exceeds `1 ms`. Under real-clock
+  `SimCluster::run_with_fuel_and_quota` (`SandboxedIsolate`), each turn deducts
+  `max(spent_reds, turn_elapsed_ns / TARGET_NS_PER_RED)` from `remaining_fuel`.
+  Process dictionary entries stay off-heap and `call_memory` reports DREAM's
+  actual heap word delta.
 - **Raw stacktraces (`beam_ops::build_raw_trace_tuple`, `build_stacktrace`).**
   A raise keeps `{CATCH_VAL, Class, Frames}`, where `Frames` stores the frame
   count followed by the exact `frames.len()` packed `(mod_id << 32 | pc)`

@@ -108,6 +108,15 @@ the right shape for stateful BIFs; the macro does not need to absorb
 it. Task #74 (`dreamvm-bif-pg macro migration`) closed by this
 amendment.
 
+**Pre-0.1 adaptive reduction amendment:** Static `#[bif(cost = ...)]`
+attributes and `dreamvm-bif-macro`'s compile-time cost DSL were retired in
+favor of single-authority runtime adaptive reduction calibration in
+`dreamvm-core-bif` / `dreamvm-core-exec` (`RealDriver` two-tier CPU-time
+sampling over shallow `O(1)` argument byte-weights, `SimDriver` deterministic
+`1 + extra_reds`, and direct `BifCtx::{charge_bytes, charge_items, charge_work}`
+helpers). `#[bif]` now rejects `cost = ...` at compile time and emits
+`CoreBifRegistration` entries with `base_cost: 1` as the initial cold seed.
+
 ## What this does not say
 
 - The macro does not own BIF semantics. It owns the **wiring**.

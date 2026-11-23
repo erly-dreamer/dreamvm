@@ -26,8 +26,10 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 
 TLS runs as OTP's `ssl.beam` bytecode over this crate's sockets and
 [`dreamvm-bif-crypto`](dreamvm-bif-crypto.md). Erlang distribution wire framing
-lives in `dreamvm-distribution`. VM composition roots install a per-VM
-`CoreSocketRegistry` into `CoreBifEnv`, give it a process liveness query
+lives in `dreamvm-distribution`. VM composition roots attach a per-VM
+`CoreSocketRegistry` onto `BifCtx::socket_subsystem`
+(`CoreBifEnv::socket_subsystem`, resolved per VM without process-global custom
+registry locks), give it a process liveness query
 (`set_process_liveness`, so control passed to a dead process closes the socket
 as in OTP) and a sendfile source lookup (`set_sendfile_source_lookup`, for
 `socket:sendfile` over both host descriptors and immutable bundled archive

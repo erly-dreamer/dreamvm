@@ -100,6 +100,32 @@ call semantics, code reload, tracing, reductions, and required polls remain.
 The [statepoint contract](native/native-statepoint-kernel.md) governs these
 exits for both AOT and JIT.
 
+### Adaptive synchronous BIF reduction accounting and slice overruns
+
+Synchronous `CoreBifRegistry` leaves calibrate `(base_cost, per_kb_cost)`
+online on `RealDriver` rather than carrying hand-authored static `cost = ...`
+macro expressions:
+
+- **Cache-line-clean two-tier sampling.** Each registered slot stores packed
+  `(base_cost: u16, per_kb_cost: u16)` and `warmup_stage: u8` (`0..=8`) on an
+  isolated `64 B` cache line. Exponential fast-start (`1..=256`) calibrates
+  cold BIFs in at most eight writes; thereafter scheduler-private `bif_sample_tick`
+  samples `1-in-4096` calls using `ThreadCPUTime` on Unix (monotonic `Instant`
+  off Unix) and updates `packed_cost` only when EWMA shifts by `> 12.5%`.
+- **Shallow `O(1)` byte-weight and explicit work charges.** Argument headers
+  supply an `O(1)` byte-weight `W` without deep heap traversal, partitioned at
+  `512 B` with unclamped `raw_reds = elapsed_ns / 150` slope fitting and
+  2-sample `> 4x` jump confirmation. Output-amplifying or internal-loop leaves
+  accumulate deterministic `extra_reds` directly on stack/register `BifCtx`
+  (`charge_bytes`, `charge_items`, `charge_work`) with no TLS round-trip.
+- **Deterministic simulation and `SliceOverrun` bounds.** `SimDriver` never
+  reads host clocks or calibrated atomics, charging `1 + extra_reds` per call.
+  On `RealDriver`, turns exceeding `2 ms` force an immediate yield
+  (`reds = 0`), reset `warmup_stage` when unbilled budget remained, record
+  `FlightKind::SliceOverrun`, deliver armed `long_schedule` system-monitor
+  events, and clamp `SandboxedIsolate` fuel to
+  `max(spent_reds, turn_elapsed_ns / 150)`.
+
 ## Mailbox and Rust execution
 
 There is one arrival order and one unread-message accounting authority across

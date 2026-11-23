@@ -11,8 +11,10 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 [Unsafe code](#unsafe-code)).
 
 Application code calls Erlang's `file`, `prim_file`, and `io` modules; VM
-composition roots install a per-VM `CoreFileRegistry` (into `CoreBifEnv`) and
-retain static BIF registrations via `dreamvm_bif_file::core_bif_link_anchor()`.
+composition roots attach a per-VM `CoreFileRegistry` onto `BifCtx::file_subsystem`
+(`CoreBifEnv::file_subsystem`, resolved with zero process-global custom registry
+locks) and retain static BIF registrations via
+`dreamvm_bif_file::core_bif_link_anchor()`.
 
 ## Architecture and ownership boundaries
 

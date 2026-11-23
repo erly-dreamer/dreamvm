@@ -13,29 +13,35 @@ out it yields so others can run. DREAM uses the same mechanism.
 
 This is why fairness is a property of the system rather than of individual
 processes: nobody has to remember to yield, because the budget runs out on its
-own. The exception is native code, which the scheduler cannot measure by itself
-— so you declare it.
-
-A `#[bif]` is charged 1 reduction by default. When the work scales with an
-argument, say so:
+own. For synchronous Rust functions registered with `#[bif]`, DREAM calibrates
+reduction costs automatically on live schedulers from observed thread CPU time
+and shallow input byte size — no static `cost = ...` annotation is required:
 
 ```rust
 use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
 
-#[bif(module = "my_lists", arity = 1, cost = "len(arg1) / 16 + 1")]
-fn process_list<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
-    // ... walk the list in args[0] ...
+#[bif(module = "my_codec", arity = 1)]
+fn transform<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    // Optional: when output or internal work grows faster than input size
+    // (for example, decompressing a small header into a large payload),
+    // report the extra work explicitly:
+    ctx.charge_bytes(4096);
     BifRet::ok(args[0])
 }
 ```
 
-An explicit cost is authoritative. Declaring one for a function that does
-proportional work is what keeps it from starving the scheduler; leaving it off
-for a genuinely constant function is correct.
+In deterministic simulation (`dreamvm test --sim`), host clocks are never read;
+each synchronous `#[bif]` call charges `1` reduction plus any explicit
+`ctx.charge_bytes`, `ctx.charge_items`, or `ctx.charge_work` calls so schedules
+stay bit-for-bit reproducible across machines.
 
-Declared cost is not preemption — it is the body cooperating. Work that
-cannot be bounded at all should leave the scheduler instead: `#[bif]` has no
-dirty-scheduler option, so move it to an async or thread process. See
+Reduction accounting keeps loops cooperative *between* calls, not inside a
+single blocking Rust call. When a turn overruns `2 ms`, the scheduler forces an
+immediate yield on return, records a slice-overrun event, and emits a fairness
+warning when a warm native function routinely exceeds `1 ms`. Work that cannot
+stay sub-millisecond should leave the normal scheduler thread: move it to an
+async or thread process (or mark a Rustler NIF with
+`#[rustler::nif(schedule = "DirtyCpu")]` or `"DirtyIo"`). See
 [Environment and suspension](env-and-suspend.md).
 
 ## Process home tradeoffs
@@ -65,8 +71,8 @@ is to everything else, as tail latency.
 
 If work must block, or takes longer than roughly a millisecond:
 
-1. Move it to a thread process, or
-2. break it into bounded chunks with declared reduction costs between them.
+1. Move it to a thread or async process (or a `DirtyCpu` / `DirtyIo` NIF), or
+2. break it into bounded chunks so the scheduler can interleave other processes between steps.
 
 ## Message shape
 

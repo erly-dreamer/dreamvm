@@ -20,21 +20,31 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   `BifRet<'call>` is an 8-byte `#[repr(transparent)]` value returned in `rax`
   with zero `sret` spills, packing compact `BifErr` error codes (`BadArg`,
   `BadArity`, `BadMap`, `BadKey`, `SystemLimit`) alongside `ERR_SENTINEL_TAG`
-  (`0x7D`). `BifCtx<'call>` exposes `split_young_for_write` and core fast-path
-  primitives (`bif_hd`, `bif_tl`, `bif_ok_tuple`, `bif_update_map_exact`,
-  `bif_sub_binary_slice`, `bif_bs_get_u32_be`, `bif_ws_mask_xor4`). A BIF's
-  heap carries the version of its literal snapshot (`HeapMut::lit_version`), so a
+  (`0x7D`). `BifCtx<'call>` exposes `split_young_for_write`, direct register/stack
+  `extra_reds: u32` accounting (`charge_bytes`, `charge_items`, `charge_work`),
+  per-VM opaque `file_subsystem` and `socket_subsystem` handles, and core
+  fast-path primitives (`bif_hd`, `bif_tl`, `bif_ok_tuple`,
+  `bif_update_map_exact`, `bif_sub_binary_slice`, `bif_bs_get_u32_be`,
+  `bif_ws_mask_xor4`). A BIF's heap carries the version of its literal snapshot (`HeapMut::lit_version`), so a
   lookup that hands out a newer literal asks the owner to adopt a newer snapshot.
   `RegionOwnerBifExt::with_bif_ctx_below` opens the context with its heap cut
   off above a process's stack and redzone, so a result that does not fit there
   spills, as OTP's `HAlloc` sends it to a heap fragment.
-- **Static BIF dispatch registries and `BifIC` targets (`registry`, `stdlib_ext`).**
+- **Static BIF dispatch registries, `BifIC` targets, and adaptive reduction slots (`registry`, `stdlib_ext`).**
   `CoreBifRegistry`, `ExtStdlibBifRegistry`, `BifDeclaration`, and
   `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed dispatch for `erlang`,
   `lists`, `maps`, `binary`, `ets`, `persistent_term` (`persistent_term_bifs`),
   and `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT
   `BifIC` sites, alongside the Rustler scheduler-context TLS marker
-  (`scheduler_thread`). The `persistent_term` BIFs retire a replaced or erased
+  (`scheduler_thread`). Each registered slot across static, inventory,
+  dev-reload, and external tables owns a `64 B`-aligned `AdaptiveBifSlot`
+  tracking `(base_cost, per_kb_cost)` over shallow `O(1)` argument byte-weights
+  (`shallow_args_byte_weight`, `compute_adaptive_reds`), exponential cold-start
+  `warmup_stage` (`0..=8`), `12.5%` steady-state write deadbands, 2-sample
+  `> 4x` jump confirmation, bidirectional EWMA decay, `overrun_count`, and
+  hysteresis-gated `FairnessWarningNotice` latches, exposed read-only via
+  `AdaptiveBifStats`, `CoreBifRegistry::adaptive_stats`, and
+  `CoreBifRegistry::all_adaptive_stats`. The `persistent_term` BIFs retire a replaced or erased
   binding's literal block through `CorePersistentTermTable`; the scheduler sends
   the literal-area collector its notice after the BIF's turn.
 - **Native sends in signal order (`turn_signals`).** A NIF's send from the

@@ -173,7 +173,8 @@ heap, and one causal message/monitor/link/alias contract.
   lookup without monolithic power-of-two reallocation spikes) and supports
   `get_disjoint_mut` for zero-slab same-scheduler sends. Each scheduler owns a
   `2 MiB` power-of-two `FlightRing` (`65,536` `32`-byte `FlightEvent`s written
-  with zero atomic RMW instructions) alongside `IncidentRegistry`
+  with zero atomic RMW instructions, including `FlightKind::SliceOverrun` for
+  turns exceeding the `2 ms` cooperative slice threshold) alongside `IncidentRegistry`
   (`IncidentId(u64)`), 4-bucket `ActorWaitProfile` accounting, bounded
   `ShadowRing` (`16` head + `48` tail frames with self- and mutual-loop
   collapse in `ColdSuspendedState`, `0 B` when disarmed), `RecentlyCrashedSet`
