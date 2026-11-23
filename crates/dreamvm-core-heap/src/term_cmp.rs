@@ -12,16 +12,6 @@ use dreamvm_core_word::{
 use crate::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
 use crate::region::TurnRead;
 
-#[inline]
-fn ensure_default_local_node(atoms: Option<&AtomTable>) {
-    if let Some(tbl) = atoms
-        && let Some(nodes) = tbl.node_table()
-        && nodes.local().is_none()
-    {
-        nodes.set_local("nonode@nohost", 0);
-    }
-}
-
 /// Exact `i64 <-> f64` numeric comparison without precision loss above `2^53`.
 #[inline]
 pub fn cmp_i64_f64(i: i64, f: f64) -> Ordering {
@@ -51,9 +41,6 @@ pub fn term_cmp_erlang<'a, 'turn>(
     if ((a.0 | b.0) & TAG_MASK) == 0 {
         return (a.0 as i64).cmp(&(b.0 as i64));
     }
-    if a.0 != b.0 {
-        ensure_default_local_node(atoms);
-    }
     beam_cmp_with_atom_table(*read, atoms, a, b, false)
 }
 
@@ -67,9 +54,6 @@ pub fn map_key_cmp<'a, 'turn>(
 ) -> Ordering {
     if ((a.0 | b.0) & TAG_MASK) == 0 {
         return (a.0 as i64).cmp(&(b.0 as i64));
-    }
-    if a.0 != b.0 {
-        ensure_default_local_node(atoms);
     }
     beam_cmp_with_atom_table(*read, atoms, a, b, true)
 }

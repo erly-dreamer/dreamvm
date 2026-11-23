@@ -100,8 +100,8 @@ pub const EXPORT_IC_RX_FAST_TAG: u64 = 0b01;
 pub const EXPORT_IC_RX_SYSV_TAG: u64 = 0b10;
 
 #[inline]
-pub fn tagged_export_rx_for_pc(m: &CodeModule, entry_pc: u32) -> u64 {
-    let fast = m.fast_rx_entry_for_pc(entry_pc);
+pub fn tagged_export_rx_for_pc(m: &CodeModule, entry_pc: u32, expected_arity: u8) -> u64 {
+    let fast = m.fast_rx_entry_for_pc(entry_pc, expected_arity);
     if fast != 0 {
         return (fast & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_FAST_TAG;
     }
@@ -1134,7 +1134,7 @@ pub extern "C" fn rt_call_ext(
                 let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                 if let Some(hit) = ic.probe(mod_ep) {
                     if let Some(m) = cs.get_by_id(hit.0) {
-                        let rx = tagged_export_rx_for_pc(m, hit.1);
+                        let rx = tagged_export_rx_for_pc(m, hit.1, ext.arity);
                         if rx != 0
                             && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) != rx
                         {
@@ -1165,7 +1165,7 @@ pub extern "C" fn rt_call_ext(
                 {
                     let rx_ptr = cs
                         .get_by_id(target_id)
-                        .map(|m| tagged_export_rx_for_pc(m, entry_pc))
+                        .map(|m| tagged_export_rx_for_pc(m, entry_pc, ext.arity))
                         .unwrap_or(0);
                     ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
                     Some((target_id, entry_pc))
@@ -2256,7 +2256,15 @@ pub extern "C" fn rt_exec_complex(
 
     match step {
         Ok(next_pc) => {
-            if ctx.active_mod_id != entry_mod_id || ctx.call_depth < ctx.native_floor_depth {
+            if (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                || ctx
+                    .rust_env
+                    .code_server
+                    .is_some_and(|cs| cs.has_every_process_breakpoints())
+            {
+                actor.pc = next_pc as u32;
+                ctx.set_exit_outcome(TurnOutcome::YIELD)
+            } else if ctx.active_mod_id != entry_mod_id || ctx.call_depth < ctx.native_floor_depth {
                 actor.pc = next_pc as u32;
                 ctx.set_exit(RAW_KIND_MODULE_SWITCH, next_pc as u64)
             } else if next_pc == pc + 1 {

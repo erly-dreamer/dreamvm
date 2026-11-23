@@ -1075,17 +1075,24 @@ pub(crate) fn cmp_identity_nodes(
     if a == b {
         return Ordering::Equal;
     }
-    let named = |node: IdentityNode| {
-        nodes.and_then(|table| match node {
-            IdentityNode::Local => table.local(),
-            IdentityNode::Remote(slot) => table.resolve(slot),
-        })
-    };
-    if let (Some((name_a, creation_a)), Some((name_b, creation_b))) = (named(a), named(b)) {
-        return name_a
-            .as_bytes()
-            .cmp(name_b.as_bytes())
-            .then(creation_a.cmp(&creation_b));
+    if let Some(table) = nodes {
+        let resolve = |node: IdentityNode| -> Option<(std::borrow::Cow<'static, str>, u32)> {
+            match node {
+                IdentityNode::Local => match table.local() {
+                    Some((name, cr)) => Some((std::borrow::Cow::Owned(name), cr)),
+                    None => Some((std::borrow::Cow::Borrowed("nonode@nohost"), 0)),
+                },
+                IdentityNode::Remote(slot) => table
+                    .resolve(slot)
+                    .map(|(name, cr)| (std::borrow::Cow::Owned(name), cr)),
+            }
+        };
+        if let (Some((name_a, creation_a)), Some((name_b, creation_b))) = (resolve(a), resolve(b)) {
+            return name_a
+                .as_bytes()
+                .cmp(name_b.as_bytes())
+                .then(creation_a.cmp(&creation_b));
+        }
     }
     match (a, b) {
         (IdentityNode::Local, _) => Ordering::Less,

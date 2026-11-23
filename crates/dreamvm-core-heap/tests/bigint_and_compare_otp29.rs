@@ -1560,11 +1560,25 @@ fn cross_node_pid_serial_number_node_creation_order_matches_live_otp29() {
                         Ordering::Less
                     );
                     assert_eq!(
+                        dreamvm_core_heap::compare::beam_cmp_with_atom_table(
+                            *read,
+                            Some(&atoms),
+                            *pa,
+                            *pb,
+                            false
+                        ),
+                        Ordering::Less
+                    );
+                    assert_eq!(
                         term_cmp_erlang(read, Some(&atoms), *pb, *pa),
                         Ordering::Greater
                     );
                 }
             }
+            assert!(
+                nodes.local().is_none(),
+                "comparing terms must not mutate NodeIdentityTable::local"
+            );
         })
         .unwrap();
 }

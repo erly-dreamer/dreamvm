@@ -502,7 +502,14 @@ fn link_internal_relocs(
             unresolved += 1;
             continue;
         };
-        let site = rel.func_base + (rel.offset as usize);
+        let Some(site) = rel.func_base.checked_add(rel.offset as usize) else {
+            unresolved += 1;
+            continue;
+        };
+        let Some(site_end) = site.checked_add(4) else {
+            unresolved += 1;
+            continue;
+        };
         match rel.kind {
             Reloc::X86CallPCRel4 | Reloc::X86PCRel4 | Reloc::X86CallPLTRel4 => {
                 let disp = (target_off as i64) - (site as i64) + rel.addend;
@@ -510,7 +517,7 @@ fn link_internal_relocs(
                     unresolved += 1;
                     continue;
                 };
-                let Some(dst) = code.get_mut(site..site + 4) else {
+                let Some(dst) = code.get_mut(site..site_end) else {
                     unresolved += 1;
                     continue;
                 };
@@ -523,7 +530,7 @@ fn link_internal_relocs(
                     unresolved += 1;
                     continue;
                 }
-                let Some(dst) = code.get_mut(site..site + 4) else {
+                let Some(dst) = code.get_mut(site..site_end) else {
                     unresolved += 1;
                     continue;
                 };
@@ -3003,6 +3010,7 @@ impl<'m> LowerState<'m> {
         );
         if !preserves_x_types {
             self.known_x = [KnownRegType::Unknown; TRACKED_X_REGS];
+            self.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
         }
         self.emit_sync_to_actor(bx, None);
 
@@ -3023,6 +3031,49 @@ impl<'m> LowerState<'m> {
         let ret_rax = bx.inst_results(call)[0];
         self.emit_reload_from_actor(bx);
         ret_rax
+    }
+
+    /// Dispatches an already-synced local `target_pc`: jumps to `dispatch_blk` when inside
+    /// `[range_start, range_end)`, or exits directly with `RAW_KIND_MODULE_SWITCH` without
+    /// re-running `emit_sync_to_actor` (preserving `actor.x[pinned_x_count..6]` such as
+    /// exception `X2`/`X3` across per-function units).
+    fn emit_dispatch_synced_local_pc(
+        &self,
+        bx: &mut FunctionBuilder<'_>,
+        target_pc32: Value,
+        target_pc64: Value,
+    ) {
+        if self.range_start == 0 && self.range_end == self.module.insns.len() {
+            bx.def_var(self.var_disp_pc, target_pc32);
+            bx.ins().jump(self.dispatch_blk, &[]);
+        } else {
+            let ge_lo = bx.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                target_pc32,
+                self.range_start as i64,
+            );
+            let lt_hi =
+                bx.ins()
+                    .icmp_imm(IntCC::UnsignedLessThan, target_pc32, self.range_end as i64);
+            let in_range = bx.ins().band(ge_lo, lt_hi);
+            let in_blk = bx.create_block();
+            let out_blk = bx.create_block();
+            bx.ins().brif(in_range, in_blk, &[], out_blk, &[]);
+
+            bx.switch_to_block(in_blk);
+            bx.def_var(self.var_disp_pc, target_pc32);
+            bx.ins().jump(self.dispatch_blk, &[]);
+
+            bx.switch_to_block(out_blk);
+            bx.ins().store(
+                MemFlags::trusted(),
+                target_pc32,
+                self.val_actor,
+                OFF_ACTOR_PC,
+            );
+            let k_sw = bx.ins().iconst(types::I64, RAW_KIND_MODULE_SWITCH as i64);
+            self.emit_turn_exit(bx, k_sw, target_pc64);
+        }
     }
 
     /// Checks `(ret_rax & 0xFF) == ERR_SENTINEL_TAG` (`0x7D`).
@@ -3069,8 +3120,7 @@ impl<'m> LowerState<'m> {
             bx.switch_to_block(jump_blk);
             let target_pc64 = bx.ins().ushr_imm(ret_rax, 32);
             let target_pc32 = bx.ins().ireduce(types::I32, target_pc64);
-            bx.def_var(self.var_disp_pc, target_pc32);
-            bx.ins().jump(self.dispatch_blk, &[]);
+            self.emit_dispatch_synced_local_pc(bx, target_pc32, target_pc64);
 
             bx.switch_to_block(exit_blk);
             let ek = bx.ins().load(
@@ -4622,8 +4672,7 @@ impl<'m> LowerState<'m> {
         } else {
             self.emit_restore_mod_views_from_id(bx, f_prev_mod32);
             self.emit_reload_from_actor(bx);
-            bx.def_var(self.var_disp_pc, j_pc32);
-            bx.ins().jump(self.dispatch_blk, &[]);
+            self.emit_dispatch_synced_local_pc(bx, j_pc32, j_pc64);
         }
 
         bx.switch_to_block(j_diff_blk);
@@ -4689,8 +4738,7 @@ impl<'m> LowerState<'m> {
             self.emit_restore_mod_views_from_id(bx, f_prev_mod32);
             self.emit_reload_from_actor(bx);
             let s_tpc32 = bx.ins().ireduce(types::I32, f_ep);
-            bx.def_var(self.var_disp_pc, s_tpc32);
-            bx.ins().jump(self.dispatch_blk, &[]);
+            self.emit_dispatch_synced_local_pc(bx, s_tpc32, f_ep);
 
             bx.switch_to_block(f_bub);
             self.emit_turn_exit(bx, f_ek, f_ep);
@@ -5051,8 +5099,7 @@ impl<'m> LowerState<'m> {
             );
             self.emit_reload_from_actor(bx);
             let target_pc32 = bx.ins().ireduce(types::I32, ret_payload);
-            bx.def_var(self.var_disp_pc, target_pc32);
-            bx.ins().jump(self.dispatch_blk, &[]);
+            self.emit_dispatch_synced_local_pc(bx, target_pc32, ret_payload);
 
             bx.switch_to_block(bubble_blk);
             self.emit_turn_exit(bx, ret_kind, ret_payload);
@@ -7376,6 +7423,14 @@ impl<'m> LowerState<'m> {
                     return true;
                 };
                 let guard_fail = (site.fail_pc != NO_FAIL_PC).then_some(site.fail_pc);
+                if let Some(fpc) = guard_fail {
+                    let mut fail_types = self.known_x;
+                    if site.live > 0 {
+                        let live = (site.live as usize).min(TRACKED_X_REGS);
+                        fail_types[live..].fill(KnownRegType::Unknown);
+                    }
+                    self.propagate_types_to(fpc, &fail_types);
+                }
                 let inline_kind = self
                     .module
                     .bif_inline_kinds
@@ -8340,6 +8395,10 @@ impl<'m> LowerState<'m> {
                 let lhs = bx.use_var(self.var_fr[((packed_ab >> 8) as usize) & (NUM_F_REGS - 1)]);
                 let rhs = bx.use_var(self.var_fr[(packed_ab as usize) & (NUM_F_REGS - 1)]);
                 let fail_pc = insn.imm_u32();
+                if fail_pc != NO_FAIL_PC {
+                    let fail_types = self.known_x;
+                    self.propagate_types_to(fail_pc, &fail_types);
+                }
 
                 let ok_blk = bx.create_block();
                 let err_blk = bx.create_block();
@@ -8372,7 +8431,7 @@ impl<'m> LowerState<'m> {
 
                 bx.switch_to_block(err_blk);
                 if fail_pc != NO_FAIL_PC {
-                    bx.ins().jump(self.target_block(fail_pc), &[]);
+                    self.emit_jump_with_backedge_check(bx, pc, fail_pc);
                 } else {
                     let packed = bx
                         .ins()

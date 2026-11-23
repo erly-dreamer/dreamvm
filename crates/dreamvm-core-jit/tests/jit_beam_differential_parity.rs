@@ -711,7 +711,7 @@ type_ssa_and_float_forwarding(N) when is_integer(N), N >= 1, N =< 1000 ->
     F0 = float(E2) * 1.25 + 0.5,
     Boxed = {F0, F0 + 2.0},
     {FA, FB} = Boxed,
-    F Sum = erlang:round((FA * FB) * 4.0),
+    FSum = erlang:round((FA * FB) * 4.0),
     Sz * 100000 + H * 1000 + T * 10 + FSum.
 
 inline_append_and_reverse_parity() ->
@@ -763,9 +763,6 @@ cross_node_pid_sort_tags() ->
         andalso (mk_new_pid('a@x', 5, 0, 2) < LocalPid(3, 1)),
     erlang:phash2({Sorted, LtCheck}, 1 bsl 26).
 "#;
-
-    // Fix typo in `FSum` variable name before writing source.
-    let suite_src = suite_src.replace("F Sum =", "FSum =");
 
     let callee_path = scratch_dir.join("r2_callee.erl");
     let suite_path = scratch_dir.join("r2_suite.erl");
@@ -934,6 +931,300 @@ cross_node_pid_sort_tags() ->
         "expected direct native call instructions in r2_suite disassembly:\n{}",
         compiled.disasm
     );
+
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+}
+
+/// Regression test for `KnownRegType` forward propagation across `BBifCall` (`hd/1`) and
+/// `BFmul` guard failure edges plus `known_y` invalidation across `OFF_H_EXEC_COMPLEX`.
+#[test]
+fn guard_bif_and_float_fail_edge_type_ssa_parity() {
+    let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let scratch_dir = std::env::temp_dir().join(format!(
+        "dreamvm_guard_fail_ssa_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+
+    let src = r#"-module(r2_guard_ssa).
+-export([run_all/0, compound_guard/2, float_guard/2, complex_y_clobber/1, id/1]).
+
+id(X) -> X.
+
+%% Clause 1 fails at `hd(Y)` (`BBifCall` guard fail edge) while `X` is an atom (`hello`),
+%% BEFORE `is_tuple(X), tuple_size(X) =:= 2` refines `X`; Clause 2 must NOT assume `X` is a tuple!
+compound_guard(X, Y) when hd(Y) =:= a, is_tuple(X), tuple_size(X) =:= 2, element(1, X) =:= b ->
+    1;
+compound_guard(X, _Y) when is_tuple(X) ->
+    2;
+compound_guard(_X, _Y) ->
+    3.
+
+%% Clause 1 fails at `F * 1.0e308` (`BFmul` non-finite overflow edge) while `X` is `hello`;
+%% Clause 2 must still test `is_tuple(X)` rather than inheriting `Tuple(2)`.
+float_guard(X, F) when is_float(F), F * 1.0e308 > 0.0, is_tuple(X), tuple_size(X) =:= 2, element(1, X) =:= b ->
+    10;
+float_guard(X, _F) when is_tuple(X) ->
+    20;
+float_guard(_X, _F) ->
+    30.
+
+%% `BPutTuple` of arity 8 routes through `OFF_H_EXEC_COMPLEX` writing a `Y` slot if needed;
+%% ensure `known_y` never retains a stale `SmallI61` across complex helper callouts.
+complex_y_clobber(N) when is_integer(N) ->
+    Y0 = N + 1,
+    BigTup = {?MODULE:id(a), Y0, 3, 4, 5, 6, 7, 8},
+    After = ?MODULE:id(BigTup),
+    case is_tuple(After) andalso tuple_size(After) =:= 8 andalso is_integer(Y0) of
+        true -> element(2, After) + Y0;
+        false -> -1
+    end.
+
+run_all() ->
+    C1 = compound_guard(?MODULE:id(hello), ?MODULE:id(not_a_list)),
+    C2 = compound_guard(?MODULE:id({b, 9}), ?MODULE:id(not_a_list)),
+    C3 = compound_guard(?MODULE:id({c, 9}), ?MODULE:id([a])),
+    C4 = compound_guard(?MODULE:id({b, 9}), ?MODULE:id([a])),
+    C5 = compound_guard(?MODULE:id({}), ?MODULE:id(not_a_list)),
+    F1 = float_guard(?MODULE:id(hello), ?MODULE:id(1.0e308)),
+    F2 = float_guard(?MODULE:id({b, 1}), ?MODULE:id(1.0e308)),
+    F3 = float_guard(?MODULE:id({b, 1}), ?MODULE:id(2.0)),
+    Y1 = complex_y_clobber(?MODULE:id(20)),
+    (((((C1 * 10 + C2) * 10 + C3) * 10 + C4) * 10 + C5) * 100 + F1) * 10000 + F2 * 100 + F3 + Y1.
+"#;
+
+    let erl_path = scratch_dir.join("r2_guard_ssa.erl");
+    std::fs::write(&erl_path, src).unwrap();
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    otp.require_canonical_beam()
+        .expect("canonical C BEAM required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let erl = otp.executable("erl").expect("erl executable");
+
+    let status = Command::new(erlc)
+        .args([
+            "-o",
+            scratch_dir.to_str().unwrap(),
+            erl_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "erlc must compile r2_guard_ssa cleanly");
+
+    let otp_out = Command::new(erl)
+        .args([
+            "-noshell",
+            "-pa",
+            scratch_dir.to_str().unwrap(),
+            "-eval",
+            "io:format(\"~w~n\", [r2_guard_ssa:run_all()]), halt(0).",
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        otp_out.status.success(),
+        "OTP 29 oracle failed: {otp_out:?}"
+    );
+    let expected: i64 = String::from_utf8(otp_out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut server = CodeServer::new();
+    let bytes = std::fs::read(scratch_dir.join("r2_guard_ssa.beam")).unwrap();
+    server.register_module(load_beam_module(&bytes, &atoms).unwrap());
+
+    let mut jit = JitEngine::new(false).unwrap();
+    let got = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_guard_ssa",
+        "run_all",
+        &[],
+        32,
+        64,
+    );
+    assert_eq!(got.as_small(), Some(expected));
+
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+}
+
+/// Regression test for per-function (`> 512`-insn) `BTry` unwind across 0-arity callees
+/// with `pinned_x_count <= 2`, verifying `X3` (`Class`) and `X2` (`Stacktrace`) are never
+/// clobbered to `[]` when transitioning out of range to the caller's catch handler.
+#[test]
+fn large_module_per_func_try_catch_preserves_class_and_stacktrace() {
+    let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let scratch_dir = std::env::temp_dir().join(format!(
+        "dreamvm_large_try_unwind_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+
+    // Generate > 512 instructions of table clauses so `uses_whole_module_jit()` is `false`
+    // and each 0-arity function compiles as its own per-function JIT unit!
+    let mut pad_clauses = String::new();
+    for i in 0..320 {
+        pad_clauses.push_str(&format!(
+            "big_table({i}) -> ({{tag_{i}, {i} * 3 + 1, [{i}, {i} + 1]}});\n"
+        ));
+    }
+    pad_clauses.push_str("big_table(_) -> none.\n");
+
+    let src = format!(
+        r#"-module(r2_large_try).
+-export([safe_all/0, safe_err/0, safe_throw/0, safe_exit/0, mid_err/0, risky_err/0, risky_throw/0, risky_exit/0, warm_noop/1, big_table/1]).
+
+warm_noop(0) -> ok;
+warm_noop(N) -> warm_noop(N - 1).
+
+risky_err() ->
+    erlang:error(boom).
+
+mid_err() ->
+    _ = ?MODULE:risky_err(),
+    ok.
+
+risky_throw() ->
+    erlang:throw(ball).
+
+risky_exit() ->
+    erlang:exit(bye).
+
+safe_err() ->
+    try ?MODULE:mid_err() of
+        _ -> {{unexpected, ok, false}}
+    catch
+        Class:Reason:Stk ->
+            {{Class, Reason, is_list(Stk) andalso Stk =/= []}}
+    end.
+
+safe_throw() ->
+    try ?MODULE:risky_throw() of
+        _ -> {{unexpected, ok, false}}
+    catch
+        Class:Reason:Stk ->
+            {{Class, Reason, is_list(Stk) andalso Stk =/= []}}
+    end.
+
+safe_exit() ->
+    try ?MODULE:risky_exit() of
+        _ -> {{unexpected, ok, false}}
+    catch
+        Class:Reason:Stk ->
+            {{Class, Reason, is_list(Stk) andalso Stk =/= []}}
+    end.
+
+safe_all() ->
+    case {{safe_err(), safe_throw(), safe_exit()}} of
+        {{{{error, boom, true}}, {{throw, ball, true}}, {{exit, bye, true}}}} -> 777;
+        Other -> erlang:error({{bad_unwind, Other}})
+    end.
+
+{pad_clauses}
+"#
+    );
+
+    let erl_path = scratch_dir.join("r2_large_try.erl");
+    std::fs::write(&erl_path, src).unwrap();
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    otp.require_canonical_beam()
+        .expect("canonical C BEAM required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let erl = otp.executable("erl").expect("erl executable");
+
+    let status = Command::new(erlc)
+        .args([
+            "-o",
+            scratch_dir.to_str().unwrap(),
+            erl_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "erlc must compile r2_large_try cleanly");
+
+    let otp_out = Command::new(erl)
+        .args([
+            "-noshell",
+            "-pa",
+            scratch_dir.to_str().unwrap(),
+            "-eval",
+            "io:format(\"~w~n\", [r2_large_try:safe_all()]), halt(0).",
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        otp_out.status.success(),
+        "OTP 29 oracle failed: {otp_out:?}"
+    );
+    let expected: i64 = String::from_utf8(otp_out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(expected, 777);
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut server = CodeServer::new();
+    let bytes = std::fs::read(scratch_dir.join("r2_large_try.beam")).unwrap();
+    let loaded = load_beam_module(&bytes, &atoms).unwrap();
+    assert!(
+        loaded.insns.len() > 512 && !loaded.uses_whole_module_jit(),
+        "r2_large_try must use per-function JIT (insns = {})",
+        loaded.insns.len()
+    );
+    assert!(
+        loaded.x_regs_needed >= 4,
+        "BTry/BTryCase module must reserve >= 4 X registers (got {})",
+        loaded.x_regs_needed
+    );
+    let func_count = loaded.functions.len();
+    server.register_module(loaded);
+    let mod_id = server.active_id_of(atoms.intern("r2_large_try")).unwrap();
+
+    let mut jit = JitEngine::new(false).unwrap();
+    // Explicitly compile every 0-arity helper and wrapper as its own per-function JIT artifact
+    // before executing `safe_all/0` so unwinds cross compiled per-function native boundaries!
+    for fi in 0..func_count {
+        let _ = jit.get_or_compile_function(&server, mod_id, fi);
+    }
+
+    let got = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_large_try",
+        "safe_all",
+        &[],
+        32,
+        64,
+    );
+    assert_eq!(got.as_small(), Some(expected));
 
     let _ = std::fs::remove_dir_all(&scratch_dir);
 }

@@ -26,15 +26,17 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   `ctx.call_frames_ptr` before the call), capping OS thread stack recursion at
   `MAX_NATIVE_CALL_DEPTH` (`64`) and unwinding back to `entry_fn`'s flat
   `CallFrame` loop above `64` frames so arbitrarily deep BEAM recursion stays
-  stack-bounded. The compiler pins `young_top`, `y_top`, `reds`, `X[0..5]`, and
-  XMM `FR[0..15]` in SSA registers (`X6..` are addressed directly in the
-  scheduler's `XRegFile`, whose live window a native cross-module call widens to
-  the callee's registers). It uses branchless `space_ptrs[(w & 0x18)]` direct
-  loads across `Young`, `Old`, and `Literal`, forward `KnownRegType` lattice
-  propagation across `X[0..15]` (with DAG meet at block headers, intra-block
-  `Y[0..7]` preservation across calls, and `.beam` `"Type"`-chunk
-  `InsnTypeHints` refinement) plus `x_unboxed_fr` XMM float forwarding to elide
-  redundant tag/header/arity guards and `HDR_FLOAT` heap reloads, intra-block
+  stack-bounded. The compiler pins `young_top`, `y_top`, `reds`, and
+  demand-driven per-unit `X[0..pinned_x_count]` (`1..=6`) plus XMM `FR[0..15]`
+  (materialized only when `uses_floats` holds; `X6..` are addressed directly in
+  the scheduler's `XRegFile`, whose live window a native cross-module call
+  widens to the callee's registers). It uses branchless `space_ptrs[(w & 0x18)]`
+  direct loads across `Young`, `Old`, and `Literal`, forward `KnownRegType`
+  lattice propagation across `X[0..15]` (with DAG meet at block headers,
+  intra-basic-block `Y[0..7]` preservation across calls, and `.beam`
+  `"Type"`-chunk `InsnTypeHints` refinement) plus `x_unboxed_fr` XMM float
+  forwarding to elide redundant tag/header/arity guards and `HDR_FLOAT` heap
+  reloads, intra-block
   verified heap slack (`block_verified_slack` from `BTestHeap`/`BAllocate`) to
   skip redundant `young_limit` checks on following `Young` bump allocations,
   scoped `BReturn` dispatch (inline compare chains for units with up to 4

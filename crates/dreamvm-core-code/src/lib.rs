@@ -2083,16 +2083,24 @@ impl CodeModule {
             .map_or(0, |slot| slot.rx_entry_ptr.load(Ordering::Acquire))
     }
 
-    /// Returns the published `CallConv::Tail` fast native RX entry pointer for `pc`,
-    /// or `0` if `pc` has no dedicated fast entry yet.
+    /// Returns the published `CallConv::Tail` fast native RX entry pointer for `pc`
+    /// when `pc` is the exact `entry_pc` of an `expected_arity`-argument BEAM function,
+    /// or `0` otherwise.
     #[inline]
-    pub fn fast_rx_entry_for_pc(&self, pc: u32) -> u64 {
-        let Some(idx) = self
-            .func_slot_index_for_pc(pc)
-            .or_else(|| self.func_slot_index_containing_pc(pc))
-        else {
+    pub fn fast_rx_entry_for_pc(&self, pc: u32, expected_arity: u8) -> u64 {
+        if self.functions.is_empty() {
+            return 0;
+        }
+        let Some(idx) = self.func_slot_index_for_pc(pc) else {
             return 0;
         };
+        if !self
+            .functions
+            .get(idx)
+            .is_some_and(|f| f.entry_pc == pc && f.arity == expected_arity)
+        {
+            return 0;
+        }
         self.func_fast_rx_ptrs
             .get(idx)
             .map_or(0, |slot| slot.load(Ordering::Acquire))

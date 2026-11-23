@@ -1544,6 +1544,12 @@ impl<'a> LowerCtx<'a> {
         }
         let mut need = self.x_regs_needed;
         args.iter().for_each(|arg| scan(arg, &mut need));
+        if matches!(
+            op,
+            "try" | "try_case" | "catch" | "catch_end" | "build_stacktrace" | "raw_raise"
+        ) {
+            need = need.max(4);
+        }
         let (arity_pos, extra) = match op {
             "call" | "call_only" | "call_last" | "call_ext" | "call_ext_only" | "call_ext_last" => {
                 (0, 0)
