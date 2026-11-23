@@ -176,8 +176,9 @@ pub fn register_dev_rustler_module_init(
     let mut reg = DEV_RUSTLER_REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    reg.resources
-        .retain(|r| !(r.module == module && r.native_impl == native_impl && r.dylib_gen != dylib_gen));
+    reg.resources.retain(|r| {
+        !(r.module == module && r.native_impl == native_impl && r.dylib_gen != dylib_gen)
+    });
     reg.modules.insert(
         module,
         DevRustlerModuleEntry {

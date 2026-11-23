@@ -494,6 +494,14 @@ impl CoreVm {
         &self.atoms
     }
 
+    /// Returns the attached Rustler runtime lease, if installed.
+    #[must_use]
+    pub fn rustler_lease(
+        &self,
+    ) -> Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>> {
+        self.rustler_lease.clone()
+    }
+
     /// Returns the latest [`CodeServer`] snapshot.
     #[must_use]
     pub fn code_server(&self) -> Arc<CodeServer> {

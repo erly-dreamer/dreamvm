@@ -2120,6 +2120,21 @@ impl CodeModule {
         self.func_jit_keepalives.get(idx)?.get()
     }
 
+    /// Resolves `pc` to `(file_bytes, line)` using the module's decoded `.beam` `"Line"` table.
+    #[must_use]
+    pub fn source_location(&self, pc: u32) -> Option<(&[u8], u32)> {
+        let idx = self.line_spans.partition_point(|s| s.pc <= pc);
+        let span = self.line_spans.get(idx.checked_sub(1)?)?;
+        if span.line == 0 {
+            return None;
+        }
+        let file = self
+            .line_files
+            .get(usize::from(span.file_idx))
+            .map_or(&[][..], |b| &b[..]);
+        Some((file, span.line))
+    }
+
     /// Lock-free warmup counter incremented on interpreter function entry:
     /// - Small modules (`<= 512` insns): increments `slot.state` (`0..7 -> 8`) for whole-module tier-up.
     /// - Larger modules (`> 512` insns): adds `JIT_FUNC_ENTRY_WEIGHT` (`8`) to `slot.hotness`
@@ -3931,6 +3946,32 @@ impl CodeServer {
         self.slots
             .get(&name_atom)
             .and_then(|s| s.old.as_ref().map(|&(id, _)| id))
+    }
+
+    /// Returns `(mod_atom, old_mod_id)` for every module currently holding an unpurged `old` generation.
+    #[must_use]
+    pub fn modules_with_old_code(&self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = self
+            .slots
+            .iter()
+            .filter_map(|(&mod_atom, slot)| {
+                slot.old.as_ref().map(|&(old_id, _)| (mod_atom, old_id))
+            })
+            .collect();
+        out.sort_unstable_by_key(|&(mod_atom, _)| mod_atom);
+        out
+    }
+
+    /// Returns `(curr_mod_id, old_mod_id)` if `name_atom` has a current or old loaded generation.
+    #[must_use]
+    pub fn module_versions_info(&self, name_atom: u32) -> Option<(Option<u32>, Option<u32>)> {
+        let slot = self.slots.get(&name_atom)?;
+        let curr = slot.curr.as_ref().map(|&(id, _)| id);
+        let old = slot.old.as_ref().map(|&(id, _)| id);
+        if curr.is_none() && old.is_none() {
+            return None;
+        }
+        Some((curr, old))
     }
 
     /// Makes each `redirect.module:function/arity` in `redirect.functions` resolve to

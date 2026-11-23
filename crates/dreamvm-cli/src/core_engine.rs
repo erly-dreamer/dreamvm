@@ -119,6 +119,9 @@ pub(crate) fn build_core_vm_configured(
     .map_err(|e| format!("failed to load the dreamvm_native support module: {e}"))?;
     vm.set_online_schedulers(online);
     vm.enable_real_time_clock();
+    if crate::dev_cmd::is_dev_mode_active() {
+        crate::dev_cmd::install_dev_hooks_on_core_vm(&vm);
+    }
     if mode == CoreEngineMode::Jit {
         let backend = CraneliftCoreJitBackend::new()
             .map_err(|e| format!("failed to initialize Cranelift JIT backend: {e}"))?;
@@ -269,6 +272,7 @@ pub(crate) fn install_core_vm_subsystems(
             atoms: Arc::clone(vm.atoms()),
             nodes,
             resources: vm.code_server().resources.clone(),
+            code_server_view: Some(vm.code_server_view()),
         },
         VmNativeChildren {
             types: &dreamvm::OS_MON_NATIVE_CHILD_TYPES,

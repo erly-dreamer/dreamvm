@@ -3,88 +3,52 @@
 //! Generational dev `cdylib` registry (`DevReloadRegistry`), layout-hash diffing, and
 //! `< 200 µs` reload outcomes (`ADR 0066`).
 
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+use std::time::Instant;
 
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
 use dreamvm_core_bif::CoreBifRegistration;
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
 use dreamvm_core_bif::registry::CoreBifRegistry;
-use dreamvm_core_heap::cold_resources::LayoutHasher;
-use dreamvm_nif::imports::BeamImportRegistration;
-use dreamvm_resources::register_dev_resource_layout;
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+use dreamvm_resources::record_dynamic_beam_import;
+pub use dreamvm_resources::{LoadedDevCrateInfo, ResourceReloadAction, ServiceReloadAction};
+use dreamvm_resources::{record_dev_crate_info, register_dev_resource_layout};
 
-use crate::abi::{
-    AbiStamp, DEV_HOST_VTABLE_VERSION, DevStaticStr, DreamDevHostVtable,
-};
-
-/// Action selected when a stateful `Service` (`TypedGenServer`) is reloaded across `dylib_gen` `N -> N + 1`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServiceReloadAction {
-    /// `layout_hash` is unchanged: running `Service` instances survive in place (`0` restarts).
-    KeepInPlace {
-        /// Registered service type name.
-        service_name: String,
-        /// Preserved compile-time layout hash.
-        layout_hash: u64,
-        /// New active `dylib_gen`.
-        new_gen: u32,
-    },
-    /// `layout_hash` changed, and the `Service` implements state serialization (`Encode + Decode`):
-    /// migrate state at the next quiescent turn boundary.
-    MigrateAtTurnBoundary {
-        /// Registered service type name.
-        service_name: String,
-        /// Previous `dylib_gen`.
-        old_gen: u32,
-        /// New `dylib_gen`.
-        new_gen: u32,
-        /// Old `layout_hash`.
-        old_hash: u64,
-        /// New `layout_hash`.
-        new_hash: u64,
-    },
-    /// `layout_hash` changed on a non-serializable `Service`: cleanly terminate and restart just
-    /// that supervised child (`supervisor:terminate_child` + `supervisor:restart_child`).
-    RestartSupervisedChild {
-        /// Registered service type name.
-        service_name: String,
-        /// Previous `dylib_gen`.
-        old_gen: u32,
-        /// New `dylib_gen`.
-        new_gen: u32,
-    },
-}
-
-/// Action recorded when a `#[resource]` or `#[rustler::resource_impl]` type is reloaded.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResourceReloadAction {
-    /// `layout_hash` matched: existing `ResourceArc<T>` / `CoreResource<T>` handles stay valid.
-    Preserved {
-        /// Resource label.
-        label: String,
-        /// Preserved `layout_hash`.
-        layout_hash: u64,
-        /// New `dylib_gen`.
-        new_gen: u32,
-    },
-    /// `layout_hash` changed: existing handles from `old_gen` are quarantined and will raise
-    /// `{stale_dev_resource, TypeName, OldGen, NewGen}` on access instead of casting UB.
-    QuarantinedStale {
-        /// Resource label.
-        label: String,
-        /// Previous `dylib_gen`.
-        old_gen: u32,
-        /// New `dylib_gen`.
-        new_gen: u32,
-        /// Previous `layout_hash`.
-        old_hash: u64,
-        /// New `layout_hash`.
-        new_hash: u64,
-    },
-}
+use crate::abi::AbiStamp;
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+use crate::abi::{DEV_HOST_VTABLE_VERSION, DevStaticStr, DreamDevHostVtable};
 
 /// Summary of one successfully loaded `dreamvm dev` `cdylib` generation.
 #[derive(Clone, Debug)]
@@ -109,21 +73,6 @@ pub struct DevCrateReloadReport {
     pub changed_liveviews: Vec<(String, u64)>,
     /// Wall-clock duration of registration + verification.
     pub swap_elapsed: Duration,
-}
-
-/// Snapshot of a loaded dev `cdylib` crate for `dreamvm:code_info/0,1`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadedDevCrateInfo {
-    /// Cargo package / crate name.
-    pub crate_name: String,
-    /// Current active `dylib_gen`.
-    pub current_gen: u32,
-    /// Total pinned generations retained under `RTLD_NODELETE`.
-    pub retained_generations: u32,
-    /// Cumulative bytes across all retained `.so`/`.dylib` generations for this crate.
-    pub total_pinned_bytes: u64,
-    /// Modules served by this crate's BIFs/NIFs.
-    pub modules: Vec<String>,
 }
 
 /// Failure during `DevReloadRegistry::load_crate_generation`.
@@ -152,6 +101,11 @@ impl fmt::Display for DevReloadError {
 
 impl std::error::Error for DevReloadError {}
 
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
 #[derive(Default)]
 struct StagedCollector {
     bifs: Vec<(&'static str, &'static CoreBifRegistration)>,
@@ -168,11 +122,35 @@ struct CrateHistory {
     modules: Vec<String>,
     resource_hashes: HashMap<String, (u64, u32)>,
     service_hashes: HashMap<String, (u64, u32)>,
+    #[cfg_attr(
+        not(all(
+            unix,
+            feature = "dev-reload",
+            any(debug_assertions, feature = "force-dev-reload")
+        )),
+        allow(dead_code)
+    )]
     liveview_fingerprints: HashMap<String, u64>,
 }
 
 struct RegistryInner {
+    #[cfg_attr(
+        not(all(
+            unix,
+            feature = "dev-reload",
+            any(debug_assertions, feature = "force-dev-reload")
+        )),
+        allow(dead_code)
+    )]
     generations_dir: PathBuf,
+    #[cfg_attr(
+        not(all(
+            unix,
+            feature = "dev-reload",
+            any(debug_assertions, feature = "force-dev-reload")
+        )),
+        allow(dead_code)
+    )]
     expected_stamp: AbiStamp,
     rustler_dispatch_fn: usize,
     rustler_register_module_fn: usize,
@@ -195,7 +173,10 @@ impl DevReloadRegistry {
 
     /// Creates a registry with a custom expected [`AbiStamp`] (used by mismatch unit tests).
     #[must_use]
-    pub fn with_expected_stamp(generations_dir: impl Into<PathBuf>, expected_stamp: AbiStamp) -> Self {
+    pub fn with_expected_stamp(
+        generations_dir: impl Into<PathBuf>,
+        expected_stamp: AbiStamp,
+    ) -> Self {
         Self {
             inner: Mutex::new(RegistryInner {
                 generations_dir: generations_dir.into(),
@@ -281,7 +262,7 @@ impl DevReloadRegistry {
         )))]
         {
             let _ = (crate_name, built_cdylib);
-            return Err(DevReloadError::DlopenDisabledInRelease);
+            Err(DevReloadError::DlopenDisabledInRelease)
         }
 
         #[cfg(all(
@@ -300,10 +281,7 @@ impl DevReloadRegistry {
                 rustler_reg_res_fn,
             ) = {
                 let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                let prev_gen = guard
-                    .crates
-                    .get(crate_name)
-                    .map_or(0, |h| h.current_gen);
+                let prev_gen = guard.crates.get(crate_name).map_or(0, |h| h.current_gen);
                 (
                     prev_gen + 1,
                     guard.generations_dir.clone(),
@@ -315,18 +293,20 @@ impl DevReloadRegistry {
             };
 
             std::fs::create_dir_all(&gen_dir).map_err(DevReloadError::Io)?;
-            let ext = built_cdylib
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or(if cfg!(target_os = "macos") { "dylib" } else { "so" });
+            let ext = built_cdylib.extension().and_then(|e| e.to_str()).unwrap_or(
+                if cfg!(target_os = "macos") {
+                    "dylib"
+                } else {
+                    "so"
+                },
+            );
             let sanitized: String = crate_name
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                 .collect();
             let pinned_path = gen_dir.join(format!("lib{sanitized}_gen{next_gen}.{ext}"));
             std::fs::copy(built_cdylib, &pinned_path).map_err(DevReloadError::Io)?;
-            let artifact_bytes = std::fs::metadata(&pinned_path)
-                .map_or(0, |m| m.len());
+            let artifact_bytes = std::fs::metadata(&pinned_path).map_or(0, |m| m.len());
 
             let token_anchor = next_gen as usize;
             let collector_key = core::ptr::from_ref(&token_anchor) as usize;
@@ -364,19 +344,17 @@ impl DevReloadRegistry {
             let mut touched_modules = Vec::new();
             for (pkg_name, reg) in &staged.bifs {
                 let _ = CoreBifRegistry::upsert_dev_bif(reg, pkg_name, next_gen);
-                updated_bifs.push((
-                    reg.module.to_owned(),
-                    reg.function.to_owned(),
-                    reg.arity,
-                ));
+                updated_bifs.push((reg.module.to_owned(), reg.function.to_owned(), reg.arity));
                 if !touched_modules.iter().any(|m| m == reg.module) {
                     touched_modules.push(reg.module.to_owned());
                 }
             }
 
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let history = guard.crates.entry(crate_name.to_owned()).or_insert_with(|| {
-                CrateHistory {
+            let history = guard
+                .crates
+                .entry(crate_name.to_owned())
+                .or_insert_with(|| CrateHistory {
                     current_gen: 0,
                     retained_generations: 0,
                     total_pinned_bytes: 0,
@@ -384,8 +362,7 @@ impl DevReloadRegistry {
                     resource_hashes: HashMap::new(),
                     service_hashes: HashMap::new(),
                     liveview_fingerprints: HashMap::new(),
-                }
-            });
+                });
             history.current_gen = next_gen;
             history.retained_generations += 1;
             history.total_pinned_bytes = history.total_pinned_bytes.saturating_add(artifact_bytes);
@@ -398,7 +375,9 @@ impl DevReloadRegistry {
             let mut resource_actions = Vec::new();
             for &(rust_ty, label, hash) in &staged.resources {
                 register_dev_resource_layout(rust_ty, label, hash, next_gen, None);
-                let action = match history.resource_hashes.insert(label.to_owned(), (hash, next_gen))
+                let action = match history
+                    .resource_hashes
+                    .insert(label.to_owned(), (hash, next_gen))
                 {
                     Some((old_hash, old_gen)) if old_hash != hash => {
                         ResourceReloadAction::QuarantinedStale {
@@ -420,31 +399,33 @@ impl DevReloadRegistry {
 
             let mut service_actions = Vec::new();
             for &(_rust_ty, svc_name, hash, can_migrate) in &staged.services {
-                let action =
-                    match history.service_hashes.insert(svc_name.to_owned(), (hash, next_gen)) {
-                        Some((old_hash, old_gen)) if old_hash != hash => {
-                            if can_migrate {
-                                ServiceReloadAction::MigrateAtTurnBoundary {
-                                    service_name: svc_name.to_owned(),
-                                    old_gen,
-                                    new_gen: next_gen,
-                                    old_hash,
-                                    new_hash: hash,
-                                }
-                            } else {
-                                ServiceReloadAction::RestartSupervisedChild {
-                                    service_name: svc_name.to_owned(),
-                                    old_gen,
-                                    new_gen: next_gen,
-                                }
+                let action = match history
+                    .service_hashes
+                    .insert(svc_name.to_owned(), (hash, next_gen))
+                {
+                    Some((old_hash, old_gen)) if old_hash != hash => {
+                        if can_migrate {
+                            ServiceReloadAction::MigrateAtTurnBoundary {
+                                service_name: svc_name.to_owned(),
+                                old_gen,
+                                new_gen: next_gen,
+                                old_hash,
+                                new_hash: hash,
+                            }
+                        } else {
+                            ServiceReloadAction::RestartSupervisedChild {
+                                service_name: svc_name.to_owned(),
+                                old_gen,
+                                new_gen: next_gen,
                             }
                         }
-                        _ => ServiceReloadAction::KeepInPlace {
-                            service_name: svc_name.to_owned(),
-                            layout_hash: hash,
-                            new_gen: next_gen,
-                        },
-                    };
+                    }
+                    _ => ServiceReloadAction::KeepInPlace {
+                        service_name: svc_name.to_owned(),
+                        layout_hash: hash,
+                        new_gen: next_gen,
+                    },
+                };
                 service_actions.push(action);
             }
 
@@ -457,21 +438,24 @@ impl DevReloadRegistry {
                     changed_liveviews.push((view_name.to_owned(), fp));
                 }
             }
+            let published_info = LoadedDevCrateInfo {
+                crate_name: crate_name.to_owned(),
+                current_gen: history.current_gen,
+                retained_generations: history.retained_generations,
+                total_pinned_bytes: history.total_pinned_bytes,
+                modules: history.modules.clone(),
+            };
+            record_dev_crate_info(published_info);
 
             let mut beam_imports = Vec::new();
             for &(m, f, a) in &staged.imports {
+                record_dynamic_beam_import(m, f, a);
                 let triple = (m.to_owned(), f.to_owned(), a);
                 beam_imports.push(triple.clone());
                 if !guard.dynamic_imports.contains(&triple) {
                     guard.dynamic_imports.push(triple);
                 }
             }
-            let _ = BeamImportRegistration {
-                module: "",
-                function: "",
-                arity: 0,
-            };
-            let _ = LayoutHasher::new;
 
             Ok(DevCrateReloadReport {
                 crate_name: crate_name.to_owned(),
@@ -516,7 +500,10 @@ impl DevReloadRegistry {
         let mut res_actions = Vec::new();
         for &(rust_ty, label, hash) in resources {
             register_dev_resource_layout(rust_ty, label, hash, next_gen, None);
-            let act = match history.resource_hashes.insert(label.to_owned(), (hash, next_gen)) {
+            let act = match history
+                .resource_hashes
+                .insert(label.to_owned(), (hash, next_gen))
+            {
                 Some((old_hash, old_gen)) if old_hash != hash => {
                     ResourceReloadAction::QuarantinedStale {
                         label: label.to_owned(),
@@ -537,7 +524,10 @@ impl DevReloadRegistry {
 
         let mut svc_actions = Vec::new();
         for &(svc_name, hash, can_migrate) in services {
-            let act = match history.service_hashes.insert(svc_name.to_owned(), (hash, next_gen)) {
+            let act = match history
+                .service_hashes
+                .insert(svc_name.to_owned(), (hash, next_gen))
+            {
                 Some((old_hash, old_gen)) if old_hash != hash => {
                     if can_migrate {
                         ServiceReloadAction::MigrateAtTurnBoundary {
@@ -563,6 +553,14 @@ impl DevReloadRegistry {
             };
             svc_actions.push(act);
         }
+
+        record_dev_crate_info(LoadedDevCrateInfo {
+            crate_name: crate_name.to_owned(),
+            current_gen: history.current_gen,
+            retained_generations: history.retained_generations,
+            total_pinned_bytes: history.total_pinned_bytes,
+            modules: history.modules.clone(),
+        });
 
         (next_gen, res_actions, svc_actions)
     }
@@ -610,25 +608,8 @@ fn with_collector(ctx: *mut c_void, f: impl FnOnce(&mut StagedCollector)) {
 ))]
 std::thread_local! {
     static ACTIVE_COLLECTOR: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
-    static COLLECTOR_STAGE: core::cell::RefCell<StagedCollector> = RefCellDefault::new();
-}
-
-#[cfg(all(
-    unix,
-    feature = "dev-reload",
-    any(debug_assertions, feature = "force-dev-reload")
-))]
-struct RefCellDefault;
-
-#[cfg(all(
-    unix,
-    feature = "dev-reload",
-    any(debug_assertions, feature = "force-dev-reload")
-))]
-impl RefCellDefault {
-    fn new() -> core::cell::RefCell<StagedCollector> {
-        core::cell::RefCell::new(StagedCollector::default())
-    }
+    static COLLECTOR_STAGE: core::cell::RefCell<StagedCollector> =
+        core::cell::RefCell::new(StagedCollector::default());
 }
 
 #[cfg(all(

@@ -635,5 +635,6 @@ pub(crate) fn native_child_bif_link_anchor() -> usize {
     ])
     .len()
         + crate::blocking_pool_info::link_anchor()
+        + crate::code_info::link_anchor()
         + crate::native_info::link_anchor()
 }

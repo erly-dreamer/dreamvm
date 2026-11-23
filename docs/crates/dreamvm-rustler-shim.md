@@ -135,7 +135,14 @@ or callback panic rolls it back.
 Automatic `#[resource_impl]` declarations and manual `Env::register::<T>()`
 share one descriptor constructor. It propagates the final
 `IMPLEMENTS_DESTRUCTOR` and `IMPLEMENTS_DOWN` constants, including an explicit
-`false` override of a method. Destructors and process-down callbacks are staged
+`false` override of a method, plus compile-time `Resource::TYPE_NAME` and
+`Resource::LAYOUT_HASH` (ADR 0066). Under `CodeServer::is_dev_reload_enabled()`,
+`AttachedCoreRustlerVm::on_module_load` permits idempotent `.beam` reloads of
+NIF wrapper modules, preserves `ResourceArc<T>` type instances when
+`LAYOUT_HASH` matches across `dylib_gen`, and raises
+`{stale_dev_resource, TypeName, OldGen, NewGen}` when a struct's layout changes;
+standard and `--release` runs keep OTP's `{error, {upgrade, ...}}` rejection.
+Destructors and process-down callbacks are staged
 for scheduler-owned execution. Ordinary Rust `Drop` uses the same auxiliary
 lane.
 

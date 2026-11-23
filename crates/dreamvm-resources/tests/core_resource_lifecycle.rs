@@ -119,7 +119,7 @@ fn cold_handle_boxing_turn_read_and_keep_guard_defer_finalizer_and_monitors() {
                 CoreResource::<u64>::from_turn_read(read, &table, brand).unwrap_err(),
                 ResourceError::TypeMismatch {
                     expected: std::any::type_name::<u64>(),
-                    actual: "<mismatched cold resource>",
+                    actual: CountedCursor::RESOURCE_NAME,
                 }
             );
         })

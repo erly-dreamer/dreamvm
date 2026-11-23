@@ -67,6 +67,10 @@ pub use core_resource::{
     CoreOnOwnerDown as OnOwnerDown, CoreResourceOwner as ResourceOwner,
     CoreResourceOwnerRegistry as ResourceOwnerRegistry,
 };
+#[doc(hidden)]
+pub use dreamvm_core_heap::cold_resources::{
+    ColdResourceLookupError, LayoutHasher, LiveDevResourceSlot, ResourceLayoutMeta,
+};
 pub use error::{ResourceError, ResourceOwnerError};
 pub use native_panic::{
     CaughtDispatch, MAX_PANIC_MSG_BYTES, RustPanicMessage, RustPanicMessageSnapshotError,
@@ -78,15 +82,16 @@ pub use native_registration::{
     NativeResourceRegistration, NativeResourceRegistrationError,
 };
 #[doc(hidden)]
-pub use dreamvm_core_heap::cold_resources::{
-    ColdResourceLookupError, LayoutHasher, LiveDevResourceSlot, ResourceLayoutMeta,
-};
-#[doc(hidden)]
 pub use nif_resource::{
-    DevResourceLayoutInfo, DevServiceLayoutInfo, dev_resource_layout_for_rust_type,
-    dev_resource_layouts_snapshot, load_count, register_dev_resource_layout,
+    DevResourceLayoutInfo, DevServiceLayoutInfo, LoadedDevCrateInfo,
+    dev_dynamic_beam_imports_snapshot, dev_loaded_crates_snapshot,
+    dev_resource_layout_for_rust_type, dev_resource_layouts_snapshot, load_count,
+    record_dev_crate_info, record_dynamic_beam_import, register_dev_resource_layout,
 };
-pub use nif_resource::{NifResource, ResourceTypeInfo, resource_info_all, resource_info_one};
+pub use nif_resource::{
+    NifResource, ResourceReloadAction, ResourceTypeInfo, ServiceReloadAction, resource_info_all,
+    resource_info_one,
+};
 pub use sendfile_source::{
     IMMUTABLE_SENDFILE_HANDLE_MAGIC, SendfileSource, SendfileSourceLookup,
     decode_immutable_sendfile_handle, encode_immutable_sendfile_handle,

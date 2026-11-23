@@ -80,12 +80,7 @@ const fn permute(m: &mut [u32; 16]) {
 }
 
 #[inline]
-const fn compress(
-    cv: &[u32; 8],
-    block_words: &[u32; 16],
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
+const fn compress(cv: &[u32; 8], block_words: &[u32; 16], block_len: u32, flags: u32) -> [u32; 16] {
     let mut s = [
         cv[0],
         cv[1],
@@ -292,7 +287,10 @@ impl fmt::Display for AbiStampMismatch {
                 env!("DREAMVM_DEV_PROFILE_FLAGS")
             ),
             Self::CoreWordAbiMismatch => {
-                write!(f, "dreamvm-core-word / CoreBifRegistration ABI layout digest mismatch")
+                write!(
+                    f,
+                    "dreamvm-core-word / CoreBifRegistration ABI layout digest mismatch"
+                )
             }
         }
     }
@@ -473,11 +471,8 @@ pub struct DreamDevHostVtable {
         extern "C" fn(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8,
 
     /// Registers a `CoreBifRegistration` (`#[bif]` or lowered `#[rustler::nif]`) under `crate_name`.
-    pub submit_bif: extern "C" fn(
-        ctx: *mut c_void,
-        crate_name: DevStaticStr,
-        reg: *const CoreBifRegistration,
-    ),
+    pub submit_bif:
+        extern "C" fn(ctx: *mut c_void, crate_name: DevStaticStr, reg: *const CoreBifRegistration),
     /// Registers a `#[resource]` or `#[derive(Resource)]` compile-time `layout_hash`.
     pub submit_resource_layout: extern "C" fn(
         ctx: *mut c_void,
@@ -495,18 +490,10 @@ pub struct DreamDevHostVtable {
         supports_state_migration: bool,
     ),
     /// Registers a `#[beam_module]` import declaration for dangling-import verification.
-    pub submit_beam_import: extern "C" fn(
-        ctx: *mut c_void,
-        module: DevStaticStr,
-        function: DevStaticStr,
-        arity: u32,
-    ),
+    pub submit_beam_import:
+        extern "C" fn(ctx: *mut c_void, module: DevStaticStr, function: DevStaticStr, arity: u32),
     /// Registers a `dreamvm-liveview` view's static template fingerprint.
-    pub submit_liveview: extern "C" fn(
-        ctx: *mut c_void,
-        view_name: DevStaticStr,
-        fingerprint: u64,
-    ),
+    pub submit_liveview: extern "C" fn(ctx: *mut c_void, view_name: DevStaticStr, fingerprint: u64),
     /// Optional function pointer (`usize`) to the host's `rustler::__private::host_dispatch_boxed_core_nif`.
     pub host_rustler_dispatch_fn: usize,
     /// Optional function pointer (`usize`) to the host's `rustler::__private::register_dev_rustler_module_init`.
@@ -517,3 +504,74 @@ pub struct DreamDevHostVtable {
 
 /// Entrypoint signature exported by a `dreamvm_dev_reload` leaf `cdylib`.
 pub type DevRegisterEntryFn = extern "C" fn(vtable: *const DreamDevHostVtable) -> i32;
+
+/// Error returned while loading, verifying, or registering a pinned leaf `cdylib`.
+#[derive(Debug)]
+pub enum PinnedDlopenError {
+    /// Library path contains an interior NUL byte.
+    InvalidPath,
+    /// `dlopen` failed with OS loader message.
+    DlopenFailed(String),
+    /// Required symbol (`__DREAMVM_ABI_STAMP` or `__dreamvm_dev_register`) missing.
+    MissingSymbol {
+        /// Symbol name.
+        symbol: &'static str,
+        /// Loader error detail.
+        detail: String,
+    },
+    /// `.dreamvm_abi_stamp` failed byte-for-byte verification before registration.
+    AbiMismatch(AbiStampMismatch),
+    /// `__dreamvm_dev_register` returned non-zero status.
+    RegisterFailed(i32),
+}
+
+impl fmt::Display for PinnedDlopenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => write!(f, "cdylib path contains interior NUL byte"),
+            Self::DlopenFailed(msg) => write!(f, "dlopen failed: {msg}"),
+            Self::MissingSymbol { symbol, detail } => {
+                write!(f, "missing symbol `{symbol}`: {detail}")
+            }
+            Self::AbiMismatch(err) => write!(f, "{err}"),
+            Self::RegisterFailed(code) => {
+                write!(f, "__dreamvm_dev_register failed with code {code}")
+            }
+        }
+    }
+}
+
+/// Proxy `GlobalAlloc` state forwarding post-init leaf `cdylib` allocations to the host vtable.
+pub struct DevHostProxyAlloc {
+    pub(crate) alloc_fn: core::sync::atomic::AtomicUsize,
+    pub(crate) dealloc_fn: core::sync::atomic::AtomicUsize,
+}
+
+impl DevHostProxyAlloc {
+    /// Creates an unattached proxy allocator (`System` fallback before `__dreamvm_dev_register`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            alloc_fn: core::sync::atomic::AtomicUsize::new(0),
+            dealloc_fn: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Binds this proxy allocator to the host's `alloc` and `dealloc` callbacks.
+    pub fn bind_host(&self, vtable: &DreamDevHostVtable) {
+        self.dealloc_fn.store(
+            vtable.host_dealloc as usize,
+            core::sync::atomic::Ordering::Release,
+        );
+        self.alloc_fn.store(
+            vtable.host_alloc as usize,
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+impl Default for DevHostProxyAlloc {
+    fn default() -> Self {
+        Self::new()
+    }
+}

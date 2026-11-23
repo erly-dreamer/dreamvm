@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (14 verbs)
+## The BEAM-visible surface (16 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -27,6 +27,8 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | --- | --- | --- |
 | `dreamvm:blocking_pool_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm:code_info/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:code_info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:native_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:native_info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-erlang` |
@@ -40,7 +42,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:resume_host/6` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
-## The Rust SDK surface: `dreamvm-native` (218 items, 12 modules)
+## The Rust SDK surface: `dreamvm-native` (222 items, 13 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -196,7 +198,7 @@ The named modules below remain the complete facade.
 | `VmClusterError` | `dreamvm-node` |
 | `VmNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 88 items)
+### `dreamvm_native::process` (tier `experimental`, 89 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -259,6 +261,7 @@ The named modules below remain the complete facade.
 | `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
+| `Service` | `dreamvm-nif-derive` |
 | `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceInitContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |
@@ -352,6 +355,14 @@ The named modules below remain the complete facade.
 | `ResourceOwnerError` | `dreamvm-nif` |
 | `ResourceState` | `dreamvm-nif` |
 | `resource` | `dreamvm-nif-derive` |
+
+### `dreamvm_native::dev` (tier `experimental`, 3 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `ResourceReloadAction` | `dreamvm-host-runtime` |
+| `ServiceReloadAction` | `dreamvm-host-runtime` |
+| `take_or_bind_listener` | `dreamvm-host-runtime` |
 
 ### `dreamvm_native::introspection` (tier `experimental`, 3 items)
 

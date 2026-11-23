@@ -16,6 +16,7 @@ the complete options accepted by one command.
 | Open an Erlang or Elixir shell | `dreamvm erl`, `dreamvm iex` |
 | Use an Erlang or Elixir tool | `dreamvm erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, or `mix` |
 | Create a Rust, Erlang, Elixir, or Gleam project | `dreamvm new` |
+| Run the interactive polyglot hot-reload loop | `dreamvm dev` |
 | Assemble a self-contained executable | `dreamvm build` |
 | Install compatibility command names | `dreamvm link` |
 | Inspect a BEAM file | `dreamvm inspect` |
@@ -61,6 +62,35 @@ includes a small typed Rust service and a
 `dream.build.toml` manifest. The assembled executable contains the application,
 native service, and selected runtime. Choose the language explicitly so the
 generated source tree follows that ecosystem's normal conventions.
+
+## Develop with hot reload (`dreamvm dev`)
+
+`dreamvm dev` watches BEAM, Gleam, configuration, dependency, and Rust source
+files together and applies changes without losing live sockets or shell state.
+It is compiled only into non-release development builds; invoking `dreamvm dev`
+on a `--release` production executable exits with status `2`.
+
+```console
+$ dreamvm dev
+$ dreamvm dev --port 4000 --force-build
+$ dreamvm dev --once path/to/project
+```
+
+| Option | Purpose |
+| ------ | ------- |
+| `PATH` | Project root containing `mix.exs`, `gleam.toml`, `rebar.config`, `dream.build.toml`, or a Rust binary `Cargo.toml`. Defaults to the current directory. |
+| `--port PORT` | Set `PORT` for the supervised web or application server. |
+| `--no-overlay` | Disable the loopback browser error overlay HTTP endpoint. |
+| `--overlay-port PORT` | Bind the browser error overlay on a specific `127.0.0.1` port (`0` picks an ephemeral port). |
+| `--open` | Open the application URL in the system browser once ready. |
+| `--force-build` | Force source compilation for `RustlerPrecompiled` dependencies in the current session. |
+| `--once` | Detect project topology, prebuild leaf Rust crates, verify dev hooks, and exit. |
+
+Trailing arguments after `--` are passed to the outer runner (for example,
+`dreamvm dev -- phx.server`). See
+[Interactive development and hot reload](../guides/dev-workflow-and-hot-reload.md)
+and the [dev reload contract](rust-sdk/dev-reload.md) for layout-hash state
+survival, 3-rung `config/*.exs` reloading, and `dreamvm:code_info/0,1`.
 
 ## Run a BEAM function
 

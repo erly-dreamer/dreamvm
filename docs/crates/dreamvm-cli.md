@@ -58,6 +58,7 @@ codes change.
 | `elixir`, `elixirc`, `iex`, `mix` | Execute the corresponding Elixir tools directly on `CoreVm`. |
 | `link` | Manage multi-call compatibility symlinks or launchers (`erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, `run_erl`, `to_erl`, `heart`, and `erl_call`). |
 | `new --native`, `--erlang`, `--elixir`, `--gleam` | Scaffold a copyable Rust-only or mixed-language DREAM project. |
+| `dev` | Run the interactive polyglot development loop (`src/dev_cmd.rs`) across BEAM-outer (`mix.exs`, `gleam.toml`, `rebar.config`, `dream.build.toml`) and Rust-outer (`Cargo.toml` binary) projects via [`dreamvm-dev-reload`](dreamvm-dev-reload.md), including zero-config Rustler `:erlang.load_nif/2` compilation, 3-rung `config/*.exs` diffing, background `deps` hot-mounting, `SCM_RIGHTS` listener handoff, and the loopback browser error overlay. |
 | `build` | Compile declared BEAM and native Rust projects from `dream.build.toml` into a single self-contained executable. |
 | `lint` | Scan native Rust sources for DREAM-specific anti-patterns (`DVM-L0xx`). |
 

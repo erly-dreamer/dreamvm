@@ -46,7 +46,11 @@ pub struct DevCompileDiagnostic {
 impl fmt::Display for DevCompileDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.rendered.is_empty() {
-            write!(f, "{}:{}:{}: {}", self.file, self.line, self.column, self.message)
+            write!(
+                f,
+                "{}:{}:{}: {}",
+                self.file, self.line, self.column, self.message
+            )
         } else {
             write!(f, "{}", self.rendered.trim_end())
         }
@@ -234,6 +238,19 @@ pub fn build_dev_leaf_cdylib(
         ));
     }
 
+    let host_opt_toml = env!("DREAMVM_DEV_PROFILE_FLAGS")
+        .split_once(":opt=")
+        .map_or_else(
+            || "1".to_owned(),
+            |(_, opt)| {
+                if opt.chars().all(|c| c.is_ascii_digit()) {
+                    opt.to_owned()
+                } else {
+                    format!("{opt:?}")
+                }
+            },
+        );
+
     let cargo_toml = format!(
         r#"[package]
 name = "{wrapper_pkg}"
@@ -242,6 +259,9 @@ edition = "2024"
 publish = false
 
 [workspace]
+
+[profile.dev]
+opt-level = {host_opt_toml}
 
 [lib]
 crate-type = ["cdylib"]
@@ -275,14 +295,14 @@ dreamvm-native = {{ path = {:?} }}
     if vtable.host_rustler_register_module_fn != 0 {
         let reg_mod: fn(&'static str, &'static str, Option<rustler::__private::CoreModuleLoadFn>, u32) =
             unsafe { core::mem::transmute(vtable.host_rustler_register_module_fn) };
-        for m in ::dreamvm_core_bif::inventory::iter::<rustler::__private::CoreRustlerModuleInit> {
+        for m in ::dreamvm_resources::inventory::iter::<rustler::__private::CoreRustlerModuleInit> {
             reg_mod(m.module, m.native_impl, m.load, vtable.dylib_gen);
         }
     }
     if vtable.host_rustler_register_resource_fn != 0 {
         let reg_res: fn(&'static str, &'static str, &'static str, fn(&mut rustler::core_rustler::runtime::CoreModuleNifLoader), u32) =
             unsafe { core::mem::transmute(vtable.host_rustler_register_resource_fn) };
-        for r in ::dreamvm_core_bif::inventory::iter::<rustler::__private::CoreRustlerResourceInit> {
+        for r in ::dreamvm_resources::inventory::iter::<rustler::__private::CoreRustlerResourceInit> {
             reg_res(r.module, r.native_impl, r.registration.name(), r.register_fn, vtable.dylib_gen);
         }
     }
@@ -313,7 +333,7 @@ pub extern "C" fn __dreamvm_dev_register(
     }};
     __DREAMVM_DEV_ALLOC.bind_host(vtable);
     let crate_str = dreamvm_dev_reload::DevStaticStr::from_static({pkg_lit:?});
-    for reg in ::dreamvm_core_bif::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {{
+    for reg in ::dreamvm_resources::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {{
         (vtable.submit_bif)(vtable.collector_ctx, crate_str, core::ptr::from_ref(reg));
     }}
     for rlayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevResourceLayoutInfo> {{
@@ -383,7 +403,7 @@ pub extern "C" fn __dreamvm_dev_register(
                     .get("target")
                     .and_then(|t| t.get("name"))
                     .and_then(|n| n.as_str())
-                    == Some(&wrapper_ident)
+                    == Some(wrapper_ident.as_str())
                     && let Some(filenames) = val.get("filenames").and_then(|f| f.as_array())
                 {
                     for f in filenames {
@@ -418,7 +438,9 @@ pub extern "C" fn __dreamvm_dev_register(
                         .and_then(|s| s.as_array())
                         .and_then(|arr| {
                             arr.iter()
-                                .find(|sp| sp.get("is_primary").and_then(|b| b.as_bool()) == Some(true))
+                                .find(|sp| {
+                                    sp.get("is_primary").and_then(|b| b.as_bool()) == Some(true)
+                                })
                                 .or_else(|| arr.first())
                         })
                         .map_or_else(
@@ -429,12 +451,10 @@ pub extern "C" fn __dreamvm_dev_register(
                                         .and_then(|f| f.as_str())
                                         .unwrap_or("<unknown>")
                                         .to_owned(),
-                                    sp.get("line_start")
-                                        .and_then(|n| n.as_u64())
-                                        .unwrap_or(1) as usize,
-                                    sp.get("column_start")
-                                        .and_then(|n| n.as_u64())
-                                        .unwrap_or(1) as usize,
+                                    sp.get("line_start").and_then(|n| n.as_u64()).unwrap_or(1)
+                                        as usize,
+                                    sp.get("column_start").and_then(|n| n.as_u64()).unwrap_or(1)
+                                        as usize,
                                 )
                             },
                         );

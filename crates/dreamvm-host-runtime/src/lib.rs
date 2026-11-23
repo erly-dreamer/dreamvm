@@ -9,8 +9,16 @@ pub mod blocking;
 mod blocking_pool_info;
 pub mod boot_error;
 pub mod child_commands;
+#[cfg(feature = "beam")]
+mod code_info;
 pub mod compile;
 pub mod core_host;
+/// Interactive development listener-handoff and reload outcome helpers.
+pub mod dev {
+    pub use crate::dev_handoff::*;
+    pub use dreamvm_resources::{ResourceReloadAction, ServiceReloadAction};
+}
+mod dev_handoff;
 #[cfg(feature = "beam")]
 pub mod distribution;
 pub mod errors;

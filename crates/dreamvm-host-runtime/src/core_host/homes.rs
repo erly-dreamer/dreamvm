@@ -856,6 +856,8 @@ pub(crate) struct CoreNodeInner {
     /// `i64::MIN` until the VM halts itself.
     pub(crate) halt_status: std::sync::atomic::AtomicI64,
     #[cfg(feature = "beam")]
+    pub(crate) attached_code_view: Option<dreamvm_core_exec::CodeServerView>,
+    #[cfg(feature = "beam")]
     pub(crate) code_server: Option<Arc<CodeServer>>,
     #[cfg(feature = "beam")]
     pub(crate) code_path: Option<Arc<std::sync::RwLock<CodePath>>>,
@@ -3624,15 +3626,18 @@ impl CoreNode {
     /// The BEAM code server as of its latest change, or `None` before the pool starts.
     #[cfg(feature = "beam")]
     pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
-        let CorePoolBackend::Beam(pool) = &self.inner.backend else {
-            return None;
-        };
-        let view = pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()?
-            .code_server_view();
-        Some(view.current())
+        if let Some(view) = &self.inner.attached_code_view {
+            return Some(view.current());
+        }
+        if let CorePoolBackend::Beam(pool) = &self.inner.backend
+            && let Some(p) = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            return Some(p.code_server_view().current());
+        }
+        self.inner.code_server.clone()
     }
 
     /// Returns the node's [`NodeName`].
@@ -4665,6 +4670,7 @@ pub struct CoreVmConfig {
     frozen_atoms: Option<Arc<dreamvm_core_word::FrozenAtomBase>>,
     tokio_handle: Option<tokio::runtime::Handle>,
     os_signals: bool,
+    dev_reload: bool,
     #[cfg(feature = "beam")]
     beam_modules: Vec<Vec<u8>>,
     #[cfg(feature = "beam")]
@@ -4699,6 +4705,7 @@ impl CoreVmConfig {
             frozen_atoms: None,
             tokio_handle: None,
             os_signals: false,
+            dev_reload: false,
             #[cfg(feature = "beam")]
             beam_modules: Vec::new(),
             #[cfg(feature = "beam")]
@@ -4770,6 +4777,19 @@ impl CoreVmConfig {
     pub const fn os_signals(mut self, own: bool) -> Self {
         self.os_signals = own;
         self
+    }
+
+    /// Enables interactive development hot-reload hooks on this VM (`ADR 0066`).
+    #[must_use]
+    pub const fn enable_dev_reload(mut self) -> Self {
+        self.dev_reload = true;
+        self
+    }
+
+    /// Whether interactive development hot-reload mode was requested.
+    #[must_use]
+    pub const fn is_dev_reload_enabled(&self) -> bool {
+        self.dev_reload
     }
 
     /// Lends a Tokio runtime to async and thread process bodies instead of the
@@ -5547,6 +5567,8 @@ pub struct AttachedVm {
     pub nodes: Arc<NodeIdentityTable>,
     /// The VM's cold resource table.
     pub resources: SharedColdResourceTable,
+    /// Optional live view of the owning VM's [`CodeServer`] for non-blocking `code_info` and `native_info` reads.
+    pub code_server_view: Option<dreamvm_core_exec::CodeServerView>,
 }
 
 /// Persistent owner of a Next-Gen DREAM virtual machine (`MultiSchedulerPool`
@@ -5611,6 +5633,11 @@ impl CoreVm {
             // BEAM code and distribution name remote nodes through one table, so an
             // external pid that crosses between them keeps its node.
             let mut cs = CodeServer::with_node_table(Arc::clone(&nodes));
+            if config.dev_reload
+                || std::env::var_os("DREAMVM_DEV").is_some_and(|v| v == "1" || v == "true")
+            {
+                cs.set_dev_reload_enabled(true);
+            }
             atoms.attach_node_table(Arc::clone(&nodes));
             atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
             // BEAM code reads the node's identity from the code server; an
@@ -6055,6 +6082,8 @@ impl CoreVm {
             os_signals: Mutex::new(os_signals),
             signal_traps,
             #[cfg(feature = "beam")]
+            attached_code_view: None,
+            #[cfg(feature = "beam")]
             code_server: cs_arc,
             #[cfg(feature = "beam")]
             code_path: cp_arc,
@@ -6142,6 +6171,8 @@ impl CoreVm {
             os_signals: Mutex::new(os_signals),
             signal_traps,
             #[cfg(feature = "beam")]
+            attached_code_view: None,
+            #[cfg(feature = "beam")]
             code_server: None,
             #[cfg(feature = "beam")]
             code_path: None,
@@ -6208,6 +6239,7 @@ impl CoreVm {
             tokio: tokio_handle.clone(),
             os_signals: Mutex::new(os_signals),
             signal_traps,
+            attached_code_view: vm.code_server_view,
             code_server: None,
             code_path: None,
             rustler_lease: Mutex::new(None),

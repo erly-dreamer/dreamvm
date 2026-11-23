@@ -1,0 +1,145 @@
+# Dev reload and listener handoff
+
+**Stability: experimental.** These APIs support interactive local development
+under `dreamvm dev` and may change before 1.0.
+
+This page specifies the exact contracts for `VmConfig::enable_dev_reload`,
+`dreamvm_native::dev`, compile-time `LAYOUT_HASH` survival,
+`stale_dev_resource` errors, and `dreamvm:code_info/0,1`. For a step-by-step
+walkthrough, read [Interactive development and hot reload](../../guides/dev-workflow-and-hot-reload.md)
+first.
+
+## Split between development and production
+
+Dynamic native library reloading (`dlopen`) is compiled only into non-release
+development builds. Production `--release` builds disable the loader at compile
+time:
+
+- `dreamvm build` links native crates statically into one self-contained
+  executable with zero `dlopen` symbols.
+- Calling `dreamvm dev` on a `--release` CLI binary exits with usage status `2`
+  and explains that in-process native hot-reload is restricted to development
+  builds.
+- `VmConfig::enable_dev_reload()` sets per-VM generational reload state on
+  `CodeServer`. Outside `dreamvm dev`, `VmConfig::new()` leaves dev reload off
+  so `@on_load` NIF upgrade behavior matches standard Erlang/OTP.
+
+## Public Rust SDK surface
+
+```no_run
+use dreamvm_native::dev::{
+    ResourceReloadAction, ServiceReloadAction, take_or_bind_listener,
+};
+use dreamvm_native::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = take_or_bind_listener("127.0.0.1:0")?;
+    let vm = Vm::start_blocking(VmConfig::new().enable_dev_reload())?;
+    let _ = listener.local_addr()?;
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+### `VmConfig::enable_dev_reload`
+
+- Enables `CodeServer::is_dev_reload_enabled()` on the booted `Vm` (also
+  enabled when `DREAMVM_DEV=1` is present in the host environment).
+- Permits idempotent `.beam` reloads of NIF wrapper modules whose native crate
+  registered no explicit upgrade callback, rebinding module exports to the
+  latest native generation while preserving `{:error, {:upgrade, ...}}` when
+  dev reload is disabled.
+
+### `dreamvm_native::dev::take_or_bind_listener`
+
+`pub fn take_or_bind_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener>`
+
+- Resolves the first `SocketAddr` produced by `addr`.
+- On Unix when `DREAMVM_DEV_HANDOFF_SOCK` is set by `dreamvm dev`, connects to
+  the supervisor's `SCM_RIGHTS` handoff socket and adopts a matching open
+  `TcpListener` (matching exact `ip:port`, or `:port` when `port != 0`).
+- Otherwise binds a fresh `TcpListener::bind(target)` and, when
+  `DREAMVM_DEV_REGISTER_SOCK` is set, sends a duplicate file descriptor and
+  bound `ip:port` label to the `dreamvm dev` supervisor so future outer-binary
+  rebuilds keep the port open without `ECONNREFUSED`.
+- Available in both default `beam` and `native-processes` builds.
+
+## Compile-time `LAYOUT_HASH` and `dylib_gen` rules
+
+`#[resource]`, `#[derive(Resource)]`, `#[rustler::resource_impl]`, and
+`#[derive(Service)]` compute a deterministic 64-bit FNV-1a `LAYOUT_HASH` over:
+
+1. the Rust type identifier and variant count;
+2. `core::mem::size_of::<T>()` and `core::mem::align_of::<T>()` (for `'static`
+   concrete types); and
+3. each field's name, canonical token-normalized type, and byte offset
+   (`core::mem::offset_of!`).
+
+Each resource slot in `ColdResourceTable` stores `ResourceLayoutMeta { type_name,
+layout_hash, dylib_gen }` alongside, and strictly separate from, the table's
+slot-recycling `ColdHandleId.generation`.
+
+### Resource transition matrix
+
+| Condition across `dylib_gen` `N -> N + 1` | `ResourceReloadAction` | Caller observation |
+| --- | --- | --- |
+| `old_hash == new_hash` | `Preserved { label, layout_hash, new_gen }` | Existing `Resource<T>` and Rustler `ResourceArc<T>` handles borrow `&T` directly with zero copies or restarts. |
+| `old_hash != new_hash` | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }`; BEAM callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
+
+### Service transition matrix
+
+| Condition across `dylib_gen` `N -> N + 1` | `ServiceReloadAction` |
+| --- | --- |
+| `old_hash == new_hash` | `KeepInPlace { service_name, layout_hash, new_gen }` |
+| `old_hash != new_hash` and `#[service(migrate = true)]` | `MigrateAtTurnBoundary { service_name, old_gen, new_gen, old_hash, new_hash }` |
+| `old_hash != new_hash` without migration | `RestartSupervisedChild { service_name, old_gen, new_gen }` |
+
+## Pinned shared-library safety invariants
+
+1. **64-byte `.dreamvm_abi_stamp` check before execution:** Every leaf dev
+   `cdylib` exports a `64`-byte `AbiStamp` (`magic = "DRMDEV01"`, format and
+   vtable versions, `rustc -vV` BLAKE3 digest, target/profile BLAKE3 digest,
+   and `dreamvm-core-word` layout BLAKE3 digest). Any single-byte mismatch is
+   rejected before `__dreamvm_dev_register` executes.
+2. **Permanent mapping (`RTLD_NODELETE`):** Loaded generations are mapped with
+   `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and are never unloaded during the
+   development session. Active async futures, dirty NIF closures, fiber frames,
+   static string slices, and `Drop` vtables from prior generations remain valid
+   until process exit.
+3. **Unified host allocator:** Leaf dev `cdylib`s route heap allocations and
+   deallocations through the host's `DreamDevHostVtable`, preventing
+   cross-allocator `free` mismatches when values cross threads or generations.
+
+## `dreamvm:code_info/0,1` contract
+
+`dreamvm:code_info/0` and `dreamvm:code_info/1` inspect code and reload state
+in under `200` microseconds by reading atomic slot and registry snapshots. They
+never send `sys:get_state/2` messages or block running processes.
+
+- `dreamvm:code_info()` returns a map with keys:
+  - `dev_reload`: `true` or `false`
+  - `dev_epoch`: non-negative integer incremented on dev reloads
+  - `old_modules`: sorted list of loaded module atoms holding unpurged `old`
+    code
+  - `native_crates`: list of `#{name => binary(), generation => integer(),
+    retained_generations => integer(), pinned_bytes => integer(), modules =>
+    [binary()]}`
+  - `resource_layouts`: list of `#{name => atom(), generation => integer(),
+    layout_hash => integer()}`
+  - `stale_resources`: count of live cold resource handles whose `layout_hash`
+    differs from the latest registered layout for their label
+  - `dangling_imports`: list of `#{module => binary(), function => binary(),
+    arity => integer()}` whose target module is loaded without exporting that
+    function
+- `dreamvm:code_info(Target)` accepts a module atom or crate name (atom or
+  UTF-8 binary):
+  - For a loaded BEAM module, returns `#{kind => beam_module, module => atom(),
+    has_current => boolean(), has_old_code => boolean(), lingering_pids =>
+    [pid()], lingering_sites => [#{pid => pid(), mfa => {atom(), atom(),
+    integer()} | undefined, file => binary() | undefined, line => integer(),
+    direct_active => boolean()}]}`.
+  - For a loaded dev Rust crate, returns `#{kind => native_crate, name =>
+    binary(), generation => integer(), retained_generations => integer(),
+    pinned_bytes => integer(), modules => [binary()]}`.
+  - Returns `undefined` when no loaded module or dev crate matches `Target`.
+  - Raises `error:badarg` when `Target` is neither an atom nor a binary.

@@ -17,6 +17,13 @@ An existing Mix application can be packaged into an executable with
 the checked BEAM-only assembly path; [Application assembly](assembly.md)
 explains its manifest and runtime profile.
 
+During daily development, run `dreamvm dev` (or `dreamvm iex -S mix`) in the Mix
+project directory without writing a `dream.build.toml` first. DREAM intercepts
+`:erlang.load_nif/2` for local `native/*` Rustler crates, compiles them against
+its safe Rustler compatibility shim, and hot-reloads edits to `.ex`, `.heex`,
+`native/*/src/*.rs`, `config/*.exs`, and `mix.exs` dependencies in place; see
+[Interactive development and hot reload](dev-workflow-and-hot-reload.md).
+
 ## Start a compiled Rust service from Elixir
 
 A runtime-installed Rust service factory can participate in an Elixir

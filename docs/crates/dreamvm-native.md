@@ -105,8 +105,11 @@ home:
 - `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
   `BifErr`, `CoreBifEnv`, and `register_nif_interception!`.
 - `imports`: `#[beam_module]`, `ImportError`, `ProcessImport`.
-- `resources`: `Resource`, `#[resource]`, `NifResource`, `OnOwnerDown` and the
-  `CorePid` it receives, `ResourceOwner`, and their errors.
+- `resources`: `Resource` (handle type and derive), `#[resource]`, `NifResource`,
+  `OnOwnerDown` and the `CorePid` it receives, `ResourceOwner`, and their errors.
+- `dev`: `take_or_bind_listener`, `ResourceReloadAction`, and
+  `ServiceReloadAction` (plus `Service` derive in `process` and
+  `VmConfig::enable_dev_reload` in `embed`).
 - `introspection`: `MemoryStats`, `ProcessSummary`, `IntrospectionError`.
 
 Module docs label each group `candidate` or `experimental`. The generated

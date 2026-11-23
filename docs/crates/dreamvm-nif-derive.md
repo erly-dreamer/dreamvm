@@ -44,10 +44,15 @@ Derive macros, each with a `Native*` twin:
   driven by the `#[term(...)]` attribute (`tuple`, `map`, `rename`,
   `byte_list`).
 - `Request` - links a request type to its reply through `#[reply(T)]`.
+- `Resource` / `Service` - compute deterministic 64-bit compile-time
+  `LAYOUT_HASH` values over type path, size, alignment, and field names, types,
+  and byte offsets, and emit `DevResourceLayoutInfo` / `DevServiceLayoutInfo`
+  registrations for `dreamvm dev` state survival (ADR 0066).
 
 Attribute macros:
 
-- `resource` - an opaque, reference-counted handle to Rust state.
+- `resource` - an opaque, reference-counted handle to Rust state, including
+  compile-time `NifResource::LAYOUT_HASH` and `DevResourceLayoutInfo`.
 - `beam_module` - typed imports; generates the async, `_blocking`, and `_fiber`
   wrapper per `#[import]`. Explicit `#[import(process)]` generates the async
   and blocking exclusive-context wrappers. Source arguments seal and retire

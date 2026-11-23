@@ -96,7 +96,10 @@ fn is_elf_or_macho(bytes: &[u8]) -> bool {
 /// `_build/dev/lib/explorer/priv/native/libexplorer-v0.9.0-nif-2.17-...`.
 #[must_use]
 pub fn infer_package_from_nif_path(nif_path: &str) -> String {
-    let parts: Vec<&str> = nif_path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = nif_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
     for window in parts.windows(3) {
         if window[0] == "lib" && window[2] == "priv" {
             return window[1].to_owned();

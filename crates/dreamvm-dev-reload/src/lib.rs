@@ -16,27 +16,26 @@ pub mod builder;
     any(debug_assertions, feature = "force-dev-reload")
 ))]
 mod dlopen_ffi;
+#[cfg(feature = "host-handoff")]
 pub mod listener_handoff;
 pub mod precompiled;
 pub mod registry;
 
 pub use abi::{
     ABI_STAMP_FORMAT_VERSION, ABI_STAMP_MAGIC, ABI_STAMP_SYMBOL, AbiStamp, AbiStampMismatch,
-    DEV_HOST_VTABLE_VERSION, DEV_REGISTER_SYMBOL, DevRegisterEntryFn, DevStaticStr,
-    DreamDevHostVtable, blake3_single_chunk, core_word_abi_digest,
+    DEV_HOST_VTABLE_VERSION, DEV_REGISTER_SYMBOL, DevHostProxyAlloc, DevRegisterEntryFn,
+    DevStaticStr, DreamDevHostVtable, PinnedDlopenError, blake3_single_chunk, core_word_abi_digest,
 };
 pub use builder::{
     DevCompileDiagnostic, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
     parse_leaf_manifest, scan_crate_type_layout_hashes,
 };
-#[cfg(all(
-    unix,
-    feature = "dev-reload",
-    any(debug_assertions, feature = "force-dev-reload")
-))]
-pub use dlopen_ffi::DevHostProxyAlloc;
-pub use listener_handoff::{ENV_HANDOFF_SOCK, ENV_LISTEN_MAP, take_or_bind_tcp_listener};
-#[cfg(unix)]
+#[cfg(feature = "host-handoff")]
+pub use listener_handoff::{
+    ENV_HANDOFF_SOCK, ENV_LISTEN_MAP, ENV_REGISTER_SOCK, take_or_bind_listener,
+    take_or_bind_tcp_listener,
+};
+#[cfg(all(unix, feature = "host-handoff"))]
 pub use listener_handoff::{recv_listener_scm_rights, send_listener_scm_rights};
 pub use precompiled::{
     ForeignNifClassification, PrecompiledNifDiagnostic, classify_nif_artifact,

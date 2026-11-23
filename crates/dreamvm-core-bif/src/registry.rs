@@ -776,9 +776,13 @@ impl CoreBifRegistry {
         let slot = if let Some(slot) = static_slot {
             table.slot_overrides.insert(slot, entry);
             if reg.is_public {
-                table.public_index.insert((reg.module, reg.function, arity), slot);
+                table
+                    .public_index
+                    .insert((reg.module, reg.function, arity), slot);
             }
-            table.all_index.insert((reg.module, reg.function, arity), slot);
+            table
+                .all_index
+                .insert((reg.module, reg.function, arity), slot);
             slot
         } else if let Some(&existing_slot) = table.all_index.get(&(reg.module, reg.function, arity))
         {
@@ -791,7 +795,9 @@ impl CoreBifRegistry {
                     .public_index
                     .insert((reg.module, reg.function, arity), existing_slot);
             } else {
-                table.public_index.remove(&(reg.module, reg.function, arity));
+                table
+                    .public_index
+                    .remove(&(reg.module, reg.function, arity));
             }
             existing_slot
         } else {
@@ -961,15 +967,14 @@ impl CoreBifRegistry {
     #[must_use]
     pub fn has_module_nifs(module: &str) -> bool {
         INVENTORY_CORE_BIFS.iter().any(|e| e.module == module)
-            || (HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
-                && {
-                    let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
-                    table
-                        .slot_overrides
-                        .values()
-                        .chain(table.dynamic_entries.iter())
-                        .any(|e| e.module == module)
-                })
+            || (HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) && {
+                let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                table
+                    .slot_overrides
+                    .values()
+                    .chain(table.dynamic_entries.iter())
+                    .any(|e| e.module == module)
+            })
             || EXTERNAL_BIF_PROVIDER
                 .get()
                 .is_some_and(|ext| (ext.has_module)(module))
@@ -988,7 +993,7 @@ impl CoreBifRegistry {
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
         if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
-            if slot >= DEV_DYNAMIC_BIF_BASE && slot < EXT_PROVIDER_BASE {
+            if (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot) {
                 let entry_opt = {
                     let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
                     table

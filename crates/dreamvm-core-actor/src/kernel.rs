@@ -1467,6 +1467,30 @@ pub struct PidSlot {
     /// `A`; `0` for one started from a fun or by the VM itself.
     initial_call_mf: AtomicU64,
     initial_call_arity: AtomicU32,
+    /// Two-bit-per-frame 64-bit bloom summary of `caller_mod_id`s on the parked call/catch stack,
+    /// allowing `< 200 µs` non-blocking `dreamvm:code_info/0,1` scans with zero `sys:get_state/2`.
+    pub frame_mod_bloom: AtomicU64,
+    /// Innermost non-current `(caller_mod_id << 32) | ret_pc` on the parked call stack (`u64::MAX` if none).
+    pub parked_caller_mod_pc: AtomicU64,
+}
+
+/// Computes the 2-bit 64-bit bloom mask for `mod_id` published in [`PidSlot::frame_mod_bloom`].
+#[inline(always)]
+#[must_use]
+pub const fn mod_id_bloom_mask(mod_id: u32) -> u64 {
+    let h1 = (mod_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let b1 = (h1 >> 58) as u32;
+    let b2 = ((h1 >> 52) & 63) as u32;
+    (1u64 << b1) | (1u64 << b2)
+}
+
+/// Published snapshot of a live process referencing a target `mod_id` (`dreamvm:code_info/1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LingeringCodeProcess {
+    pub pid: RawWord,
+    pub pc: u32,
+    pub cur_mfa_packed: u64,
+    pub direct_active: bool,
 }
 
 impl PidSlot {
@@ -1488,6 +1512,8 @@ impl PidSlot {
             off_heap_message_queue: AtomicBool::new(false),
             initial_call_mf: AtomicU64::new(0),
             initial_call_arity: AtomicU32::new(0),
+            frame_mod_bloom: AtomicU64::new(0),
+            parked_caller_mod_pc: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -1545,6 +1571,8 @@ impl PidSlot {
         self.cur_mod_pc.store(u64::MAX, Ordering::Relaxed);
         self.initial_call_mf.store(0, Ordering::Relaxed);
         self.initial_call_arity.store(0, Ordering::Relaxed);
+        self.frame_mod_bloom.store(0, Ordering::Relaxed);
+        self.parked_caller_mod_pc.store(u64::MAX, Ordering::Relaxed);
         self.total_heap_words.store(0, Ordering::Relaxed);
         self.minor_gc_count.store(0, Ordering::Relaxed);
         self.msg_queue_len.store(0, Ordering::Relaxed);
@@ -4557,6 +4585,53 @@ impl PidSlotDirectory {
             .unwrap_or_else(|e| e.into_inner())
             .get(&pid.0)
             .copied()
+    }
+
+    /// Scans published [`PidSlot`] telemetry in `O(reserved slots)` (`< 200 µs`, zero `sys:get_state/2`,
+    /// zero scheduler locks) to identify live processes holding `target_mod_id` either as their active
+    /// module or on their parked call/catch stack.
+    #[must_use]
+    pub fn lingering_processes_for_mod_id(&self, target_mod_id: u32) -> Vec<LingeringCodeProcess> {
+        let bloom_req = mod_id_bloom_mask(target_mod_id);
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let slots = shard.slots.read().unwrap_or_else(|e| e.into_inner());
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                let Some(generation) = slot.live_generation() else {
+                    continue;
+                };
+                let mod_pc = slot.cur_mod_pc.load(Ordering::Acquire);
+                if mod_pc < u64::MAX - 2 && ((mod_pc >> 32) as u32) == target_mod_id {
+                    out.push(LingeringCodeProcess {
+                        pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
+                        pc: mod_pc as u32,
+                        cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
+                        direct_active: true,
+                    });
+                    continue;
+                }
+                let caller_mod_pc = slot.parked_caller_mod_pc.load(Ordering::Acquire);
+                if caller_mod_pc != u64::MAX && ((caller_mod_pc >> 32) as u32) == target_mod_id {
+                    out.push(LingeringCodeProcess {
+                        pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
+                        pc: caller_mod_pc as u32,
+                        cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
+                        direct_active: false,
+                    });
+                    continue;
+                }
+                let bloom = slot.frame_mod_bloom.load(Ordering::Acquire);
+                if bloom_req != 0 && (bloom & bloom_req) == bloom_req {
+                    out.push(LingeringCodeProcess {
+                        pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
+                        pc: 0,
+                        cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
+                        direct_active: false,
+                    });
+                }
+            }
+        }
+        out
     }
 }
 

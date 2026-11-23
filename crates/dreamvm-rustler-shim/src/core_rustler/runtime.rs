@@ -394,17 +394,21 @@ impl CoreResourceDomain {
         if !same_logical_type {
             return None;
         }
-        let expected_hash = T::LAYOUT_HASH;
+        let reg_entry = self
+            .registered_types
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&TypeId::of::<T>())
+            .copied();
+        let expected_hash = match reg_entry {
+            Some(m) if m.layout_hash != 0 => m.layout_hash,
+            _ => T::LAYOUT_HASH,
+        };
         if resource.layout_hash != 0 && expected_hash != 0 && resource.layout_hash != expected_hash
         {
-            let cur_gen = self
-                .registered_types
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&TypeId::of::<T>())
-                .map_or(resource.dylib_gen.saturating_add(1), |m| {
-                    m.dylib_gen.max(resource.dylib_gen.saturating_add(1))
-                });
+            let cur_gen = reg_entry.map_or(resource.dylib_gen.saturating_add(1), |m| {
+                m.dylib_gen.max(resource.dylib_gen.saturating_add(1))
+            });
             let report_name = if !resource.type_name.is_empty() {
                 resource.type_name
             } else {
@@ -754,6 +758,37 @@ impl CoreResourceDomain {
             cold,
             _marker: core::marker::PhantomData,
         }
+    }
+
+    /// Updates the registered `layout_hash` and `dylib_gen` for `T` during a `dreamvm dev`
+    /// reload (`ADR 0066`). When `new_layout_hash == prev.layout_hash`, `type_instance` is
+    /// preserved so live `ResourceArc<T>` handles survive; when `new_layout_hash` differs,
+    /// `type_instance` advances so stale handles raise `{stale_dev_resource, TypeName, OldGen, NewGen}`.
+    pub fn rebind_dev_resource_layout<T: Resource>(
+        &self,
+        new_layout_hash: u64,
+        new_dylib_gen: u32,
+    ) {
+        let mut reg = self
+            .registered_types
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let tid = TypeId::of::<T>();
+        let next_instance = match reg.get(&tid).copied() {
+            Some(prev) if prev.layout_hash == new_layout_hash => prev.instance,
+            _ => NEXT_TYPE_INSTANCE.fetch_add(1, AtomicOrd::Relaxed),
+        };
+        reg.insert(
+            tid,
+            RegisteredTypeMeta {
+                type_id: tid,
+                instance: next_instance,
+                type_name: T::TYPE_NAME,
+                layout_hash: new_layout_hash,
+                dylib_gen: new_dylib_gen,
+            },
+        );
+        self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
     }
 
     pub(crate) fn monitor_process<T: Resource>(

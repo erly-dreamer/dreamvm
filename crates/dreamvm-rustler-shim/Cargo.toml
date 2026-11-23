@@ -54,6 +54,7 @@ missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(acceptance)',
     'cfg(acceptance_strict_perf)',
+    'cfg(dreamvm_dev_reload)',
     'cfg(loom)',
 ] }
 

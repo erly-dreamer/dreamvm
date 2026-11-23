@@ -71,6 +71,9 @@ thiserror = { workspace = true }
 dreamvm-os-signal = { workspace = true }
 futures-util = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

@@ -37,12 +37,14 @@ dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
+dreamvm-dev-reload = { workspace = true }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 # `beam` supplies the `dreamvm:spawn_native/2,3` host for registered Rust children.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["beam"] }
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
 erly-beam-format = { workspace = true }
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }

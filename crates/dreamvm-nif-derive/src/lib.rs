@@ -838,7 +838,7 @@ pub fn native_resource(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derive [`NifResource`](dreamvm_resources::NifResource) with deterministic compile-time
+/// Derive `NifResource` with deterministic compile-time
 /// `LAYOUT_HASH` (`#[resource(name = "...")]` optional).
 #[proc_macro_derive(Resource, attributes(resource))]
 pub fn derive_resource(item: TokenStream) -> TokenStream {

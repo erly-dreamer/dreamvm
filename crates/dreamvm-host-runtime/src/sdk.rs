@@ -6275,7 +6275,7 @@ impl Node {
     /// Returns [`EvalError`] if BEAM execution is unavailable or `.beam` validation fails.
     #[cfg(feature = "beam")]
     pub fn load_beam_bytes(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
-        let Some(ref cs) = self.core.inner.code_server else {
+        let Some(cs) = self.core.current_code_server() else {
             return Err(EvalError::Unavailable);
         };
         // `erlang:load_module/2` rejects invalid bytes as `badfile`.
@@ -6292,6 +6292,16 @@ impl Node {
             .resolve(name_id)
             .unwrap_or_else(|| "unknown".to_owned());
         cs.enqueue_binary_load(name_id, bytes.to_vec());
+        for shard in &self.core.inner.dir.shards {
+            shard.doorbell.notify();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cs.has_staged_binary_loads() && std::time::Instant::now() < deadline {
+            for shard in &self.core.inner.dir.shards {
+                shard.doorbell.notify();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if let Some(ref lease) = *self
             .core
             .inner
@@ -6966,6 +6976,17 @@ impl VmConfig {
     #[must_use]
     pub fn child_command_policy(mut self, policy: ChildCommandPolicy) -> Self {
         self.child_commands = Some(policy);
+        self
+    }
+
+    /// Enables interactive development hot-reload mode for this VM.
+    ///
+    /// In development mode, `.beam` reloads of NIF wrapper modules rebind idempotently
+    /// across generations and `dreamvm:code_info/0,1` reports `dev_reload => true`.
+    /// Production builds keep this off by default.
+    #[must_use]
+    pub fn enable_dev_reload(mut self) -> Self {
+        self.core = self.core.enable_dev_reload();
         self
     }
 

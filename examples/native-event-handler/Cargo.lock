@@ -990,6 +990,7 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "inventory",
+ "rustix",
  "rustler",
  "tempfile",
  "thiserror",

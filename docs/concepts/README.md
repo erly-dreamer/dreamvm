@@ -50,6 +50,7 @@ per-operation semantics, each subsystem has a contract page:
 | Native functions | [Guide](../guides/native-functions.md) | [Contract](../reference/rust-sdk/native-functions.md) |
 | Assembly | [Guide](../guides/assembly.md) | [Contract](../reference/rust-sdk/assembly.md) |
 | Embedding | [Guide](../guides/embedding.md) | [Contract](../reference/rust-sdk/embedding.md) |
+| Dev reload | [Guide](../guides/dev-workflow-and-hot-reload.md) | [Contract](../reference/rust-sdk/dev-reload.md) |
 | Observability | [Guide](../guides/observability.md) | [Contract](../reference/rust-sdk/observability.md) |
 | Performance | [Guide](../guides/performance.md) | [Contract](../reference/rust-sdk/performance.md) |
 

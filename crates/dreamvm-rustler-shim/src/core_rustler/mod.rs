@@ -3643,8 +3643,7 @@ impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
             return Err(Error::BadArg);
         }
         if let Some(domain) = ctx.domain
-            && let Some((type_name, old_gen, new_gen)) =
-                domain.check_stale_dev_resource::<T>(&cold)
+            && let Some((type_name, old_gen, new_gen)) = domain.check_stale_dev_resource::<T>(&cold)
         {
             return Err(Error::RaiseTerm(Box::new(StaleDevResourceErrorTuple {
                 type_name,
@@ -3678,8 +3677,7 @@ impl<'a, T: Resource + 'a> Decoder<'a> for &'a T {
         if let Ok(cold) = term.env.0.bridge.decode_cold_resource(term.raw)
             && cold.domain_id == term.env.0.ctx.domain_id
             && let Some(domain) = term.env.0.ctx.domain
-            && let Some((type_name, old_gen, new_gen)) =
-                domain.check_stale_dev_resource::<T>(&cold)
+            && let Some((type_name, old_gen, new_gen)) = domain.check_stale_dev_resource::<T>(&cold)
         {
             return Err(Error::RaiseTerm(Box::new(StaleDevResourceErrorTuple {
                 type_name,

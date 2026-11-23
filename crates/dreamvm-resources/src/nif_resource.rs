@@ -76,11 +76,96 @@ pub struct DevServiceLayoutInfo {
 
 inventory::collect!(DevServiceLayoutInfo);
 
+/// Action selected when a stateful `Service` (`TypedGenServer`) is reloaded across `dylib_gen` `N -> N + 1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceReloadAction {
+    /// `layout_hash` is unchanged: running `Service` instances survive in place (`0` restarts).
+    KeepInPlace {
+        /// Registered service type name.
+        service_name: String,
+        /// Preserved compile-time layout hash.
+        layout_hash: u64,
+        /// New active `dylib_gen`.
+        new_gen: u32,
+    },
+    /// `layout_hash` changed, and the `Service` implements state serialization (`Encode + Decode`):
+    /// migrate state at the next quiescent turn boundary.
+    MigrateAtTurnBoundary {
+        /// Registered service type name.
+        service_name: String,
+        /// Previous `dylib_gen`.
+        old_gen: u32,
+        /// New `dylib_gen`.
+        new_gen: u32,
+        /// Old `layout_hash`.
+        old_hash: u64,
+        /// New `layout_hash`.
+        new_hash: u64,
+    },
+    /// `layout_hash` changed on a non-serializable `Service`: cleanly terminate and restart just
+    /// that supervised child (`supervisor:terminate_child` + `supervisor:restart_child`).
+    RestartSupervisedChild {
+        /// Registered service type name.
+        service_name: String,
+        /// Previous `dylib_gen`.
+        old_gen: u32,
+        /// New `dylib_gen`.
+        new_gen: u32,
+    },
+}
+
+/// Action recorded when a `#[resource]` or `#[rustler::resource_impl]` type is reloaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResourceReloadAction {
+    /// `layout_hash` matched: existing `ResourceArc<T>` / `CoreResource<T>` handles stay valid.
+    Preserved {
+        /// Resource label.
+        label: String,
+        /// Preserved `layout_hash`.
+        layout_hash: u64,
+        /// New `dylib_gen`.
+        new_gen: u32,
+    },
+    /// `layout_hash` changed: existing handles from `old_gen` are quarantined and will raise
+    /// `{stale_dev_resource, TypeName, OldGen, NewGen}` on access instead of casting UB.
+    QuarantinedStale {
+        /// Resource label.
+        label: String,
+        /// Previous `dylib_gen`.
+        old_gen: u32,
+        /// New `dylib_gen`.
+        new_gen: u32,
+        /// Previous `layout_hash`.
+        old_hash: u64,
+        /// New `layout_hash`.
+        new_hash: u64,
+    },
+}
+
+/// Snapshot of a loaded dev `cdylib` crate for `dreamvm:code_info/0,1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedDevCrateInfo {
+    /// Cargo package / crate name.
+    pub crate_name: String,
+    /// Current active `dylib_gen`.
+    pub current_gen: u32,
+    /// Total pinned generations retained under `RTLD_NODELETE`.
+    pub retained_generations: u32,
+    /// Cumulative bytes across all retained `.so`/`.dylib` generations for this crate.
+    pub total_pinned_bytes: u64,
+    /// Modules served by this crate's BIFs/NIFs.
+    pub modules: Vec<String>,
+}
+
+type LiveCountFn = fn() -> usize;
+
 #[derive(Default)]
 struct DevResourceLayoutTable {
     by_rust_type: HashMap<&'static str, ResourceLayoutMeta>,
     by_label: HashMap<&'static str, ResourceLayoutMeta>,
-    dynamic_counts: Vec<(&'static str, fn() -> usize)>,
+    dynamic_counts: Vec<(&'static str, LiveCountFn)>,
+    loaded_crates: HashMap<String, LoadedDevCrateInfo>,
+    dynamic_imports: Vec<(String, String, u32)>,
 }
 
 static HAS_DEV_RESOURCE_LAYOUTS: AtomicBool = AtomicBool::new(false);
@@ -149,6 +234,61 @@ pub fn dev_resource_layouts_snapshot() -> Vec<ResourceLayoutMeta> {
         .collect();
     out.sort_by_key(|m| m.type_name);
     out
+}
+
+/// Records or updates the active `LoadedDevCrateInfo` for `dreamvm:code_info/0,1`.
+#[doc(hidden)]
+pub fn record_dev_crate_info(info: LoadedDevCrateInfo) {
+    let mut table = DEV_RESOURCE_LAYOUTS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    table.loaded_crates.insert(info.crate_name.clone(), info);
+    HAS_DEV_RESOURCE_LAYOUTS.store(true, Ordering::Release);
+}
+
+/// Records a dynamically registered `#[beam_module]` import `(module, function, arity)`.
+#[doc(hidden)]
+pub fn record_dynamic_beam_import(module: &str, function: &str, arity: u32) {
+    let mut table = DEV_RESOURCE_LAYOUTS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let entry = (module.to_owned(), function.to_owned(), arity);
+    if !table.dynamic_imports.contains(&entry) {
+        table.dynamic_imports.push(entry);
+    }
+    HAS_DEV_RESOURCE_LAYOUTS.store(true, Ordering::Release);
+}
+
+/// Snapshots all loaded dev `cdylib` crates recorded in this process, sorted by crate name.
+#[doc(hidden)]
+#[must_use]
+pub fn dev_loaded_crates_snapshot() -> Vec<LoadedDevCrateInfo> {
+    if !HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut out: Vec<LoadedDevCrateInfo> = DEV_RESOURCE_LAYOUTS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .loaded_crates
+        .values()
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+    out
+}
+
+/// Snapshots all dynamically registered `#[beam_module]` imports `(module, function, arity)`.
+#[doc(hidden)]
+#[must_use]
+pub fn dev_dynamic_beam_imports_snapshot() -> Vec<(String, String, u32)> {
+    if !HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    DEV_RESOURCE_LAYOUTS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .dynamic_imports
+        .clone()
 }
 
 /// Read a host-process-wide snapshot of every registered resource label and its

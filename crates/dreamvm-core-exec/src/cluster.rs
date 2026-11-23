@@ -8836,6 +8836,28 @@ impl SchedulerShard {
             }
             ps.cur_mod_pc.store(mod_pc_key, Ordering::Relaxed);
         }
+        if let ExecutionHome::Beam(beam) = &actor.exec.home {
+            let mut bloom = 0u64;
+            let mut top_caller = u64::MAX;
+            for frame in beam.call_frames.iter().rev() {
+                bloom |= dreamvm_core_actor::mod_id_bloom_mask(frame.caller_mod_id);
+                if top_caller == u64::MAX && frame.caller_mod_id != beam.active_mod_id {
+                    top_caller = (u64::from(frame.caller_mod_id) << 32) | u64::from(frame.ret_pc);
+                }
+            }
+            for catch in beam.catch_frames.iter() {
+                bloom |= dreamvm_core_actor::mod_id_bloom_mask(catch.mod_id);
+            }
+            if ps.frame_mod_bloom.load(Ordering::Relaxed) != bloom {
+                ps.frame_mod_bloom.store(bloom, Ordering::Release);
+            }
+            if ps.parked_caller_mod_pc.load(Ordering::Relaxed) != top_caller {
+                ps.parked_caller_mod_pc.store(top_caller, Ordering::Release);
+            }
+        } else if ps.frame_mod_bloom.load(Ordering::Relaxed) != 0 {
+            ps.frame_mod_bloom.store(0, Ordering::Release);
+            ps.parked_caller_mod_pc.store(u64::MAX, Ordering::Release);
+        }
         let heap_words = actor.exec.heap.total_heap_words() as u64;
         if ps.total_heap_words.load(Ordering::Relaxed) != heap_words {
             ps.total_heap_words.store(heap_words, Ordering::Release);

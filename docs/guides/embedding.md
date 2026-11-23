@@ -208,6 +208,29 @@ application continues, or shuts down on its own schedule. That is the whole
 point of embedding: DREAM's lifetime is a span inside your program, not the
 other way around.
 
+## Iterate with `dreamvm dev`
+
+During local development, pass `.enable_dev_reload()` on `VmConfig` and bind
+TCP listeners through `dreamvm_native::dev::take_or_bind_listener` so
+`dreamvm dev` can hot-reload embedded BEAM and leaf crates in process and hand
+listening sockets across outer-binary rebuilds without dropping connections:
+
+```no_run
+use dreamvm_native::dev::take_or_bind_listener;
+use dreamvm_native::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = take_or_bind_listener("127.0.0.1:0")?;
+    let vm = Vm::start_blocking(VmConfig::new().enable_dev_reload())?;
+    let _ = listener.local_addr()?;
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+See [Interactive development and hot reload](dev-workflow-and-hot-reload.md)
+for the complete workflow.
+
 ## What to read next
 
 - [Ownership and lifetime](../concepts/ownership-and-lifetime.md) — who owns

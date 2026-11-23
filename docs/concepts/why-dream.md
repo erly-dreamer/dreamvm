@@ -43,12 +43,14 @@ behavior is not a current deployment claim.
 | Give Rust work pids, mailboxes, and supervision | `native-processes` and Rust process homes |
 | Run Phoenix and LiveView | BEAM-only Phoenix application on DREAM |
 | Start linked Rust services from BEAM | Runtime-installed compiled process factories |
+| Reload BEAM and Rust code interactively | `dreamvm dev` with layout-checked native state survival and zero-drop listener handoff |
 
 The Rust-only process model is useful when a service needs addressable state,
 monitors, or restart policy but does not need Erlang. The BEAM runtime is useful
 when existing `.beam` applications need a Rust host or an alternative VM. An
-application with both can keep protocol and coordination code in BEAM while
-preparing a Rust boundary against exact OTP behavior.
+application with both can iterate with [interactive hot reload](../guides/dev-workflow-and-hot-reload.md)
+while keeping protocol and coordination code in BEAM and preparing a Rust
+boundary against exact OTP behavior.
 
 ## Compatibility and deployment
 

@@ -1266,6 +1266,9 @@ pub(crate) mod release_layout;
 // The `build` native-assembly generator (E1): parses dream.build.toml and
 // emits + compiles a thin bin crate linking the declared native crates.
 mod build_cmd;
+/// Polyglot interactive development loop and hot-reload coordinator (`dreamvm dev`).
+#[doc(hidden)]
+pub mod dev_cmd;
 // Native Rust project starter. It reuses the source bundle carried for
 // assembly so generated projects do not retain paths into this checkout.
 mod new_cmd;
@@ -1459,6 +1462,8 @@ enum Command {
     Link(link_cmd::LinkArgs),
     /// Build a self-contained DREAM executable from `dream.build.toml`.
     Build(build_cmd::BuildArgs),
+    /// Run the interactive polyglot development loop with live BEAM and Rust hot-reload.
+    Dev(dev_cmd::DevArgs),
     /// Create a native, Erlang, Elixir, or Gleam DREAM project.
     New(new_cmd::NewArgs),
     /// Check native Rust code for DREAM-specific mistakes.
@@ -1669,6 +1674,9 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             )
         }
         "iex" => {
+            if std::path::Path::new("mix.exs").is_file() {
+                dev_cmd::activate_implicit_mix_iex_dev_mode();
+            }
             let flags = iex_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "iex",
@@ -1850,6 +1858,10 @@ fn run_with_bundle_provider_inner(mut provider: RuntimeBundleProvider) -> ExitCo
         }
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
+        Command::Dev(args) => {
+            let bundle = provider.resolve();
+            dev_cmd::run(args, bundle)
+        }
         Command::New(args) => new_cmd::run(args),
         Command::Lint(args) => lint_cmd::run(args),
     }

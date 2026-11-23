@@ -1194,6 +1194,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-jit",
  "dreamvm-core-word",
+ "dreamvm-dev-reload",
  "dreamvm-distribution",
  "dreamvm-embedded-bundles",
  "dreamvm-ets",
@@ -1223,6 +1224,7 @@ dependencies = [
  "nix",
  "proc-macro2",
  "rustix",
+ "rustler",
  "serde",
  "serde_json",
  "sha2",
@@ -1353,6 +1355,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-dev-reload"
+version = "0.1.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-host-runtime",
+ "dreamvm-nif",
+ "dreamvm-resources",
+ "libc",
+ "proc-macro2",
+ "quote",
+ "rustix",
+ "serde",
+ "serde_json",
+ "syn",
+ "toml",
+]
+
+[[package]]
 name = "dreamvm-distribution"
 version = "0.1.0-dev"
 dependencies = [
@@ -1454,6 +1477,7 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "inventory",
+ "rustix",
  "rustler",
  "tempfile",
  "thiserror",

@@ -15,7 +15,11 @@ fn main() {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().replace('\n', " | "))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .replace('\n', " | ")
+        })
         .unwrap_or_else(|| "rustc-unknown".to_owned());
 
     let target = env::var("TARGET").unwrap_or_else(|_| "unknown-target".to_owned());

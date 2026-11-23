@@ -24,6 +24,9 @@ choose. Compare the selected runtime with the stock oracle; compiling the source
 alone is not a behavioral proof.
 
 See [Rustler or DREAM-native?](rustler-vs-native.md) for the API decision,
+[Interactive development and hot reload](dev-workflow-and-hot-reload.md) for
+zero-config `dreamvm dev` iteration on `native/*` Rustler crates and
+`RustlerPrecompiled` `:force_build` settings,
 [Native functions](native-functions.md) for the selected codec evidence, and
 [Known limitations](../reference/known-limitations.md#native-extension-compatibility)
 for deployment status.

@@ -15,6 +15,7 @@ use sdk::codec::{
     BeamException, BrandWord, ConvError, DecodeError, EncodeError, RawWord, TermSink, TurnDecoder,
     encode_to_bif_ctx,
 };
+use sdk::dev::{ResourceReloadAction, ServiceReloadAction, take_or_bind_listener};
 use sdk::distribution::{
     CoreNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy, NamedNodeConfig, NamedNodeError,
     NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
@@ -62,7 +63,31 @@ register_nif_interception! {
 
 /// Configure checked BEAM scheduler workers through the one-dependency facade.
 pub fn multi_scheduler_config(total: usize) -> Result<VmConfig, SchedulerTopologyError> {
-    Ok(VmConfig::new().scheduler_topology(SchedulerTopology::new(total)?))
+    Ok(VmConfig::new()
+        .enable_dev_reload()
+        .scheduler_topology(SchedulerTopology::new(total)?))
+}
+
+/// Exercise `dreamvm_native::dev` listener handoff and reload outcome vocabulary.
+pub fn dev_reload_facade_contract(
+    addr: std::net::SocketAddr,
+) -> std::io::Result<(
+    std::net::TcpListener,
+    ResourceReloadAction,
+    ServiceReloadAction,
+)> {
+    let listener = take_or_bind_listener(addr)?;
+    let res = ResourceReloadAction::Preserved {
+        label: "consumer_res".to_owned(),
+        layout_hash: 1,
+        new_gen: 1,
+    };
+    let svc = ServiceReloadAction::KeepInPlace {
+        service_name: "consumer_svc".to_owned(),
+        layout_hash: 1,
+        new_gen: 1,
+    };
+    Ok((listener, res, svc))
 }
 
 /// Configure the checked per-VM atom admission limit through the facade.

@@ -17,6 +17,7 @@
 -module(dreamvm).
 -export([spawn_native/2, spawn_native/3]).
 -export([build_info/0,
+         code_info/0, code_info/1,
          resource_info/0, resource_info/1,
          blocking_pool_info/0,
          native_info/0, native_info/1]).
@@ -61,6 +62,12 @@ ancestors() ->
 %% The VM supplies the implementation of each function below.
 
 build_info() ->
+    erlang:nif_error(undefined).
+
+code_info() ->
+    erlang:nif_error(undefined).
+
+code_info(_Target) ->
     erlang:nif_error(undefined).
 
 resource_info() ->

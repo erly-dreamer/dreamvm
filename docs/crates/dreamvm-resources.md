@@ -57,9 +57,14 @@ never holds the slot mutex while executing host I/O.
 
 The crate has two related jobs:
 
-- expose opaque, typed Rust values safely to BEAM terms; and
+- expose opaque, typed Rust values safely to BEAM terms (including compile-time
+  `NifResource::LAYOUT_HASH` + `dylib_gen` layout verification on
+  `ColdResourceTable`, returning `ResourceError::StaleDevResource` rather than
+  casting mismatched generations under ADR 0066); and
 - provide low-level queues, registries, counters, and policy stores whose
-  producers and consumers live in different higher-level crates.
+  producers and consumers live in different higher-level crates (including
+  `DevResourceLayoutInfo`, `DevServiceLayoutInfo`, `ResourceReloadAction`,
+  `ServiceReloadAction`, and `LoadedDevCrateInfo` read by `dreamvm:code_info/0,1`).
 
 `sendfile_source` defines `SendfileSource` (`OsFd(OwnedFd)` or
 `ImmutableBytes(Arc<[u8]>)`), `SendfileSourceLookup`, and the `12`-byte

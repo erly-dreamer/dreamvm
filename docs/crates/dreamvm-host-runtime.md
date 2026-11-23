@@ -313,7 +313,7 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   owner registry, join thread homes, drain finalizers, and release OS signals.
 - `CoreSimVm` wraps `SimCluster` for deterministic tests.
 
-### BEAM entry points (`src/native_children.rs`, `src/native_info.rs`, `src/blocking_pool_info.rs`, `src/support_modules.rs`)
+### BEAM entry points (`src/native_children.rs`, `src/native_info.rs`, `src/blocking_pool_info.rs`, `src/code_info.rs`, `src/support_modules.rs`)
 
 - `support_modules.rs` lists the committed `.beam` images built from
   `sources/` by `cargo xtask gen-fixtures`, with provenance:
@@ -323,6 +323,11 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   `dreamvm_host_init` and `dreamvm_boot_driver`. `dreamvm_user_io` comes from
   [`dreamvm-core-exec`](dreamvm-core-exec.md)'s fixtures. `dreamvm:build_info/0` and `resource_info/0,1`
   are implemented in [`dreamvm-bif-erlang`](dreamvm-bif-erlang.md).
+- `dev_handoff.rs` (`pub mod dev`) provides safe POSIX `SCM_RIGHTS` listener
+  registration and handoff (`take_or_bind_listener`, `send_listener_scm_rights`,
+  `recv_listener_scm_rights`) across outer host rebuilds in both `native-processes`
+  and `beam` builds, and `VmConfig::enable_dev_reload` enables generational
+  reload hooks on `CodeServer` (ADR 0066).
 - `dreamvm:spawn_native/2,3` calls `'__dreamvm_host':start_native_child/6`
   with the caller's `group_leader()` and proc_lib ancestry
   (`[RegisteredNameOrPid | '$ancestors']`). The child starts as a
@@ -356,7 +361,11 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   records the status.
 - `dreamvm:native_info/0,1` pages `{Pid, Type}` rows for Rust processes or
   describes one pid; `dreamvm:blocking_pool_info/0` reports the thread pool's
-  permits in use against the configured ceiling.
+  permits in use against the configured ceiling; `dreamvm:code_info/0,1`
+  (`src/code_info.rs`) reads non-blocking `< 200 us` snapshots of unpurged `old`
+  modules, lingering PIDs and source lines (`PidSlotDirectory::lingering_processes_for_mod_id`),
+  loaded dev native crate generations, resource layout hashes, stale resource
+  counts, and dangling BEAM imports without calling `sys:get_state/2`.
 
 ### Embedded `init` and application boot (`src/sdk.rs`, `sources/dreamvm_host_init.erl`)
 

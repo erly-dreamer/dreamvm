@@ -64,6 +64,9 @@ child. This supports that actor lifecycle without promising every API in
 those packages.
 
 For Rust calling BEAM code, follow [Calling BEAM from Rust](calling-beam-from-rust.md).
+For live `.gleam` and Rust hot-reloading during local development, run
+`dreamvm dev` in the Gleam project directory; see
+[Interactive development and hot reload](dev-workflow-and-hot-reload.md).
 Use real Gleam-generated `.beam` code and the pinned C BEAM as the
 compatibility oracle. The runnable service example includes an ordinary OTP
 counterpart using the same Gleam client and application lifecycle.

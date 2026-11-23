@@ -680,6 +680,7 @@ pub mod process {
         TypedHibernate, TypedImport, WaitError, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
+    pub use dreamvm_nif_derive::NativeService as Service;
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 
     /// A reusable specification for a process hosted on a Tokio task.
@@ -823,8 +824,28 @@ pub mod resources {
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
         ResourceState,
     };
-    pub use dreamvm_nif_derive::native_resource as resource;
+    pub use dreamvm_nif_derive::{NativeResource as Resource, native_resource as resource};
     pub use dreamvm_resources::core_resource::CorePid;
+}
+
+pub mod dev {
+    //! Hot-reload and zero-drop listener handoff helpers for interactive development.
+    //!
+    //! **Stability: experimental.** These helpers coordinate with `dreamvm dev`
+    //! during local development and fall back to ordinary binding in standalone
+    //! or release processes.
+    //!
+    //! When an outer Rust application uses [`take_or_bind_listener`] instead of
+    //! `TcpListener::bind`, `dreamvm dev` keeps the listening socket open while
+    //! recompiling the outer binary and transfers the descriptor to the next
+    //! process generation without dropping waiting connections.
+    //! [`VmConfig::enable_dev_reload`](crate::embed::VmConfig::enable_dev_reload)
+    //! enables in-process generational reload hooks on an embedded [`Vm`](crate::embed::Vm).
+    //! [`ResourceReloadAction`] and [`ServiceReloadAction`] classify how state
+    //! layouts transition across reloaded generations.
+    pub use dreamvm_host_runtime::dev::{
+        ResourceReloadAction, ServiceReloadAction, take_or_bind_listener,
+    };
 }
 
 pub mod introspection {
@@ -856,6 +877,7 @@ mod doc_pages {
     }
 
     page!(RefEmbedding, "docs/reference/rust-sdk/embedding.md");
+    page!(RefDevReload, "docs/reference/rust-sdk/dev-reload.md");
     page!(
         RefEnvAndSuspend,
         "docs/reference/rust-sdk/env-and-suspend.md"
@@ -883,6 +905,10 @@ mod doc_pages {
     );
     page!(GuideComingFromRust, "docs/guides/coming-from-rust.md");
     page!(GuideCookbook, "docs/guides/cookbook.md");
+    page!(
+        GuideDevWorkflow,
+        "docs/guides/dev-workflow-and-hot-reload.md"
+    );
     page!(
         GuideDistributedClusters,
         "docs/guides/distributed-clusters.md"
