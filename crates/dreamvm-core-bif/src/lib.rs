@@ -262,6 +262,12 @@ impl<'a> SplitBifRead<'a> {
 /// Pre-sliced BIF execution context wrapping `HeapMut<'call>` with an invariant `'call` brand.
 pub struct BifCtx<'call> {
     pub heap: HeapMut<'call>,
+    /// Additional reductions billed directly by the BIF body (`ctx.charge_*`), avoiding TLS.
+    pub extra_reds: u32,
+    /// Optional per-VM filesystem subsystem handle (`Arc<CoreFileRegistry>`).
+    pub file_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    /// Optional per-VM socket subsystem handle (`Arc<CoreSocketRegistry>`).
+    pub socket_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
     _brand: PhantomData<fn(&'call ()) -> &'call ()>,
 }
 
@@ -313,6 +319,9 @@ impl RegionOwnerBifExt for RegionOwner {
                 old_writes: None,
                 lit_upgrade: None,
             },
+            extra_reds: 0,
+            file_subsystem: None,
+            socket_subsystem: None,
             _brand: PhantomData,
         };
         let out = f(&mut ctx);
@@ -336,6 +345,37 @@ impl<'call> BifCtx<'call> {
     #[inline(always)]
     pub fn brand_raw(&self, raw: RawWord) -> BifVal<'call> {
         BifVal::from_raw_unchecked_call(raw)
+    }
+
+    /// Charges additional reductions proportional to processed/emitted bytes (`bytes >> 8`).
+    #[inline(always)]
+    pub fn charge_bytes(&mut self, bytes: usize) {
+        let extra = u32::try_from(bytes >> 8).unwrap_or(u32::MAX);
+        self.extra_reds = self.extra_reds.saturating_add(extra);
+    }
+
+    /// Charges additional reductions proportional to processed items (`items >> 5`).
+    #[inline(always)]
+    pub fn charge_items(&mut self, items: usize) {
+        let extra = u32::try_from(items >> 5).unwrap_or(u32::MAX);
+        self.extra_reds = self.extra_reds.saturating_add(extra);
+    }
+
+    /// Charges an explicit number of additional reductions (`reds`).
+    #[inline(always)]
+    pub fn charge_work(&mut self, reds: u32) {
+        self.extra_reds = self.extra_reds.saturating_add(reds);
+    }
+
+    /// Binds per-VM file and socket subsystem handles onto this `'call` scope.
+    #[inline(always)]
+    pub fn set_subsystems(
+        &mut self,
+        file_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+        socket_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    ) {
+        self.file_subsystem = file_subsystem;
+        self.socket_subsystem = socket_subsystem;
     }
 
     #[inline(always)]

@@ -103,6 +103,22 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         let lit_ro = self.ctx.heap.lit;
         TurnRead::new([young_ro, old_ro, lit_ro, &[]], self.ctx.heap.bins)
     }
+
+    /// Downcasts the active per-VM filesystem subsystem handle attached to `self.ctx`.
+    #[inline(always)]
+    #[must_use]
+    pub fn file_subsystem<T: 'static + Send + Sync>(&self) -> Option<Arc<T>> {
+        let sub = self.ctx.file_subsystem.as_ref()?;
+        Arc::downcast::<T>(Arc::clone(sub)).ok()
+    }
+
+    /// Downcasts the active per-VM socket subsystem handle attached to `self.ctx`.
+    #[inline(always)]
+    #[must_use]
+    pub fn socket_subsystem<T: 'static + Send + Sync>(&self) -> Option<Arc<T>> {
+        let sub = self.ctx.socket_subsystem.as_ref()?;
+        Arc::downcast::<T>(Arc::clone(sub)).ok()
+    }
 }
 
 /// Zero-`dyn` static BIF function pointer returning `BifRet<'call>` in `rax`.

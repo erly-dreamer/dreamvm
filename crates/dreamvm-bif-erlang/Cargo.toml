@@ -31,6 +31,7 @@ terminfo = "0.9"
 unicode-width = "0.2"
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-beam-format = { workspace = true }
+erly-packet = { workspace = true }
 erly-symbols = { workspace = true }
 fancy-regex = { workspace = true }
 flate2 = { workspace = true }

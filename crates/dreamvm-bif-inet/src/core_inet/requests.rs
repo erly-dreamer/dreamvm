@@ -322,7 +322,7 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
     }
     let (abort, activated) =
         res.update_requests(|requests| requests.finish(kind, pid, select_ref, failure.is_some()));
-    let reg = current_core_socket_registry();
+    let reg = super::socket_registry_from_env(env);
     if activated {
         reg.ensure_reactor();
         reg.wake_reactor();

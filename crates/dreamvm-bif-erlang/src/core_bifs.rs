@@ -1343,288 +1343,286 @@ const fn atomics_memory_bytes(len: usize) -> usize {
 
 struct CoreAtomicsRes {
     signed: bool,
+    retired: AtomicBool,
     cells: Box<[AtomicU64]>,
 }
 
-fn impl_erts_internal_atomics_new_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    // `term_to_UWord`: a positive integer too large for a word is a system limit,
-    // anything else that is not a non-negative integer is `badarg`.
-    let uword = |i: usize| -> Result<u64, CompatExceptionSpec> {
-        let term = args.get(i).ok_or(CompatExceptionSpec::Badarg)?;
-        if let Some(u) = term.as_u64() {
-            return Ok(u);
-        }
-        match term.as_integer_sign_magnitude() {
-            Some((false, _)) => Err(CompatExceptionSpec::SystemLimit),
-            _ => Err(CompatExceptionSpec::Badarg),
-        }
-    };
-    let size = match uword(0) {
-        Ok(0) => return call.raise(CompatExceptionSpec::Badarg),
-        Ok(size) => size,
-        Err(spec) => return call.raise(spec),
-    };
-    let opts = match uword(1) {
-        Ok(opts) => opts,
-        Err(spec) => return call.raise(spec),
-    };
-    if size > u64::MAX / 8 {
-        return call.raise(CompatExceptionSpec::SystemLimit);
-    }
-    // An array this host cannot allocate is refused rather than aborting the VM.
-    let mut cells: Vec<AtomicU64> = Vec::new();
-    let Ok(len) = usize::try_from(size) else {
-        return call.raise(CompatExceptionSpec::SystemLimit);
-    };
-    if cells.try_reserve_exact(len).is_err() {
-        return call.raise(CompatExceptionSpec::SystemLimit);
-    }
-    cells.extend((0..len).map(|_| AtomicU64::new(0)));
-    let res = CoreAtomicsRes {
-        signed: (opts & 1) != 0,
-        cells: cells.into_boxed_slice(),
-    };
-    call.return_built(|b| b.resource_sized(res, atomics_memory_bytes(len)))
-}
+struct AtomicsSlot(Arc<CoreAtomicsRes>);
 
-fn read_atomics_val(term: CompatTermRef<'_>, signed: bool) -> Option<u64> {
+#[inline(always)]
+fn read_atomics_val_raw(env: &CoreBifEnv<'_, '_, '_>, v: BifVal<'_>, signed: bool) -> Option<u64> {
     if signed {
-        term.as_i64().map(|v| v as u64)
+        counters_sint64(env, v).map(|x| x as u64)
     } else {
-        if let Some(u) = term.as_u64() {
-            return Some(u);
-        }
-        let (neg, limbs) = term.as_integer_sign_magnitude()?;
-        if neg {
-            return None;
-        }
-        match limbs.as_slice() {
-            [] => Some(0),
-            [w] => Some(*w),
-            _ => None,
-        }
+        counters_uword(env, v).ok()
     }
 }
 
 /// An increment as `get_incr` in `erl_bif_atomics.c` reads it: a `Sint64`, or a
 /// `Uint64` that wraps onto the 64-bit cell.
-fn read_atomics_incr(term: CompatTermRef<'_>) -> Option<u64> {
-    term.as_i64().map(|v| v as u64).or_else(|| term.as_u64())
+#[inline(always)]
+fn read_atomics_incr_raw(env: &CoreBifEnv<'_, '_, '_>, v: BifVal<'_>) -> Option<u64> {
+    counters_incr(env, v).map(|x| x as u64)
 }
 
-fn return_atomics_val<'call>(
-    call: &mut CompatNativeCall<'call>,
+#[inline(always)]
+fn return_atomics_val_raw<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     raw: u64,
     signed: bool,
-) -> CompatOutcome<'call> {
-    if signed {
-        call.return_i64(raw as i64)
+) -> BifRet<'call> {
+    let word = if signed {
+        dreamvm_core_heap::bigint::from_i64(&mut env.ctx.heap, raw as i64)
     } else {
-        call.return_u64(raw)
-    }
+        dreamvm_core_heap::bigint::from_u64(&mut env.ctx.heap, raw)
+    };
+    BifRet::ok(env.ctx.brand_raw(word))
 }
 
-fn impl_atomics_get_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(ix) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_atomics_new_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::cold_resources::{ResourceDtor, alloc_cold_handle_in_heap};
+
+    let [size_v, opts_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
+    // `term_to_UWord`: a positive integer too large for a word is `system_limit`,
+    // anything else that is not a non-negative integer is `badarg`.
+    let size = match counters_uword(env, *size_v) {
+        Ok(0) => return BifRet::err(BifErr::BadArg),
+        Ok(size) => size,
+        Err(err) => return BifRet::err(err),
+    };
+    let opts = match counters_uword(env, *opts_v) {
+        Ok(opts) => opts,
+        Err(err) => return BifRet::err(err),
+    };
+    if size > u64::MAX / 8 {
+        return BifRet::err(BifErr::SystemLimit);
     }
-    let idx = (ix as usize) - 1;
-    let Some(Some((val, signed))) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreAtomicsRes, _>(|r| {
-            r.cells
-                .get(idx)
-                .map(|c| (c.load(Ordering::SeqCst), r.signed))
-        })
+    // An array this host cannot allocate is refused rather than aborting the VM.
+    let mut cells: Vec<AtomicU64> = Vec::new();
+    let Ok(len) = usize::try_from(size) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    if cells.try_reserve_exact(len).is_err() {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    cells.extend((0..len).map(|_| AtomicU64::new(0)));
+    let backing_bytes = atomics_memory_bytes(len);
+    let res = Arc::new(CoreAtomicsRes {
+        signed: (opts & 1) != 0,
+        retired: AtomicBool::new(false),
+        cells: cells.into_boxed_slice(),
+    });
+    let dtor: ResourceDtor = Box::new(|any| {
+        if let Some(slot) = any.downcast_ref::<AtomicsSlot>() {
+            slot.0.retired.store(true, Ordering::Release);
+        }
+    });
+    let (cold, _holder) = env.resources.alloc_resource_arc_sized(
+        Arc::new(AtomicsSlot(res)),
+        Some(dtor),
+        backing_bytes,
+    );
+    let handle = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
+    BifRet::ok(env.ctx.brand_raw(handle))
+}
+
+fn cbif_atomics_get_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+
+    let [ref_v, ix_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Some(idx) = counters_index(env, *ix_v) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((val, signed)) = with_atomics(env, ref_v.raw(), |r| {
+        r.cells
+            .get(idx)
+            .map(|c| (c.load(Ordering::SeqCst), r.signed))
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    return_atomics_val(call, val, signed)
+    return_atomics_val_raw(env, val, signed)
 }
 
-fn impl_atomics_put_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(ix) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_atomics_put_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_word::ATOM_OK;
+
+    let [ref_v, ix_v, val_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
-    let idx = (ix as usize) - 1;
-    let Some(val_t) = args.get(2) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(idx) = counters_index(env, *ix_v) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let ok = args
-        .get(0)
-        .and_then(|t| {
-            t.with_resource::<CoreAtomicsRes, _>(|r| {
-                let cell = r.cells.get(idx)?;
-                let v = read_atomics_val(val_t, r.signed)?;
-                cell.store(v, Ordering::SeqCst);
-                Some(())
-            })
-        })
-        .flatten()
-        .is_some();
+    let ok = with_atomics(env, ref_v.raw(), |r| {
+        let cell = r.cells.get(idx)?;
+        let v = read_atomics_val_raw(env, *val_v, r.signed)?;
+        cell.store(v, Ordering::SeqCst);
+        Some(())
+    })
+    .is_some();
     if ok {
-        call.return_atom_str("ok")
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
-        call.raise(CompatExceptionSpec::Badarg)
+        BifRet::err(BifErr::BadArg)
     }
 }
 
-fn impl_atomics_add_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(ix) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_atomics_add_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_word::ATOM_OK;
+
+    let [ref_v, ix_v, incr_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let Some(incr) = args.get(2).and_then(read_atomics_incr) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let (Some(idx), Some(incr)) = (
+        counters_index(env, *ix_v),
+        read_atomics_incr_raw(env, *incr_v),
+    ) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
-    let idx = (ix as usize) - 1;
-    let ok = args
-        .get(0)
-        .and_then(|t| {
-            t.with_resource::<CoreAtomicsRes, _>(|r| {
-                let cell = r.cells.get(idx)?;
-                cell.fetch_add(incr, Ordering::SeqCst);
-                Some(())
-            })
-        })
-        .flatten()
-        .is_some();
+    let ok = with_atomics(env, ref_v.raw(), |r| {
+        let cell = r.cells.get(idx)?;
+        cell.fetch_add(incr, Ordering::SeqCst);
+        Some(())
+    })
+    .is_some();
     if ok {
-        call.return_atom_str("ok")
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
-        call.raise(CompatExceptionSpec::Badarg)
+        BifRet::err(BifErr::BadArg)
     }
 }
 
-fn impl_atomics_add_get_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(ix) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_atomics_add_get_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+
+    let [ref_v, ix_v, incr_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let Some(incr) = args.get(2).and_then(read_atomics_incr) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let (Some(idx), Some(incr)) = (
+        counters_index(env, *ix_v),
+        read_atomics_incr_raw(env, *incr_v),
+    ) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
-    let idx = (ix as usize) - 1;
-    let Some(Some((res, signed))) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreAtomicsRes, _>(|r| {
-            let cell = r.cells.get(idx)?;
-            let prev = cell.fetch_add(incr, Ordering::SeqCst);
-            Some((prev.wrapping_add(incr), r.signed))
-        })
+    let Some((res, signed)) = with_atomics(env, ref_v.raw(), |r| {
+        let cell = r.cells.get(idx)?;
+        let prev = cell.fetch_add(incr, Ordering::SeqCst);
+        Some((prev.wrapping_add(incr), r.signed))
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    return_atomics_val(call, res, signed)
+    return_atomics_val_raw(env, res, signed)
 }
 
-fn impl_atomics_exchange_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(ix) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_atomics_exchange_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+
+    let [ref_v, ix_v, desired_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
-    let idx = (ix as usize) - 1;
-    let Some(desired_t) = args.get(2) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(idx) = counters_index(env, *ix_v) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(Some((prev, signed))) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreAtomicsRes, _>(|r| {
-            let cell = r.cells.get(idx)?;
-            let d = read_atomics_val(desired_t, r.signed)?;
-            Some((cell.swap(d, Ordering::SeqCst), r.signed))
-        })
+    let Some((prev, signed)) = with_atomics(env, ref_v.raw(), |r| {
+        let cell = r.cells.get(idx)?;
+        let d = read_atomics_val_raw(env, *desired_v, r.signed)?;
+        Some((cell.swap(d, Ordering::SeqCst), r.signed))
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    return_atomics_val(call, prev, signed)
+    return_atomics_val_raw(env, prev, signed)
 }
 
-fn impl_atomics_compare_exchange_4<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(ix) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_atomics_cmpxchg_4<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_word::ATOM_OK;
+
+    let [ref_v, ix_v, exp_v, des_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    if ix < 1 {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
-    let idx = (ix as usize) - 1;
-    let (Some(exp_t), Some(des_t)) = (args.get(2), args.get(3)) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(idx) = counters_index(env, *ix_v) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(Some((res, signed))) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreAtomicsRes, _>(|r| {
-            let cell = r.cells.get(idx)?;
-            let exp = read_atomics_val(exp_t, r.signed)?;
-            let des = read_atomics_val(des_t, r.signed)?;
-            Some((
-                cell.compare_exchange(exp, des, Ordering::SeqCst, Ordering::SeqCst),
-                r.signed,
-            ))
-        })
+    let Some((res, signed)) = with_atomics(env, ref_v.raw(), |r| {
+        let cell = r.cells.get(idx)?;
+        let exp = read_atomics_val_raw(env, *exp_v, r.signed)?;
+        let des = read_atomics_val_raw(env, *des_v, r.signed)?;
+        Some((
+            cell.compare_exchange(exp, des, Ordering::SeqCst, Ordering::SeqCst),
+            r.signed,
+        ))
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(_) => call.return_atom_str("ok"),
-        Err(actual) => return_atomics_val(call, actual, signed),
+        Ok(_) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
+        Err(actual) => return_atomics_val_raw(env, actual, signed),
     }
 }
 
-fn impl_atomics_info_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some((len, signed)) = args
-        .get(0)
-        .and_then(|t| t.with_resource::<CoreAtomicsRes, _>(|r| (r.cells.len(), r.signed)))
-    else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_atomics_info_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::bigint::{from_i64, from_u64};
+    use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
+
+    let [ref_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    call.return_built(|b| {
-        let k_max = b.atom_str("max")?;
-        let v_max = if signed {
-            b.i64(i64::MAX)?
-        } else {
-            b.u64(u64::MAX)?
-        };
-        let k_mem = b.atom_str("memory")?;
-        let v_mem = b.u64(atomics_memory_bytes(len) as u64)?;
-        let k_min = b.atom_str("min")?;
-        let v_min = if signed { b.i64(i64::MIN)? } else { b.i64(0)? };
-        let k_sz = b.atom_str("size")?;
-        let v_sz = b.u64(len as u64)?;
-        b.map_from_pairs(&[(k_max, v_max), (k_mem, v_mem), (k_min, v_min), (k_sz, v_sz)])
-    })
+    let Some((len, signed)) =
+        with_atomics(env, ref_v.raw(), |r| Some((r.cells.len(), r.signed)))
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let k_max = RawWord::atom(env.atoms.intern("max"));
+    let v_max = if signed {
+        from_i64(&mut env.ctx.heap, i64::MAX)
+    } else {
+        from_u64(&mut env.ctx.heap, u64::MAX)
+    };
+    let k_mem = RawWord::atom(env.atoms.intern("memory"));
+    let v_mem = from_u64(&mut env.ctx.heap, atomics_memory_bytes(len) as u64);
+    let k_min = RawWord::atom(env.atoms.intern("min"));
+    let v_min = if signed {
+        from_i64(&mut env.ctx.heap, i64::MIN)
+    } else {
+        RawWord::small(0)
+    };
+    let k_sz = RawWord::atom(env.atoms.intern("size"));
+    let v_sz = from_u64(&mut env.ctx.heap, len as u64);
+    BifRet::from_heap_result(alloc_flatmap_pairs_raw(
+        &mut env.ctx.heap,
+        &[(k_max, v_max), (k_mem, v_mem), (k_min, v_min), (k_sz, v_sz)],
+    ))
 }
 
 /// Maximum per-thread add stripes of a `write_concurrency` counter array.
@@ -1739,12 +1737,21 @@ struct CountersTlsEntry {
     res: Arc<CoreCountersRes>,
 }
 
+#[derive(Clone)]
+struct AtomicsTlsEntry {
+    table_id: usize,
+    slot_idx: u32,
+    generation: u32,
+    res: Arc<CoreAtomicsRes>,
+}
+
 struct CountersTlsCache {
     stripe: usize,
     atoms_id: u64,
     wc_atom: u32,
     atomics_atom: u32,
     entries: [Option<CountersTlsEntry>; 4],
+    atomics_entries: [Option<AtomicsTlsEntry>; 4],
 }
 
 impl CountersTlsCache {
@@ -1755,6 +1762,7 @@ impl CountersTlsCache {
             wc_atom: u32::MAX,
             atomics_atom: u32::MAX,
             entries: [const { None }; 4],
+            atomics_entries: [const { None }; 4],
         }
     }
 
@@ -2030,7 +2038,8 @@ fn cbif_erts_internal_counters_put_3<'call>(
     }
 }
 
-/// Runs `f` on the `CoreAtomicsRes` named by `ref_raw`, or returns `None`.
+/// Runs `f` on the `CoreAtomicsRes` named by `ref_raw`, using the 4-way TLS cache to
+/// bypass `SharedColdResourceTable`'s `RwLock` on repeated operations.
 #[inline(always)]
 fn with_atomics<R>(
     env: &CoreBifEnv<'_, '_, '_>,
@@ -2043,9 +2052,38 @@ fn with_atomics<R>(
     if id.kind != ColdKind::Resource {
         return None;
     }
-    env.resources
-        .with_resource::<CoreAtomicsRes, _>(id.slot_idx, id.generation, f)
-        .flatten()
+    let table_id = env.resources.table_id();
+    let cache_slot = (id.slot_idx as usize ^ (id.slot_idx as usize >> 5)) & 3;
+
+    COUNTERS_TLS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        if let Some(entry) = tls.atomics_entries[cache_slot].as_ref()
+            && entry.table_id == table_id
+            && entry.slot_idx == id.slot_idx
+            && entry.generation == id.generation
+        {
+            if !entry.res.retired.load(Ordering::Relaxed) {
+                return f(&entry.res);
+            }
+            tls.atomics_entries[cache_slot] = None;
+        }
+        let arc =
+            env.resources
+                .with_resource::<AtomicsSlot, _>(id.slot_idx, id.generation, |s| {
+                    Arc::clone(&s.0)
+                })?;
+        if arc.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = f(&arc);
+        tls.atomics_entries[cache_slot] = Some(AtomicsTlsEntry {
+            table_id,
+            slot_idx: id.slot_idx,
+            generation: id.generation,
+            res: arc,
+        });
+        out
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2145,14 +2183,45 @@ fn counters_add_fast(
                 });
                 ok
             }
-            CounterBackend::Atomics => env
-                .resources
-                .with_resource::<CoreAtomicsRes, _>(id.slot_idx, id.generation, |r| {
-                    r.cells.get(idx)?.fetch_add(incr as u64, Ordering::SeqCst);
-                    Some(())
-                })
-                .flatten()
-                .is_some(),
+            CounterBackend::Atomics => {
+                if let Some(entry) = tls.atomics_entries[cache_slot].as_ref()
+                    && entry.table_id == table_id
+                    && entry.slot_idx == id.slot_idx
+                    && entry.generation == id.generation
+                {
+                    if !entry.res.retired.load(Ordering::Relaxed) {
+                        return entry
+                            .res
+                            .cells
+                            .get(idx)
+                            .map(|c| c.fetch_add(incr as u64, Ordering::SeqCst))
+                            .is_some();
+                    }
+                    tls.atomics_entries[cache_slot] = None;
+                }
+                let Some(arc) = env.resources.with_resource::<AtomicsSlot, _>(
+                    id.slot_idx,
+                    id.generation,
+                    |s| Arc::clone(&s.0),
+                ) else {
+                    return false;
+                };
+                if arc.retired.load(Ordering::Acquire) {
+                    return false;
+                }
+                let ok = arc
+                    .cells
+                    .get(idx)
+                    .map(|c| c.fetch_add(incr as u64, Ordering::SeqCst))
+                    .is_some();
+                tls.atomics_entries[cache_slot] = Some(AtomicsTlsEntry {
+                    table_id,
+                    slot_idx: id.slot_idx,
+                    generation: id.generation,
+                    res: arc,
+                });
+                ok
+            }
         }
     })
 }
@@ -2304,23 +2373,30 @@ fn cbif_counters_put_3<'call>(
     }
 }
 
-fn impl_erts_internal_counters_info_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some((len, memory)) = args
-        .get(0)
-        .and_then(|r| r.with_resource::<CountersSlot, _>(|s| (s.0.len, s.0.memory_bytes())))
-    else {
-        return call.raise(CompatExceptionSpec::Badarg);
+fn cbif_erts_internal_counters_info_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::bigint::from_u64;
+    use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
+
+    let [ref_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    call.return_built(|b| {
-        let km = b.atom_str("memory")?;
-        let vm = b.u64(memory as u64)?;
-        let ks = b.atom_str("size")?;
-        let vs = b.u64(len as u64)?;
-        b.map_from_pairs(&[(km, vm), (ks, vs)])
-    })
+    let Some((len, memory)) =
+        with_counters(env, *ref_v, |c, _| Some((c.len, c.memory_bytes())))
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let km = RawWord::atom(env.atoms.intern("memory"));
+    let vm = from_u64(&mut env.ctx.heap, memory as u64);
+    let ks = RawWord::atom(env.atoms.intern("size"));
+    let vs = from_u64(&mut env.ctx.heap, len as u64);
+    BifRet::from_heap_result(alloc_flatmap_pairs_raw(
+        &mut env.ctx.heap,
+        &[(km, vm), (ks, vs)],
+    ))
 }
 
 // ============================================================================
@@ -4782,70 +4858,118 @@ register_erl_cbif!(
 );
 
 // `atomics`, `counters`, `prim_buffer`
-register_erl_cbif!(
-    cbif_atomics_new_2,
-    impl_erts_internal_atomics_new_2,
-    "erts_internal",
-    "atomics_new",
-    2,
-    true,
-);
-register_erl_cbif!(
-    cbif_atomics_get_2,
-    impl_atomics_get_2,
-    "atomics",
-    "get",
-    2,
-    true,
-);
-register_erl_cbif!(
-    cbif_atomics_put_3,
-    impl_atomics_put_3,
-    "atomics",
-    "put",
-    3,
-    true,
-);
-register_erl_cbif!(
-    cbif_atomics_add_3,
-    impl_atomics_add_3,
-    "atomics",
-    "add",
-    3,
-    true,
-);
-register_erl_cbif!(
-    cbif_atomics_add_get_3,
-    impl_atomics_add_get_3,
-    "atomics",
-    "add_get",
-    3,
-    true,
-);
-register_erl_cbif!(
-    cbif_atomics_exchange_3,
-    impl_atomics_exchange_3,
-    "atomics",
-    "exchange",
-    3,
-    true,
-);
-register_erl_cbif!(
-    cbif_atomics_cmpxchg_4,
-    impl_atomics_compare_exchange_4,
-    "atomics",
-    "compare_exchange",
-    4,
-    true,
-);
-register_erl_cbif!(
-    cbif_atomics_info_1,
-    impl_atomics_info_1,
-    "atomics",
-    "info",
-    1,
-    true,
-);
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erts_internal",
+        function: "atomics_new",
+        arity: 2,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_new_2,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_new_2"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "atomics",
+        function: "get",
+        arity: 2,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_get_2,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_get_2"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "atomics",
+        function: "put",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_put_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_put_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "atomics",
+        function: "add",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_add_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_add_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "atomics",
+        function: "add_get",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_add_get_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_add_get_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "atomics",
+        function: "exchange",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_exchange_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_exchange_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "atomics",
+        function: "compare_exchange",
+        arity: 4,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_cmpxchg_4,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_cmpxchg_4"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "atomics",
+        function: "info",
+        arity: 1,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_atomics_info_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_atomics_info_1"),
+    }
+}
 
 inventory::submit! {
     CoreBifRegistration {
@@ -4903,14 +5027,20 @@ inventory::submit! {
         origin: concat!(module_path!(), "::cbif_erts_internal_counters_put_3"),
     }
 }
-register_erl_cbif!(
-    cbif_erts_internal_counters_info_1,
-    impl_erts_internal_counters_info_1,
-    "erts_internal",
-    "counters_info",
-    1,
-    true,
-);
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erts_internal",
+        function: "counters_info",
+        arity: 1,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_erts_internal_counters_info_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_erts_internal_counters_info_1"),
+    }
+}
 inventory::submit! {
     CoreBifRegistration {
         module: "counters",
@@ -5681,14 +5811,15 @@ fn ensure_erlang_boot_cold_serializers_registered() {
                     values,
                 });
             }
-            if let Some(atomics) = any.downcast_ref::<CoreAtomicsRes>() {
-                let words = atomics
+            if let Some(slot) = any.downcast_ref::<AtomicsSlot>() {
+                let words = slot
+                    .0
                     .cells
                     .iter()
                     .map(|c| c.load(Ordering::Acquire))
                     .collect();
                 return Some(BootColdDescriptor::Atomics {
-                    signed: atomics.signed,
+                    signed: slot.0.signed,
                     words,
                 });
             }
@@ -5739,13 +5870,14 @@ fn ensure_erlang_boot_cold_serializers_registered() {
                     cells.extend(words.iter().map(|&v| AtomicU64::new(v)));
                     let mem = atomics_memory_bytes(words.len());
                     Some((
-                        Arc::new(CoreAtomicsRes {
+                        Arc::new(AtomicsSlot(Arc::new(CoreAtomicsRes {
                             signed: *signed,
+                            retired: AtomicBool::new(false),
                             cells: cells.into_boxed_slice(),
-                        }),
+                        }))),
                         None,
                         mem,
-                        core::any::type_name::<CoreAtomicsRes>(),
+                        core::any::type_name::<AtomicsSlot>(),
                     ))
                 }
                 BootColdDescriptor::CompiledRegex { spec_bytes } => {

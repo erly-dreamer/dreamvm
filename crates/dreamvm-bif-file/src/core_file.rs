@@ -99,7 +99,6 @@ thread_local! {
 
 static GLOBAL_FILE_REGISTRY: LazyLock<Arc<CoreFileRegistry>> =
     LazyLock::new(|| Arc::new(CoreFileRegistry::new()));
-static CUSTOM_FILE_REGISTRY: RwLock<Option<Arc<CoreFileRegistry>>> = RwLock::new(None);
 
 /// Enables or disables thread-local dirty-I/O descriptor offloading above `threshold_bytes`.
 ///
@@ -126,23 +125,7 @@ pub fn take_pending_dirty_io() -> Option<CoreDirtyIoDescriptor> {
     PENDING_DIRTY_IO.with(|cell| cell.borrow_mut().take())
 }
 
-/// Installs or clears the thread-local and process-wide custom [`CoreFileRegistry`].
-pub fn set_current_core_file_registry(
-    registry: Option<Arc<CoreFileRegistry>>,
-) -> Option<Arc<CoreFileRegistry>> {
-    let prev_tls = THREAD_FILE_REGISTRY
-        .with(|cell| core::mem::replace(&mut *cell.borrow_mut(), registry.clone()));
-    let prev_global = {
-        let mut guard = CUSTOM_FILE_REGISTRY
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        core::mem::replace(&mut *guard, registry)
-    };
-    prev_tls.or(prev_global)
-}
-
-/// Installs or clears the thread-local [`CoreFileRegistry`] on a scheduler worker thread
-/// without mutating the process-wide fallback slot.
+/// Installs or clears the thread-local [`CoreFileRegistry`] on a scheduler worker thread.
 pub fn set_thread_core_file_registry(registry: Option<Arc<CoreFileRegistry>>) {
     THREAD_FILE_REGISTRY.with(|cell| {
         *cell.borrow_mut() = registry;
@@ -165,18 +148,31 @@ pub fn with_core_file_registry<R>(registry: Arc<CoreFileRegistry>, f: impl FnOnc
     f()
 }
 
-/// Returns the active [`CoreFileRegistry`] for the current thread or process.
+/// Returns the active [`CoreFileRegistry`] for `ctx`, preferring an explicit per-VM
+/// `BifCtx::file_subsystem` handle before falling back to scheduler-thread or default state.
+#[inline]
+#[must_use]
+pub fn file_registry_from_ctx(ctx: &BifCtx<'_>) -> Arc<CoreFileRegistry> {
+    if let Some(sub) = ctx.file_subsystem.as_ref()
+        && let Ok(reg) = Arc::downcast::<CoreFileRegistry>(Arc::clone(sub))
+    {
+        return reg;
+    }
+    current_core_file_registry()
+}
+
+/// Returns the active [`CoreFileRegistry`] for `env`.
+#[inline]
+#[must_use]
+pub fn file_registry_from_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreFileRegistry> {
+    file_registry_from_ctx(env.ctx)
+}
+
+/// Returns the active [`CoreFileRegistry`] for the current thread or fallback default.
 #[must_use]
 pub fn current_core_file_registry() -> Arc<CoreFileRegistry> {
     if let Some(tls) = THREAD_FILE_REGISTRY.with(|cell| cell.borrow().clone()) {
         return tls;
-    }
-    if let Some(custom) = CUSTOM_FILE_REGISTRY
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-    {
-        return custom;
     }
     Arc::clone(&GLOBAL_FILE_REGISTRY)
 }
@@ -1548,7 +1544,7 @@ fn resolve_file_resource<'call>(
     w: RawWord,
 ) -> Result<(ColdHandleId, Arc<CoreFileResource>), BifRet<'call>> {
     let id = extract_handle_word(ctx, atoms, w).map_err(BifRet::err)?;
-    match current_core_file_registry().get_file(id) {
+    match file_registry_from_ctx(ctx).get_file(id) {
         Some(res) => Ok((id, res)),
         None => Err(alloc_error_atom(ctx, atoms, "einval")),
     }
@@ -1669,8 +1665,7 @@ fn resolve_preopen_path(
     Ok(cur)
 }
 
-fn read_file_with_virtual(path: &Path) -> Result<Vec<u8>, PosixError> {
-    let reg = current_core_file_registry();
+fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixError> {
     let policy = reg.vfs_policy();
     let hooks = reg.virtual_hooks();
     let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
@@ -1748,11 +1743,11 @@ fn host_access(path: &Path) -> Access {
 }
 
 fn read_info_with_virtual(
+    reg: &CoreFileRegistry,
     path: &Path,
     fmt: FileTimeFormat,
     follow: bool,
 ) -> Result<FileInfo, PosixError> {
-    let reg = current_core_file_registry();
     let policy = reg.vfs_policy();
     let hooks = reg.virtual_hooks();
     let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
@@ -1824,8 +1819,7 @@ fn read_info_with_virtual(
     Ok(info)
 }
 
-fn list_dir_with_virtual(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
-    let reg = current_core_file_registry();
+fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
     let policy = reg.vfs_policy();
     let hooks = reg.virtual_hooks();
     let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
@@ -1892,11 +1886,14 @@ fn list_dir_with_virtual(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
     }
 }
 
-fn open_file_backing(path: &Path, modes: CoreOpenModes) -> Result<CoreFileBacking, PosixError> {
+fn open_file_backing(
+    reg: &CoreFileRegistry,
+    path: &Path,
+    modes: CoreOpenModes,
+) -> Result<CoreFileBacking, PosixError> {
     if path.as_os_str().is_empty() {
         return Err(PosixError::Enoent);
     }
-    let reg = current_core_file_registry();
     let policy = reg.vfs_policy();
     let hooks = reg.virtual_hooks();
     let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
@@ -2554,9 +2551,9 @@ fn cbif_prim_file_open_common<'ctx, 'call, 'vm>(
         }
         Err(e) => return BifRet::err(e),
     };
-    match open_file_backing(&path, modes) {
+    let reg = file_registry_from_env(env);
+    match open_file_backing(&reg, &path, modes) {
         Ok(backing) => {
-            let reg = current_core_file_registry();
             let cold = reg.insert_backing(backing, env.self_pid, modes.read, modes.write);
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             if native_binary_only {
@@ -2616,7 +2613,7 @@ pub fn cbif_prim_file_close_1<'ctx, 'call, 'vm>(
     let Ok(id) = extract_handle_word(env.ctx, env.atoms, fd_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let reg = current_core_file_registry();
+    let reg = file_registry_from_env(env);
     // `close_nif` answers `{error, einval}` for a file that is already closed.
     if reg.get_file(id).is_none() {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
@@ -3384,10 +3381,8 @@ pub fn cbif_prim_file_file_desc_to_ref_nif_1<'ctx, 'call, 'vm>(
     let [fd_int_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if !matches!(
-        current_core_file_registry().vfs_policy(),
-        CoreVfsPolicy::HostUnrestricted
-    ) {
+    let reg = file_registry_from_env(env);
+    if !matches!(reg.vfs_policy(), CoreVfsPolicy::HostUnrestricted) {
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
     }
     // `file_desc_to_ref_nif`: a number that fits a C `int`, else `badarg`.
@@ -3403,7 +3398,7 @@ pub fn cbif_prim_file_file_desc_to_ref_nif_1<'ctx, 'call, 'vm>(
         // The handle's modes live on the Erlang side; the kernel answers a read
         // or write the descriptor does not allow.
         Ok(file) => {
-            let cold = current_core_file_registry().insert_file(file, env.self_pid, true, true);
+            let cold = reg.insert_file(file, env.self_pid, true, true);
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             alloc_ok_tuple(env.ctx, handle_w)
         }
@@ -3496,7 +3491,8 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
     } else {
         return BifRet::err(BifErr::BadArg);
     };
-    let res = read_info_with_virtual(&path, FileTimeFormat::Posix, follow);
+    let reg = file_registry_from_env(env);
+    let res = read_info_with_virtual(&reg, &path, FileTimeFormat::Posix, follow);
     match res {
         Ok(info) => {
             let w = alloc_file_info_record(env.ctx, env.atoms, &info);
@@ -3534,7 +3530,8 @@ fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
         Err(e) => return BifRet::err(e),
     };
     let probe_fmt = fmt_res.unwrap_or(FileTimeFormat::Posix);
-    let res = read_info_with_virtual(&path, probe_fmt, follow);
+    let reg = file_registry_from_env(env);
+    let res = read_info_with_virtual(&reg, &path, probe_fmt, follow);
     match res {
         Ok(info) => {
             if fmt_res.is_err() {
@@ -3591,8 +3588,12 @@ pub fn cbif_prim_file_read_link_info_2<'ctx, 'call, 'vm>(
     cbif_read_file_info_common(env, p.raw(), o.raw(), false)
 }
 
-fn check_host_attr_write_path(op: &str, path: &Path) -> Result<PathBuf, PosixError> {
-    match current_core_file_registry().vfs_policy() {
+fn check_host_attr_write_path(
+    reg: &CoreFileRegistry,
+    op: &str,
+    path: &Path,
+) -> Result<PathBuf, PosixError> {
+    match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => Ok(path.to_path_buf()),
         CoreVfsPolicy::DenyAll { audit }
         | CoreVfsPolicy::ReadOnlyBundle { audit }
@@ -3644,7 +3645,8 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
     };
     #[cfg(unix)]
     {
-        let path = match check_host_attr_write_path("set_permissions", &path) {
+        let reg = file_registry_from_env(env);
+        let path = match check_host_attr_write_path(&reg, "set_permissions", &path) {
             Ok(p) => p,
             Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
         };
@@ -3702,7 +3704,8 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
     };
     #[cfg(unix)]
     {
-        let path = match check_host_attr_write_path("set_owner", &path) {
+        let reg = file_registry_from_env(env);
+        let path = match check_host_attr_write_path(&reg, "set_owner", &path) {
             Ok(p) => p,
             Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
         };
@@ -3749,7 +3752,8 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
     let _ = UNIX_EPOCH;
     #[cfg(unix)]
     {
-        let path = match check_host_attr_write_path("set_time", &path) {
+        let reg = file_registry_from_env(env);
+        let path = match check_host_attr_write_path(&reg, "set_time", &path) {
             Ok(p) => p,
             Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
         };
@@ -3791,7 +3795,8 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    match list_dir_with_virtual(&path) {
+    let reg = file_registry_from_env(env);
+    match list_dir_with_virtual(&reg, &path) {
         Ok(entries) => {
             if entries.len() > MAX_FILE_LIST_ELEMS {
                 return BifRet::err(BifErr::SystemLimit);
@@ -3819,7 +3824,8 @@ fn cbif_list_dir_common<'ctx, 'call, 'vm>(
         Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    match list_dir_with_virtual(&path) {
+    let reg = file_registry_from_env(env);
+    match list_dir_with_virtual(&reg, &path) {
         Ok(entries) => {
             if entries.len() > MAX_FILE_LIST_ELEMS {
                 return BifRet::err(BifErr::SystemLimit);
@@ -3871,8 +3877,8 @@ pub fn cbif_prim_file_list_dir_all_1<'ctx, 'call, 'vm>(
     cbif_list_dir_common(env, p.raw(), false)
 }
 
-fn vfs_read_link(path: &Path) -> Result<Vec<u8>, PosixError> {
-    match current_core_file_registry().vfs_policy() {
+fn vfs_read_link(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixError> {
+    match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => fs_ops::read_link(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -3907,8 +3913,8 @@ fn vfs_read_link(path: &Path) -> Result<Vec<u8>, PosixError> {
     }
 }
 
-fn vfs_make_dir(path: &Path) -> Result<(), PosixError> {
-    match current_core_file_registry().vfs_policy() {
+fn vfs_make_dir(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
+    match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => fs_ops::make_dir(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -3946,8 +3952,8 @@ fn vfs_make_dir(path: &Path) -> Result<(), PosixError> {
     }
 }
 
-fn vfs_del_dir(path: &Path) -> Result<(), PosixError> {
-    match current_core_file_registry().vfs_policy() {
+fn vfs_del_dir(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
+    match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => fs_ops::del_dir(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -3988,8 +3994,8 @@ fn vfs_del_dir(path: &Path) -> Result<(), PosixError> {
     }
 }
 
-fn vfs_delete(path: &Path) -> Result<(), PosixError> {
-    match current_core_file_registry().vfs_policy() {
+fn vfs_delete(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
+    match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => fs_ops::delete(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -4039,7 +4045,8 @@ pub fn cbif_prim_file_read_link_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    match vfs_read_link(&path) {
+    let reg = file_registry_from_env(env);
+    match vfs_read_link(&reg, &path) {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
@@ -4062,7 +4069,8 @@ pub fn cbif_prim_file_read_link_1<'ctx, 'call, 'vm>(
         Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    match vfs_read_link(&path) {
+    let reg = file_registry_from_env(env);
+    match vfs_read_link(&reg, &path) {
         Ok(bytes) => {
             let enc = crate::encoding::resolve_native_name_encoding();
             let val = if enc == crate::NativeNameEncoding::Utf8 {
@@ -4125,7 +4133,8 @@ pub fn cbif_prim_file_make_dir_common<'ctx, 'call, 'vm>(
             Err(e) => return BifRet::err(e),
         }
     };
-    match vfs_make_dir(&path) {
+    let reg = file_registry_from_env(env);
+    match vfs_make_dir(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
@@ -4170,7 +4179,8 @@ pub fn cbif_prim_file_del_dir_common<'ctx, 'call, 'vm>(
             Err(e) => return BifRet::err(e),
         }
     };
-    match vfs_del_dir(&path) {
+    let reg = file_registry_from_env(env);
+    match vfs_del_dir(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
@@ -4215,7 +4225,8 @@ pub fn cbif_prim_file_del_file_common<'ctx, 'call, 'vm>(
             Err(e) => return BifRet::err(e),
         }
     };
-    match vfs_delete(&path) {
+    let reg = file_registry_from_env(env);
+    match vfs_delete(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
@@ -4279,7 +4290,7 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
         };
         (a, b)
     };
-    let res = match current_core_file_registry().vfs_policy() {
+    let res = match file_registry_from_env(env).vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => match op {
             PairOp::Rename => fs_ops::rename(&a, &b),
             PairOp::HardLink => fs_ops::make_link(&a, &b),
@@ -4425,7 +4436,7 @@ pub fn cbif_prim_file_get_cwd_nif_0<'ctx, 'call, 'vm>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let reg = current_core_file_registry();
+    let reg = file_registry_from_env(env);
     let dir_res: Result<PathBuf, PosixError> = match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => {
             let _guard = reg
@@ -4466,7 +4477,7 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let reg = current_core_file_registry();
+    let reg = file_registry_from_env(env);
     let dir_res: Result<PathBuf, PosixError> = match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => {
             let _guard = reg
@@ -4552,7 +4563,7 @@ pub fn cbif_prim_file_set_cwd_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    let reg = current_core_file_registry();
+    let reg = file_registry_from_env(env);
     match vfs_set_cwd(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
@@ -4572,18 +4583,15 @@ pub fn cbif_prim_file_set_cwd_1<'ctx, 'call, 'vm>(
         Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    let reg = current_core_file_registry();
+    let reg = file_registry_from_env(env);
     match vfs_set_cwd(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
 }
 
-fn check_read_file_dirty_offload(path: &Path) -> Option<BifRet<'static>> {
-    if !matches!(
-        current_core_file_registry().vfs_policy(),
-        CoreVfsPolicy::HostUnrestricted
-    ) {
+fn check_read_file_dirty_offload(reg: &CoreFileRegistry, path: &Path) -> Option<BifRet<'static>> {
+    if !matches!(reg.vfs_policy(), CoreVfsPolicy::HostUnrestricted) {
         return None;
     }
     let threshold = current_dirty_offload_threshold()?;
@@ -4617,10 +4625,11 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(e) => return BifRet::err(e),
     };
-    if check_read_file_dirty_offload(&path).is_some() {
+    let reg = file_registry_from_env(env);
+    if check_read_file_dirty_offload(&reg, &path).is_some() {
         return CompatOutcome::cold_bif_ret();
     }
-    match read_file_with_virtual(&path) {
+    match read_file_with_virtual(&reg, &path) {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
@@ -4642,10 +4651,11 @@ pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
         Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    if check_read_file_dirty_offload(&path).is_some() {
+    let reg = file_registry_from_env(env);
+    if check_read_file_dirty_offload(&reg, &path).is_some() {
         return CompatOutcome::cold_bif_ret();
     }
-    match read_file_with_virtual(&path) {
+    match read_file_with_virtual(&reg, &path) {
         Ok(bytes) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
@@ -5479,5 +5489,55 @@ mod tests {
                 vec![alloc_binary_raw(&mut ctx.heap, &p_a)]
             });
         });
+    }
+
+    #[test]
+    fn file_subsystem_on_bif_ctx_isolates_per_vm_registries_on_same_thread() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mem_a = BoundedMemFs::new(64 * 1024);
+        mem_a.write_all(Path::new("/hello.txt"), b"vm-a").unwrap();
+        let reg_a = Arc::new(CoreFileRegistry::new());
+        reg_a.set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
+            fs: mem_a,
+            allow_bundle_reads: false,
+            audit: None,
+        });
+
+        let mem_b = BoundedMemFs::new(64 * 1024);
+        mem_b.write_all(Path::new("/hello.txt"), b"vm-b").unwrap();
+        let reg_b = Arc::new(CoreFileRegistry::new());
+        reg_b.set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
+            fs: mem_b,
+            allow_bundle_reads: false,
+            audit: None,
+        });
+
+        let slot_read =
+            CoreFileBifRegistry::resolve_by_names("prim_file", "read_file_nif", 1).unwrap();
+        let mut owner = RegionOwner::with_capacity(1024, 128);
+        let read_from = |owner: &mut RegionOwner, reg: &Arc<CoreFileRegistry>| -> Vec<u8> {
+            let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
+            owner
+                .with_bif_ctx(|ctx| {
+                    ctx.set_subsystems(Some(Arc::clone(&sub)), None);
+                    let path_w = alloc_binary_raw(&mut ctx.heap, b"/hello.txt\0");
+                    let args = [ctx.brand_raw(path_w)];
+                    let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+                    let val = CoreFileBifRegistry::call(slot_read, &mut env, &args)
+                        .into_result()
+                        .unwrap()
+                        .raw();
+                    let tup = env.ctx.heap.young.get(val.ptr_index()..).unwrap();
+                    assert_eq!(tup[1], RawWord::atom(ATOM_OK));
+                    let bin_w = tup[2];
+                    read_bin_bytes(&env.ctx.heap, bin_w).unwrap()
+                })
+                .unwrap()
+                .0
+        };
+
+        assert_eq!(read_from(&mut owner, &reg_a), b"vm-a");
+        assert_eq!(read_from(&mut owner, &reg_b), b"vm-b");
     }
 }
