@@ -38,9 +38,13 @@ byte-slice cryptographic backends:
   stream, and AEAD (`AES-GCM`, `AES-CCM`, `SM4-GCM`, `SM4-CCM`,
   `ChaCha20-Poly1305`) operations. Hot binary inputs to `aead_cipher_nif/7`,
   `aead_cipher_nif/4`, and `ng_crypto_one_time_nif/5` borrow `&[u8]` directly
-  through `TurnRead` without input `Vec<u8>` copies and write outputs straight
-  into `HeapBin` or `TrackedBinVec`, delegating iodata lists and error cases to
-  the compat path to preserve exact OTP 29 `error_info`. The cipher table
+  through `TurnRead` without input `Vec<u8>` copies, resolve cipher atoms via
+  thread-local caches, cache up to 4 expanded AEAD and AES-CTR key schedules per
+  thread (zeroizing evicted key bytes on overwrite and drop), read immutable
+  `CoreAeadRes` handles without a mutex, and encrypt/decrypt in place inside
+  `HeapBin` (`<= 64 B`) or `TrackedBinVec` (`OriginAlloc<Binary>`), delegating
+  iodata lists and error cases to the compat path to preserve exact OTP 29
+  `error_info`. The cipher table
   matches OTP 29.0.5's exactly: there is no generic `aes_ofb` alias, and naming
   it takes OTP's `Unknown cipher` rejection.
 - **Public-key and modular arithmetic (`pkey_selected.rs`,

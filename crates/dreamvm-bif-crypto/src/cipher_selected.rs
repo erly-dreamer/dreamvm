@@ -2327,24 +2327,82 @@ where
     }
 }
 
-// One stateless expanded key per scheduler thread, with bounded secret retention.
+// 4-entry per-thread stateless expanded AEAD & AES-CTR key caches with zeroizing eviction.
+const KEY_CACHE_SLOTS: usize = 4;
+
 struct CachedRingAeadKey {
-    is_chacha: bool,
+    algo: AeadAlgorithm,
     key_len: u8,
     key_bytes: [u8; 32],
     key: ring::aead::LessSafeKey,
 }
 
-impl Drop for CachedRingAeadKey {
-    fn drop(&mut self) {
+impl CachedRingAeadKey {
+    fn clear_secret(&mut self) {
         use p256::elliptic_curve::zeroize::Zeroize;
         self.key_bytes.zeroize();
     }
 }
 
+impl Drop for CachedRingAeadKey {
+    fn drop(&mut self) {
+        self.clear_secret();
+    }
+}
+
+struct RingAeadKeyCache {
+    next_evict: usize,
+    entries: [Option<CachedRingAeadKey>; KEY_CACHE_SLOTS],
+}
+
+impl RingAeadKeyCache {
+    const fn new() -> Self {
+        Self {
+            next_evict: 0,
+            entries: [const { None }; KEY_CACHE_SLOTS],
+        }
+    }
+}
+
+struct CachedAesBlockKey {
+    key_len: u8,
+    key_bytes: [u8; 32],
+    cipher: AesBlockCipher,
+}
+
+impl CachedAesBlockKey {
+    fn clear_secret(&mut self) {
+        use p256::elliptic_curve::zeroize::Zeroize;
+        self.key_bytes.zeroize();
+    }
+}
+
+impl Drop for CachedAesBlockKey {
+    fn drop(&mut self) {
+        self.clear_secret();
+    }
+}
+
+struct AesBlockKeyCache {
+    next_evict: usize,
+    entries: [Option<CachedAesBlockKey>; KEY_CACHE_SLOTS],
+}
+
+impl AesBlockKeyCache {
+    const fn new() -> Self {
+        Self {
+            next_evict: 0,
+            entries: [const { None }; KEY_CACHE_SLOTS],
+        }
+    }
+}
+
 thread_local! {
-    static AES_GCM_KEY: std::cell::RefCell<Option<CachedRingAeadKey>> = const {
-        std::cell::RefCell::new(None)
+    static RING_AEAD_KEY_CACHE: std::cell::RefCell<RingAeadKeyCache> = const {
+        std::cell::RefCell::new(RingAeadKeyCache::new())
+    };
+    static AES_BLOCK_KEY_CACHE: std::cell::RefCell<AesBlockKeyCache> = const {
+        std::cell::RefCell::new(AesBlockKeyCache::new())
     };
 }
 
@@ -2403,11 +2461,11 @@ pub(crate) enum AeadAppendedDirectOutput {
 fn ring_aead_algorithm(
     algo: AeadAlgorithm,
     key_len: usize,
-) -> Option<(&'static ring::aead::Algorithm, bool)> {
+) -> Option<&'static ring::aead::Algorithm> {
     match (algo, key_len) {
-        (AeadAlgorithm::AesGcm, 16) => Some((&ring::aead::AES_128_GCM, false)),
-        (AeadAlgorithm::AesGcm, 32) => Some((&ring::aead::AES_256_GCM, false)),
-        (AeadAlgorithm::ChaCha20Poly1305, 32) => Some((&ring::aead::CHACHA20_POLY1305, true)),
+        (AeadAlgorithm::AesGcm, 16) => Some(&ring::aead::AES_128_GCM),
+        (AeadAlgorithm::AesGcm, 32) => Some(&ring::aead::AES_256_GCM),
+        (AeadAlgorithm::ChaCha20Poly1305, 32) => Some(&ring::aead::CHACHA20_POLY1305),
         _ => None,
     }
 }
@@ -2432,27 +2490,193 @@ fn with_cached_ring_aead_key<R>(
     f: impl FnOnce(&ring::aead::LessSafeKey) -> R,
 ) -> Option<R> {
     use ring::aead::{LessSafeKey, UnboundKey};
-    let (algorithm, is_chacha) = ring_aead_algorithm(algo, key.len())?;
-    AES_GCM_KEY.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if !slot.as_ref().is_some_and(|cached| {
-            cached.is_chacha == is_chacha
-                && usize::from(cached.key_len) == key.len()
-                && cached.key_bytes[..key.len()] == *key
-        }) {
-            let expanded = UnboundKey::new(algorithm, key).ok()?;
-            let mut key_bytes = [0; 32];
-            key_bytes[..key.len()].copy_from_slice(key);
-            *slot = Some(CachedRingAeadKey {
-                is_chacha,
-                key_len: key.len() as u8,
-                key_bytes,
-                key: LessSafeKey::new(expanded),
-            });
+    let algorithm = ring_aead_algorithm(algo, key.len())?;
+    RING_AEAD_KEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.entries.iter().flatten() {
+            if entry.algo == algo
+                && usize::from(entry.key_len) == key.len()
+                && entry.key_bytes[..key.len()] == *key
+            {
+                return Some(f(&entry.key));
+            }
         }
-        let cached = slot.as_ref()?;
+        let expanded = UnboundKey::new(algorithm, key).ok()?;
+        let mut key_bytes = [0u8; 32];
+        key_bytes[..key.len()].copy_from_slice(key);
+        let new_entry = CachedRingAeadKey {
+            algo,
+            key_len: key.len() as u8,
+            key_bytes,
+            key: LessSafeKey::new(expanded),
+        };
+        let victim = if let Some(empty_idx) = cache.entries.iter().position(Option::is_none) {
+            empty_idx
+        } else {
+            let idx = cache.next_evict & (KEY_CACHE_SLOTS - 1);
+            cache.next_evict = cache.next_evict.wrapping_add(1);
+            if let Some(old) = cache.entries[idx].as_mut() {
+                old.clear_secret();
+            }
+            idx
+        };
+        cache.entries[victim] = Some(new_entry);
+        let cached = cache.entries[victim].as_ref()?;
         Some(f(&cached.key))
     })
+}
+
+fn with_cached_aes_block_key<R>(key: &[u8], f: impl FnOnce(&AesBlockCipher) -> R) -> Option<R> {
+    AES_BLOCK_KEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.entries.iter().flatten() {
+            if usize::from(entry.key_len) == key.len() && entry.key_bytes[..key.len()] == *key {
+                return Some(f(&entry.cipher));
+            }
+        }
+        let cipher = AesBlockCipher::new(key).ok()?;
+        let mut key_bytes = [0u8; 32];
+        key_bytes[..key.len()].copy_from_slice(key);
+        let new_entry = CachedAesBlockKey {
+            key_len: key.len() as u8,
+            key_bytes,
+            cipher,
+        };
+        let victim = if let Some(empty_idx) = cache.entries.iter().position(Option::is_none) {
+            empty_idx
+        } else {
+            let idx = cache.next_evict & (KEY_CACHE_SLOTS - 1);
+            cache.next_evict = cache.next_evict.wrapping_add(1);
+            if let Some(old) = cache.entries[idx].as_mut() {
+                old.clear_secret();
+            }
+            idx
+        };
+        cache.entries[victim] = Some(new_entry);
+        let cached = cache.entries[victim].as_ref()?;
+        Some(f(&cached.cipher))
+    })
+}
+
+/// Zero-copy in-place execution for `crypto:crypto_one_time/4,5` (`ng_crypto_one_time_nif/5`)
+/// on stream modes (`aes_128_ctr`, `aes_192_ctr`, `aes_256_ctr`, `aes_ctr`, `chacha20`),
+/// writing straight into `DirectBinOut::Inline` (`<= 64 B`) or `TrackedBinVec` (`OriginAlloc<Binary>`)
+/// with cached AES key schedules (`0` intermediate `Vec<u8>` allocations).
+pub(crate) fn run_one_time_cipher_direct(
+    cipher_name: &str,
+    key: &[u8],
+    iv_bytes: Option<&[u8]>,
+    iv_is_undefined: bool,
+    data: &[u8],
+) -> Result<Option<DirectBinOut>, CipherFailure> {
+    use aes::cipher::InnerIvInit as _;
+    use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+    use dreamvm_core_heap::origin_alloc::OriginAlloc;
+
+    if iv_is_undefined {
+        return Ok(None);
+    }
+    let Some(iv) = iv_bytes else {
+        return Ok(None);
+    };
+    if iv.len() != 16 {
+        return Ok(None);
+    }
+    let expected_aes_key: Option<usize> = match cipher_name {
+        "aes_128_ctr" => Some(16),
+        "aes_192_ctr" => Some(24),
+        "aes_256_ctr" => Some(32),
+        "aes_ctr" if matches!(key.len(), 16 | 24 | 32) => Some(key.len()),
+        _ => None,
+    };
+    if let Some(klen) = expected_aes_key {
+        if key.len() != klen {
+            return Ok(None);
+        }
+        let apply_ctr = |block: &AesBlockCipher, dst: &mut [u8]| match block {
+            AesBlockCipher::Aes128(c) => {
+                let mut ctr = aes::cipher::StreamCipherCoreWrapper::from_core(ctr::CtrCore::<
+                    aes::Aes128,
+                    ctr::flavors::Ctr128BE,
+                >::inner_iv_init(
+                    c.clone(),
+                    iv.into(),
+                ));
+                ctr.apply_keystream(dst);
+            }
+            AesBlockCipher::Aes192(c) => {
+                let mut ctr = aes::cipher::StreamCipherCoreWrapper::from_core(ctr::CtrCore::<
+                    aes::Aes192,
+                    ctr::flavors::Ctr128BE,
+                >::inner_iv_init(
+                    c.clone(),
+                    iv.into(),
+                ));
+                ctr.apply_keystream(dst);
+            }
+            AesBlockCipher::Aes256(c) => {
+                let mut ctr = aes::cipher::StreamCipherCoreWrapper::from_core(ctr::CtrCore::<
+                    aes::Aes256,
+                    ctr::flavors::Ctr128BE,
+                >::inner_iv_init(
+                    c.clone(),
+                    iv.into(),
+                ));
+                ctr.apply_keystream(dst);
+            }
+        };
+        if data.len() <= ON_HEAP_BIN_LIMIT {
+            let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+            buf[..data.len()].copy_from_slice(data);
+            let Some(()) = with_cached_aes_block_key(key, |c| apply_ctr(c, &mut buf[..data.len()]))
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(DirectBinOut::Inline {
+                buf,
+                len: data.len() as u8,
+            }));
+        }
+        let mut out: dreamvm_core_heap::region::TrackedBinVec = Vec::new_in(OriginAlloc::new());
+        out.try_reserve_exact(data.len())
+            .map_err(|_| CipherFailure::Allocation)?;
+        out.extend_from_slice(data);
+        let Some(()) = with_cached_aes_block_key(key, |c| apply_ctr(c, &mut out)) else {
+            return Ok(None);
+        };
+        return Ok(Some(DirectBinOut::Tracked(out)));
+    }
+    if cipher_name == "chacha20" && key.len() == 32 {
+        let mut key_arr = [0u8; 32];
+        key_arr.copy_from_slice(key);
+        let mut iv_arr = [0u8; 16];
+        iv_arr.copy_from_slice(iv);
+        let start_block = u64::from_le_bytes(iv_arr[..8].try_into().expect("8 bytes"));
+        let blocks_needed = (data.len() as u64).div_ceil(64);
+        // Fast single-segment ChaCha20 when low 32-bit block counter does not cross `u32::MAX`.
+        if (start_block as u32)
+            .checked_add(u32::try_from(blocks_needed).unwrap_or(u32::MAX))
+            .is_some_and(|end| end < u32::MAX)
+        {
+            let mut cipher = ChaCha20State::build(&key_arr, &iv_arr, 0);
+            if data.len() <= ON_HEAP_BIN_LIMIT {
+                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                buf[..data.len()].copy_from_slice(data);
+                cipher.apply_keystream(&mut buf[..data.len()]);
+                return Ok(Some(DirectBinOut::Inline {
+                    buf,
+                    len: data.len() as u8,
+                }));
+            }
+            let mut out: dreamvm_core_heap::region::TrackedBinVec = Vec::new_in(OriginAlloc::new());
+            out.try_reserve_exact(data.len())
+                .map_err(|_| CipherFailure::Allocation)?;
+            out.extend_from_slice(data);
+            cipher.apply_keystream(&mut out);
+            return Ok(Some(DirectBinOut::Tracked(out)));
+        }
+    }
+    Ok(None)
 }
 
 /// Fused AES-GCM / ChaCha20-Poly1305 directly into stack inline buffers (`<= 64 B`) or
@@ -3310,11 +3534,14 @@ mod gcm_pipeline_tests {
             };
             assert_eq!(ciphertext, expected);
             assert_eq!(tag, expected_tag);
-            AES_GCM_KEY.with(|slot| {
-                let slot = slot.borrow();
-                let cached = slot.as_ref().unwrap();
-                assert_eq!(usize::from(cached.key_len), len);
-                assert_eq!(&cached.key_bytes[..len], &key);
+            RING_AEAD_KEY_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                let cached = cache
+                    .entries
+                    .iter()
+                    .flatten()
+                    .find(|e| usize::from(e.key_len) == len && e.key_bytes[..len] == key)
+                    .expect("key cached in 4-slot RING_AEAD_KEY_CACHE");
                 assert!(cached.key_bytes[len..].iter().all(|&byte| byte == 0));
             });
         }

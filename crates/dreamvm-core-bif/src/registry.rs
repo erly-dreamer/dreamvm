@@ -827,9 +827,8 @@ impl CoreBifRegistry {
         env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
-        EXTRA_REDUCTIONS.set(0);
-        ERROR_CAUSE.set(None);
         if slot >= EXT_PROVIDER_BASE {
+            reset_bif_call_meta(0);
             let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {
                 return BifRet::err(BifErr::BadArg);
             };
@@ -837,31 +836,40 @@ impl CoreBifRegistry {
             return call_isolated(env, |env| (ext.call)(ext_slot, env, args));
         }
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
+            reset_bif_call_meta(0);
             return (entry.func)(env, args);
         }
         let ext_idx = slot - CORE_BIF_TABLE.len();
         if let Some(ext_entry) = EXT_STDLIB_BIF_TABLE.get(ext_idx) {
+            reset_bif_call_meta(0);
             return (ext_entry.func)(env, args);
         }
         let ora_idx = ext_idx - EXT_STDLIB_BIF_TABLE.len();
         if let Some(ora_entry) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) {
+            reset_bif_call_meta(0);
             return (ora_entry.func)(env, args);
         }
         let inv_idx = ora_idx - crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
         let Some(inv_entry) = INVENTORY_CORE_BIFS.get(inv_idx) else {
+            reset_bif_call_meta(0);
             return BifRet::err(BifErr::BadArg);
         };
-        charge_reductions(inv_entry.base_cost);
+        reset_bif_call_meta(inv_entry.base_cost.saturating_sub(1));
         call_isolated(env, |env| (inv_entry.func)(env, args))
     }
 }
 
 thread_local! {
-    /// Reductions the BIF call in flight charges beyond the one every call costs.
-    static EXTRA_REDUCTIONS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-    /// The `error_info` cause of the failing BIF call in flight.
-    static ERROR_CAUSE: core::cell::Cell<Option<&'static str>> =
-        const { core::cell::Cell::new(None) };
+    /// Combined `(extra_reductions, error_cause)` metadata for the BIF call in flight.
+    /// Accessed via `.with(...)` inside `dreamvm-core-bif` to avoid `LocalKey::set`'s
+    /// non-inlined `initialize_with` wrapper on hot BIF loops.
+    static BIF_CALL_META: core::cell::Cell<(u32, Option<&'static str>)> =
+        const { core::cell::Cell::new((0, None)) };
+}
+
+#[inline]
+fn reset_bif_call_meta(extra_reductions: u32) {
+    BIF_CALL_META.with(|c| c.set((extra_reductions, None)));
 }
 
 /// Sets the `cause` the BIF call in flight reports in its `error_info` when it
@@ -869,27 +877,45 @@ thread_local! {
 /// `EXI_ID` in `erl_db.c`).
 #[inline]
 pub fn set_error_cause(cause: &'static str) {
-    ERROR_CAUSE.set(Some(cause));
+    BIF_CALL_META.with(|c| {
+        let (reds, _) = c.get();
+        c.set((reds, Some(cause)));
+    });
 }
 
 /// Returns, and clears, the cause the failing BIF call just set.
 #[inline]
 pub fn take_error_cause() -> Option<&'static str> {
-    ERROR_CAUSE.take()
+    BIF_CALL_META.with(|c| {
+        let (reds, cause) = c.get();
+        if cause.is_some() {
+            c.set((reds, None));
+        }
+        cause
+    })
 }
 
 /// Sets the total reductions the BIF call in flight charges its caller, as OTP's
 /// `BUMP_REDS`. A call always costs at least one, so `0` and `1` are the same.
-#[inline(always)]
+#[inline]
 pub fn charge_reductions(total: u32) {
-    EXTRA_REDUCTIONS.set(total.saturating_sub(1));
+    BIF_CALL_META.with(|c| {
+        let (_, cause) = c.get();
+        c.set((total.saturating_sub(1), cause));
+    });
 }
 
 /// Returns, and clears, the reductions beyond the first that the BIF call just
 /// made charges. The caller subtracts them together with the call's own one.
-#[inline(always)]
+#[inline]
 pub fn take_extra_reductions() -> u32 {
-    EXTRA_REDUCTIONS.replace(0)
+    BIF_CALL_META.with(|c| {
+        let (reds, cause) = c.get();
+        if reds != 0 {
+            c.set((0, cause));
+        }
+        reds
+    })
 }
 
 /// The size `len(argN)` names in a `#[bif(cost = "...")]` expression: a list's cons
@@ -1773,12 +1799,8 @@ fn billed_binary_copy<'call>(
     subject: RawWord,
     count: u64,
 ) -> BifRet<'call> {
-    match binary_copy_impl(env, subject, count).into_result() {
-        Ok(result) => {
-            let out_bytes = {
-                let read = env.turn_read();
-                read_binary(&read, read.brand(result.raw())).map_or(0, |v| v.as_slice().len())
-            };
+    match binary_copy_impl(env, subject, count) {
+        Ok((result, out_bytes)) => {
             let extra = u32::try_from(out_bytes >> 10).unwrap_or(u32::MAX);
             if extra > 0 {
                 charge_reductions(1u32.saturating_add(extra));
@@ -1812,35 +1834,82 @@ fn binary_copy_impl<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     subject: RawWord,
     count: u64,
-) -> BifRet<'call> {
-    let src_bytes = {
+) -> Result<(BifVal<'call>, usize), BifErr> {
+    use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_shared_refc_bin_raw};
+    use dreamvm_core_heap::origin_alloc::OriginAlloc;
+    use dreamvm_core_heap::region::{TrackedBinBox, TrackedBinVec};
+    use std::sync::Arc;
+
+    enum CopyOut {
+        Empty,
+        Inline([u8; ON_HEAP_BIN_LIMIT], usize),
+        Shared(Arc<TrackedBinBox>, usize),
+    }
+
+    let plan = {
         let read = env.turn_read();
-        read_binary_bytes_any_offset(&read, read.brand(subject))
+        let bword = read.brand(subject);
+        let owned_unaligned;
+        let aligned_view = read_binary(&read, bword);
+        let unit: &[u8] = if let Some(ref view) = aligned_view {
+            view.as_slice()
+        } else if let Some(v) = read_binary_bytes_any_offset(&read, bword) {
+            owned_unaligned = v;
+            owned_unaligned.as_slice()
+        } else {
+            return Err(BifErr::BadArg);
+        };
+
+        if count == 0 || unit.is_empty() {
+            CopyOut::Empty
+        } else {
+            let unit_bits = (unit.len() as u64).saturating_mul(8);
+            if count >= u64::MAX / unit_bits {
+                return Err(BifErr::SystemLimit);
+            }
+            let total_len = match usize::try_from(count)
+                .ok()
+                .and_then(|c| unit.len().checked_mul(c))
+            {
+                Some(len) if len <= MAX_BS_CREATE_BYTES => len,
+                _ => return Err(BifErr::SystemLimit),
+            };
+            if total_len <= ON_HEAP_BIN_LIMIT {
+                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                let ulen = unit.len();
+                for i in 0..(count as usize) {
+                    buf[i * ulen..(i + 1) * ulen].copy_from_slice(unit);
+                }
+                CopyOut::Inline(buf, total_len)
+            } else {
+                let mut out: TrackedBinVec = Vec::new_in(OriginAlloc::new());
+                if out.try_reserve_exact(total_len).is_err() {
+                    return Err(BifErr::SystemLimit);
+                }
+                out.extend_from_slice(unit);
+                while out.len() < total_len {
+                    let take = out.len().min(total_len - out.len());
+                    out.extend_from_within(..take);
+                }
+                CopyOut::Shared(Arc::new(TrackedBinBox::from(out)), total_len)
+            }
+        }
     };
-    let Some(unit) = src_bytes else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    if count == 0 || unit.is_empty() {
-        let empty = alloc_binary_raw(&mut env.ctx.heap, &[]);
-        return BifRet::ok(BifVal::from_raw_unchecked_call(empty));
+
+    match plan {
+        CopyOut::Empty => {
+            let empty = alloc_binary_raw(&mut env.ctx.heap, &[]);
+            Ok((BifVal::from_raw_unchecked_call(empty), 0))
+        }
+        CopyOut::Inline(buf, len) => {
+            let w = alloc_binary_raw(&mut env.ctx.heap, &buf[..len]);
+            Ok((BifVal::from_raw_unchecked_call(w), len))
+        }
+        CopyOut::Shared(shared, len) => {
+            let w = alloc_shared_refc_bin_raw(&mut env.ctx.heap, shared);
+            Ok((BifVal::from_raw_unchecked_call(w), len))
+        }
     }
-    let unit_bits = (unit.len() as u64).saturating_mul(8);
-    if count >= u64::MAX / unit_bits {
-        return BifRet::err(BifErr::SystemLimit);
-    }
-    let total_len = match usize::try_from(count)
-        .ok()
-        .and_then(|count| unit.len().checked_mul(count))
-    {
-        Some(len) if len <= MAX_BS_CREATE_BYTES => len,
-        _ => return BifRet::err(BifErr::SystemLimit),
-    };
-    let mut out = Vec::with_capacity(total_len);
-    for _ in 0..count {
-        out.extend_from_slice(&unit);
-    }
-    let copied = alloc_binary_raw(&mut env.ctx.heap, &out);
-    BifRet::ok(BifVal::from_raw_unchecked_call(copied))
 }
 
 // ============================================================================

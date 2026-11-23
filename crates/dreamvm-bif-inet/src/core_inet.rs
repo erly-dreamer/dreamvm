@@ -2886,6 +2886,19 @@ fn cbif_socket_send_common_now<'ctx, 'call, 'vm>(
                 _ => None,
             };
             (r, slice.len(), rest)
+        } else if flags == 0
+            && let Some(vectored) =
+                try_send_vectored_iodata(&read, data_v.raw(), &res, public_wrapper)
+        {
+            match vectored {
+                Ok(v) => v,
+                Err(VectoredSendAbort::Closed) => {
+                    return alloc_error_atom(env.ctx, env.atoms, "closed");
+                }
+                Err(VectoredSendAbort::SystemLimit) => {
+                    return BifRet::err(BifErr::SystemLimit);
+                }
+            }
         } else {
             let data = match read_iodata(env.ctx, data_v.raw(), MAX_INET_IO_BYTES) {
                 Ok(d) => d,
@@ -3632,7 +3645,12 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
                     .read_bytes
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
-                let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+                let bin = if bytes.len() <= dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT {
+                    alloc_binary_raw(&mut env.ctx.heap, &bytes)
+                } else {
+                    let shared = Arc::new(dreamvm_core_heap::region::TrackedBinBox::from(bytes));
+                    dreamvm_core_heap::binary::alloc_shared_refc_bin_raw(&mut env.ctx.heap, shared)
+                };
                 alloc_received(env, &res, select_ref, bin)
             }
             ReadNow::Error(reason, bytes) => alloc_recv_error(env, reason, &bytes),
@@ -3672,12 +3690,141 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
     })
 }
 
+enum VectoredSendAbort {
+    Closed,
+    SystemLimit,
+}
+
+type VectoredSendResult = Result<(io::Result<usize>, usize, Option<Vec<u8>>), VectoredSendAbort>;
+
+/// Zero-copy `writev` (`send_vectored`) fast path for nested binary iodata lists (such as TLS
+/// `[Header5B, Ciphertext16KiB]`) containing up to `16` aligned binaries (`0` `Vec<u8>` copies).
+fn try_send_vectored_iodata(
+    read: &TurnRead<'_, '_>,
+    root: RawWord,
+    res: &CoreSocketResource,
+    public_wrapper: bool,
+) -> Option<VectoredSendResult> {
+    use dreamvm_core_heap::binary::BinView;
+    use dreamvm_core_word::TAG_CONS;
+
+    if root.is_nil() {
+        return None;
+    }
+    let mut stack = [RawWord::nil(); 16];
+    let mut sp = 0usize;
+    stack[0] = root;
+    sp += 1;
+
+    let mut views: [Option<BinView<'_>>; 16] = [const { None }; 16];
+    let mut view_cnt = 0usize;
+    let mut total_len = 0usize;
+
+    while sp > 0 {
+        sp -= 1;
+        let mut cur = stack[sp];
+        while !cur.is_nil() {
+            if let Some(v) = read_binary(read, read.brand(cur)) {
+                let sl = bin_view_slice(&v);
+                if !sl.is_empty() {
+                    total_len = total_len.saturating_add(sl.len());
+                    if total_len > MAX_INET_IO_BYTES {
+                        return Some(Err(VectoredSendAbort::SystemLimit));
+                    }
+                    if view_cnt >= views.len() {
+                        return None;
+                    }
+                    views[view_cnt] = Some(v);
+                    view_cnt += 1;
+                }
+                break;
+            }
+            if (cur.0 & TAG_MASK) != TAG_CONS {
+                return None;
+            }
+            let (head_bw, tail_bw) = read.as_cons(read.brand(cur))?;
+            let head = head_bw.raw();
+            let tail = tail_bw.raw();
+            if head.is_nil() {
+                cur = tail;
+                continue;
+            }
+            if let Some(v) = read_binary(read, head_bw) {
+                let sl = bin_view_slice(&v);
+                if !sl.is_empty() {
+                    total_len = total_len.saturating_add(sl.len());
+                    if total_len > MAX_INET_IO_BYTES {
+                        return Some(Err(VectoredSendAbort::SystemLimit));
+                    }
+                    if view_cnt >= views.len() {
+                        return None;
+                    }
+                    views[view_cnt] = Some(v);
+                    view_cnt += 1;
+                }
+                cur = tail;
+                continue;
+            }
+            if (head.0 & TAG_MASK) == TAG_CONS {
+                if !tail.is_nil() {
+                    if sp >= stack.len() {
+                        return None;
+                    }
+                    stack[sp] = tail;
+                    sp += 1;
+                }
+                cur = head;
+                continue;
+            }
+            return None;
+        }
+    }
+
+    if view_cnt == 0 {
+        return None;
+    }
+
+    let mut iov = [io::IoSlice::new(&[]); 16];
+    for i in 0..view_cnt {
+        if let Some(ref v) = views[i] {
+            iov[i] = io::IoSlice::new(bin_view_slice(v));
+        }
+    }
+    let r = {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return Some(Err(VectoredSendAbort::Closed));
+        };
+        sock.send_vectored(&iov[..view_cnt])
+    };
+    let rest = match &r {
+        Ok(n) if *n < total_len && public_wrapper => {
+            let mut rem = Vec::with_capacity(total_len - *n);
+            let mut skip = *n;
+            for slice in &iov[..view_cnt] {
+                if skip >= slice.len() {
+                    skip -= slice.len();
+                } else {
+                    rem.extend_from_slice(&slice[skip..]);
+                    skip = 0;
+                }
+            }
+            Some(rem)
+        }
+        _ => None,
+    };
+    Some(Ok((r, total_len, rest)))
+}
+
 /// One nonblocking receive attempt; bytes already consumed travel with every
 /// outcome so a stream never loses data it read before blocking or failing.
 enum ReadNow {
     /// Complete single-shot read stored in `&scratch[..n]` (`0` `Vec<u8>` allocs).
     InScratch(usize),
-    Data(Vec<u8>),
+    Data(dreamvm_core_heap::region::TrackedBinVec),
     Error(&'static str, Vec<u8>),
     WouldBlock(Vec<u8>),
 }
@@ -3693,6 +3840,9 @@ fn read_stream_now(
     flags: nix::sys::socket::MsgFlags,
     scratch: &mut [u8],
 ) -> ReadNow {
+    use dreamvm_core_heap::origin_alloc::OriginAlloc;
+    use dreamvm_core_heap::region::TrackedBinVec;
+
     let peek = flags.contains(nix::sys::socket::MsgFlags::MSG_PEEK);
     let chunk_cap = DEFAULT_RECV_CHUNK_BYTES.min(scratch.len());
     // Fast single-shot path (`0` Vec allocation on common recv / WouldBlock).
@@ -3715,12 +3865,12 @@ fn read_stream_now(
             Ok(0) => return ReadNow::Error("closed", Vec::new()),
             Ok(n) if n >= want || peek => return ReadNow::InScratch(n),
             Ok(n) => {
-                let mut output = Vec::with_capacity(want);
+                let mut output: TrackedBinVec = Vec::with_capacity_in(want, OriginAlloc::new());
                 output.extend_from_slice(&scratch[..n]);
                 loop {
                     let take = (want - output.len()).min(chunk_cap);
                     match nix::sys::socket::recv(fd, &mut scratch[..take], flags) {
-                        Ok(0) => return ReadNow::Error("closed", output),
+                        Ok(0) => return ReadNow::Error("closed", output.to_vec()),
                         Ok(m) => {
                             output.extend_from_slice(&scratch[..m]);
                             if output.len() >= want || peek {
@@ -3730,9 +3880,9 @@ fn read_stream_now(
                         Err(errno) => {
                             let e = io::Error::from_raw_os_error(errno as i32);
                             if e.kind() == io::ErrorKind::WouldBlock {
-                                return ReadNow::WouldBlock(output);
+                                return ReadNow::WouldBlock(output.to_vec());
                             }
-                            return ReadNow::Error(io_reason(&e), output);
+                            return ReadNow::Error(io_reason(&e), output.to_vec());
                         }
                     }
                 }
@@ -3747,14 +3897,18 @@ fn read_stream_now(
         }
     }
 
-    let mut output = Vec::new();
-    let mut recv_into = |output: &mut Vec<u8>, take: usize| -> Result<usize, io::Error> {
+    let mut output: TrackedBinVec = if want > 0 {
+        Vec::with_capacity_in(want, OriginAlloc::new())
+    } else {
+        Vec::new_in(OriginAlloc::new())
+    };
+    let mut recv_into = |output: &mut TrackedBinVec, take: usize| -> Result<usize, io::Error> {
         let n = nix::sys::socket::recv(fd, &mut scratch[..take], flags)
             .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
         output.extend_from_slice(&scratch[..n]);
         Ok(n)
     };
-    let closed = |output: Vec<u8>| ReadNow::Error("closed", output);
+    let closed = |output: TrackedBinVec| ReadNow::Error("closed", output.to_vec());
     if want == 0 {
         'reads: for _ in 0..reads {
             let mut remaining = size;
@@ -3770,11 +3924,11 @@ fn read_stream_now(
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         if output.is_empty() {
-                            return ReadNow::WouldBlock(output);
+                            return ReadNow::WouldBlock(Vec::new());
                         }
                         break 'reads;
                     }
-                    Err(e) => return ReadNow::Error(io_reason(&e), output),
+                    Err(e) => return ReadNow::Error(io_reason(&e), output.to_vec()),
                 }
             }
         }
@@ -3786,8 +3940,10 @@ fn read_stream_now(
             Ok(0) => return closed(output),
             Ok(_) if output.len() >= want || peek => return ReadNow::Data(output),
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return ReadNow::WouldBlock(output),
-            Err(e) => return ReadNow::Error(io_reason(&e), output),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return ReadNow::WouldBlock(output.to_vec());
+            }
+            Err(e) => return ReadNow::Error(io_reason(&e), output.to_vec()),
         }
     }
 }
@@ -3814,7 +3970,9 @@ fn read_message_now(
             }
         };
     }
-    let mut output = vec![0u8; cap];
+    let mut output: dreamvm_core_heap::region::TrackedBinVec =
+        Vec::with_capacity_in(cap, dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+    output.resize(cap, 0);
     match nix::sys::socket::recv(fd, &mut output, flags) {
         Ok(n) => {
             // MSG_TRUNC may report the original length; keep initialized bytes.

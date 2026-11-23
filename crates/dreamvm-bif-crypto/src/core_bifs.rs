@@ -10,8 +10,7 @@ use dreamvm_core_bif::compat_v1_shim::{
 };
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifRet, BifVal};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_core_heap::cold_resources::read_cold_handle;
+use dreamvm_core_heap::binary::read_binary;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_TUPLE,
 };
@@ -22,10 +21,10 @@ use num_traits::Zero as _;
 use ring::rand::SecureRandom as _;
 
 use crate::cipher_selected::{
-    AeadAppendedDirectOutput, AeadAppendedOutput, AeadDirectOutput, AeadOutput, AeadState, AeadTag,
-    CipherFailure, CipherOptions, CipherPadding, StreamState, aead_badarg, aead_cipher_valid,
-    aead_error, aead_run_direct, aead_run_resolved, api_badarg, init_stream_state_raw,
-    run_one_time_cipher,
+    AeadAlgorithm, AeadAppendedDirectOutput, AeadAppendedOutput, AeadDirectOutput, AeadOutput,
+    AeadState, AeadTag, CipherFailure, CipherOptions, CipherPadding, StreamState, aead_badarg,
+    aead_cipher_valid, aead_error, aead_run_direct, aead_run_resolved, api_badarg,
+    init_stream_state_raw, run_one_time_cipher, run_one_time_cipher_direct,
 };
 use crate::generate_key::{
     KeyFailure, RsaRequest, RsaWorkError, compute_ec_named, compute_evp_key, generate_ec_named,
@@ -119,7 +118,7 @@ struct CoreCipherRes {
 }
 
 struct CoreAeadRes {
-    state: Mutex<Option<AeadState>>,
+    state: AeadState,
 }
 
 fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
@@ -732,11 +731,7 @@ fn impl_aead_cipher_init_nif<'call>(
         Err(f) => return raise_cipher(call, f),
     };
     let state = AeadState::new(algo, key.into_owned(), tag_len, encrypt);
-    call.return_built(|b| {
-        b.resource(CoreAeadRes {
-            state: Mutex::new(Some(state)),
-        })
-    })
+    call.return_built(|b| b.resource(CoreAeadRes { state }))
 }
 
 fn impl_aead_cipher_nif_4<'call>(
@@ -747,14 +742,7 @@ fn impl_aead_cipher_nif_4<'call>(
         // Validate state first per aead.c::aead_cipher_nif/4
         let has_state = args
             .get(0)
-            .and_then(|t| {
-                t.with_resource::<CoreAeadRes, _>(|res| {
-                    res.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_some()
-                })
-            })
+            .and_then(|t| t.with_resource::<CoreAeadRes, _>(|_| true))
             .unwrap_or(false);
         if !has_state {
             return raise_cipher(call, aead_badarg(244, 0, "Bad State"));
@@ -763,14 +751,7 @@ fn impl_aead_cipher_nif_4<'call>(
     };
     let has_state = args
         .get(0)
-        .and_then(|t| {
-            t.with_resource::<CoreAeadRes, _>(|res| {
-                res.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-            })
-        })
+        .and_then(|t| t.with_resource::<CoreAeadRes, _>(|_| true))
         .unwrap_or(false);
     if !has_state {
         return raise_cipher(call, aead_badarg(244, 0, "Bad State"));
@@ -786,10 +767,7 @@ fn impl_aead_cipher_nif_4<'call>(
     };
     let Some(outcome) = args.get(0).and_then(|t| {
         t.with_resource::<CoreAeadRes, _>(|res| {
-            let guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(state) = guard.as_ref() else {
-                return Err(aead_badarg(244, 0, "Bad State"));
-            };
+            let state = &res.state;
             let split = if state.encrypt {
                 None
             } else {
@@ -2300,8 +2278,100 @@ fn alloc_tuple2_on_heap(
     }
 }
 
+struct CryptoCipherAtomCache {
+    atoms_ptr: usize,
+    aead_slots: [(u32, AeadAlgorithm, u8); 8],
+    aead_next: usize,
+    stream_slots: [(u32, &'static str); 8],
+    stream_next: usize,
+}
+
+impl CryptoCipherAtomCache {
+    const fn new() -> Self {
+        Self {
+            atoms_ptr: 0,
+            aead_slots: [(u32::MAX, AeadAlgorithm::AesGcm, 0); 8],
+            aead_next: 0,
+            stream_slots: [(u32::MAX, ""); 8],
+            stream_next: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn ensure_table(&mut self, atoms: &dreamvm_core_word::AtomTable) {
+        let ptr = core::ptr::from_ref(atoms) as usize;
+        if self.atoms_ptr != ptr {
+            *self = Self::new();
+            self.atoms_ptr = ptr;
+        }
+    }
+
+    #[inline(always)]
+    fn resolve_aead(
+        &mut self,
+        atoms: &dreamvm_core_word::AtomTable,
+        cipher_atom: u32,
+        key_len: usize,
+    ) -> Option<AeadAlgorithm> {
+        self.ensure_table(atoms);
+        for &(a, algo, req_klen) in &self.aead_slots {
+            if a == cipher_atom {
+                if req_klen == 0 {
+                    return matches!(key_len, 16 | 24 | 32).then_some(algo);
+                }
+                return (usize::from(req_klen) == key_len).then_some(algo);
+            }
+        }
+        let algo = atoms.with_str(cipher_atom, |name| {
+            let a = aead_cipher_valid(name, key_len, false).ok()?;
+            let req_klen = match name {
+                "aes_gcm" | "aes_ccm" => 0u8,
+                _ => u8::try_from(key_len).ok()?,
+            };
+            Some((a, req_klen))
+        })??;
+        let idx = self.aead_next & 7;
+        self.aead_next = self.aead_next.wrapping_add(1);
+        self.aead_slots[idx] = (cipher_atom, algo.0, algo.1);
+        Some(algo.0)
+    }
+
+    #[inline(always)]
+    fn resolve_fast_stream(
+        &mut self,
+        atoms: &dreamvm_core_word::AtomTable,
+        cipher_atom: u32,
+    ) -> Option<&'static str> {
+        self.ensure_table(atoms);
+        for &(a, name) in &self.stream_slots {
+            if a == cipher_atom {
+                return (!name.is_empty()).then_some(name);
+            }
+        }
+        let static_name = atoms.with_str(cipher_atom, |s| match s {
+            "aes_128_ctr" => "aes_128_ctr",
+            "aes_192_ctr" => "aes_192_ctr",
+            "aes_256_ctr" => "aes_256_ctr",
+            "aes_ctr" => "aes_ctr",
+            "chacha20" => "chacha20",
+            _ => "",
+        })?;
+        let idx = self.stream_next & 7;
+        self.stream_next = self.stream_next.wrapping_add(1);
+        self.stream_slots[idx] = (cipher_atom, static_name);
+        (!static_name.is_empty()).then_some(static_name)
+    }
+}
+
+thread_local! {
+    static CRYPTO_ATOM_TLS: std::cell::RefCell<CryptoCipherAtomCache> = const {
+        std::cell::RefCell::new(CryptoCipherAtomCache::new())
+    };
+}
+
 /// Zero-copy fast path for `crypto:ng_crypto_one_time_nif/5` (backing `crypto_one_time/4,5`).
-/// Borrows `Key`, `IV`, and `Data` directly via `TurnRead` with zero input `Vec<u8>` allocations;
+/// Borrows `Key`, `IV`, and `Data` directly via `TurnRead` with zero input `Vec<u8>` allocations
+/// and writes stream cipher outputs (`aes_*_ctr`, `chacha20`) directly into `HeapBin` / `TrackedBinVec`;
 /// delegates iodata lists, proplist/map options, and all error paths to `impl_ng_crypto_one_time_nif`
 /// to preserve 100% of OTP 29 `error_info`.
 fn try_ng_crypto_one_time_nif_5_fast<'call>(
@@ -2318,7 +2388,7 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
     };
     let cipher_atom = cipher_v.raw().as_atom()?;
     let iv_is_undef = iv_v.raw().as_atom() == Some(ATOM_UNDEFINED);
-    let out_bytes = {
+    let direct_out = {
         let read = env.turn_read();
         let key_view = read_binary(&read, read.brand(key_v.raw()))?;
         let iv_view = if iv_is_undef {
@@ -2331,25 +2401,40 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
         if data.len() > i32::MAX as usize {
             return None;
         }
-        let options = CipherOptions {
-            encrypt,
-            padding: CipherPadding::Undefined,
-        };
-        let state = env
-            .atoms
-            .with_str(cipher_atom, |name| {
-                init_stream_state_raw(
-                    name,
-                    key_view.as_slice(),
-                    iv_view.as_ref().map(|v| v.as_slice()),
-                    iv_is_undef,
-                    options,
-                )
-            })?
-            .ok()?;
-        run_one_time_cipher(state, data).ok()?
+        let fast_name =
+            CRYPTO_ATOM_TLS.with(|c| c.borrow_mut().resolve_fast_stream(env.atoms, cipher_atom));
+        if let Some(name) = fast_name
+            && let Some(out) = run_one_time_cipher_direct(
+                name,
+                key_view.as_slice(),
+                iv_view.as_ref().map(|v| v.as_slice()),
+                iv_is_undef,
+                data,
+            )
+            .ok()?
+        {
+            out
+        } else {
+            let options = CipherOptions {
+                encrypt,
+                padding: CipherPadding::Undefined,
+            };
+            let state = env
+                .atoms
+                .with_str(cipher_atom, |name| {
+                    init_stream_state_raw(
+                        name,
+                        key_view.as_slice(),
+                        iv_view.as_ref().map(|v| v.as_slice()),
+                        iv_is_undef,
+                        options,
+                    )
+                })?
+                .ok()?;
+            crate::cipher_selected::DirectBinOut::Owned(run_one_time_cipher(state, data).ok()?)
+        }
     };
-    let w = alloc_binary_raw(&mut env.ctx.heap, &out_bytes);
+    let w = direct_out.alloc_on_heap(&mut env.ctx.heap);
     Some(BifRet::ok(BifVal::from_raw_unchecked_call(w)))
 }
 
@@ -2433,12 +2518,10 @@ fn try_aead_cipher_nif_7_fast<'call>(
         {
             return None;
         }
-        let algo = env
-            .atoms
-            .with_str(cipher_atom, |name| {
-                aead_cipher_valid(name, key.len(), false)
-            })?
-            .ok()?;
+        let algo = CRYPTO_ATOM_TLS.with(|c| {
+            c.borrow_mut()
+                .resolve_aead(env.atoms, cipher_atom, key.len())
+        })?;
         aead_run_direct(algo, key, iv, data, aad, &tag).ok()?
     };
     match out {
@@ -2502,15 +2585,17 @@ fn try_aead_cipher_nif_4_fast<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> Option<BifRet<'call>> {
+    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle_in_heap};
+
     let [state_v, iv_v, data_v, aad_v] = args else {
         return None;
     };
+    let id = read_cold_handle_in_heap(&env.ctx.heap, state_v.raw())?;
+    if id.kind != ColdKind::Resource {
+        return None;
+    }
     let out = {
         let read = env.turn_read();
-        let id = read_cold_handle(&read, read.brand(state_v.raw()))?;
-        let res = env
-            .resources
-            .get_resource_arc::<CoreAeadRes>(id.slot_idx, id.generation)?;
         let iv_view = read_binary(&read, read.brand(iv_v.raw()))?;
         let data_view = read_binary(&read, read.brand(data_v.raw()))?;
         let aad_view = read_binary(&read, read.brand(aad_v.raw()))?;
@@ -2518,16 +2603,18 @@ fn try_aead_cipher_nif_4_fast<'call>(
         if data.len() > i32::MAX as usize {
             return None;
         }
-        let guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard.as_ref()?;
-        let split = if state.encrypt {
-            None
-        } else {
-            Some(data.len().checked_sub(state.tag_len)?)
-        };
-        state
-            .run_appended_direct(iv_view.as_slice(), data, aad_view.as_slice(), split)
-            .ok()?
+        env.resources
+            .with_resource::<CoreAeadRes, _>(id.slot_idx, id.generation, |res| {
+                let state = &res.state;
+                let split = if state.encrypt {
+                    None
+                } else {
+                    Some(data.len().checked_sub(state.tag_len)?)
+                };
+                state
+                    .run_appended_direct(iv_view.as_slice(), data, aad_view.as_slice(), split)
+                    .ok()
+            })??
     };
     match out {
         AeadAppendedDirectOutput::Bytes(bytes) => {
@@ -3039,6 +3126,108 @@ mod zero_copy_aead_tests {
                     let read = env.turn_read();
                     assert_eq!(
                         read_binary(&read, read.brand(ctr_pt)).unwrap().as_slice(),
+                        &big_pt[128..128 + 2048]
+                    );
+                }
+
+                // 4. Exercise 4-entry AEAD & AES-CTR key-schedule cache + eviction (> 4 keys)
+                //    and lock-free `aead_cipher_init_nif/4` + `aead_cipher_nif/4`.
+                let cipher_aes256_gcm = RawWord::atom(atoms.intern("aes_256_gcm"));
+                for kbyte in 1u8..=6 {
+                    let k_dyn = alloc_binary_raw(&mut env.ctx.heap, &[kbyte; 32]);
+                    let enc = cbif_aead_cipher_nif_7(
+                        &mut env,
+                        &[
+                            BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
+                            BifVal::from_raw_unchecked_call(k_dyn),
+                            BifVal::from_raw_unchecked_call(iv_w),
+                            BifVal::from_raw_unchecked_call(pt_w),
+                            BifVal::from_raw_unchecked_call(aad_w),
+                            BifVal::from_raw_unchecked_call(RawWord::small(16)),
+                            BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        ],
+                    )
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                    let et = env.ctx.heap.object_tail(enc, TAG_TUPLE).unwrap();
+                    let (c_w, t_w) = (et[1], et[2]);
+                    let dec = cbif_aead_cipher_nif_7(
+                        &mut env,
+                        &[
+                            BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
+                            BifVal::from_raw_unchecked_call(k_dyn),
+                            BifVal::from_raw_unchecked_call(iv_w),
+                            BifVal::from_raw_unchecked_call(c_w),
+                            BifVal::from_raw_unchecked_call(aad_w),
+                            BifVal::from_raw_unchecked_call(t_w),
+                            BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        ],
+                    )
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                    let read = env.turn_read();
+                    assert_eq!(
+                        read_binary(&read, read.brand(dec)).unwrap().as_slice(),
+                        small_pt
+                    );
+                }
+
+                let enc_state = cbif_aead_cipher_init_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
+                        BifVal::from_raw_unchecked_call(k32_w),
+                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let dec_state = cbif_aead_cipher_init_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
+                        BifVal::from_raw_unchecked_call(k32_w),
+                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let tls_sealed = cbif_aead_cipher_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(enc_state),
+                        BifVal::from_raw_unchecked_call(iv_w),
+                        BifVal::from_raw_unchecked_call(sub_w),
+                        BifVal::from_raw_unchecked_call(aad_w),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let tls_opened = cbif_aead_cipher_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(dec_state),
+                        BifVal::from_raw_unchecked_call(iv_w),
+                        BifVal::from_raw_unchecked_call(tls_sealed),
+                        BifVal::from_raw_unchecked_call(aad_w),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                {
+                    let read = env.turn_read();
+                    assert_eq!(
+                        read_binary(&read, read.brand(tls_opened))
+                            .unwrap()
+                            .as_slice(),
                         &big_pt[128..128 + 2048]
                     );
                 }
