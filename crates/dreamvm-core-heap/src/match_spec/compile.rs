@@ -8,8 +8,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use dreamvm_core_word::{
-    AtomTable, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, SPACE_LITERAL, TAG_BOXED,
-    TAG_CONS, TAG_TUPLE,
+    ATOM_TRUE, AtomTable, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, SPACE_LITERAL,
+    TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use super::lint::{Dialect, variable_of};
@@ -258,12 +258,228 @@ impl Form {
     }
 }
 
+/// Variable binding extracted from a flat tuple head at `elem_offset` (`1..=arity`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastVarBinding {
+    pub elem_offset: u16,
+    pub slot: u16,
+    pub repeat: bool,
+}
+
+/// Precompiled SIMD-friendly mask & expected words for a flat `Pat::Tuple` head.
+#[derive(Clone, Debug)]
+pub(crate) struct FastTupleHead {
+    /// `1 + arity` words: `[tuple_header(arity), expected_1, ..., expected_arity]`.
+    pub expected: Vec<u64>,
+    /// `u64::MAX` at index `0` and fixed immediate literals, `0` at wildcards/vars.
+    pub mask: Vec<u64>,
+    pub bindings: Vec<FastVarBinding>,
+}
+
+/// Scalar/constant operand in a fast guard or body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FastOperand {
+    Var(u16),
+    Const(RawWord),
+}
+
+/// Zero-allocation structured guard expression.
+#[derive(Clone, Debug)]
+pub(crate) enum FastGuard {
+    Cmp {
+        op: Bif,
+        lhs: FastOperand,
+        rhs: FastOperand,
+    },
+    IsType {
+        op: Bif,
+        arg: FastOperand,
+    },
+    AndAlso(Vec<FastGuard>),
+    OrElse(Vec<FastGuard>),
+}
+
+/// Zero-`Scratch` structured table body expression.
+#[derive(Clone, Debug)]
+pub(crate) enum FastBody {
+    True,
+    WholeRow,
+    Const(RawWord),
+    Var(u16),
+    AllBindings,
+    FlatTuple(Vec<FastOperand>),
+}
+
+/// Pre-analyzed fast execution plan for common structured ETS clauses.
+#[derive(Clone, Debug)]
+pub(crate) struct FastClausePlan {
+    pub head: FastTupleHead,
+    pub guards: Vec<FastGuard>,
+    pub body: FastBody,
+}
+
 /// One compiled clause.
 #[derive(Clone, Debug)]
 pub(crate) struct Clause {
     pub head: Pat,
     pub guards: Vec<Expr>,
     pub body: Vec<Expr>,
+    pub fast: Option<FastClausePlan>,
+}
+
+impl Clause {
+    pub(crate) fn new(head: Pat, guards: Vec<Expr>, body: Vec<Expr>, dialect: Dialect) -> Self {
+        let fast = if dialect == Dialect::Table {
+            build_fast_clause_plan(&head, &guards, &body)
+        } else {
+            None
+        };
+        Self {
+            head,
+            guards,
+            body,
+            fast,
+        }
+    }
+}
+
+fn build_fast_operand(expr: &Expr) -> Option<FastOperand> {
+    match expr {
+        Expr::Var(s) => u16::try_from(*s).ok().map(FastOperand::Var),
+        Expr::Const(w) => Some(FastOperand::Const(*w)),
+        _ => None,
+    }
+}
+
+fn build_fast_guard(expr: &Expr) -> Option<FastGuard> {
+    match expr {
+        Expr::Call(
+            op @ (Bif::Gt
+            | Bif::Ge
+            | Bif::Lt
+            | Bif::Le
+            | Bif::ExactEq
+            | Bif::Eq
+            | Bif::ExactNe
+            | Bif::Ne),
+            args,
+        ) if args.len() == 2 => Some(FastGuard::Cmp {
+            op: *op,
+            lhs: build_fast_operand(&args[0])?,
+            rhs: build_fast_operand(&args[1])?,
+        }),
+        Expr::Call(
+            op @ (Bif::IsAtom
+            | Bif::IsInteger
+            | Bif::IsFloat
+            | Bif::IsNumber
+            | Bif::IsPid
+            | Bif::IsPort
+            | Bif::IsTuple
+            | Bif::IsMap
+            | Bif::IsBinary
+            | Bif::IsBoolean),
+            args,
+        ) if args.len() == 1 => Some(FastGuard::IsType {
+            op: *op,
+            arg: build_fast_operand(&args[0])?,
+        }),
+        Expr::AndAlso(items) if !items.is_empty() => Some(FastGuard::AndAlso(
+            items
+                .iter()
+                .map(build_fast_guard)
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        Expr::OrElse(items) if !items.is_empty() => Some(FastGuard::OrElse(
+            items
+                .iter()
+                .map(build_fast_guard)
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        _ => None,
+    }
+}
+
+fn build_fast_clause_plan(head: &Pat, guards: &[Expr], body: &[Expr]) -> Option<FastClausePlan> {
+    let Pat::Tuple(pats) = head else {
+        return None;
+    };
+    if pats.is_empty() || pats.len() > 32 {
+        return None;
+    }
+    let mut expected = Vec::with_capacity(1 + pats.len());
+    let mut mask = Vec::with_capacity(1 + pats.len());
+    let mut bindings = Vec::new();
+    expected.push(RawWord::tuple_header(pats.len()).0);
+    mask.push(u64::MAX);
+    let mut seen_vars = 0u64;
+    for (idx, p) in pats.iter().enumerate() {
+        match p {
+            Pat::Wildcard => {
+                expected.push(0);
+                mask.push(0);
+            }
+            Pat::Nil => {
+                expected.push(RawWord::nil().0);
+                mask.push(u64::MAX);
+            }
+            Pat::Literal(w) if !w.is_direct_ptr() && w.as_overflow_ref().is_none() => {
+                expected.push(w.0);
+                mask.push(u64::MAX);
+            }
+            Pat::Var(s) if (*s as usize) < 64 => {
+                expected.push(0);
+                mask.push(0);
+                let bit = 1u64 << *s;
+                let repeat = (seen_vars & bit) != 0;
+                seen_vars |= bit;
+                bindings.push(FastVarBinding {
+                    elem_offset: (idx + 1) as u16,
+                    slot: *s as u16,
+                    repeat,
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    let mut fast_guards = Vec::with_capacity(guards.len());
+    for g in guards {
+        if let Expr::Const(w) = g
+            && *w == RawWord::atom(ATOM_TRUE)
+        {
+            continue;
+        }
+        fast_guards.push(build_fast_guard(g)?);
+    }
+
+    let [single_body] = body else {
+        return None;
+    };
+    let fast_body = match single_body {
+        Expr::Const(w) if *w == RawWord::atom(ATOM_TRUE) => FastBody::True,
+        Expr::Const(w) if !w.is_direct_ptr() && w.as_overflow_ref().is_none() => FastBody::Const(*w),
+        Expr::WholeRow => FastBody::WholeRow,
+        Expr::Var(s) => FastBody::Var(u16::try_from(*s).ok()?),
+        Expr::AllBindings => FastBody::AllBindings,
+        Expr::Tuple(elems) if elems.len() <= 16 => FastBody::FlatTuple(
+            elems
+                .iter()
+                .map(build_fast_operand)
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        _ => return None,
+    };
+
+    Some(FastClausePlan {
+        head: FastTupleHead {
+            expected,
+            mask,
+            bindings,
+        },
+        guards: fast_guards,
+        body: fast_body,
+    })
 }
 
 /// A compiled spec: its clauses, the number of variable slots its bindings
@@ -339,7 +555,7 @@ pub(crate) fn compile(
         };
         let guards = compiler.expr_list(heap, guards)?;
         let body = compiler.expr_list(heap, body)?;
-        clauses.push(Clause { head, guards, body });
+        clauses.push(Clause::new(head, guards, body, dialect));
     }
     let Compiler {
         mut words,
@@ -390,11 +606,12 @@ pub(crate) fn compile_match_object(
         words, bins, cold, ..
     } = compiler;
     Ok(Program {
-        clauses: vec![Clause {
+        clauses: vec![Clause::new(
             head,
-            guards: Vec::new(),
-            body: vec![Expr::WholeRow],
-        }],
+            Vec::new(),
+            vec![Expr::WholeRow],
+            Dialect::Table,
+        )],
         slots: slots.len(),
         consts: DetachedRow {
             words,

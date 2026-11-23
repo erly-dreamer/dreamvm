@@ -238,6 +238,39 @@ impl CompiledMatchSpec {
         m.value == RawWord::atom(ATOM_TRUE)
     }
 
+    /// Evaluates whether `row` matches and produces `true` (`0` heap/scratch words on structured specs).
+    #[inline]
+    pub(crate) fn matches_true(
+        &self,
+        row: &DetachedRow,
+        state: &mut ScanState,
+        atoms: Option<&AtomTable>,
+        host: &dyn Host,
+    ) -> bool {
+        if let Some(res) = run::try_fast_matches_true(&self.program, row, atoms) {
+            return res;
+        }
+        self.run_row(row, state, atoms, host)
+            .is_some_and(|m| Self::is_true(&m))
+    }
+
+    /// Evaluates `row` and materializes a matched body directly onto `heap` (`0` `Scratch` staging on structured specs).
+    #[inline]
+    pub(crate) fn eval_to_heap(
+        &self,
+        row: &DetachedRow,
+        state: &mut ScanState,
+        atoms: Option<&AtomTable>,
+        host: &dyn Host,
+        heap: &mut HeapMut<'_>,
+    ) -> Option<RawWord> {
+        if let Some(res) = run::try_fast_eval_to_heap(&self.program, row, atoms, heap) {
+            return res;
+        }
+        let m = self.run_row(row, state, atoms, host)?;
+        Some(self.value_to_heap(row, state, &m, heap))
+    }
+
     /// Copies a matched row's body value into `heap`.
     pub(crate) fn value_to_heap(
         &self,
@@ -274,11 +307,12 @@ impl CompiledTraceMatchSpec {
     pub fn compile_all_true() -> Self {
         Self {
             program: Program::without_constants(
-                vec![Clause {
-                    head: Pat::Wildcard,
-                    guards: Vec::new(),
-                    body: Vec::new(),
-                }],
+                vec![Clause::new(
+                    Pat::Wildcard,
+                    Vec::new(),
+                    Vec::new(),
+                    Dialect::Trace,
+                )],
                 0,
             ),
         }

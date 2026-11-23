@@ -16,7 +16,10 @@
 //! - `binary` (`#[forbid(unsafe_code)]`): `HeapBin`, `RefcBin`, `WritableBin` (`bs_append`), and
 //!   4-word `SubBin` with Rust `1.98` `[u8]::subslice_range` zero-`unsafe` windowing.
 //! - `bs_match` (`#[forbid(unsafe_code)]`): 4-word inline `HDR_MATCH_CTX` (`0` `ColdSlot`s).
-//! - `ets` (`#[forbid(unsafe_code)]`): 16-shard `SPACE_DETACHED` `ShardedEtsSet` (`OriginAlloc<Ets>`).
+//! - `ets` (`#[forbid(unsafe_code)]`): thin compatibility facade and `EtsRegistry` over `ets_full`.
+//! - `ets_full` (`#[forbid(unsafe_code)]`): `128 B` cache-aligned lock-striped `DbTableHash` (`Set`,
+//!   `Bag`, `DuplicateBag`) with inline scalar keys, `64`-stripe `decentralized_counters`, and
+//!   contention-adapting `DbTableCATree` (`OrderedSet`) under `OriginAlloc<Ets>`.
 
 #[allow(unsafe_code)]
 pub mod origin_alloc;

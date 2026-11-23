@@ -6,7 +6,7 @@
 //! `SPACE_DETACHED` `DetachedRow` slabs accounted under `OriginAlloc<Ets>`.
 
 use core::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -21,15 +21,16 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
 use dreamvm_core_heap::ets_full::{
-    CounterOp, DetachedRow, EtsTable, EtsTableType, WalkFrom, cmp_partly_bound, is_ms_wildcard,
-    ms_has_map, ms_is_fully_bound, partly_bound_can_match, term_eq_exact_cross,
+    CounterOp, DetachedRow, EtsTable, EtsTableOptions, EtsTableType, EtsWriteConcurrency, WalkFrom,
+    cmp_partly_bound, is_ms_wildcard, ms_has_map, ms_is_fully_bound, partly_bound_can_match,
+    term_eq_exact_cross,
 };
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
 use dreamvm_core_heap::region::{HeapErr, HeapMut};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW, HDR_LOCAL_REF,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 
 pub use crate::types::{
@@ -238,6 +239,23 @@ const fn u8_to_access(raw: u8) -> AccessMode {
     }
 }
 
+type CompiledMsAndHeads = (Arc<CompiledMatchSpec>, Option<Box<[RawWord]>>);
+
+struct CachedLiteralMs {
+    lit_ptr: usize,
+    lit_version: u64,
+    atoms_ptr: usize,
+    ms_raw: u64,
+    ms: Arc<CompiledMatchSpec>,
+    heads: Box<[RawWord]>,
+}
+
+#[derive(Default)]
+struct LiteralMsCache {
+    slots: [Option<CachedLiteralMs>; 4],
+    next_evict: usize,
+}
+
 /// Re-hosted ETS table wrapping `dreamvm_core_heap::ets_full::EtsTable` with
 /// access control, owner/heir metadata, fixation tracking, and per-table `OriginAlloc<Ets>` memory reporting.
 pub struct CoreEtsTable {
@@ -251,20 +269,24 @@ pub struct CoreEtsTable {
     compressed: bool,
     decentralized_counters: bool,
     node_atom: u32,
+    atoms_ptr: usize,
     boot_instant: Instant,
-    base_ets_bytes: usize,
-    tracked_ets_bytes: AtomicUsize,
+    base_ets_words: u64,
+    alive_in_registry: AtomicBool,
+    registered_name_atom: AtomicU32,
     owner_pid_raw: AtomicU64,
     access_raw: AtomicU8,
     metadata: RwLock<CoreEtsTableMetadata>,
     fixation: Mutex<CoreEtsFixationState>,
     mutation_lock: Mutex<()>,
+    literal_ms_cache: RwLock<LiteralMsCache>,
     table: Arc<EtsTable>,
     super_users: Arc<EtsSuperUsers>,
 }
 
 impl CoreEtsTable {
     /// The calling process, for the `{self}` and `node()` of a match spec.
+    #[inline(always)]
     fn process(&self, caller: RawWord) -> LocalProcess {
         LocalProcess {
             self_pid: caller,
@@ -272,25 +294,55 @@ impl CoreEtsTable {
         }
     }
 
-    #[inline(always)]
-    fn record_ets_delta<R>(&self, f: impl FnOnce() -> R) -> R {
-        let before = Ets::live_bytes();
-        let fixed_len = self.table.is_fixed().then(|| self.table.len());
-        let out = f();
-        if let Some(len_before) = fixed_len {
-            self.table
-                .note_kept(len_before.saturating_sub(self.table.len()));
+    #[inline]
+    fn compile_or_cached_ms(
+        &self,
+        heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
+        ms_word: RawWord,
+    ) -> Result<CompiledMsAndHeads, HeapErr> {
+        if (ms_word.0 & TAG_MASK) == TAG_CONS
+            && ms_word.ptr_space() == SPACE_LITERAL
+            && !heap.lit.is_empty()
+        {
+            let lit_ptr = heap.lit.as_ptr() as usize;
+            let lit_version = heap.lit_version;
+            let atoms_ptr = core::ptr::from_ref(atoms) as usize;
+            {
+                let guard = self
+                    .literal_ms_cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for entry in guard.slots.iter().flatten() {
+                    if entry.ms_raw == ms_word.0
+                        && entry.lit_ptr == lit_ptr
+                        && entry.lit_version == lit_version
+                        && entry.atoms_ptr == atoms_ptr
+                    {
+                        return Ok((Arc::clone(&entry.ms), Some(entry.heads.clone())));
+                    }
+                }
+            }
+            let ms = Arc::new(CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?);
+            let heads = ms_heads(heap, ms_word).into_boxed_slice();
+            let mut guard = self
+                .literal_ms_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = guard.next_evict & 3;
+            guard.next_evict = guard.next_evict.wrapping_add(1);
+            guard.slots[idx] = Some(CachedLiteralMs {
+                lit_ptr,
+                lit_version,
+                atoms_ptr,
+                ms_raw: ms_word.0,
+                ms: Arc::clone(&ms),
+                heads: heads.clone(),
+            });
+            return Ok((ms, Some(heads)));
         }
-        let after = Ets::live_bytes();
-        let delta = (after as isize).wrapping_sub(before as isize);
-        if delta != 0 {
-            let _ = self.tracked_ets_bytes.try_update(
-                AtomicOrdering::Relaxed,
-                AtomicOrdering::Relaxed,
-                |cur| Some(cur.saturating_add_signed(delta).max(self.base_ets_bytes)),
-            );
-        }
-        out
+        let ms = Arc::new(CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?);
+        Ok((ms, None))
     }
 
     /// Internal table identifier.
@@ -442,8 +494,7 @@ impl CoreEtsTable {
             .as_ref()
             .and_then(|(_, d)| d.as_ref())
             .map_or(0_u64, |r| r.words.len() as u64);
-        let tracked_words = (self.tracked_ets_bytes.load(AtomicOrdering::Relaxed)
-            / core::mem::size_of::<RawWord>()) as u64;
+        let tracked_words = self.base_ets_words.saturating_add(self.table.word_count());
         let vm_live_words = (Ets::live_bytes() / core::mem::size_of::<RawWord>()) as u64;
         let floor = 32_u64.saturating_add((self.table.len() as u64).saturating_mul(6));
         tracked_words
@@ -558,12 +609,11 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
+        if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
+            return self.table.insert_in_heap(heap, obj_or_list);
+        }
         if obj_or_list.is_nil() {
             return Ok(());
-        }
-        if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
-            validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
-            return self.record_ets_delta(|| self.table.insert_in_heap(heap, obj_or_list));
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
@@ -571,12 +621,10 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return self.record_ets_delta(|| {
-                for row in rows {
-                    self.table.insert_in_heap(heap, row)?;
-                }
-                Ok(())
-            });
+            for row in rows {
+                self.table.insert_in_heap(heap, row)?;
+            }
+            return Ok(());
         }
         Err(HeapErr::BadArg)
     }
@@ -604,7 +652,7 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return self.record_ets_delta(|| self.table.insert_new_in_heap(heap, obj_or_list));
+            return self.table.insert_new_in_heap(heap, obj_or_list);
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
@@ -618,12 +666,9 @@ impl CoreEtsTable {
                     return Ok(false);
                 }
             }
-            self.record_ets_delta(|| -> Result<(), HeapErr> {
-                for row in rows {
-                    self.table.insert_in_heap(heap, row)?;
-                }
-                Ok(())
-            })?;
+            for row in rows {
+                self.table.insert_in_heap(heap, row)?;
+            }
             return Ok(true);
         }
         Err(HeapErr::BadArg)
@@ -678,13 +723,11 @@ impl CoreEtsTable {
         pos_1based: usize,
         default_val: RawWord,
     ) -> Result<RawWord, HeapErr> {
-        if !self.can_read(caller) || pos_1based == 0 {
+        if !self.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
-        if !self.table.member_in_heap(heap, key) {
-            return Ok(default_val);
-        }
-        self.table.lookup_element_in_heap(heap, key, pos_1based)
+        self.table
+            .lookup_element_default_in_heap(heap, key, pos_1based, default_val)
     }
 
     /// `ets:member/2`.
@@ -718,7 +761,7 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        Ok(self.record_ets_delta(|| self.table.take_in_heap(heap, key)))
+        Ok(self.table.take_in_heap(heap, key))
     }
 
     /// `ets:delete/2`.
@@ -735,7 +778,7 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        let _ = self.record_ets_delta(|| self.table.delete_key_in_heap(heap, key));
+        let _ = self.table.delete_key_in_heap(heap, key);
         Ok(())
     }
 
@@ -753,7 +796,7 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        let _ = self.record_ets_delta(|| self.table.delete_object_in_heap(heap, obj))?;
+        let _ = self.table.delete_object_in_heap(heap, obj)?;
         Ok(())
     }
 
@@ -780,19 +823,7 @@ impl CoreEtsTable {
             .mutation_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = self.table.len();
-        let before = Ets::live_bytes();
-        self.table.delete_all_objects();
-        let after = Ets::live_bytes();
-        let delta = (after as isize).wrapping_sub(before as isize);
-        let _ = self.tracked_ets_bytes.try_update(
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-            |cur| Some(cur.saturating_add_signed(delta).max(self.base_ets_bytes)),
-        );
-        self.tracked_ets_bytes
-            .store(self.base_ets_bytes, AtomicOrdering::Relaxed);
-        Ok(count)
+        Ok(self.table.delete_all_objects_counted())
     }
 
     /// `ets:update_element/3,4`.
@@ -823,19 +854,25 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return self.record_ets_delta(|| {
-                if !self.table.member_in_heap(heap, key) {
-                    let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-                    let arity = tuple_arity_in_heap(heap, patched)?;
-                    for &(pos, _) in &updates {
-                        if pos > arity {
-                            return Err(HeapErr::BadArg);
-                        }
+            if !self.table.member_in_heap(heap, key) {
+                let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
+                let arity = tuple_arity_in_heap(heap, patched)?;
+                for &(pos, _) in &updates {
+                    if pos > arity {
+                        return Err(HeapErr::BadArg);
                     }
-                    self.table.insert_in_heap(heap, patched)?;
                 }
-                self.table.update_element_in_heap(heap, key, &updates)
-            });
+                self.table.insert_in_heap(heap, patched)?;
+            }
+            return self.table.update_element_in_heap(heap, key, &updates);
+        }
+
+        // Single-probe zero-`Vec` fast path for valid `{Pos, Val}` tuple spec!
+        if let Ok(pair) = parse_pos_val_pair(heap, spec)
+            && pair.0 != 0
+            && pair.0 != self.keypos_1based
+        {
+            return self.table.update_element_in_heap(heap, key, &[pair]);
         }
 
         // OTP `ets:update_element/3` returns `false` immediately if `key` is absent.
@@ -848,7 +885,7 @@ impl CoreEtsTable {
                 return Err(HeapErr::BadArg);
             }
         }
-        self.record_ets_delta(|| self.table.update_element_in_heap(heap, key, &updates))
+        self.table.update_element_in_heap(heap, key, &updates)
     }
 
     /// `ets:update_counter/3,4`.
@@ -869,6 +906,17 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let default_pos = self.keypos_1based.saturating_add(1);
+        if default_tuple.is_none()
+            && !op_arg.is_nil()
+            && heap.object_tail(op_arg, TAG_CONS).is_none()
+        {
+            let op = parse_one_counter_op(heap, op_arg, default_pos)?;
+            if op.pos_1based == 0 || op.pos_1based == self.keypos_1based {
+                return Err(HeapErr::BadArg);
+            }
+            return self.table.update_counter_in_heap(heap, key, op);
+        }
+
         let (ops, is_list) = parse_counter_ops(heap, op_arg, default_pos)?;
         for op in &ops {
             if op.pos_1based == 0 || op.pos_1based == self.keypos_1based {
@@ -881,16 +929,14 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return self.record_ets_delta(|| {
-                if !self.table.member_in_heap(heap, key) {
-                    let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-                    validate_counter_ops_on_tuple(heap, patched, &ops)?;
-                    self.table.insert_in_heap(heap, patched)?;
-                }
-                self.apply_parsed_counter_ops(heap, key, &ops, is_list)
-            });
+            if !self.table.member_in_heap(heap, key) {
+                let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
+                validate_counter_ops_on_tuple(heap, patched, &ops)?;
+                self.table.insert_in_heap(heap, patched)?;
+            }
+            return self.apply_parsed_counter_ops(heap, key, &ops, is_list);
         }
-        self.record_ets_delta(|| self.apply_parsed_counter_ops(heap, key, &ops, is_list))
+        self.apply_parsed_counter_ops(heap, key, &ops, is_list)
     }
 
     fn apply_parsed_counter_ops(
@@ -935,9 +981,16 @@ impl CoreEtsTable {
         if !self.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
-        let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let heads = ms_heads(heap, ms_word);
-        self.select_all(heap, atoms, caller, &ms, &heads, false)
+        let (ms, cached_heads) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
+        let owned_heads;
+        let heads: &[RawWord] = match &cached_heads {
+            Some(h) => h,
+            None => {
+                owned_heads = ms_heads(heap, ms_word);
+                &owned_heads
+            }
+        };
+        self.select_all(heap, atoms, caller, &ms, heads, false)
     }
 
     /// `ets:select_reverse/2`.
@@ -955,9 +1008,16 @@ impl CoreEtsTable {
         if !self.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
-        let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let heads = ms_heads(heap, ms_word);
-        self.select_all(heap, atoms, caller, &ms, &heads, true)
+        let (ms, cached_heads) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
+        let owned_heads;
+        let heads: &[RawWord] = match &cached_heads {
+            Some(h) => h,
+            None => {
+                owned_heads = ms_heads(heap, ms_word);
+                &owned_heads
+            }
+        };
+        self.select_all(heap, atoms, caller, &ms, heads, true)
     }
 
     /// `ets:select_count/2`.
@@ -975,11 +1035,18 @@ impl CoreEtsTable {
         if !self.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
-        let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let heads = ms_heads(heap, ms_word);
+        let (ms, cached_heads) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
+        let owned_heads;
+        let heads: &[RawWord] = match &cached_heads {
+            Some(h) => h,
+            None => {
+                owned_heads = ms_heads(heap, ms_word);
+                &owned_heads
+            }
+        };
         let host = self.process(caller);
         let mut got = 0;
-        if self.ordered_select_by_key(heap, atoms, &host, &ms, &heads, false, None, &mut got)? {
+        if self.ordered_select_by_key(heap, atoms, &host, &ms, heads, false, None, &mut got)? {
             return Ok(got);
         }
         Ok(self.table.select_count(&ms, &host))
@@ -1000,8 +1067,8 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        Ok(self.record_ets_delta(|| self.table.select_delete(&ms, &self.process(caller))))
+        let (ms, _) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
+        Ok(self.table.select_delete(&ms, &self.process(caller)))
     }
 
     /// `ets:select_replace/2` — atomic match-and-replace preserving the key at `keypos_1based`.
@@ -1035,12 +1102,9 @@ impl CoreEtsTable {
             let new_list = self.table.select_in_heap(heap, &ms, &self.process(caller));
             let new_rows = collect_validated_tuple_list(heap, new_list, self.keypos_1based)?;
             let count = new_rows.len();
-            self.record_ets_delta(|| -> Result<(), HeapErr> {
-                for row in new_rows {
-                    self.table.insert_in_heap(heap, row)?;
-                }
-                Ok(())
-            })?;
+            for row in new_rows {
+                self.table.insert_in_heap(heap, row)?;
+            }
             return Ok(count);
         }
 
@@ -1071,24 +1135,21 @@ impl CoreEtsTable {
             matched.push((orig_row, new_row, false));
         }
 
-        self.record_ets_delta(|| -> Result<(), HeapErr> {
-            for key in unique_keys {
-                let all_list = self.table.take_in_heap(heap, key);
-                let all_rows = collect_proper_list(heap, all_list)?;
-                for orig in all_rows {
-                    let mut replacement = orig;
-                    for (m_orig, m_new, used) in &mut matched {
-                        if !*used && beam_eq_exact_in_heap(heap, orig, *m_orig) {
-                            *used = true;
-                            replacement = *m_new;
-                            break;
-                        }
+        for key in unique_keys {
+            let all_list = self.table.take_in_heap(heap, key);
+            let all_rows = collect_proper_list(heap, all_list)?;
+            for orig in all_rows {
+                let mut replacement = orig;
+                for (m_orig, m_new, used) in &mut matched {
+                    if !*used && beam_eq_exact_in_heap(heap, orig, *m_orig) {
+                        *used = true;
+                        replacement = *m_new;
+                        break;
                     }
-                    self.table.insert_in_heap(heap, replacement)?;
                 }
+                self.table.insert_in_heap(heap, replacement)?;
             }
-            Ok(())
-        })?;
+        }
         Ok(matched.len())
     }
 
@@ -1230,7 +1291,7 @@ impl CoreEtsTable {
             heap.alloc_cons(clause, RawWord::nil())
         };
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let _ = self.record_ets_delta(|| self.table.select_delete(&ms, &self.process(caller)));
+        let _ = self.table.select_delete(&ms, &self.process(caller));
         Ok(())
     }
 
@@ -1587,7 +1648,7 @@ impl CoreEtsTable {
                     let min_w = from_u64(heap, if count == 0 { 0 } else { 1 });
                     let max_w = from_u64(heap, if count == 0 { 0 } else { 1 });
                     let kept_w = from_u64(heap, kept as u64);
-                    let locks_w = from_u64(heap, 16);
+                    let locks_w = from_u64(heap, self.table.lock_count() as u64);
                     Some(heap.alloc_tuple(&[
                         active_slots,
                         avg,
@@ -1858,14 +1919,31 @@ impl CoreEtsRegistry {
         let effective_rc = opts.read_concurrency && opts.access != AccessMode::Private;
         let effective_dc = effective_wc != WriteConcurrency::Off && opts.decentralized_counters;
 
+        let heap_wc = match effective_wc {
+            WriteConcurrency::Off => EtsWriteConcurrency::Off,
+            WriteConcurrency::On => EtsWriteConcurrency::On,
+            WriteConcurrency::Auto => EtsWriteConcurrency::Auto,
+            WriteConcurrency::ExplicitLocks(n) => EtsWriteConcurrency::ExplicitLocks(n),
+        };
+        let heap_opts = EtsTableOptions {
+            private: opts.access == AccessMode::Private,
+            read_concurrency: effective_rc,
+            write_concurrency: heap_wc,
+            decentralized_counters: effective_dc,
+            debug_random_split_join: false,
+        };
+
         let b_before = Ets::live_bytes();
-        let inner_table = Arc::new(EtsTable::with_atoms(
+        let inner_table = Arc::new(EtsTable::with_options(
             to_heap_table_type(opts.table_type),
             opts.keypos_1based,
-            Arc::clone(&self.atoms),
+            Some(Arc::clone(&self.atoms)),
+            heap_opts,
         )?);
         let base_ets_bytes = Ets::live_bytes().saturating_sub(b_before).max(256);
+        let base_ets_words = (base_ets_bytes / core::mem::size_of::<RawWord>()) as u64;
         let node_atom = atoms.intern("nonode@nohost");
+        let atoms_ptr = Arc::as_ptr(&self.atoms) as usize;
 
         let mut guard = self
             .inner
@@ -1896,9 +1974,15 @@ impl CoreEtsRegistry {
             compressed: opts.compressed,
             decentralized_counters: effective_dc,
             node_atom,
+            atoms_ptr,
             boot_instant: self.boot_instant,
-            base_ets_bytes,
-            tracked_ets_bytes: AtomicUsize::new(base_ets_bytes),
+            base_ets_words,
+            alive_in_registry: AtomicBool::new(true),
+            registered_name_atom: AtomicU32::new(if opts.named_table {
+                name_atom
+            } else {
+                u32::MAX
+            }),
             owner_pid_raw: AtomicU64::new(owner_pid.0),
             access_raw: AtomicU8::new(access_to_u8(opts.access)),
             metadata: RwLock::new(CoreEtsTableMetadata {
@@ -1909,6 +1993,7 @@ impl CoreEtsRegistry {
             }),
             fixation: Mutex::new(CoreEtsFixationState::default()),
             mutation_lock: Mutex::new(()),
+            literal_ms_cache: RwLock::new(LiteralMsCache::default()),
             table: inner_table,
             super_users: Arc::clone(&self.super_users),
         });
@@ -2086,6 +2171,9 @@ impl CoreEtsRegistry {
             }
             guard.named.remove(&old_name);
             guard.named.insert(new_name_atom, id);
+            table
+                .registered_name_atom
+                .store(new_name_atom, AtomicOrdering::Release);
         }
         meta.name_atom = new_name_atom;
         drop(meta);
@@ -2983,6 +3071,12 @@ impl CoreEtsRegistry {
 }
 
 fn remove_table_indexes_locked(guard: &mut CoreEtsRegistryInner, removed: &CoreEtsTable) {
+    removed
+        .alive_in_registry
+        .store(false, AtomicOrdering::Release);
+    removed
+        .registered_name_atom
+        .store(u32::MAX, AtomicOrdering::Release);
     if removed.named_table {
         let name = removed.name_atom();
         if guard.named.get(&name) == Some(&removed.id.0) {
@@ -5356,21 +5450,39 @@ pub fn ets_bif_all<'call>(
 // ============================================================================
 
 struct LazyCoreEtsEntry {
-    key: usize,
+    key: u64,
     epoch: u64,
     weak: Weak<CoreEtsRegistry>,
 }
 
+#[derive(Default)]
+struct FastTableSlot {
+    reg_id: u64,
+    bound_epoch: u64,
+    is_named: bool,
+    tab_key: u64,
+    weak: Weak<CoreEtsTable>,
+}
+
+#[derive(Default)]
+struct FastEtsTls {
+    slots: [FastTableSlot; 4],
+    next_evict: usize,
+}
+
+static ACTIVE_CORE_ETS_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static ACTIVE_CORE_ETS: RefCell<Option<Arc<CoreEtsRegistry>>> = const { RefCell::new(None) };
     static LAZY_CORE_ETS: RefCell<Option<LazyCoreEtsEntry>> = const { RefCell::new(None) };
+    static FAST_ETS_TLS: RefCell<FastEtsTls> = RefCell::new(FastEtsTls::default());
 }
 
-static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<usize, Weak<CoreEtsRegistry>>>> =
+static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<u64, Weak<CoreEtsRegistry>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Monotonic generation bumped on every `bind_core_ets_registry` / `CoreEtsBindingGuard::drop`
-/// so thread-local `LAZY_CORE_ETS` caches invalidate immediately without holding strong `Arc`s.
+/// so thread-local `LAZY_CORE_ETS` and `FAST_ETS_TLS` caches invalidate immediately without holding strong `Arc`s.
 static BOUND_ETS_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Runs `f` with `registry` installed as the thread-local active [`CoreEtsRegistry`]
@@ -5379,6 +5491,7 @@ pub fn with_active_core_ets_registry<R>(
     registry: &Arc<CoreEtsRegistry>,
     f: impl FnOnce() -> R,
 ) -> R {
+    ACTIVE_CORE_ETS_DEPTH.fetch_add(1, AtomicOrdering::Release);
     ACTIVE_CORE_ETS.with(|cell| {
         let prev = cell.borrow_mut().replace(Arc::clone(registry));
         let _guard = CoreEtsTlsRestore { prev };
@@ -5395,17 +5508,18 @@ impl Drop for CoreEtsTlsRestore {
         ACTIVE_CORE_ETS.with(|cell| {
             *cell.borrow_mut() = self.prev.take();
         });
+        ACTIVE_CORE_ETS_DEPTH.fetch_sub(1, AtomicOrdering::Release);
     }
 }
 
 /// RAII guard binding a [`CoreEtsRegistry`] to a `dreamvm_core_heap::ets::EtsRegistry`
-/// pointer address so [`CoreBifEnv`] calls dispatch directly onto `CoreEtsRegistry`.
+/// instance so [`CoreBifEnv`] calls dispatch directly onto `CoreEtsRegistry`.
 pub struct CoreEtsBindingGuard {
-    key: usize,
+    key: u64,
     _keep: Arc<CoreEtsRegistry>,
 }
 
-static FALLBACK_CORE_ETS: LazyLock<RwLock<HashMap<usize, Arc<CoreEtsRegistry>>>> =
+static FALLBACK_CORE_ETS: LazyLock<RwLock<HashMap<u64, Arc<CoreEtsRegistry>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 impl Drop for CoreEtsBindingGuard {
@@ -5428,7 +5542,7 @@ pub fn bind_core_ets_registry(
     heap_ets: &dreamvm_core_heap::ets::EtsRegistry,
     core_ets: Arc<CoreEtsRegistry>,
 ) -> CoreEtsBindingGuard {
-    let key = core::ptr::from_ref(heap_ets) as usize;
+    let key = heap_ets.instance_id();
     BOUND_CORE_ETS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5444,10 +5558,12 @@ pub fn bind_core_ets_registry(
 fn resolve_core_ets_for_env(
     heap_ets: &dreamvm_core_heap::ets::EtsRegistry,
 ) -> Arc<CoreEtsRegistry> {
-    if let Some(arc) = ACTIVE_CORE_ETS.with(|cell| cell.borrow().clone()) {
+    if ACTIVE_CORE_ETS_DEPTH.load(AtomicOrdering::Acquire) != 0
+        && let Some(arc) = ACTIVE_CORE_ETS.with(|cell| cell.borrow().clone())
+    {
         return arc;
     }
-    let key = core::ptr::from_ref(heap_ets) as usize;
+    let key = heap_ets.instance_id();
     let epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
     if let Some(arc) = LAZY_CORE_ETS.with(|cell| {
         let borrow = cell.borrow();
@@ -5465,7 +5581,7 @@ fn resolve_core_ets_for_env(
 
 #[cold]
 #[inline(never)]
-fn resolve_core_ets_for_env_slow(key: usize) -> Arc<CoreEtsRegistry> {
+fn resolve_core_ets_for_env_slow(key: u64) -> Arc<CoreEtsRegistry> {
     let epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
     let arc = if let Some(arc) = BOUND_CORE_ETS
         .read()
@@ -5496,6 +5612,194 @@ fn resolve_core_ets_for_env_slow(key: usize) -> Arc<CoreEtsRegistry> {
         *cell.borrow_mut() = Some(LazyCoreEtsEntry { key, epoch, weak });
     });
     arc
+}
+
+/// Resolves `tab_word` via the 4-slot thread-local `Weak<CoreEtsTable>` cache (`0` global
+/// `CoreEtsRegistry` `RwLock`, `0` `SipHash`, `0` `OriginAlloc<Ets>` retention).
+#[inline(always)]
+fn resolve_fast_table(
+    env: &CoreBifEnv<'_, '_, '_>,
+    tab_word: RawWord,
+) -> Option<Arc<CoreEtsTable>> {
+    if ACTIVE_CORE_ETS_DEPTH.load(AtomicOrdering::Relaxed) != 0 {
+        return None;
+    }
+    let (is_named, tab_key) = if let Some(atom_id) = tab_word.as_atom() {
+        (true, u64::from(atom_id))
+    } else {
+        let ref_id = read_local_ref_id(&env.ctx.heap, tab_word)?;
+        if (ref_id & ETS_REF_KIND_MASK) != ETS_TID_REF_FLAG {
+            return None;
+        }
+        (false, ref_id & ETS_REF_ID_MASK)
+    };
+    let reg_id = env.ets.instance_id();
+    let bound_epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
+    if let Some(table) = FAST_ETS_TLS.with(|cell| {
+        let borrow = cell.borrow();
+        for slot in &borrow.slots {
+            if slot.tab_key == tab_key
+                && slot.is_named == is_named
+                && slot.reg_id == reg_id
+                && slot.bound_epoch == bound_epoch
+                && let Some(t) = slot.weak.upgrade()
+                && t.alive_in_registry.load(AtomicOrdering::Acquire)
+                && (!is_named
+                    || t.registered_name_atom.load(AtomicOrdering::Acquire) == tab_key as u32)
+            {
+                return Some(t);
+            }
+        }
+        None
+    }) {
+        if table.table_type != TableType::OrderedSet
+            || table.atoms_ptr == core::ptr::from_ref(env.atoms) as usize
+        {
+            return Some(table);
+        }
+        return None;
+    }
+    resolve_fast_table_miss(env, reg_id, bound_epoch, is_named, tab_key, tab_word)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_fast_table_miss(
+    env: &CoreBifEnv<'_, '_, '_>,
+    reg_id: u64,
+    bound_epoch: u64,
+    is_named: bool,
+    tab_key: u64,
+    tab_word: RawWord,
+) -> Option<Arc<CoreEtsTable>> {
+    let core_ets = resolve_core_ets_for_env(env.ets);
+    let table = core_ets.resolve_table(&env.ctx.heap, tab_word)?;
+    if table.table_type == TableType::OrderedSet {
+        core_ets.sync_atoms(env.atoms);
+    }
+    let weak = Arc::downgrade(&table);
+    FAST_ETS_TLS.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let idx = borrow.next_evict & 3;
+        borrow.next_evict = borrow.next_evict.wrapping_add(1);
+        borrow.slots[idx] = FastTableSlot {
+            reg_id,
+            bound_epoch,
+            is_named,
+            tab_key,
+            weak,
+        };
+    });
+    if table.table_type != TableType::OrderedSet
+        || table.atoms_ptr == core::ptr::from_ref(env.atoms) as usize
+    {
+        Some(table)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn try_fast_ets_compat<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    name: &'static str,
+    arity: u8,
+) -> Option<BifRet<'call>> {
+    match (name.as_bytes(), arity) {
+        (b"lookup", 2) => {
+            let [tab_arg, key_arg] = args else {
+                return None;
+            };
+            let table = resolve_fast_table(env, tab_arg.raw())?;
+            let res = table
+                .lookup_in_heap(&mut env.ctx.heap, env.self_pid, key_arg.raw())
+                .ok()?;
+            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+        }
+        (b"insert", 2) => {
+            let [tab_arg, obj_arg] = args else {
+                return None;
+            };
+            let table = resolve_fast_table(env, tab_arg.raw())?;
+            table
+                .insert_in_heap(&mut env.ctx.heap, env.self_pid, obj_arg.raw())
+                .ok()?;
+            Some(BifRet::ok(BifVal::atom(ATOM_TRUE)))
+        }
+        (b"lookup_element", 3) => {
+            let [tab_arg, key_arg, pos_arg] = args else {
+                return None;
+            };
+            let pos = pos_arg.as_small().filter(|&p| p >= 1)? as usize;
+            let table = resolve_fast_table(env, tab_arg.raw())?;
+            if let Some(imm) = table.lookup_immediate_element(env.self_pid, key_arg.raw(), pos) {
+                return Some(BifRet::ok(BifVal::from_raw_unchecked_call(imm)));
+            }
+            let res = table
+                .lookup_element_in_heap(&mut env.ctx.heap, env.self_pid, key_arg.raw(), pos)
+                .ok()?;
+            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+        }
+        (b"lookup_element", 4) => {
+            let [tab_arg, key_arg, pos_arg, def_arg] = args else {
+                return None;
+            };
+            let pos = pos_arg.as_small().filter(|&p| p >= 1)? as usize;
+            let table = resolve_fast_table(env, tab_arg.raw())?;
+            let res = table
+                .lookup_element_default_in_heap(
+                    &mut env.ctx.heap,
+                    env.self_pid,
+                    key_arg.raw(),
+                    pos,
+                    def_arg.raw(),
+                )
+                .ok()?;
+            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+        }
+        (b"update_counter", 3) => {
+            let [tab_arg, key_arg, op_arg] = args else {
+                return None;
+            };
+            let table = resolve_fast_table(env, tab_arg.raw())?;
+            let res = table
+                .update_counter_in_heap(
+                    &mut env.ctx.heap,
+                    env.self_pid,
+                    key_arg.raw(),
+                    op_arg.raw(),
+                    None,
+                )
+                .ok()?;
+            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+        }
+        (b"member", 2) => {
+            let [tab_arg, key_arg] = args else {
+                return None;
+            };
+            let table = resolve_fast_table(env, tab_arg.raw())?;
+            let present = table
+                .member_in_heap(&env.ctx.heap, env.self_pid, key_arg.raw())
+                .ok()?;
+            Some(BifRet::ok(BifVal::atom(if present {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            })))
+        }
+        _ => None,
+    }
+}
+
+const fn is_fast_ets_bif(module: &str, name: &str, arity: u8) -> bool {
+    matches!(module.as_bytes(), b"ets")
+        && matches!(
+            (name.as_bytes(), arity),
+            (b"lookup" | b"insert" | b"member", 2)
+                | (b"lookup_element", 3 | 4)
+                | (b"update_counter", 3)
+        )
 }
 
 /// Returns `true` only for lifecycle/control ETS BIFs that consult `host_hooks`
@@ -5823,6 +6127,11 @@ macro_rules! declare_core_ets_bifs {
                 env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
                 args: &[BifVal<'call>],
             ) -> BifRet<'call> {
+                if is_fast_ets_bif($module, $bif_name, $arity)
+                    && let Some(ret) = try_fast_ets_compat(env, args, $bif_name, $arity)
+                {
+                    return ret;
+                }
                 dispatch_via_core_bif_env::<{ bif_needs_host_hooks($bif_name) }>(
                     env,
                     args,

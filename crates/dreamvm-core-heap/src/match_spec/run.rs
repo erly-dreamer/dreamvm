@@ -26,7 +26,10 @@ use dreamvm_core_word::{
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
-use super::compile::{Bif, Clause, Expr, Form, Pat, Program};
+use super::compile::{
+    Bif, Clause, Expr, FastBody, FastClausePlan, FastGuard, FastOperand, FastTupleHead, Form, Pat,
+    Program,
+};
 use super::lint::Dialect;
 use super::list_items;
 use super::{Host, SeqToken, TraceAnswer, TraceChange, TraceFlagItem};
@@ -513,7 +516,13 @@ impl State<'_, '_> {
     }
 
     fn order(&self, a: RawWord, b: RawWord) -> Ordering {
+        if ((a.0 | b.0) & TAG_MASK) == 0 {
+            return (a.0 as i64).cmp(&(b.0 as i64));
+        }
         let src = self.src();
+        if a.0 == b.0 && src.ptr_tag(a).is_none() {
+            return Ordering::Equal;
+        }
         match self.run.atoms {
             Some(tbl) => tbl.with_read_slice(|slice| {
                 let res = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
@@ -1365,4 +1374,409 @@ pub(crate) fn copy_in(
         &mut scratch.cold,
         &mut HashMap::new(),
     )
+}
+
+// ============================================================================
+// Structured / Safe-SIMD Fast Path (`select_count`, `select_delete`, `select`)
+// ============================================================================
+
+const FAST_MAX_SLOTS: usize = 16;
+
+/// Branchless 4-lane (`256`-bit / dual-`128`-bit SSE2 autovectorized) tuple head matcher
+/// (`100%` `#![forbid(unsafe_code)]`, `0` bounds-check panics).
+#[inline(always)]
+fn tuple_head_matches_fast(words: &[RawWord], expected: &[u64], mask: &[u64]) -> bool {
+    let (w_quads, w_rem4) = words.as_chunks::<4>();
+    let (e_quads, e_rem4) = expected.as_chunks::<4>();
+    let (m_quads, m_rem4) = mask.as_chunks::<4>();
+    for ((&[w0, w1, w2, w3], &[e0, e1, e2, e3]), &[m0, m1, m2, m3]) in
+        w_quads.iter().zip(e_quads.iter()).zip(m_quads.iter())
+    {
+        let d01 = ((w0.0 ^ e0) & m0) | ((w1.0 ^ e1) & m1);
+        let d23 = ((w2.0 ^ e2) & m2) | ((w3.0 ^ e3) & m3);
+        if (d01 | d23) != 0 {
+            return false;
+        }
+    }
+    let (w_pairs, w_rem) = w_rem4.as_chunks::<2>();
+    let (e_pairs, e_rem) = e_rem4.as_chunks::<2>();
+    let (m_pairs, m_rem) = m_rem4.as_chunks::<2>();
+    for ((&[w0, w1], &[e0, e1]), &[m0, m1]) in w_pairs.iter().zip(e_pairs.iter()).zip(m_pairs.iter())
+    {
+        if (((w0.0 ^ e0) & m0) | ((w1.0 ^ e1) & m1)) != 0 {
+            return false;
+        }
+    }
+    if let ([w_last], [e_last], [m_last]) = (w_rem, e_rem, m_rem)
+        && ((w_last.0 ^ *e_last) & *m_last) != 0
+    {
+        return false;
+    }
+    true
+}
+
+#[inline(always)]
+fn match_fast_tuple_head(
+    head: &FastTupleHead,
+    row: &DetachedRow,
+    bindings: &mut [RawWord; FAST_MAX_SLOTS],
+) -> bool {
+    if (row.root.0 & TAG_MASK) != TAG_TUPLE {
+        return false;
+    }
+    let idx = row.root.ptr_index();
+    let need = head.expected.len();
+    let Some(words) = row.words.get(idx..idx + need) else {
+        return false;
+    };
+    if !tuple_head_matches_fast(words, &head.expected, &head.mask) {
+        return false;
+    }
+    for b in &head.bindings {
+        let Some(&val) = words.get(b.elem_offset as usize) else {
+            return false;
+        };
+        let Some(slot) = bindings.get_mut(b.slot as usize) else {
+            return false;
+        };
+        if !b.repeat {
+            *slot = val;
+        } else if (*slot != val || val.is_direct_ptr())
+            && !term_eq_exact_cross(row, *slot, row, val)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn resolve_fast_op(op: FastOperand, bindings: &[RawWord; FAST_MAX_SLOTS]) -> RawWord {
+    match op {
+        FastOperand::Var(s) => bindings.get(s as usize).copied().unwrap_or(RawWord::nil()),
+        FastOperand::Const(w) => w,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowAndConsts<'a> {
+    row: &'a DetachedRow,
+    consts: &'a DetachedRow,
+}
+
+impl<'a> TermSource<'a> for RowAndConsts<'a> {
+    #[inline(always)]
+    fn ptr_tag(self, w: RawWord) -> Option<u64> {
+        let t = w.0 & TAG_MASK;
+        matches!(t, TAG_CONS | TAG_TUPLE | TAG_BOXED).then_some(t)
+    }
+
+    #[inline(always)]
+    fn object_tail(self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        if (raw.0 & TAG_MASK) != expected_ptr_tag {
+            return None;
+        }
+        let idx = raw.ptr_index();
+        match raw.ptr_space() {
+            SPACE_DETACHED => self.row.words.get(idx..),
+            SPACE_LITERAL => self.consts.words.get(idx..),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn refc_slice(self, word: RawWord, bin_id: u32, byte_len: usize) -> Option<&'a [u8]> {
+        let bins = match word.ptr_space() {
+            SPACE_DETACHED => &self.row.shared_bins,
+            SPACE_LITERAL => &self.consts.shared_bins,
+            _ => return None,
+        };
+        bins.get(bin_id as usize)?.get(..byte_len)
+    }
+
+    fn each_cold_carrier(
+        self,
+        word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    ) {
+        let cold = match word.ptr_space() {
+            SPACE_DETACHED => &self.row.cold_refs,
+            SPACE_LITERAL => &self.consts.cold_refs,
+            _ => return,
+        };
+        cold.iter()
+            .filter(|c| {
+                let id = c.id();
+                id.slot_idx == slot_idx && id.generation == generation
+            })
+            .for_each(f);
+    }
+
+    fn refc_arc_or_copy(
+        self,
+        word: RawWord,
+        bin_id: u32,
+        byte_len: usize,
+    ) -> Option<Arc<TrackedBinBox>> {
+        let bins = match word.ptr_space() {
+            SPACE_DETACHED => &self.row.shared_bins,
+            SPACE_LITERAL => &self.consts.shared_bins,
+            _ => return None,
+        };
+        let arc = bins.get(bin_id as usize)?;
+        if byte_len == arc.len() {
+            Some(Arc::clone(arc))
+        } else {
+            Some(Arc::new(alloc_tracked_bin_box(arc.get(..byte_len)?)))
+        }
+    }
+}
+
+#[inline]
+fn eval_fast_guard(
+    g: &FastGuard,
+    row: &DetachedRow,
+    consts: &DetachedRow,
+    bindings: &[RawWord; FAST_MAX_SLOTS],
+    atoms: Option<&AtomTable>,
+) -> bool {
+    match g {
+        FastGuard::Cmp { op, lhs, rhs } => {
+            let a = resolve_fast_op(*lhs, bindings);
+            let b = resolve_fast_op(*rhs, bindings);
+            if ((a.0 | b.0) & TAG_MASK) == 0 {
+                let ia = a.0 as i64;
+                let ib = b.0 as i64;
+                return match op {
+                    Bif::Gt => ia > ib,
+                    Bif::Ge => ia >= ib,
+                    Bif::Lt => ia < ib,
+                    Bif::Le => ia <= ib,
+                    Bif::ExactEq | Bif::Eq => ia == ib,
+                    Bif::ExactNe | Bif::Ne => ia != ib,
+                    _ => false,
+                };
+            }
+            if matches!(op, Bif::ExactEq | Bif::ExactNe) {
+                let eq = if !a.is_direct_ptr() && !b.is_direct_ptr() {
+                    a.0 == b.0
+                } else {
+                    let src = RowAndConsts { row, consts };
+                    term_eq_exact_cross(src, a, src, b)
+                };
+                return if *op == Bif::ExactEq { eq } else { !eq };
+            }
+            let src = RowAndConsts { row, consts };
+            let ord = match atoms {
+                Some(tbl) => tbl.with_read_slice(|slice| {
+                    let res = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
+                    term_cmp_cross(src, a, src, b, false, Some(&res), Some(tbl))
+                }),
+                None => term_cmp_cross(src, a, src, b, false, None, None),
+            };
+            match op {
+                Bif::Gt => ord == Ordering::Greater,
+                Bif::Ge => ord != Ordering::Less,
+                Bif::Lt => ord == Ordering::Less,
+                Bif::Le => ord != Ordering::Greater,
+                Bif::Eq => ord == Ordering::Equal,
+                Bif::Ne => ord != Ordering::Equal,
+                _ => false,
+            }
+        }
+        FastGuard::IsType { op, arg } => {
+            let x = resolve_fast_op(*arg, bindings);
+            let src = RowAndConsts { row, consts };
+            match op {
+                Bif::IsAtom => x.as_atom().is_some(),
+                Bif::IsBoolean => x == RawWord::atom(ATOM_TRUE) || x == RawWord::atom(ATOM_FALSE),
+                Bif::IsInteger => {
+                    x.as_small().is_some()
+                        || src
+                            .object_tail(x, TAG_BOXED)
+                            .and_then(|t| t.first())
+                            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT)
+                }
+                Bif::IsFloat => src
+                    .object_tail(x, TAG_BOXED)
+                    .and_then(|t| t.first())
+                    .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_FLOAT),
+                Bif::IsNumber => {
+                    x.as_small().is_some()
+                        || src
+                            .object_tail(x, TAG_BOXED)
+                            .and_then(|t| t.first())
+                            .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_BIG_INT | HDR_FLOAT))
+                }
+                Bif::IsPid => {
+                    x.as_pid().is_some()
+                        || src
+                            .object_tail(x, TAG_BOXED)
+                            .and_then(|t| t.first())
+                            .is_some_and(|h| {
+                                (h.0 & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
+                                    && (HeaderWord(h.0).flags() & 0b11)
+                                        == crate::etf_wire::EXT_KIND_PID
+                            })
+                }
+                Bif::IsPort => {
+                    x.as_port().is_some()
+                        || src
+                            .object_tail(x, TAG_BOXED)
+                            .and_then(|t| t.first())
+                            .is_some_and(|h| {
+                                (h.0 & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
+                                    && (HeaderWord(h.0).flags() & 0b11)
+                                        == crate::etf_wire::EXT_KIND_PORT
+                            })
+                }
+                Bif::IsTuple => {
+                    x.0 == RawWord::EMPTY_TUPLE.0
+                        || src
+                            .object_tail(x, TAG_TUPLE)
+                            .and_then(|t| t.first())
+                            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_TUPLE)
+                }
+                Bif::IsMap => src
+                    .object_tail(x, TAG_BOXED)
+                    .and_then(|t| t.first())
+                    .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE)),
+                Bif::IsBinary => src
+                    .object_tail(x, TAG_BOXED)
+                    .and_then(|t| t.first())
+                    .is_some_and(|h| {
+                        matches!(h.0 & HDR_SUBTAG_MASK, HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN)
+                            && extract_bitstring(CmpSrc(src), x).is_some_and(|bs| bs.bit_len % 8 == 0)
+                    }),
+                _ => false,
+            }
+        }
+        FastGuard::AndAlso(items) => items
+            .iter()
+            .all(|item| eval_fast_guard(item, row, consts, bindings, atoms)),
+        FastGuard::OrElse(items) => items
+            .iter()
+            .any(|item| eval_fast_guard(item, row, consts, bindings, atoms)),
+    }
+}
+
+#[inline]
+fn match_fast_clause<'a>(
+    program: &'a Program,
+    row: &DetachedRow,
+    bindings: &mut [RawWord; FAST_MAX_SLOTS],
+    atoms: Option<&AtomTable>,
+) -> Option<Option<&'a FastClausePlan>> {
+    if program.slots > FAST_MAX_SLOTS {
+        return None;
+    }
+    for clause in &program.clauses {
+        let plan = clause.fast.as_ref()?;
+        if !match_fast_tuple_head(&plan.head, row, bindings) {
+            continue;
+        }
+        if plan
+            .guards
+            .iter()
+            .all(|g| eval_fast_guard(g, row, &program.consts, bindings, atoms))
+        {
+            return Some(Some(plan));
+        }
+    }
+    Some(None)
+}
+
+/// Zero-heap-allocation fast predicate for `ets:select_count/2` and `ets:select_delete/2`.
+#[inline]
+pub(crate) fn try_fast_matches_true(
+    program: &Program,
+    row: &DetachedRow,
+    atoms: Option<&AtomTable>,
+) -> Option<bool> {
+    let mut bindings = [RawWord::NON_VALUE; FAST_MAX_SLOTS];
+    let Some(plan) = match_fast_clause(program, row, &mut bindings, atoms)? else {
+        return Some(false);
+    };
+    let is_true = match &plan.body {
+        FastBody::True => true,
+        FastBody::Const(w) => *w == RawWord::atom(ATOM_TRUE),
+        FastBody::Var(s) => bindings[*s as usize] == RawWord::atom(ATOM_TRUE),
+        FastBody::WholeRow | FastBody::AllBindings | FastBody::FlatTuple(_) => false,
+    };
+    Some(is_true)
+}
+
+/// Zero-`Scratch` fast materializer for `ets:select/2` and `ets:match_object/2`.
+#[inline]
+pub(crate) fn try_fast_eval_to_heap(
+    program: &Program,
+    row: &DetachedRow,
+    atoms: Option<&AtomTable>,
+    heap: &mut HeapMut<'_>,
+) -> Option<Option<RawWord>> {
+    let mut bindings = [RawWord::NON_VALUE; FAST_MAX_SLOTS];
+    let Some(plan) = match_fast_clause(program, row, &mut bindings, atoms)? else {
+        return Some(None);
+    };
+    let src = RowAndConsts {
+        row,
+        consts: &program.consts,
+    };
+    let out = match &plan.body {
+        FastBody::True => RawWord::atom(ATOM_TRUE),
+        FastBody::Const(w) => *w,
+        FastBody::WholeRow => {
+            if row.root.0 == RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0 {
+                let words = row.words.as_slice();
+                let top = heap.young_top;
+                if let Some(end) = top.checked_add(words.len())
+                    && let Some(dst) = heap.young.get_mut(top..end)
+                {
+                    dst.copy_from_slice(words);
+                    heap.young_top = end;
+                    return Some(Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)));
+                }
+            }
+            copy_term_source_to_heap(row, row.root, heap)
+        }
+        FastBody::Var(s) => {
+            let w = bindings[*s as usize];
+            if !w.is_direct_ptr() {
+                w
+            } else {
+                copy_term_source_to_heap(src, w, heap)
+            }
+        }
+        FastBody::AllBindings => {
+            let mut acc = RawWord::nil();
+            for &w in bindings[..program.slots].iter().rev() {
+                let copied = if !w.is_direct_ptr() {
+                    w
+                } else {
+                    copy_term_source_to_heap(src, w, heap)
+                };
+                acc = heap.alloc_cons(copied, acc);
+            }
+            acc
+        }
+        FastBody::FlatTuple(elems) => {
+            if elems.is_empty() {
+                RawWord::EMPTY_TUPLE
+            } else {
+                let mut copied = [RawWord::nil(); 16];
+                for (slot, op) in copied.iter_mut().zip(elems.iter()) {
+                    let w = resolve_fast_op(*op, &bindings);
+                    *slot = if !w.is_direct_ptr() {
+                        w
+                    } else {
+                        copy_term_source_to_heap(src, w, heap)
+                    };
+                }
+                heap.alloc_tuple(&copied[..elems.len()])
+            }
+        }
+    };
+    Some(Some(out))
 }

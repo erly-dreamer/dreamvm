@@ -2107,3 +2107,186 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
         "lazy TLS Weak cache must not leak ETS bytes after VMs drop"
     );
 }
+
+#[test]
+fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
+    let _mem_write_guard = TEST_MEM_RWLOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base_ets = Ets::live_bytes();
+
+    let otp = OtpInstallation::discover().expect("discover pinned OTP 29.0.5 toolchain");
+    otp.require_canonical_beam()
+        .expect("OTP toolchain meets canonical BEAM requirement");
+    let erl = otp.executable("erl").expect("locate erl executable");
+
+    let erl_script = r#"
+        T = ets:new(cat_t, [ordered_set, public, {write_concurrency, true}, {decentralized_counters, true}]),
+        lists:foreach(fun(I) ->
+            ets:insert(T, {I, I * 2, active}),
+            ets:insert(T, {{p, I rem 4, I}, I, {sub, I}})
+        end, lists:seq(1, 120)),
+        ets:insert(T, {10.0, 999, float_overwrite}),
+        Sz = ets:info(T, size),
+        El10 = ets:lookup_element(T, 10, 2),
+        ElDef = ets:lookup_element(T, 9999, 2, missing_val),
+        Uc1 = ets:update_counter(T, 12, {2, 5}),
+        PrefixSel = ets:select(T, [{{{p, 2, '$1'}, '$2', '_'}, [{'>=', '$1', 90}, {'=<', '$1', 110}], [{{'$1', '$2'}}]}]),
+        FastCnt = ets:select_count(T, [{{'$1', '$2', active}, [{is_integer, '$1'}, {'>', '$2', 180}], [true]}]),
+        ets:delete(T),
+        io:format("sz=~p~nel10=~p~neldef=~p~nuc1=~p~nprefix=~p~nfastcnt=~p~n",
+            [Sz, El10, ElDef, Uc1, PrefixSel, FastCnt]),
+        halt(0).
+    "#;
+
+    let out = Command::new(&erl)
+        .args([
+            "-noshell",
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+            "-eval",
+            erl_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run erl");
+    assert!(
+        out.status.success(),
+        "erl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let otp_vals: std::collections::BTreeMap<&str, &str> =
+        stdout.lines().filter_map(|l| l.split_once('=')).collect();
+
+    {
+        let mut vm = TestVm::new_unlocked();
+        let owner = pid(1);
+        let t = vm
+            .call(owner, "new", 2, |h, a| {
+                let wc = h.alloc_tuple2(atom(a, "write_concurrency"), RawWord::atom(ATOM_TRUE));
+                let dc =
+                    h.alloc_tuple2(atom(a, "decentralized_counters"), RawWord::atom(ATOM_TRUE));
+                vec![
+                    atom(a, "cat_t"),
+                    list(h, &[atom(a, "ordered_set"), atom(a, "public"), wc, dc]),
+                ]
+            })
+            .unwrap();
+
+        // Populate across 4 worker threads concurrently to trigger CATree contention splits/joins.
+        let table = vm
+            .region
+            .with_bif_ctx(|ctx| vm.ets.resolve_table(&ctx.heap, t).unwrap())
+            .unwrap()
+            .0;
+        let mut joins = Vec::new();
+        for tid in 0..4_i64 {
+            let table = Arc::clone(&table);
+            let atoms = Arc::clone(&vm.atoms);
+            let p = pid((tid + 2) as u32);
+            joins.push(thread::spawn(move || {
+                let mut reg = RegionOwner::with_capacity(8192, 1024);
+                reg.with_bif_ctx(|ctx| {
+                    let act = atom(&atoms, "active");
+                    let p_atom = atom(&atoms, "p");
+                    let sub_atom = atom(&atoms, "sub");
+                    let mut i = tid + 1;
+                    while i <= 120 {
+                        let r1 = ctx
+                            .heap
+                            .alloc_tuple(&[RawWord::small(i), RawWord::small(i * 2), act]);
+                        table.insert_in_heap(&mut ctx.heap, p, r1).unwrap();
+                        let pk =
+                            ctx.heap
+                                .alloc_tuple(&[p_atom, RawWord::small(i % 4), RawWord::small(i)]);
+                        let sv = ctx.heap.alloc_tuple2(sub_atom, RawWord::small(i));
+                        let r2 = ctx.heap.alloc_tuple(&[pk, RawWord::small(i), sv]);
+                        table.insert_in_heap(&mut ctx.heap, p, r2).unwrap();
+                        i += 4;
+                    }
+                })
+                .unwrap();
+            }));
+        }
+        for j in joins {
+            j.join().expect("catree worker join");
+        }
+        drop(table);
+
+        vm.call(owner, "insert", 2, |h, a| {
+            let f10 = h.alloc_float(10.0);
+            let row = h.alloc_tuple(&[f10, RawWord::small(999), atom(a, "float_overwrite")]);
+            vec![t, row]
+        })
+        .unwrap();
+
+        let sz = vm
+            .call(owner, "info", 2, |_, a| vec![t, atom(a, "size")])
+            .unwrap();
+        let el10 = vm
+            .call(owner, "lookup_element", 3, |_, _| {
+                vec![t, RawWord::small(10), RawWord::small(2)]
+            })
+            .unwrap();
+        let eldef = vm
+            .call(owner, "lookup_element", 4, |_, a| {
+                vec![
+                    t,
+                    RawWord::small(9999),
+                    RawWord::small(2),
+                    atom(a, "missing_val"),
+                ]
+            })
+            .unwrap();
+        let uc1 = vm
+            .call(owner, "update_counter", 3, |h, _| {
+                let op = h.alloc_tuple2(RawWord::small(2), RawWord::small(5));
+                vec![t, RawWord::small(12), op]
+            })
+            .unwrap();
+        let prefix_sel = vm
+            .call(owner, "select", 2, |h, a| {
+                let k = h.alloc_tuple(&[atom(a, "p"), RawWord::small(2), atom(a, "$1")]);
+                let head = h.alloc_tuple(&[k, atom(a, "$2"), atom(a, "_")]);
+                let g1 = h.alloc_tuple(&[atom(a, ">="), atom(a, "$1"), RawWord::small(90)]);
+                let g2 = h.alloc_tuple(&[atom(a, "=<"), atom(a, "$1"), RawWord::small(110)]);
+                let guards = list(h, &[g1, g2]);
+                let body_tup = h.alloc_tuple2(atom(a, "$1"), atom(a, "$2"));
+                let body_esc = h.alloc_tuple(&[body_tup]);
+                let body = list(h, &[body_esc]);
+                let clause = h.alloc_tuple(&[head, guards, body]);
+                vec![t, list(h, &[clause])]
+            })
+            .unwrap();
+        let fast_cnt = vm
+            .call(owner, "select_count", 2, |h, a| {
+                let head = h.alloc_tuple(&[atom(a, "$1"), atom(a, "$2"), atom(a, "active")]);
+                let g1 = h.alloc_tuple2(atom(a, "is_integer"), atom(a, "$1"));
+                let g2 = h.alloc_tuple(&[atom(a, ">"), atom(a, "$2"), RawWord::small(180)]);
+                let guards = list(h, &[g1, g2]);
+                let body = list(h, &[RawWord::atom(ATOM_TRUE)]);
+                let clause = h.alloc_tuple(&[head, guards, body]);
+                vec![t, list(h, &[clause])]
+            })
+            .unwrap();
+
+        assert_eq!(vm.decode(sz), otp_vals["sz"]);
+        assert_eq!(vm.decode(el10), otp_vals["el10"]);
+        assert_eq!(vm.decode(eldef), otp_vals["eldef"]);
+        assert_eq!(vm.decode(uc1), otp_vals["uc1"]);
+        assert_eq!(vm.decode(prefix_sel), otp_vals["prefix"]);
+        assert_eq!(vm.decode(fast_cnt), otp_vals["fastcnt"]);
+
+        vm.call(owner, "delete", 1, |_, _| vec![t]).unwrap();
+    }
+
+    assert_eq!(
+        Ets::live_bytes(),
+        base_ets,
+        "CATree ordered_set and match-spec cache must release 100% of OriginAlloc<Ets> bytes"
+    );
+}

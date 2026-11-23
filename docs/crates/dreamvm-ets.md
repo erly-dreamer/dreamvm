@@ -14,13 +14,23 @@ compiled match specifications in `SPACE_DETACHED` slabs backed by
 `DetachedRow`, and `CompiledMatchSpec`) and
 [`dreamvm-core-word`](dreamvm-core-word.md). Table memory is accounted per
 table under `OriginAlloc<Ets>` and remains independent of individual process
-heaps. Hash tables (`set`, `bag`, and `duplicate_bag`) use 16 sharded open-addressed
-tables; `ordered_set` tables use a safe-Rust order-statistic B-tree in
-`OriginAlloc<Ets>` with `O(log N)` lookup, mutation, `first`/`last`/`next`/`prev`,
-`slot`, and bounded range iteration with zero internal read mutexes. Flat tuples
-whose elements are all immediates use a zero-`HashMap`, zero-worklist fast path
-on `DetachedRow` construction, in-place key overwrite, heap copy-out, and
-immediate `update_element`.
+heaps. Hash tables (`set`, `bag`, and `duplicate_bag`) use `128 B` cache-aligned
+lock-striped open-addressed shards (`64` stripes by default under
+`write_concurrency`, `128` under `auto` + `read_concurrency`, `64..=32_768` under
+`{debug_hash_fixed_number_of_locks, N}`, and `1` lock when `private` or
+`write_concurrency == false`) with inline scalar key headers (`IMM_ATOM`,
+`TAG_SMALL`, `IMM_PID`, `IMM_PORT`) so immediate probes chase zero pointers
+before hitting a matching bucket. Uncontended `ordered_set` tables use a
+safe-Rust order-statistic B-tree in `OriginAlloc<Ets>`, while public/protected
+`ordered_set` tables with `write_concurrency` (`true` or `auto`) use a
+contention-adapting `DbTableCATree` combining lock-free `AtomicU32` route nodes
+with `128 B` cache-aligned B-tree base nodes that split under lock contention
+and join when uncontended. Tables with `decentralized_counters` or
+`DbTableCATree` track item and word deltas across `64` `128 B`-aligned
+per-scheduler atomic stripes. Flat tuples whose elements are all immediates use
+a zero-`HashMap`, zero-worklist fast path on `DetachedRow` construction,
+in-place key overwrite, single-slice heap copy-out, in-place `i61`
+`update_counter`, and immediate `update_element`.
 
 Chunked `select/3`, `select_reverse/3`, `match/3`, and `match_object/3` return
 OTP-compatible continuation terms: `{Tid, LastKey, EndCondition, ChunkSize,
@@ -74,9 +84,10 @@ is gone (see [cold handle lifetime](../design/term/cold-handle-lifetime.md)).
 [`dreamvm-core-bif`](dreamvm-core-bif.md) (`BifCtx`, `CoreBifEnv`, and
 `CoreBifEntry`), paired with `#[bif]`-registered wrappers in
 `CORE_ETS_COMPAT_BIF_TABLE` bound via `bind_core_ets_registry` or
-`with_active_core_ets_registry`. Worker threads lazily populate a
-generation-tagged thread-local `Weak<CoreEtsRegistry>` cache on their first ETS
-call (invalidating cleanly on binding changes without retaining dropped VMs),
+`with_active_core_ets_registry`. Worker threads lazily populate a generation-tagged thread-local
+`Weak<CoreEtsRegistry>` and 4-slot `Weak<CoreEtsTable>` cache on ETS calls
+(invalidating cleanly on binding, rename, or deletion without retaining dropped
+tables or VMs), cache compiled literal match specifications on `CoreEtsTable`,
 check table access and ownership via lock-free atomics, and read
 `CoreEtsHostHooks` only on lifecycle operations (`new`, `give_away`, `setopts`,
 and `internal_request_all`):
