@@ -35,6 +35,8 @@ const AUDITED_ALLOWLIST: &[(&str, usize)] = &[
     // Off-simulation archive extraction timing:
     ("crates/dreamvm-core-code/src/bundle/embedded.rs", 4),
     ("crates/dreamvm-core-code/src/bundle/code_path.rs", 1),
+    // Off-simulation host Linux `perf` `jitdump` record timestamp anchor:
+    ("crates/dreamvm-core-jit/src/perf_jit.rs", 1),
 ];
 
 /// Entry point for `cargo xtask check-determinism-hygiene`.

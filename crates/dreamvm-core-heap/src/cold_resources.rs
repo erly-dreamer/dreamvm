@@ -1524,7 +1524,7 @@ impl ColdResourceTable {
         }
         match slot.entry.as_ref()? {
             ColdEntry::Resource(res) => Some(res.layout),
-            ColdEntry::MagicRef(_) => None,
+            ColdEntry::MagicRef(_) | ColdEntry::NativeCallable(_) => None,
         }
     }
 
