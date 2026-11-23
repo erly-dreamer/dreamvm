@@ -333,10 +333,13 @@ struct ActorBootRecord {
     cold_meta: Option<ActorColdSnapshotMeta>,
 }
 
+type CachedImmutableCold = (Arc<dyn core::any::Any + Send + Sync>, usize, &'static str);
+
 struct CachedBootTemplate {
     frozen_atoms: Arc<FrozenAtomBase>,
     modules_by_id: Vec<Option<Arc<CodeModule>>>,
     static_bins: Vec<Option<Arc<TrackedBinBox>>>,
+    cached_immutable_cold: Vec<Option<CachedImmutableCold>>,
 }
 
 /// Validated pre-warmed VM snapshot supporting `< 200 µs` `.rodata` cold boot and zero-copy
@@ -345,7 +348,7 @@ pub struct PrevalidatedBootImage {
     atoms: Vec<String>,
     min_next_ref_id: u64,
     kernel_io_ready: bool,
-    unicode_stdio: bool,
+    pub(crate) unicode_stdio: bool,
     epoch: u64,
     max_mod_id: usize,
     modules: Vec<ModuleBootRecord>,
@@ -472,6 +475,18 @@ impl PrevalidatedBootImage {
         self.actors.len()
     }
 
+    /// Number of resident ETS tables stored in this snapshot.
+    #[must_use]
+    pub fn ets_table_count(&self) -> usize {
+        self.ets_tables.len()
+    }
+
+    /// Number of deduplicated off-heap boot binary payloads stored in this snapshot.
+    #[must_use]
+    pub fn boot_bin_count(&self) -> usize {
+        self.boot_bins.len()
+    }
+
     /// Monotonic reference watermark recorded at snapshot capture (`alloc_ref_id()` advances past this on restore).
     #[must_use]
     pub const fn min_next_ref_id(&self) -> u64 {
@@ -499,6 +514,7 @@ impl PrevalidatedBootImage {
 
     fn ensure_template(&self) -> Result<&CachedBootTemplate, SnapshotDecodeError> {
         let res = self.template_cache.get_or_init(|| {
+            let _ = crate::core_vm::retain_core_bif_registrations();
             let frozen_atoms = Arc::new(
                 FrozenAtomBase::from_ordered_atoms(&self.atoms)
                     .map_err(|e| format!("FrozenAtomBase: {e}"))?,
@@ -535,10 +551,18 @@ impl PrevalidatedBootImage {
                     BytesBacking::Shared(_) => None,
                 })
                 .collect();
+            let cached_immutable_cold: Vec<Option<CachedImmutableCold>> = self
+                .cold_descriptors
+                .iter()
+                .map(|(_, desc)| {
+                    SharedColdResourceTable::precompile_immutable_boot_descriptor(desc)
+                })
+                .collect();
             Ok(CachedBootTemplate {
                 frozen_atoms,
                 modules_by_id,
                 static_bins,
+                cached_immutable_cold,
             })
         });
         res.as_ref()
@@ -1467,14 +1491,22 @@ impl CoreVm {
     /// # Errors
     /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
     pub fn from_snapshot(image: &PrevalidatedBootImage) -> Result<Self, SnapshotDecodeError> {
-        let mut cfg = CoreVmConfig {
+        static CACHED_HOST_ENV: OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
+            OnceLock::new();
+        let host_pairs = CACHED_HOST_ENV.get_or_init(|| std::env::vars_os().collect());
+        let cfg = CoreVmConfig {
             schedulers: 1,
             multi_threaded: false,
+            max_turns: 2_000_000,
             unicode_stdio: image.unicode_stdio,
-            ..CoreVmConfig::default()
+            seed: fresh_os_csprng_u64(),
+            process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
+            atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
+            environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                host_pairs.iter().cloned(),
+            )),
         };
-        cfg.seed = fresh_os_csprng_u64();
-        Self::from_snapshot_with_config(image, cfg)
+        Self::restore_from_snapshot_inner(image, cfg, None)
     }
 
     /// Instantiates a [`CoreVm`] from `image` with explicit [`CoreVmConfig`], reseeding fresh OS
@@ -1523,15 +1555,20 @@ impl CoreVm {
             let resources = SharedColdResourceTable::new();
             let mut cold_map: HashMap<ColdHandleId, ColdRef> =
                 HashMap::with_capacity(image.cold_descriptors.len());
-            for (id, desc) in &image.cold_descriptors {
-                let cref = resources
-                    .restore_boot_descriptor_at(*id, desc)
-                    .ok_or_else(|| {
-                        SnapshotDecodeError::RehydrateFailed(format!(
-                            "failed to restore BootColdDescriptor at {:?}",
-                            id
-                        ))
-                    })?;
+            for (idx, (id, desc)) in image.cold_descriptors.iter().enumerate() {
+                let cref = if let Some(Some((arc, bytes, ty))) = tpl.cached_immutable_cold.get(idx)
+                {
+                    resources.restore_cached_immutable_at(*id, Arc::clone(arc), *bytes, ty)
+                } else {
+                    resources
+                        .restore_boot_descriptor_at(*id, desc)
+                        .ok_or_else(|| {
+                            SnapshotDecodeError::RehydrateFailed(format!(
+                                "failed to restore BootColdDescriptor at {:?}",
+                                id
+                            ))
+                        })?
+                };
                 cold_map.insert(*id, cref);
             }
 

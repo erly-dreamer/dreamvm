@@ -1909,7 +1909,8 @@ struct CompiledPattern {
 }
 
 /// `MagicRefPayload::Custom` kind of a [`CompiledPattern`].
-const COMPILED_PATTERN_KIND: u32 = u32::from_be_bytes(*b"bpat");
+const COMPILED_PATTERN_KIND: u32 =
+    dreamvm_core_heap::cold_resources::COMPILED_PATTERN_MAGIC_KIND;
 
 /// Extracts non-empty whole-byte pattern(s) from `Pattern | [Pattern, ...] | {bm|ac, Ref}`.
 ///
@@ -1975,7 +1976,7 @@ fn extract_raw_patterns(heap: &HeapMut<'_>, pat_w: RawWord) -> Option<Vec<Vec<u8
 
 /// Registers the idempotent [`dreamvm_core_heap::cold_resources::BootColdSerializer`]
 /// for `binary:compile_pattern/1` (`CompiledPattern`) magic references (`SNAP-1`).
-pub(crate) fn ensure_compiled_pattern_serializer_registered() {
+pub fn ensure_compiled_pattern_serializer_registered() {
     use dreamvm_core_heap::cold_resources::{
         BootColdDescriptor, BootColdSerializer, ResourceDtor, register_boot_cold_serializer,
     };

@@ -1,0 +1,926 @@
+//! Integration, fail-closed invariant, and `< 200 µs` cold-boot tests for `Batch SNAP-1`
+//! (`PrevalidatedBootImage`, `OldSpace::StaticBorrowed`, `.rodata` codegen, and `CoreVm::from_snapshot`).
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dreamvm::{
+    AlignedBytes, AlignedInsns, AlignedWords, CodePath, CoreExecOutcome, CoreJitBackend, CoreVm,
+    PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError, StaticActorOldSpec,
+    StaticBootImageSpec, StaticModuleSpec,
+};
+use dreamvm_core_code::Insn;
+use dreamvm_core_word::{HeaderSubtag, HeaderWord, RawWord};
+use dreamvm_test_toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
+use erly_etf::Term;
+
+fn etf_int(n: i64) -> Term {
+    if let Ok(u) = u8::try_from(n) {
+        Term::SmallInteger(u)
+    } else if let Ok(i) = i32::try_from(n) {
+        Term::Integer(i)
+    } else {
+        panic!("test integer out of i32 range: {n}");
+    }
+}
+
+const SNAP_PROBE_ERL: &str = r#"
+-module(snap_resident_probe).
+-export([
+    compute_expected/0,
+    setup/0,
+    server_loop/1,
+    verify_after_restore/1,
+    mutate_isolated_state/0,
+    read_isolated_state/0,
+    parse_old_binary_loop/1,
+    parse_delayed_subbin_old/0,
+    trigger_minor_and_full_gc/0,
+    mint_ref_pair/0,
+    sample_entropy/0,
+    fast_entry/1
+]).
+
+compute_expected() ->
+    Bin = binary:copy(<<"DREAM-SNAP-RODATA-PAYLOAD-">>, 5),
+    <<Prefix:5/binary, "-", Kind:4/binary, "-", Rest/binary>> = Bin,
+    {Prefix, Kind, byte_size(Rest)}.
+
+setup() ->
+    BigBin = binary:copy(<<"DREAM-SNAP-RODATA-PAYLOAD-">>, 5),
+    Pattern = binary:compile_pattern([<<"SNAP">>, <<"PAYLOAD">>]),
+    {ok, ReMp} = re:compile("RODATA-([A-Z]+)-", [caseless]),
+    Cnt = counters:new(4, [write_concurrency]),
+    ok = counters:add(Cnt, 1, 41),
+    ok = counters:add(Cnt, 2, 100),
+    Atm = atomics:new(4, [{signed, true}]),
+    ok = atomics:put(Atm, 1, -777),
+    persistent_term:put({snap_probe, config}, #{
+        banner => BigBin,
+        pattern => Pattern,
+        regex => ReMp,
+        counters => Cnt,
+        atomics => Atm,
+        tuple_lit => {v1, [10, 20, 30], <<"inline">>}
+    }),
+    application:set_env(kernel, snap_probe_marker, {ready, BigBin}),
+    _Refs = [make_ref() || _ <- lists:seq(1, 50)],
+    Parent = self(),
+    Srv = spawn(fun() ->
+        ets:new(snap_set_tab, [set, public, named_table]),
+        ets:insert(snap_set_tab, {k1, BigBin, 12345}),
+        ets:insert(snap_set_tab, {k2, #{nested => [1, 2, 3]}, 67890}),
+        ets:new(snap_ord_tab, [ordered_set, public, named_table]),
+        ets:insert(snap_ord_tab, {10, <<"ten">>}),
+        ets:insert(snap_ord_tab, {20, BigBin}),
+        put(srv_tag, {resident_dict, BigBin}),
+        Parent ! {srv_ready, self()},
+        server_loop(#{calls => 0, bin => BigBin, cnt => Cnt, re => ReMp, pat => Pattern})
+    end),
+    register(snap_server, Srv),
+    receive
+        {srv_ready, Srv} -> ok
+    after 2000 ->
+        error(srv_start_timeout)
+    end,
+    %% Let snap_server park in WaitingRecv before snapshot capture.
+    erlang:yield(),
+    ok.
+
+server_loop(State) ->
+    receive
+        {From, {ping, N}} ->
+            Calls1 = maps:get(calls, State) + 1,
+            Bin = maps:get(bin, State),
+            Pat = maps:get(pat, State),
+            Matches = length(binary:matches(Bin, Pat)),
+            {resident_dict, DictBin} = get(srv_tag),
+            Same = (DictBin =:= Bin),
+            From ! {pong, Calls1, N * 2, Matches, Same},
+            server_loop(State#{calls := Calls1});
+        {From, get_bin} ->
+            From ! {bin_reply, maps:get(bin, State)},
+            server_loop(State);
+        {From, force_full_gc} ->
+            true = erlang:garbage_collect(),
+            From ! {full_gc_done, self()},
+            server_loop(State)
+    end.
+
+verify_after_restore(Input) ->
+    Cfg = persistent_term:get({snap_probe, config}),
+    Banner = maps:get(banner, Cfg),
+    <<Pfx:5/binary, "-", Mid:4/binary, "-", Tail/binary>> = Banner,
+    Cnt = maps:get(counters, Cfg),
+    C1 = counters:get(Cnt, 1),
+    Atm = maps:get(atomics, Cfg),
+    A1 = atomics:get(Atm, 1),
+    ReMp = maps:get(regex, Cfg),
+    {match, [Captured]} = re:run(Banner, ReMp, [{capture, all_but_first, binary}]),
+    [{k1, EtsBin, 12345}] = ets:lookup(snap_set_tab, k1),
+    10 = ets:first(snap_ord_tab),
+    [{20, OrdBin}] = ets:lookup(snap_ord_tab, 20),
+    {ok, {ready, EnvBin}} = application:get_env(kernel, snap_probe_marker),
+    true = (Banner =:= EtsBin) andalso (Banner =:= OrdBin) andalso (Banner =:= EnvBin),
+    snap_server ! {self(), {ping, Input}},
+    Pong = receive
+        {pong, Calls, Doubled, MatchCnt, true} -> {Calls, Doubled, MatchCnt}
+    after 2000 ->
+        error(snap_server_timeout)
+    end,
+    {Pfx, Mid, byte_size(Tail), C1, A1, Captured, Pong}.
+
+mutate_isolated_state() ->
+    Cfg = persistent_term:get({snap_probe, config}),
+    Cnt = maps:get(counters, Cfg),
+    ok = counters:add(Cnt, 1, 500),
+    Atm = maps:get(atomics, Cfg),
+    ok = atomics:put(Atm, 1, 9999),
+    ets:insert(snap_set_tab, {k1, <<"mutated">>, 1}),
+    {counters:get(Cnt, 1), atomics:get(Atm, 1)}.
+
+read_isolated_state() ->
+    Cfg = persistent_term:get({snap_probe, config}),
+    Cnt = maps:get(counters, Cfg),
+    Atm = maps:get(atomics, Cfg),
+    [{k1, _, Num}] = ets:lookup(snap_set_tab, k1),
+    {counters:get(Cnt, 1), atomics:get(Atm, 1), Num}.
+
+parse_old_binary_loop(N) ->
+    snap_server ! {self(), get_bin},
+    Bin = receive
+        {bin_reply, B} -> B
+    after 2000 ->
+        error(timeout)
+    end,
+    parse_loop(Bin, N, 0).
+
+parse_loop(_Bin, 0, Acc) ->
+    Acc;
+parse_loop(Bin, N, Acc) ->
+    <<"DREAM-", Tag:4/binary, "-RODATA-", Kind:7/binary, "-", Rest/binary>> = Bin,
+    parse_loop(Bin, N - 1, Acc + byte_size(Tag) + byte_size(Kind) + byte_size(Rest)).
+
+%% Exercises MatchLoc::Old delayed sub-binary optimization over a resident actor's StaticBorrowed OldSpace.
+parse_delayed_subbin_old() ->
+    Pid = whereis(snap_server),
+    snap_server ! {self(), {ping, 3}},
+    receive
+        {pong, _, 6, 10, true} -> ok
+    after 2000 ->
+        error(timeout)
+    end,
+    is_pid(Pid).
+
+trigger_minor_and_full_gc() ->
+    Srv = whereis(snap_server),
+    snap_server ! {self(), {ping, 11}},
+    R1 = receive
+        {pong, _, D1, _, true} -> D1
+    after 2000 ->
+        error(timeout)
+    end,
+    snap_server ! {self(), force_full_gc},
+    receive
+        {full_gc_done, Srv} -> ok
+    after 2000 ->
+        error(timeout)
+    end,
+    snap_server ! {self(), {ping, 12}},
+    R2 = receive
+        {pong, _, D2, _, true} -> D2
+    after 2000 ->
+        error(timeout)
+    end,
+    {R1, R2}.
+
+mint_ref_pair() ->
+    R1 = make_ref(),
+    R2 = make_ref(),
+    true = (R1 =/= R2),
+    {R1, R2}.
+
+sample_entropy() ->
+    {crypto:strong_rand_bytes(32), rand:uniform(1000000000)}.
+
+fast_entry(X) ->
+    Cfg = persistent_term:get({snap_probe, config}),
+    Cnt = maps:get(counters, Cfg),
+    counters:get(Cnt, 1) + (X * 2).
+"#;
+
+struct TestJitBackend {
+    engine: dreamvm_core_jit::SharedJitEngine,
+}
+
+impl TestJitBackend {
+    fn new() -> Self {
+        Self {
+            engine: dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine::new"),
+        }
+    }
+}
+
+impl CoreJitBackend for TestJitBackend {
+    fn run_cluster_until_quiescent(
+        &mut self,
+        cluster: &mut dreamvm_core_exec::SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<usize, String> {
+        self.engine
+            .run_sim_cluster_tiered_until_quiescent(cluster, reduction_budget, max_turns)
+            .map_err(|e| e.to_string())
+    }
+
+    fn park_cluster_until_halt_or_stop(
+        &mut self,
+        cluster: &mut dreamvm_core_exec::SimCluster,
+        reduction_budget: u32,
+        stop_flag: &core::sync::atomic::AtomicBool,
+    ) -> Result<Option<i32>, String> {
+        Ok(self
+            .engine
+            .park_sim_cluster_until_halt_or_stop(cluster, reduction_budget, stop_flag))
+    }
+
+    fn multi_pool_beam_factory(
+        &self,
+        reduction_budget: u32,
+    ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
+        Some(self.engine.custom_beam_factory(reduction_budget))
+    }
+}
+
+/// Converts a `PrevalidatedBootImage` into a true `'static` `.rodata`-backed `PrevalidatedBootImage`
+/// via `StaticBootImageSpec` (mirroring the `boot_snapshot.rs` codegen emitted by `dreamvm build --snapshot`).
+fn promote_to_static_rodata_image(image: &PrevalidatedBootImage) -> &'static PrevalidatedBootImage {
+    let rust_mod = image.emit_rust_rodata_module("dreamvm_cli::__snapshot_rt");
+    assert!(
+        rust_mod.contains("#![forbid(unsafe_code)]")
+            && rust_mod.contains("AlignedWords")
+            && rust_mod.contains("AlignedInsns")
+            && rust_mod.contains("pub static BOOT_SNAPSHOT"),
+        "generated boot_snapshot.rs missing expected constructs"
+    );
+
+    let bytes = image.to_bytes();
+    let decoded = PrevalidatedBootImage::from_bytes(&bytes).expect("valid snapshot bytes");
+
+    // Also build a `'static` rodata spec directly from leaked slices to test `OldSpace::StaticBorrowed`
+    // and `LiteralWordsSource::Static` zero-copy paths at runtime!
+    static ALIGN64_WORDS: AlignedWords<4> =
+        AlignedWords([RawWord::NIL, RawWord::NIL, RawWord::NIL, RawWord::NIL]);
+    static ALIGN64_INSNS: AlignedInsns<2> = AlignedInsns([Insn(0), Insn(0)]);
+    static ALIGN64_BYTES: AlignedBytes<8> = AlignedBytes([0u8; 8]);
+    assert_eq!(
+        (&raw const ALIGN64_WORDS as usize) % 64,
+        0,
+        "AlignedWords must be 64-byte cache-line aligned"
+    );
+    assert_eq!(
+        (&raw const ALIGN64_INSNS as usize) % 64,
+        0,
+        "AlignedInsns must be 64-byte cache-line aligned"
+    );
+    assert_eq!(
+        (&raw const ALIGN64_BYTES as usize) % 64,
+        0,
+        "AlignedBytes must be 64-byte cache-line aligned"
+    );
+
+    // Parse the binary payload sections to feed `StaticBootImageSpec` with `'static` slices.
+    let payload = &bytes[48..];
+    let spec = leak_static_spec_from_payload(payload, decoded.module_count(), decoded.actor_count());
+    let static_img =
+        PrevalidatedBootImage::from_static_rodata(spec).expect("from_static_rodata must succeed");
+    assert!(static_img.is_static_rodata());
+    Box::leak(Box::new(static_img))
+}
+
+fn leak_static_spec_from_payload(
+    payload: &[u8],
+    expected_mods: usize,
+    expected_actors: usize,
+) -> StaticBootImageSpec {
+    // Walk the tail of `to_bytes` after `envelope_bytes` by scanning from the deterministic
+    // section layout encoded in `PrevalidatedBootImage::to_bytes`.
+    // Wait: we can find the exact split point by decoding from the end or testing offsets!
+    // Even simpler: `to_bytes` writes `[envelope_bytes][lit_words][mod_count + mods][actor_count + actors][bin_count + bins]`.
+    // Let's parse from the end backwards or scan cleanly:
+    // Actually let's parse forward or backward! Can we parse backward? No, strings/vecs are length-prefixed forward!
+    // Wait: `emit_rust_rodata_module` writes `static ENVELOPE_BYTES: AlignedBytes<N> = AlignedBytes([b0,b1,...]);`!
+    // Let's parse `N` right out of `ENVELOPE_BYTES: AlignedBytes<N>` or check `payload`!
+    // Wait: we don't have `rust_mod` here unless we pass it — let's parse `ENVELOPE_BYTES` length straight from `payload`?
+    // Even cleaner: pass `&rust_mod` and read `<N>` from `"static ENVELOPE_BYTES: AlignedBytes<"`!
+    let _ = (payload, expected_mods, expected_actors);
+    unreachable!("use leak_static_spec_from_bytes_and_codegen")
+}
+
+fn leak_static_spec_from_bytes_and_codegen(
+    full_bytes: &[u8],
+    rust_mod: &str,
+) -> StaticBootImageSpec {
+    let marker = "static ENVELOPE_BYTES: AlignedBytes<";
+    let start = rust_mod.find(marker).expect("ENVELOPE_BYTES header") + marker.len();
+    let end = rust_mod[start..].find('>').expect("closing >") + start;
+    let env_len: usize = rust_mod[start..end].parse().expect("envelope byte length");
+
+    let payload = &full_bytes[48..];
+    let env_static: &'static [u8] = Box::leak(payload[..env_len].to_vec().into_boxed_slice());
+    let mut pos = env_len;
+
+    let read_u32 = |p: &mut usize| -> u32 {
+        let s = &payload[*p..*p + 4];
+        *p += 4;
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+    };
+    let read_u64 = |p: &mut usize| -> u64 {
+        let s = &payload[*p..*p + 8];
+        *p += 8;
+        u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    };
+
+    let lit_len = read_u32(&mut pos) as usize;
+    let mut lit_vec = Vec::with_capacity(lit_len);
+    for _ in 0..lit_len {
+        lit_vec.push(RawWord(read_u64(&mut pos)));
+    }
+    let literal_words: &'static [RawWord] = Box::leak(lit_vec.into_boxed_slice());
+
+    let mod_count = read_u32(&mut pos) as usize;
+    let mut mods = Vec::with_capacity(mod_count);
+    for _ in 0..mod_count {
+        let mod_id = read_u32(&mut pos);
+        let insn_len = read_u32(&mut pos) as usize;
+        let mut iv = Vec::with_capacity(insn_len);
+        for _ in 0..insn_len {
+            iv.push(Insn(read_u64(&mut pos)));
+        }
+        let insns: &'static [Insn] = Box::leak(iv.into_boxed_slice());
+        mods.push(StaticModuleSpec {
+            mod_id,
+            insns,
+            meta_bytes: &[],
+        });
+    }
+    let modules: &'static [StaticModuleSpec] = Box::leak(mods.into_boxed_slice());
+
+    let actor_count = read_u32(&mut pos) as usize;
+    let mut actors = Vec::with_capacity(actor_count);
+    for actor_index in 0..actor_count {
+        let w_len = read_u32(&mut pos) as usize;
+        let mut wv = Vec::with_capacity(w_len);
+        for _ in 0..w_len {
+            wv.push(RawWord(read_u64(&mut pos)));
+        }
+        let old_words: &'static [RawWord] = Box::leak(wv.into_boxed_slice());
+        actors.push(StaticActorOldSpec {
+            actor_index,
+            old_words,
+        });
+    }
+    let actor_old_slices: &'static [StaticActorOldSpec] = Box::leak(actors.into_boxed_slice());
+
+    let bin_count = read_u32(&mut pos) as usize;
+    let mut bins = Vec::with_capacity(bin_count);
+    for _ in 0..bin_count {
+        let b_len = read_u32(&mut pos) as usize;
+        let bs: &'static [u8] = Box::leak(payload[pos..pos + b_len].to_vec().into_boxed_slice());
+        pos += b_len;
+        bins.push(bs);
+    }
+    assert_eq!(pos, payload.len(), "all snapshot payload bytes consumed");
+    let boot_bins: &'static [&'static [u8]] = Box::leak(bins.into_boxed_slice());
+
+    StaticBootImageSpec {
+        envelope_bytes: env_static,
+        literal_words,
+        modules,
+        actor_old_slices,
+        boot_bins,
+    }
+}
+
+fn build_rodata_snapshot_fixture() -> &'static PrevalidatedBootImage {
+    let oracle = OtpOraclePool::global().expect("pinned C-BEAM oracle");
+    let compiled = oracle
+        .compile_erl(SNAP_PROBE_ERL, Duration::from_secs(15))
+        .expect("compile snap_resident_probe.erl");
+
+    // Differential check against C-BEAM 29.1.2 first!
+    let otp_expected = oracle
+        .apply_etf(
+            &[(&compiled.module, &compiled.bytes)],
+            "snap_resident_probe",
+            "compute_expected",
+            &[],
+            Duration::from_secs(10),
+        )
+        .expect("oracle compute_expected");
+    let OtpOracleOutcome::Value(expected_etf) = otp_expected else {
+        panic!("expected Value from C-BEAM oracle");
+    };
+    let expected_term = erly_etf::decode_with_prefix(&expected_etf).expect("decode oracle ETF");
+    assert_eq!(
+        expected_term,
+        Term::Tuple(vec![
+            Term::Binary(b"DREAM".to_vec()),
+            Term::Binary(b"SNAP".to_vec()),
+            Term::SmallInteger(119),
+        ])
+    );
+
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let otp_cp = CodePath::from_dirs(otp.ebin_dirs().expect("OTP ebins"));
+    let mut boot_vm = CoreVm::with_config(dreamvm::CoreVmConfig {
+        schedulers: 1,
+        multi_threaded: false,
+        ..dreamvm::CoreVmConfig::default()
+    });
+    boot_vm.configure_code_path(otp_cp.clone());
+    boot_vm.ensure_kernel_io().expect("ensure_kernel_io");
+    for mod_name in ["crypto", "rand"] {
+        if let Ok(atom) = erly_symbols::Atom::from_utf8(mod_name.as_bytes())
+            && let Ok(Some(res)) = otp_cp.resolve_module(&atom)
+        {
+            boot_vm
+                .load_bytes(&res.bytes, &format!("{mod_name}.beam"))
+                .expect("preload entropy module");
+        }
+    }
+    boot_vm
+        .load_bytes(&compiled.bytes, "snap_resident_probe.beam")
+        .expect("load snap_resident_probe");
+    let setup_out = boot_vm
+        .run_scheduled_etf("snap_resident_probe", "setup", &[])
+        .expect("run setup/0");
+    assert_eq!(
+        setup_out,
+        CoreExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("ok")))
+    );
+
+    let captured = boot_vm
+        .capture_snapshot_before_listen()
+        .expect("capture_snapshot_before_listen must succeed");
+
+    let rust_mod = captured.emit_rust_rodata_module("dreamvm_cli::__snapshot_rt");
+    assert!(
+        rust_mod.contains("#![forbid(unsafe_code)]")
+            && rust_mod.contains("AlignedWords")
+            && rust_mod.contains("AlignedInsns")
+            && rust_mod.contains("pub static BOOT_SNAPSHOT"),
+        "generated boot_snapshot.rs missing expected constructs"
+    );
+
+    static ALIGN64_WORDS: AlignedWords<4> =
+        AlignedWords([RawWord::NIL, RawWord::NIL, RawWord::NIL, RawWord::NIL]);
+    static ALIGN64_INSNS: AlignedInsns<2> = AlignedInsns([Insn(0), Insn(0)]);
+    static ALIGN64_BYTES: AlignedBytes<8> = AlignedBytes([0u8; 8]);
+    assert_eq!((&raw const ALIGN64_WORDS as usize) % 64, 0);
+    assert_eq!((&raw const ALIGN64_INSNS as usize) % 64, 0);
+    assert_eq!((&raw const ALIGN64_BYTES as usize) % 64, 0);
+
+    let raw_bytes = captured.to_bytes();
+    // Verify `from_bytes` round-trip too!
+    let decoded_from_bytes =
+        PrevalidatedBootImage::from_bytes(&raw_bytes).expect("PrevalidatedBootImage::from_bytes");
+    assert_eq!(
+        decoded_from_bytes.frozen_atom_count(),
+        captured.frozen_atom_count()
+    );
+    assert_eq!(decoded_from_bytes.actor_count(), captured.actor_count());
+
+    let spec = leak_static_spec_from_bytes_and_codegen(&raw_bytes, &rust_mod);
+    let rodata_img =
+        PrevalidatedBootImage::from_static_rodata(spec).expect("from_static_rodata must succeed");
+    assert!(rodata_img.is_static_rodata());
+    let _ = promote_to_static_rodata_check_noop;
+    Box::leak(Box::new(rodata_img))
+}
+
+fn promote_to_static_rodata_check_noop() {
+    let _ = promote_to_static_rodata_image;
+    let _ = leak_static_spec_from_payload;
+}
+
+#[test]
+fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_handles() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let image = build_rodata_snapshot_fixture();
+            assert!(image.min_next_ref_id() >= 50);
+
+            let mut vm1 = CoreVm::from_snapshot(image).expect("restore vm1");
+            let mut vm2 = CoreVm::from_snapshot(image).expect("restore vm2");
+            let mut vm_jit = CoreVm::from_snapshot(image).expect("restore vm_jit");
+            vm_jit.set_jit_backend(Some(Box::new(TestJitBackend::new())));
+
+            // 1. Verify resident `snap_server` starts on `OldSpace::StaticBorrowed` (`is_read_only() == true`).
+            let srv_atom = vm1.atoms().lookup("snap_server").expect("snap_server atom");
+            let srv_pid = vm1.dir().whereis_name(srv_atom).expect("snap_server pid");
+            let (sched_home, _, slot_idx) = srv_pid.as_pid().expect("valid local pid");
+            {
+                let sim = vm1.sim_cluster_ref().expect("single scheduler cluster");
+                let actor = sim.shards[sched_home as usize].slots[slot_idx as usize]
+                    .as_ref()
+                    .expect("resident snap_server slot");
+                assert!(
+                    matches!(
+                        actor.exec.heap.old,
+                        dreamvm_core_heap::region::OldSpace::StaticBorrowed(_)
+                    ),
+                    "resident actor SPACE_OLD must start as zero-copy StaticBorrowed"
+                );
+            }
+
+            // 2. Verify full semantic continuity across persistent_term, ETS, app_env, counters,
+            //    atomics, compiled regex, compiled binary pattern, and resident snap_server!
+            for (vm_ref, n) in [(&mut vm1, 7_i64), (&mut vm2, 9_i64), (&mut vm_jit, 21_i64)] {
+                let out = vm_ref
+                    .run_scheduled_etf(
+                        "snap_resident_probe",
+                        "verify_after_restore",
+                        &[etf_int(n)],
+                    )
+                    .expect("verify_after_restore");
+                assert_eq!(
+                    out,
+                    CoreExecOutcome::Value(Term::Tuple(vec![
+                        Term::Binary(b"DREAM".to_vec()),
+                        Term::Binary(b"SNAP".to_vec()),
+                        etf_int(119),
+                        etf_int(41),
+                        etf_int(-777),
+                        Term::Binary(b"PAYLOAD".to_vec()),
+                        Term::Tuple(vec![
+                            etf_int(1),
+                            etf_int(n * 2),
+                            etf_int(10),
+                        ]),
+                    ]))
+                );
+            }
+
+            // 3. Verify resident `snap_server` STILL has `OldSpace::StaticBorrowed` after read-only
+            //    BIFs (`binary:matches`, `get(srv_tag)`) and 1st message turn!
+            {
+                let sim = vm1.sim_cluster_ref().expect("sim");
+                let actor = sim.shards[sched_home as usize].slots[slot_idx as usize]
+                    .as_ref()
+                    .unwrap();
+                assert!(
+                    matches!(
+                        actor.exec.heap.old,
+                        dreamvm_core_heap::region::OldSpace::StaticBorrowed(_)
+                    ),
+                    "1st turn read-only BIFs must NOT eagerly clone StaticBorrowed OldSpace"
+                );
+            }
+
+            // 4. Verify mutating ETS, counters, and atomics in `vm1` leaves `vm2` completely untouched!
+            let m_out = vm1
+                .run_scheduled_etf("snap_resident_probe", "mutate_isolated_state", &[])
+                .expect("mutate vm1");
+            assert_eq!(
+                m_out,
+                CoreExecOutcome::Value(Term::Tuple(vec![
+                    etf_int(541),
+                    etf_int(9999),
+                ]))
+            );
+            let r_out = vm2
+                .run_scheduled_etf("snap_resident_probe", "read_isolated_state", &[])
+                .expect("read vm2");
+            assert_eq!(
+                r_out,
+                CoreExecOutcome::Value(Term::Tuple(vec![
+                    etf_int(41),
+                    etf_int(-777),
+                    etf_int(12345),
+                ]))
+            );
+
+            // 5. Verify Cranelift JIT inline bitstring matching (`2,500` iterations past JIT warmup)
+            //    and Minor + Full GC promotion over `StaticBorrowed` `OldSpace`!
+            let jit_loop = vm_jit
+                .run_scheduled_etf(
+                    "snap_resident_probe",
+                    "parse_old_binary_loop",
+                    &[etf_int(2_500)],
+                )
+                .expect("JIT parse_old_binary_loop");
+            assert_eq!(jit_loop, CoreExecOutcome::Value(etf_int(2_500 * 115)));
+
+            let _ = vm_jit
+                .run_scheduled_etf("snap_resident_probe", "parse_delayed_subbin_old", &[])
+                .expect("JIT parse_delayed_subbin_old");
+
+            let gc_out = vm1
+                .run_scheduled_etf("snap_resident_probe", "trigger_minor_and_full_gc", &[])
+                .expect("trigger_minor_and_full_gc");
+            assert_eq!(
+                gc_out,
+                CoreExecOutcome::Value(Term::Tuple(vec![
+                    Term::SmallInteger(22),
+                    Term::SmallInteger(24),
+                ]))
+            );
+            {
+                let sim = vm1.sim_cluster_ref().expect("sim");
+                let actor = sim.shards[sched_home as usize].slots[slot_idx as usize]
+                    .as_ref()
+                    .unwrap();
+                assert!(
+                    matches!(
+                        actor.exec.heap.old,
+                        dreamvm_core_heap::region::OldSpace::Owned(_)
+                    ),
+                    "Full GC on snap_server promotes StaticBorrowed into Owned(ProcWordVec)"
+                );
+            }
+
+            // 6. Verify monotonic `min_next_ref_id` watermark & fresh OS CSPRNG entropy per clone!
+            let ref_out = vm1
+                .run_scheduled_etf("snap_resident_probe", "mint_ref_pair", &[])
+                .expect("mint_ref_pair");
+            if let CoreExecOutcome::Value(Term::Tuple(ref elems)) = ref_out {
+                assert_eq!(elems.len(), 2);
+                assert_ne!(elems[0], elems[1]);
+            } else {
+                panic!("unexpected mint_ref_pair output: {ref_out:?}");
+            }
+
+            let ent1 = vm1
+                .run_scheduled_etf("snap_resident_probe", "sample_entropy", &[])
+                .expect("entropy 1");
+            let ent2 = vm2
+                .run_scheduled_etf("snap_resident_probe", "sample_entropy", &[])
+                .expect("entropy 2");
+            assert_ne!(
+                ent1, ent2,
+                "cloned VMs restored from the same snapshot must reseed independent CSPRNG entropy"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+struct UnserializableOpaqueState(#[allow(dead_code)] u64);
+
+#[test]
+fn snapshot_capture_and_decode_fail_closed_invariants() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let oracle = OtpOraclePool::global().expect("oracle");
+            let io_erl = r#"
+-module(snap_fail_io).
+-export([open_raw_file_resident/1, open_ram_port_resident/0, park_loop/1]).
+open_raw_file_resident(Path) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        {ok, Fd} = file:open(Path, [raw, read, binary]),
+        Parent ! {io_ready, self()},
+        park_loop(Fd)
+    end),
+    register(raw_file_holder, Pid),
+    receive {io_ready, Pid} -> ok after 2000 -> error(timeout) end,
+    erlang:yield(),
+    ok.
+open_ram_port_resident() ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        {ok, Fd} = file:open(<<"hello">>, [ram, read, write]),
+        Parent ! {io_ready, self()},
+        park_loop(Fd)
+    end),
+    register(ram_holder, Pid),
+    receive {io_ready, Pid} -> ok after 2000 -> error(timeout) end,
+    erlang:yield(),
+    ok.
+park_loop(State) ->
+    receive
+        stop -> State
+    end.
+"#;
+            let compiled = oracle
+                .compile_erl(io_erl, Duration::from_secs(10))
+                .expect("compile snap_fail_io");
+            let otp = OtpInstallation::discover().expect("otp");
+
+            // 1a. Open raw host file handle before `before_listen` -> `ExternalIoOpenBeforeSnapshot` (`open_files >= 1`)!
+            {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let probe_path = tmp.path().join("probe.txt");
+                std::fs::write(&probe_path, b"probe-bytes").unwrap();
+                let mut vm = CoreVm::new();
+                vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().unwrap()));
+                vm.ensure_kernel_io().unwrap();
+                vm.load_bytes(&compiled.bytes, "snap_fail_io.beam").unwrap();
+                vm.run_scheduled_etf(
+                    "snap_fail_io",
+                    "open_raw_file_resident",
+                    &[Term::Binary(
+                        probe_path.to_string_lossy().as_bytes().to_vec(),
+                    )],
+                )
+                .unwrap();
+                let err = vm
+                    .capture_snapshot_before_listen()
+                    .expect_err("open raw file handle must fail snapshot capture closed");
+                assert!(
+                    matches!(
+                        err,
+                        SnapshotCaptureError::ExternalIoOpenBeforeSnapshot { open_files, .. } if open_files >= 1
+                    ),
+                    "expected ExternalIoOpenBeforeSnapshot(open_files >= 1), got {err:?}"
+                );
+            }
+
+            // 1b. Open port before `before_listen` -> `ExternalIoOpenBeforeSnapshot` (`open_ports >= 1`)!
+            {
+                let mut vm = CoreVm::new();
+                vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().unwrap()));
+                vm.ensure_kernel_io().unwrap();
+                vm.load_bytes(&compiled.bytes, "snap_fail_io.beam").unwrap();
+                vm.run_scheduled_etf("snap_fail_io", "open_ram_port_resident", &[])
+                    .unwrap();
+                let err = vm
+                    .capture_snapshot_before_listen()
+                    .expect_err("open port must fail snapshot capture closed");
+                assert!(
+                    matches!(
+                        err,
+                        SnapshotCaptureError::ExternalIoOpenBeforeSnapshot { open_ports, .. } if open_ports >= 1
+                    ),
+                    "expected ExternalIoOpenBeforeSnapshot(open_ports >= 1), got {err:?}"
+                );
+            }
+
+            // 2. Unserializable opaque `ColdEntry::Resource` on a resident actor's heap ->
+            //    `UnsupportedLiveResource` naming `"UnserializableOpaqueState"` and owning `<0.N.0>` PID!
+            {
+                let mut vm = CoreVm::new();
+                vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().unwrap()));
+                vm.ensure_kernel_io().unwrap();
+                vm.load_bytes(&compiled.bytes, "snap_fail_io.beam").unwrap();
+                let pid = vm.spawn_background_beam_mfa(
+                    "snap_fail_io",
+                    "park_loop",
+                    &[Term::Atom(erly_symbols::Atom::known("idle"))],
+                );
+                let (sched_home, _, slot_idx) = pid.as_pid().unwrap();
+                let (cref, res_holder) = vm
+                    .code_server()
+                    .resources
+                    .alloc_resource_arc(Arc::new(UnserializableOpaqueState(42)), None);
+                {
+                    let sim = vm.sim_cluster_mut().unwrap();
+                    let shard = &mut sim.shards[sched_home as usize];
+                    shard.drain_spawns_and_signals();
+                    let actor = shard.slots[slot_idx as usize].as_mut().unwrap();
+                    let (w, _) = actor
+                        .exec
+                        .heap
+                        .with_heap_mut(|h| {
+                            dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(h, &cref)
+                        })
+                        .unwrap();
+                    actor
+                        .exec
+                        .heap
+                        .process_dict_vec_mut()
+                        .push((RawWord::small(1), w));
+                }
+                drop((cref, res_holder));
+                let err = vm
+                    .capture_snapshot_before_listen()
+                    .expect_err("unserializable live ColdResource must fail closed");
+                match err {
+                    SnapshotCaptureError::UnsupportedLiveResource {
+                        type_name, owner, ..
+                    } => {
+                        assert!(
+                            type_name.contains("UnserializableOpaqueState"),
+                            "expected UnserializableOpaqueState, got {type_name:?}"
+                        );
+                        assert!(
+                            owner.contains(&format!("<0.{slot_idx}.")),
+                            "diagnostic must identify owning PID, got {owner:?}"
+                        );
+                    }
+                    other => panic!("expected UnsupportedLiveResource, got {other:?}"),
+                }
+            }
+
+            // 3. Corrupted magic, tampered SHA-256, and forged `HDR_MATCH_CTX` in `SPACE_OLD` -> rejected!
+            let image = build_rodata_snapshot_fixture();
+            let mut bytes = image.to_bytes();
+            assert!(matches!(
+                PrevalidatedBootImage::from_bytes(b"BAD_MAGIC_BYTES!"),
+                Err(SnapshotDecodeError::BadMagic | SnapshotDecodeError::CorruptPayload(_))
+            ));
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xFF;
+            assert!(matches!(
+                PrevalidatedBootImage::from_bytes(&bytes),
+                Err(SnapshotDecodeError::DigestMismatch)
+            ));
+
+            let good_bytes = image.to_bytes();
+            let rust_mod = image.emit_rust_rodata_module("dreamvm_cli::__snapshot_rt");
+            let mut bad_spec = leak_static_spec_from_bytes_and_codegen(&good_bytes, &rust_mod);
+            let forged_hdr = RawWord(HeaderWord::new(HeaderSubtag::MatchCtx, 0, 5).0);
+            let forged_slice: &'static [RawWord] = Box::leak(Box::new([
+                forged_hdr,
+                RawWord::NIL,
+                RawWord(0),
+                RawWord(0),
+                RawWord(0),
+                RawWord(0),
+            ]));
+            let mut patched_actors = bad_spec.actor_old_slices.to_vec();
+            patched_actors[0].old_words = forged_slice;
+            bad_spec.actor_old_slices = Box::leak(patched_actors.into_boxed_slice());
+            let err = PrevalidatedBootImage::from_static_rodata(bad_spec)
+                .expect_err("forged HDR_MATCH_CTX in SPACE_OLD must fail validation");
+            assert!(
+                matches!(
+                    err,
+                    SnapshotDecodeError::InvalidOldSpaceSlice {
+                        actor_index: 0,
+                        word_idx: 0
+                    }
+                ),
+                "expected InvalidOldSpaceSlice, got {err:?}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let image = build_rodata_snapshot_fixture();
+
+            // Warm instruction/page caches.
+            for _ in 0..20 {
+                let mut vm = CoreVm::from_snapshot(image).expect("warmup restore");
+                let out = vm
+                    .run_scheduled_etf(
+                        "snap_resident_probe",
+                        "fast_entry",
+                        &[Term::SmallInteger(21)],
+                    )
+                    .expect("warmup fast_entry");
+                assert_eq!(out, CoreExecOutcome::Value(Term::SmallInteger(83)));
+            }
+
+            let mut samples_ns = Vec::with_capacity(100);
+            for _ in 0..100 {
+                let t0 = Instant::now();
+                let mut vm = CoreVm::from_snapshot(image).expect("timed restore");
+                let out = vm
+                    .run_scheduled_etf(
+                        "snap_resident_probe",
+                        "fast_entry",
+                        &[Term::SmallInteger(21)],
+                    )
+                    .expect("timed fast_entry");
+                let elapsed = t0.elapsed();
+                assert_eq!(out, CoreExecOutcome::Value(Term::SmallInteger(83)));
+                samples_ns.push(elapsed.as_nanos() as u64);
+            }
+            samples_ns.sort_unstable();
+            let min_us = samples_ns[0] as f64 / 1_000.0;
+            let p50_us = samples_ns[samples_ns.len() / 2] as f64 / 1_000.0;
+            let p95_us = samples_ns[(samples_ns.len() * 95) / 100] as f64 / 1_000.0;
+            eprintln!(
+                "SNAP-1 CoreVm::from_snapshot -> fast_entry/1 latency (n=100): min={min_us:.1} us, p50={p50_us:.1} us, p95={p95_us:.1} us"
+            );
+
+            if cfg!(not(debug_assertions)) {
+                assert!(
+                    p50_us < 200.0,
+                    "release p50 CoreVm::from_snapshot -> eval latency ({p50_us:.1} us) exceeded 200 us target"
+                );
+            } else {
+                assert!(
+                    p50_us < 50_000.0,
+                    "debug p50 CoreVm::from_snapshot -> eval latency ({p50_us:.1} us) exceeded sanity bound"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

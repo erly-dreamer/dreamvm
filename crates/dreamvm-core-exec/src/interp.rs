@@ -2621,6 +2621,10 @@ fn gc_turn_roots_impl(
         env.heap.young_top + (env.heap.old_top - old_top_before)
     };
     let cost = if shrink_to_live {
+        if min_free_after > 0 && env.heap.young_top + min_free_after > env.heap.young.len() {
+            let needed = env.heap.young_top.saturating_add(min_free_after);
+            env.heap.young.resize(needed, RawWord(0));
+        }
         dreamvm_core_heap::gc_cost(live_after, 0)
     } else {
         // Generational nursery headroom (`P7`): keep `young` scaled to

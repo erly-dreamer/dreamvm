@@ -177,9 +177,9 @@ fn capture_inner(
         {
             vm.load_bytes(&resolved.bytes, "elixir.beam")?;
         }
-    } else {
-        // Minimal standalone bundles have no OTP `init:boot`; pre-start the minimal kernel I/O
-        // stand-ins directly into `.rodata` so `dreamvm run` executes immediately in `< 200 µs`.
+    } else if code_path_has_otp_kernel_io(&code_path) {
+        // When OTP kernel/stdlib archives are mounted onto a minimal bundle's code path,
+        // pre-start the minimal kernel I/O stand-ins directly into `.rodata`.
         vm.ensure_kernel_io()?;
     }
 
@@ -208,4 +208,15 @@ fn capture_inner(
     }
 
     Ok(vm.capture_snapshot_before_listen()?)
+}
+
+fn code_path_has_otp_kernel_io(code_path: &CodePath) -> bool {
+    ["lists", "erl_prim_loader", "erts_code_purger"]
+        .into_iter()
+        .all(|name| {
+            erly_symbols::Atom::from_utf8(name.as_bytes())
+                .ok()
+                .and_then(|atom| code_path.resolve_module(&atom).ok().flatten())
+                .is_some()
+        })
 }

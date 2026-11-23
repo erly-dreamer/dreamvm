@@ -3925,7 +3925,8 @@ impl CodeServer {
             fun_identities.record(*mod_id, fi.clone());
         }
 
-        let mod_gen_epochs: Box<[AtomicU64]> = (0..MAX_MODULE_GENERATIONS)
+        let gen_epoch_cap = (input.modules_by_id.len() + 512).min(MAX_MODULE_GENERATIONS);
+        let mod_gen_epochs: Box<[AtomicU64]> = (0..gen_epoch_cap)
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();

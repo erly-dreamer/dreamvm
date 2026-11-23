@@ -12330,6 +12330,11 @@ impl SimCluster {
                         consumed_reds: consumed,
                     };
                 };
+                if self.target_actor.is_none() && next_ms > self.virtual_ms {
+                    return ClusterFuelStep::Quiescent {
+                        consumed_reds: consumed,
+                    };
+                }
                 timer_advances += 1;
                 let target_ms = next_ms.max(self.virtual_ms);
                 self.virtual_ms = target_ms;
@@ -13576,7 +13581,8 @@ impl SimCluster {
         };
         let mut steps = 0usize;
         while steps < max_turns && self.completed_record(owner_pid).is_none() {
-            if !self.step_one_cluster_turn(reduction_budget) {
+            let traps = self.service_code_traps();
+            if !self.step_one_cluster_turn(reduction_budget) && !traps {
                 break;
             }
             steps += 1;

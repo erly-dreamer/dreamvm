@@ -495,10 +495,11 @@ pub mod sandbox {
     //! let cfg = IsolateConfig::new(IsolateId(1))
     //!     .with_memory_quota(IsolateMemoryQuota {
     //!         max_total_bytes: 16 * 1024 * 1024,
-    //!         policy: ExhaustionPolicy::RaiseSystemLimit,
+    //!         on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
     //!         ..IsolateMemoryQuota::default()
     //!     })
-    //!     .with_io_realm(VirtualIoRealm::strict_pure().with_audit_sink(audit));
+    //!     .with_io_realm(VirtualIoRealm::strict_pure())
+    //!     .with_audit_sink(audit);
     //! let isolate = SnapshotVm::new_sandboxed_isolate(cfg)?;
     //! assert_eq!(isolate.isolate_id(), Some(IsolateId(1)));
     //! # Ok::<(), Box<dyn std::error::Error>>(())

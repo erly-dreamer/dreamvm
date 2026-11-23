@@ -790,6 +790,15 @@ pub struct VirtualIoRealm {
     pub code_load: CodeLoadPolicy,
 }
 
+impl VirtualIoRealm {
+    /// Default-deny pure computation realm (`DenyAll` VFS/sockets, `DenySubprocess` ports,
+    /// `100 µs` `CoarsenedClock`, `FrozenBootOnly` code loading, dynamic NIFs denied).
+    #[must_use]
+    pub fn strict_pure() -> Self {
+        Self::default()
+    }
+}
+
 /// Full configuration for [`CoreVm::new_sandboxed_isolate`] and [`CoreVm::isolate_from_snapshot`].
 #[derive(Clone)]
 pub struct IsolateConfig {
@@ -805,6 +814,52 @@ pub struct IsolateConfig {
     pub io_realm: VirtualIoRealm,
     /// Optional structured CBOR / host [`AuditSink`].
     pub audit_sink: Option<Arc<dyn AuditSink>>,
+}
+
+impl IsolateConfig {
+    /// Creates a sandboxed isolate configuration with `id` and strict default-deny capabilities.
+    #[must_use]
+    pub fn new(id: IsolateId) -> Self {
+        Self {
+            id,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the private dynamic atom delta cap (`N_frozen + 1 ..= N_frozen + max_delta_atoms`).
+    #[must_use]
+    pub fn with_max_delta_atoms(mut self, max_delta_atoms: usize) -> Self {
+        self.max_delta_atoms = max_delta_atoms;
+        self
+    }
+
+    /// Sets the per-isolate [`IsolateMemoryQuota`].
+    #[must_use]
+    pub fn with_memory_quota(mut self, memory_quota: IsolateMemoryQuota) -> Self {
+        self.memory_quota = memory_quota;
+        self
+    }
+
+    /// Sets the per-isolate [`IsolateFuelBudget`].
+    #[must_use]
+    pub fn with_fuel(mut self, fuel: IsolateFuelBudget) -> Self {
+        self.fuel = fuel;
+        self
+    }
+
+    /// Sets the capability-gated [`VirtualIoRealm`].
+    #[must_use]
+    pub fn with_io_realm(mut self, io_realm: VirtualIoRealm) -> Self {
+        self.io_realm = io_realm;
+        self
+    }
+
+    /// Attaches a structured [`AuditSink`] (such as [`CborVecAuditSink`]).
+    #[must_use]
+    pub fn with_audit_sink(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
 }
 
 impl Default for IsolateConfig {
@@ -1124,9 +1179,14 @@ impl CoreVm {
         let vm_cfg = CoreVmConfig {
             schedulers: 1,
             multi_threaded: false,
+            max_turns: 2_000_000,
+            unicode_stdio: true,
             seed,
             process_limit: proc_limit,
-            ..CoreVmConfig::default()
+            atom_limit: AtomLimit::DEFAULT,
+            environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                core::iter::empty::<(&str, &str)>(),
+            )),
         };
         let (atoms, isolate_state) = build_isolate_atoms_and_state(frozen_base, config);
         let st = isolate_state.expect("isolate state created");
@@ -1159,9 +1219,14 @@ impl CoreVm {
         let vm_cfg = CoreVmConfig {
             schedulers: 1,
             multi_threaded: false,
+            max_turns: 2_000_000,
+            unicode_stdio: image.unicode_stdio,
             seed,
             process_limit: proc_limit,
-            ..CoreVmConfig::default()
+            atom_limit: AtomLimit::DEFAULT,
+            environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                core::iter::empty::<(&str, &str)>(),
+            )),
         };
         Self::restore_from_snapshot_inner(image, vm_cfg, Some(config))
     }
@@ -1466,14 +1531,13 @@ impl CoreVm {
                                     .exec
                                     .heap
                                     .with_turn_read(k, |r, _| {
-                                        format!(
-                                            "{:?}",
-                                            crate::core_vm::raw_word_to_etf_with_code(
+                                        format_forensic_etf(
+                                            &crate::core_vm::raw_word_to_etf_with_code(
                                                 r,
                                                 atoms,
                                                 Some(&cs),
-                                                k
-                                            )
+                                                k,
+                                            ),
                                         )
                                     })
                                     .unwrap_or_else(|| format!("{:#x}", k.0));
@@ -1481,14 +1545,13 @@ impl CoreVm {
                                     .exec
                                     .heap
                                     .with_turn_read(v, |r, _| {
-                                        format!(
-                                            "{:?}",
-                                            crate::core_vm::raw_word_to_etf_with_code(
+                                        format_forensic_etf(
+                                            &crate::core_vm::raw_word_to_etf_with_code(
                                                 r,
                                                 atoms,
                                                 Some(&cs),
-                                                v
-                                            )
+                                                v,
+                                            ),
                                         )
                                     })
                                     .unwrap_or_else(|| format!("{:#x}", v.0));
@@ -1507,14 +1570,13 @@ impl CoreVm {
                                     .exec
                                     .heap
                                     .with_turn_read(w, |r, _| {
-                                        format!(
-                                            "{:?}",
-                                            crate::core_vm::raw_word_to_etf_with_code(
+                                        format_forensic_etf(
+                                            &crate::core_vm::raw_word_to_etf_with_code(
                                                 r,
                                                 atoms,
                                                 Some(&cs),
-                                                w
-                                            )
+                                                w,
+                                            ),
                                         )
                                     })
                                     .unwrap_or_else(|| format!("{:#x}", w.0))
@@ -1558,6 +1620,45 @@ impl CoreVm {
             processes: isolate_procs,
         });
         dump
+    }
+}
+
+fn format_forensic_etf(term: &EtfTerm) -> String {
+    match term {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
+        EtfTerm::SmallInteger(n) => n.to_string(),
+        EtfTerm::Integer(n) => n.to_string(),
+        EtfTerm::Binary(bytes) => {
+            if let Ok(s) = core::str::from_utf8(bytes)
+                && !s.chars().any(char::is_control)
+            {
+                format!("<<{s:?}>>")
+            } else {
+                let preview = &bytes[..bytes.len().min(32)];
+                format!("<<{} bytes: {preview:02x?}>>", bytes.len())
+            }
+        }
+        EtfTerm::Tuple(elems) => {
+            let parts: Vec<String> = elems.iter().map(format_forensic_etf).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        EtfTerm::Nil => "[]".to_owned(),
+        EtfTerm::List { elements, tail } => {
+            let parts: Vec<String> = elements.iter().map(format_forensic_etf).collect();
+            if matches!(tail.as_ref(), EtfTerm::Nil) {
+                format!("[{}]", parts.join(", "))
+            } else {
+                format!("[{} | {}]", parts.join(", "), format_forensic_etf(tail))
+            }
+        }
+        EtfTerm::Map(pairs) => {
+            let parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{}=>{}", format_forensic_etf(k), format_forensic_etf(v)))
+                .collect();
+            format!("#{{{}}}", parts.join(", "))
+        }
+        other => format!("{other:?}"),
     }
 }
 

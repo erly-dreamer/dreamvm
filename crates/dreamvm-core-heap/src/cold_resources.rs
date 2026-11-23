@@ -36,6 +36,9 @@ use crate::region::{HeapMut, TurnRead};
 const NO_FREE_SLOT: u32 = u32::MAX;
 const DEFAULT_PIN_PAGE_SIZE: usize = 4096;
 
+/// Canonical `MagicRefPayload::Custom` kind tag for `binary:compile_pattern/1` (`*b"bpat"`).
+pub const COMPILED_PATTERN_MAGIC_KIND: u32 = u32::from_be_bytes(*b"bpat");
+
 /// Sub-kind stored in `HeaderWord.flags()` (`bits 7..15`) of `HDR_COLD_HANDLE` (`0x5D`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2438,6 +2441,66 @@ impl SharedColdResourceTable {
         }
     }
 
+    /// Pre-rehydrates an immutable [`BootColdDescriptor`] (`CompiledRegex` or `CompiledPattern`)
+    /// once so snapshot templates can clone the resulting `Arc` in `O(1)` across restores.
+    #[must_use]
+    pub fn precompile_immutable_boot_descriptor(
+        desc: &BootColdDescriptor,
+    ) -> Option<(Arc<dyn Any + Send + Sync>, usize, &'static str)> {
+        if !matches!(
+            desc,
+            BootColdDescriptor::CompiledRegex { .. } | BootColdDescriptor::CompiledPattern { .. }
+        ) {
+            return None;
+        }
+        let serializers = BOOT_COLD_SERIALIZERS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        for s in serializers.iter() {
+            if let Some((arc, dtor, bytes, type_name)) = s.try_rehydrate(desc) {
+                if dtor.is_none() {
+                    return Some((arc, bytes, type_name));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Inserts a pre-rehydrated immutable cold resource or `CompiledPattern` `MagicRef` at the
+    /// exact `(slot_idx, generation)` in `self` without re-running descriptor compilation.
+    pub fn restore_cached_immutable_at(
+        &self,
+        id: ColdHandleId,
+        arc: Arc<dyn Any + Send + Sync>,
+        backing_bytes: usize,
+        type_name: &'static str,
+    ) -> ColdRef {
+        if let Some(existing) = self.custody(id) {
+            return existing;
+        }
+        let entry = if id.kind == ColdKind::MagicRef {
+            ColdEntry::MagicRef(MagicRefPayload::Custom {
+                kind_tag: COMPILED_PATTERN_MAGIC_KIND,
+                data: arc,
+            })
+        } else {
+            let lifecycle = Arc::new(ResourceLifecycle {
+                keep_count: AtomicUsize::new(0),
+                deferred_on_keep_drop: Mutex::new(None),
+                pending_sink: Arc::downgrade(&self.inner.pending_sink),
+            });
+            ColdEntry::Resource(ResourceEntry {
+                type_name,
+                arc,
+                dtor: None,
+                monitors: Vec::new(),
+                lifecycle,
+            })
+        };
+        self.insert_restored_entry_at(id, entry, backing_bytes)
+    }
+
     /// Rehydrates `desc` at the **exact** `(slot_idx, generation)` in `self`, returning its
     /// initial [`ColdRef`] custody so `.rodata` `HDR_COLD_HANDLE` words in `OldSpace::StaticBorrowed`
     /// and `SPACE_LITERAL` resolve in `O(1)` without rewriting a single word!
@@ -2483,7 +2546,7 @@ impl SharedColdResourceTable {
                     // `CompiledPattern` uses `MagicRefPayload::Custom`.
                     (
                         ColdEntry::MagicRef(MagicRefPayload::Custom {
-                            kind_tag: 0x4350_4154,
+                            kind_tag: COMPILED_PATTERN_MAGIC_KIND,
                             data: arc,
                         }),
                         bytes,
@@ -2509,6 +2572,15 @@ impl SharedColdResourceTable {
             }
         };
 
+        Some(self.insert_restored_entry_at(id, entry, backing_bytes))
+    }
+
+    fn insert_restored_entry_at(
+        &self,
+        id: ColdHandleId,
+        entry: ColdEntry,
+        backing_bytes: usize,
+    ) -> ColdRef {
         let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
         let mut shard = self.inner.shards[shard_idx]
             .0
@@ -2554,7 +2626,7 @@ impl SharedColdResourceTable {
             next_free: NO_FREE_SLOT,
             custody: Arc::downgrade(&cold.0),
         };
-        Some(cold)
+        cold
     }
 }
 

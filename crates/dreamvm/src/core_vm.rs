@@ -41,6 +41,7 @@ const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_k
 
 /// Retains all linked `CoreBifRegistration` slices across peripheral BIF crates.
 pub fn retain_core_bif_registrations() -> usize {
+    dreamvm_core_bif::oracle_bifs::ensure_compiled_pattern_serializer_registered();
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
         + dreamvm_logging::core_bif_link_anchor()
         + dreamvm_bif_os_mon::core_bif_link_anchor()
@@ -599,14 +600,18 @@ impl CoreVm {
         }
     }
 
-    pub(crate) fn sim_cluster_mut(&mut self) -> Option<&mut SimCluster> {
+    /// Borrows the underlying single-scheduler [`SimCluster`] when running in single-scheduler mode.
+    #[doc(hidden)]
+    pub fn sim_cluster_mut(&mut self) -> Option<&mut SimCluster> {
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => Some(sim),
             CoreClusterBackend::Multi(_) => None,
         }
     }
 
-    pub(crate) fn sim_cluster_ref(&self) -> Option<&SimCluster> {
+    /// Borrows the underlying single-scheduler [`SimCluster`] when running in single-scheduler mode.
+    #[doc(hidden)]
+    pub fn sim_cluster_ref(&self) -> Option<&SimCluster> {
         match &self.cluster {
             CoreClusterBackend::Single(sim) => Some(sim),
             CoreClusterBackend::Multi(_) => None,
@@ -1242,6 +1247,12 @@ impl CoreVm {
                     .is_ok()
                 {
                     let _ = self.run_scheduled_etf("os", "internal_init_cmd_shell", &[]);
+                }
+                if self
+                    .check_module_export("prim_socket", "init", 0)
+                    .is_ok()
+                {
+                    let _ = self.run_scheduled_etf("prim_socket", "init", &[]);
                 }
                 self.kernel_io_ready = true;
                 Ok(())

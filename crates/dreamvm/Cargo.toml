@@ -54,6 +54,7 @@ dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

@@ -4410,9 +4410,10 @@ pub fn cbif_prim_file_get_cwd_nif_0<'ctx, 'call, 'vm>(
             }
             Err(PosixError::Eacces)
         }
-        CoreVfsPolicy::ReadOnlyBundle { .. } => Ok(PathBuf::from("/")),
+        CoreVfsPolicy::ReadOnlyBundle { .. } | CoreVfsPolicy::PreopenDir { .. } => {
+            Ok(PathBuf::from("/"))
+        }
         CoreVfsPolicy::BoundedMemFs { fs, .. } => Ok(fs.cwd()),
-        CoreVfsPolicy::PreopenDir { canonical_root, .. } => Ok(canonical_root),
     };
     match dir_res {
         Ok(dir) => {
@@ -4450,9 +4451,10 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
             }
             Err(PosixError::Eacces)
         }
-        CoreVfsPolicy::ReadOnlyBundle { .. } => Ok(PathBuf::from("/")),
+        CoreVfsPolicy::ReadOnlyBundle { .. } | CoreVfsPolicy::PreopenDir { .. } => {
+            Ok(PathBuf::from("/"))
+        }
         CoreVfsPolicy::BoundedMemFs { fs, .. } => Ok(fs.cwd()),
-        CoreVfsPolicy::PreopenDir { canonical_root, .. } => Ok(canonical_root),
     };
     match dir_res {
         Ok(dir) => {

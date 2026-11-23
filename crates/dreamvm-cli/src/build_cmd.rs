@@ -4578,4 +4578,38 @@ mod tests {
             "path = \"../sources/{first_hash}/dreamvm/crates/dreamvm-cli\""
         )));
     }
+
+    #[test]
+    fn snapshot_manifest_and_cli_codegen_emits_boot_snapshot_module() {
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let generated = dir.path().join("generated");
+        std::fs::create_dir_all(generated.join("src")).expect("create src");
+
+        let manifest =
+            BuildManifest::parse("[runtime]\nprofile = \"minimal\"\nsnapshot = true\n").unwrap();
+        assert!(manifest.runtime.snapshot);
+
+        let main = generate_main_rs(
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "aa11",
+            "bb22",
+            &MaterializedRuntimeArchives::default(),
+            &[],
+            None,
+        );
+        assert!(main.contains("mod boot_snapshot;"));
+        assert!(
+            main.contains("dreamvm_cli::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)")
+        );
+
+        materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        snapshot::emit_boot_snapshot_module(&manifest, &generated, None, None).unwrap();
+        let boot_rs = std::fs::read_to_string(generated.join("src/boot_snapshot.rs")).unwrap();
+        assert!(boot_rs.contains("#![forbid(unsafe_code)]"));
+        assert!(boot_rs.contains("pub static BOOT_SNAPSHOT"));
+
+        snapshot::remove_stale_boot_snapshot_module(&generated).unwrap();
+        assert!(!generated.join("src/boot_snapshot.rs").exists());
+    }
 }

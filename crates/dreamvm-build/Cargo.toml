@@ -21,6 +21,7 @@ zip = { workspace = true }
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+erly-etf = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
