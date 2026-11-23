@@ -1417,3 +1417,154 @@ fn regression_adversarial_gc_limbs_bnot_zero_garbage_cross_bin_and_otp29_edges()
         })
         .unwrap();
 }
+
+#[test]
+fn cross_node_pid_serial_number_node_creation_order_matches_live_otp29() {
+    use dreamvm_core_heap::etf_wire::{EtfDecodeOpts, VmIdentity, decode_etf_v131_to_heap};
+    use dreamvm_core_heap::term_cmp::{map_key_cmp, term_cmp_erlang, term_eq_arith, term_eq_exact};
+    use dreamvm_core_word::NodeIdentityTable;
+    use std::sync::Arc;
+
+    fn encode_new_pid_ext(node: &str, id: u32, serial: u32, creation: u32) -> Vec<u8> {
+        let nb = node.as_bytes();
+        let mut out = Vec::with_capacity(16 + nb.len());
+        out.push(131);
+        out.push(88); // NEW_PID_EXT
+        out.push(119); // SMALL_ATOM_UTF8_EXT
+        out.push(nb.len() as u8);
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&serial.to_be_bytes());
+        out.extend_from_slice(&creation.to_be_bytes());
+        out
+    }
+
+    fn encode_legacy_pid_ext(node: &str, id: u32, serial: u32, creation: u8) -> Vec<u8> {
+        let nb = node.as_bytes();
+        let mut out = Vec::with_capacity(13 + nb.len());
+        out.push(131);
+        out.push(103); // PID_EXT
+        out.push(119); // SMALL_ATOM_UTF8_EXT
+        out.push(nb.len() as u8);
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&serial.to_be_bytes());
+        out.push(creation);
+        out
+    }
+
+    // Deliberately intern remote nodes in reverse lexicographical order (`z@x` -> `b@x` -> `a@x`)
+    // AND leave `nodes` unseeded before `term_cmp_erlang` so we verify both:
+    // 1. NodeSlot order (`z@x` < `b@x` < `a@x` by slot) NEVER leaks into PID term order, and
+    // 2. Local PIDs (`nonode@nohost`, creation 0) interleave between `b@x` and `z@x` by
+    //    `(serial, number, node_name_utf8, creation)` (`pid_common` in OTP `utils.c`).
+    let nodes = Arc::new(NodeIdentityTable::new());
+    let _ = nodes.intern("z@x", 1);
+    let _ = nodes.intern("b@x", 1);
+    let _ = nodes.intern("a@x", 1);
+
+    let atoms = AtomTable::with_bootstrap();
+    atoms.attach_node_table(Arc::clone(&nodes));
+    let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+    let opts = EtfDecodeOpts {
+        safe: false,
+        used: false,
+        max_bytes: 65536,
+        max_containers: 1024,
+        local: false,
+    };
+
+    let mut owner = RegionOwner::with_capacity(512, 64);
+    let (tagged_pids, ov) = owner
+        .with_heap_mut(|heap| {
+            let dec = |heap: &mut dreamvm_core_heap::HeapMut<'_>, bytes: &[u8]| -> RawWord {
+                decode_etf_v131_to_heap(bytes, heap, &atoms, &nodes, &local_id, None, opts)
+                    .unwrap()
+                    .root
+            };
+            let p_z_5_0 = dec(heap, &encode_new_pid_ext("z@x", 5, 0, 1));
+            let p_a_5_0_c2 = dec(heap, &encode_new_pid_ext("a@x", 5, 0, 2));
+            let p_a_5_0_c1 = dec(heap, &encode_new_pid_ext("a@x", 5, 0, 1));
+            let p_old_b_5_0 = dec(heap, &encode_legacy_pid_ext("b@x", 5, 0, 1));
+            let p_me_5_0 = RawWord::pid(5, 0);
+            let p_me_5_0_c1 = dec(heap, &encode_new_pid_ext("nonode@nohost", 5, 0, 1));
+            let p_a_4_0 = dec(heap, &encode_new_pid_ext("a@x", 4, 0, 1));
+            let p_z_2_1 = dec(heap, &encode_new_pid_ext("z@x", 2, 1, 1));
+            let p_me_3_1 = RawWord::pid(3, 1);
+
+            vec![
+                ("z_5_0", p_z_5_0),
+                ("a_5_0_c2", p_a_5_0_c2),
+                ("a_5_0_c1", p_a_5_0_c1),
+                ("old_b_5_0", p_old_b_5_0),
+                ("me_5_0", p_me_5_0),
+                ("me_diff_cr", p_me_5_0_c1),
+                ("a_4_0", p_a_4_0),
+                ("z_2_1", p_z_2_1),
+                ("me_3_1", p_me_3_1),
+            ]
+        })
+        .unwrap();
+    assert!(ov.is_none());
+
+    let erl_sorted = run_erl(
+        "MkNew = fun(Node, Id, Ser, Cr) -> \
+            NB = atom_to_binary(Node, utf8), \
+            binary_to_term(<<131, 88, 119, (byte_size(NB)):8, NB/binary, Id:32/big, Ser:32/big, Cr:32/big>>) \
+         end, \
+         MkOld = fun(Node, Id, Ser, Cr) -> \
+            NB = atom_to_binary(Node, utf8), \
+            binary_to_term(<<131, 103, 119, (byte_size(NB)):8, NB/binary, Id:32/big, Ser:32/big, Cr:8>>) \
+         end, \
+         Local = fun(Id, Ser) -> MkNew(node(), Id, Ser, erlang:system_info(creation)) end, \
+         Items = [\
+            {MkNew('z@x', 5, 0, 1), z_5_0},\
+            {MkNew('a@x', 5, 0, 2), a_5_0_c2},\
+            {MkNew('a@x', 5, 0, 1), a_5_0_c1},\
+            {MkOld('b@x', 5, 0, 1), old_b_5_0},\
+            {Local(5, 0), me_5_0},\
+            {MkNew(node(), 5, 0, 1), me_diff_cr},\
+            {MkNew('a@x', 4, 0, 1), a_4_0},\
+            {MkNew('z@x', 2, 1, 1), z_2_1},\
+            {Local(3, 1), me_3_1}\
+         ], \
+         Sorted = [Tag || {_, Tag} <- lists:sort(Items)], \
+         io:format(\"~p\", [Sorted]), halt().",
+    );
+
+    owner
+        .with_turn_read(RawWord::nil(), |read, _| {
+            let mut by_erlang = tagged_pids.clone();
+            by_erlang.sort_by(|a, b| term_cmp_erlang(read, Some(&atoms), a.1, b.1));
+            let mut by_map_key = tagged_pids.clone();
+            by_map_key.sort_by(|a, b| map_key_cmp(read, Some(&atoms), a.1, b.1));
+
+            let dream_names: Vec<&str> = by_erlang.iter().map(|(n, _)| *n).collect();
+            let map_names: Vec<&str> = by_map_key.iter().map(|(n, _)| *n).collect();
+            assert_eq!(dream_names, map_names);
+            assert_eq!(format!("[{}]", dream_names.join(",")), erl_sorted);
+
+            // Pairwise strict total-order + exact/arith anti-symmetry checks across all 9 PIDs.
+            for (i, (_, pa)) in by_erlang.iter().enumerate() {
+                assert!(term_eq_exact(read, *pa, *pa));
+                assert!(term_eq_arith(read, *pa, *pa));
+                assert_eq!(
+                    term_cmp_erlang(read, Some(&atoms), *pa, *pa),
+                    Ordering::Equal
+                );
+                for (_, pb) in &by_erlang[i + 1..] {
+                    assert!(!term_eq_exact(read, *pa, *pb));
+                    assert!(!term_eq_arith(read, *pa, *pb));
+                    assert_eq!(
+                        term_cmp_erlang(read, Some(&atoms), *pa, *pb),
+                        Ordering::Less
+                    );
+                    assert_eq!(
+                        term_cmp_erlang(read, Some(&atoms), *pb, *pa),
+                        Ordering::Greater
+                    );
+                }
+            }
+        })
+        .unwrap();
+}

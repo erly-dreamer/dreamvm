@@ -19,12 +19,13 @@ use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::region::{RegionOwner, compute_flatmap_flags, pack_bytes_le_into_slice};
 use dreamvm_core_heap::term_cmp::map_key_cmp;
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, SMALL_MAX, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, SMALL_MAX, SMALL_MIN, SPACE_LITERAL, SPACE_OLD,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_beam_disasm::{
-    Alloc, AllocKind, DisasmError, ExecutableTables, Instruction as DisasmInsn, Operand,
-    disassemble, disassemble_executable, validate_executable_structure,
+    Alloc, AllocKind, BeamType, BeamTypeBound, BeamTypeKind, DisasmError, ExecutableTables,
+    Instruction as DisasmInsn, Operand, disassemble, disassemble_executable,
+    validate_executable_structure,
 };
 use erly_beam_format::{AtomEncoding, BeamError, LineFile, ParsedBeam};
 use erly_etf::{Sign, Term};
@@ -33,11 +34,12 @@ use sha2::Digest;
 use crate::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
     BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, DebugLineSite,
-    DisasmFunDesc, ExportIC, ExtCallDesc, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc,
-    InlineBifKind, Insn, JumpTableDesc, LambdaDesc, LineSpanEntry, MAX_ARG, MAX_X_REGS,
-    MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NativeRecordOp, Op16,
-    Opcode, RecordDefDesc, RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind,
-    UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
+    DisasmFunDesc, ExportIC, ExtCallDesc, ExtCallInlineKind, FunLabelDesc, FuncJitSlot,
+    FunctionDesc, ImportDesc, InlineBifKind, Insn, InsnTypeHints, JumpTableDesc, LambdaDesc,
+    LineSpanEntry, MAX_ARG, MAX_X_REGS, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24,
+    NUM_F_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc, RecvMarkerTable, Reg16, RegTypeHint,
+    TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
+    alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -498,6 +500,7 @@ pub fn load_beam_module_with(
             let before = ctx.insns.len();
             ctx.lower_one(insn, func_idx)?;
             let emitted = ctx.insns.len() - before;
+            ctx.record_insn_type_hints(before, insn);
             debug_assert_eq!(
                 emitted,
                 insn_word_count(insn, options)?,
@@ -548,6 +551,52 @@ pub fn load_beam_module_with(
 /// Whether a `debug_line` is a line marker rather than a function entry.
 fn is_debug_line_marker(insn: &DisasmInsn) -> bool {
     matches!(insn.args.first(), Some(Operand::Atom(Some(kind))) if kind.as_str() != "entry")
+}
+
+fn operand_type_hint(arg: Option<&Operand>) -> RegTypeHint {
+    match arg {
+        Some(Operand::TypedReg { typ, .. }) => beam_type_to_hint(typ),
+        _ => RegTypeHint::UNKNOWN,
+    }
+}
+
+fn beam_type_to_hint(typ: &BeamType) -> RegTypeHint {
+    match typ.kinds.as_slice() {
+        [BeamTypeKind::Integer] => {
+            if let Some(r) = typ.numeric_range
+                && let (BeamTypeBound::Value(lo), BeamTypeBound::Value(hi)) = (r.low, r.high)
+                && lo >= SMALL_MIN
+                && hi <= SMALL_MAX
+            {
+                RegTypeHint::SMALL_I61
+            } else {
+                RegTypeHint::INTEGER
+            }
+        }
+        [BeamTypeKind::Float] => RegTypeHint::FINITE_FLOAT,
+        [BeamTypeKind::Float, BeamTypeKind::Integer] => RegTypeHint::NUMBER,
+        [BeamTypeKind::Atom] => RegTypeHint::ATOM,
+        [BeamTypeKind::Cons] => RegTypeHint::CONS,
+        [BeamTypeKind::Nil] => RegTypeHint::NIL,
+        [BeamTypeKind::Cons, BeamTypeKind::Nil] => RegTypeHint::LIST,
+        [BeamTypeKind::Tuple] => RegTypeHint::TUPLE,
+        [BeamTypeKind::Map] => RegTypeHint::MAP,
+        [BeamTypeKind::Bitstring] => {
+            if typ
+                .bitstring_unit
+                .is_some_and(|u| u >= 8 && u.is_multiple_of(8))
+            {
+                RegTypeHint::BINARY
+            } else {
+                RegTypeHint::BITSTRING
+            }
+        }
+        [BeamTypeKind::Pid] => RegTypeHint::PID,
+        [BeamTypeKind::Port] => RegTypeHint::PORT,
+        [BeamTypeKind::Reference] => RegTypeHint::REFERENCE,
+        [BeamTypeKind::Fun] => RegTypeHint::FUN,
+        _ => RegTypeHint::UNKNOWN,
+    }
 }
 
 /// Exact number of `Insn` words emitted for a single `erly_beam_disasm::Instruction`.
@@ -633,8 +682,10 @@ struct LowerCtx<'a> {
     lit_chunk_cache: HashMap<u32, Op16>,
     raw_root_cache: HashMap<u64, Op16>,
     insns: Vec<Insn>,
+    insn_type_hints: Vec<InsnTypeHints>,
     jump_tables: Vec<JumpTableDesc>,
     ext_calls: Vec<ExtCallDesc>,
+    ext_call_inline_kinds: Vec<ExtCallInlineKind>,
     ext_call_dedup: HashMap<(u32, u32, u8), u32>,
     export_ic_mfas: Vec<u64>,
     bif_ic_keys: Vec<u64>,
@@ -675,8 +726,10 @@ impl<'a> LowerCtx<'a> {
             lit_chunk_cache: HashMap::new(),
             raw_root_cache: HashMap::new(),
             insns: Vec::new(),
+            insn_type_hints: Vec::new(),
             jump_tables: Vec::new(),
             ext_calls: Vec::new(),
+            ext_call_inline_kinds: Vec::new(),
             ext_call_dedup: HashMap::new(),
             export_ic_mfas: Vec::new(),
             bif_ic_keys: Vec::new(),
@@ -785,7 +838,11 @@ impl<'a> LowerCtx<'a> {
             alloc_code_vec_with(ic_count, |i| MapKeyIC::new(self.map_key_ic_atoms[i]));
         let slot_len = functions.len().max(1);
         let func_jit_slots = alloc_code_vec_with(slot_len, |_| FuncJitSlot::new());
+        let func_fast_rx_ptrs =
+            alloc_code_vec_with(slot_len, |_| core::sync::atomic::AtomicU64::new(0));
         let func_jit_keepalives = alloc_code_vec_with(slot_len, |_| std::sync::OnceLock::new());
+        self.insn_type_hints
+            .resize(self.insns.len(), InsnTypeHints::default());
         let x_regs_needed = functions
             .iter()
             .map(|fd| u32::from(fd.arity))
@@ -808,6 +865,8 @@ impl<'a> LowerCtx<'a> {
             functions: alloc_code_slice(&functions),
             exports,
             ext_calls: alloc_code_slice(&self.ext_calls),
+            ext_call_inline_kinds: alloc_code_slice(&self.ext_call_inline_kinds),
+            insn_type_hints: alloc_code_slice(&self.insn_type_hints),
             bif_sites: alloc_code_slice(&self.bif_sites),
             bif_inline_kinds: alloc_code_slice(&self.bif_inline_kinds),
             tagged_tuples: alloc_code_slice(&self.tagged_tuples),
@@ -841,6 +900,7 @@ impl<'a> LowerCtx<'a> {
             }),
             line_spans: alloc_code_slice(&meta.line_spans),
             func_jit_slots,
+            func_fast_rx_ptrs,
             func_jit_keepalives,
             pending_func_tierup: core::sync::atomic::AtomicU32::new(u32::MAX),
             module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
@@ -1350,6 +1410,15 @@ impl<'a> LowerCtx<'a> {
         let bif_ic_idx = self.bif_ic_keys.len() as u32;
         self.bif_ic_keys.push(mfa_packed);
 
+        let inline_kind = self
+            .atoms
+            .with_pair_str(mod_atom, fun_atom, |m, f| match (m, f, arity) {
+                ("erlang", "++", 2) => ExtCallInlineKind::ErlangListAppend2,
+                ("lists", "reverse", 2) => ExtCallInlineKind::ListsReverse2,
+                _ => ExtCallInlineKind::None,
+            })
+            .unwrap_or(ExtCallInlineKind::None);
+
         let idx = self.ext_calls.len() as u32;
         self.ext_calls.push(ExtCallDesc {
             mod_atom,
@@ -1358,8 +1427,56 @@ impl<'a> LowerCtx<'a> {
             export_ic_idx,
             bif_ic_idx,
         });
+        self.ext_call_inline_kinds.push(inline_kind);
         self.ext_call_dedup.insert((mod_atom, fun_atom, arity), idx);
         idx
+    }
+
+    fn record_insn_type_hints(&mut self, before_pc: usize, insn: &DisasmInsn) {
+        self.insn_type_hints
+            .resize(self.insns.len(), InsnTypeHints::default());
+        let emitted = self.insns.len().saturating_sub(before_pc);
+        if emitted == 0 {
+            return;
+        }
+        let args = &insn.args;
+        let op = insn.op.name;
+        if op == "bs_match" {
+            let ctx_hint = operand_type_hint(args.get(1));
+            if ctx_hint != RegTypeHint::UNKNOWN {
+                for slot in &mut self.insn_type_hints[before_pc..] {
+                    slot.a = ctx_hint;
+                }
+            }
+            return;
+        }
+        if emitted != 1 {
+            return;
+        }
+        let (a_arg, b_arg): (Option<&Operand>, Option<&Operand>) = match op {
+            "move" | "select_val" | "select_tuple_arity" | "get_list" | "get_hd" | "get_tl"
+            | "get_tuple_element" | "fconv" => (args.first(), None),
+            "fmove" if try_extract_freg(args.first()).is_none() => (args.first(), None),
+            "is_integer" | "is_float" | "is_number" | "is_atom" | "is_pid" | "is_reference"
+            | "is_port" | "is_nil" | "is_binary" | "is_bitstr" | "is_list" | "is_nonempty_list"
+            | "is_tuple" | "is_map" | "is_boolean" | "is_function" | "test_arity"
+            | "is_tagged_tuple" | "get_map_elements" | "has_map_fields" | "put_map_assoc"
+            | "put_map_exact" | "bs_start_match3" => (args.get(1), None),
+            "bs_start_match4" | "bif1" => (args.get(2), None),
+            "gc_bif1" => (args.get(3), None),
+            "put_list" => (args.first(), args.get(1)),
+            "is_lt" | "is_ge" | "is_eq_exact" | "is_ne_exact" | "is_eq" | "is_ne"
+            | "bs_skip_bits2" => (args.get(1), args.get(2)),
+            "bif2" => (args.get(2), args.get(3)),
+            "gc_bif2" => (args.get(3), args.get(4)),
+            "bs_get_integer2" | "bs_get_binary2" => (args.get(1), args.get(3)),
+            _ => (None, None),
+        };
+        let ha = operand_type_hint(a_arg);
+        let hb = operand_type_hint(b_arg);
+        if ha != RegTypeHint::UNKNOWN || hb != RegTypeHint::UNKNOWN {
+            self.insn_type_hints[before_pc] = InsnTypeHints { a: ha, b: hb };
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -13,22 +13,37 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
 
 - **Register-pinned Cranelift compiler (`compiler`).** `JitCompiler` lowers
   whole small modules or individual BEAM functions (`compile_module` /
-  `compile_function`) into System V AMD64 `extern "C"` machine code (`fn(*mut
-  ActorHot, *mut JitTurnCtx) -> RawOutcomePair` in `(rax, rdx)`), pinning
-  `young_top`, `y_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]` in SSA registers
-  (`X6..` are addressed directly in the scheduler's `XRegFile`, whose live
-  window a native cross-module call widens to the callee's registers). The
-  compiler uses branchless `space_ptrs[(w & 0x18)]` direct loads across
-  `Young`, `Old`, and `Literal`, local `X[0..5]` `TAG_SMALL` tracking
-  (`known_small_mask` with forward DAG meet propagation and single-compare
-  immediate `BIsEqExact`/`BIsNeExact`), intra-block verified heap slack
-  (`block_verified_slack` from `BTestHeap`/`BAllocate`) to skip redundant
-  `young_limit` checks on following `Young` bump allocations, scoped `BReturn`
-  dispatch (inline compare chains for units with up to 4 call-return sites),
-  inline `i61` overflow arithmetic (`BAdd`/`BSub`/`BMul`/`BDiv`/`BRem` plus
-  `BBsl`/`BBsr` for shifts `0..58`), inline guard and scalar BIFs (`self/0`,
-  `node/0`, `hd/1`, `tl/1`, `tuple_size/1`, `map_size/1`, `byte_size/1`,
-  `bit_size/1`, `element/2`), multi-key (`1..=8`) `BGetMapElements` and
+  `compile_function`) into multi-function native artifacts containing a System V
+  AMD64 `extern "C"` dispatcher (`entry_fn` at offset `0`, `fn(*mut ActorHot,
+  *mut JitTurnCtx) -> RawOutcomePair` in `(rax, rdx)`) plus colocated
+  single-entry `CallConv::Tail` fast native functions (`fast_F_k`, passing
+  `(actor, ctx, packed_tops, packed_reds_ncd, x0, x1)` and returning
+  `(ret_x0, young_top, y_top, reds)` in registers), linked in memory via PC-relative
+  internal call relocation (`link_internal_relocs`) with zero unresolved
+  external relocations. Intra-unit `BCall` sites invoke `fast_F_k` with direct
+  native `call` / `ret` instructions (preserving CPU Return Address Stack
+  prediction and pushing packed 16-byte `CallFrame` records into
+  `ctx.call_frames_ptr` before the call), capping OS thread stack recursion at
+  `MAX_NATIVE_CALL_DEPTH` (`64`) and unwinding back to `entry_fn`'s flat
+  `CallFrame` loop above `64` frames so arbitrarily deep BEAM recursion stays
+  stack-bounded. The compiler pins `young_top`, `y_top`, `reds`, `X[0..5]`, and
+  XMM `FR[0..15]` in SSA registers (`X6..` are addressed directly in the
+  scheduler's `XRegFile`, whose live window a native cross-module call widens to
+  the callee's registers). It uses branchless `space_ptrs[(w & 0x18)]` direct
+  loads across `Young`, `Old`, and `Literal`, forward `KnownRegType` lattice
+  propagation across `X[0..15]` (with DAG meet at block headers, intra-block
+  `Y[0..7]` preservation across calls, and `.beam` `"Type"`-chunk
+  `InsnTypeHints` refinement) plus `x_unboxed_fr` XMM float forwarding to elide
+  redundant tag/header/arity guards and `HDR_FLOAT` heap reloads, intra-block
+  verified heap slack (`block_verified_slack` from `BTestHeap`/`BAllocate`) to
+  skip redundant `young_limit` checks on following `Young` bump allocations,
+  scoped `BReturn` dispatch (inline compare chains for units with up to 4
+  call-return sites), inline `i61` overflow arithmetic (`BAdd`/`BSub`/`BMul`/
+  `BDiv`/`BRem` plus `BBsl`/`BBsr` for shifts `0..58`), inline guard and scalar
+  BIFs (`self/0`, `node/0`, `hd/1`, `tl/1`, `tuple_size/1`, `map_size/1`,
+  `byte_size/1`, `bit_size/1`, `element/2`), inline canonical external list BIFs
+  (`erlang:'++'/2` and `lists:reverse/2` for 0- and 1-cell fast cases backed by
+  slice-level `rt_fast_ext_bif`), multi-key (`1..=8`) `BGetMapElements` and
   `BHasMapFields` (`MapKeyIC` fast path and direct `rt_map_get` loop with exact
   OTP 29 partial-write order), single-key `BPutMapExact` (`rt_put_map_exact_1`),
   selective-receive fast paths (`BRecvMarker` via `rt_recv_marker`, `BLoopRec`
@@ -46,12 +61,16 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   `extern "C"` helper in `JitHelperTable` (`JIT_HELPERS`), generated code
   flushes pinned `ActorHot` fields so `collect_minor_all` inspects only safe
   Rust slices without Cranelift stackmaps or pointer-walking ABI frames.
-  `refresh_raw_views` grows `call_frames`/`catch_frames` slack only when
-  needed, `rt_call_ext` and `rt_call_bif_site` run cacheable `CoreBifRegistry`
-  calls (including tail-called BIFs and `save_calls` ring recording) directly
-  without `with_synced_env` and refresh `space_ptrs` only if heap backing
-  pointers moved, and helpers signal guard failure, intra-module jumps, or turn
-  exit using `ERR_SENTINEL_TAG` (`0x7D`) values in `rax`.
+  `refresh_raw_views` grows `call_frames` (`CALL_FRAME_SLACK = 128`) and
+  `catch_frames` slack only when needed, `rt_call_ext`, `rt_fast_ext_bif`, and
+  `rt_call_bif_site` run cacheable `CoreBifRegistry` and list BIF calls
+  (including tail-called BIFs and `save_calls` ring recording) directly without
+  `with_synced_env` and refresh `space_ptrs` only if heap backing pointers
+  moved, 16-byte-aligned `ExportIC::target_rx_ptr` entries carry 2-bit ABI tags
+  (`EXPORT_IC_RX_FAST_TAG` for `CallConv::Tail` fast entries and
+  `EXPORT_IC_RX_SYSV_TAG` for `SystemV` `entry_fn`), and helpers signal guard
+  failure, intra-module jumps, or turn exit using `ERR_SENTINEL_TAG` (`0x7D`)
+  values in `rax`.
 - **Audited W^X native loader (`safe_loader`, [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)).**
   `SealedNativeArtifact::seal_wx` (under 250 lines in `safe_loader.rs`) rejects
   empty buffers, artifacts exceeding `MAX_ARTIFACT_BYTES` (`4 MiB`), any
@@ -88,11 +107,12 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   Likewise, no process runs JIT code while a breakpoint that acts on every
   process's calls exists (`meta`, `call_count`, or an `erts_debug:breakpoint/2`
   mark): the interpreter's call seams hit those breakpoints.
-  `SharedJitEngine` compiles every claimed module or function on its own
-  `dream-jit` background thread, never on a scheduler thread: a compile can
-  last far longer than a time slice, and every process on that scheduler, its
-  timers included, would wait for it. Turns keep interpreting until the native
-  entry pointer is published into `module_rx_entry_ptr` or
+  `SharedJitEngine` compiles every claimed module or function lock-free on its
+  background `dream-jit` and `dream-jit-fast` (`<= 512`-instruction fast-lane)
+  worker threads, never on a scheduler thread: a compile can last far longer
+  than a time slice, and every process on that scheduler, its timers included,
+  would wait for it. Turns keep interpreting until the native entry pointer is
+  published into `module_rx_entry_ptr` or
   `func_jit_slots[func_idx].rx_entry_ptr`; `compiled_module_count` waits for
   queued compiles to finish.
 

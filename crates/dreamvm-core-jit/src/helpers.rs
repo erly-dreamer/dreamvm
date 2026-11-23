@@ -92,6 +92,26 @@ pub const SENTINEL_JUMP_LOCAL_TAG: u64 = (2 << 8) | ERR_SENTINEL_TAG;
 /// Sentinel returned in `rax` when the helper populated `ctx.exit_kind` / `ctx.exit_payload`.
 pub const SENTINEL_EXIT_TURN: u64 = (3 << 8) | ERR_SENTINEL_TAG;
 
+/// Low-bit ABI tag stored on 16-byte-aligned `ExportIC::target_rx_ptr` addresses by `rt_call_ext`.
+pub const EXPORT_IC_RX_TAG_MASK: u64 = 0b11;
+/// `ExportIC::target_rx_ptr` points (`& !3`) to a `CallConv::Tail` fast native function entry.
+pub const EXPORT_IC_RX_FAST_TAG: u64 = 0b01;
+/// `ExportIC::target_rx_ptr` points (`& !3`) to a `CallConv::SystemV` full-coverage `entry_fn`.
+pub const EXPORT_IC_RX_SYSV_TAG: u64 = 0b10;
+
+#[inline]
+pub fn tagged_export_rx_for_pc(m: &CodeModule, entry_pc: u32) -> u64 {
+    let fast = m.fast_rx_entry_for_pc(entry_pc);
+    if fast != 0 {
+        return (fast & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_FAST_TAG;
+    }
+    let sysv = m.rx_entry_for_pc(entry_pc);
+    if sysv != 0 {
+        return (sysv & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_SYSV_TAG;
+    }
+    0
+}
+
 #[inline(always)]
 pub const fn sentinel_jump_local(target_pc: u32) -> u64 {
     SENTINEL_JUMP_LOCAL_TAG | ((target_pc as u64) << 32)
@@ -123,6 +143,7 @@ pub struct JitHelperTable {
     pub recv_marker: JitHelperFn,
     pub loop_rec: JitHelperFn,
     pub remove_message: JitHelperFn,
+    pub fast_ext_bif: JitHelperFn,
 }
 
 pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
@@ -144,10 +165,11 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
     recv_marker: rt_recv_marker,
     loop_rec: rt_loop_rec,
     remove_message: rt_remove_message,
+    fast_ext_bif: rt_fast_ext_bif,
 };
 
 /// Per-module view enabling zero-callout `JitTurnCtx` switching across direct
-/// native-to-native `ExportIC` calls (`mod_views_ptr + target_mod_id * 40`).
+/// native-to-native `ExportIC` calls (`mod_views_ptr + target_mod_id * 48`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct JitModView {
@@ -160,12 +182,14 @@ pub struct JitModView {
     pub fun_generation: u64,
     /// Per-function JIT slot array (`CodeModule::func_jit_slots`) for intra-module native calls.
     pub func_jit_slots_ptr: *const dreamvm_core_code::FuncJitSlot,
+    /// Per-function fast `CallConv::Tail` RX pointer array (`CodeModule::func_fast_rx_ptrs`).
+    pub fast_func_slots_ptr: *const core::sync::atomic::AtomicU64,
 }
 
 pub const SIZE_JIT_MOD_VIEW: usize = core::mem::size_of::<JitModView>();
-const _: () = assert!(SIZE_JIT_MOD_VIEW == 40);
+const _: () = assert!(SIZE_JIT_MOD_VIEW == 48);
 
-const CALL_FRAME_SLACK: usize = 32;
+const CALL_FRAME_SLACK: usize = 128;
 const CATCH_FRAME_SLACK: usize = 16;
 
 const DUMMY_CALL_FRAME: CallFrame = CallFrame {
@@ -228,6 +252,7 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub root_lits_ptr: *const RawWord,
     pub export_ics_ptr: *const ExportIC,
     pub func_jit_slots_ptr: *const dreamvm_core_code::FuncJitSlot,
+    pub fast_func_slots_ptr: *const core::sync::atomic::AtomicU64,
     pub mod_epochs_ptr: *const core::sync::atomic::AtomicU64,
     pub mod_epochs_len: usize,
     pub mod_views_ptr: *const JitModView,
@@ -245,6 +270,9 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub native_floor_depth: u32,
     pub native_call_depth: u32,
     pub has_code_server: u32,
+    /// Non-zero when inline canonical BIF fast paths (`erlang:++/2`, `lists:reverse/2`) may execute
+    /// without `save_calls` or every-process breakpoint side effects.
+    pub fast_bif_enabled: u32,
     pub cached_refc_bin_id: u64,
     pub cached_refc_ptr: *const u8,
     pub cached_refc_len: usize,
@@ -329,6 +357,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                             x_regs_needed: u64::from(m.x_regs_needed),
                             fun_generation,
                             func_jit_slots_ptr: m.func_jit_slots.as_ptr(),
+                            fast_func_slots_ptr: m.func_fast_rx_ptrs.as_ptr(),
                         });
                     } else {
                         mod_views_storage.push(JitModView {
@@ -337,6 +366,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                             x_regs_needed: 0,
                             fun_generation,
                             func_jit_slots_ptr: core::ptr::null(),
+                            fast_func_slots_ptr: core::ptr::null(),
                         });
                     }
                 }
@@ -372,6 +402,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             root_lits_ptr: core::ptr::null(),
             export_ics_ptr: core::ptr::null(),
             func_jit_slots_ptr: core::ptr::null(),
+            fast_func_slots_ptr: core::ptr::null(),
             mod_epochs_ptr: core::ptr::null(),
             mod_epochs_len: 0,
             mod_views_ptr: core::ptr::null(),
@@ -389,6 +420,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             native_floor_depth: 0,
             native_call_depth: 0,
             has_code_server: has_cs,
+            fast_bif_enabled: 0,
             cached_refc_bin_id: u64::MAX,
             cached_refc_ptr: core::ptr::null(),
             cached_refc_len: 0,
@@ -472,6 +504,19 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         self.root_lits_ptr = self.rust_env.module.root_literals.as_ptr();
         self.export_ics_ptr = self.rust_env.module.export_ics.as_ptr();
         self.func_jit_slots_ptr = self.rust_env.module.func_jit_slots.as_ptr();
+        self.fast_func_slots_ptr = self.rust_env.module.func_fast_rx_ptrs.as_ptr();
+        let has_bp = self
+            .rust_env
+            .code_server
+            .is_some_and(|cs| cs.has_every_process_breakpoints());
+        let has_save_calls_or_max_heap = self
+            .rust_env
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.save_calls > 0 || c.max_heap.size > 0);
+        self.fast_bif_enabled =
+            u32::from(!has_bp && !has_save_calls_or_max_heap && !self.rust_env.exec.heap.needs_gc);
         if let Some(k) = self.rust_env.kernel.as_ref() {
             let node_id = k.dir.local_node_atom();
             if node_id != 0 {
@@ -550,6 +595,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         self.root_lits_ptr = module.root_literals.as_ptr();
         self.export_ics_ptr = module.export_ics.as_ptr();
         self.func_jit_slots_ptr = module.func_jit_slots.as_ptr();
+        self.fast_func_slots_ptr = module.func_fast_rx_ptrs.as_ptr();
         self.reserve_module_x_regs();
         if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
             beam.active_mod_id = mod_id;
@@ -1088,9 +1134,9 @@ pub extern "C" fn rt_call_ext(
                 let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                 if let Some(hit) = ic.probe(mod_ep) {
                     if let Some(m) = cs.get_by_id(hit.0) {
-                        let rx = m.rx_entry_for_pc(hit.1);
+                        let rx = tagged_export_rx_for_pc(m, hit.1);
                         if rx != 0
-                            && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) == 0
+                            && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) != rx
                         {
                             ic.populate_with_rx(mod_ep, hit.0, hit.1, rx);
                         }
@@ -1119,7 +1165,7 @@ pub extern "C" fn rt_call_ext(
                 {
                     let rx_ptr = cs
                         .get_by_id(target_id)
-                        .map(|m| m.rx_entry_for_pc(entry_pc))
+                        .map(|m| tagged_export_rx_for_pc(m, entry_pc))
                         .unwrap_or(0);
                     ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
                     Some((target_id, entry_pc))
@@ -2597,4 +2643,172 @@ pub extern "C" fn rt_remove_message(
         *env.reductions_left = reds;
     });
     0
+}
+
+/// Fast direct slice-backed helper for canonical `BCallExt` list BIFs
+/// (`erlang:'++'/2` and `lists:reverse/2`) when input lists exceed the 0/1-cell
+/// inline Cranelift path. Falls back to `rt_call_ext` on improper lists, OOM/GC,
+/// `is_tail`, or lists > 256 cells.
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_fast_ext_bif(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    packed_pc_and_flags: u64,
+    ext_idx: u64,
+) -> u64 {
+    const FAST_BIF_CELL_CAP: usize = 256;
+
+    let pc = (packed_pc_and_flags & 0xFFFF_FFFF) as usize;
+    let is_tail = ((packed_pc_and_flags >> 32) & 1) != 0;
+    let kind = ((packed_pc_and_flags >> 33) & 0xFF) as u8;
+
+    if !is_tail && ctx.fast_bif_enabled != 0 && actor.gates == 0 {
+        let top = actor.young_top as usize;
+        let limit = actor.young_limit as usize;
+        let x0 = actor.x[0];
+        let x1 = actor.x[1];
+        let mut heads = [RawWord::nil(); FAST_BIF_CELL_CAP];
+        let mut count = 0usize;
+        let mut cur = x0;
+        let mut valid_short_proper = false;
+
+        {
+            let heap = &ctx.rust_env.exec.heap;
+            let read_cons = |w: RawWord| -> Option<(RawWord, RawWord)> {
+                if w.tag() != dreamvm_core_word::TAG_CONS {
+                    return None;
+                }
+                let idx = w.ptr_index();
+                let s: &[RawWord] = match w.ptr_space() {
+                    dreamvm_core_word::SPACE_YOUNG => heap.young.get(..top)?,
+                    dreamvm_core_word::SPACE_OLD => &heap.old,
+                    dreamvm_core_word::SPACE_LITERAL => &heap.lit,
+                    _ => return None,
+                };
+                let pair = s.get(idx..idx + 2)?;
+                Some((pair[0], pair[1]))
+            };
+
+            while cur.tag() == dreamvm_core_word::TAG_CONS && count < FAST_BIF_CELL_CAP {
+                let Some((h, t)) = read_cons(cur) else {
+                    break;
+                };
+                heads[count] = h;
+                count += 1;
+                cur = t;
+            }
+            if cur.is_nil() {
+                valid_short_proper = true;
+            }
+        }
+
+        if valid_short_proper {
+            if kind == 1 {
+                // `erlang:'++'(X0, X1)`
+                if count == 0 {
+                    actor.x[0] = x1;
+                    dreamvm_core_exec::beam_ops::charge_bif_call(
+                        &mut actor.reds,
+                        &mut ctx.rust_env.exec.cold_suspended,
+                    );
+                    if actor.reds == 0 {
+                        actor.pc = (pc + 1) as u32;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                    }
+                    return 0;
+                }
+                if x1.is_nil() {
+                    // Proper list `X0 ++ []` returns `X0` directly without allocation.
+                    actor.x[0] = x0;
+                    dreamvm_core_exec::beam_ops::charge_bif_call(
+                        &mut actor.reds,
+                        &mut ctx.rust_env.exec.cold_suspended,
+                    );
+                    if actor.reds == 0 {
+                        actor.pc = (pc + 1) as u32;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                    }
+                    return 0;
+                }
+                let need = count * 2;
+                if top + need <= limit
+                    && let Some(dst) = ctx.rust_env.exec.heap.young.get_mut(top..top + need)
+                {
+                    let mut acc = x1;
+                    for i in (0..count).rev() {
+                        let cell_idx = top + i * 2;
+                        dst[i * 2] = heads[i];
+                        dst[i * 2 + 1] = acc;
+                        acc = RawWord::direct(
+                            dreamvm_core_word::TAG_CONS,
+                            dreamvm_core_word::SPACE_YOUNG,
+                            cell_idx,
+                        );
+                    }
+                    let new_top = top + need;
+                    ctx.rust_env.exec.heap.young_top = new_top;
+                    actor.young_top = new_top as u32;
+                    actor.x[0] = acc;
+                    dreamvm_core_exec::beam_ops::charge_bif_call(
+                        &mut actor.reds,
+                        &mut ctx.rust_env.exec.cold_suspended,
+                    );
+                    if actor.reds == 0 {
+                        actor.pc = (pc + 1) as u32;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                    }
+                    return 0;
+                }
+            } else if kind == 2 {
+                // `lists:reverse(X0, X1)`
+                if count == 0 {
+                    actor.x[0] = x1;
+                    dreamvm_core_exec::beam_ops::charge_bif_call(
+                        &mut actor.reds,
+                        &mut ctx.rust_env.exec.cold_suspended,
+                    );
+                    if actor.reds == 0 {
+                        actor.pc = (pc + 1) as u32;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                    }
+                    return 0;
+                }
+                let need = count * 2;
+                if top + need <= limit
+                    && let Some(dst) = ctx.rust_env.exec.heap.young.get_mut(top..top + need)
+                {
+                    let mut acc = x1;
+                    for (i, &h) in heads[..count].iter().enumerate() {
+                        let cell_idx = top + i * 2;
+                        dst[i * 2] = h;
+                        dst[i * 2 + 1] = acc;
+                        acc = RawWord::direct(
+                            dreamvm_core_word::TAG_CONS,
+                            dreamvm_core_word::SPACE_YOUNG,
+                            cell_idx,
+                        );
+                    }
+                    let new_top = top + need;
+                    ctx.rust_env.exec.heap.young_top = new_top;
+                    actor.young_top = new_top as u32;
+                    actor.x[0] = acc;
+                    let cost = 1u32.saturating_add((count >> 6) as u32);
+                    for _ in 0..cost {
+                        dreamvm_core_exec::beam_ops::charge_bif_call(
+                            &mut actor.reds,
+                            &mut ctx.rust_env.exec.cold_suspended,
+                        );
+                    }
+                    if actor.reds == 0 {
+                        actor.pc = (pc + 1) as u32;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+
+    let packed_ext = (ext_idx & 0xFFFF_FFFF) | (u64::from(is_tail) << 32);
+    rt_call_ext(actor, ctx, packed_ext, pc as u64)
 }

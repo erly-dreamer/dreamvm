@@ -6,11 +6,21 @@
 use core::cmp::Ordering;
 
 use dreamvm_core_word::{
-    AtomTable, BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED,
+    AtomTable, BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_MASK,
 };
 
 use crate::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
 use crate::region::TurnRead;
+
+#[inline]
+fn ensure_default_local_node(atoms: Option<&AtomTable>) {
+    if let Some(tbl) = atoms
+        && let Some(nodes) = tbl.node_table()
+        && nodes.local().is_none()
+    {
+        nodes.set_local("nonode@nohost", 0);
+    }
+}
 
 /// Exact `i64 <-> f64` numeric comparison without precision loss above `2^53`.
 #[inline]
@@ -38,6 +48,12 @@ pub fn term_cmp_erlang<'a, 'turn>(
     a: RawWord,
     b: RawWord,
 ) -> Ordering {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return (a.0 as i64).cmp(&(b.0 as i64));
+    }
+    if a.0 != b.0 {
+        ensure_default_local_node(atoms);
+    }
     beam_cmp_with_atom_table(*read, atoms, a, b, false)
 }
 
@@ -49,6 +65,12 @@ pub fn map_key_cmp<'a, 'turn>(
     a: RawWord,
     b: RawWord,
 ) -> Ordering {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return (a.0 as i64).cmp(&(b.0 as i64));
+    }
+    if a.0 != b.0 {
+        ensure_default_local_node(atoms);
+    }
     beam_cmp_with_atom_table(*read, atoms, a, b, true)
 }
 

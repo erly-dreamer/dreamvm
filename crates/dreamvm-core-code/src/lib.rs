@@ -1044,6 +1044,54 @@ pub struct ExtCallDesc {
     pub bif_ic_idx: u32,
 }
 
+/// Canonical external BIF call recognized at `.beam` load time for inline Cranelift lowering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExtCallInlineKind {
+    #[default]
+    None = 0,
+    ErlangListAppend2 = 1,
+    ListsReverse2 = 2,
+}
+
+/// Compact static register type hint extracted from the OTP `.beam` `"Type"` chunk
+/// (`Operand::TypedReg`) for source operands of a lowered `Insn`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct RegTypeHint(pub u8);
+
+impl RegTypeHint {
+    pub const UNKNOWN: Self = Self(0);
+    pub const SMALL_I61: Self = Self(1);
+    pub const INTEGER: Self = Self(2);
+    pub const FINITE_FLOAT: Self = Self(3);
+    pub const NUMBER: Self = Self(4);
+    pub const ATOM: Self = Self(5);
+    pub const BOOLEAN: Self = Self(6);
+    pub const CONS: Self = Self(7);
+    pub const NIL: Self = Self(8);
+    pub const LIST: Self = Self(9);
+    pub const EMPTY_TUPLE: Self = Self(10);
+    pub const TUPLE: Self = Self(11);
+    pub const MAP: Self = Self(12);
+    pub const BINARY: Self = Self(13);
+    pub const BITSTRING: Self = Self(14);
+    pub const PID: Self = Self(15);
+    pub const PORT: Self = Self(16);
+    pub const REFERENCE: Self = Self(17);
+    pub const FUN: Self = Self(18);
+}
+
+/// Per-PC source-operand `"Type"`-chunk hints (`2` bytes per `Insn`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct InsnTypeHints {
+    pub a: RegTypeHint,
+    pub b: RegTypeHint,
+}
+
+const _: () = assert!(core::mem::size_of::<InsnTypeHints>() == 2);
+
 /// Guard or scalar BIF lowered directly in Cranelift SSA without helper callouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -1771,6 +1819,8 @@ pub struct CodeModule {
     pub functions: Box<[FunctionDesc], OriginAlloc<Code>>,
     pub exports: HashMap<(u32, u8), u32>,
     pub ext_calls: Box<[ExtCallDesc], OriginAlloc<Code>>,
+    pub ext_call_inline_kinds: Box<[ExtCallInlineKind], OriginAlloc<Code>>,
+    pub insn_type_hints: Box<[InsnTypeHints], OriginAlloc<Code>>,
     pub bif_sites: Box<[BifSiteDesc], OriginAlloc<Code>>,
     pub bif_inline_kinds: Box<[InlineBifKind], OriginAlloc<Code>>,
     pub tagged_tuples: Box<[TaggedTupleDesc], OriginAlloc<Code>>,
@@ -1812,6 +1862,7 @@ pub struct CodeModule {
     pub line_files: Box<[CodeBytes], OriginAlloc<Code>>,
     pub line_spans: Box<[LineSpanEntry], OriginAlloc<Code>>,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
+    pub func_fast_rx_ptrs: Box<[AtomicU64], OriginAlloc<Code>>,
     pub func_jit_keepalives:
         Box<[std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>], OriginAlloc<Code>>,
     pub pending_func_tierup: AtomicU32,
@@ -1873,6 +1924,8 @@ impl CodeModule {
             functions: alloc_code_slice(&[]),
             exports: HashMap::new(),
             ext_calls: alloc_code_slice(&[]),
+            ext_call_inline_kinds: alloc_code_slice(&[]),
+            insn_type_hints: alloc_code_slice(&[]),
             bif_sites: alloc_code_slice(&[]),
             bif_inline_kinds: alloc_code_slice(&[]),
             tagged_tuples: alloc_code_slice(&[]),
@@ -1904,6 +1957,7 @@ impl CodeModule {
             line_files: alloc_code_vec_with(0, |_| unreachable!()),
             line_spans: alloc_code_slice(&[]),
             func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
+            func_fast_rx_ptrs: alloc_code_vec_with(1, |_| AtomicU64::new(0)),
             func_jit_keepalives: alloc_code_vec_with(1, |_| std::sync::OnceLock::new()),
             pending_func_tierup: AtomicU32::new(u32::MAX),
             module_rx_entry_ptr: AtomicU64::new(0),
@@ -2029,6 +2083,21 @@ impl CodeModule {
             .map_or(0, |slot| slot.rx_entry_ptr.load(Ordering::Acquire))
     }
 
+    /// Returns the published `CallConv::Tail` fast native RX entry pointer for `pc`,
+    /// or `0` if `pc` has no dedicated fast entry yet.
+    #[inline]
+    pub fn fast_rx_entry_for_pc(&self, pc: u32) -> u64 {
+        let Some(idx) = self
+            .func_slot_index_for_pc(pc)
+            .or_else(|| self.func_slot_index_containing_pc(pc))
+        else {
+            return 0;
+        };
+        self.func_fast_rx_ptrs
+            .get(idx)
+            .map_or(0, |slot| slot.load(Ordering::Acquire))
+    }
+
     /// Lock-free borrowed access to the published native JIT artifact covering `pc`.
     #[inline]
     pub fn jit_keepalive_for_pc(&self, pc: u32) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
@@ -2052,12 +2121,24 @@ impl CodeModule {
         if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
             return JIT_STATE_READY;
         }
-        let Some(idx) = (if self.uses_whole_module_jit() {
-            (!self.func_jit_slots.is_empty()).then_some(0)
-        } else {
-            self.func_slot_index_for_pc(entry_pc)
+        if self.uses_whole_module_jit() {
+            if let Some(f_idx) = self
+                .func_slot_index_for_pc(entry_pc)
                 .or_else(|| self.func_slot_index_containing_pc(entry_pc))
-        }) else {
+                && let Some(f_slot) = self.func_jit_slots.get(f_idx)
+                && f_slot.hotness.load(Ordering::Relaxed) == 0
+            {
+                f_slot.hotness.store(1, Ordering::Relaxed);
+            }
+            if self.func_jit_slots.is_empty() {
+                return 0;
+            }
+            return self.bump_slot_hotness(0, JIT_FUNC_ENTRY_WEIGHT).0;
+        }
+        let Some(idx) = self
+            .func_slot_index_for_pc(entry_pc)
+            .or_else(|| self.func_slot_index_containing_pc(entry_pc))
+        else {
             return 0;
         };
         self.bump_slot_hotness(idx, JIT_FUNC_ENTRY_WEIGHT).0
@@ -2271,7 +2352,21 @@ impl CodeModule {
     /// Publishes the sealed native RX entry pointer (`rx_ptr`) and pins `keepalive` inside `CodeModule`
     /// so the RX mapping lives strictly as long as `Arc<CodeModule>`!
     pub fn publish_jit_rx(&self, rx_ptr: u64, keepalive: Arc<dyn core::any::Any + Send + Sync>) {
+        self.publish_jit_rx_with_fast(rx_ptr, &[], keepalive);
+    }
+
+    /// Publishes whole-module `rx_ptr` alongside per-function fast `CallConv::Tail` RX entry pointers.
+    pub fn publish_jit_rx_with_fast(
+        &self,
+        rx_ptr: u64,
+        fast_ptrs: &[u64],
+        keepalive: Arc<dyn core::any::Any + Send + Sync>,
+    ) {
         let _ = self.jit_keepalive.set(keepalive);
+        for (i, slot) in self.func_fast_rx_ptrs.iter().enumerate() {
+            let fptr = fast_ptrs.get(i).copied().unwrap_or(0);
+            slot.store(fptr, Ordering::Release);
+        }
         self.module_rx_entry_ptr.store(rx_ptr, Ordering::Release);
         for slot in &*self.func_jit_slots {
             slot.rx_entry_ptr.store(rx_ptr, Ordering::Release);
@@ -2286,8 +2381,22 @@ impl CodeModule {
         rx_ptr: u64,
         keepalive: Arc<dyn core::any::Any + Send + Sync>,
     ) {
+        self.publish_func_jit_rx_with_fast(func_idx, rx_ptr, 0, keepalive);
+    }
+
+    /// Publishes a per-function `rx_ptr` and optional `fast_rx_ptr` for `func_idx`.
+    pub fn publish_func_jit_rx_with_fast(
+        &self,
+        func_idx: usize,
+        rx_ptr: u64,
+        fast_rx_ptr: u64,
+        keepalive: Arc<dyn core::any::Any + Send + Sync>,
+    ) {
         if let Some(ka) = self.func_jit_keepalives.get(func_idx) {
             let _ = ka.set(keepalive);
+        }
+        if let Some(fslot) = self.func_fast_rx_ptrs.get(func_idx) {
+            fslot.store(fast_rx_ptr, Ordering::Release);
         }
         if let Some(slot) = self.func_jit_slots.get(func_idx) {
             slot.rx_entry_ptr.store(rx_ptr, Ordering::Release);

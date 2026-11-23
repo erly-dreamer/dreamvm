@@ -632,3 +632,308 @@ overflow_guard_and_body(MaxSmall) ->
 
     let _ = std::fs::remove_dir_all(&scratch_dir);
 }
+
+#[test]
+fn ring2_native_calls_type_chunk_ssa_and_cross_node_pid_order_match_live_otp29() {
+    let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap();
+    let scratch_dir = std::env::temp_dir().join(format!(
+        "dreamvm_ring2_native_type_pid_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+
+    let callee_src = r#"-module(r2_callee).
+-export([transform/2, rev_tail/2]).
+
+transform(X, Scale) when is_integer(X), is_integer(Scale) ->
+    (X * Scale) + 3.
+
+rev_tail(L, Tail) ->
+    lists:reverse(L, Tail).
+"#;
+
+    let suite_src = r#"-module(r2_suite).
+-export([
+    id/1,
+    deep_rec_gc_and_stacktrace/1,
+    mutual_a/2,
+    type_ssa_and_float_forwarding/1,
+    inline_append_and_reverse_parity/0,
+    cross_node_pid_sort_tags/0
+]).
+
+id(V) -> V.
+
+deep_rec_gc_and_stacktrace(N) ->
+    Sum = deep_rec(N),
+    TopMfas = try deep_throw_a(90) of
+        _ -> []
+    catch
+        error:badarith:Stk -> [{M, F, A} || {M, F, A, _} <- Stk]
+    end,
+    erlang:phash2({Sum, length(TopMfas), TopMfas}, 1 bsl 26).
+
+deep_rec(0) -> 1;
+deep_rec(K) when is_integer(K), K > 0 ->
+    Saved = {K, K + 1},
+    Sub = deep_rec(K - 1),
+    r2_callee:transform(element(1, Saved), 1) + Sub - K.
+
+deep_throw_a(0) -> 1 div ?MODULE:id(0);
+deep_throw_a(K) ->
+    Tag = {frame_a, K},
+    Res = deep_throw_b(K - 1),
+    {Tag, Res}.
+
+deep_throw_b(0) -> 1 div ?MODULE:id(0);
+deep_throw_b(K) ->
+    Tag = {frame_b, K},
+    Res = deep_throw_a(K - 1),
+    {Tag, Res}.
+
+mutual_a(0, Acc) -> Acc;
+mutual_a(K, Acc) ->
+    Sub = mutual_b(K - 1, Acc + 1),
+    Sub + (K band 3).
+
+mutual_b(0, Acc) -> Acc + 2;
+mutual_b(K, Acc) ->
+    Sub = mutual_a(K - 1, Acc + 2),
+    Sub + 1.
+
+type_ssa_and_float_forwarding(N) when is_integer(N), N >= 1, N =< 1000 ->
+    Tup = {alpha, N * 3, [N, N + 1]},
+    Sz = tuple_size(Tup),
+    E2 = element(2, Tup),
+    Lst = element(3, Tup),
+    H = hd(Lst),
+    T = hd(tl(Lst)),
+    F0 = float(E2) * 1.25 + 0.5,
+    Boxed = {F0, F0 + 2.0},
+    {FA, FB} = Boxed,
+    F Sum = erlang:round((FA * FB) * 4.0),
+    Sz * 100000 + H * 1000 + T * 10 + FSum.
+
+inline_append_and_reverse_parity() ->
+    A0 = ?MODULE:id([]) ++ [10, 20],
+    A1 = ?MODULE:id([30]) ++ [],
+    A2 = ?MODULE:id([1, 2, 3, 4]) ++ [5, 6],
+    R0 = lists:reverse(?MODULE:id([]), [9]),
+    R1 = lists:reverse(?MODULE:id([7]), [8]),
+    R2 = lists:reverse(?MODULE:id([1, 2, 3, 4, 5]), [6]),
+    R3 = r2_callee:rev_tail([11, 22, 33], improper_tail),
+    Err1 = try (?MODULE:id([1 | 2]) ++ [3]) of
+        _ -> ok
+    catch
+        error:badarg -> badarg_append
+    end,
+    Err2 = try lists:reverse(?MODULE:id([1 | 2]), []) of
+        _ -> ok
+    catch
+        error:badarg -> badarg_rev
+    end,
+    erlang:phash2({A0, A1, A2, R0, R1, R2, R3, Err1, Err2}, 1 bsl 26).
+
+mk_new_pid(Node, Id, Ser, Cr) ->
+    NB = erlang:atom_to_binary(Node, utf8),
+    erlang:binary_to_term(<<131, 88, 119, (byte_size(NB)):8, NB/binary, Id:32/big, Ser:32/big, Cr:32/big>>).
+
+mk_old_pid(Node, Id, Ser, Cr) ->
+    NB = erlang:atom_to_binary(Node, utf8),
+    erlang:binary_to_term(<<131, 103, 119, (byte_size(NB)):8, NB/binary, Id:32/big, Ser:32/big, Cr:8>>).
+
+cross_node_pid_sort_tags() ->
+    Me = node(),
+    Cr0 = erlang:system_info(creation),
+    LocalPid = fun(Id, Ser) -> mk_new_pid(Me, Id, Ser, Cr0) end,
+    Items = [
+        {mk_new_pid('z@x', 5, 0, 1), 1},
+        {mk_new_pid('a@x', 5, 0, 2), 2},
+        {mk_new_pid('a@x', 5, 0, 1), 3},
+        {mk_old_pid('b@x', 5, 0, 1), 4},
+        {LocalPid(5, 0), 5},
+        {mk_new_pid(Me, 5, 0, 1), 6},
+        {mk_new_pid('a@x', 4, 0, 1), 7},
+        {mk_new_pid('z@x', 2, 1, 1), 8},
+        {LocalPid(3, 1), 9}
+    ],
+    Sorted = [Tag || {_, Tag} <- lists:sort(Items)],
+    LtCheck = (LocalPid(5, 0) > mk_new_pid('b@x', 5, 0, 1))
+        andalso (LocalPid(5, 0) < mk_new_pid('z@x', 5, 0, 1))
+        andalso (mk_new_pid('a@x', 5, 0, 2) < LocalPid(3, 1)),
+    erlang:phash2({Sorted, LtCheck}, 1 bsl 26).
+"#;
+
+    // Fix typo in `FSum` variable name before writing source.
+    let suite_src = suite_src.replace("F Sum =", "FSum =");
+
+    let callee_path = scratch_dir.join("r2_callee.erl");
+    let suite_path = scratch_dir.join("r2_suite.erl");
+    std::fs::write(&callee_path, callee_src).unwrap();
+    std::fs::write(&suite_path, suite_src).unwrap();
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    otp.require_canonical_beam()
+        .expect("canonical C BEAM required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let erl = otp.executable("erl").expect("erl executable");
+
+    let status = Command::new(erlc)
+        .args([
+            "-o",
+            scratch_dir.to_str().unwrap(),
+            callee_path.to_str().unwrap(),
+            suite_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "erlc must compile r2 modules cleanly");
+
+    let eval_expr = "\
+        V1 = r2_suite:deep_rec_gc_and_stacktrace(220), \
+        V2 = r2_suite:mutual_a(75, 0), \
+        V3 = r2_suite:type_ssa_and_float_forwarding(12), \
+        V4 = r2_suite:inline_append_and_reverse_parity(), \
+        V5 = r2_suite:cross_node_pid_sort_tags(), \
+        io:format(\"~w ~w ~w ~w ~w~n\", [V1, V2, V3, V4, V5]), \
+        halt(0).";
+    let otp_out = Command::new(erl)
+        .args([
+            "-noshell",
+            "-pa",
+            scratch_dir.to_str().unwrap(),
+            "-eval",
+            eval_expr,
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        otp_out.status.success(),
+        "OTP 29 oracle failed: {otp_out:?}"
+    );
+    let oracle: Vec<i64> = String::from_utf8(otp_out.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse::<i64>().unwrap())
+        .collect();
+    assert_eq!(oracle.len(), 5);
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut server = CodeServer::new();
+    for stdlib_mod in [
+        "otp/erlang.beam",
+        "otp/erts_internal.beam",
+        "otp/lists.beam",
+    ] {
+        let bytes = std::fs::read(fixture_beam_path(stdlib_mod)).unwrap();
+        server.register_module(load_beam_module(&bytes, &atoms).unwrap());
+    }
+    for beam_name in ["r2_callee.beam", "r2_suite.beam"] {
+        let bytes = std::fs::read(scratch_dir.join(beam_name)).unwrap();
+        let loaded = load_beam_module(&bytes, &atoms).unwrap();
+        if beam_name == "r2_suite.beam" {
+            let non_unknown = loaded
+                .insn_type_hints
+                .iter()
+                .filter(|h| {
+                    h.a != dreamvm_core_code::RegTypeHint::UNKNOWN
+                        || h.b != dreamvm_core_code::RegTypeHint::UNKNOWN
+                })
+                .count();
+            assert!(
+                non_unknown > 0,
+                "expected OTP 29 Type-chunk hints in r2_suite.beam"
+            );
+        }
+        server.register_module(loaded);
+    }
+
+    let mut jit = JitEngine::new(true).unwrap();
+
+    // Warm `r2_callee` first so `ExportIC` upgrades to `EXPORT_IC_RX_FAST_TAG`!
+    let _ = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_callee",
+        "transform",
+        &[RawWord::small(4), RawWord::small(2)],
+        32,
+        64,
+    );
+
+    let v1 = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_suite",
+        "deep_rec_gc_and_stacktrace",
+        &[RawWord::small(220)],
+        24,
+        128,
+    );
+    assert_eq!(v1.as_small(), Some(oracle[0]));
+
+    let v2 = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_suite",
+        "mutual_a",
+        &[RawWord::small(75), RawWord::small(0)],
+        24,
+        64,
+    );
+    assert_eq!(v2.as_small(), Some(oracle[1]));
+
+    let v3 = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_suite",
+        "type_ssa_and_float_forwarding",
+        &[RawWord::small(12)],
+        32,
+        64,
+    );
+    assert_eq!(v3.as_small(), Some(oracle[2]));
+
+    let v4 = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_suite",
+        "inline_append_and_reverse_parity",
+        &[],
+        32,
+        128,
+    );
+    assert_eq!(v4.as_small(), Some(oracle[3]));
+
+    let v5 = assert_jit_interp_parity(
+        &mut jit,
+        &server,
+        &atoms,
+        "r2_suite",
+        "cross_node_pid_sort_tags",
+        &[],
+        64,
+        128,
+    );
+    assert_eq!(v5.as_small(), Some(oracle[4]));
+
+    let suite_id = server.active_id_of(atoms.intern("r2_suite")).unwrap();
+    let compiled = jit.compiled_module(suite_id).unwrap();
+    assert!(
+        compiled.disasm.contains("call"),
+        "expected direct native call instructions in r2_suite disassembly:\n{}",
+        compiled.disasm
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+}

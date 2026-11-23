@@ -98,7 +98,9 @@ Format (`etf_wire`) wire encoding and decoding.
   limbs), Erlang truncated `div`/`rem`, two's-complement bitwise ops, and exact
   `f64` conversion. `compare` and `term_cmp` implement iterative,
   stack-bounded BEAM exact (`=:=`), arithmetic (`==`), and total term ordering
-  (`Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < List < Bitstring`),
+  (`Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < List < Bitstring`,
+  including cross-node `(serial, number, node, creation)` PID ordering across
+  local and external PIDs),
   borrowing `FlatMap` `(keys, vals)` slices directly with zero heap allocations.
   `term_size` (`dream_term_words`, `dream_terms_words`) counts DREAM's physical
   layout words directly from `decode_header_layout`.

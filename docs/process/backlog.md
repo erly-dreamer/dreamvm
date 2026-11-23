@@ -84,7 +84,7 @@ items:
   with an empty path; DREAM keeps them preloaded. That is code-authority work.
 - `gen_udp_SUITE:read_packets` and `t_kernel_options` abort in
   `kernel_test_lib:start_node/3`'s `global:sync/0`, outside the driver (see
-  the pid-order and remote-spawn items under correctness and parity work).
+  the remote-spawn item under correctness and parity work).
   `do_read_packets` itself passes with a C BEAM sender node.
   `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
   group (the NIF backend) being the slow part; that is host load, not the
@@ -286,13 +286,6 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   local references onto OTP's layout on encode and back on decode; the decoder
   can then reject this node's oversized first word as `dec_term` does
   (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
-- **Pid order across nodes.** `compare.rs`'s `cmp_port_or_pid` orders every
-  local pid before every external one, and two external pids by node slot
-  first. OTP orders pids by serial, then number, then node (`pid_common` in
-  `utils.c`). `global`'s lockers each sort `[self(), HisLocker]` into the lock
-  id, so a DREAM node and its peer build different ids, neither lock is set,
-  and `global:sync/0` waits forever with the peer `pending`. This blocks every
-  corpus case that starts a peer through `kernel_test_lib:start_node/3`.
 - **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
   to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
   kills the child, and the uncaught-exception report then panics the VM in

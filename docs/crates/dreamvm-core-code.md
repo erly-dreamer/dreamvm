@@ -47,18 +47,24 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   intercepted `load_nif` creates none.
 - **Compact instruction and inline-cache descriptors (`lib.rs`).** Defines
   `Insn(u64)`, `Opcode`, `Reg16` (`X`/`Y` register tags), `Op16` (`XReg`,
-  `YReg`, `SmallImm14`, `LiteralIdx14`), `JumpTableDesc` (`DenseInt` O(1)
-  dispatch and `SortedWord` binary search), `FunctionDesc`, `BifSiteDesc`,
-  `InlineBifKind` (`CodeModule::bif_inline_kinds` for inline JIT guard/scalar
-  BIF lowering), `LambdaDesc`, `MakeFunDesc`, `TupleBuildDesc`,
-  `UpdateRecordDesc`, 24-byte `ExportIC` and `MapKeyIC` descriptors, 16-byte
-  `BifIC` descriptors, and lock-free `FuncJitSlot` tiering slots (`state:
-  AtomicU8`, `hotness: AtomicU32`, `rx_entry_ptr: AtomicU64`) paired with
-  `JitTierClaim` (`WholeModule` up to `JIT_WHOLE_MODULE_INSN_LIMIT = 512`
-  instructions, or per-function `Function(usize)` up to
-  `JIT_FUNC_INSN_LIMIT = 8,192` instructions per function in modules of any
-  size once `hotness` reaches `JIT_FUNC_WARMUP_HOTNESS = 256` with
-  `JIT_FUNC_ENTRY_WEIGHT = 8` per function entry and `1` per loop backedge).
+  `YReg`, `SmallImm14`, `LiteralIdx14`), `InsnTypeHints` and `RegTypeHint`
+  (`CodeModule::insn_type_hints` lowered from OTP `.beam` `"Type"`-chunk
+  `TypedReg` annotations, including `SmallI61`-bounded integer intervals and
+  byte-aligned `Binary` units), `JumpTableDesc` (`DenseInt` O(1) dispatch and
+  `SortedWord` binary search), `FunctionDesc`, `BifSiteDesc`, `InlineBifKind`
+  (`CodeModule::bif_inline_kinds` for inline JIT guard/scalar BIF lowering),
+  `ExtCallInlineKind` (`CodeModule::ext_call_inline_kinds` for canonical
+  `erlang:'++'/2` and `lists:reverse/2` external call sites), `LambdaDesc`,
+  `MakeFunDesc`, `TupleBuildDesc`, `UpdateRecordDesc`, 24-byte `ExportIC` and
+  `MapKeyIC` descriptors, 16-byte `BifIC` descriptors, and lock-free
+  `FuncJitSlot` tiering slots (`state: AtomicU8`, `hotness: AtomicU32`,
+  `rx_entry_ptr: AtomicU64`) paired with `CodeModule::func_fast_rx_ptrs`
+  (register-passed `CallConv::Tail` native function entries) and `JitTierClaim`
+  (`WholeModule` up to `JIT_WHOLE_MODULE_INSN_LIMIT = 512` instructions, or
+  per-function `Function(usize)` up to `JIT_FUNC_INSN_LIMIT = 8,192`
+  instructions per function in modules of any size once `hotness` reaches
+  `JIT_FUNC_WARMUP_HOTNESS = 256` with `JIT_FUNC_ENTRY_WEIGHT = 8` per function
+  entry and `1` per loop backedge).
 - **Two-generation `(curr, old, pending)` `CodeServer` with `on_load` isolation and purge.**
   Indexes modules by `u32` `mod_id` (`O(1)` lookup without `Arc` cloning on
   `ExportIC` hits), tracks global code `epoch`, isolates `pending` `on_load`
