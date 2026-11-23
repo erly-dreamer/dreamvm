@@ -12,6 +12,7 @@ default = ["beam"]
 native-processes = []
 beam = [
     "native-processes",
+    "dep:dreamvm",
     "dep:dreamvm-bif-asn1",
     "dep:dreamvm-bif-crypto",
     "dep:dreamvm-bif-erlang",
@@ -41,6 +42,7 @@ dreamvm-core-bif = { workspace = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
+dreamvm = { path = "../dreamvm", default-features = false, optional = true }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1", optional = true }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", optional = true }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }

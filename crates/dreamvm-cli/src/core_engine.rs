@@ -6,7 +6,16 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use dreamvm::{CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError};
+use dreamvm::{
+    CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError, PrevalidatedBootImage,
+};
+use std::sync::OnceLock;
+
+static ACTIVE_BOOT_SNAPSHOT: OnceLock<&'static PrevalidatedBootImage> = OnceLock::new();
+
+pub(crate) fn register_static_boot_snapshot(snapshot: &'static PrevalidatedBootImage) {
+    let _ = ACTIVE_BOOT_SNAPSHOT.set(snapshot);
+}
 use dreamvm_core_actor::{CoreSubsystemHooks, PidSlotDirectory};
 use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
 use dreamvm_core_heap::etf_wire::VmIdentity;
@@ -104,29 +113,53 @@ pub(crate) fn build_core_vm_configured(
         atom_limit: limits.atom,
         environment,
     };
-    let mut vm = CoreVm::with_config(cfg);
+    let mut vm = if let Some(&snapshot) = ACTIVE_BOOT_SNAPSHOT.get() {
+        CoreVm::from_snapshot_with_config(snapshot, cfg)
+            .map_err(|e| format!("failed to restore compiled boot snapshot: {e}"))?
+    } else {
+        CoreVm::with_config(cfg)
+    };
     // The CLI's VM is the only one in its process, so it owns the OS signals.
     vm.claim_os_signals(daemon_cmd::undelivered_os_signal)
         .map_err(|e| format!("failed to claim OS signals: {e}"))?;
     // `dreamvm:spawn_native/2,3`; `install_core_vm_subsystems` attaches its Rust host.
-    vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
-        .map_err(|e| format!("failed to load the dreamvm support module: {e}"))?;
+    if vm
+        .atoms()
+        .lookup("dreamvm")
+        .and_then(|a| vm.code_server().active_id_of(a))
+        .is_none()
+    {
+        vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
+            .map_err(|e| format!("failed to load the dreamvm support module: {e}"))?;
+    }
     // `dreamvm_native:get_state/1,2`.
-    vm.load_bytes(
-        dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
-        "dreamvm_native.beam",
-    )
-    .map_err(|e| format!("failed to load the dreamvm_native support module: {e}"))?;
-    vm.load_bytes(
-        dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
-        "dreamvm_debug.beam",
-    )
-    .map_err(|e| format!("failed to load the dreamvm_debug support module: {e}"))?;
-    vm.load_bytes(
-        dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM,
-        "dreamvm_sim.beam",
-    )
-    .map_err(|e| format!("failed to load the dreamvm_sim support module: {e}"))?;
+    for (mod_name, bytes, file_label) in [
+        (
+            "dreamvm_native",
+            dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
+            "dreamvm_native.beam",
+        ),
+        (
+            "dreamvm_debug",
+            dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
+            "dreamvm_debug.beam",
+        ),
+        (
+            "dreamvm_sim",
+            dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM,
+            "dreamvm_sim.beam",
+        ),
+    ] {
+        if vm
+            .atoms()
+            .lookup(mod_name)
+            .and_then(|a| vm.code_server().active_id_of(a))
+            .is_none()
+        {
+            vm.load_bytes(bytes, file_label)
+                .map_err(|e| format!("failed to load the {mod_name} support module: {e}"))?;
+        }
+    }
     vm.set_online_schedulers(online);
     vm.enable_real_time_clock();
     if crate::dev_cmd::is_dev_mode_active() {
@@ -399,15 +432,24 @@ fn run_cmd_on_core_vm_inner(
         RunTarget::File => vm.load_file(resolved),
         RunTarget::Module(target_mod) => {
             let mod_name = target_mod.as_str();
-            match code_path.resolve_module(target_mod) {
-                Ok(Some(res_mod)) => vm.load_bytes(&res_mod.bytes, mod_name),
-                Ok(None) => {
-                    eprintln!("error: bundled module {mod_name:?} disappeared during load");
-                    return ExitCode::from(EXIT_LOAD_ERROR);
-                }
-                Err(err) => {
-                    eprintln!("error: could not read bundled module {mod_name:?}: {err}");
-                    return ExitCode::from(EXIT_LOAD_ERROR);
+            if vm
+                .atoms()
+                .lookup(mod_name)
+                .and_then(|a| vm.code_server().active_id_of(a))
+                .is_some()
+            {
+                Ok(mod_name.to_owned())
+            } else {
+                match code_path.resolve_module(target_mod) {
+                    Ok(Some(res_mod)) => vm.load_bytes(&res_mod.bytes, mod_name),
+                    Ok(None) => {
+                        eprintln!("error: bundled module {mod_name:?} disappeared during load");
+                        return ExitCode::from(EXIT_LOAD_ERROR);
+                    }
+                    Err(err) => {
+                        eprintln!("error: could not read bundled module {mod_name:?}: {err}");
+                        return ExitCode::from(EXIT_LOAD_ERROR);
+                    }
                 }
             }
         }

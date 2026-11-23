@@ -84,10 +84,22 @@ mod rustler_compatibility;
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
 // its provenance before `run()`. See `build_cmd` + `docs/reference/rust-sdk/assembly.md`.
+pub use dreamvm::PrevalidatedBootImage;
 pub use dreamvm_core_code::{
     ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
 pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
+
+/// Internal runtime re-exports referenced by `dreamvm build --snapshot`-generated `boot_snapshot.rs`.
+#[doc(hidden)]
+pub mod __snapshot_rt {
+    pub use dreamvm::{
+        AlignedBytes, AlignedInsns, AlignedWords, PrevalidatedBootImage, StaticActorOldSpec,
+        StaticBootImageSpec, StaticModuleSpec,
+    };
+    pub use dreamvm_core_code::Insn;
+    pub use dreamvm_core_word::RawWord;
+}
 
 /// Stamp the build provenance for `dreamvm:build_info/0`.
 ///
@@ -1550,6 +1562,15 @@ pub fn run() -> ExitCode {
 /// Run an assembled executable with its explicit [`RuntimeBundle`].
 pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
     run_with_bundle_provider(RuntimeBundleProvider::Supplied(bundle))
+}
+
+/// Run an assembled executable with its [`RuntimeBundle`] and `.rodata` [`PrevalidatedBootImage`].
+pub fn run_with_snapshot(
+    bundle: RuntimeBundle,
+    snapshot: &'static PrevalidatedBootImage,
+) -> ExitCode {
+    core_engine::register_static_boot_snapshot(snapshot);
+    run_with_bundle(bundle)
 }
 
 /// Bind a profile to the runtime archives compiled into this executable.

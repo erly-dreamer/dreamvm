@@ -1,0 +1,211 @@
+//! Build-time `.rodata` heap snapshot capture for assembled DREAM bundles (`SNAP-1`).
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+
+use dreamvm::{CoreVm, CoreVmConfig, CoreVmError, PrevalidatedBootImage, SnapshotCaptureError};
+use dreamvm_core_code::{CodePath, RuntimeBundle, RuntimeProfile};
+use dreamvm_core_exec::BEAM_INTERP_STACK_SIZE;
+
+/// Failure modes when capturing a build-time [`PrevalidatedBootImage`] from a [`RuntimeBundle`].
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotBuildError {
+    /// Initializing or loading a bundled `.beam` module failed.
+    #[error("failed to warm runtime bundle for snapshot capture: {0}")]
+    Warmup(#[from] CoreVmError),
+    /// Pre-listen snapshot capture failed closed.
+    #[error("snapshot capture refused at before_listen barrier: {0}")]
+    Capture(#[from] SnapshotCaptureError),
+    /// Spawning the bounded build-time VM thread failed.
+    #[error("failed to spawn build-time snapshot worker thread: {0}")]
+    ThreadSpawn(std::io::Error),
+    /// Reading a bundled `.beam` entry from an application archive failed.
+    #[error("failed to read bundled application module {path}: {detail}")]
+    BundleRead {
+        /// Archive-relative `.beam` path.
+        path: String,
+        /// Diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Core OTP modules pre-lowered into `.rodata` when `RuntimeProfile::Otp` or `Elixir` is selected.
+const OTP_SNAPSHOT_CORE_MODULES: &[&str] = &[
+    "lists",
+    "maps",
+    "proplists",
+    "orddict",
+    "ordsets",
+    "sets",
+    "gb_trees",
+    "gb_sets",
+    "queue",
+    "unicode",
+    "unicode_util",
+    "string",
+    "io",
+    "io_lib",
+    "io_lib_format",
+    "gen",
+    "gen_server",
+    "gen_event",
+    "gen_statem",
+    "proc_lib",
+    "supervisor",
+    "sys",
+    "application",
+    "application_controller",
+    "application_master",
+    "code",
+    "code_server",
+    "error_logger",
+    "logger",
+    "file",
+    "filename",
+    "filelib",
+    "os",
+    "timer",
+];
+
+/// Pre-warms `bundle` on an isolated single-scheduler [`CoreVm`] up to the pre-I/O readiness
+/// barrier (`before_listen`) and returns a validated [`PrevalidatedBootImage`].
+///
+/// # Errors
+///
+/// Returns [`SnapshotBuildError`] if any bundled `.beam` fails validation, an `-on_load` hook
+/// opens external I/O or leaves an unserializable `ColdEntry::Resource` live, or compaction fails.
+pub fn capture_bundle_snapshot(
+    bundle: &RuntimeBundle,
+) -> Result<PrevalidatedBootImage, SnapshotBuildError> {
+    capture_bundle_snapshot_with_support(bundle, &[])
+}
+
+/// Pre-warms `bundle` plus `extra_support_modules` (`(label, beam_bytes)`) and returns a
+/// [`PrevalidatedBootImage`].
+///
+/// # Errors
+///
+/// Returns [`SnapshotBuildError`] if warmup or `capture_snapshot_before_listen` fails.
+pub fn capture_bundle_snapshot_with_support(
+    bundle: &RuntimeBundle,
+    extra_support_modules: &[(&str, &[u8])],
+) -> Result<PrevalidatedBootImage, SnapshotBuildError> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("dreamvm-build-snapshot".to_owned())
+            .stack_size(BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(scope, || capture_inner(bundle, extra_support_modules))
+            .map_err(SnapshotBuildError::ThreadSpawn)?;
+        match handle.join() {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
+/// Captures `bundle` and formats a self-contained `64 B`-aligned safe-Rust `.rodata` module
+/// (`pub static BOOT_SNAPSHOT: LazyLock<PrevalidatedBootImage>`).
+///
+/// # Errors
+///
+/// Returns [`SnapshotBuildError`] if warmup or snapshot capture fails.
+pub fn capture_bundle_snapshot_rodata(
+    bundle: &RuntimeBundle,
+    crate_prefix: &str,
+) -> Result<String, SnapshotBuildError> {
+    let image = capture_bundle_snapshot(bundle)?;
+    Ok(image.emit_rust_rodata_module(crate_prefix))
+}
+
+/// Captures `bundle` with `extra_support_modules` and formats the `.rodata` Rust module source.
+///
+/// # Errors
+///
+/// Returns [`SnapshotBuildError`] if warmup or snapshot capture fails.
+pub fn capture_bundle_snapshot_rodata_with_support(
+    bundle: &RuntimeBundle,
+    extra_support_modules: &[(&str, &[u8])],
+    crate_prefix: &str,
+) -> Result<String, SnapshotBuildError> {
+    let image = capture_bundle_snapshot_with_support(bundle, extra_support_modules)?;
+    Ok(image.emit_rust_rodata_module(crate_prefix))
+}
+
+fn capture_inner(
+    bundle: &RuntimeBundle,
+    extra_support_modules: &[(&str, &[u8])],
+) -> Result<PrevalidatedBootImage, SnapshotBuildError> {
+    let cfg = CoreVmConfig {
+        schedulers: 1,
+        multi_threaded: false,
+        max_turns: 1_000_000,
+        unicode_stdio: true,
+        seed: 0x5EED_5A91_2026_0001,
+        ..CoreVmConfig::default()
+    };
+    let mut vm = CoreVm::with_config(cfg);
+
+    let mut code_path = CodePath::new();
+    bundle.install(&mut code_path);
+    vm.configure_code_path(code_path.clone());
+
+    vm.preload_boot_support_modules()?;
+    for &(label, bytes) in extra_support_modules {
+        vm.load_bytes(bytes, label)?;
+    }
+
+    if matches!(
+        bundle.profile(),
+        RuntimeProfile::Otp | RuntimeProfile::Elixir
+    ) {
+        for &mod_name in OTP_SNAPSHOT_CORE_MODULES {
+            if let Ok(atom) = erly_symbols::Atom::from_utf8(mod_name.as_bytes())
+                && vm
+                    .atoms()
+                    .lookup(mod_name)
+                    .and_then(|id| vm.code_server().active_id_of(id))
+                    .is_none()
+                && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
+            {
+                vm.load_bytes(&resolved.bytes, &format!("{mod_name}.beam"))?;
+            }
+        }
+        if bundle.profile() == RuntimeProfile::Elixir
+            && let Ok(atom) = erly_symbols::Atom::from_utf8(b"elixir")
+            && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
+        {
+            vm.load_bytes(&resolved.bytes, "elixir.beam")?;
+        }
+    } else {
+        // Minimal standalone bundles have no OTP `init:boot`; pre-start the minimal kernel I/O
+        // stand-ins directly into `.rodata` so `dreamvm run` executes immediately in `< 200 µs`.
+        vm.ensure_kernel_io()?;
+    }
+
+    for app in bundle.applications().applications() {
+        let ebin = app.ebin_dir();
+        let Some(mut entries) = code_path.embedded_list_dir(&ebin) else {
+            continue;
+        };
+        entries.sort();
+        for entry in entries {
+            if !Path::new(&entry)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("beam"))
+            {
+                continue;
+            }
+            let full_path = ebin.join(&entry);
+            let bytes = code_path.embedded_read_file(&full_path).ok_or_else(|| {
+                SnapshotBuildError::BundleRead {
+                    path: full_path.display().to_string(),
+                    detail: "missing entry bytes in validated EmbeddedApplication".to_owned(),
+                }
+            })?;
+            vm.load_bytes(&bytes, &entry)?;
+        }
+    }
+
+    Ok(vm.capture_snapshot_before_listen()?)
+}

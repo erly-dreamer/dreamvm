@@ -57,7 +57,12 @@
 //! host.
 
 pub mod core_build;
+pub mod snapshot;
 pub use core_build::*;
+pub use snapshot::{
+    SnapshotBuildError, capture_bundle_snapshot, capture_bundle_snapshot_rodata,
+    capture_bundle_snapshot_rodata_with_support, capture_bundle_snapshot_with_support,
+};
 
 /// Compiles the Rust snippets in the application assembly reference.
 ///

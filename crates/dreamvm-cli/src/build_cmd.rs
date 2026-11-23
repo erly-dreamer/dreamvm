@@ -19,6 +19,7 @@ use dreamvm_build::pack_application;
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
 mod beam_project;
+mod snapshot;
 
 pub(super) fn maybe_run_internal_producer_supervisor() -> Option<ExitCode> {
     beam_project::maybe_run_internal_producer_supervisor()
@@ -155,6 +156,10 @@ fn default_beam_project() -> PathBuf {
 pub(crate) struct RuntimeSection {
     /// `minimal`, `otp`, or `elixir`.
     pub profile: ManifestRuntimeProfile,
+    /// Pre-warm the assembled bundle at build time and embed a `64 B`-aligned `.rodata`
+    /// `PrevalidatedBootImage` (`SNAP-1`).
+    #[serde(default)]
+    pub snapshot: bool,
 }
 
 /// Strict manifest spelling for [`dreamvm_core_code::RuntimeProfile`].
@@ -1327,6 +1332,9 @@ pub(crate) fn generate_main_rs(
     application_bundle_sha256: Option<&str>,
 ) -> String {
     let mut uses = String::new();
+    if manifest.runtime.snapshot {
+        uses.push_str("mod boot_snapshot;\n");
+    }
     for entry in &manifest.native.crates {
         // Link the crate purely for its inventory/`#[bif]` registrations.
         uses.push_str(&format!("use {} as _;\n", entry.rust_name()));
@@ -1364,8 +1372,13 @@ pub(crate) fn generate_main_rs(
         ManifestRuntimeProfile::Otp => "Otp",
         ManifestRuntimeProfile::Elixir => "Elixir",
     };
+    let entry_fn = if manifest.runtime.snapshot {
+        "dreamvm_cli::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)"
+    } else {
+        "dreamvm_cli::run_with_bundle(bundle)"
+    };
     let run_call = format!(
-        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    dreamvm_cli::run_with_bundle(bundle)"
+        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    {entry_fn}"
     );
     let application_bundle_sha256 = match application_bundle_sha256 {
         Some(digest) => format!("Some({digest:?}.to_string())"),
@@ -1470,6 +1483,10 @@ pub struct BuildArgs {
     /// unchanged.
     #[arg(long)]
     locked: bool,
+    /// Pre-warm the assembled bundle at build time and embed a 64-byte-aligned
+    /// `.rodata` heap and code snapshot (`boot_snapshot.rs`) for sub-200 us startup.
+    #[arg(long)]
+    snapshot: bool,
 }
 
 fn parse_target_triple(value: &str) -> Result<String, String> {
@@ -1535,6 +1552,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
         output: args.output.as_deref(),
         target: args.target.as_deref(),
         locked: args.locked,
+        snapshot: args.snapshot,
     };
     match generate_and_build(&manifest, &manifest_bytes, &args.manifest, options) {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
@@ -1551,6 +1569,7 @@ struct BuildOptions<'a> {
     output: Option<&'a Path>,
     target: Option<&'a str>,
     locked: bool,
+    snapshot: bool,
 }
 
 /// Emit the crate, resolve the lockfile, re-emit `main.rs` with the hashes, run
@@ -1609,6 +1628,7 @@ fn generate_and_build(
     };
 
     let mut effective_manifest = manifest.clone();
+    effective_manifest.runtime.snapshot |= options.snapshot;
     let produced = beam_project::produce(
         &manifest.beam_projects,
         &manifest_dir,
@@ -1700,6 +1720,20 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
+    if effective_manifest.runtime.snapshot {
+        if let Err(error) = snapshot::emit_boot_snapshot_module(
+            &effective_manifest,
+            crate_dir.path(),
+            crate::embedded_otp::embedded_otp_zip(),
+            crate::embedded_elixir::embedded_elixir_zip(),
+        ) {
+            eprintln!("dreamvm build: --snapshot capture failed: {error}");
+            return Err(EXIT_BUILD_FAILED);
+        }
+    } else if let Err(error) = snapshot::remove_stale_boot_snapshot_module(crate_dir.path()) {
+        eprintln!("dreamvm build: {error}");
+        return Err(EXIT_BUILD_FAILED);
+    }
     write_file(
         &crate_dir.path().join("build.rs"),
         generate_static_build_rs().as_bytes(),
@@ -4031,6 +4065,7 @@ mod tests {
         let manifest = BuildManifest {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
+                snapshot: false,
             },
             applications: vec![application],
             beam_projects: Vec::new(),
@@ -4069,6 +4104,7 @@ mod tests {
         let manifest = |version: &str| BuildManifest {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
+                snapshot: false,
             },
             applications: vec![ApplicationSection {
                 name: "probe".to_string(),
@@ -4118,6 +4154,7 @@ mod tests {
         let empty = BuildManifest {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
+                snapshot: false,
             },
             applications: Vec::new(),
             beam_projects: Vec::new(),
@@ -4155,6 +4192,7 @@ mod tests {
         let manifest = BuildManifest {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
+                snapshot: false,
             },
             applications: vec![ApplicationSection {
                 name: "probe".to_owned(),

@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use dreamvm_bif_file::core_file::{BoundedMemFs, CoreVfsPolicy};
-use dreamvm_bif_inet::core_inet::{CoreNetPolicy, IpCidr};
+pub use dreamvm_bif_file::core_file::BoundedMemFs;
+use dreamvm_bif_file::core_file::CoreVfsPolicy;
+pub use dreamvm_bif_inet::core_inet::IpCidr;
+use dreamvm_bif_inet::core_inet::CoreNetPolicy;
 use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
 use dreamvm_core_actor::{ActorStatus, ExecutionHome, SignalEnvelope};
 use dreamvm_core_exec::cluster::ClusterFuelStep;
@@ -276,15 +278,6 @@ impl CborVecAuditSink {
             out.push(rec);
         }
         Ok(out)
-    }
-
-    pub(crate) fn emit(&self, isolate_id: IsolateId, event: AuditEvent) {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        self.record(AuditRecord {
-            isolate_id: isolate_id.0,
-            seq,
-            event,
-        });
     }
 }
 

@@ -54,6 +54,17 @@ pub use child_commands::{
 pub use compile::{CompileError, CompileStage};
 pub use core_host::*;
 #[cfg(feature = "beam")]
+pub use dreamvm::{
+    AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CapabilityChannel, CborVecAuditSink,
+    ClockEntropyProvider, CodeLoadPolicy, CoreVm as SnapshotVm, ExhaustionPolicy, IpCidr,
+    IsolateBridge, IsolateBridgeError, IsolateConfig, IsolateEndpoint, IsolateExitReason,
+    IsolateFuelBudget, IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome,
+    IsolateSchedulerPool, PortCapability, PrevalidatedBootImage, SignedCodeVerifier,
+    SnapshotCaptureError, SnapshotDecodeError, SocketProvider, VfsProvider, VirtualDuplexPipe,
+    VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry, VmProfile,
+    attach_signed_beam_envelope, sign_beam_ed25519,
+};
+#[cfg(feature = "beam")]
 pub use dreamvm_core_code::{
     ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
     EmbeddedFileType, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
