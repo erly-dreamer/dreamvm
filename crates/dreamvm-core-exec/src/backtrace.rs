@@ -10,7 +10,10 @@
 
 use std::fmt::Write as _;
 
-use dreamvm_core_code::{CallFrame, CodeModule, CodeServer};
+use dreamvm_core_code::{
+    CallFrame, CodeModule, CodeServer, Eep54ExceptionDiagnostic,
+    eep54::{diagnose_call_type_mismatch, materialize_eep54_error_info_map},
+};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{AtomTable, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE};
 
@@ -20,6 +23,65 @@ pub struct StackView<'a> {
     pub pc: u32,
     pub call_frames: &'a [CallFrame],
     pub saved_words: &'a [RawWord],
+}
+
+/// Cold-path snapshot of an uncaught or diagnostic-formatted exception (`ColdActorState` / EEP-54).
+pub struct ColdExceptionView<'a> {
+    pub reason_atom: &'a str,
+    pub callee_mod_atom: u32,
+    pub callee_fun_atom: u32,
+    pub live_args: &'a [RawWord],
+    pub stack: &'a StackView<'a>,
+}
+
+/// Evaluates zero-hot-cost EEP-54 expected-vs-actual argument type diagnostics for `exc`,
+/// linking the failing callee signature (`CodeModule::type_table` or OTP BIF contract) with the
+/// immediate caller frame's source file, line number, and `-spec` / `@spec`.
+#[must_use]
+pub fn diagnose_cold_exception(
+    exc: &ColdExceptionView<'_>,
+    code_server: Option<&CodeServer>,
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+) -> Option<Eep54ExceptionDiagnostic> {
+    let caller_site = exc
+        .stack
+        .call_frames
+        .last()
+        .map(|f| (f.caller_mod_id, f.ret_pc.saturating_sub(1)));
+    diagnose_call_type_mismatch(
+        exc.reason_atom,
+        exc.callee_mod_atom,
+        exc.callee_fun_atom,
+        exc.live_args,
+        caller_site,
+        code_server,
+        heap,
+        atoms,
+    )
+}
+
+/// Renders the multi-line EEP-54 expected-vs-actual exception report on the cold error path.
+#[must_use]
+pub fn render_eep54_exception(
+    exc: &ColdExceptionView<'_>,
+    code_server: Option<&CodeServer>,
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+) -> Option<String> {
+    diagnose_cold_exception(exc, code_server, heap, atoms).map(|d| d.render())
+}
+
+/// Materializes an EEP-54 `error_info` `FlatMap` (`#{module => dreamvm_error_info, ...}`) on
+/// `heap` for cold exception stacktrace tuples.
+pub fn build_cold_eep54_error_info_map(
+    exc: &ColdExceptionView<'_>,
+    code_server: Option<&CodeServer>,
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+) -> Option<RawWord> {
+    let diag = diagnose_cold_exception(exc, code_server, heap, atoms)?;
+    materialize_eep54_error_info_map(&diag, heap, atoms)
 }
 
 /// Renders the dump that `process_display/2` writes to standard error.

@@ -175,6 +175,14 @@ erly-erl-term = { path = "../erly/crates/erly-erl-term" }
 erly-packet = { path = "../erly/crates/erly-packet" }
 erly-system-info = { path = "../erly/crates/erly-system-info" }
 erly-erldist-quic = { path = "../erly/crates/erly-erldist-quic" }
+erly-erl-ast = { path = "../erly/crates/erly-erl-ast" }
+erly-types = { path = "../erly/crates/erly-types" }
+erly-spec = { path = "../erly/crates/erly-spec" }
+erly-spec-lower = { path = "../erly/crates/erly-spec-lower" }
+erly-elixir-dbgi = { path = "../erly/crates/erly-elixir-dbgi" }
+erly-elixir-spec = { path = "../erly/crates/erly-elixir-spec" }
+erly-gleam-cache = { path = "../erly/crates/erly-gleam-cache" }
+erly-behaviours = { path = "../erly/crates/erly-behaviours" }
 
 # Build-time and runtime workspace deps. New entries land here as
 # crates require them; pinning is policy and the rationale belongs in

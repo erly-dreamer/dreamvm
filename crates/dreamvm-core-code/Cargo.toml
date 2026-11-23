@@ -20,6 +20,14 @@ erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-beam-format = { workspace = true }
 erly-beam-disasm = { workspace = true }
+erly-erl-ast = { workspace = true }
+erly-types = { workspace = true }
+erly-spec = { workspace = true }
+erly-spec-lower = { workspace = true }
+erly-elixir-dbgi = { workspace = true }
+erly-elixir-spec = { workspace = true }
+erly-gleam-cache = { workspace = true }
+erly-behaviours = { workspace = true }
 inventory = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }

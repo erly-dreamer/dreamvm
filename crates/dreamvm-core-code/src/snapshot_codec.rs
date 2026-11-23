@@ -828,7 +828,270 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
     w.len(m.func_jit_slots.len());
     w.u32(m.ic_count as u32);
     w.u32(m.x_regs_needed);
+    encode_type_table(&mut w, &m.type_table);
     w.buf
+}
+
+fn encode_param_summary(w: &mut Writer, p: &crate::type_table::ParamTypeSummary) {
+    w.u16(p.tags.0);
+    w.u8(p.source.0);
+    w.bool(p.exact_tuple_arity);
+    w.u16(p.min_tuple_arity);
+    w.u16(p.struct_shape_idx);
+    w.u32(p.adt_tag_atom);
+    w.u8(p.bounds.flags);
+    w.i64(p.bounds.low);
+    w.i64(p.bounds.high);
+}
+
+fn decode_param_summary(r: &mut Reader<'_>) -> Result<crate::type_table::ParamTypeSummary, String> {
+    Ok(crate::type_table::ParamTypeSummary {
+        tags: crate::type_table::TypeTagBits(r.u16()?),
+        source: crate::type_table::TypeSourceFlags(r.u8()?),
+        exact_tuple_arity: r.bool()?,
+        min_tuple_arity: r.u16()?,
+        struct_shape_idx: r.u16()?,
+        adt_tag_atom: r.u32()?,
+        bounds: crate::type_table::IntBounds {
+            flags: r.u8()?,
+            low: r.i64()?,
+            high: r.i64()?,
+        },
+    })
+}
+
+fn encode_type_table(w: &mut Writer, tt: &crate::type_table::ModuleTypeTable) {
+    w.bytes(&tt.module_name);
+
+    w.len(tt.functions.len());
+    for f in &tt.functions {
+        w.u32(f.fun_atom);
+        w.u8(f.arity);
+        w.bool(f.is_exported);
+        w.u8(f.source.0);
+        w.u32(f.param_offset);
+        encode_param_summary(w, &f.ret);
+        w.u64(f.sig_fingerprint);
+        w.u32(f.spec_text_idx);
+        w.u32(f.fun_name_idx);
+    }
+
+    w.len(tt.param_types.len());
+    for p in &tt.param_types {
+        encode_param_summary(w, p);
+    }
+
+    w.len(tt.spec_texts.len());
+    for st in &tt.spec_texts {
+        w.bytes(&st.full_spec);
+        w.bytes(&st.compact_sig);
+        w.len(st.arg_types.len());
+        for a in &st.arg_types {
+            w.bytes(a);
+        }
+        w.bytes(&st.ret_type);
+    }
+
+    w.len(tt.struct_shapes.len());
+    for ss in &tt.struct_shapes {
+        w.u32(ss.name_atom);
+        w.len(ss.sorted_key_atoms.len());
+        for &ka in &ss.sorted_key_atoms {
+            w.u32(ka);
+        }
+        w.u32(ss.root_lit_idx);
+    }
+
+    w.len(tt.adt_variants.len());
+    for av in &tt.adt_variants {
+        w.u32(av.type_name_atom);
+        w.u32(av.tag_atom);
+        w.u16(av.field_arity);
+        w.u32(av.field_offset);
+    }
+
+    w.len(tt.adt_field_types.len());
+    for af in &tt.adt_field_types {
+        encode_param_summary(w, af);
+    }
+
+    w.len(tt.typed_imports.len());
+    for ti in &tt.typed_imports {
+        w.u32(ti.mod_atom);
+        w.u32(ti.fun_atom);
+        w.u8(ti.arity);
+        w.u32(ti.caller_fun_atom);
+        w.u8(ti.caller_arity);
+        w.u64(ti.sig_fingerprint);
+        w.bytes(&ti.mod_name);
+        w.bytes(&ti.fun_name);
+        w.bytes(&ti.caller_fun_name);
+        w.bytes(&ti.expected_sig);
+    }
+
+    w.len(tt.declared_behaviours.len());
+    for (ba, bn) in &tt.declared_behaviours {
+        w.u32(*ba);
+        w.bytes(bn);
+    }
+
+    w.len(tt.callbacks.len());
+    for cb in &tt.callbacks {
+        w.u32(cb.fun_atom);
+        w.u8(cb.arity);
+        w.bool(cb.is_optional);
+        w.u16(cb.ret_tags.0);
+        w.u32(cb.fun_name_idx);
+    }
+
+    w.len(tt.strings.len());
+    for s in &tt.strings {
+        w.bytes(s);
+    }
+}
+
+fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleTypeTable, String> {
+    if r.remaining() == 0 {
+        return Ok(crate::type_table::ModuleTypeTable::empty());
+    }
+    let module_name = alloc_code_slice(r.bytes()?);
+
+    let fn_len = r.len_elems(36)?;
+    let mut functions = Vec::with_capacity(fn_len);
+    for _ in 0..fn_len {
+        functions.push(crate::type_table::FuncTypeSummary {
+            fun_atom: r.u32()?,
+            arity: r.u8()?,
+            is_exported: r.bool()?,
+            source: crate::type_table::TypeSourceFlags(r.u8()?),
+            param_offset: r.u32()?,
+            ret: decode_param_summary(r)?,
+            sig_fingerprint: r.u64()?,
+            spec_text_idx: r.u32()?,
+            fun_name_idx: r.u32()?,
+        });
+    }
+
+    let pt_len = r.len_elems(29)?;
+    let mut param_types = Vec::with_capacity(pt_len);
+    for _ in 0..pt_len {
+        param_types.push(decode_param_summary(r)?);
+    }
+
+    let st_len = r.len()?;
+    let mut spec_texts = Vec::with_capacity(st_len);
+    for _ in 0..st_len {
+        let full_spec = alloc_code_slice(r.bytes()?);
+        let compact_sig = alloc_code_slice(r.bytes()?);
+        let na = r.len()?;
+        let mut args = Vec::with_capacity(na);
+        for _ in 0..na {
+            args.push(alloc_code_slice(r.bytes()?));
+        }
+        let ret_type = alloc_code_slice(r.bytes()?);
+        spec_texts.push(crate::type_table::SpecTextEntry {
+            full_spec,
+            compact_sig,
+            arg_types: alloc_code_vec_with(args.len(), |i| alloc_code_slice(&args[i])),
+            ret_type,
+        });
+    }
+
+    let ss_len = r.len()?;
+    let mut struct_shapes = Vec::with_capacity(ss_len);
+    for _ in 0..ss_len {
+        let name_atom = r.u32()?;
+        let nk = r.len_elems(4)?;
+        let mut keys = Vec::with_capacity(nk);
+        for _ in 0..nk {
+            keys.push(r.u32()?);
+        }
+        let root_lit_idx = r.u32()?;
+        struct_shapes.push(crate::type_table::StructShapeHint {
+            name_atom,
+            sorted_key_atoms: alloc_code_slice(&keys),
+            root_lit_idx,
+        });
+    }
+
+    let av_len = r.len_elems(14)?;
+    let mut adt_variants = Vec::with_capacity(av_len);
+    for _ in 0..av_len {
+        adt_variants.push(crate::type_table::AdtVariantHint {
+            type_name_atom: r.u32()?,
+            tag_atom: r.u32()?,
+            field_arity: r.u16()?,
+            field_offset: r.u32()?,
+        });
+    }
+
+    let aft_len = r.len_elems(29)?;
+    let mut adt_field_types = Vec::with_capacity(aft_len);
+    for _ in 0..aft_len {
+        adt_field_types.push(decode_param_summary(r)?);
+    }
+
+    let ti_len = r.len()?;
+    let mut typed_imports = Vec::with_capacity(ti_len);
+    for _ in 0..ti_len {
+        typed_imports.push(crate::type_table::TypedImportContract {
+            mod_atom: r.u32()?,
+            fun_atom: r.u32()?,
+            arity: r.u8()?,
+            caller_fun_atom: r.u32()?,
+            caller_arity: r.u8()?,
+            sig_fingerprint: r.u64()?,
+            mod_name: alloc_code_slice(r.bytes()?),
+            fun_name: alloc_code_slice(r.bytes()?),
+            caller_fun_name: alloc_code_slice(r.bytes()?),
+            expected_sig: alloc_code_slice(r.bytes()?),
+        });
+    }
+
+    let db_len = r.len()?;
+    let mut declared_behaviours = Vec::with_capacity(db_len);
+    for _ in 0..db_len {
+        let ba = r.u32()?;
+        let bn = alloc_code_slice(r.bytes()?);
+        declared_behaviours.push((ba, bn));
+    }
+
+    let cb_len = r.len_elems(12)?;
+    let mut callbacks = Vec::with_capacity(cb_len);
+    for _ in 0..cb_len {
+        callbacks.push(crate::type_table::CallbackEntry {
+            fun_atom: r.u32()?,
+            arity: r.u8()?,
+            is_optional: r.bool()?,
+            ret_tags: crate::type_table::TypeTagBits(r.u16()?),
+            fun_name_idx: r.u32()?,
+        });
+    }
+
+    let str_len = r.len()?;
+    let mut strings = Vec::with_capacity(str_len);
+    for _ in 0..str_len {
+        strings.push(alloc_code_slice(r.bytes()?));
+    }
+
+    Ok(crate::type_table::ModuleTypeTable {
+        module_name,
+        functions: alloc_code_slice(&functions),
+        param_types: alloc_code_slice(&param_types),
+        spec_texts: alloc_code_vec_with(spec_texts.len(), |i| spec_texts[i].clone()),
+        struct_shapes: alloc_code_vec_with(struct_shapes.len(), |i| struct_shapes[i].clone()),
+        adt_variants: alloc_code_slice(&adt_variants),
+        adt_field_types: alloc_code_slice(&adt_field_types),
+        typed_imports: alloc_code_vec_with(typed_imports.len(), |i| typed_imports[i].clone()),
+        declared_behaviours: alloc_code_vec_with(declared_behaviours.len(), |i| {
+            (
+                declared_behaviours[i].0,
+                alloc_code_slice(&declared_behaviours[i].1),
+            )
+        }),
+        callbacks: alloc_code_slice(&callbacks),
+        strings: alloc_code_vec_with(strings.len(), |i| alloc_code_slice(&strings[i])),
+    })
 }
 
 /// Decodes a pre-lowered [`CodeModule`] from `meta_bytes` + `insns` + `literal_snapshot`.
@@ -1477,6 +1740,7 @@ pub fn decode_module_meta(
     let fjs_len = raw_fjs_len.max(1);
     let ic_count = r.u32()? as usize;
     let x_regs_needed = r.u32()?;
+    let type_table = decode_type_table(&mut r)?;
 
     Ok(CodeModule {
         name_atom,
@@ -1529,6 +1793,7 @@ pub fn decode_module_meta(
         disasm_functions: alloc_code_slice(&disasm_functions),
         line_files: line_files.into_boxed_slice(),
         line_spans: alloc_code_slice(&line_spans),
+        type_table,
         func_jit_slots: alloc_code_vec_with(fjs_len, |_| FuncJitSlot::new()),
         func_fast_rx_ptrs: alloc_code_vec_with(fjs_len, |_| AtomicU64::new(0)),
         func_jit_keepalives: alloc_code_vec_with(fjs_len, |_| std::sync::OnceLock::new()),

@@ -1,0 +1,4083 @@
+#![forbid(unsafe_code)]
+
+//! Compact, `OriginAlloc<Code>`-accounted 4-language [`ModuleTypeTable`] distilled at load/build
+//! time from:
+//! 1. OTP 29 `.beam` `"Type"` chunks (`beam_ssa_type` parameter/register bounds),
+//! 2. Erlang `Dbgi` `abstract_code` (`erly-erl-ast` + `erly-spec` + `erly-spec-lower` + `erly-types`
+//!    + `erly-behaviours`),
+//! 3. Elixir `1.20.5+` `:elixir_v1` `Dbgi` (`erly-elixir-dbgi` + `erly-elixir-spec` `@spec`,
+//!    `%Struct{}` closed `ALL_ATOM_KEYS` shapes, and `@behaviour` / `@callback`),
+//! 4. Gleam `1.19.2+` `.cache` `ModuleInterface` (`erly-gleam-cache` custom-type ADT variant
+//!    arities, `Int`/`Float` function signatures, and cross-module value references) plus optional
+//!    ancillary `.beam` `"DrmT"` (`DreamType`) IFF chunks (`type-directed-jit-and-languages.md` §3.4).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use dreamvm_core_heap::{Code, OriginAlloc};
+use dreamvm_core_word::{AtomTable, SMALL_MAX, SMALL_MIN};
+use erly_beam_disasm::{
+    BeamType, BeamTypeBound, BeamTypeKind, Function as DisasmFunction, Operand,
+};
+use erly_beam_format::{BeamError, DebugInfo, Export};
+use erly_behaviours::{CallbackDecl, CallbackSurface, FunRef as AstFunRef, validate};
+use erly_erl_ast::{Anno, Form, Module as AstModule};
+use erly_etf::Term;
+use erly_gleam_cache::types::{
+    ModuleInterface, Type as GleamType, TypeVar as GleamTypeVar, ValueConstructorVariant,
+};
+use erly_spec::SpecDb;
+use erly_spec_lower::{LoweredClause, LoweredSpec, lower_spec_db};
+use erly_symbols::{Atom, ModuleRef};
+use erly_types::{AtomKind, IntBound, ParamId, Type as ErlyType, TypeCtx, TypeKind};
+use sha2::{Digest, Sha256};
+
+use crate::{CodeBytes, alloc_code_slice, alloc_code_vec_with};
+
+/// Sentinel when a [`ParamTypeSummary`] does not name a closed `FlatMap` struct shape.
+pub const NO_STRUCT_SHAPE: u16 = u16::MAX;
+/// Sentinel when a [`ParamTypeSummary`] does not carry a singleton ADT tag atom.
+pub const NO_ADT_TAG: u32 = u32::MAX;
+/// Sentinel when a [`FuncTypeSummary`] has no formatted spec string entry.
+pub const NO_SPEC_TEXT: u32 = u32::MAX;
+/// Sentinel when a string index is absent.
+pub const NO_STRING_IDX: u32 = u32::MAX;
+/// Sentinel when a `StructShapeHint` has no materialized `root_literals` tuple index.
+pub const NO_ROOT_LIT_IDX: u32 = u32::MAX;
+/// Fingerprint value for dynamically typed functions with no static signature.
+pub const UNTYPED_SIG_FINGERPRINT: u64 = 0;
+
+/// 4-byte IFF chunk tag for ancillary `DreamType` hints (`type-directed-jit-and-languages.md` §3.4).
+pub const DRMT_CHUNK_ID: &[u8; 4] = b"DrmT";
+
+/// Compact `Copy` bitmask of runtime `RawWord` tag/shape families a value may inhabit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+#[repr(transparent)]
+pub struct TypeTagBits(pub u16);
+
+impl TypeTagBits {
+    pub const NONE: Self = Self(0);
+    pub const SMALL_I61: Self = Self(1 << 0);
+    pub const BIG_INT: Self = Self(1 << 1);
+    pub const FINITE_FLOAT: Self = Self(1 << 2);
+    pub const ATOM: Self = Self(1 << 3);
+    pub const BOOLEAN: Self = Self(1 << 4);
+    pub const NIL: Self = Self(1 << 5);
+    pub const CONS: Self = Self(1 << 6);
+    pub const EMPTY_TUPLE: Self = Self(1 << 7);
+    pub const TUPLE: Self = Self(1 << 8);
+    pub const FLAT_MAP: Self = Self(1 << 9);
+    pub const MAP: Self = Self(1 << 10);
+    pub const BINARY: Self = Self(1 << 11);
+    pub const BITSTRING: Self = Self(1 << 12);
+    pub const PID: Self = Self(1 << 13);
+    pub const PORT_OR_REF: Self = Self(1 << 14);
+    pub const FUN: Self = Self(1 << 15);
+
+    pub const INTEGER: Self = Self(Self::SMALL_I61.0 | Self::BIG_INT.0);
+    pub const NUMBER: Self = Self(Self::INTEGER.0 | Self::FINITE_FLOAT.0);
+    pub const LIST: Self = Self(Self::NIL.0 | Self::CONS.0);
+    pub const ANY_TUPLE: Self = Self(Self::EMPTY_TUPLE.0 | Self::TUPLE.0);
+    pub const ANY_MAP: Self = Self(Self::FLAT_MAP.0 | Self::MAP.0);
+    pub const ANY_BITSTRING: Self = Self(Self::BINARY.0 | Self::BITSTRING.0);
+    pub const ANY: Self = Self(0xFFFF);
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_known(self) -> bool {
+        self.0 != 0 && self.0 != Self::ANY.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_any(self) -> bool {
+        self.0 == Self::ANY.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_exact_float(self) -> bool {
+        self.0 == Self::FINITE_FLOAT.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_exact_small_i61(self) -> bool {
+        self.0 == Self::SMALL_I61.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_integer(self) -> bool {
+        self.0 != 0 && (self.0 & !Self::INTEGER.0) == 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_number(self) -> bool {
+        self.0 != 0 && (self.0 & !Self::NUMBER.0) == 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_binary(self) -> bool {
+        self.0 == Self::BINARY.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_bitstring(self) -> bool {
+        self.0 != 0 && (self.0 & !Self::ANY_BITSTRING.0) == 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_flat_map(self) -> bool {
+        self.0 == Self::FLAT_MAP.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_map(self) -> bool {
+        self.0 != 0 && (self.0 & !Self::ANY_MAP.0) == 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_nonempty_tuple(self) -> bool {
+        self.0 == Self::TUPLE.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_any_tuple(self) -> bool {
+        self.0 != 0 && (self.0 & !Self::ANY_TUPLE.0) == 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_cons(self) -> bool {
+        self.0 == Self::CONS.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_list(self) -> bool {
+        self.0 != 0 && (self.0 & !Self::LIST.0) == 0
+    }
+
+    /// Expands sub-tags (`BOOLEAN -> ATOM`, `FLAT_MAP -> MAP`, `BINARY -> BITSTRING`) before
+    /// testing set disjointness so subtypes never register as disjoint.
+    #[inline]
+    #[must_use]
+    pub const fn semantic_disjoint(self, other: Self) -> bool {
+        const fn expand(b: u16) -> u16 {
+            let mut out = b;
+            if (out & TypeTagBits::ATOM.0) != 0 {
+                out |= TypeTagBits::BOOLEAN.0;
+            }
+            if (out & TypeTagBits::MAP.0) != 0 {
+                out |= TypeTagBits::FLAT_MAP.0;
+            }
+            if (out & TypeTagBits::BITSTRING.0) != 0 {
+                out |= TypeTagBits::BINARY.0;
+            }
+            out
+        }
+        if self.0 == 0 || other.0 == 0 || self.is_any() || other.is_any() {
+            return false;
+        }
+        (expand(self.0) & expand(other.0)) == 0
+    }
+}
+
+impl core::ops::BitOr for TypeTagBits {
+    type Output = Self;
+
+    #[inline(always)]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for TypeTagBits {
+    #[inline(always)]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::ops::BitAnd for TypeTagBits {
+    type Output = Self;
+
+    #[inline(always)]
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Provenance flags recording which compiler or specification channel supplied a type summary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+#[repr(transparent)]
+pub struct TypeSourceFlags(pub u8);
+
+impl TypeSourceFlags {
+    pub const NONE: Self = Self(0);
+    /// OTP 29 `.beam` `"Type"` chunk (`beam_ssa_type` compiler-verified).
+    pub const OTP_TYPE_CHUNK: Self = Self(1 << 0);
+    /// Erlang `Dbgi` `-spec` / `-type` (`erly-spec-lower`).
+    pub const ERLANG_SPEC: Self = Self(1 << 1);
+    /// Elixir `:elixir_v1` `Dbgi` `@spec` (`erly-elixir-spec`).
+    pub const ELIXIR_SPEC: Self = Self(1 << 2);
+    /// Elixir `defstruct` closed `ALL_ATOM_KEYS` `FlatMap` proof.
+    pub const ELIXIR_STRUCT: Self = Self(1 << 3);
+    /// Gleam `1.19.2+` `.cache` `ModuleInterface` (`erly-gleam-cache`).
+    pub const GLEAM_CACHE: Self = Self(1 << 4);
+    /// Ancillary `.beam` `"DrmT"` (`DreamType`) IFF chunk (untrusted hint in open-world mode).
+    pub const DRMT_CHUNK: Self = Self(1 << 5);
+    /// Build-time verified (`dreamvm check --specs` / `-dreamvm_spec_verified(true)`).
+    pub const SPEC_VERIFIED: Self = Self(1 << 6);
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Whether open-world JIT lowering MUST guard this fact with a runtime pre-header check.
+    /// In open-world mode, ONLY `OTP_TYPE_CHUNK` (without unverified overrides) was proven over
+    /// all dynamic callers by `beam_ssa_type`; user `-spec`, `@spec`, Gleam `.cache` (which can be
+    /// called dynamically from untyped Erlang), and `DrmT` are ALWAYS guarded at entry!
+    #[inline(always)]
+    #[must_use]
+    pub const fn requires_open_world_guard(self) -> bool {
+        self.0 != Self::OTP_TYPE_CHUNK.0
+    }
+}
+
+impl core::ops::BitOr for TypeSourceFlags {
+    type Output = Self;
+
+    #[inline(always)]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for TypeSourceFlags {
+    #[inline(always)]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Optional closed/half-open signed 64-bit integer interval bounds (`[low, high]`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub struct IntBounds {
+    pub flags: u8,
+    pub low: i64,
+    pub high: i64,
+}
+
+impl IntBounds {
+    pub const HAS_LOW: u8 = 1 << 0;
+    pub const HAS_HIGH: u8 = 1 << 1;
+
+    pub const UNBOUNDED: Self = Self {
+        flags: 0,
+        low: 0,
+        high: 0,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn bounded(low: i64, high: i64) -> Self {
+        Self {
+            flags: Self::HAS_LOW | Self::HAS_HIGH,
+            low,
+            high,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn at_least(low: i64) -> Self {
+        Self {
+            flags: Self::HAS_LOW,
+            low,
+            high: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn at_most(high: i64) -> Self {
+        Self {
+            flags: Self::HAS_HIGH,
+            low: 0,
+            high,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn lower(self) -> Option<i64> {
+        if (self.flags & Self::HAS_LOW) != 0 {
+            Some(self.low)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn upper(self) -> Option<i64> {
+        if (self.flags & Self::HAS_HIGH) != 0 {
+            Some(self.high)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn fits_i61(self) -> bool {
+        (self.flags & (Self::HAS_LOW | Self::HAS_HIGH)) == (Self::HAS_LOW | Self::HAS_HIGH)
+            && self.low >= SMALL_MIN
+            && self.high <= SMALL_MAX
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn contains_i64(self, v: i64) -> bool {
+        if (self.flags & Self::HAS_LOW) != 0 && v < self.low {
+            return false;
+        }
+        if (self.flags & Self::HAS_HIGH) != 0 && v > self.high {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let (has_lo, lo) = match (self.lower(), other.lower()) {
+            (Some(a), Some(b)) => (true, a.min(b)),
+            _ => (false, 0),
+        };
+        let (has_hi, hi) = match (self.upper(), other.upper()) {
+            (Some(a), Some(b)) => (true, a.max(b)),
+            _ => (false, 0),
+        };
+        let mut flags = 0u8;
+        if has_lo {
+            flags |= Self::HAS_LOW;
+        }
+        if has_hi {
+            flags |= Self::HAS_HIGH;
+        }
+        Self {
+            flags,
+            low: lo,
+            high: hi,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Self {
+        let (has_lo, lo) = match (self.lower(), other.lower()) {
+            (Some(a), Some(b)) => (true, a.max(b)),
+            (Some(a), None) => (true, a),
+            (None, Some(b)) => (true, b),
+            (None, None) => (false, 0),
+        };
+        let (has_hi, hi) = match (self.upper(), other.upper()) {
+            (Some(a), Some(b)) => (true, a.min(b)),
+            (Some(a), None) => (true, a),
+            (None, Some(b)) => (true, b),
+            (None, None) => (false, 0),
+        };
+        let mut flags = 0u8;
+        if has_lo {
+            flags |= Self::HAS_LOW;
+        }
+        if has_hi {
+            flags |= Self::HAS_HIGH;
+        }
+        Self {
+            flags,
+            low: lo,
+            high: hi,
+        }
+    }
+}
+
+/// Compact `Copy` type summary for a single function parameter, return slot, or ADT field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParamTypeSummary {
+    pub tags: TypeTagBits,
+    pub source: TypeSourceFlags,
+    pub exact_tuple_arity: bool,
+    pub min_tuple_arity: u16,
+    pub struct_shape_idx: u16,
+    pub adt_tag_atom: u32,
+    pub bounds: IntBounds,
+}
+
+impl Default for ParamTypeSummary {
+    fn default() -> Self {
+        Self::any()
+    }
+}
+
+impl ParamTypeSummary {
+    #[inline]
+    #[must_use]
+    pub const fn any() -> Self {
+        Self {
+            tags: TypeTagBits::ANY,
+            source: TypeSourceFlags::NONE,
+            exact_tuple_arity: false,
+            min_tuple_arity: 0,
+            struct_shape_idx: NO_STRUCT_SHAPE,
+            adt_tag_atom: NO_ADT_TAG,
+            bounds: IntBounds::UNBOUNDED,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_tags(tags: TypeTagBits) -> Self {
+        Self {
+            tags,
+            source: TypeSourceFlags::NONE,
+            exact_tuple_arity: false,
+            min_tuple_arity: 0,
+            struct_shape_idx: NO_STRUCT_SHAPE,
+            adt_tag_atom: NO_ADT_TAG,
+            bounds: IntBounds::UNBOUNDED,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_bounds(tags: TypeTagBits, bounds: IntBounds) -> Self {
+        Self {
+            tags: if bounds.fits_i61() && tags.0 == TypeTagBits::INTEGER.0 {
+                TypeTagBits::SMALL_I61
+            } else {
+                tags
+            },
+            source: TypeSourceFlags::NONE,
+            exact_tuple_arity: false,
+            min_tuple_arity: 0,
+            struct_shape_idx: NO_STRUCT_SHAPE,
+            adt_tag_atom: NO_ADT_TAG,
+            bounds,
+        }
+    }
+
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        if self.tags == TypeTagBits::NONE {
+            return other;
+        }
+        if other.tags == TypeTagBits::NONE {
+            return self;
+        }
+        let tags = self.tags | other.tags;
+        let bounds = if self.tags.is_integer() && other.tags.is_integer() {
+            self.bounds.union(other.bounds)
+        } else if self.tags.is_integer()
+            && !other.tags.contains(TypeTagBits::BIG_INT)
+            && !other.tags.contains(TypeTagBits::SMALL_I61)
+        {
+            self.bounds
+        } else if other.tags.is_integer()
+            && !self.tags.contains(TypeTagBits::BIG_INT)
+            && !self.tags.contains(TypeTagBits::SMALL_I61)
+        {
+            other.bounds
+        } else {
+            IntBounds::UNBOUNDED
+        };
+        let (min_tuple_arity, exact_tuple_arity) =
+            if self.tags.is_any_tuple() && other.tags.is_any_tuple() {
+                let s_min = if self.tags == TypeTagBits::EMPTY_TUPLE {
+                    0
+                } else {
+                    self.min_tuple_arity
+                };
+                let o_min = if other.tags == TypeTagBits::EMPTY_TUPLE {
+                    0
+                } else {
+                    other.min_tuple_arity
+                };
+                let s_ex = self.tags == TypeTagBits::EMPTY_TUPLE || self.exact_tuple_arity;
+                let o_ex = other.tags == TypeTagBits::EMPTY_TUPLE || other.exact_tuple_arity;
+                (s_min.min(o_min), s_ex && o_ex && s_min == o_min)
+            } else {
+                (0, false)
+            };
+        let struct_shape_idx = if self.struct_shape_idx != NO_STRUCT_SHAPE
+            && self.struct_shape_idx == other.struct_shape_idx
+        {
+            self.struct_shape_idx
+        } else {
+            NO_STRUCT_SHAPE
+        };
+        let adt_tag_atom =
+            if self.adt_tag_atom != NO_ADT_TAG && self.adt_tag_atom == other.adt_tag_atom {
+                self.adt_tag_atom
+            } else {
+                NO_ADT_TAG
+            };
+        let mut final_tags = tags;
+        if final_tags == TypeTagBits::INTEGER && bounds.fits_i61() {
+            final_tags = TypeTagBits::SMALL_I61;
+        }
+        Self {
+            tags: final_tags,
+            source: self.source | other.source,
+            exact_tuple_arity,
+            min_tuple_arity,
+            struct_shape_idx,
+            adt_tag_atom,
+            bounds,
+        }
+    }
+
+    /// Refines `self` (e.g. OTP `"Type"` chunk summary) with a richer spec/Gleam/`DrmT` summary.
+    #[must_use]
+    pub fn refine_with(self, spec: Self) -> Self {
+        if !spec.tags.is_known() {
+            return self;
+        }
+        if !self.tags.is_known() {
+            return spec;
+        }
+        let intersected = self.tags & spec.tags;
+        let mut tags = if intersected != TypeTagBits::NONE {
+            intersected
+        } else if self.tags == TypeTagBits::INTEGER && spec.tags == TypeTagBits::SMALL_I61 {
+            TypeTagBits::SMALL_I61
+        } else if self.tags == TypeTagBits::MAP && spec.tags == TypeTagBits::FLAT_MAP {
+            TypeTagBits::FLAT_MAP
+        } else if self.tags == TypeTagBits::BITSTRING && spec.tags == TypeTagBits::BINARY {
+            TypeTagBits::BINARY
+        } else if self.tags == TypeTagBits::ATOM && spec.tags == TypeTagBits::BOOLEAN {
+            TypeTagBits::BOOLEAN
+        } else {
+            spec.tags
+        };
+        let bounds = self.bounds.intersect(spec.bounds);
+        if tags == TypeTagBits::INTEGER && bounds.fits_i61() {
+            tags = TypeTagBits::SMALL_I61;
+        }
+        let exact_tuple_arity = self.exact_tuple_arity || spec.exact_tuple_arity;
+        let min_tuple_arity = self.min_tuple_arity.max(spec.min_tuple_arity);
+        let struct_shape_idx = if spec.struct_shape_idx != NO_STRUCT_SHAPE {
+            spec.struct_shape_idx
+        } else {
+            self.struct_shape_idx
+        };
+        let adt_tag_atom = if spec.adt_tag_atom != NO_ADT_TAG {
+            spec.adt_tag_atom
+        } else {
+            self.adt_tag_atom
+        };
+        Self {
+            tags,
+            source: self.source | spec.source,
+            exact_tuple_arity,
+            min_tuple_arity,
+            struct_shape_idx,
+            adt_tag_atom,
+            bounds,
+        }
+    }
+
+    /// Fallback human-readable expected type name when raw spec text is unavailable.
+    #[must_use]
+    pub fn expected_type_label(&self) -> String {
+        if self.tags.is_exact_float() {
+            return "float()".to_owned();
+        }
+        if self.tags.is_integer() {
+            return match (self.bounds.lower(), self.bounds.upper()) {
+                (Some(lo), Some(hi)) => format!("{lo}..{hi}"),
+                (Some(1), None) => "pos_integer()".to_owned(),
+                (Some(0), None) => "non_neg_integer()".to_owned(),
+                (Some(lo), None) => format!("{lo}.."),
+                (None, Some(hi)) => format!("..{hi}"),
+                (None, None) => "integer()".to_owned(),
+            };
+        }
+        if self.tags.is_number() {
+            return "number()".to_owned();
+        }
+        if self.tags == TypeTagBits::BOOLEAN {
+            return "boolean()".to_owned();
+        }
+        if self.tags == TypeTagBits::ATOM || self.tags == (TypeTagBits::ATOM | TypeTagBits::BOOLEAN)
+        {
+            return "atom()".to_owned();
+        }
+        if self.tags.is_binary() {
+            return "binary()".to_owned();
+        }
+        if self.tags.is_bitstring() {
+            return "bitstring()".to_owned();
+        }
+        if self.tags.is_cons() {
+            return "nonempty_list()".to_owned();
+        }
+        if self.tags.is_list() {
+            return "list()".to_owned();
+        }
+        if self.tags.is_map() {
+            return "map()".to_owned();
+        }
+        if self.tags == TypeTagBits::EMPTY_TUPLE {
+            return "{}".to_owned();
+        }
+        if self.tags.is_any_tuple() {
+            return "tuple()".to_owned();
+        }
+        if self.tags == TypeTagBits::PID {
+            return "pid()".to_owned();
+        }
+        if self.tags == TypeTagBits::FUN {
+            return "fun()".to_owned();
+        }
+        "term()".to_owned()
+    }
+}
+
+/// Per-function type summary stored in [`ModuleTypeTable::functions`] (sorted by `(fun_atom, arity)`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FuncTypeSummary {
+    pub fun_atom: u32,
+    pub arity: u8,
+    pub is_exported: bool,
+    pub source: TypeSourceFlags,
+    pub param_offset: u32,
+    pub ret: ParamTypeSummary,
+    pub sig_fingerprint: u64,
+    pub spec_text_idx: u32,
+    pub fun_name_idx: u32,
+}
+
+/// Cold-path formatted signature strings for EEP-54 diagnostics and reload mismatch reporting.
+#[derive(Debug)]
+pub struct SpecTextEntry {
+    pub full_spec: CodeBytes,
+    pub compact_sig: CodeBytes,
+    pub arg_types: Box<[CodeBytes], OriginAlloc<Code>>,
+    pub ret_type: CodeBytes,
+}
+
+impl Clone for SpecTextEntry {
+    fn clone(&self) -> Self {
+        let arg_types = alloc_code_vec_with(self.arg_types.len(), |i| {
+            alloc_code_slice(&self.arg_types[i])
+        });
+        Self {
+            full_spec: alloc_code_slice(&self.full_spec),
+            compact_sig: alloc_code_slice(&self.compact_sig),
+            arg_types,
+            ret_type: alloc_code_slice(&self.ret_type),
+        }
+    }
+}
+
+/// Closed `ALL_ATOM_KEYS` `FlatMap` shape (`Elixir` `defstruct`, `@spec %Struct{}`, or `DrmT`).
+#[derive(Debug)]
+pub struct StructShapeHint {
+    pub name_atom: u32,
+    pub sorted_key_atoms: Box<[u32], OriginAlloc<Code>>,
+    pub root_lit_idx: u32,
+}
+
+impl Clone for StructShapeHint {
+    fn clone(&self) -> Self {
+        Self {
+            name_atom: self.name_atom,
+            sorted_key_atoms: alloc_code_slice(&self.sorted_key_atoms),
+            root_lit_idx: self.root_lit_idx,
+        }
+    }
+}
+
+/// Gleam `1.19.2+` custom-type constructor or `DrmT` sum-type variant arity & field summary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AdtVariantHint {
+    pub type_name_atom: u32,
+    pub tag_atom: u32,
+    pub field_arity: u16,
+    pub field_offset: u32,
+}
+
+/// Explicit cross-module typed import contract carried by a caller module (`DrmT`, remote `-spec`,
+/// `-dreamvm_import_spec`, or Gleam `.cache` dependency resolution).
+#[derive(Debug)]
+pub struct TypedImportContract {
+    pub mod_atom: u32,
+    pub fun_atom: u32,
+    pub arity: u8,
+    pub caller_fun_atom: u32,
+    pub caller_arity: u8,
+    pub sig_fingerprint: u64,
+    pub mod_name: CodeBytes,
+    pub fun_name: CodeBytes,
+    pub caller_fun_name: CodeBytes,
+    pub expected_sig: CodeBytes,
+}
+
+impl Clone for TypedImportContract {
+    fn clone(&self) -> Self {
+        Self {
+            mod_atom: self.mod_atom,
+            fun_atom: self.fun_atom,
+            arity: self.arity,
+            caller_fun_atom: self.caller_fun_atom,
+            caller_arity: self.caller_arity,
+            sig_fingerprint: self.sig_fingerprint,
+            mod_name: alloc_code_slice(&self.mod_name),
+            fun_name: alloc_code_slice(&self.fun_name),
+            caller_fun_name: alloc_code_slice(&self.caller_fun_name),
+            expected_sig: alloc_code_slice(&self.expected_sig),
+        }
+    }
+}
+
+/// Load-time bound reverse-import contract recorded in [`crate::CodeServer`] when a live caller
+/// links against a typed export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundReverseImport {
+    pub caller_mod_atom: u32,
+    pub caller_mfa: String,
+    pub callee_mfa: String,
+    pub sig_fingerprint: u64,
+    pub expected_sig: String,
+    pub explicit_contract: bool,
+}
+
+/// Typed error / telemetry record emitted when a hot reload changes an exported signature that an
+/// active caller module statically depends on (`type-directed-jit-and-languages.md` §3.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncompatibleSignatureError {
+    pub caller_mfa: String,
+    pub callee_mfa: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+impl core::fmt::Display for IncompatibleSignatureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "incompatible hot-reload signature on {}: caller {} expected `{}`, got `{}`",
+            self.callee_mfa, self.caller_mfa, self.expected, self.actual
+        )
+    }
+}
+
+/// Compact `-callback` / `@callback` entry stored on a behaviour module's [`ModuleTypeTable`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CallbackEntry {
+    pub fun_atom: u32,
+    pub arity: u8,
+    pub is_optional: bool,
+    pub ret_tags: TypeTagBits,
+    pub fun_name_idx: u32,
+}
+
+/// Structured load-time `-behaviour` / `@behaviour` callback verification warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviourCheckWarning {
+    pub module: String,
+    pub behaviour: String,
+    pub missing_required: Vec<(String, u32)>,
+    pub incompatible_returns: Vec<(String, u8, String, String)>,
+}
+
+/// Immutable per-module type, struct, ADT, behaviour, and signature fingerprint side-table.
+#[derive(Debug)]
+pub struct ModuleTypeTable {
+    pub module_name: CodeBytes,
+    pub functions: Box<[FuncTypeSummary], OriginAlloc<Code>>,
+    pub param_types: Box<[ParamTypeSummary], OriginAlloc<Code>>,
+    pub spec_texts: Box<[SpecTextEntry], OriginAlloc<Code>>,
+    pub struct_shapes: Box<[StructShapeHint], OriginAlloc<Code>>,
+    pub adt_variants: Box<[AdtVariantHint], OriginAlloc<Code>>,
+    pub adt_field_types: Box<[ParamTypeSummary], OriginAlloc<Code>>,
+    pub typed_imports: Box<[TypedImportContract], OriginAlloc<Code>>,
+    pub declared_behaviours: Box<[(u32, CodeBytes)], OriginAlloc<Code>>,
+    pub callbacks: Box<[CallbackEntry], OriginAlloc<Code>>,
+    pub strings: Box<[CodeBytes], OriginAlloc<Code>>,
+}
+
+impl Clone for ModuleTypeTable {
+    fn clone(&self) -> Self {
+        Self {
+            module_name: alloc_code_slice(&self.module_name),
+            functions: alloc_code_slice(&self.functions),
+            param_types: alloc_code_slice(&self.param_types),
+            spec_texts: alloc_code_vec_with(self.spec_texts.len(), |i| self.spec_texts[i].clone()),
+            struct_shapes: alloc_code_vec_with(self.struct_shapes.len(), |i| {
+                self.struct_shapes[i].clone()
+            }),
+            adt_variants: alloc_code_slice(&self.adt_variants),
+            adt_field_types: alloc_code_slice(&self.adt_field_types),
+            typed_imports: alloc_code_vec_with(self.typed_imports.len(), |i| {
+                self.typed_imports[i].clone()
+            }),
+            declared_behaviours: alloc_code_vec_with(self.declared_behaviours.len(), |i| {
+                (
+                    self.declared_behaviours[i].0,
+                    alloc_code_slice(&self.declared_behaviours[i].1),
+                )
+            }),
+            callbacks: alloc_code_slice(&self.callbacks),
+            strings: alloc_code_vec_with(self.strings.len(), |i| {
+                alloc_code_slice(&self.strings[i])
+            }),
+        }
+    }
+}
+
+impl Default for ModuleTypeTable {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl ModuleTypeTable {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            module_name: alloc_code_slice(&[]),
+            functions: alloc_code_slice(&[]),
+            param_types: alloc_code_slice(&[]),
+            spec_texts: alloc_code_vec_with(0, |_| unreachable!()),
+            struct_shapes: alloc_code_vec_with(0, |_| unreachable!()),
+            adt_variants: alloc_code_slice(&[]),
+            adt_field_types: alloc_code_slice(&[]),
+            typed_imports: alloc_code_vec_with(0, |_| unreachable!()),
+            declared_behaviours: alloc_code_vec_with(0, |_| unreachable!()),
+            callbacks: alloc_code_slice(&[]),
+            strings: alloc_code_vec_with(0, |_| unreachable!()),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn module_name_str(&self) -> Option<&str> {
+        if self.module_name.is_empty() {
+            None
+        } else {
+            core::str::from_utf8(&self.module_name).ok()
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn string_at(&self, idx: u32) -> Option<&str> {
+        let bytes = self.strings.get(idx as usize)?;
+        core::str::from_utf8(bytes).ok()
+    }
+
+    /// Binary-searches `self.functions` (`O(log N)`) for `(fun_atom, arity)`.
+    #[inline]
+    #[must_use]
+    pub fn find_function(&self, fun_atom: u32, arity: u8) -> Option<&FuncTypeSummary> {
+        let idx = self
+            .functions
+            .binary_search_by_key(&(fun_atom, arity), |f| (f.fun_atom, f.arity))
+            .ok()?;
+        self.functions.get(idx)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn params_of(&self, f: &FuncTypeSummary) -> &[ParamTypeSummary] {
+        let start = f.param_offset as usize;
+        let end = start.saturating_add(usize::from(f.arity));
+        self.param_types.get(start..end).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn spec_text_for(&self, f: &FuncTypeSummary) -> Option<&str> {
+        let st = self.spec_texts.get(f.spec_text_idx as usize)?;
+        core::str::from_utf8(&st.full_spec).ok()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn compact_sig_for(&self, f: &FuncTypeSummary) -> Option<&str> {
+        let st = self.spec_texts.get(f.spec_text_idx as usize)?;
+        core::str::from_utf8(&st.compact_sig).ok()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn arg_type_string(&self, f: &FuncTypeSummary, arg_idx: usize) -> Option<&str> {
+        let st = self.spec_texts.get(f.spec_text_idx as usize)?;
+        let bytes = st.arg_types.get(arg_idx)?;
+        core::str::from_utf8(bytes).ok()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn adt_fields_of(&self, v: &AdtVariantHint) -> &[ParamTypeSummary] {
+        let start = v.field_offset as usize;
+        let end = start.saturating_add(usize::from(v.field_arity));
+        self.adt_field_types.get(start..end).unwrap_or(&[])
+    }
+
+    /// Attaches a decoded Gleam `1.19.2+` `.cache` [`ModuleInterface`] (and optional dependency
+    /// interfaces for cross-module static import contracts) onto `self`.
+    pub fn attach_gleam_interface(
+        &mut self,
+        iface: &ModuleInterface,
+        dep_interfaces: &[&ModuleInterface],
+        exports_map: &HashMap<(u32, u8), u32>,
+        atoms: &AtomTable,
+    ) {
+        let mut builder = TableBuilder::from_existing(self);
+        apply_gleam_interface(&mut builder, iface, dep_interfaces, exports_map, atoms);
+        *self = builder.finish();
+    }
+}
+
+// ============================================================================
+// Mutable Builder Used During Load-Time Distillation & Gleam Attachment
+// ============================================================================
+
+struct PendingFunc {
+    fun_atom: u32,
+    fun_name: String,
+    arity: u8,
+    is_exported: bool,
+    source: TypeSourceFlags,
+    params: Vec<ParamTypeSummary>,
+    ret: ParamTypeSummary,
+    sig_fingerprint: u64,
+    spec_text: Option<(String, String, Vec<String>, String)>,
+}
+
+struct TableBuilder {
+    module_name: String,
+    funcs: BTreeMap<(u32, u8), PendingFunc>,
+    struct_shapes: Vec<(u32, Vec<u32>, u32)>,
+    adt_variants: Vec<(u32, u32, Vec<ParamTypeSummary>)>,
+    typed_imports: Vec<TypedImportContract>,
+    declared_behaviours: Vec<(u32, String)>,
+    callbacks: Vec<(u32, String, u8, bool, TypeTagBits)>,
+}
+
+impl TableBuilder {
+    fn new(module_name: String) -> Self {
+        Self {
+            module_name,
+            funcs: BTreeMap::new(),
+            struct_shapes: Vec::new(),
+            adt_variants: Vec::new(),
+            typed_imports: Vec::new(),
+            declared_behaviours: Vec::new(),
+            callbacks: Vec::new(),
+        }
+    }
+
+    fn from_existing(tbl: &ModuleTypeTable) -> Self {
+        let module_name = tbl.module_name_str().unwrap_or_default().to_owned();
+        let mut funcs = BTreeMap::new();
+        for f in &tbl.functions {
+            let params = tbl.params_of(f).to_vec();
+            let fun_name = tbl.string_at(f.fun_name_idx).unwrap_or_default().to_owned();
+            let spec_text = tbl.spec_texts.get(f.spec_text_idx as usize).map(|st| {
+                let full = String::from_utf8_lossy(&st.full_spec).into_owned();
+                let compact = String::from_utf8_lossy(&st.compact_sig).into_owned();
+                let args = st
+                    .arg_types
+                    .iter()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .collect();
+                let ret = String::from_utf8_lossy(&st.ret_type).into_owned();
+                (full, compact, args, ret)
+            });
+            funcs.insert(
+                (f.fun_atom, f.arity),
+                PendingFunc {
+                    fun_atom: f.fun_atom,
+                    fun_name,
+                    arity: f.arity,
+                    is_exported: f.is_exported,
+                    source: f.source,
+                    params,
+                    ret: f.ret,
+                    sig_fingerprint: f.sig_fingerprint,
+                    spec_text,
+                },
+            );
+        }
+        let struct_shapes = tbl
+            .struct_shapes
+            .iter()
+            .map(|s| (s.name_atom, s.sorted_key_atoms.to_vec(), s.root_lit_idx))
+            .collect();
+        let adt_variants = tbl
+            .adt_variants
+            .iter()
+            .map(|v| (v.type_name_atom, v.tag_atom, tbl.adt_fields_of(v).to_vec()))
+            .collect();
+        let typed_imports = tbl.typed_imports.to_vec();
+        let declared_behaviours = tbl
+            .declared_behaviours
+            .iter()
+            .map(|(a, b)| (*a, String::from_utf8_lossy(b).into_owned()))
+            .collect();
+        let callbacks = tbl
+            .callbacks
+            .iter()
+            .map(|c| {
+                let fname = tbl.string_at(c.fun_name_idx).unwrap_or_default().to_owned();
+                (c.fun_atom, fname, c.arity, c.is_optional, c.ret_tags)
+            })
+            .collect();
+        Self {
+            module_name,
+            funcs,
+            struct_shapes,
+            adt_variants,
+            typed_imports,
+            declared_behaviours,
+            callbacks,
+        }
+    }
+
+    fn upsert_struct_shape(
+        &mut self,
+        name_atom: u32,
+        sorted_key_atoms: Vec<u32>,
+        intern_kt: &mut dyn FnMut(&[u32]) -> Option<u32>,
+    ) -> Option<u16> {
+        if sorted_key_atoms.is_empty() || sorted_key_atoms.len() > 32 {
+            return None;
+        }
+        if let Some(pos) = self
+            .struct_shapes
+            .iter()
+            .position(|(_, keys, _)| *keys == sorted_key_atoms)
+        {
+            if self.struct_shapes[pos].2 == NO_ROOT_LIT_IDX
+                && let Some(ridx) = intern_kt(&sorted_key_atoms)
+            {
+                self.struct_shapes[pos].2 = ridx;
+            }
+            return u16::try_from(pos).ok();
+        }
+        let idx = u16::try_from(self.struct_shapes.len()).ok()?;
+        let root_lit_idx = intern_kt(&sorted_key_atoms).unwrap_or(NO_ROOT_LIT_IDX);
+        self.struct_shapes
+            .push((name_atom, sorted_key_atoms, root_lit_idx));
+        Some(idx)
+    }
+
+    fn merge_func(&mut self, incoming: PendingFunc) {
+        use std::collections::btree_map::Entry;
+        match self.funcs.entry((incoming.fun_atom, incoming.arity)) {
+            Entry::Vacant(v) => {
+                v.insert(incoming);
+            }
+            Entry::Occupied(mut o) => {
+                let cur = o.get_mut();
+                cur.is_exported |= incoming.is_exported;
+                cur.source |= incoming.source;
+                if cur.fun_name.is_empty() && !incoming.fun_name.is_empty() {
+                    cur.fun_name = incoming.fun_name;
+                }
+                for (dst_p, src_p) in cur.params.iter_mut().zip(incoming.params) {
+                    *dst_p = dst_p.refine_with(src_p);
+                }
+                cur.ret = cur.ret.refine_with(incoming.ret);
+                if incoming.sig_fingerprint != UNTYPED_SIG_FINGERPRINT {
+                    cur.sig_fingerprint = incoming.sig_fingerprint;
+                }
+                if incoming.spec_text.is_some() {
+                    cur.spec_text = incoming.spec_text;
+                }
+            }
+        }
+    }
+
+    fn add_declared_behaviour(&mut self, beh_atom: u32, beh_name: String) {
+        if !self.declared_behaviours.iter().any(|(a, _)| *a == beh_atom) {
+            self.declared_behaviours.push((beh_atom, beh_name));
+        }
+    }
+
+    fn upsert_callback(
+        &mut self,
+        fun_atom: u32,
+        fun_name: String,
+        arity: u8,
+        is_optional: bool,
+        ret_tags: TypeTagBits,
+    ) {
+        if let Some(existing) = self
+            .callbacks
+            .iter_mut()
+            .find(|(fa, _, ar, _, _)| *fa == fun_atom && *ar == arity)
+        {
+            existing.3 |= is_optional;
+            if ret_tags.is_known() {
+                existing.4 = ret_tags;
+            }
+        } else {
+            self.callbacks
+                .push((fun_atom, fun_name, arity, is_optional, ret_tags));
+        }
+    }
+
+    fn finish(self) -> ModuleTypeTable {
+        let mut strings_vec: Vec<CodeBytes> = Vec::new();
+        let mut string_dedup: HashMap<String, u32> = HashMap::new();
+        let mut intern_str = |s: &str| -> u32 {
+            if s.is_empty() {
+                return NO_STRING_IDX;
+            }
+            if let Some(&idx) = string_dedup.get(s) {
+                return idx;
+            }
+            let Ok(idx) = u32::try_from(strings_vec.len()) else {
+                return NO_STRING_IDX;
+            };
+            strings_vec.push(alloc_code_slice(s.as_bytes()));
+            string_dedup.insert(s.to_owned(), idx);
+            idx
+        };
+
+        let mut param_types: Vec<ParamTypeSummary> = Vec::new();
+        let mut spec_texts: Vec<SpecTextEntry> = Vec::new();
+        let mut functions: Vec<FuncTypeSummary> = Vec::with_capacity(self.funcs.len());
+
+        for (_, pf) in self.funcs {
+            let param_offset = param_types.len() as u32;
+            param_types.extend_from_slice(&pf.params);
+            let fun_name_idx = intern_str(&pf.fun_name);
+            let spec_text_idx = if let Some((full, compact, args, ret)) = pf.spec_text {
+                let idx = spec_texts.len() as u32;
+                let arg_slices =
+                    alloc_code_vec_with(args.len(), |i| alloc_code_slice(args[i].as_bytes()));
+                spec_texts.push(SpecTextEntry {
+                    full_spec: alloc_code_slice(full.as_bytes()),
+                    compact_sig: alloc_code_slice(compact.as_bytes()),
+                    arg_types: arg_slices,
+                    ret_type: alloc_code_slice(ret.as_bytes()),
+                });
+                idx
+            } else {
+                NO_SPEC_TEXT
+            };
+            functions.push(FuncTypeSummary {
+                fun_atom: pf.fun_atom,
+                arity: pf.arity,
+                is_exported: pf.is_exported,
+                source: pf.source,
+                param_offset,
+                ret: pf.ret,
+                sig_fingerprint: pf.sig_fingerprint,
+                spec_text_idx,
+                fun_name_idx,
+            });
+        }
+        // `BTreeMap<(u32, u8), _>` already yields sorted `(fun_atom, arity)` order!
+
+        let struct_shapes = alloc_code_vec_with(self.struct_shapes.len(), |i| {
+            let (name_atom, ref keys, root_lit_idx) = self.struct_shapes[i];
+            StructShapeHint {
+                name_atom,
+                sorted_key_atoms: alloc_code_slice(keys),
+                root_lit_idx,
+            }
+        });
+
+        let mut adt_field_types: Vec<ParamTypeSummary> = Vec::new();
+        let mut adt_variants: Vec<AdtVariantHint> = Vec::with_capacity(self.adt_variants.len());
+        for (type_name_atom, tag_atom, fields) in self.adt_variants {
+            let field_offset = adt_field_types.len() as u32;
+            let field_arity = u16::try_from(fields.len()).unwrap_or(u16::MAX);
+            adt_field_types.extend_from_slice(&fields);
+            adt_variants.push(AdtVariantHint {
+                type_name_atom,
+                tag_atom,
+                field_arity,
+                field_offset,
+            });
+        }
+
+        let callbacks: Vec<CallbackEntry> = self
+            .callbacks
+            .into_iter()
+            .map(
+                |(fun_atom, fname, arity, is_optional, ret_tags)| CallbackEntry {
+                    fun_atom,
+                    arity,
+                    is_optional,
+                    ret_tags,
+                    fun_name_idx: intern_str(&fname),
+                },
+            )
+            .collect();
+
+        let declared_behaviours = alloc_code_vec_with(self.declared_behaviours.len(), |i| {
+            let (a, ref name) = self.declared_behaviours[i];
+            (a, alloc_code_slice(name.as_bytes()))
+        });
+        let typed_imports =
+            alloc_code_vec_with(self.typed_imports.len(), |i| self.typed_imports[i].clone());
+
+        ModuleTypeTable {
+            module_name: alloc_code_slice(self.module_name.as_bytes()),
+            functions: alloc_code_slice(&functions),
+            param_types: alloc_code_slice(&param_types),
+            spec_texts: alloc_code_vec_with(spec_texts.len(), |i| spec_texts[i].clone()),
+            struct_shapes,
+            adt_variants: alloc_code_slice(&adt_variants),
+            adt_field_types: alloc_code_slice(&adt_field_types),
+            typed_imports,
+            declared_behaviours,
+            callbacks: alloc_code_slice(&callbacks),
+            strings: alloc_code_vec_with(strings_vec.len(), |i| alloc_code_slice(&strings_vec[i])),
+        }
+    }
+}
+
+// ============================================================================
+// 4-Language + `DrmT` Load-Time Distillation Entry Point
+// ============================================================================
+
+/// Fast byte-substring check avoiding ETF decompression of giant spec-less compiler `Dbgi` chunks.
+#[must_use]
+pub fn dbgi_bytes_have_type_or_behaviour_metadata(raw: &[u8]) -> bool {
+    // Notice: zlib-compressed ETF Inside `Dbgi` starts with `[131, 80, ...]`, so raw ASCII atom
+    // bytes are compressed in OTP `.beam` files; only skip when uncompressed ETF (`[131, tag != 80]`)
+    // lacks all contract/struct keywords! For compressed chunks (`<= 96 KiB`), decoding + filtering
+    // attributes takes ~100 µs; giant compressed compiler chunks (`> 96 KiB`, e.g. `erl_lint`,
+    // `v3_core`, `beam_ssa_opt`, `Elixir.Kernel`) have no user specs/structs needed at load time.
+    if raw.len() >= 2 && raw[0] == 131 && raw[1] != 80 {
+        return contains_subslice(raw, b"spec")
+            || contains_subslice(raw, b"callback")
+            || contains_subslice(raw, b"struct")
+            || contains_subslice(raw, b"elixir_v1")
+            || contains_subslice(raw, b"dreamvm");
+    }
+    raw.len() <= 96 * 1024
+}
+
+#[inline]
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn distill_beam_type_table(
+    mod_atom: u32,
+    mod_name: &str,
+    atoms: &AtomTable,
+    debug_info: Option<&DebugInfo>,
+    attributes_etf: Option<&Term>,
+    drmt_chunk: Option<&[u8]>,
+    exports_raw: &[Export],
+    disasm_functions: &[DisasmFunction],
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+) -> ModuleTypeTable {
+    let mut builder = TableBuilder::new(mod_name.to_owned());
+    let export_set: HashSet<(u32, u8)> = exports_raw
+        .iter()
+        .filter_map(|e| {
+            u8::try_from(e.arity)
+                .ok()
+                .map(|ar| (atoms.intern(e.name.as_str()), ar))
+        })
+        .collect();
+
+    // 1. Source 1: OTP 29 `.beam` `"Type"` chunk (`beam_ssa_type` compiler-proven bounds).
+    distill_otp_type_chunk(&mut builder, disasm_functions, &export_set, atoms);
+
+    // 2. Always harvest `-behaviour` / `-behavior` / `-dreamvm_spec_verified` / `-dreamvm_import_spec`
+    // from the tiny `"Attr"` chunk (`attributes_etf`) so stripped `.beam` files work identically!
+    let mut module_spec_verified = false;
+    if let Some(attrs) = attributes_etf {
+        extract_attributes_chunk(
+            &mut builder,
+            mod_name,
+            attrs,
+            atoms,
+            &mut module_spec_verified,
+        );
+    }
+
+    // 3. Source 2 & Source 3: Erlang `abstract_code` & Elixir `:elixir_v1` `Dbgi`.
+    match debug_info {
+        Some(DebugInfo::Erlang { abstract_code, .. }) => {
+            distill_erlang_dbgi(
+                &mut builder,
+                mod_name,
+                abstract_code,
+                exports_raw,
+                &export_set,
+                atoms,
+                module_spec_verified,
+                intern_struct_key_tuple,
+            );
+        }
+        Some(DebugInfo::Elixir {
+            version,
+            metadata,
+            specs,
+        }) => {
+            distill_elixir_dbgi(
+                &mut builder,
+                mod_atom,
+                mod_name,
+                version,
+                metadata,
+                specs,
+                &export_set,
+                atoms,
+                module_spec_verified,
+                intern_struct_key_tuple,
+            );
+        }
+        _ => {}
+    }
+
+    // 4. Source 4b: Optional ancillary `"DrmT"` (`DreamType`) `.beam` IFF chunk.
+    if let Some(drmt_bytes) = drmt_chunk {
+        distill_drmt_chunk(
+            &mut builder,
+            mod_name,
+            drmt_bytes,
+            &export_set,
+            atoms,
+            intern_struct_key_tuple,
+        );
+    }
+
+    builder.finish()
+}
+
+fn distill_otp_type_chunk(
+    builder: &mut TableBuilder,
+    disasm_functions: &[DisasmFunction],
+    export_set: &HashSet<(u32, u8)>,
+    atoms: &AtomTable,
+) {
+    for func in disasm_functions {
+        let Ok(arity) = u8::try_from(func.arity) else {
+            continue;
+        };
+        if arity == 0 {
+            continue;
+        }
+        let arity_usize = usize::from(arity);
+        let mut param_summaries = vec![ParamTypeSummary::any(); arity_usize];
+        let mut param_overwritten = vec![false; arity_usize];
+        let mut saw_any_type = false;
+        let mut past_entry_label = false;
+
+        for insn in &func.instructions {
+            if insn.op.name == "label" {
+                if let Some(Operand::U(lbl)) = insn.args.first()
+                    && *lbl == u64::from(func.entry)
+                {
+                    past_entry_label = true;
+                    continue;
+                }
+                if past_entry_label {
+                    break;
+                }
+                continue;
+            }
+            if !past_entry_label {
+                continue;
+            }
+            for arg in &insn.args {
+                if let Operand::TypedReg { reg, typ, .. } = arg
+                    && let Operand::XReg(x_idx) = reg.as_ref()
+                {
+                    let xi = *x_idx as usize;
+                    if xi < arity_usize && !param_overwritten[xi] {
+                        let sum = summarize_beam_type(typ);
+                        if sum.tags.is_known() {
+                            param_summaries[xi] = param_summaries[xi].refine_with(sum);
+                            saw_any_type = true;
+                        }
+                    }
+                }
+            }
+            // Stop tracking a parameter once an instruction writes to it or executes a call.
+            if matches!(
+                insn.op.name,
+                "call"
+                    | "call_only"
+                    | "call_last"
+                    | "call_ext"
+                    | "call_ext_only"
+                    | "call_ext_last"
+                    | "call_fun"
+                    | "call_fun2"
+                    | "apply"
+                    | "apply_last"
+                    | "return"
+            ) {
+                break;
+            }
+            if let Some(dst_idx) = written_x_of_disasm_insn(insn)
+                && dst_idx < arity_usize
+            {
+                param_overwritten[dst_idx] = true;
+            }
+        }
+
+        if saw_any_type {
+            let fun_atom = atoms.intern(func.name.as_str());
+            builder.merge_func(PendingFunc {
+                fun_atom,
+                fun_name: func.name.as_str().to_owned(),
+                arity,
+                is_exported: export_set.contains(&(fun_atom, arity)),
+                source: TypeSourceFlags::OTP_TYPE_CHUNK,
+                params: param_summaries,
+                ret: ParamTypeSummary::any(),
+                sig_fingerprint: UNTYPED_SIG_FINGERPRINT,
+                spec_text: None,
+            });
+        }
+    }
+}
+
+fn written_x_of_disasm_insn(insn: &erly_beam_disasm::Instruction) -> Option<usize> {
+    let reg_x = |op: Option<&Operand>| -> Option<usize> {
+        match op? {
+            Operand::XReg(i) => Some(*i as usize),
+            Operand::TypedReg { reg, .. } => match reg.as_ref() {
+                Operand::XReg(i) => Some(*i as usize),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    match insn.op.name {
+        "move" | "get_hd" | "get_tl" | "put_list" | "put_tuple2" | "fstore" => {
+            reg_x(insn.args.last())
+        }
+        "get_tuple_element" => reg_x(insn.args.get(2)),
+        "gc_bif1" | "gc_bif2" | "gc_bif3" | "bif0" | "bif1" | "bif2" => reg_x(insn.args.last()),
+        _ => None,
+    }
+}
+
+fn summarize_beam_type(typ: &BeamType) -> ParamTypeSummary {
+    let mut tags = TypeTagBits::NONE;
+    for kind in &typ.kinds {
+        tags |= match kind {
+            BeamTypeKind::Integer => TypeTagBits::INTEGER,
+            BeamTypeKind::Float => TypeTagBits::FINITE_FLOAT,
+            BeamTypeKind::Atom => TypeTagBits::ATOM,
+            BeamTypeKind::Cons => TypeTagBits::CONS,
+            BeamTypeKind::Nil => TypeTagBits::NIL,
+            BeamTypeKind::Tuple => TypeTagBits::ANY_TUPLE,
+            BeamTypeKind::Map => TypeTagBits::ANY_MAP,
+            BeamTypeKind::Bitstring => {
+                if typ
+                    .bitstring_unit
+                    .is_some_and(|u| u >= 8 && u.is_multiple_of(8))
+                {
+                    TypeTagBits::BINARY
+                } else {
+                    TypeTagBits::ANY_BITSTRING
+                }
+            }
+            BeamTypeKind::Pid => TypeTagBits::PID,
+            BeamTypeKind::Port | BeamTypeKind::Reference => TypeTagBits::PORT_OR_REF,
+            BeamTypeKind::Fun => TypeTagBits::FUN,
+            _ => TypeTagBits::ANY,
+        };
+    }
+    let mut bounds = IntBounds::UNBOUNDED;
+    if tags == TypeTagBits::INTEGER
+        && let Some(r) = typ.numeric_range
+    {
+        let mut flags = 0u8;
+        let mut low = 0i64;
+        let mut high = 0i64;
+        if let BeamTypeBound::Value(lo) = r.low {
+            flags |= IntBounds::HAS_LOW;
+            low = lo;
+        }
+        if let BeamTypeBound::Value(hi) = r.high {
+            flags |= IntBounds::HAS_HIGH;
+            high = hi;
+        }
+        bounds = IntBounds { flags, low, high };
+        if bounds.fits_i61() {
+            tags = TypeTagBits::SMALL_I61;
+        }
+    }
+    ParamTypeSummary {
+        tags: if tags == TypeTagBits::NONE {
+            TypeTagBits::ANY
+        } else {
+            tags
+        },
+        source: TypeSourceFlags::OTP_TYPE_CHUNK,
+        exact_tuple_arity: false,
+        min_tuple_arity: 0,
+        struct_shape_idx: NO_STRUCT_SHAPE,
+        adt_tag_atom: NO_ADT_TAG,
+        bounds,
+    }
+}
+
+fn extract_attributes_chunk(
+    builder: &mut TableBuilder,
+    caller_mod_name: &str,
+    attrs: &Term,
+    atoms: &AtomTable,
+    spec_verified: &mut bool,
+) {
+    let Term::List { elements, .. } = attrs else {
+        return;
+    };
+    for item in elements {
+        let Term::Tuple(pair) = item else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Term::Atom(key) = &pair[0] else {
+            continue;
+        };
+        match key.as_str() {
+            "behaviour" | "behavior" => {
+                collect_behaviour_atoms(builder, &pair[1], atoms);
+            }
+            "dreamvm_spec_verified" => {
+                if is_truthy_attr(&pair[1]) {
+                    *spec_verified = true;
+                }
+            }
+            "dreamvm_import_spec" => {
+                collect_import_spec_attr(builder, caller_mod_name, &pair[1], atoms);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_behaviour_atoms(builder: &mut TableBuilder, val: &Term, atoms: &AtomTable) {
+    match val {
+        Term::Atom(b) => {
+            let aid = atoms.intern(b.as_str());
+            builder.add_declared_behaviour(aid, b.as_str().to_owned());
+        }
+        Term::List { elements, .. } => {
+            for el in elements {
+                collect_behaviour_atoms(builder, el, atoms);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_truthy_attr(val: &Term) -> bool {
+    match val {
+        Term::Atom(a) => a.as_str() == "true",
+        Term::List { elements, .. } => elements.iter().any(is_truthy_attr),
+        _ => false,
+    }
+}
+
+fn collect_import_spec_attr(
+    builder: &mut TableBuilder,
+    caller_mod_name: &str,
+    val: &Term,
+    atoms: &AtomTable,
+) {
+    match val {
+        Term::Tuple(elems) if elems.len() == 4 => {
+            let (Term::Atom(m), Term::Atom(f), ar_opt, sig_opt) = (
+                &elems[0],
+                &elems[1],
+                term_to_u8(&elems[2]),
+                term_to_utf8(&elems[3]),
+            ) else {
+                return;
+            };
+            let (Some(arity), Some(sig_str)) = (ar_opt, sig_opt) else {
+                return;
+            };
+            let fp = hash_canonical_sig_bytes(b"explicit-sig:", sig_str.as_bytes());
+            builder.typed_imports.push(TypedImportContract {
+                mod_atom: atoms.intern(m.as_str()),
+                fun_atom: atoms.intern(f.as_str()),
+                arity,
+                caller_fun_atom: atoms.intern(caller_mod_name),
+                caller_arity: 0,
+                sig_fingerprint: fp,
+                mod_name: alloc_code_slice(m.as_str().as_bytes()),
+                fun_name: alloc_code_slice(f.as_str().as_bytes()),
+                caller_fun_name: alloc_code_slice(b"*"),
+                expected_sig: alloc_code_slice(sig_str.as_bytes()),
+            });
+        }
+        Term::List { elements, .. } => {
+            for el in elements {
+                collect_import_spec_attr(builder, caller_mod_name, el, atoms);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distill_erlang_dbgi(
+    builder: &mut TableBuilder,
+    mod_name: &str,
+    abstract_code: &Term,
+    exports_raw: &[Export],
+    export_set: &HashSet<(u32, u8)>,
+    atoms: &AtomTable,
+    module_spec_verified: bool,
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+) {
+    let Term::List { elements, .. } = abstract_code else {
+        return;
+    };
+    // Filter out `{function, ...}` clause ASTs (~98% of `Dbgi` size!) so `erly-erl-ast` parses
+    // only module attributes (`-module`, `-export`, `-behaviour`, `-type`, `-opaque`, `-nominal`,
+    // `-spec`, `-callback`, `-optional_callbacks`) in microseconds!
+    let mut attr_forms: Vec<Term> = Vec::new();
+    for form in elements {
+        if let Term::Tuple(t) = form
+            && matches!(t.first(), Some(Term::Atom(tag)) if tag.as_str() == "attribute")
+        {
+            attr_forms.push(form.clone());
+        }
+    }
+    if attr_forms.is_empty() {
+        return;
+    }
+    let filtered = Term::List {
+        elements: attr_forms,
+        tail: Box::new(Term::Nil),
+    };
+    let Ok(mut ast_mod) = erly_erl_ast::parse_forms(filtered) else {
+        return;
+    };
+    // Ensure `-export` reflects `.beam` `ExpT` completeness for `erly-behaviours`.
+    if !exports_raw.is_empty() {
+        let entries: Vec<AstFunRef> = exports_raw
+            .iter()
+            .filter_map(|e| {
+                e.name.as_str().parse::<Atom>().ok().map(|name| AstFunRef {
+                    name,
+                    arity: e.arity,
+                })
+            })
+            .collect();
+        ast_mod.forms.push(Form::Export {
+            entries,
+            anno: Anno::new(1),
+        });
+    }
+
+    for decl in erly_behaviours::discover_behaviours(&ast_mod) {
+        let aid = atoms.intern(decl.name.as_str());
+        builder.add_declared_behaviour(aid, decl.name.as_str().to_owned());
+    }
+    let cb_surface = erly_behaviours::extract_callback_surface(&ast_mod);
+    let opt_set: HashSet<(&str, u32)> = cb_surface
+        .optional
+        .iter()
+        .map(|f| (f.name.as_str(), f.arity))
+        .collect();
+    for cb in &cb_surface.callbacks {
+        if let Ok(ar_u8) = u8::try_from(cb.arity) {
+            let fa = atoms.intern(cb.name.as_str());
+            let is_opt = opt_set.contains(&(cb.name.as_str(), cb.arity));
+            builder.upsert_callback(
+                fa,
+                cb.name.as_str().to_owned(),
+                ar_u8,
+                is_opt,
+                TypeTagBits::ANY,
+            );
+        }
+    }
+
+    let mod_ref = ModuleRef::Erlang(ast_mod.name.clone());
+    let Ok(spec_db) = erly_spec::from_forms(mod_ref.clone(), ast_mod.forms) else {
+        return;
+    };
+    if spec_db.specs.is_empty() && spec_db.callbacks.is_empty() {
+        return;
+    }
+
+    let mut src_flags = TypeSourceFlags::ERLANG_SPEC;
+    if module_spec_verified {
+        src_flags |= TypeSourceFlags::SPEC_VERIFIED;
+    }
+    distill_spec_db(
+        builder,
+        mod_name,
+        &mod_ref,
+        &spec_db,
+        export_set,
+        atoms,
+        src_flags,
+        false,
+        intern_struct_key_tuple,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distill_elixir_dbgi(
+    builder: &mut TableBuilder,
+    mod_atom: u32,
+    mod_name: &str,
+    version: &Atom,
+    metadata: &Term,
+    specs: &Term,
+    export_set: &HashSet<(u32, u8)>,
+    atoms: &AtomTable,
+    mut module_spec_verified: bool,
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+) {
+    // Strip `:definitions` AST bodies (`Term::Nil`) before `erly_elixir_dbgi::parse_module`
+    // so large Elixir modules decode `struct_def`, `attributes`, `specs`, `types`, and
+    // `callbacks` in `< 10 µs`!
+    let slim_metadata = match metadata {
+        Term::Map(pairs) => {
+            let stripped: Vec<(Term, Term)> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    if matches!(k, Term::Atom(a) if a.as_str() == "definitions") {
+                        (k.clone(), Term::Nil)
+                    } else {
+                        (k.clone(), v.clone())
+                    }
+                })
+                .collect();
+            Term::Map(stripped)
+        }
+        other => other.clone(),
+    };
+    let Ok(dbgi) = erly_elixir_dbgi::parse_module(slim_metadata, specs.clone(), version.clone())
+    else {
+        return;
+    };
+
+    for attr in &dbgi.attributes {
+        match attr.name.as_str() {
+            "behaviour" | "behavior" => {
+                collect_behaviour_atoms(builder, &attr.value, atoms);
+            }
+            "dreamvm_spec_verified" => {
+                if is_truthy_attr(&attr.value) {
+                    module_spec_verified = true;
+                }
+            }
+            "dreamvm_import_spec" => {
+                collect_import_spec_attr(builder, mod_name, &attr.value, atoms);
+            }
+            _ => {}
+        }
+    }
+
+    // Extract closed `%Struct{}` `ALL_ATOM_KEYS` key tuple shape from `defstruct`!
+    if let Some(struct_def) = &dbgi.struct_def {
+        let mut key_names: Vec<String> = Vec::with_capacity(1 + struct_def.fields.len());
+        key_names.push("__struct__".to_owned());
+        for f in &struct_def.fields {
+            key_names.push(f.name.as_str().to_owned());
+        }
+        key_names.sort();
+        key_names.dedup();
+        let sorted_atoms: Vec<u32> = key_names.iter().map(|s| atoms.intern(s)).collect();
+        if let Some(shape_idx) =
+            builder.upsert_struct_shape(mod_atom, sorted_atoms, intern_struct_key_tuple)
+        {
+            let mut ret_struct = ParamTypeSummary::from_tags(TypeTagBits::FLAT_MAP);
+            ret_struct.source = TypeSourceFlags::ELIXIR_STRUCT | TypeSourceFlags::SPEC_VERIFIED;
+            ret_struct.struct_shape_idx = shape_idx;
+            for arity in [0u8, 1u8] {
+                let fn_atom = atoms.intern("__struct__");
+                if export_set.contains(&(fn_atom, arity)) {
+                    let params = if arity == 1 {
+                        vec![ParamTypeSummary::any()]
+                    } else {
+                        Vec::new()
+                    };
+                    builder.merge_func(PendingFunc {
+                        fun_atom: fn_atom,
+                        fun_name: "__struct__".to_owned(),
+                        arity,
+                        is_exported: true,
+                        source: TypeSourceFlags::ELIXIR_STRUCT | TypeSourceFlags::SPEC_VERIFIED,
+                        params,
+                        ret: ret_struct,
+                        sig_fingerprint: UNTYPED_SIG_FINGERPRINT,
+                        spec_text: None,
+                    });
+                }
+            }
+        }
+    }
+
+    for cb in &dbgi.callbacks {
+        if let Ok(ar_u8) = u8::try_from(cb.arity) {
+            let fa = atoms.intern(cb.name.as_str());
+            builder.upsert_callback(
+                fa,
+                cb.name.as_str().to_owned(),
+                ar_u8,
+                cb.is_optional,
+                TypeTagBits::ANY,
+            );
+        }
+    }
+
+    if dbgi.specs.is_empty() && dbgi.callbacks.is_empty() {
+        return;
+    }
+    let Ok(spec_db) = erly_elixir_spec::parse(&dbgi) else {
+        return;
+    };
+    let mut src_flags = TypeSourceFlags::ELIXIR_SPEC;
+    if module_spec_verified {
+        src_flags |= TypeSourceFlags::SPEC_VERIFIED;
+    }
+    let mod_ref = spec_db.module.clone();
+    distill_spec_db(
+        builder,
+        mod_name,
+        &mod_ref,
+        &spec_db,
+        export_set,
+        atoms,
+        src_flags,
+        true,
+        intern_struct_key_tuple,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distill_spec_db(
+    builder: &mut TableBuilder,
+    mod_name: &str,
+    enclosing_mod: &ModuleRef,
+    spec_db: &SpecDb,
+    export_set: &HashSet<(u32, u8)>,
+    atoms: &AtomTable,
+    src_flags: TypeSourceFlags,
+    is_elixir: bool,
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+) {
+    let ctx = TypeCtx::new();
+    let lowered = lower_spec_db(&ctx, spec_db);
+
+    for (fref, lspec) in &lowered.specs {
+        if lspec.clauses.is_empty() {
+            continue;
+        }
+        let arity_u8 = fref.arity();
+        let arity_usize = usize::from(arity_u8);
+        let fp = fingerprint_lowered_spec(&ctx, lspec);
+        let (compact_sig, arg_strs, ret_str) =
+            render_lowered_spec_strings(&ctx, lspec, arity_usize);
+
+        if fref.module() != enclosing_mod {
+            // Remote `-spec Mod:Fun(...) -> ...` records an explicit `TypedImportContract`!
+            let Ok(rem_mod_atom) = fref.module().to_atom() else {
+                continue;
+            };
+            let rem_mod_str = rem_mod_atom.as_str();
+            builder.typed_imports.push(TypedImportContract {
+                mod_atom: atoms.intern(rem_mod_str),
+                fun_atom: atoms.intern(fref.name().as_str()),
+                arity: arity_u8,
+                caller_fun_atom: atoms.intern(mod_name),
+                caller_arity: 0,
+                sig_fingerprint: fp,
+                mod_name: alloc_code_slice(rem_mod_str.as_bytes()),
+                fun_name: alloc_code_slice(fref.name().as_str().as_bytes()),
+                caller_fun_name: alloc_code_slice(b"*"),
+                expected_sig: alloc_code_slice(compact_sig.as_bytes()),
+            });
+            continue;
+        }
+
+        let mut joined_params = vec![
+            ParamTypeSummary {
+                tags: TypeTagBits::NONE,
+                ..ParamTypeSummary::any()
+            };
+            arity_usize
+        ];
+        let mut joined_ret = ParamTypeSummary {
+            tags: TypeTagBits::NONE,
+            ..ParamTypeSummary::any()
+        };
+
+        for clause in &lspec.clauses {
+            for (i, &arg_ty) in clause.args.iter().enumerate().take(arity_usize) {
+                let s = summarize_erly_type(
+                    &ctx,
+                    arg_ty,
+                    src_flags,
+                    builder,
+                    atoms,
+                    intern_struct_key_tuple,
+                    0,
+                );
+                joined_params[i] = joined_params[i].union(s);
+            }
+            let r = summarize_erly_type(
+                &ctx,
+                clause.ret,
+                src_flags,
+                builder,
+                atoms,
+                intern_struct_key_tuple,
+                0,
+            );
+            joined_ret = joined_ret.union(r);
+        }
+        for p in &mut joined_params {
+            if p.tags == TypeTagBits::NONE {
+                *p = ParamTypeSummary::any();
+            }
+        }
+        if joined_ret.tags == TypeTagBits::NONE {
+            joined_ret = ParamTypeSummary::any();
+        }
+
+        let full_spec = if !is_elixir && let Some(raw_spec) = spec_db.specs.get(fref) {
+            erly_spec::print_spec(raw_spec).trim().to_owned()
+        } else if is_elixir {
+            format!(
+                "@spec {}{} :: {}",
+                fref.name().as_str(),
+                format_paren_args(&arg_strs),
+                ret_str
+            )
+        } else {
+            format!(
+                "-spec {}{} -> {}.",
+                fref.name().as_str(),
+                format_paren_args(&arg_strs),
+                ret_str
+            )
+        };
+
+        let fun_atom = atoms.intern(fref.name().as_str());
+        builder.merge_func(PendingFunc {
+            fun_atom,
+            fun_name: fref.name().as_str().to_owned(),
+            arity: arity_u8,
+            is_exported: export_set.contains(&(fun_atom, arity_u8)),
+            source: src_flags,
+            params: joined_params,
+            ret: joined_ret,
+            sig_fingerprint: fp,
+            spec_text: Some((full_spec, compact_sig, arg_strs, ret_str)),
+        });
+    }
+
+    for (fref, lcb) in &lowered.callbacks {
+        if lcb.clauses.is_empty() {
+            continue;
+        }
+        let mut ret_union = ParamTypeSummary {
+            tags: TypeTagBits::NONE,
+            ..ParamTypeSummary::any()
+        };
+        for cl in &lcb.clauses {
+            let r = summarize_erly_type(
+                &ctx,
+                cl.ret,
+                src_flags,
+                builder,
+                atoms,
+                intern_struct_key_tuple,
+                0,
+            );
+            ret_union = ret_union.union(r);
+        }
+        if ret_union.tags != TypeTagBits::NONE {
+            let fa = atoms.intern(fref.name().as_str());
+            let is_opt = spec_db.optional_callbacks.contains(fref);
+            builder.upsert_callback(
+                fa,
+                fref.name().as_str().to_owned(),
+                fref.arity(),
+                is_opt,
+                ret_union.tags,
+            );
+        }
+    }
+}
+
+fn format_paren_args(args: &[String]) -> String {
+    format!("({})", args.join(", "))
+}
+
+fn render_lowered_spec_strings(
+    ctx: &TypeCtx,
+    lspec: &LoweredSpec,
+    arity: usize,
+) -> (String, Vec<String>, String) {
+    let mut arg_unions: Vec<ErlyType> = (0..arity).map(|_| ctx.none()).collect();
+    let mut ret_union = ctx.none();
+    for cl in &lspec.clauses {
+        for (i, &aty) in cl.args.iter().enumerate().take(arity) {
+            arg_unions[i] = erly_types::sup(ctx, arg_unions[i], aty);
+        }
+        ret_union = erly_types::sup(ctx, ret_union, cl.ret);
+    }
+    let arg_strs: Vec<String> = arg_unions
+        .iter()
+        .map(|&t| erly_types::render(ctx, t))
+        .collect();
+    let ret_str = erly_types::render(ctx, ret_union);
+    let compact = format!("({}) -> {}", arg_strs.join(", "), ret_str);
+    (compact, arg_strs, ret_str)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summarize_erly_type(
+    ctx: &TypeCtx,
+    ty: ErlyType,
+    src_flags: TypeSourceFlags,
+    builder: &mut TableBuilder,
+    atoms: &AtomTable,
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+    depth: u32,
+) -> ParamTypeSummary {
+    if depth > 12 {
+        let mut a = ParamTypeSummary::any();
+        a.source = src_flags;
+        return a;
+    }
+    match ctx.kind(ty) {
+        TypeKind::Any => {
+            let mut a = ParamTypeSummary::any();
+            a.source = src_flags;
+            a
+        }
+        TypeKind::None => ParamTypeSummary {
+            tags: TypeTagBits::NONE,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        TypeKind::Negation(_) | TypeKind::Intersection(_) => {
+            // Check key positive supertypes via `erly_types::is_subtype` so `nonempty_list(T)`
+            // (`ProperList(T) & ~[]`) and `nonempty_binary()` (`binary() & ~<<>>`) keep exact tags!
+            let tags = if erly_types::is_subtype(ctx, ty, ctx.integer()) {
+                TypeTagBits::INTEGER
+            } else if erly_types::is_subtype(ctx, ty, ctx.float()) {
+                TypeTagBits::FINITE_FLOAT
+            } else if erly_types::is_subtype(ctx, ty, ctx.boolean()) {
+                TypeTagBits::BOOLEAN
+            } else if erly_types::is_subtype(ctx, ty, ctx.atom_any()) {
+                TypeTagBits::ATOM
+            } else if erly_types::is_subtype(ctx, ty, ctx.binary()) {
+                TypeTagBits::BINARY
+            } else if erly_types::is_subtype(ctx, ty, ctx.bitstring_any()) {
+                TypeTagBits::ANY_BITSTRING
+            } else if erly_types::is_subtype(ctx, ty, ctx.nonempty_list(ctx.any())) {
+                TypeTagBits::CONS
+            } else if erly_types::is_subtype(ctx, ty, ctx.proper_list(ctx.any())) {
+                TypeTagBits::LIST
+            } else if erly_types::is_subtype(ctx, ty, ctx.tuple_any()) {
+                TypeTagBits::ANY_TUPLE
+            } else {
+                TypeTagBits::ANY
+            };
+            ParamTypeSummary {
+                tags,
+                source: src_flags,
+                ..ParamTypeSummary::any()
+            }
+        }
+        TypeKind::Union(members) => {
+            let mut acc = ParamTypeSummary {
+                tags: TypeTagBits::NONE,
+                source: src_flags,
+                ..ParamTypeSummary::any()
+            };
+            for m in members {
+                let ms = summarize_erly_type(
+                    ctx,
+                    m,
+                    src_flags,
+                    builder,
+                    atoms,
+                    intern_struct_key_tuple,
+                    depth + 1,
+                );
+                acc = acc.union(ms);
+            }
+            if acc.tags == TypeTagBits::NONE {
+                acc.tags = TypeTagBits::ANY;
+            }
+            acc
+        }
+        TypeKind::Atom(ak) => summarize_atom_kind(
+            ctx,
+            &ak,
+            src_flags,
+            builder,
+            atoms,
+            intern_struct_key_tuple,
+            depth,
+        ),
+    }
+}
+
+fn summarize_atom_kind(
+    ctx: &TypeCtx,
+    ak: &AtomKind,
+    src_flags: TypeSourceFlags,
+    builder: &mut TableBuilder,
+    atoms: &AtomTable,
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+    depth: u32,
+) -> ParamTypeSummary {
+    match ak {
+        AtomKind::AtomLit(a) => {
+            let is_bool = a.as_str() == "true" || a.as_str() == "false";
+            let aid = atoms.intern(a.as_str());
+            ParamTypeSummary {
+                tags: if is_bool {
+                    TypeTagBits::BOOLEAN
+                } else {
+                    TypeTagBits::ATOM
+                },
+                source: src_flags,
+                exact_tuple_arity: false,
+                min_tuple_arity: 0,
+                struct_shape_idx: NO_STRUCT_SHAPE,
+                adt_tag_atom: aid,
+                bounds: IntBounds::UNBOUNDED,
+            }
+        }
+        AtomKind::AtomAny => ParamTypeSummary {
+            tags: TypeTagBits::ATOM | TypeTagBits::BOOLEAN,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::IntRange(r) => {
+            let mut flags = 0u8;
+            let mut low = 0i64;
+            let mut high = 0i64;
+            if let IntBound::Value(lo) = r.low
+                && let Ok(lo64) = i64::try_from(lo)
+            {
+                flags |= IntBounds::HAS_LOW;
+                low = lo64;
+            }
+            if let IntBound::Value(hi) = r.high
+                && let Ok(hi64) = i64::try_from(hi)
+            {
+                flags |= IntBounds::HAS_HIGH;
+                high = hi64;
+            }
+            let bounds = IntBounds { flags, low, high };
+            let tags = if bounds.fits_i61() {
+                TypeTagBits::SMALL_I61
+            } else {
+                TypeTagBits::INTEGER
+            };
+            ParamTypeSummary {
+                tags,
+                source: src_flags,
+                exact_tuple_arity: false,
+                min_tuple_arity: 0,
+                struct_shape_idx: NO_STRUCT_SHAPE,
+                adt_tag_atom: NO_ADT_TAG,
+                bounds,
+            }
+        }
+        AtomKind::Float | AtomKind::FloatLit(_) => ParamTypeSummary {
+            tags: TypeTagBits::FINITE_FLOAT,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::Bitstring { unit, .. } => ParamTypeSummary {
+            tags: if *unit >= 8 && unit.is_multiple_of(8) {
+                TypeTagBits::BINARY
+            } else {
+                TypeTagBits::ANY_BITSTRING
+            },
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::Tuple(elems) => {
+            if elems.is_empty() {
+                return ParamTypeSummary {
+                    tags: TypeTagBits::EMPTY_TUPLE,
+                    source: src_flags,
+                    exact_tuple_arity: true,
+                    min_tuple_arity: 0,
+                    struct_shape_idx: NO_STRUCT_SHAPE,
+                    adt_tag_atom: NO_ADT_TAG,
+                    bounds: IntBounds::UNBOUNDED,
+                };
+            }
+            let ar = u16::try_from(elems.len()).unwrap_or(u16::MAX);
+            let tag_atom = match ctx.kind(elems[0]) {
+                TypeKind::Atom(AtomKind::AtomLit(a)) => atoms.intern(a.as_str()),
+                _ => NO_ADT_TAG,
+            };
+            ParamTypeSummary {
+                tags: TypeTagBits::TUPLE,
+                source: src_flags,
+                exact_tuple_arity: true,
+                min_tuple_arity: ar,
+                struct_shape_idx: NO_STRUCT_SHAPE,
+                adt_tag_atom: tag_atom,
+                bounds: IntBounds::UNBOUNDED,
+            }
+        }
+        AtomKind::TupleAny => ParamTypeSummary {
+            tags: TypeTagBits::ANY_TUPLE,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::EmptyList => ParamTypeSummary {
+            tags: TypeTagBits::NIL,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::Cons(_, _) => ParamTypeSummary {
+            tags: TypeTagBits::CONS,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::ProperList(_) => ParamTypeSummary {
+            tags: TypeTagBits::LIST,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::ImproperList(_) => ParamTypeSummary {
+            tags: TypeTagBits::LIST,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::Map(shape) => {
+            // Closed atom-keyed map / Elixir `%Struct{}` (`<= 32` keys, no optional/rest keys)
+            // is guaranteed to be `HDR_FLATMAP` with known sorted atom keys!
+            if shape.optional.is_empty()
+                && shape.rest.is_none()
+                && !shape.required.is_empty()
+                && shape.required.len() <= 32
+            {
+                let mut key_names: Vec<String> = Vec::with_capacity(shape.required.len());
+                let mut struct_name_atom: u32 = 0;
+                let mut all_atom_lits = true;
+                for (k_ty, v_ty) in &shape.required {
+                    match ctx.kind(*k_ty) {
+                        TypeKind::Atom(AtomKind::AtomLit(ka)) => {
+                            if ka.as_str() == "__struct__"
+                                && let TypeKind::Atom(AtomKind::AtomLit(va)) = ctx.kind(*v_ty)
+                            {
+                                struct_name_atom = atoms.intern(va.as_str());
+                            }
+                            key_names.push(ka.as_str().to_owned());
+                        }
+                        _ => {
+                            all_atom_lits = false;
+                            break;
+                        }
+                    }
+                }
+                if all_atom_lits {
+                    key_names.sort();
+                    key_names.dedup();
+                    let sorted_atoms: Vec<u32> =
+                        key_names.iter().map(|s| atoms.intern(s)).collect();
+                    let shape_idx = builder
+                        .upsert_struct_shape(
+                            struct_name_atom,
+                            sorted_atoms,
+                            intern_struct_key_tuple,
+                        )
+                        .unwrap_or(NO_STRUCT_SHAPE);
+                    return ParamTypeSummary {
+                        tags: TypeTagBits::FLAT_MAP,
+                        source: src_flags,
+                        exact_tuple_arity: false,
+                        min_tuple_arity: 0,
+                        struct_shape_idx: shape_idx,
+                        adt_tag_atom: NO_ADT_TAG,
+                        bounds: IntBounds::UNBOUNDED,
+                    };
+                }
+            }
+            ParamTypeSummary {
+                tags: TypeTagBits::ANY_MAP,
+                source: src_flags,
+                ..ParamTypeSummary::any()
+            }
+        }
+        AtomKind::Function(_, _) | AtomKind::FunctionAny | AtomKind::FunctionAnyArity(_) => {
+            ParamTypeSummary {
+                tags: TypeTagBits::FUN,
+                source: src_flags,
+                ..ParamTypeSummary::any()
+            }
+        }
+        AtomKind::Pid => ParamTypeSummary {
+            tags: TypeTagBits::PID,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::Port | AtomKind::Reference => ParamTypeSummary {
+            tags: TypeTagBits::PORT_OR_REF,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+        AtomKind::UserType(tref, args) => {
+            if let Some(body) = ctx.resolve_user_type_body(tref, args.len()) {
+                let instantiated = if args.is_empty() {
+                    body
+                } else {
+                    let subst: HashMap<ParamId, ErlyType> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| (ParamId(i as u32), t))
+                        .collect();
+                    erly_types::substitute_params(ctx, body, &subst)
+                };
+                return summarize_erly_type(
+                    ctx,
+                    instantiated,
+                    src_flags,
+                    builder,
+                    atoms,
+                    intern_struct_key_tuple,
+                    depth + 1,
+                );
+            }
+            ParamTypeSummary {
+                tags: TypeTagBits::ANY,
+                source: src_flags,
+                ..ParamTypeSummary::any()
+            }
+        }
+        AtomKind::Param(_) | AtomKind::Opaque(_, _) => ParamTypeSummary {
+            tags: TypeTagBits::ANY,
+            source: src_flags,
+            ..ParamTypeSummary::any()
+        },
+    }
+}
+
+// ============================================================================
+// Canonical 64-Bit Structural Signature Fingerprinting (Cross-Language)
+// ============================================================================
+
+fn hash_canonical_sig_bytes(prefix: &[u8], payload: &[u8]) -> u64 {
+    let mut h = Sha256::new();
+    h.update(b"DREAM_SIG_V1:");
+    h.update(prefix);
+    h.update(payload);
+    let digest = h.finalize();
+    let fp = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    if fp == UNTYPED_SIG_FINGERPRINT { 1 } else { fp }
+}
+
+fn fingerprint_lowered_spec(ctx: &TypeCtx, spec: &LoweredSpec) -> u64 {
+    let mut buf = Vec::with_capacity(128);
+    buf.push(spec.clauses.len().min(255) as u8);
+    for clause in &spec.clauses {
+        write_canonical_clause(ctx, clause, &mut buf);
+    }
+    hash_canonical_sig_bytes(b"fn:", &buf)
+}
+
+fn write_canonical_clause(ctx: &TypeCtx, clause: &LoweredClause, out: &mut Vec<u8>) {
+    let mut param_map: HashMap<ParamId, u32> = HashMap::new();
+    out.push(clause.args.len().min(255) as u8);
+    for &arg in &clause.args {
+        write_canonical_erly_type(ctx, arg, &mut param_map, out, 0);
+    }
+    out.push(b'>');
+    write_canonical_erly_type(ctx, clause.ret, &mut param_map, out, 0);
+}
+
+fn write_canonical_erly_type(
+    ctx: &TypeCtx,
+    ty: ErlyType,
+    param_map: &mut HashMap<ParamId, u32>,
+    out: &mut Vec<u8>,
+    depth: u32,
+) {
+    if depth > 10 {
+        out.push(b'*');
+        return;
+    }
+    match ctx.kind(ty) {
+        TypeKind::Any => out.push(b'*'),
+        TypeKind::None => out.push(b'!'),
+        TypeKind::Negation(inner) => {
+            out.push(b'~');
+            write_canonical_erly_type(ctx, inner, param_map, out, depth + 1);
+        }
+        TypeKind::Union(members) => {
+            let mut parts: Vec<Vec<u8>> = members
+                .into_iter()
+                .map(|m| {
+                    let mut sub = Vec::new();
+                    let mut sub_map = param_map.clone();
+                    write_canonical_erly_type(ctx, m, &mut sub_map, &mut sub, depth + 1);
+                    sub
+                })
+                .collect();
+            parts.sort();
+            parts.dedup();
+            if parts.len() == 1 {
+                out.extend_from_slice(&parts[0]);
+            } else {
+                out.push(b'|');
+                out.push(parts.len().min(255) as u8);
+                for p in parts {
+                    out.extend_from_slice(&p);
+                }
+            }
+        }
+        TypeKind::Intersection(members) => {
+            let mut parts: Vec<Vec<u8>> = members
+                .into_iter()
+                .map(|m| {
+                    let mut sub = Vec::new();
+                    let mut sub_map = param_map.clone();
+                    write_canonical_erly_type(ctx, m, &mut sub_map, &mut sub, depth + 1);
+                    sub
+                })
+                .collect();
+            parts.sort();
+            parts.dedup();
+            out.push(b'&');
+            out.push(parts.len().min(255) as u8);
+            for p in parts {
+                out.extend_from_slice(&p);
+            }
+        }
+        TypeKind::Atom(ak) => match ak {
+            AtomKind::AtomLit(a) => {
+                out.push(b'a');
+                let b = a.as_str().as_bytes();
+                out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            AtomKind::AtomAny => out.extend_from_slice(b"A"),
+            AtomKind::IntRange(r) => {
+                if r.low == IntBound::NegInf && r.high == IntBound::PosInf {
+                    out.push(b'I');
+                } else {
+                    out.push(b'i');
+                    write_int_bound(r.low, out);
+                    write_int_bound(r.high, out);
+                }
+            }
+            AtomKind::Float | AtomKind::FloatLit(_) => out.push(b'F'),
+            AtomKind::Bitstring { unit, base } => {
+                if unit == 8 && base == 0 {
+                    out.push(b'B');
+                } else {
+                    out.push(b'b');
+                    out.extend_from_slice(&unit.to_le_bytes());
+                    out.extend_from_slice(&base.to_le_bytes());
+                }
+            }
+            AtomKind::Tuple(elems) => {
+                out.push(b't');
+                out.extend_from_slice(&(elems.len() as u16).to_le_bytes());
+                for e in elems {
+                    write_canonical_erly_type(ctx, e, param_map, out, depth + 1);
+                }
+            }
+            AtomKind::TupleAny => out.push(b'T'),
+            AtomKind::EmptyList => out.push(b'0'),
+            AtomKind::Cons(h, t) => {
+                out.push(b'c');
+                write_canonical_erly_type(ctx, h, param_map, out, depth + 1);
+                write_canonical_erly_type(ctx, t, param_map, out, depth + 1);
+            }
+            AtomKind::ProperList(el) => {
+                // Canonicalize `ProperList(E)` as `|2(0, L(E))`? No, `ctx.proper_list(E)` is
+                // already a single BDD atom in `erly-types`!
+                out.push(b'L');
+                write_canonical_erly_type(ctx, el, param_map, out, depth + 1);
+            }
+            AtomKind::ImproperList(imp) => {
+                out.push(b'J');
+                write_canonical_erly_type(ctx, imp.head(), param_map, out, depth + 1);
+                write_canonical_erly_type(ctx, imp.term(), param_map, out, depth + 1);
+            }
+            AtomKind::Map(shape) => {
+                out.push(b'M');
+                out.extend_from_slice(&(shape.required.len() as u16).to_le_bytes());
+                for (k, v) in shape.required {
+                    write_canonical_erly_type(ctx, k, param_map, out, depth + 1);
+                    write_canonical_erly_type(ctx, v, param_map, out, depth + 1);
+                }
+                out.extend_from_slice(&(shape.optional.len() as u16).to_le_bytes());
+                for (k, v) in shape.optional {
+                    write_canonical_erly_type(ctx, k, param_map, out, depth + 1);
+                    write_canonical_erly_type(ctx, v, param_map, out, depth + 1);
+                }
+                match shape.rest {
+                    Some((rk, rv)) => {
+                        out.push(1);
+                        write_canonical_erly_type(ctx, rk, param_map, out, depth + 1);
+                        write_canonical_erly_type(ctx, rv, param_map, out, depth + 1);
+                    }
+                    None => out.push(0),
+                }
+            }
+            AtomKind::Function(args, ret) => {
+                out.push(b'f');
+                out.push(args.len().min(255) as u8);
+                for a in args {
+                    write_canonical_erly_type(ctx, a, param_map, out, depth + 1);
+                }
+                write_canonical_erly_type(ctx, ret, param_map, out, depth + 1);
+            }
+            AtomKind::FunctionAny => out.extend_from_slice(b"FA"),
+            AtomKind::FunctionAnyArity(ret) => {
+                out.extend_from_slice(b"FR");
+                write_canonical_erly_type(ctx, ret, param_map, out, depth + 1);
+            }
+            AtomKind::Pid => out.push(b'P'),
+            AtomKind::Port => out.push(b'O'),
+            AtomKind::Reference => out.push(b'R'),
+            AtomKind::Param(pid) => {
+                let next_idx = param_map.len() as u32;
+                let idx = *param_map.entry(pid).or_insert(next_idx);
+                out.push(b'V');
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+            AtomKind::UserType(tref, args) => {
+                if let Some(body) = ctx.resolve_user_type_body(&tref, args.len()) {
+                    let instantiated = if args.is_empty() {
+                        body
+                    } else {
+                        let subst: HashMap<ParamId, ErlyType> = args
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &t)| (ParamId(i as u32), t))
+                            .collect();
+                        erly_types::substitute_params(ctx, body, &subst)
+                    };
+                    write_canonical_erly_type(ctx, instantiated, param_map, out, depth + 1);
+                } else {
+                    out.push(b'U');
+                    let m_atom = tref.module().to_atom().ok();
+                    let m = m_atom.as_ref().map_or(&b""[..], |a| a.as_str().as_bytes());
+                    let n = tref.name().as_str().as_bytes();
+                    out.extend_from_slice(&(m.len() as u16).to_le_bytes());
+                    out.extend_from_slice(m);
+                    out.extend_from_slice(&(n.len() as u16).to_le_bytes());
+                    out.extend_from_slice(n);
+                    out.push(args.len().min(255) as u8);
+                    for &a in args.as_slice() {
+                        write_canonical_erly_type(ctx, a, param_map, out, depth + 1);
+                    }
+                }
+            }
+            AtomKind::Opaque(tref, args) => {
+                out.push(b'Q');
+                let m_atom = tref.module().to_atom().ok();
+                let m = m_atom.as_ref().map_or(&b""[..], |a| a.as_str().as_bytes());
+                let n = tref.name().as_str().as_bytes();
+                out.extend_from_slice(&(m.len() as u16).to_le_bytes());
+                out.extend_from_slice(m);
+                out.extend_from_slice(&(n.len() as u16).to_le_bytes());
+                out.extend_from_slice(n);
+                out.push(args.len().min(255) as u8);
+                for &a in args.as_slice() {
+                    write_canonical_erly_type(ctx, a, param_map, out, depth + 1);
+                }
+            }
+        },
+    }
+}
+
+fn write_int_bound(b: IntBound, out: &mut Vec<u8>) {
+    match b {
+        IntBound::NegInf => out.push(0),
+        IntBound::PosInf => out.push(2),
+        IntBound::Value(v) => {
+            out.push(1);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+// ============================================================================
+// Source 4a: Gleam `1.19.2` `.cache` (`erly-gleam-cache` `ModuleInterface`)
+// ============================================================================
+
+/// Converts a Gleam `/` module path (`"my_app/math/vec"`) to its BEAM atom spelling (`"my_app@math@vec"`).
+#[must_use]
+pub fn gleam_module_to_beam_name(gleam_mod: &str) -> String {
+    gleam_mod.replace('/', "@")
+}
+
+/// Converts a Gleam PascalCase constructor (`"SomeItem"`, `"Ok"`, `"Http2Error"`) to the snake_case
+/// atom Gleam's Erlang code generator emits (`"some_item"`, `"ok"`, `"http2_error"`).
+#[must_use]
+pub fn gleam_constructor_to_erlang_atom(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+                if prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower {
+                    out.push('_');
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn apply_gleam_interface(
+    builder: &mut TableBuilder,
+    iface: &ModuleInterface,
+    dep_interfaces: &[&ModuleInterface],
+    exports_map: &HashMap<(u32, u8), u32>,
+    atoms: &AtomTable,
+) {
+    let beam_mod = gleam_module_to_beam_name(&iface.name);
+    if builder.module_name.is_empty() {
+        builder.module_name = beam_mod.clone();
+    }
+
+    // 1. Custom-type variant arities (`types_value_constructors`).
+    for (type_name, ctors) in &iface.types_value_constructors {
+        let type_atom = atoms.intern(&gleam_constructor_to_erlang_atom(type_name));
+        for variant in &ctors.variants {
+            let tag_str = gleam_constructor_to_erlang_atom(&variant.name);
+            let tag_atom = atoms.intern(&tag_str);
+            let field_types: Vec<ParamTypeSummary> = variant
+                .parameters
+                .iter()
+                .map(|p| summarize_gleam_type(&p.type_, iface, atoms, 0))
+                .collect();
+            if !builder
+                .adt_variants
+                .iter()
+                .any(|(ta, va, _)| *ta == type_atom && *va == tag_atom)
+            {
+                builder
+                    .adt_variants
+                    .push((type_atom, tag_atom, field_types));
+            }
+        }
+    }
+
+    // 2. Module functions (`values` with `ValueConstructorVariant::ModuleFn`).
+    for (val_name, vc) in &iface.values {
+        let ValueConstructorVariant::ModuleFn { arity, .. } = &vc.variant else {
+            continue;
+        };
+        let Ok(arity_u8) = u8::try_from(*arity) else {
+            continue;
+        };
+        let Some((args_g, ret_g)) = unwrap_gleam_fn_type(&vc.type_) else {
+            continue;
+        };
+        if args_g.len() != usize::from(arity_u8) {
+            continue;
+        }
+        let params: Vec<ParamTypeSummary> = args_g
+            .iter()
+            .map(|t| summarize_gleam_type(t, iface, atoms, 0))
+            .collect();
+        let ret = summarize_gleam_type(ret_g, iface, atoms, 0);
+        let fp = fingerprint_gleam_fn(args_g, ret_g);
+        let arg_strs: Vec<String> = args_g.iter().map(render_gleam_type).collect();
+        let ret_str = render_gleam_type(ret_g);
+        let compact_sig = format!("({}) -> {ret_str}", arg_strs.join(", "));
+        let full_spec = format!("pub fn {val_name}({}) -> {ret_str}", arg_strs.join(", "));
+        let fun_atom = atoms.intern(val_name);
+        let is_exported = exports_map.contains_key(&(fun_atom, arity_u8))
+            || matches!(vc.publicity, erly_gleam_cache::types::Publicity::Public);
+
+        builder.merge_func(PendingFunc {
+            fun_atom,
+            fun_name: val_name.clone(),
+            arity: arity_u8,
+            is_exported,
+            source: TypeSourceFlags::GLEAM_CACHE,
+            params,
+            ret,
+            sig_fingerprint: fp,
+            spec_text: Some((full_spec, compact_sig, arg_strs, ret_str)),
+        });
+    }
+
+    // 3. Cross-module `references.value_references` resolved against `dep_interfaces`!
+    if !dep_interfaces.is_empty() {
+        let dep_by_name: HashMap<&str, &ModuleInterface> = dep_interfaces
+            .iter()
+            .map(|d| (d.name.as_str(), *d))
+            .collect();
+        for (ref_mod, ref_val) in iface.references.value_references.keys() {
+            if ref_mod == &iface.name {
+                continue;
+            }
+            let Some(&dep) = dep_by_name.get(ref_mod.as_str()) else {
+                continue;
+            };
+            let Some(vc) = dep.values.get(ref_val) else {
+                continue;
+            };
+            let ValueConstructorVariant::ModuleFn { arity, .. } = &vc.variant else {
+                continue;
+            };
+            let Ok(arity_u8) = u8::try_from(*arity) else {
+                continue;
+            };
+            let Some((args_g, ret_g)) = unwrap_gleam_fn_type(&vc.type_) else {
+                continue;
+            };
+            let fp = fingerprint_gleam_fn(args_g, ret_g);
+            let arg_strs: Vec<String> = args_g.iter().map(render_gleam_type).collect();
+            let ret_str = render_gleam_type(ret_g);
+            let expected_sig = format!("({}) -> {ret_str}", arg_strs.join(", "));
+            let dep_beam = gleam_module_to_beam_name(ref_mod);
+            builder.typed_imports.push(TypedImportContract {
+                mod_atom: atoms.intern(&dep_beam),
+                fun_atom: atoms.intern(ref_val),
+                arity: arity_u8,
+                caller_fun_atom: atoms.intern(&beam_mod),
+                caller_arity: 0,
+                sig_fingerprint: fp,
+                mod_name: alloc_code_slice(dep_beam.as_bytes()),
+                fun_name: alloc_code_slice(ref_val.as_bytes()),
+                caller_fun_name: alloc_code_slice(b"*"),
+                expected_sig: alloc_code_slice(expected_sig.as_bytes()),
+            });
+        }
+    }
+}
+
+fn unwrap_gleam_type(t: &GleamType) -> &GleamType {
+    match t {
+        GleamType::Var { type_ } => match type_.as_ref() {
+            GleamTypeVar::Link { type_: inner } => unwrap_gleam_type(inner),
+            _ => t,
+        },
+        _ => t,
+    }
+}
+
+fn unwrap_gleam_fn_type(t: &GleamType) -> Option<(&[GleamType], &GleamType)> {
+    match unwrap_gleam_type(t) {
+        GleamType::Fn { arguments, return_ } => Some((arguments, return_)),
+        _ => None,
+    }
+}
+
+fn summarize_gleam_type(
+    raw: &GleamType,
+    iface: &ModuleInterface,
+    atoms: &AtomTable,
+    depth: u32,
+) -> ParamTypeSummary {
+    let src = TypeSourceFlags::GLEAM_CACHE;
+    if depth > 10 {
+        let mut a = ParamTypeSummary::any();
+        a.source = src;
+        return a;
+    }
+    match unwrap_gleam_type(raw) {
+        GleamType::Named {
+            module,
+            name,
+            inferred_variant,
+            ..
+        } => {
+            if module == "gleam" {
+                match name.as_str() {
+                    "Int" => {
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::INTEGER,
+                            source: src,
+                            ..ParamTypeSummary::any()
+                        };
+                    }
+                    "Float" => {
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::FINITE_FLOAT,
+                            source: src,
+                            ..ParamTypeSummary::any()
+                        };
+                    }
+                    "Bool" => {
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::BOOLEAN,
+                            source: src,
+                            ..ParamTypeSummary::any()
+                        };
+                    }
+                    "String" => {
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::BINARY,
+                            source: src,
+                            ..ParamTypeSummary::any()
+                        };
+                    }
+                    "BitArray" => {
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::ANY_BITSTRING,
+                            source: src,
+                            ..ParamTypeSummary::any()
+                        };
+                    }
+                    "Nil" => {
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::ATOM,
+                            source: src,
+                            adt_tag_atom: atoms.intern("nil"),
+                            ..ParamTypeSummary::any()
+                        };
+                    }
+                    "List" => {
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::LIST,
+                            source: src,
+                            ..ParamTypeSummary::any()
+                        };
+                    }
+                    "Result" => {
+                        // Gleam `Result(Ok, Err)` is `{ok, Ok} | {error, Err}`: always a 2-tuple!
+                        return ParamTypeSummary {
+                            tags: TypeTagBits::TUPLE,
+                            source: src,
+                            exact_tuple_arity: true,
+                            min_tuple_arity: 2,
+                            struct_shape_idx: NO_STRUCT_SHAPE,
+                            adt_tag_atom: NO_ADT_TAG,
+                            bounds: IntBounds::UNBOUNDED,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            // Local custom type: inspect `types_value_constructors`!
+            if module == &iface.name
+                && let Some(ctors) = iface.types_value_constructors.get(name)
+                && !ctors.variants.is_empty()
+            {
+                let variants_slice: &[erly_gleam_cache::types::TypeValueConstructor] =
+                    if let Some(vidx) = inferred_variant
+                        && let Some(single) = ctors.variants.get(*vidx as usize)
+                    {
+                        core::slice::from_ref(single)
+                    } else {
+                        &ctors.variants
+                    };
+                let mut union = ParamTypeSummary {
+                    tags: TypeTagBits::NONE,
+                    source: src,
+                    ..ParamTypeSummary::any()
+                };
+                for v in variants_slice {
+                    let tag_atom = atoms.intern(&gleam_constructor_to_erlang_atom(&v.name));
+                    let vs = if v.parameters.is_empty() {
+                        ParamTypeSummary {
+                            tags: TypeTagBits::ATOM,
+                            source: src,
+                            adt_tag_atom: tag_atom,
+                            ..ParamTypeSummary::any()
+                        }
+                    } else {
+                        let tup_ar = u16::try_from(v.parameters.len() + 1).unwrap_or(u16::MAX);
+                        ParamTypeSummary {
+                            tags: TypeTagBits::TUPLE,
+                            source: src,
+                            exact_tuple_arity: true,
+                            min_tuple_arity: tup_ar,
+                            struct_shape_idx: NO_STRUCT_SHAPE,
+                            adt_tag_atom: tag_atom,
+                            bounds: IntBounds::UNBOUNDED,
+                        }
+                    };
+                    union = union.union(vs);
+                }
+                if union.tags != TypeTagBits::NONE {
+                    return union;
+                }
+            }
+            ParamTypeSummary {
+                tags: TypeTagBits::ANY,
+                source: src,
+                ..ParamTypeSummary::any()
+            }
+        }
+        GleamType::Tuple { elements } => {
+            if elements.is_empty() {
+                ParamTypeSummary {
+                    tags: TypeTagBits::EMPTY_TUPLE,
+                    source: src,
+                    exact_tuple_arity: true,
+                    min_tuple_arity: 0,
+                    ..ParamTypeSummary::any()
+                }
+            } else {
+                ParamTypeSummary {
+                    tags: TypeTagBits::TUPLE,
+                    source: src,
+                    exact_tuple_arity: true,
+                    min_tuple_arity: u16::try_from(elements.len()).unwrap_or(u16::MAX),
+                    ..ParamTypeSummary::any()
+                }
+            }
+        }
+        GleamType::Fn { .. } => ParamTypeSummary {
+            tags: TypeTagBits::FUN,
+            source: src,
+            ..ParamTypeSummary::any()
+        },
+        GleamType::Var { .. } => ParamTypeSummary {
+            tags: TypeTagBits::ANY,
+            source: src,
+            ..ParamTypeSummary::any()
+        },
+    }
+}
+
+fn fingerprint_gleam_fn(args: &[GleamType], ret: &GleamType) -> u64 {
+    // Emit the EXACT same canonical byte tags as `fingerprint_lowered_spec` (`1` clause, `args`,
+    // `'>'`, `ret`) so Gleam `fn(Int, Float) -> Float` and Erlang `-spec(integer(), float()) -> float()`
+    // produce identical 64-bit structural fingerprints!
+    let mut buf = Vec::with_capacity(64);
+    buf.push(1u8); // 1 clause
+    buf.push(args.len().min(255) as u8);
+    let mut var_map: HashMap<u64, u32> = HashMap::new();
+    for a in args {
+        write_canonical_gleam_type(a, &mut var_map, &mut buf, 0);
+    }
+    buf.push(b'>');
+    write_canonical_gleam_type(ret, &mut var_map, &mut buf, 0);
+    hash_canonical_sig_bytes(b"fn:", &buf)
+}
+
+fn write_canonical_gleam_type(
+    raw: &GleamType,
+    var_map: &mut HashMap<u64, u32>,
+    out: &mut Vec<u8>,
+    depth: u32,
+) {
+    if depth > 10 {
+        out.push(b'*');
+        return;
+    }
+    match unwrap_gleam_type(raw) {
+        GleamType::Named {
+            module,
+            name,
+            arguments,
+            ..
+        } => {
+            if module == "gleam" {
+                match name.as_str() {
+                    "Int" => {
+                        out.push(b'I');
+                        return;
+                    }
+                    "Float" => {
+                        out.push(b'F');
+                        return;
+                    }
+                    "String" => {
+                        out.push(b'B');
+                        return;
+                    }
+                    "BitArray" => {
+                        out.push(b'b');
+                        out.extend_from_slice(&1u32.to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        return;
+                    }
+                    "Bool" => {
+                        // Matches `boolean()` (`false | true` sorted union in `write_canonical_erly_type`)!
+                        out.push(b'|');
+                        out.push(2);
+                        out.push(b'a');
+                        out.extend_from_slice(&5u16.to_le_bytes());
+                        out.extend_from_slice(b"false");
+                        out.push(b'a');
+                        out.extend_from_slice(&4u16.to_le_bytes());
+                        out.extend_from_slice(b"true");
+                        return;
+                    }
+                    "Nil" => {
+                        out.push(b'a');
+                        out.extend_from_slice(&3u16.to_le_bytes());
+                        out.extend_from_slice(b"nil");
+                        return;
+                    }
+                    "List" if arguments.len() == 1 => {
+                        out.push(b'L');
+                        write_canonical_gleam_type(&arguments[0], var_map, out, depth + 1);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            out.push(b'U');
+            let m_str = gleam_module_to_beam_name(module);
+            let m = m_str.as_bytes();
+            let n = name.as_bytes();
+            out.extend_from_slice(&(m.len() as u16).to_le_bytes());
+            out.extend_from_slice(m);
+            out.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            out.extend_from_slice(n);
+            out.push(arguments.len().min(255) as u8);
+            for a in arguments {
+                write_canonical_gleam_type(a, var_map, out, depth + 1);
+            }
+        }
+        GleamType::Tuple { elements } => {
+            out.push(b't');
+            out.extend_from_slice(&(elements.len() as u16).to_le_bytes());
+            for e in elements {
+                write_canonical_gleam_type(e, var_map, out, depth + 1);
+            }
+        }
+        GleamType::Fn { arguments, return_ } => {
+            out.push(b'f');
+            out.push(arguments.len().min(255) as u8);
+            for a in arguments {
+                write_canonical_gleam_type(a, var_map, out, depth + 1);
+            }
+            write_canonical_gleam_type(return_, var_map, out, depth + 1);
+        }
+        GleamType::Var { type_ } => match type_.as_ref() {
+            GleamTypeVar::Generic { id } | GleamTypeVar::Unbound { id } => {
+                let next_idx = var_map.len() as u32;
+                let idx = *var_map.entry(*id).or_insert(next_idx);
+                out.push(b'V');
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+            GleamTypeVar::Link { type_: inner } => {
+                write_canonical_gleam_type(inner, var_map, out, depth + 1);
+            }
+        },
+    }
+}
+
+fn render_gleam_type(raw: &GleamType) -> String {
+    match unwrap_gleam_type(raw) {
+        GleamType::Named {
+            module,
+            name,
+            arguments,
+            ..
+        } => {
+            let head = if module == "gleam" {
+                match name.as_str() {
+                    "Int" => "integer()".to_owned(),
+                    "Float" => "float()".to_owned(),
+                    "Bool" => "boolean()".to_owned(),
+                    "String" => "binary()".to_owned(),
+                    "BitArray" => "bitstring()".to_owned(),
+                    "Nil" => "nil".to_owned(),
+                    "List" if arguments.len() == 1 => {
+                        return format!("[{}]", render_gleam_type(&arguments[0]));
+                    }
+                    other => other.to_owned(),
+                }
+            } else {
+                format!("{}.{}", gleam_module_to_beam_name(module), name)
+            };
+            if arguments.is_empty()
+                || module == "gleam"
+                    && matches!(
+                        name.as_str(),
+                        "Int" | "Float" | "Bool" | "String" | "BitArray" | "Nil"
+                    )
+            {
+                head
+            } else {
+                let rendered: Vec<String> = arguments.iter().map(render_gleam_type).collect();
+                format!("{head}({})", rendered.join(", "))
+            }
+        }
+        GleamType::Tuple { elements } => {
+            let rendered: Vec<String> = elements.iter().map(render_gleam_type).collect();
+            format!("{{{}}}", rendered.join(", "))
+        }
+        GleamType::Fn { arguments, return_ } => {
+            let rendered: Vec<String> = arguments.iter().map(render_gleam_type).collect();
+            format!(
+                "fun(({}) -> {})",
+                rendered.join(", "),
+                render_gleam_type(return_)
+            )
+        }
+        GleamType::Var { .. } => "term()".to_owned(),
+    }
+}
+
+// ============================================================================
+// Source 4b: Ancillary `.beam` `"DrmT"` (`DreamType`) IFF Chunk Codec
+// ============================================================================
+
+/// High-level descriptor for encoding an ancillary `"DrmT"` v1 `.beam` chunk (`encode_drmt_v1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrmtTypeDesc {
+    Any,
+    Int,
+    IntRange(i64, i64),
+    Float,
+    Bool,
+    Atom,
+    Binary,
+    Bitstring,
+    List,
+    Tuple(u16),
+    Adt { tag: String, field_arity: u16 },
+    Struct(Vec<String>),
+}
+
+/// Function entry inside a `"DrmT"` v1 chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrmtFunctionEntry {
+    pub name: String,
+    pub arity: u8,
+    pub params: Vec<DrmtTypeDesc>,
+    pub ret: DrmtTypeDesc,
+}
+
+/// Cross-module import signature entry inside a `"DrmT"` v1 chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrmtImportEntry {
+    pub module: String,
+    pub name: String,
+    pub arity: u8,
+    pub params: Vec<DrmtTypeDesc>,
+    pub ret: DrmtTypeDesc,
+}
+
+/// Encodes a `"DrmT"` v1 ETF payload (`{dream_type_v1, [{functions, ...}, {imports, ...}, {structs, ...}]}`).
+#[must_use]
+pub fn encode_drmt_v1(
+    functions: &[DrmtFunctionEntry],
+    imports: &[DrmtImportEntry],
+    structs: &[(String, Vec<String>)],
+) -> Vec<u8> {
+    let atom = |s: &str| {
+        Term::Atom(
+            s.parse::<Atom>()
+                .unwrap_or_else(|_| Atom::known("undefined")),
+        )
+    };
+    let int_term = |v: i64| {
+        if let Ok(b) = u8::try_from(v) {
+            Term::SmallInteger(b)
+        } else if let Ok(i32_v) = i32::try_from(v) {
+            Term::Integer(i32_v)
+        } else {
+            let sign = if v < 0 {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            };
+            let mut mag = v.unsigned_abs();
+            let mut digits = Vec::new();
+            while mag > 0 {
+                digits.push((mag & 0xFF) as u8);
+                mag >>= 8;
+            }
+            Term::BigInt(erly_etf::BigInt { sign, digits })
+        }
+    };
+    let list = |items: Vec<Term>| Term::List {
+        elements: items,
+        tail: Box::new(Term::Nil),
+    };
+    let encode_ty = |d: &DrmtTypeDesc| -> Term {
+        match d {
+            DrmtTypeDesc::Any => atom("any"),
+            DrmtTypeDesc::Int => atom("int"),
+            DrmtTypeDesc::IntRange(lo, hi) => {
+                Term::Tuple(vec![atom("int_range"), int_term(*lo), int_term(*hi)])
+            }
+            DrmtTypeDesc::Float => atom("float"),
+            DrmtTypeDesc::Bool => atom("bool"),
+            DrmtTypeDesc::Atom => atom("atom"),
+            DrmtTypeDesc::Binary => atom("binary"),
+            DrmtTypeDesc::Bitstring => atom("bitstring"),
+            DrmtTypeDesc::List => atom("list"),
+            DrmtTypeDesc::Tuple(ar) => Term::Tuple(vec![atom("tuple"), int_term(i64::from(*ar))]),
+            DrmtTypeDesc::Adt { tag, field_arity } => Term::Tuple(vec![
+                atom("adt"),
+                atom(tag),
+                int_term(i64::from(*field_arity)),
+            ]),
+            DrmtTypeDesc::Struct(keys) => Term::Tuple(vec![
+                atom("struct"),
+                list(keys.iter().map(|k| atom(k)).collect()),
+            ]),
+        }
+    };
+
+    let fn_terms: Vec<Term> = functions
+        .iter()
+        .map(|f| {
+            Term::Tuple(vec![
+                atom(&f.name),
+                Term::SmallInteger(f.arity),
+                list(f.params.iter().map(encode_ty).collect()),
+                encode_ty(&f.ret),
+            ])
+        })
+        .collect();
+
+    let imp_terms: Vec<Term> = imports
+        .iter()
+        .map(|imp| {
+            Term::Tuple(vec![
+                atom(&imp.module),
+                atom(&imp.name),
+                Term::SmallInteger(imp.arity),
+                list(imp.params.iter().map(encode_ty).collect()),
+                encode_ty(&imp.ret),
+            ])
+        })
+        .collect();
+
+    let st_terms: Vec<Term> = structs
+        .iter()
+        .map(|(sname, keys)| {
+            Term::Tuple(vec![
+                atom(sname),
+                list(keys.iter().map(|k| atom(k)).collect()),
+            ])
+        })
+        .collect();
+
+    let root = Term::Tuple(vec![
+        atom("dream_type_v1"),
+        list(vec![
+            Term::Tuple(vec![atom("functions"), list(fn_terms)]),
+            Term::Tuple(vec![atom("imports"), list(imp_terms)]),
+            Term::Tuple(vec![atom("structs"), list(st_terms)]),
+        ]),
+    ]);
+    erly_etf::encode_with_prefix(&root)
+}
+
+/// Appends an ancillary `"DrmT"` IFF chunk into an uncompressed `.beam` (`FOR1...BEAM`) container
+/// without altering `beam_lib:md5/1`.
+pub fn append_drmt_chunk(beam_bytes: &[u8], drmt_payload: &[u8]) -> Result<Vec<u8>, BeamError> {
+    if beam_bytes.len() < 12 || &beam_bytes[0..4] != b"FOR1" || &beam_bytes[8..12] != b"BEAM" {
+        return Err(BeamError::InvalidMagic);
+    }
+    let padded_payload_len = (drmt_payload.len() + 3) & !3;
+    let chunk_total = 8 + padded_payload_len;
+    let mut out = Vec::with_capacity(beam_bytes.len() + chunk_total);
+    out.extend_from_slice(beam_bytes);
+    out.extend_from_slice(DRMT_CHUNK_ID);
+    out.extend_from_slice(&(drmt_payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(drmt_payload);
+    let pad = padded_payload_len - drmt_payload.len();
+    out.resize(out.len() + pad, 0);
+    let form_body_len = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&form_body_len.to_be_bytes());
+    Ok(out)
+}
+
+fn distill_drmt_chunk(
+    builder: &mut TableBuilder,
+    mod_name: &str,
+    drmt_bytes: &[u8],
+    export_set: &HashSet<(u32, u8)>,
+    atoms: &AtomTable,
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+) {
+    // Malformed or unknown-version `DrmT` chunks degrade gracefully to Tier-1 (`§3.4`).
+    let Ok(decoded) = erly_etf::decode_with_prefix(drmt_bytes) else {
+        return;
+    };
+    let Term::Tuple(ref root) = decoded else {
+        return;
+    };
+    if root.len() != 2 || !matches!(&root[0], Term::Atom(v) if v.as_str() == "dream_type_v1") {
+        return;
+    }
+    let Term::List {
+        elements: sections, ..
+    } = &root[1]
+    else {
+        return;
+    };
+    for sec in sections {
+        let Term::Tuple(pair) = sec else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Term::Atom(sec_name) = &pair[0] else {
+            continue;
+        };
+        let Term::List {
+            elements: items, ..
+        } = &pair[1]
+        else {
+            continue;
+        };
+        match sec_name.as_str() {
+            "structs" => {
+                for item in items {
+                    let Term::Tuple(st) = item else {
+                        continue;
+                    };
+                    if st.len() == 2
+                        && let Term::Atom(sname) = &st[0]
+                        && let Some(keys) = atom_list_sorted(&st[1], atoms)
+                    {
+                        let s_atom = atoms.intern(sname.as_str());
+                        let _ = builder.upsert_struct_shape(s_atom, keys, intern_struct_key_tuple);
+                    }
+                }
+            }
+            "functions" => {
+                for item in items {
+                    let Term::Tuple(ft) = item else {
+                        continue;
+                    };
+                    if ft.len() != 4 {
+                        continue;
+                    }
+                    let (
+                        Term::Atom(fname),
+                        Some(arity),
+                        Term::List {
+                            elements: pterms, ..
+                        },
+                    ) = (&ft[0], term_to_u8(&ft[1]), &ft[2])
+                    else {
+                        continue;
+                    };
+                    if pterms.len() != usize::from(arity) {
+                        continue;
+                    }
+                    let mut params = Vec::with_capacity(pterms.len());
+                    let mut arg_strs = Vec::with_capacity(pterms.len());
+                    let mut fp_buf = Vec::new();
+                    fp_buf.push(1u8);
+                    fp_buf.push(arity);
+                    for pt in pterms {
+                        let (ps, label) = decode_drmt_type_term(
+                            pt,
+                            builder,
+                            atoms,
+                            intern_struct_key_tuple,
+                            &mut fp_buf,
+                        );
+                        params.push(ps);
+                        arg_strs.push(label);
+                    }
+                    fp_buf.push(b'>');
+                    let (ret, ret_str) = decode_drmt_type_term(
+                        &ft[3],
+                        builder,
+                        atoms,
+                        intern_struct_key_tuple,
+                        &mut fp_buf,
+                    );
+                    let fp = hash_canonical_sig_bytes(b"fn:", &fp_buf);
+                    let compact_sig = format!("({}) -> {ret_str}", arg_strs.join(", "));
+                    let full_spec = format!(
+                        "-spec {}({}) -> {ret_str}.",
+                        fname.as_str(),
+                        arg_strs.join(", ")
+                    );
+                    let fun_atom = atoms.intern(fname.as_str());
+                    builder.merge_func(PendingFunc {
+                        fun_atom,
+                        fun_name: fname.as_str().to_owned(),
+                        arity,
+                        is_exported: export_set.contains(&(fun_atom, arity)),
+                        source: TypeSourceFlags::DRMT_CHUNK,
+                        params,
+                        ret,
+                        sig_fingerprint: fp,
+                        spec_text: Some((full_spec, compact_sig, arg_strs, ret_str)),
+                    });
+                }
+            }
+            "imports" => {
+                for item in items {
+                    let Term::Tuple(it) = item else {
+                        continue;
+                    };
+                    if it.len() != 5 {
+                        continue;
+                    }
+                    let (
+                        Term::Atom(im_mod),
+                        Term::Atom(im_fun),
+                        Some(arity),
+                        Term::List {
+                            elements: pterms, ..
+                        },
+                    ) = (&it[0], &it[1], term_to_u8(&it[2]), &it[3])
+                    else {
+                        continue;
+                    };
+                    if pterms.len() != usize::from(arity) {
+                        continue;
+                    }
+                    let mut arg_strs = Vec::with_capacity(pterms.len());
+                    let mut fp_buf = Vec::new();
+                    fp_buf.push(1u8);
+                    fp_buf.push(arity);
+                    for pt in pterms {
+                        let (_, label) = decode_drmt_type_term(
+                            pt,
+                            builder,
+                            atoms,
+                            intern_struct_key_tuple,
+                            &mut fp_buf,
+                        );
+                        arg_strs.push(label);
+                    }
+                    fp_buf.push(b'>');
+                    let (_, ret_str) = decode_drmt_type_term(
+                        &it[4],
+                        builder,
+                        atoms,
+                        intern_struct_key_tuple,
+                        &mut fp_buf,
+                    );
+                    let fp = hash_canonical_sig_bytes(b"fn:", &fp_buf);
+                    let expected_sig = format!("({}) -> {ret_str}", arg_strs.join(", "));
+                    builder.typed_imports.push(TypedImportContract {
+                        mod_atom: atoms.intern(im_mod.as_str()),
+                        fun_atom: atoms.intern(im_fun.as_str()),
+                        arity,
+                        caller_fun_atom: atoms.intern(mod_name),
+                        caller_arity: 0,
+                        sig_fingerprint: fp,
+                        mod_name: alloc_code_slice(im_mod.as_str().as_bytes()),
+                        fun_name: alloc_code_slice(im_fun.as_str().as_bytes()),
+                        caller_fun_name: alloc_code_slice(b"*"),
+                        expected_sig: alloc_code_slice(expected_sig.as_bytes()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn decode_drmt_type_term(
+    t: &Term,
+    builder: &mut TableBuilder,
+    atoms: &AtomTable,
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+    fp_out: &mut Vec<u8>,
+) -> (ParamTypeSummary, String) {
+    let src = TypeSourceFlags::DRMT_CHUNK;
+    match t {
+        Term::Atom(a) => match a.as_str() {
+            "int" | "integer" => {
+                fp_out.push(b'I');
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::INTEGER,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "integer()".to_owned(),
+                )
+            }
+            "float" => {
+                fp_out.push(b'F');
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::FINITE_FLOAT,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "float()".to_owned(),
+                )
+            }
+            "bool" | "boolean" => {
+                fp_out.push(b'|');
+                fp_out.push(2);
+                fp_out.extend_from_slice(b"a\x05\x00falsea\x04\x00true");
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::BOOLEAN,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "boolean()".to_owned(),
+                )
+            }
+            "atom" => {
+                fp_out.push(b'A');
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::ATOM | TypeTagBits::BOOLEAN,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "atom()".to_owned(),
+                )
+            }
+            "binary" => {
+                fp_out.push(b'B');
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::BINARY,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "binary()".to_owned(),
+                )
+            }
+            "bitstring" => {
+                fp_out.push(b'b');
+                fp_out.extend_from_slice(&1u32.to_le_bytes());
+                fp_out.extend_from_slice(&0u32.to_le_bytes());
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::ANY_BITSTRING,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "bitstring()".to_owned(),
+                )
+            }
+            "list" => {
+                fp_out.extend_from_slice(b"L*");
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::LIST,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "list()".to_owned(),
+                )
+            }
+            _ => {
+                fp_out.push(b'*');
+                (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::ANY,
+                        source: src,
+                        ..ParamTypeSummary::any()
+                    },
+                    "term()".to_owned(),
+                )
+            }
+        },
+        Term::Tuple(elems) if elems.len() == 3 => {
+            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "int_range")
+                && let (Some(lo), Some(hi)) = (term_to_i64(&elems[1]), term_to_i64(&elems[2]))
+            {
+                fp_out.push(b'i');
+                write_int_bound(IntBound::Value(i128::from(lo)), fp_out);
+                write_int_bound(IntBound::Value(i128::from(hi)), fp_out);
+                let bounds = IntBounds::bounded(lo, hi);
+                let tags = if bounds.fits_i61() {
+                    TypeTagBits::SMALL_I61
+                } else {
+                    TypeTagBits::INTEGER
+                };
+                return (
+                    ParamTypeSummary {
+                        tags,
+                        source: src,
+                        bounds,
+                        ..ParamTypeSummary::any()
+                    },
+                    format!("{lo}..{hi}"),
+                );
+            }
+            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "adt")
+                && let (Term::Atom(tag), Some(far)) = (&elems[1], term_to_i64(&elems[2]))
+                && let Ok(far_u16) = u16::try_from(far)
+            {
+                let tag_atom = atoms.intern(tag.as_str());
+                if far_u16 == 0 {
+                    fp_out.push(b'a');
+                    let tb = tag.as_str().as_bytes();
+                    fp_out.extend_from_slice(&(tb.len() as u16).to_le_bytes());
+                    fp_out.extend_from_slice(tb);
+                    return (
+                        ParamTypeSummary {
+                            tags: TypeTagBits::ATOM,
+                            source: src,
+                            adt_tag_atom: tag_atom,
+                            ..ParamTypeSummary::any()
+                        },
+                        tag.as_str().to_owned(),
+                    );
+                }
+                let tot = far_u16.saturating_add(1);
+                fp_out.push(b't');
+                fp_out.extend_from_slice(&tot.to_le_bytes());
+                fp_out.push(b'a');
+                let tb = tag.as_str().as_bytes();
+                fp_out.extend_from_slice(&(tb.len() as u16).to_le_bytes());
+                fp_out.extend_from_slice(tb);
+                for _ in 0..far_u16 {
+                    fp_out.push(b'*');
+                }
+                return (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::TUPLE,
+                        source: src,
+                        exact_tuple_arity: true,
+                        min_tuple_arity: tot,
+                        adt_tag_atom: tag_atom,
+                        ..ParamTypeSummary::any()
+                    },
+                    format!("{{{}, ...}}/{tot}", tag.as_str()),
+                );
+            }
+            fp_out.push(b'*');
+            (
+                ParamTypeSummary {
+                    tags: TypeTagBits::ANY,
+                    source: src,
+                    ..ParamTypeSummary::any()
+                },
+                "term()".to_owned(),
+            )
+        }
+        Term::Tuple(elems) if elems.len() == 2 => {
+            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "tuple")
+                && let Some(ar) = term_to_i64(&elems[1])
+                && let Ok(ar_u16) = u16::try_from(ar)
+            {
+                fp_out.push(b't');
+                fp_out.extend_from_slice(&ar_u16.to_le_bytes());
+                for _ in 0..ar_u16 {
+                    fp_out.push(b'*');
+                }
+                return (
+                    ParamTypeSummary {
+                        tags: if ar_u16 == 0 {
+                            TypeTagBits::EMPTY_TUPLE
+                        } else {
+                            TypeTagBits::TUPLE
+                        },
+                        source: src,
+                        exact_tuple_arity: true,
+                        min_tuple_arity: ar_u16,
+                        ..ParamTypeSummary::any()
+                    },
+                    format!("tuple/{ar_u16}"),
+                );
+            }
+            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "struct")
+                && let Some(keys) = atom_list_sorted(&elems[1], atoms)
+            {
+                fp_out.push(b'M');
+                fp_out.extend_from_slice(&(keys.len() as u16).to_le_bytes());
+                let shape_idx = builder
+                    .upsert_struct_shape(0, keys, intern_struct_key_tuple)
+                    .unwrap_or(NO_STRUCT_SHAPE);
+                return (
+                    ParamTypeSummary {
+                        tags: TypeTagBits::FLAT_MAP,
+                        source: src,
+                        struct_shape_idx: shape_idx,
+                        ..ParamTypeSummary::any()
+                    },
+                    "map()".to_owned(),
+                );
+            }
+            fp_out.push(b'*');
+            (
+                ParamTypeSummary {
+                    tags: TypeTagBits::ANY,
+                    source: src,
+                    ..ParamTypeSummary::any()
+                },
+                "term()".to_owned(),
+            )
+        }
+        _ => {
+            fp_out.push(b'*');
+            (
+                ParamTypeSummary {
+                    tags: TypeTagBits::ANY,
+                    source: src,
+                    ..ParamTypeSummary::any()
+                },
+                "term()".to_owned(),
+            )
+        }
+    }
+}
+
+fn atom_list_sorted(t: &Term, atoms: &AtomTable) -> Option<Vec<u32>> {
+    let Term::List { elements, tail } = t else {
+        return None;
+    };
+    if !matches!(**tail, Term::Nil) {
+        return None;
+    }
+    let mut names = Vec::with_capacity(elements.len());
+    for el in elements {
+        let Term::Atom(a) = el else {
+            return None;
+        };
+        names.push(a.as_str().to_owned());
+    }
+    names.sort();
+    names.dedup();
+    Some(names.iter().map(|s| atoms.intern(s)).collect())
+}
+
+fn term_to_u8(t: &Term) -> Option<u8> {
+    match t {
+        Term::SmallInteger(b) => Some(*b),
+        Term::Integer(i) => u8::try_from(*i).ok(),
+        _ => None,
+    }
+}
+
+fn term_to_i64(t: &Term) -> Option<i64> {
+    match t {
+        Term::SmallInteger(b) => Some(i64::from(*b)),
+        Term::Integer(i) => Some(i64::from(*i)),
+        Term::BigInt(bi) => {
+            if bi.digits.len() > 8 {
+                return None;
+            }
+            let mut acc = 0u64;
+            for (shift, &d) in bi.digits.iter().enumerate() {
+                acc |= u64::from(d) << (shift * 8);
+            }
+            if bi.sign == erly_etf::Sign::Negative {
+                if acc == (1u64 << 63) {
+                    Some(i64::MIN)
+                } else {
+                    i64::try_from(acc).ok().map(|v| -v)
+                }
+            } else {
+                i64::try_from(acc).ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn term_to_utf8(t: &Term) -> Option<String> {
+    match t {
+        Term::Binary(b) => String::from_utf8(b.clone()).ok(),
+        Term::Atom(a) => Some(a.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Load-Time Narrow `-callback` Verification (`erly-behaviours`, `<= 50 µs`)
+// ============================================================================
+
+/// Validates `module`'s declared `-behaviour` / `@behaviour` attributes against loaded custom
+/// behaviour surfaces (or built-in OTP 29 / Elixir `1.20.5` standard surfaces when the behaviour
+/// module itself is not yet loaded in `CodeServer`).
+pub fn validate_module_behaviours<'a>(
+    module: &crate::CodeModule,
+    lookup_loaded_behaviour: impl Fn(u32) -> Option<&'a crate::CodeModule>,
+    atoms: Option<&AtomTable>,
+) -> Vec<BehaviourCheckWarning> {
+    if module.type_table.declared_behaviours.is_empty() {
+        return Vec::new();
+    }
+    let impl_mod_name = module
+        .type_table
+        .module_name_str()
+        .map(str::to_owned)
+        .or_else(|| atoms.and_then(|a| a.resolve(module.name_atom)))
+        .unwrap_or_else(|| "<module>".to_owned());
+    let Ok(impl_atom) = impl_mod_name.parse::<Atom>() else {
+        return Vec::new();
+    };
+
+    // Build minimal `erly_erl_ast::Module` with `-export` entries for `erly_behaviours::validate`.
+    let mut export_refs: Vec<AstFunRef> = Vec::with_capacity(module.exports_table.len());
+    for exp in &module.exports_table {
+        let fname_opt = module
+            .type_table
+            .find_function(exp.fun_atom, u8::try_from(exp.arity).unwrap_or(u8::MAX))
+            .and_then(|fs| {
+                module
+                    .type_table
+                    .string_at(fs.fun_name_idx)
+                    .map(str::to_owned)
+            })
+            .or_else(|| atoms.and_then(|a| a.resolve(exp.fun_atom)));
+        if let Some(fname) = fname_opt
+            && let Ok(fatom) = fname.parse::<Atom>()
+        {
+            export_refs.push(AstFunRef {
+                name: fatom,
+                arity: exp.arity,
+            });
+        }
+    }
+    let impl_ast = AstModule {
+        name: impl_atom,
+        forms: vec![Form::Export {
+            entries: export_refs,
+            anno: Anno::new(1),
+        }],
+    };
+
+    let mut warnings = Vec::new();
+    for (beh_atom_id, beh_name_bytes) in &module.type_table.declared_behaviours {
+        let Ok(beh_name) = core::str::from_utf8(beh_name_bytes) else {
+            continue;
+        };
+        let Ok(beh_sym) = beh_name.parse::<Atom>() else {
+            continue;
+        };
+
+        let mut return_expectations: Vec<(u32, String, u8, TypeTagBits)> = Vec::new();
+        let surface_opt: Option<CallbackSurface> = if let Some(loaded_beh) =
+            lookup_loaded_behaviour(*beh_atom_id)
+            && !loaded_beh.type_table.callbacks.is_empty()
+        {
+            let mut callbacks = Vec::with_capacity(loaded_beh.type_table.callbacks.len());
+            let mut optional = Vec::new();
+            for cb in &loaded_beh.type_table.callbacks {
+                let Some(cb_name) = loaded_beh
+                    .type_table
+                    .string_at(cb.fun_name_idx)
+                    .map(str::to_owned)
+                    .or_else(|| atoms.and_then(|a| a.resolve(cb.fun_atom)))
+                else {
+                    continue;
+                };
+                let Ok(cb_atom) = cb_name.parse::<Atom>() else {
+                    continue;
+                };
+                callbacks.push(CallbackDecl {
+                    name: cb_atom.clone(),
+                    arity: u32::from(cb.arity),
+                    clauses: Vec::new(),
+                });
+                if cb.is_optional {
+                    optional.push(AstFunRef {
+                        name: cb_atom,
+                        arity: u32::from(cb.arity),
+                    });
+                }
+                if cb.ret_tags.is_known() {
+                    return_expectations.push((cb.fun_atom, cb_name, cb.arity, cb.ret_tags));
+                }
+            }
+            Some(CallbackSurface {
+                behaviour: beh_sym,
+                callbacks,
+                optional,
+            })
+        } else {
+            builtin_standard_behaviour_surface(beh_name, beh_sym)
+        };
+
+        let Some(surface) = surface_opt else {
+            continue;
+        };
+
+        // Note: if `export_refs` had fewer entries than `module.exports_table` because `AtomTable`
+        // wasn't passed and an exported function had no `type_table` entry, cross-check against
+        // `module.exports` by atom id when `lookup_loaded_behaviour` provided `cb.fun_atom`!
+        let validation = validate(&impl_ast, &surface);
+        let mut missing_required: Vec<(String, u32)> = validation
+            .missing_required
+            .into_iter()
+            .filter(|m| {
+                // Double-check against `module.exports` `(fun_atom, arity)` when `atoms` or loaded
+                // behaviour atom ids can resolve it.
+                if let Ok(ar_u8) = u8::try_from(m.arity) {
+                    if let Some(at) = atoms
+                        && let Some(fa) = at.lookup(m.name.as_str())
+                        && module.exports.contains_key(&(fa, ar_u8))
+                    {
+                        return false;
+                    }
+                    if let Some(loaded_beh) = lookup_loaded_behaviour(*beh_atom_id)
+                        && let Some(cb_e) = loaded_beh.type_table.callbacks.iter().find(|c| {
+                            c.arity == ar_u8
+                                && loaded_beh.type_table.string_at(c.fun_name_idx)
+                                    == Some(m.name.as_str())
+                        })
+                        && module.exports.contains_key(&(cb_e.fun_atom, ar_u8))
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|f| (f.name.as_str().to_owned(), f.arity))
+            .collect();
+        missing_required.sort();
+
+        let mut incompatible_returns: Vec<(String, u8, String, String)> = Vec::new();
+        for (cb_fun_atom, cb_name, cb_arity, expected_ret_tags) in return_expectations {
+            if let Some(impl_fn) = module.type_table.find_function(cb_fun_atom, cb_arity)
+                && impl_fn.ret.tags.is_known()
+                && expected_ret_tags.semantic_disjoint(impl_fn.ret.tags)
+            {
+                let exp_p = ParamTypeSummary::from_tags(expected_ret_tags);
+                incompatible_returns.push((
+                    cb_name,
+                    cb_arity,
+                    exp_p.expected_type_label(),
+                    impl_fn.ret.expected_type_label(),
+                ));
+            }
+        }
+
+        if !missing_required.is_empty() || !incompatible_returns.is_empty() {
+            warnings.push(BehaviourCheckWarning {
+                module: impl_mod_name.clone(),
+                behaviour: beh_name.to_owned(),
+                missing_required,
+                incompatible_returns,
+            });
+        }
+    }
+    warnings
+}
+
+/// Verified against OTP `29.1.2` and Elixir `1.20.5-otp-29` `M:behaviour_info(callbacks|optional_callbacks)`.
+fn builtin_standard_behaviour_surface(name: &str, beh_atom: Atom) -> Option<CallbackSurface> {
+    let build = |req: &[(&str, u32)], opt: &[(&str, u32)]| -> CallbackSurface {
+        let mut callbacks = Vec::with_capacity(req.len() + opt.len());
+        let mut optional = Vec::with_capacity(opt.len());
+        for &(n, a) in req {
+            if let Ok(na) = n.parse::<Atom>() {
+                callbacks.push(CallbackDecl {
+                    name: na,
+                    arity: a,
+                    clauses: Vec::new(),
+                });
+            }
+        }
+        for &(n, a) in opt {
+            if let Ok(na) = n.parse::<Atom>() {
+                callbacks.push(CallbackDecl {
+                    name: na.clone(),
+                    arity: a,
+                    clauses: Vec::new(),
+                });
+                optional.push(AstFunRef { name: na, arity: a });
+            }
+        }
+        CallbackSurface {
+            behaviour: beh_atom,
+            callbacks,
+            optional,
+        }
+    };
+
+    match name {
+        "gen_server" => Some(build(
+            &[("init", 1), ("handle_call", 3), ("handle_cast", 2)],
+            &[
+                ("handle_info", 2),
+                ("handle_continue", 2),
+                ("terminate", 2),
+                ("code_change", 3),
+                ("format_status", 1),
+                ("format_status", 2),
+            ],
+        )),
+        "Elixir.GenServer" => Some(build(
+            &[("init", 1)],
+            &[
+                ("handle_call", 3),
+                ("handle_cast", 2),
+                ("handle_info", 2),
+                ("handle_continue", 2),
+                ("terminate", 2),
+                ("code_change", 3),
+                ("format_status", 1),
+                ("format_status", 2),
+            ],
+        )),
+        "supervisor" | "Elixir.Supervisor" | "Elixir.DynamicSupervisor" => {
+            Some(build(&[("init", 1)], &[]))
+        }
+        "gen_statem" => Some(build(
+            &[("init", 1), ("callback_mode", 0)],
+            &[
+                ("handle_event", 4),
+                ("StateName", 3),
+                ("terminate", 3),
+                ("code_change", 4),
+                ("format_status", 1),
+                ("format_status", 2),
+            ],
+        )),
+        "gen_event" => Some(build(
+            &[("init", 1), ("handle_event", 2), ("handle_call", 2)],
+            &[
+                ("handle_info", 2),
+                ("terminate", 2),
+                ("code_change", 3),
+                ("format_status", 1),
+                ("format_status", 2),
+            ],
+        )),
+        "application" | "Elixir.Application" => Some(build(
+            &[("start", 2), ("stop", 1)],
+            &[("config_change", 3), ("prep_stop", 1), ("start_phase", 3)],
+        )),
+        _ => None,
+    }
+}

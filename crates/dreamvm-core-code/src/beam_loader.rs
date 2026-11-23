@@ -355,8 +355,19 @@ pub fn load_beam_module_with(
         None => None,
     };
     let has_debug_table = debug_info.is_some();
-    let default_source = extract_non_erl_primary_source(&parsed, compile_info_etf.as_ref())
-        .unwrap_or_else(|| format!("{}.erl", disasm.module.as_str()));
+    let cinf_source = extract_cinf_source(compile_info_etf.as_ref());
+    let parsed_dbgi = match parsed.chunk(b"Dbgi") {
+        Some(raw_dbgi)
+            if crate::type_table::dbgi_bytes_have_type_or_behaviour_metadata(raw_dbgi.data)
+                || cinf_source.is_none() =>
+        {
+            parsed.dbgi().and_then(Result::ok)
+        }
+        _ => None,
+    };
+    let default_source =
+        extract_non_erl_primary_source(&parsed, cinf_source.as_deref(), parsed_dbgi.as_ref())
+            .unwrap_or_else(|| format!("{}.erl", disasm.module.as_str()));
     let named_files: std::collections::HashSet<&str> = line_table
         .as_ref()
         .map(|lt| lt.files.iter().map(String::as_str).collect())
@@ -502,6 +513,21 @@ pub fn load_beam_module_with(
         _ => RawWord::nil(),
     };
 
+    let drmt_raw = parsed
+        .chunk(crate::type_table::DRMT_CHUNK_ID)
+        .map(|c| c.data);
+    let type_table = crate::type_table::distill_beam_type_table(
+        mod_atom,
+        disasm.module.as_str(),
+        atoms,
+        parsed_dbgi.as_ref(),
+        attributes_etf.as_ref(),
+        drmt_raw,
+        &exports_raw,
+        &disasm.functions,
+        &mut |sorted_key_atoms| ctx.intern_struct_key_tuple_root(sorted_key_atoms),
+    );
+
     Ok(ctx.finish(
         functions,
         exports,
@@ -520,8 +546,30 @@ pub fn load_beam_module_with(
             disasm_functions,
             line_files: line_files_vec,
             line_spans,
+            type_table,
         },
     ))
+}
+
+/// Parses and lowers a Gleam `1.19.2+` `.beam` binary paired with its `.cache` `ModuleInterface`
+/// sidecar (`erly-gleam-cache`), populating `CodeModule::type_table` with custom ADT variant
+/// arities and `Int`/`Float` parameter/return types.
+pub fn load_beam_module_with_gleam_cache(
+    beam_bytes: &[u8],
+    gleam_cache_bytes: &[u8],
+    atoms: &AtomTable,
+) -> Result<CodeModule, BeamLoadError> {
+    let mut module = load_beam_module(beam_bytes, atoms)?;
+    let iface = erly_gleam_cache::parse(gleam_cache_bytes).map_err(|_| {
+        BeamLoadError::MalformedOperand {
+            op: "gleam_cache",
+            detail: "invalid Gleam 1.19+ .cache ModuleInterface payload",
+        }
+    })?;
+    module
+        .type_table
+        .attach_gleam_interface(&iface, &[], &module.exports, atoms);
+    Ok(module)
 }
 
 /// Whether a source filename belongs to a non-Erlang BEAM language (`.gleam`, `.ex`, `.exs`)
@@ -572,21 +620,32 @@ fn find_file_attr_in_forms(forms: &Term) -> Option<String> {
     None
 }
 
+fn extract_cinf_source(compile_info: Option<&Term>) -> Option<String> {
+    let Term::List { elements, .. } = compile_info? else {
+        return None;
+    };
+    for item in elements {
+        if let Term::Tuple(pair) = item
+            && pair.len() == 2
+            && matches!(&pair[0], Term::Atom(a) if a.as_str() == "source")
+            && let Some(src) = term_to_utf8_string(&pair[1])
+            && !src.is_empty()
+        {
+            return Some(src);
+        }
+    }
+    None
+}
+
 fn extract_non_erl_primary_source(
     parsed: &ParsedBeam<'_>,
-    compile_info: Option<&Term>,
+    cinf_source: Option<&str>,
+    parsed_dbgi: Option<&erly_beam_format::DebugInfo>,
 ) -> Option<String> {
-    if let Some(Term::List { elements, .. }) = compile_info {
-        for item in elements {
-            if let Term::Tuple(pair) = item
-                && pair.len() == 2
-                && matches!(&pair[0], Term::Atom(a) if a.as_str() == "source")
-                && let Some(src) = term_to_utf8_string(&pair[1])
-                && is_non_erl_source_path(&src)
-            {
-                return Some(src);
-            }
-        }
+    if let Some(src) = cinf_source
+        && is_non_erl_source_path(src)
+    {
+        return Some(src.to_owned());
     }
     if let Some(abst_chunk) = parsed.chunk(b"Abst")
         && let Ok(Term::Tuple(ref abst)) = erly_etf::decode_with_prefix(abst_chunk.data)
@@ -595,16 +654,12 @@ fn extract_non_erl_primary_source(
     {
         return Some(found);
     }
-    if let Some(dbgi_chunk) = parsed.chunk(b"Dbgi")
-        && let Ok(Term::Tuple(ref dbgi)) = erly_etf::decode_with_prefix(dbgi_chunk.data)
-        && dbgi.len() == 3
-        && let Term::Tuple(inner) = &dbgi[2]
-        && let Some(forms) = inner.first()
-        && let Some(found) = find_file_attr_in_forms(forms)
-    {
-        return Some(found);
+    match parsed_dbgi {
+        Some(erly_beam_format::DebugInfo::Erlang { abstract_code, .. }) => {
+            find_file_attr_in_forms(abstract_code)
+        }
+        _ => None,
     }
-    None
 }
 
 /// Whether a `debug_line` is a line marker rather than a function entry.
@@ -729,6 +784,7 @@ struct BeamLoadedMeta {
     disasm_functions: Vec<DisasmFunDesc>,
     line_files: Vec<String>,
     line_spans: Vec<LineSpanEntry>,
+    type_table: crate::type_table::ModuleTypeTable,
 }
 
 struct LowerCtx<'a> {
@@ -960,6 +1016,7 @@ impl<'a> LowerCtx<'a> {
                 alloc_code_slice(meta.line_files[i].as_bytes())
             }),
             line_spans: alloc_code_slice(&meta.line_spans),
+            type_table: meta.type_table,
             func_jit_slots,
             func_fast_rx_ptrs,
             func_jit_keepalives,
@@ -1017,6 +1074,25 @@ impl<'a> LowerCtx<'a> {
             self.raw_root_cache.insert(word.0, op);
         }
         Ok(op)
+    }
+
+    fn intern_struct_key_tuple_root(&mut self, sorted_key_atoms: &[u32]) -> Option<u32> {
+        if sorted_key_atoms.is_empty() || sorted_key_atoms.len() > 32 {
+            return None;
+        }
+        let root_idx = u32::try_from(self.root_literals.len()).ok()?;
+        if root_idx >= 0x4000 {
+            return None;
+        }
+        let idx = self.lit_words.len();
+        self.lit_words
+            .push(RawWord::tuple_header(sorted_key_atoms.len()));
+        for &aid in sorted_key_atoms {
+            self.lit_words.push(RawWord::atom(aid));
+        }
+        let tup_w = RawWord::direct(TAG_TUPLE, SPACE_LITERAL, idx);
+        self.root_literals.push(tup_w);
+        Some(root_idx)
     }
 
     fn lower_dst_reg(
