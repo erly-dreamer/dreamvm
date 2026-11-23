@@ -851,6 +851,209 @@ impl ClosedCoreSocketInfo {
     }
 }
 
+/// Audit callback invoked when a sandboxed network policy denies an operation (`(op, target)`).
+pub type NetAuditCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// CIDR network prefix used by [`CoreNetPolicy::EgressAllowlist`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    /// IPv4 network and prefix length (`0..=32`).
+    V4 {
+        /// Base IPv4 network address.
+        network: Ipv4Addr,
+        /// Prefix bit length (`0..=32`).
+        prefix_len: u8,
+    },
+    /// IPv6 network and prefix length (`0..=128`).
+    V6 {
+        /// Base IPv6 network address.
+        network: Ipv6Addr,
+        /// Prefix bit length (`0..=128`).
+        prefix_len: u8,
+    },
+}
+
+impl IpCidr {
+    /// Parses `"A.B.C.D/P"` or `"ADDR6/P"` (or a bare IP address as `/32` or `/128`).
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        let s = spec.trim();
+        if let Some((ip_part, p_part)) = s.split_once('/') {
+            let prefix_len: u8 = p_part.parse().ok()?;
+            if let Ok(v4) = ip_part.parse::<Ipv4Addr>() {
+                if prefix_len > 32 {
+                    return None;
+                }
+                return Some(Self::V4 {
+                    network: v4,
+                    prefix_len,
+                });
+            }
+            if let Ok(v6) = ip_part.parse::<Ipv6Addr>() {
+                if prefix_len > 128 {
+                    return None;
+                }
+                return Some(Self::V6 {
+                    network: v6,
+                    prefix_len,
+                });
+            }
+            None
+        } else if let Ok(v4) = s.parse::<Ipv4Addr>() {
+            Some(Self::V4 {
+                network: v4,
+                prefix_len: 32,
+            })
+        } else if let Ok(v6) = s.parse::<Ipv6Addr>() {
+            Some(Self::V6 {
+                network: v6,
+                prefix_len: 128,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Prefix length in bits.
+    #[must_use]
+    pub const fn prefix_len(&self) -> u8 {
+        match self {
+            Self::V4 { prefix_len, .. } | Self::V6 { prefix_len, .. } => *prefix_len,
+        }
+    }
+
+    /// Returns `true` when `ip` falls inside this CIDR prefix.
+    #[must_use]
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        match (*self, ip) {
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V4(v4),
+            ) => {
+                if prefix_len == 0 {
+                    return true;
+                }
+                let mask = u32::MAX << (32 - u32::from(prefix_len.min(32)));
+                (u32::from(network) & mask) == (u32::from(v4) & mask)
+            }
+            (
+                Self::V6 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V6(v6),
+            ) => {
+                if prefix_len == 0 {
+                    return true;
+                }
+                let mask = u128::MAX << (128 - u32::from(prefix_len.min(128)));
+                (u128::from(network) & mask) == (u128::from(v6) & mask)
+            }
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V6(v6),
+            ) => v6.to_ipv4_mapped().is_some_and(|v4| {
+                Self::V4 {
+                    network,
+                    prefix_len,
+                }
+                .contains(std::net::IpAddr::V4(v4))
+            }),
+            _ => false,
+        }
+    }
+}
+
+/// Returns `true` for loopback, unspecified, broadcast, multicast, RFC1918 private,
+/// CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`),
+/// and IPv6 ULA (`fc00::/7`) addresses.
+#[must_use]
+pub fn is_default_blocked_egress_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_default_blocked_egress_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Capability policy governing OS socket operations on a [`CoreSocketRegistry`].
+#[derive(Clone, Default)]
+pub enum CoreNetPolicy {
+    /// Unrestricted host networking (`VmProfile::TrustedNode` default).
+    #[default]
+    HostUnrestricted,
+    /// Deny all OS socket creation, bind, and egress (`eacces` + optional audit callback).
+    DenyAll {
+        /// Optional audit sink callback.
+        audit: Option<NetAuditCallback>,
+    },
+    /// Permit only outbound IP connections/datagrams to allowlisted CIDRs/ports, denying
+    /// loopback, RFC1918, and cloud metadata (`169.254.169.254`) unless explicitly matched by
+    /// a non-`/0` CIDR entry.
+    EgressAllowlist {
+        /// Allowlisted destination CIDRs.
+        cidrs: Arc<[IpCidr]>,
+        /// Optional destination port allowlist (empty = any port).
+        allow_ports: Arc<[u16]>,
+        /// Permit binding ephemeral loopback sockets (`127.0.0.1` / `::1`).
+        allow_loopback_bind: bool,
+        /// Maximum outbound connect/sendto checks before refusing (`u64::MAX` = unlimited).
+        max_connects: u64,
+        /// Shared counter of permitted outbound egress checks.
+        connect_count: Arc<AtomicU64>,
+        /// Optional audit sink callback.
+        audit: Option<NetAuditCallback>,
+    },
+}
+
+impl core::fmt::Debug for CoreNetPolicy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::HostUnrestricted => f.write_str("HostUnrestricted"),
+            Self::DenyAll { .. } => f.write_str("DenyAll"),
+            Self::EgressAllowlist {
+                cidrs,
+                allow_ports,
+                allow_loopback_bind,
+                max_connects,
+                ..
+            } => f
+                .debug_struct("EgressAllowlist")
+                .field("cidrs", cidrs)
+                .field("allow_ports", allow_ports)
+                .field("allow_loopback_bind", allow_loopback_bind)
+                .field("max_connects", max_connects)
+                .finish(),
+        }
+    }
+}
+
 /// Next-Gen socket handle registry backed by [`SharedColdResourceTable`].
 pub struct CoreSocketRegistry {
     table: SharedColdResourceTable,
@@ -863,6 +1066,7 @@ pub struct CoreSocketRegistry {
     sink: RwLock<Option<CoreSocketSignalSink>>,
     liveness: RwLock<Option<CoreProcessLiveness>>,
     file_descriptors: RwLock<Option<CoreSendfileSourceLookup>>,
+    net_policy: RwLock<CoreNetPolicy>,
     reactor_started: AtomicBool,
     reactor_stop: Arc<AtomicBool>,
     /// Dekker-ordered wakeup coalescing flag: avoids global pipe-write mutex storms under burst fanout.
@@ -887,12 +1091,150 @@ impl CoreSocketRegistry {
             sink: RwLock::new(None),
             liveness: RwLock::new(None),
             file_descriptors: RwLock::new(None),
+            net_policy: RwLock::new(CoreNetPolicy::HostUnrestricted),
             reactor_started: AtomicBool::new(false),
             reactor_stop: Arc::new(AtomicBool::new(false)),
             #[cfg(unix)]
             reactor_wake_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(unix)]
             reactor_wake_tx: Mutex::new(None),
+        }
+    }
+
+    /// Configures the [`CoreNetPolicy`] enforced by this socket registry.
+    pub fn set_net_policy(&self, policy: CoreNetPolicy) {
+        *self
+            .net_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Returns a clone of this registry's [`CoreNetPolicy`].
+    #[must_use]
+    pub fn net_policy(&self) -> CoreNetPolicy {
+        self.net_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Checks whether opening an OS socket is allowed (`domain_is_ip = AF_INET | AF_INET6`).
+    pub fn check_net_open(&self, domain_is_ip: bool, is_raw_or_fd: bool) -> bool {
+        match &*self
+            .net_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            CoreNetPolicy::HostUnrestricted => true,
+            CoreNetPolicy::DenyAll { audit } => {
+                if let Some(cb) = audit {
+                    cb("open", "socket");
+                }
+                false
+            }
+            CoreNetPolicy::EgressAllowlist { audit, .. } => {
+                if !domain_is_ip || is_raw_or_fd {
+                    if let Some(cb) = audit {
+                        cb("open", if is_raw_or_fd { "raw_or_fd" } else { "non_ip" });
+                    }
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// Checks whether binding an OS socket to `addr` is permitted.
+    pub fn check_net_bind(&self, addr: Option<SocketAddr>) -> bool {
+        match &*self
+            .net_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            CoreNetPolicy::HostUnrestricted => true,
+            CoreNetPolicy::DenyAll { audit } => {
+                if let Some(cb) = audit {
+                    let desc = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
+                    cb("bind", &desc);
+                }
+                false
+            }
+            CoreNetPolicy::EgressAllowlist {
+                allow_loopback_bind,
+                audit,
+                ..
+            } => {
+                let ok = *allow_loopback_bind
+                    && addr.is_some_and(|sa| {
+                        sa.ip().is_loopback() || (sa.ip().is_unspecified() && sa.port() == 0)
+                    });
+                if !ok && let Some(cb) = audit {
+                    let desc = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
+                    cb("bind", &desc);
+                }
+                ok
+            }
+        }
+    }
+
+    /// Checks whether connecting or sending a datagram to `addr` is permitted BEFORE the OS syscall.
+    pub fn check_net_egress(&self, op: &str, addr: Option<SocketAddr>) -> bool {
+        match &*self
+            .net_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            CoreNetPolicy::HostUnrestricted => true,
+            CoreNetPolicy::DenyAll { audit } => {
+                if let Some(cb) = audit {
+                    let desc = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
+                    cb(op, &desc);
+                }
+                false
+            }
+            CoreNetPolicy::EgressAllowlist {
+                cidrs,
+                allow_ports,
+                max_connects,
+                connect_count,
+                audit,
+                ..
+            } => {
+                let Some(sa) = addr else {
+                    if let Some(cb) = audit {
+                        cb(op, "non_ip");
+                    }
+                    return false;
+                };
+                if !allow_ports.is_empty() && !allow_ports.contains(&sa.port()) {
+                    if let Some(cb) = audit {
+                        cb(op, &sa.to_string());
+                    }
+                    return false;
+                }
+                let ip = sa.ip();
+                let blocked_range = is_default_blocked_egress_ip(ip);
+                let matched = cidrs.iter().any(|cidr| {
+                    cidr.contains(ip) && (!blocked_range || cidr.prefix_len() > 0)
+                });
+                if !matched {
+                    if let Some(cb) = audit {
+                        cb(op, &sa.to_string());
+                    }
+                    return false;
+                }
+                if *max_connects != u64::MAX {
+                    let prev = connect_count.fetch_add(1, Ordering::AcqRel);
+                    if prev >= *max_connects {
+                        connect_count.fetch_sub(1, Ordering::AcqRel);
+                        if let Some(cb) = audit {
+                            cb(op, &sa.to_string());
+                        }
+                        return false;
+                    }
+                }
+                true
+            }
         }
     }
 
@@ -2306,6 +2648,24 @@ fn parse_protocol(atoms: &AtomTable, w: RawWord) -> Option<(Option<Protocol>, i3
     }
 }
 
+/// Checks `current_core_socket_registry().check_net_open(...)` for classic `inet` port drivers.
+#[must_use]
+pub fn check_current_net_open(domain_is_ip: bool, is_raw_or_fd: bool) -> bool {
+    current_core_socket_registry().check_net_open(domain_is_ip, is_raw_or_fd)
+}
+
+/// Checks `current_core_socket_registry().check_net_bind(...)` for classic `inet` port drivers.
+#[must_use]
+pub fn check_current_net_bind(addr: Option<SocketAddr>) -> bool {
+    current_core_socket_registry().check_net_bind(addr)
+}
+
+/// Checks `current_core_socket_registry().check_net_egress(...)` for classic `inet` port drivers.
+#[must_use]
+pub fn check_current_net_egress(op: &str, addr: Option<SocketAddr>) -> bool {
+    current_core_socket_registry().check_net_egress(op, addr)
+}
+
 /// `prim_socket:nif_open/4` (`(Domain, Type, Protocol, Opts) -> {ok, SRef} | {error, Reason}`)
 pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -2330,6 +2690,13 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
     } else {
         return alloc_error_atom(env.ctx, env.atoms, "eprotonosupport");
     };
+    let reg = current_core_socket_registry();
+    if !reg.check_net_open(
+        matches!(dom_raw, libc::AF_INET | libc::AF_INET6),
+        typ_raw == libc::SOCK_RAW,
+    ) {
+        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
 
     match Socket::new(domain, socktype, proto) {
         Ok(sock) => {
@@ -2389,6 +2756,9 @@ pub fn cbif_prim_socket_nif_open_2<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     }
     let reg = current_core_socket_registry();
+    if !reg.check_net_open(true, true) {
+        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
     let bool_option = |name: &str, default: bool| {
         map_field(env, opts_w, name)
             .and_then(read_bool)
@@ -2496,6 +2866,9 @@ pub fn cbif_prim_socket_nif_bind_2<'ctx, 'call, 'vm>(
     let Ok(sa) = decode_sockaddr(env.ctx, env.atoms, addr_v.raw()) else {
         return alloc_invalid_setopt(env.ctx, env.atoms, true, "sockaddr");
     };
+    if !current_core_socket_registry().check_net_bind(sa.as_socket()) {
+        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
     let guard = res
         .inner
         .lock()
@@ -2765,6 +3138,9 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
     let Ok(sa) = decode_sockaddr(env.ctx, env.atoms, addr_raw) else {
         return alloc_invalid_setopt(env.ctx, env.atoms, true, "sockaddr");
     };
+    if !current_core_socket_registry().check_net_egress("connect", sa.as_socket()) {
+        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_raw);
     let conn_res = {
         let guard = res
@@ -3186,6 +3562,9 @@ fn cbif_socket_sendto_common_now<'ctx, 'call, 'vm>(
     let Ok(sa) = decode_sockaddr(env.ctx, env.atoms, dest_v.raw()) else {
         return alloc_invalid_setopt(env.ctx, env.atoms, true, "sockaddr");
     };
+    if !current_core_socket_registry().check_net_egress("sendto", sa.as_socket()) {
+        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.write_tries.fetch_add(1, Ordering::Relaxed);
     let send_res = {

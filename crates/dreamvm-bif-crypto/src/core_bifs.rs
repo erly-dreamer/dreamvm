@@ -18,7 +18,6 @@ use dreamvm_resources::CancelToken;
 use erly_symbols::Atom;
 use num_bigint::BigUint;
 use num_traits::Zero as _;
-use ring::rand::SecureRandom as _;
 
 use crate::cipher_selected::{
     AeadAlgorithm, AeadAppendedDirectOutput, AeadAppendedOutput, AeadDirectOutput, AeadOutput,
@@ -39,7 +38,7 @@ use crate::pkey_selected::{
     mldsa_failure, resolve_input, rsa_private_from_parts, rsa_sign_pkcs1, rsa_sign_pss,
     rsa_sign_pss_custom, rsa_verify_pkcs1, rsa_verify_pss, rsa_verify_pss_custom,
 };
-use crate::rand_selected::{bn_bytes, rand_below, system_random, unsigned_mpint};
+use crate::rand_selected::{bn_bytes, rand_below, unsigned_mpint};
 use crate::rsa_crypt_selected::{
     CryptFailure, CryptOptions, OaepOptions, Padding as RsaCryptPadding, crypt as rsa_crypt_op,
     nif_badarg as rsa_nif_badarg, supported_digest,
@@ -978,7 +977,7 @@ fn impl_strong_rand_bytes_nif<'call>(
         return call.return_atom_str("false");
     }
     bytes.resize(count, 0);
-    if system_random().fill(&mut bytes).is_err() {
+    if crate::rand_selected::fill_random_bytes(&mut bytes).is_err() {
         return call.return_atom_str("false");
     }
     call.return_bytes(&bytes)

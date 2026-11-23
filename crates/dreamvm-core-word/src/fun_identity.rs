@@ -11,7 +11,7 @@
 use std::sync::OnceLock;
 
 /// What term order reads for the funs of one module generation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FunIdentity {
     /// The module's name.
     pub module_atom: u32,

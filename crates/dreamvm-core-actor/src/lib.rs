@@ -596,6 +596,28 @@ impl MailboxQueue {
         }
     }
 
+    /// Reconstructs a `MailboxQueue` from compacted boot-snapshot entries and marker slots.
+    pub fn from_snapshot_parts(
+        entries: &[RawWord],
+        markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
+        unread_count: u32,
+    ) -> Self {
+        let mut vec = Vec::with_capacity_in(entries.len(), OriginAlloc::new());
+        vec.extend_from_slice(entries);
+        Self {
+            entries: vec,
+            markers,
+            unread_count,
+            side: None,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn unread_count_raw(&self) -> u32 {
+        self.unread_count
+    }
+
     fn side_mut(&mut self) -> &mut MailboxSide {
         self.side.get_or_insert_with(Default::default)
     }

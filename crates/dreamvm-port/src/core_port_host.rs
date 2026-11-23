@@ -195,6 +195,48 @@ impl CorePortAtoms {
     }
 }
 
+/// Audit callback invoked when a sandboxed port policy denies an operation (`(kind, target)`).
+pub type PortAuditCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Factory constructing an in-process [`PortDriver`] for `{spawn, Name}` in a sandboxed isolate.
+pub type VirtualPortFactory = Arc<dyn Fn(&str) -> Option<Box<dyn PortDriver>> + Send + Sync>;
+
+/// Capability policy governing `open_port/2` on [`CorePortHost`].
+#[derive(Clone, Default)]
+pub enum CorePortPolicy {
+    /// Unrestricted OS subprocess, FD, and driver ports (`VmProfile::TrustedNode` default).
+    #[default]
+    AllowAll,
+    /// Sandboxed isolate policy: denies all OS subprocesses (`{spawn, ...}` unless matched by
+    /// `virtual_ports`, `{spawn_executable, ...}`, `{fd, ...}`, `trace_ip`, `trace_file`) with
+    /// `eperm` (`ErrorKind::PermissionDenied`) before creating any OS process or adopting an FD.
+    Sandboxed {
+        /// Whether in-memory `ram_file_drv` ports are permitted.
+        allow_ram_file: bool,
+        /// Optional factory for named in-process Rust virtual port drivers.
+        virtual_ports: Option<VirtualPortFactory>,
+        /// Optional audit callback invoked on denied port creation.
+        audit: Option<PortAuditCallback>,
+    },
+}
+
+impl core::fmt::Debug for CorePortPolicy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::AllowAll => f.write_str("AllowAll"),
+            Self::Sandboxed {
+                allow_ram_file,
+                virtual_ports,
+                ..
+            } => f
+                .debug_struct("Sandboxed")
+                .field("allow_ram_file", allow_ram_file)
+                .field("has_virtual_ports", &virtual_ports.is_some())
+                .finish(),
+        }
+    }
+}
+
 /// Errors returned by [`CorePortHost`] operations (`badarg`, `badopt`, `system_limit`, `io`).
 #[derive(Debug)]
 pub enum CorePortErr {
@@ -841,6 +883,8 @@ pub struct CorePortHost {
     inet: Arc<InetHost>,
     /// For drivers that name a POSIX error when they end their port.
     atom_table: Arc<AtomTable>,
+    /// Capability policy governing `open_port/2`.
+    policy: std::sync::RwLock<CorePortPolicy>,
 }
 
 impl CorePortHost {
@@ -879,7 +923,25 @@ impl CorePortHost {
             environment: Arc::new(EnvStore::from_host()),
             inet,
             atom_table: Arc::clone(atoms),
+            policy: std::sync::RwLock::new(CorePortPolicy::AllowAll),
         }
+    }
+
+    /// Configures the [`CorePortPolicy`] enforced by [`Self::open_port`].
+    pub fn set_port_policy(&self, policy: CorePortPolicy) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Number of currently open ports tracked in `metas` (used by `SNAP-1` pre-I/O readiness check).
+    #[must_use]
+    pub fn active_external_port_count(&self) -> usize {
+        lock_poisoned(&self.metas)
+            .keys()
+            .filter(|&&raw_port| self.table.lookup_probe(RawWord(raw_port)).is_alive())
+            .count()
     }
 
     /// Spawn children from `environment`, the owning VM's table, instead of
@@ -1029,6 +1091,11 @@ impl CorePortHost {
         if owner_pid.as_pid().is_none() {
             return Err(CorePortErr::BadArg);
         }
+        let policy = self
+            .policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let table_cfg = CoreActorPortConfig {
             high_watermark: opts.high_watermark.max(1),
             low_watermark: opts.low_watermark.min(opts.high_watermark.max(1)),
@@ -1036,6 +1103,77 @@ impl CorePortHost {
             packet_format: opts.packet_format,
             emit_inet_reply: opts.emit_inet_reply,
         };
+        if let CorePortPolicy::Sandboxed {
+            allow_ram_file,
+            virtual_ports,
+            audit,
+        } = &policy
+        {
+            match &name {
+                CorePortOpenName::RamFile(cmd) if !*allow_ram_file => {
+                    if let Some(cb) = audit {
+                        cb("ram_file", cmd);
+                    }
+                    return Err(CorePortErr::Io(std::io::Error::from(
+                        ErrorKind::PermissionDenied,
+                    )));
+                }
+                CorePortOpenName::RamFile(_) | CorePortOpenName::Inet(_, _) => {}
+                CorePortOpenName::Spawn(cmd_str) => {
+                    if let Some(factory) = virtual_ports
+                        && let Some(driver) = factory(cmd_str)
+                    {
+                        let port = self.table.open_port(
+                            sched_home,
+                            owner_pid,
+                            PortDriverKind::Custom(driver),
+                            table_cfg,
+                            self.trap_host.as_ref(),
+                        )?;
+                        self.record_meta(port, cmd_str.clone(), None, &opts);
+                        return Ok(port);
+                    }
+                    if let Some(cb) = audit {
+                        cb("spawn", cmd_str);
+                    }
+                    return Err(CorePortErr::Io(std::io::Error::from(
+                        ErrorKind::PermissionDenied,
+                    )));
+                }
+                CorePortOpenName::SpawnExecutable(path) => {
+                    if let Some(cb) = audit {
+                        cb("spawn_executable", path);
+                    }
+                    return Err(CorePortErr::Io(std::io::Error::from(
+                        ErrorKind::PermissionDenied,
+                    )));
+                }
+                CorePortOpenName::Fd { input, output } => {
+                    if let Some(cb) = audit {
+                        cb("fd", &format!("{input}:{output}"));
+                    }
+                    return Err(CorePortErr::Io(std::io::Error::from(
+                        ErrorKind::PermissionDenied,
+                    )));
+                }
+                CorePortOpenName::TraceIp(cmd) => {
+                    if let Some(cb) = audit {
+                        cb("trace_ip", cmd);
+                    }
+                    return Err(CorePortErr::Io(std::io::Error::from(
+                        ErrorKind::PermissionDenied,
+                    )));
+                }
+                CorePortOpenName::TraceFile(cmd) => {
+                    if let Some(cb) = audit {
+                        cb("trace_file", cmd);
+                    }
+                    return Err(CorePortErr::Io(std::io::Error::from(
+                        ErrorKind::PermissionDenied,
+                    )));
+                }
+            }
+        }
 
         match name {
             CorePortOpenName::RamFile(command) => {

@@ -257,11 +257,18 @@ impl Desc {
         let Some(tmo) = be32(data) else {
             return error("einval");
         };
-        let target = match addr::decode(self.socket_family(), &data[4..]) {
-            Ok((a, _)) => a.os(),
+        let decoded = match addr::decode(self.socket_family(), &data[4..]) {
+            Ok((a, _)) => a,
             Err(e) => return error(e),
         };
-        let Some(target) = target else {
+        let ip_sock = match &decoded {
+            addr::Addr::Ip(sa) => Some(*sa),
+            addr::Addr::Local(_) => None,
+        };
+        if !dreamvm_bif_inet::check_current_net_egress("connect", ip_sock) {
+            return error("eacces");
+        }
+        let Some(target) = decoded.os() else {
             return error("einval");
         };
         let Some(fd) = self.socket.clone() else {

@@ -11953,6 +11953,132 @@ impl CodeServerView {
     }
 }
 
+/// Outcome of stepping a `SimCluster` under a bounded reduction fuel budget (`ISO-1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterFuelStep {
+    /// All runnable processes parked or completed before exhausting `max_reds`.
+    Quiescent { consumed_reds: u64 },
+    /// The watched `target_actor` exited before exhausting `max_reds`.
+    TargetCompleted { consumed_reds: u64 },
+    /// `erlang:halt` terminated the VM with `status`.
+    Halted { status: i32, consumed_reds: u64 },
+    /// Preempted cleanly at a turn boundary after consuming `>= max_reds` reductions.
+    FuelExhausted { consumed_reds: u64 },
+    /// Terminated cleanly because `IsolateQuotaAccount` tripped `ExhaustionPolicy::TerminateIsolate`.
+    QuotaTerminated { consumed_reds: u64 },
+}
+
+/// Errors reported when capturing resident actors for a `PrevalidatedBootImage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotActorError {
+    /// A resident actor is running a non-BEAM Rust home that cannot be frozen into `.rodata`.
+    NonBeamHome { pid: RawWord },
+    /// A resident actor has a live `HDR_MATCH_CTX` bitstring match cursor on its heap.
+    LiveMatchContextOnHeap { pid: RawWord, word_idx: usize },
+    /// A resident actor is mid-trap (`ParkedBif` / same-pid continuation) rather than parked cleanly.
+    TransientSuspensionActive { pid: RawWord },
+    /// A resident actor migrated off its home scheduler shard prior to snapshot capture.
+    MigratedSlotUnsupported { pid: RawWord },
+}
+
+/// Serializable subset of [`dreamvm_core_actor::ColdSuspendedState`] preserved across boot snapshots.
+#[derive(Clone, Debug)]
+pub struct ActorColdSnapshotMeta {
+    pub bound_scheduler: u16,
+    pub priority: dreamvm_core_actor::ProcessPriority,
+    pub system_process: bool,
+    pub outbound_monitors: Vec<OriginMonitor>,
+    pub active_aliases: Vec<u64>,
+    pub max_heap: MaxHeapSize,
+    pub off_heap_message_queue: bool,
+    pub min_heap_size: u64,
+    pub fullsweep_after: Option<u32>,
+    pub min_bin_vheap_size: u64,
+    pub hibernated: bool,
+    pub error_handler: Option<u32>,
+    pub sensitive: bool,
+}
+
+/// Compacted state of one resident BEAM actor exported for `PrevalidatedBootImage` (`SNAP-1`).
+#[derive(Clone)]
+pub struct ActorBootSnapshot {
+    pub sched_id: u16,
+    pub slot_idx: u32,
+    pub generation: u16,
+    pub initial_call: Option<(u32, u32, u8)>,
+    pub pid: RawWord,
+    pub status: ActorStatus,
+    pub trap_exit: bool,
+    pub gates: u32,
+    pub pc: u32,
+    pub reds: u32,
+    pub total_reds: u64,
+    pub timer_remaining_ms: Option<u64>,
+    pub reply_alias_token: u64,
+    pub msg_head: u32,
+    pub save_cursor: u32,
+    pub x: [RawWord; 6],
+    pub y_top: u32,
+    pub x_live: u16,
+    pub prio_save_cursor: u16,
+    pub x_ext: Vec<RawWord>,
+    pub old_words: Vec<RawWord>,
+    pub bins: Vec<Option<Arc<dreamvm_core_heap::region::TrackedBinBox>>>,
+    pub cold_handles: Vec<dreamvm_core_heap::cold_resources::ColdHandleId>,
+    pub group_leader: RawWord,
+    pub process_dict: Vec<(RawWord, RawWord)>,
+    pub mailbox_entries: Vec<RawWord>,
+    pub mailbox_markers: [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
+    pub mailbox_unread_count: u32,
+    pub monitors: Vec<MonitorEntry>,
+    pub links: Vec<RawWord>,
+    pub active_mod_id: u32,
+    pub call_frames: Vec<dreamvm_core_code::CallFrame>,
+    pub catch_frames: Vec<dreamvm_core_code::CatchFrame>,
+    pub saved_words: Vec<RawWord>,
+    pub cold_meta: Option<ActorColdSnapshotMeta>,
+}
+
+/// Input record to rehydrate one resident BEAM actor inside [`SimCluster::restore_snapshot_actors`].
+pub struct RestoredActorInput {
+    pub sched_id: u16,
+    pub slot_idx: u32,
+    pub generation: u16,
+    pub initial_call: Option<(u32, u32, u8)>,
+    pub pid: RawWord,
+    pub status: ActorStatus,
+    pub trap_exit: bool,
+    pub gates: u32,
+    pub pc: u32,
+    pub reds: u32,
+    pub total_reds: u64,
+    pub timer_remaining_ms: Option<u64>,
+    pub reply_alias_token: u64,
+    pub msg_head: u32,
+    pub save_cursor: u32,
+    pub x: [RawWord; 6],
+    pub y_top: u32,
+    pub x_live: u16,
+    pub prio_save_cursor: u16,
+    pub x_ext: Vec<RawWord>,
+    pub old_space: dreamvm_core_heap::OldSpace,
+    pub bins: Vec<Option<Arc<dreamvm_core_heap::region::TrackedBinBox>>>,
+    pub cold_carriers: Vec<dreamvm_core_heap::cold_resources::ColdRef>,
+    pub group_leader: RawWord,
+    pub process_dict: Vec<(RawWord, RawWord)>,
+    pub mailbox_entries: Vec<RawWord>,
+    pub mailbox_markers: [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
+    pub mailbox_unread_count: u32,
+    pub monitors: Vec<MonitorEntry>,
+    pub links: Vec<RawWord>,
+    pub module: Arc<CodeModule>,
+    pub active_mod_id: u32,
+    pub call_frames: Vec<dreamvm_core_code::CallFrame>,
+    pub catch_frames: Vec<dreamvm_core_code::CatchFrame>,
+    pub saved_words: Vec<RawWord>,
+    pub cold_meta: Option<ActorColdSnapshotMeta>,
+}
+
 /// Deterministic multi-scheduler discrete-event cluster:
 /// - Schedules `N` `SchedulerShard`s via a seeded `SplitMix64` PRNG (`seed`),
 /// - Compresses virtual time across all `N` `LocalTimerWheel`s in `O(1)` (`0.00ms` real sleep!),
@@ -12059,6 +12185,519 @@ impl SimCluster {
 
     pub fn set_default_gates(&self, gates: u32) {
         self.default_gates.store(gates, Ordering::Release);
+    }
+
+    /// Reseeds the cluster's `SplitMix64` scheduler selection PRNG (used by `CoreVm::from_snapshot`
+    /// so cloned runtime instances never share identical PRNG sequences unless `DeterministicSim` is set).
+    pub fn reseed_rng(&mut self, seed: u64) {
+        self.rng_state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    }
+
+    /// Sum of reductions recorded across all scheduler shards in [`PidSlotDirectory`].
+    #[must_use]
+    pub fn total_reductions(&self) -> u64 {
+        self.dir
+            .shards
+            .iter()
+            .map(|s| s.stats.reductions())
+            .fold(0u64, u64::wrapping_add)
+    }
+
+    /// Steps the cluster under a strict `max_reds` reduction fuel budget and optional active
+    /// `IsolateQuotaAccount`, returning cleanly at a `TurnOutcome` boundary.
+    pub fn run_with_fuel_and_quota<'a>(
+        &mut self,
+        max_reds: u64,
+        mut custom_beam: Option<&mut CustomBeamFn<'a>>,
+    ) -> ClusterFuelStep {
+        let mut consumed: u64 = 0;
+        let mut timer_advances = 0usize;
+        let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
+
+        loop {
+            if dreamvm_core_heap::quota::has_active_isolate_quota()
+                && dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.is_terminated_by_quota()
+                })
+                .unwrap_or(false)
+            {
+                return ClusterFuelStep::QuotaTerminated {
+                    consumed_reds: consumed,
+                };
+            }
+            if self.dir.is_real_time_clock() {
+                let now_ms = self.dir.current_clock_ms();
+                self.virtual_ms = now_ms;
+                let _ = self.dir.advance_bif_timers_to(now_ms);
+                for shard in &mut self.shards {
+                    shard.advance_timers_to(now_ms);
+                }
+            }
+            for _ in 0..64 {
+                for shard in &mut self.shards {
+                    shard.drain_spawns_and_signals();
+                }
+                if dreamvm_core_heap::quota::has_active_isolate_quota()
+                    && dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.is_terminated_by_quota()
+                    })
+                    .unwrap_or(false)
+                {
+                    return ClusterFuelStep::QuotaTerminated {
+                        consumed_reds: consumed,
+                    };
+                }
+                let code_progressed = self.service_code_traps();
+                if let Some(code) = self.halt_status {
+                    return ClusterFuelStep::Halted {
+                        status: code,
+                        consumed_reds: consumed,
+                    };
+                }
+                if self
+                    .target_actor
+                    .is_some_and(|pid| self.completed_record(pid).is_some())
+                {
+                    return ClusterFuelStep::TargetCompleted {
+                        consumed_reds: consumed,
+                    };
+                }
+                if !code_progressed
+                    && !self
+                        .shards
+                        .iter()
+                        .any(SchedulerShard::has_pending_inbox_work)
+                {
+                    break;
+                }
+            }
+
+            ready_scheds.clear();
+            for (idx, shard) in self.shards.iter().enumerate() {
+                if !shard.run_queue.is_empty() {
+                    ready_scheds.push(idx);
+                }
+            }
+
+            if ready_scheds.is_empty() {
+                let shard_min = self
+                    .shards
+                    .iter()
+                    .filter_map(|s| s.timer_wheel.earliest_active_deadline())
+                    .min();
+                let earliest = match (shard_min, self.dir.earliest_bif_timer_deadline()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                if self.dir.is_real_time_clock() {
+                    let waiting_target = self
+                        .target_actor
+                        .is_some_and(|pid| self.completed_record(pid).is_none());
+                    if !waiting_target && earliest.is_none() && self.active_on_loads.is_empty() {
+                        return ClusterFuelStep::Quiescent {
+                            consumed_reds: consumed,
+                        };
+                    }
+                    let now_ms = self.dir.current_clock_ms();
+                    if let Some(d) = earliest
+                        && d <= now_ms
+                    {
+                        continue;
+                    }
+                    if consumed >= max_reds {
+                        return ClusterFuelStep::FuelExhausted {
+                            consumed_reds: consumed,
+                        };
+                    }
+                    let wait_ms = earliest
+                        .map(|d| d.saturating_sub(now_ms).clamp(1, 10))
+                        .unwrap_or(5);
+                    self.dir.shards[0].park(
+                        Duration::from_millis(wait_ms),
+                        self.dir.statistics.msacc_enabled(),
+                    );
+                    continue;
+                }
+                if timer_advances >= 4096 {
+                    return ClusterFuelStep::Quiescent {
+                        consumed_reds: consumed,
+                    };
+                }
+                let Some(next_ms) = earliest else {
+                    return ClusterFuelStep::Quiescent {
+                        consumed_reds: consumed,
+                    };
+                };
+                timer_advances += 1;
+                let target_ms = next_ms.max(self.virtual_ms);
+                self.virtual_ms = target_ms;
+                self.wake_epochs_ms.push(target_ms);
+                let fired_bif = self.dir.advance_bif_timers_to(target_ms);
+                for shard in &mut self.shards {
+                    shard.advance_timers_to(target_ms);
+                }
+                if fired_bif == 0 && self.shards.iter().all(|s| !s.has_work()) {
+                    return ClusterFuelStep::Quiescent {
+                        consumed_reds: consumed,
+                    };
+                }
+                continue;
+            }
+
+            if consumed >= max_reds {
+                return ClusterFuelStep::FuelExhausted {
+                    consumed_reds: consumed,
+                };
+            }
+
+            let remaining = max_reds - consumed;
+            let slice_budget = remaining.clamp(1, 4_000) as u32;
+            let pick = (self.next_u64() as usize) % ready_scheds.len();
+            let sched_idx = ready_scheds[pick];
+            let before_reds = self.total_reductions();
+            let stepped = self.shards[sched_idx]
+                .step_one_turn_with(slice_budget, custom_beam.as_deref_mut());
+            let delta = self.total_reductions().wrapping_sub(before_reds);
+            if stepped {
+                consumed = consumed.saturating_add(delta.max(1));
+                if let Some(code) = self.shards[sched_idx].halt_status {
+                    self.halt_status = Some(code);
+                    return ClusterFuelStep::Halted {
+                        status: code,
+                        consumed_reds: consumed,
+                    };
+                }
+            }
+            if dreamvm_core_heap::quota::has_active_isolate_quota()
+                && dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.is_terminated_by_quota()
+                })
+                .unwrap_or(false)
+            {
+                return ClusterFuelStep::QuotaTerminated {
+                    consumed_reds: consumed,
+                };
+            }
+            if self
+                .target_actor
+                .is_some_and(|pid| self.completed_record(pid).is_some())
+            {
+                return ClusterFuelStep::TargetCompleted {
+                    consumed_reds: consumed,
+                };
+            }
+            if consumed >= max_reds {
+                return ClusterFuelStep::FuelExhausted {
+                    consumed_reds: consumed,
+                };
+            }
+        }
+    }
+
+    /// Compacts all live resident BEAM actors into `SPACE_OLD` (`0` `HDR_MATCH_CTX` words) and
+    /// exports their state for `PrevalidatedBootImage` capture (`SNAP-1`).
+    pub fn compact_and_export_snapshot_actors(
+        &mut self,
+    ) -> Result<Vec<ActorBootSnapshot>, SnapshotActorError> {
+        for _ in 0..8 {
+            for shard in &mut self.shards {
+                shard.drain_spawns_and_signals();
+            }
+            if !self.service_code_traps()
+                && !self
+                    .shards
+                    .iter()
+                    .any(SchedulerShard::has_pending_inbox_work)
+            {
+                break;
+            }
+        }
+        let lit_snap = self.code_server.literal_pool().snapshot();
+        let mut out = Vec::new();
+        for shard in &mut self.shards {
+            let sched_id = shard.sched_id;
+            let mut active = shard.active_slot_indices.clone();
+            active.sort_unstable();
+            for slot_idx in active {
+                let Some(Some(actor)) = shard.slots.get_mut(slot_idx as usize) else {
+                    continue;
+                };
+                if matches!(
+                    actor.hot.status,
+                    ActorStatus::Completed | ActorStatus::Faulted
+                ) {
+                    continue;
+                }
+                let pid = actor.hot.pid;
+                let Some((p_sched, generation, p_slot)) = pid.as_pid() else {
+                    return Err(SnapshotActorError::NonBeamHome { pid });
+                };
+                if p_sched != sched_id || p_slot != slot_idx {
+                    return Err(SnapshotActorError::MigratedSlotUnsupported { pid });
+                }
+                if let Some(cold) = actor.exec.cold_suspended.as_ref() {
+                    if cold.parked_bif.is_some()
+                        || !cold.suspended_continuations.is_empty()
+                        || cold.pending_service_step.is_some()
+                        || cold.pending_fiber_outcome.is_some()
+                    {
+                        return Err(SnapshotActorError::TransientSuspensionActive { pid });
+                    }
+                }
+                let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                    return Err(SnapshotActorError::NonBeamHome { pid });
+                };
+                actor.exec.heap.lit = lit_snap.clone();
+                let hot_x = &mut actor.hot.x;
+                let x_ext = &mut actor.exec.x_ext;
+                let saved_words = &mut beam.saved_words;
+                let mailbox = &mut actor.exec.mailbox;
+                let msg_head = actor.hot.msg_head;
+                let cold_suspended = &mut actor.exec.cold_suspended;
+                if let Err(word_idx) = actor.exec.heap.compact_into_old_for_snapshot(|relocate| {
+                    for r in hot_x.iter_mut() {
+                        relocate(r);
+                    }
+                    for r in x_ext.iter_mut() {
+                        relocate(r);
+                    }
+                    for r in saved_words.iter_mut() {
+                        relocate(r);
+                    }
+                    mailbox.visit_live_roots_mut(msg_head, relocate);
+                    if let Some(cold) = cold_suspended.as_deref_mut()
+                        && let Some(tok) = cold.seq_token.as_mut()
+                    {
+                        relocate(&mut tok.label);
+                        relocate(&mut tok.sender);
+                    }
+                }) {
+                    return Err(SnapshotActorError::LiveMatchContextOnHeap { pid, word_idx });
+                }
+                beam.young_stack_watermark = beam.saved_words.len();
+                beam.ic_table.fill(0);
+                actor.hot.young_top = 0;
+                actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+
+                let timer_remaining_ms = if actor.hot.active_timer.is_some() {
+                    let rem = shard.timer_wheel.cancel(actor.hot.active_timer);
+                    if let Some(ms) = rem {
+                        actor.hot.active_timer = shard.timer_wheel.schedule(ms, pid.0);
+                    }
+                    rem
+                } else {
+                    None
+                };
+
+                let initial_call = self
+                    .dir
+                    .slot_for_pid(pid)
+                    .and_then(|slot| slot.initial_call());
+                let bins = actor.exec.heap.bins.export_snapshot_slots();
+                let cold_handles = actor.exec.heap.cold.export_handle_ids();
+                let cold_meta = actor
+                    .exec
+                    .cold_suspended
+                    .as_ref()
+                    .map(|c| ActorColdSnapshotMeta {
+                        bound_scheduler: c.bound_scheduler,
+                        priority: c.priority,
+                        system_process: c.system_process,
+                        outbound_monitors: c.outbound_monitors.iter().copied().collect(),
+                        active_aliases: c.active_aliases.iter().copied().collect(),
+                        max_heap: c.max_heap,
+                        off_heap_message_queue: c.off_heap_message_queue,
+                        min_heap_size: c.min_heap_size,
+                        fullsweep_after: c.fullsweep_after,
+                        min_bin_vheap_size: c.min_bin_vheap_size,
+                        hibernated: c.hibernated,
+                        error_handler: c.error_handler,
+                        sensitive: c.sensitive,
+                    });
+                out.push(ActorBootSnapshot {
+                    sched_id,
+                    slot_idx,
+                    generation,
+                    initial_call,
+                    pid,
+                    status: actor.hot.status,
+                    trap_exit: actor.hot.trap_exit,
+                    gates: actor.hot.gates,
+                    pc: actor.hot.pc,
+                    reds: actor.hot.reds,
+                    total_reds: actor.hot.total_reds,
+                    timer_remaining_ms,
+                    reply_alias_token: actor.hot.reply_alias_token,
+                    msg_head: actor.hot.msg_head,
+                    save_cursor: actor.hot.save_cursor,
+                    x: actor.hot.x,
+                    y_top: actor.hot.y_top,
+                    x_live: actor.hot.x_live,
+                    prio_save_cursor: actor.hot.prio_save_cursor,
+                    x_ext: actor.exec.x_ext.iter().copied().collect(),
+                    old_words: actor.exec.heap.old.as_slice().to_vec(),
+                    bins,
+                    cold_handles,
+                    group_leader: actor.exec.heap.group_leader,
+                    process_dict: actor.exec.heap.process_dict_slice().to_vec(),
+                    mailbox_entries: actor.exec.mailbox.entries.iter().copied().collect(),
+                    mailbox_markers: actor.exec.mailbox.markers,
+                    mailbox_unread_count: actor.exec.mailbox.unread_count_raw(),
+                    monitors: actor.exec.monitors.iter().copied().collect(),
+                    links: actor.exec.links.iter().copied().collect(),
+                    active_mod_id: beam.active_mod_id,
+                    call_frames: beam.call_frames.iter().copied().collect(),
+                    catch_frames: beam.catch_frames.iter().copied().collect(),
+                    saved_words: beam.saved_words.iter().copied().collect(),
+                    cold_meta,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rehydrates resident BEAM actors from `PrevalidatedBootImage` (`OldSpace::StaticBorrowed` or
+    /// `OldSpace::SharedSlice`) at their exact `(sched_id, slot_idx, generation)` coordinates.
+    pub fn restore_snapshot_actors(
+        &mut self,
+        actors: Vec<RestoredActorInput>,
+        reg_names: &[(u32, RawWord)],
+    ) {
+        let live_slots: Vec<(u16, u32, u16, Option<(u32, u32, u8)>)> = actors
+            .iter()
+            .map(|a| (a.sched_id, a.slot_idx, a.generation, a.initial_call))
+            .collect();
+        self.dir.restore_snapshot_directory(&live_slots, reg_names);
+        let lit_snap = self.code_server.literal_pool().snapshot();
+
+        for item in actors {
+            let sched_idx = (item.sched_id as usize) % self.shards.len();
+            let shard = &mut self.shards[sched_idx];
+            shard.register_active_slot(item.slot_idx);
+
+            let young_cap = item
+                .cold_meta
+                .as_ref()
+                .filter(|c| c.hibernated)
+                .map_or(64, |_| 8);
+            let mut heap =
+                RegionOwner::from_snapshot_old_space(young_cap, item.old_space, lit_snap.clone());
+            heap.bins = dreamvm_core_heap::region::OffHeapBinTable::from_snapshot_slots(item.bins);
+            heap.cold =
+                dreamvm_core_heap::cold_resources::ColdCustodyTable::from_snapshot_carriers(
+                    item.cold_carriers,
+                );
+            heap.group_leader = item.group_leader;
+            if !item.process_dict.is_empty() {
+                let dict = heap.process_dict_vec_mut();
+                dict.extend_from_slice(&item.process_dict);
+            }
+
+            let mut x_ext_vec = Vec::with_capacity_in(item.x_ext.len(), OriginAlloc::new());
+            x_ext_vec.extend_from_slice(&item.x_ext);
+
+            let mailbox = dreamvm_core_actor::MailboxQueue::from_snapshot_parts(
+                &item.mailbox_entries,
+                item.mailbox_markers,
+                item.mailbox_unread_count,
+            );
+            let mut monitors = Vec::with_capacity_in(item.monitors.len(), OriginAlloc::new());
+            monitors.extend_from_slice(&item.monitors);
+            let mut links = Vec::with_capacity_in(item.links.len(), OriginAlloc::new());
+            links.extend_from_slice(&item.links);
+
+            let mut cold_flag = 0u8;
+            let cold_suspended = item.cold_meta.map(|meta| {
+                cold_flag = 1;
+                let mut cold = dreamvm_core_actor::ColdSuspendedState::new_empty();
+                cold.bound_scheduler = meta.bound_scheduler;
+                cold.priority = meta.priority;
+                cold.system_process = meta.system_process;
+                cold.outbound_monitors
+                    .extend_from_slice(&meta.outbound_monitors);
+                cold.active_aliases.extend_from_slice(&meta.active_aliases);
+                cold.max_heap = meta.max_heap;
+                cold.off_heap_message_queue = meta.off_heap_message_queue;
+                cold.min_heap_size = meta.min_heap_size;
+                cold.fullsweep_after = meta.fullsweep_after;
+                cold.min_bin_vheap_size = meta.min_bin_vheap_size;
+                cold.hibernated = meta.hibernated;
+                cold.error_handler = meta.error_handler;
+                cold.sensitive = meta.sensitive;
+                cold
+            });
+
+            let mut call_frames =
+                Vec::with_capacity_in(item.call_frames.len(), OriginAlloc::new());
+            call_frames.extend_from_slice(&item.call_frames);
+            let mut catch_frames =
+                Vec::with_capacity_in(item.catch_frames.len(), OriginAlloc::new());
+            catch_frames.extend_from_slice(&item.catch_frames);
+            let mut saved_words =
+                Vec::with_capacity_in(item.saved_words.len(), OriginAlloc::new());
+            saved_words.extend_from_slice(&item.saved_words);
+            let watermark = saved_words.len();
+
+            let active_timer = match item.timer_remaining_ms {
+                Some(ms) if item.status == ActorStatus::WaitingTimer => {
+                    shard.timer_wheel.schedule(ms, item.pid.0)
+                }
+                _ => TimerToken::NONE,
+            };
+            let young_limit = heap.young_alloc_limit() as u32;
+            let actor = Actor {
+                hot: dreamvm_core_actor::ActorHot {
+                    pid: item.pid,
+                    status: item.status,
+                    home_tag: HomeTag::Beam,
+                    cold_flag,
+                    trap_exit: item.trap_exit,
+                    gates: item.gates,
+                    pc: item.pc,
+                    reds: item.reds,
+                    total_reds: item.total_reds,
+                    active_timer,
+                    reply_alias_token: item.reply_alias_token,
+                    young_top: 0,
+                    young_limit,
+                    msg_head: item.msg_head,
+                    save_cursor: item.save_cursor,
+                    x: item.x,
+                    y_top: item.y_top,
+                    x_live: item.x_live,
+                    prio_save_cursor: item.prio_save_cursor,
+                    run_link_prev: u32::MAX,
+                    run_link_next: u32::MAX,
+                },
+                exec: dreamvm_core_actor::ActorColdExec {
+                    x_ext: x_ext_vec.into_boxed_slice(),
+                    heap,
+                    mailbox,
+                    monitors,
+                    links,
+                    cold_suspended,
+                    home: ExecutionHome::Beam(dreamvm_core_actor::BeamHome {
+                        module: item.module,
+                        active_mod_id: item.active_mod_id,
+                        initial_slack_compacted: true,
+                        ic_table: Vec::new_in(OriginAlloc::new()),
+                        call_frames,
+                        catch_frames,
+                        saved_words,
+                        young_stack_watermark: watermark,
+                    }),
+                    gc_reductions: 0,
+                },
+            };
+            if item.status == ActorStatus::Runnable {
+                shard.run_queue.push_back(item.slot_idx);
+            }
+            if let Some(slot_mut) = shard.slots.get_mut(item.slot_idx as usize) {
+                *slot_mut = Some(actor);
+            }
+        }
     }
 
     #[inline]

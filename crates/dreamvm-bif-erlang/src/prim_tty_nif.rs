@@ -56,6 +56,49 @@ pub struct TtyResource {
     state: Mutex<TtyState>,
 }
 
+pub(crate) fn try_capture_tty_resource(
+    any: &(dyn core::any::Any + Send + Sync),
+) -> Option<Vec<u8>> {
+    let tty = any.downcast_ref::<TtyResource>()?;
+    let tag = match tty.out {
+        StdStream::Out => 0u8,
+        StdStream::Err => 1u8,
+    };
+    Some(vec![tag])
+}
+
+pub(crate) fn rehydrate_tty_resource(
+    spec_bytes: &[u8],
+) -> Option<(
+    Arc<dyn core::any::Any + Send + Sync>,
+    usize,
+    &'static str,
+)> {
+    let out = match spec_bytes.first().copied()? {
+        0 => StdStream::Out,
+        1 => StdStream::Err,
+        _ => return None,
+    };
+    let original = termios::tcgetattr(out.borrowed()).ok();
+    let mode = if original.is_some() {
+        TtyMode::Disabled
+    } else {
+        TtyMode::Unavailable
+    };
+    Some((
+        Arc::new(TtyResource {
+            out,
+            state: Mutex::new(TtyState {
+                mode,
+                original,
+                modified: false,
+            }),
+        }),
+        core::mem::size_of::<TtyResource>(),
+        core::any::type_name::<TtyResource>(),
+    ))
+}
+
 fn tty_arg(arg: Option<CompatTermRef<'_>>) -> Option<Arc<TtyResource>> {
     arg?.get_resource::<TtyResource>()
         .map(|res| Arc::clone(res.as_arc()))

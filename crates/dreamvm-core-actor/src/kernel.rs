@@ -2375,6 +2375,33 @@ impl SchedulerShardDir {
         (pid, slot_idx, slot_arc)
     }
 
+    /// Restores a resident boot-snapshot process at its exact `(slot_idx, generation)` coordinate.
+    pub fn restore_slot_exact(
+        &self,
+        slot_idx: u32,
+        generation: u16,
+        initial_call: Option<(u32, u32, u8)>,
+    ) -> Arc<PidSlot> {
+        let mut slots_guard = self.slots.write().unwrap();
+        let mut free_guard = self.free_slots.lock().unwrap();
+        let need_len = (slot_idx as usize) + 1;
+        while slots_guard.len() < need_len {
+            let new_idx = slots_guard.len() as u32;
+            slots_guard.push(Arc::new(PidSlot::new_empty()));
+            if new_idx != slot_idx {
+                free_guard.push((new_idx, 1u16));
+            }
+        }
+        free_guard.retain(|&(idx, _)| idx != slot_idx);
+        let slot_arc = Arc::clone(&slots_guard[slot_idx as usize]);
+        slot_arc.activate(generation);
+        slot_arc.set_route(self.sched_id, slot_idx);
+        if let Some((m, f, a)) = initial_call {
+            slot_arc.set_initial_call(m, f, a);
+        }
+        slot_arc
+    }
+
     /// Reserves an index here for a process another scheduler's pid names, which
     /// `process_flag(scheduler, N)` moved here. No pid of this scheduler names the
     /// index while it is held; [`Self::release_guest_slot`] returns it.
@@ -4195,9 +4222,23 @@ impl PidSlotDirectory {
     /// the count, then undo the increment when it exceeds the table size.
     #[inline]
     pub fn try_reserve_pid_round_robin(&self) -> Option<(u16, RawWord, u32)> {
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let allowed = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.try_acquire_process()
+            })
+            .unwrap_or(true);
+            if !allowed {
+                return None;
+            }
+        }
         let limit = self.process_limit.load(Ordering::Relaxed) as usize;
         if self.live_actors.fetch_add(1, Ordering::AcqRel) >= limit {
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.release_process();
+                });
+            }
             return None;
         }
         Some(self.reserve_admitted_pid_on(self.next_round_robin_scheduler()))
@@ -4233,9 +4274,23 @@ impl PidSlotDirectory {
     /// `sched_id` (0-based) by `{scheduler, N}`.
     #[inline]
     pub fn try_reserve_pid_on(&self, sched_id: u16) -> Option<(u16, RawWord, u32)> {
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let allowed = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.try_acquire_process()
+            })
+            .unwrap_or(true);
+            if !allowed {
+                return None;
+            }
+        }
         let limit = self.process_limit.load(Ordering::Relaxed) as usize;
         if self.live_actors.fetch_add(1, Ordering::AcqRel) >= limit {
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.release_process();
+                });
+            }
             return None;
         }
         Some(self.reserve_admitted_pid_on(sched_id))
@@ -4295,7 +4350,50 @@ impl PidSlotDirectory {
         {
             let residual = shard.release_slot(pid);
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.release_process();
+                });
+            }
             self.answer_signals_after_exit(pid, residual);
+        }
+    }
+
+    /// Exports `(name_atom, pid)` pairs for boot-snapshot capture, sorted deterministically by atom ID.
+    #[must_use]
+    pub fn export_registered_names(&self) -> Vec<(u32, RawWord)> {
+        let reg = self.reg_names.lock().unwrap();
+        let mut out: Vec<(u32, RawWord)> = reg.0.iter().map(|(&a, &p)| (a, p)).collect();
+        out.sort_unstable_by_key(|&(a, _)| a);
+        out
+    }
+
+    /// Restores resident boot-snapshot process slots and registered names into this directory.
+    #[allow(clippy::type_complexity)]
+    pub fn restore_snapshot_directory(
+        &self,
+        live_slots: &[(u16, u32, u16, Option<(u32, u32, u8)>)],
+        reg_names: &[(u32, RawWord)],
+    ) {
+        for &(sched_id, slot_idx, generation, initial_call) in live_slots {
+            if let Some(shard) = self.shards.get(sched_id as usize) {
+                let _ = shard.restore_slot_exact(slot_idx, generation, initial_call);
+            }
+        }
+        self.live_actors.store(live_slots.len(), Ordering::Release);
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                for _ in 0..live_slots.len() {
+                    let _ = acct.try_acquire_process();
+                }
+            });
+        }
+        let mut reg = self.reg_names.lock().unwrap();
+        reg.0.clear();
+        reg.1.clear();
+        for &(name_atom, pid) in reg_names {
+            reg.0.insert(name_atom, pid);
+            reg.1.insert(pid.0, name_atom);
         }
     }
 
@@ -5190,6 +5288,16 @@ pub fn fold_signal_into_actor(
 
     match sig {
         SignalEnvelope::Message { from, payload } => {
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return SignalFoldResult::KeepRunning { woke: false };
+                }
+            }
             let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
@@ -5210,6 +5318,16 @@ pub fn fold_signal_into_actor(
         SignalEnvelope::TracedMessage {
             payload, seq_token, ..
         } => {
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return SignalFoldResult::KeepRunning { woke: false };
+                }
+            }
             let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
@@ -5230,6 +5348,16 @@ pub fn fold_signal_into_actor(
             let (accepted, auto_demon_target) = actor.consume_or_check_alias(alias_ref);
             if !accepted {
                 return SignalFoldResult::KeepRunning { woke: false };
+            }
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return SignalFoldResult::KeepRunning { woke: false };
+                }
             }
             match auto_demon_target {
                 // A monitor of a process on another node.

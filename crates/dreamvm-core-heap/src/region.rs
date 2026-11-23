@@ -294,6 +294,54 @@ impl OffHeapBinTable {
         self.slots.iter().filter(|s| s.backing.is_some()).count()
     }
 
+    /// Freezes and exports every slot's backing (`Some(Arc<TrackedBinBox>)` or `None`) for
+    /// build-time snapshot capture while preserving exact `id: u32` slot indices.
+    pub fn export_snapshot_slots(&mut self) -> Vec<Option<Arc<TrackedBinBox>>> {
+        let len = self.slots.len();
+        let mut out = Vec::with_capacity(len);
+        for idx in 0..len {
+            let byte_len = self.slots[idx]
+                .backing
+                .as_ref()
+                .map_or(0, |b| b.as_slice().len());
+            if self.slots[idx].backing.is_some() {
+                out.push(self.freeze_to_shared(idx as u32, byte_len));
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
+
+    /// Reconstructs an [`OffHeapBinTable`] from snapshot slots, marking live entries `in_old = true`.
+    #[must_use]
+    pub fn from_snapshot_slots(slots_in: Vec<Option<Arc<TrackedBinBox>>>) -> Self {
+        let mut slots: Vec<BinSlot, OriginAlloc<Processes>> =
+            Vec::with_capacity_in(slots_in.len(), OriginAlloc::new());
+        let mut free_head = NO_FREE_BIN;
+        for (idx, opt) in slots_in.into_iter().enumerate() {
+            match opt {
+                Some(arc) => slots.push(BinSlot {
+                    backing: Some(BinBacking::Shared(arc)),
+                    next_free: NO_FREE_BIN,
+                    in_old: true,
+                    marked_young: false,
+                }),
+                None => {
+                    let prev_head = free_head;
+                    free_head = idx as u32;
+                    slots.push(BinSlot {
+                        backing: None,
+                        next_free: prev_head,
+                        in_old: false,
+                        marked_young: false,
+                    });
+                }
+            }
+        }
+        Self { slots, free_head }
+    }
+
     /// Returns `(bin_ident, byte_size, refc_count)` for every live off-heap binary slot,
     /// matching `erlang:process_info(Pid, binary)`'s `{binary, [{Id, Size, Refc}, ...]}`.
     pub fn live_binary_infos(&self) -> Vec<(u64, usize, usize)> {
@@ -2408,6 +2456,80 @@ impl RegionOwner {
         self.minor_gc_count = 0;
         self.gc_count = self.gc_count.wrapping_add(1);
         stats
+    }
+
+    /// Compacts all live objects reachable from `visit_roots`, `group_leader`, and
+    /// `process_dict` into a tight `SPACE_OLD` (`0b01`) slice with `young_top == 0`,
+    /// verifying that **`0` `HDR_MATCH_CTX` words exist in the compacted slice** so
+    /// inline Cranelift bitstring code never mutates `.rodata` `OldSpace::StaticBorrowed`!
+    ///
+    /// Returns `Err(word_idx)` if any live `HDR_MATCH_CTX` object survived in the heap.
+    pub fn compact_into_old_for_snapshot(
+        &mut self,
+        mut visit_roots: impl FnMut(&mut dyn FnMut(&mut RawWord)),
+    ) -> Result<(), usize> {
+        let _ = self.collect_full_visit(None, 0, true, &mut visit_roots);
+        let to_top = self.young_top;
+        validate_no_match_ctx_in_old_slice(&self.young[..to_top])?;
+
+        let rewrite_young_to_old = |w: &mut RawWord| {
+            if w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG {
+                *w = RawWord::direct(w.tag(), SPACE_OLD, w.ptr_index());
+            }
+        };
+
+        let mut at = 0usize;
+        while at < to_top {
+            let w0 = self.young[at];
+            if (w0.0 & TAG_MASK) != TAG_HEADER {
+                if at + 1 < to_top {
+                    rewrite_young_to_old(&mut self.young[at]);
+                    rewrite_young_to_old(&mut self.young[at + 1]);
+                }
+                at += 2;
+            } else {
+                let layout =
+                    decode_header_layout(w0.0).expect("valid header in compacted snapshot heap");
+                for off in layout.traced_start..layout.traced_end {
+                    if let Some(slot) = self.young.get_mut(at + off) {
+                        rewrite_young_to_old(slot);
+                    }
+                }
+                at += layout.total_words.max(1);
+            }
+        }
+
+        visit_roots(&mut |root| rewrite_young_to_old(root));
+        if !self.group_leader.is_nil() {
+            rewrite_young_to_old(&mut self.group_leader);
+        }
+        if let Some(dict) = self.process_dict.as_deref_mut() {
+            for (k, v) in dict.iter_mut() {
+                rewrite_young_to_old(k);
+                rewrite_young_to_old(v);
+            }
+        }
+
+        for slot in &mut self.bins.slots {
+            if slot.backing.is_some() {
+                slot.in_old = true;
+                slot.marked_young = false;
+            }
+        }
+        self.cold.mark_all_in_old();
+
+        let mut compacted = core::mem::replace(&mut self.young, alloc_zeroed_proc_vec(0));
+        compacted.truncate(to_top);
+        compacted.shrink_to_fit();
+        self.old = OldSpace::Owned(compacted);
+        self.old_top = to_top;
+        self.young_top = 0;
+        self.young_mature_limit = 0;
+        self.bin_vheap_old = self.bin_vheap_young;
+        self.bin_vheap_young = 0;
+        self.needs_gc = false;
+        self.minor_gc_count = 0;
+        Ok(())
     }
 
     /// Copies an arbitrary term DAG from `sender` into `self` (`receiver`), preserving

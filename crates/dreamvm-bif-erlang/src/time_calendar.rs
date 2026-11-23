@@ -1,7 +1,5 @@
 //! Calendar and POSIX microsecond helpers for `core_bifs`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 /// Convert a proleptic Gregorian `(year, month, day)` to days-since-1970-01-01
 /// using Howard Hinnant's `days_from_civil` algorithm.
 pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -51,13 +49,11 @@ pub(crate) fn posix_to_calendar(seconds: i64) -> (i64, u32, u32, u32, u32, u32) 
     )
 }
 
-/// Current OS wall-clock time in microseconds since Unix epoch.
+/// Current OS wall-clock time in microseconds since Unix epoch, respecting any active
+/// [`dreamvm_core_heap::clock::ClockEntropyRealm`].
 #[must_use]
 pub(crate) fn os_system_time_us() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0)
+    dreamvm_core_heap::clock::system_time_ns() / 1_000
 }
 
 /// Split POSIX microseconds into `{MegaSecs, Secs, MicroSecs}`.

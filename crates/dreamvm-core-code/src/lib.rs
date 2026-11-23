@@ -18,6 +18,7 @@ pub mod debug_info;
 pub mod debugger;
 mod line_breakpoints;
 pub mod nif_interception;
+pub mod snapshot_codec;
 #[doc(hidden)]
 pub use inventory;
 
@@ -3373,6 +3374,16 @@ pub struct ExportRedirect {
     pub target_module: u32,
 }
 
+/// Callback invoked before admitting any runtime `.beam` binary (`code:load_binary/3`,
+/// `erlang:load_module/2`, `erlang:prepare_loading/2`, or `CoreVm::load_bytes`).
+/// Receives `(module_name, raw_beam_bytes, shadows_existing_module)` and returns
+/// `Ok(())` to allow or `Err(reason_atom_name)` (e.g. `"sticky_directory"` or `"bad_signature"`).
+pub type CodeLoadPolicyHook =
+    Arc<dyn Fn(&str, &[u8], bool) -> Result<(), &'static str> + Send + Sync>;
+
+/// Audit callback invoked when dynamic NIF loading is rejected under `SandboxedIsolate`.
+pub type NifRejectAuditHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
 /// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
 pub struct CodeServerShared {
@@ -3483,6 +3494,9 @@ pub struct CodeServerShared {
     /// literal area.
     pub literal_area_collector: std::sync::OnceLock<dreamvm_core_word::RawWord>,
     pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
+    code_load_policy: std::sync::RwLock<Option<CodeLoadPolicyHook>>,
+    deny_dynamic_nifs: core::sync::atomic::AtomicBool,
+    nif_reject_audit: std::sync::RwLock<Option<NifRejectAuditHook>>,
 }
 
 const NUM_OTP_HEAP_SIZES: usize = 137;
@@ -3727,6 +3741,336 @@ impl CodeServer {
                 boot_init: std::sync::OnceLock::new(),
                 literal_area_collector: std::sync::OnceLock::new(),
                 defined_cpu_topology: std::sync::RwLock::new(None),
+                code_load_policy: std::sync::RwLock::new(None),
+                deny_dynamic_nifs: core::sync::atomic::AtomicBool::new(false),
+                nif_reject_audit: std::sync::RwLock::new(None),
+            }),
+        }
+    }
+
+    /// Installs a runtime code-load policy hook (`FrozenBootOnly` or `Ed25519Signed`).
+    pub fn set_code_load_policy(&self, hook: Option<CodeLoadPolicyHook>) {
+        *self
+            .shared
+            .code_load_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Evaluates the configured code-load policy for `mod_name` (`mod_atom`).
+    pub fn check_code_load_policy(
+        &self,
+        mod_atom: u32,
+        mod_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), &'static str> {
+        let hook = self
+            .shared
+            .code_load_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(policy) = hook else {
+            return Ok(());
+        };
+        let shadows = self.slots.contains_key(&mod_atom);
+        policy(mod_name, bytes, shadows)
+    }
+
+    /// Configures unconditional denial of dynamic `erlang:load_nif/2` calls (`SandboxedIsolate`).
+    pub fn set_deny_dynamic_nifs(&self, deny: bool, audit: Option<NifRejectAuditHook>) {
+        self.shared
+            .deny_dynamic_nifs
+            .store(deny, core::sync::atomic::Ordering::Release);
+        *self
+            .shared
+            .nif_reject_audit
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = audit;
+    }
+
+    /// Returns `true` when dynamic `erlang:load_nif/2` is denied by isolate capability policy.
+    #[inline]
+    pub fn is_dynamic_nif_denied(&self) -> bool {
+        self.shared
+            .deny_dynamic_nifs
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Emits a `CodeLoadRejected` audit record when a sandboxed isolate rejects `load_nif/2`.
+    pub fn note_nif_load_rejected(&self, mod_name: &str, path: &str) {
+        if let Some(cb) = self
+            .shared
+            .nif_reject_audit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            cb(mod_name, path);
+        }
+    }
+
+    /// Exports a complete snapshot of loaded modules, literals, persistent terms, and flags (`SNAP-1`).
+    #[must_use]
+    pub fn export_boot_snapshot(&self) -> snapshot_codec::CodeServerBootSnapshot {
+        let (lit_snap, literal_blocks) = self.shared.literals.export_boot_snapshot();
+        let persistent_terms = self.shared.persistent_terms.export_boot_snapshot();
+        let app_env = self.shared.app_env.export_boot_snapshot();
+        let mut slots: Vec<snapshot_codec::BootSlotEntry> = self
+            .slots
+            .iter()
+            .map(|(&mod_atom, slot)| snapshot_codec::BootSlotEntry {
+                mod_atom,
+                epoch: slot.epoch.get(),
+                curr_mod_id: slot.curr.as_ref().map(|&(id, _)| id),
+                old_mod_id: slot.old.as_ref().map(|&(id, _)| id),
+            })
+            .collect();
+        slots.sort_unstable_by_key(|s| s.mod_atom);
+
+        let mut fun_entries: Vec<((u32, [u8; 16]), u32)> = self
+            .shared
+            .fun_entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        fun_entries.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut fun_identities = Vec::new();
+        for (mod_id, opt) in self.modules_by_id.iter().enumerate() {
+            if opt.is_some()
+                && let Some(fi) = self.shared.fun_identities.get(mod_id as u32)
+            {
+                fun_identities.push((mod_id as u32, fi.clone()));
+            }
+        }
+
+        let mut started_apps: Vec<u32> = self
+            .shared
+            .started_apps
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        started_apps.sort_unstable();
+
+        let mut autoload_paths: Vec<(u32, String)> = self
+            .shared
+            .autoload_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        autoload_paths.sort_unstable_by_key(|(k, _)| *k);
+
+        snapshot_codec::CodeServerBootSnapshot {
+            epoch: self.epoch,
+            modules_by_id: self.modules_by_id.clone(),
+            module_atoms_by_id: self.module_atoms_by_id.clone(),
+            slots,
+            active_export_stubs: (*self.active_export_stubs).clone(),
+            fun_entries,
+            fun_identities,
+            literal_words: lit_snap.to_vec(),
+            literal_blocks,
+            persistent_terms,
+            app_env,
+            started_apps,
+            autoload_paths,
+            autoload_handed_off: self.autoload_handed_off(),
+            autoload_kept: self
+                .shared
+                .autoload_kept
+                .load(core::sync::atomic::Ordering::Acquire),
+            code_server_started: self.code_server_started(),
+            boot_started: self.boot_started(),
+            export_redirect: self.shared.export_redirect.get().cloned(),
+            boot_init: self.shared.boot_init.get().copied(),
+            literal_area_collector: self.shared.literal_area_collector.get().copied(),
+            init_args: self.all_init_args(),
+            plain_args: self.plain_init_args(),
+        }
+    }
+
+    /// Rehydrates a [`CodeServer`] directly from a [`snapshot_codec::CodeServerRestoreInput`].
+    #[must_use]
+    pub fn from_boot_snapshot(
+        mut input: snapshot_codec::CodeServerRestoreInput<'_>,
+        resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+        resolve_cold: impl Fn(dreamvm_core_heap::cold_resources::ColdHandleId) -> Option<dreamvm_core_heap::cold_resources::ColdRef>,
+    ) -> Self {
+        let nodes = Arc::new(dreamvm_core_word::NodeIdentityTable::new());
+        nodes.set_local("nonode@nohost", 0);
+        let literals = input.build_literal_pool();
+        let lit_snap = literals.snapshot();
+        let global_lit_version = lit_snap.version();
+        let persistent_terms =
+            dreamvm_core_heap::persistent_term::CorePersistentTermTable::with_literals(
+                Arc::clone(&literals),
+            );
+        persistent_terms.restore_boot_snapshot(
+            input.persistent_terms,
+            global_lit_version,
+            &resolve_cold,
+        );
+        let app_env = dreamvm_core_heap::app_env::AppEnvTable::new();
+        app_env.restore_boot_snapshot(core::mem::take(&mut input.app_env));
+
+        let fun_identities = Arc::new(dreamvm_core_word::FunIdentityTable::default());
+        for (mod_id, fi) in input.fun_identities {
+            fun_identities.record(*mod_id, fi.clone());
+        }
+
+        let mod_gen_epochs: Box<[AtomicU64]> = (0..MAX_MODULE_GENERATIONS)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        let mut modules_by_id: Vec<Option<Arc<CodeModule>>> =
+            Vec::with_capacity(input.modules_by_id.len());
+        for opt in input.modules_by_id {
+            modules_by_id.push(opt.as_ref().map(|m| {
+                if input.isolate_fresh_ics {
+                    let mut cloned = m.clone_with_fresh_ics();
+                    cloned.literal_pool = lit_snap.clone();
+                    Arc::new(cloned)
+                } else {
+                    Arc::clone(m)
+                }
+            }));
+        }
+
+        let mut slots = HashMap::with_capacity(input.slots.len());
+        for s in input.slots {
+            let slot_epoch = Arc::new(ModuleEpoch::new(s.epoch.max(1)));
+            let curr = s.curr_mod_id.and_then(|id| {
+                let m = modules_by_id.get(id as usize)?.as_ref()?;
+                if input.isolate_fresh_ics {
+                    // Ensure `m.module_epoch` matches `slot_epoch` when freshly cloned.
+                    let _ = slot_epoch.get();
+                    Some((id, Arc::clone(m)))
+                } else {
+                    Some((id, Arc::clone(m)))
+                }
+            });
+            let old = s.old_mod_id.and_then(|id| {
+                let m = modules_by_id.get(id as usize)?.as_ref()?;
+                Some((id, Arc::clone(m)))
+            });
+            // Keep `slot.epoch` synchronized with `curr.module_epoch`!
+            let effective_epoch = curr
+                .as_ref()
+                .map_or(slot_epoch, |(_, cm)| Arc::clone(&cm.module_epoch));
+            while effective_epoch.get() < s.epoch {
+                effective_epoch.bump();
+            }
+            let gen_slot = ModuleGenerationSlot {
+                epoch: effective_epoch,
+                curr,
+                old,
+                pending: None,
+                on_load_owner_pid: None,
+            };
+            Self::sync_slot_gen_epochs(&gen_slot, &mod_gen_epochs);
+            slots.insert(s.mod_atom, gen_slot);
+        }
+
+        let export_redirect = std::sync::OnceLock::new();
+        if let Some(er) = input.export_redirect {
+            let _ = export_redirect.set(er);
+        }
+        let boot_init = std::sync::OnceLock::new();
+        if let Some(bi) = input.boot_init {
+            let _ = boot_init.set(bi);
+        }
+        let literal_area_collector = std::sync::OnceLock::new();
+        if let Some(lac) = input.literal_area_collector {
+            let _ = literal_area_collector.set(lac);
+        }
+
+        Self {
+            epoch: input.epoch.max(1),
+            view_stamp: NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed),
+            slots,
+            modules_by_id,
+            module_atoms_by_id: input.module_atoms_by_id.to_vec(),
+            pending_on_load_count: 0,
+            global_lit_version,
+            active_export_stubs: Arc::new(input.active_export_stubs.clone()),
+            shared: Arc::new(CodeServerShared {
+                mod_gen_epochs,
+                ets: dreamvm_core_heap::ets::EtsRegistry::new(),
+                resources,
+                persistent_terms,
+                literals,
+                app_env,
+                nodes,
+                fun_identities,
+                local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
+                    node_atom_id: 0,
+                    node_name: "nonode@nohost".to_owned(),
+                    creation: 0,
+                }),
+                real_application_controller: core::sync::atomic::AtomicBool::new(false),
+                export_redirect,
+                nif_on_load: std::sync::RwLock::new(None),
+                observed_nif_interceptions: std::sync::Mutex::new(
+                    std::collections::BTreeSet::new(),
+                ),
+                breakpoints: breakpoints::BreakpointTable::default(),
+                on_load_requests: breakpoints::OnLoadRequests::default(),
+                line_breakpoints: line_breakpoints::LineBreakpoints::default(),
+                debugger: debugger::DebuggerSupport::default(),
+                autoloader: std::sync::RwLock::new(None),
+                autoload_paths: std::sync::RwLock::new(
+                    input.autoload_paths.iter().cloned().collect(),
+                ),
+                autoload_handed_off: core::sync::atomic::AtomicBool::new(input.autoload_handed_off),
+                autoload_kept: core::sync::atomic::AtomicBool::new(input.autoload_kept),
+                code_server_started: core::sync::atomic::AtomicBool::new(input.code_server_started),
+                retired_lambdas: std::sync::RwLock::new(HashMap::new()),
+                fun_entries: std::sync::RwLock::new(input.fun_entries.iter().copied().collect()),
+                failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
+                failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
+                staged_export_stubs: std::sync::Mutex::new(std::collections::HashSet::new()),
+                dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
+                staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                has_staged_loads: core::sync::atomic::AtomicBool::new(false),
+                staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
+                code_op_outcomes: std::sync::Mutex::new(HashMap::new()),
+                purge_prepared: std::sync::Mutex::new(None),
+                started_apps: std::sync::RwLock::new(input.started_apps.iter().copied().collect()),
+                init_args: std::sync::RwLock::new(input.init_args),
+                plain_args: std::sync::RwLock::new(input.plain_args),
+                halt_slogan: std::sync::Mutex::new(None),
+                boot_in_progress: core::sync::atomic::AtomicBool::new(false),
+                boot_started: core::sync::atomic::AtomicBool::new(input.boot_started),
+                host_writer: std::sync::RwLock::new(None),
+                virtual_reader: std::sync::RwLock::new(None),
+                virtual_stat: std::sync::RwLock::new(None),
+                backtrace_depth: AtomicU32::new(8),
+                min_heap_size: core::sync::atomic::AtomicUsize::new(233),
+                min_bin_vheap_size: core::sync::atomic::AtomicUsize::new(46_422),
+                fullsweep_after: core::sync::atomic::AtomicUsize::new(65_535),
+                schedulers: core::sync::atomic::AtomicUsize::new(1),
+                gc_collections: AtomicU64::new(0),
+                gc_words_reclaimed: AtomicU64::new(0),
+                max_heap_size: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
+                scheduler_bind_type: core::sync::atomic::AtomicU8::new(0),
+                outstanding_system_requests_limit: core::sync::atomic::AtomicUsize::new(0),
+                available_internal_state: core::sync::atomic::AtomicBool::new(false),
+                system_logger: AtomicU64::new(0),
+                boot_init,
+                literal_area_collector,
+                defined_cpu_topology: std::sync::RwLock::new(None),
+                code_load_policy: std::sync::RwLock::new(None),
+                deny_dynamic_nifs: core::sync::atomic::AtomicBool::new(false),
+                nif_reject_audit: std::sync::RwLock::new(None),
             }),
         }
     }

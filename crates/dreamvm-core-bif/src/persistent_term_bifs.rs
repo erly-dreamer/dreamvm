@@ -138,6 +138,7 @@ submit_core_pt!("info", 0, 1, cbif_pt_info_0);
 #[doc(hidden)]
 #[must_use]
 pub fn core_bif_link_anchor() -> usize {
+    crate::oracle_bifs::ensure_compiled_pattern_serializer_registered();
     let fns = [
         cbif_pt_get_0 as *const (),
         cbif_pt_get_1 as *const (),

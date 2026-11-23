@@ -11,6 +11,13 @@ pub(crate) fn system_random() -> &'static SystemRandom {
     RNG.get_or_init(SystemRandom::new)
 }
 
+pub(crate) fn fill_random_bytes(dst: &mut [u8]) -> Result<(), ()> {
+    if dreamvm_core_heap::clock::try_fill_deterministic_entropy(dst) {
+        return Ok(());
+    }
+    system_random().fill(dst).map_err(|_| ())
+}
+
 /// Sample an integer below a positive bound. The callers select the
 /// OTP-specific terminal on allocation or entropy failure.
 pub(crate) fn rand_below(bound: &BigUint) -> Option<BigUint> {
@@ -26,7 +33,7 @@ pub(crate) fn rand_below(bound: &BigUint) -> Option<BigUint> {
     bytes.try_reserve_exact(byte_len).ok()?;
     bytes.resize(byte_len, 0);
     loop {
-        system_random().fill(&mut bytes).ok()?;
+        fill_random_bytes(&mut bytes).ok()?;
         bytes[0] &= mask;
         let candidate = BigUint::from_bytes_be(&bytes);
         if candidate < *bound {

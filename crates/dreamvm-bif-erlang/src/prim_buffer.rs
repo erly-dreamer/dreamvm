@@ -130,6 +130,45 @@ impl PrimBuffer {
     }
 }
 
+pub(crate) fn try_capture_prim_buffer(
+    any: &(dyn core::any::Any + Send + Sync),
+) -> Option<Vec<u8>> {
+    let pb = any.downcast_ref::<PrimBuffer>()?;
+    let q = pb.queue();
+    let mut out = Vec::with_capacity(q.size());
+    for seg in &q.segments {
+        out.extend_from_slice(seg.bytes());
+    }
+    out.extend_from_slice(&q.accumulator);
+    Some(out)
+}
+
+pub(crate) fn rehydrate_prim_buffer(
+    bytes: &[u8],
+) -> (
+    Arc<dyn core::any::Any + Send + Sync>,
+    usize,
+    &'static str,
+) {
+    let mut q = Queue::default();
+    if !bytes.is_empty() {
+        let backing = Arc::new(alloc_tracked_bin_box(bytes));
+        q.push(Segment {
+            backing,
+            window: 0..bytes.len(),
+        });
+    }
+    let len = bytes.len();
+    (
+        Arc::new(PrimBuffer {
+            queue: Mutex::new(q),
+            external_lock: AtomicBool::new(false),
+        }),
+        len,
+        core::any::type_name::<PrimBuffer>(),
+    )
+}
+
 fn with_queue<R>(buffer: Option<CompatTermRef<'_>>, f: impl FnOnce(&mut Queue) -> R) -> Option<R> {
     buffer?.with_resource::<PrimBuffer, _>(|buffer| f(&mut buffer.queue()))
 }

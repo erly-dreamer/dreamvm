@@ -57,7 +57,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use dreamvm_core_word::RawWord;
 
-use crate::cold_resources::ColdRef;
+use crate::cold_resources::{ColdHandleId, ColdRef};
 use crate::region::{TrackedBinBox, alloc_tracked_bin_box};
 
 /// Off-heap binary payloads made for a block's large literal binaries, shared by every
@@ -160,8 +160,31 @@ impl PoolShared {
     }
 }
 
+enum LiteralWords {
+    Static(&'static [RawWord]),
+    Boxed(Box<[RawWord]>),
+}
+
+impl LiteralWords {
+    #[inline(always)]
+    fn as_slice(&self) -> &[RawWord] {
+        match self {
+            Self::Static(s) => s,
+            Self::Boxed(b) => b,
+        }
+    }
+}
+
+/// Backing word slice used to rehydrate a [`LiteralPool`] from a [`PrevalidatedBootImage`].
+pub enum LiteralWordsSource {
+    /// Zero-copy `.rodata` static slice (`0` heap allocations for `LiteralSnapshot`!).
+    Static(&'static [RawWord]),
+    /// Owned vector decoded from serialized snapshot bytes.
+    Owned(Vec<RawWord>),
+}
+
 struct SnapshotInner {
-    words: Box<[RawWord]>,
+    words: LiteralWords,
     version: u64,
     pool: Option<Arc<PoolShared>>,
 }
@@ -171,15 +194,17 @@ struct SnapshotInner {
 #[derive(Clone)]
 pub struct LiteralSnapshot(Arc<SnapshotInner>);
 
+static NIL_LITERAL_SLICE: [RawWord; 1] = [RawWord::NIL];
+
 static EMPTY_SNAPSHOT: LazyLock<LiteralSnapshot> =
-    LazyLock::new(|| LiteralSnapshot::from_words(&[RawWord::nil()]));
+    LazyLock::new(|| LiteralSnapshot::from_static_words(&NIL_LITERAL_SLICE));
 
 impl core::ops::Deref for LiteralSnapshot {
     type Target = [RawWord];
 
     #[inline(always)]
     fn deref(&self) -> &[RawWord] {
-        &self.0.words
+        self.0.words.as_slice()
     }
 }
 
@@ -211,6 +236,21 @@ impl LiteralSnapshot {
         EMPTY_SNAPSHOT.clone()
     }
 
+    /// Zero-copy `.rodata` literal snapshot outside any pool.
+    #[must_use]
+    pub fn from_static_words(words: &'static [RawWord]) -> Self {
+        let slice: &'static [RawWord] = if words.is_empty() {
+            &NIL_LITERAL_SLICE
+        } else {
+            words
+        };
+        Self(Arc::new(SnapshotInner {
+            words: LiteralWords::Static(slice),
+            version: 0,
+            pool: None,
+        }))
+    }
+
     /// A private snapshot of `words`, outside any pool, such as a module's literals
     /// before loading. An empty slice becomes the reserved `[]`.
     #[must_use]
@@ -221,7 +261,7 @@ impl LiteralSnapshot {
             words.into()
         };
         Self(Arc::new(SnapshotInner {
-            words,
+            words: LiteralWords::Boxed(words),
             version: 0,
             pool: None,
         }))
@@ -232,7 +272,7 @@ impl LiteralSnapshot {
     #[must_use]
     pub fn extended(&self, words: Vec<RawWord>) -> Self {
         Self(Arc::new(SnapshotInner {
-            words: words.into_boxed_slice(),
+            words: LiteralWords::Boxed(words.into_boxed_slice()),
             version: self.0.version,
             pool: None,
         }))
@@ -411,7 +451,104 @@ impl LiteralPool {
             }),
         });
         let published = LiteralSnapshot(Arc::new(SnapshotInner {
-            words: words.into_boxed_slice(),
+            words: LiteralWords::Boxed(words.into_boxed_slice()),
+            version: 1,
+            pool: Some(Arc::clone(&shared)),
+        }));
+        Self {
+            shared,
+            published: Mutex::new(published),
+            published_version: AtomicU64::new(1),
+        }
+    }
+
+    /// Exports the published literal arena and live block metadata `(base, len, cold_ids)`
+    /// for build-time snapshot capture (`SNAP-1`).
+    pub fn export_boot_snapshot(&self) -> (LiteralSnapshot, Vec<(usize, usize, Vec<ColdHandleId>)>) {
+        let snap = self.publish();
+        let state = self.shared.lock();
+        let blocks = state
+            .blocks
+            .iter()
+            .filter(|(_, b)| b.state == BlockState::Live)
+            .map(|(&base, b)| {
+                let cold_ids = b.cold.iter().map(ColdRef::id).collect();
+                (base, b.len, cold_ids)
+            })
+            .collect();
+        (snap, blocks)
+    }
+
+    /// Rehydrates a [`LiteralPool`] from a prevalidated boot snapshot (`version = 1`),
+    /// mapping `&'static [RawWord]` zero-copy in `published` when backed by `.rodata`.
+    #[must_use]
+    pub fn from_boot_snapshot(
+        source: LiteralWordsSource,
+        live_blocks: Vec<(usize, usize, Arc<[ColdRef]>)>,
+    ) -> Self {
+        let (arena_vec, pub_words) = match source {
+            LiteralWordsSource::Static(slice) => {
+                let s: &'static [RawWord] = if slice.is_empty() {
+                    &NIL_LITERAL_SLICE
+                } else {
+                    slice
+                };
+                (s.to_vec(), LiteralWords::Static(s))
+            }
+            LiteralWordsSource::Owned(mut vec) => {
+                if vec.is_empty() {
+                    vec.push(RawWord::nil());
+                }
+                let boxed: Box<[RawWord]> = vec.as_slice().into();
+                (vec, LiteralWords::Boxed(boxed))
+            }
+        };
+        let total_len = arena_vec.len();
+        let mut blocks = BTreeMap::new();
+        let mut cursor = 1usize;
+        let mut free = BTreeMap::new();
+        let mut free_by_len = BTreeSet::new();
+        for (base, len, cold) in live_blocks {
+            if base > cursor {
+                let gap = base - cursor;
+                free.insert(cursor, gap);
+                free_by_len.insert((gap, cursor));
+            }
+            blocks.insert(
+                base,
+                Block {
+                    len,
+                    born: 1,
+                    state: BlockState::Live,
+                    cold,
+                    bins: Arc::default(),
+                },
+            );
+            cursor = cursor.max(base + len);
+        }
+        if total_len > cursor {
+            let gap = total_len - cursor;
+            free.insert(cursor, gap);
+            free_by_len.insert((gap, cursor));
+        }
+        let shared = Arc::new(PoolShared {
+            hazard_floor: AtomicU64::new(0),
+            notifications: AtomicUsize::new(0),
+            state: Mutex::new(PoolState {
+                words: arena_vec,
+                version: 1,
+                dirty: false,
+                blocks,
+                free,
+                free_by_len,
+                queue: VecDeque::new(),
+                active: None,
+                reclaim_floor: 0,
+                stats: LiteralPoolStats::default(),
+            }),
+        });
+        let published = LiteralSnapshot(Arc::new(SnapshotInner {
+            words: pub_words,
             version: 1,
             pool: Some(Arc::clone(&shared)),
         }));
@@ -460,7 +597,7 @@ impl LiteralPool {
             state.stats.publishes += 1;
             state.stats.published_words += state.words.len() as u64;
             *published = LiteralSnapshot(Arc::new(SnapshotInner {
-                words: state.words.as_slice().into(),
+                words: LiteralWords::Boxed(state.words.as_slice().into()),
                 version: state.version,
                 pool: Some(Arc::clone(&self.shared)),
             }));

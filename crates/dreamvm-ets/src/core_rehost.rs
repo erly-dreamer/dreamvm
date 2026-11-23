@@ -609,6 +609,15 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.enforce_ets_bytes(64)
+            })
+            .unwrap_or(true);
+            if !ok {
+                return Err(HeapErr::SystemLimit);
+            }
+        }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
             return self.table.insert_in_heap(heap, obj_or_list);
         }
@@ -617,6 +626,16 @@ impl CoreEtsTable {
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let est = rows.len().saturating_mul(32);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.enforce_ets_bytes(est)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return Err(HeapErr::SystemLimit);
+                }
+            }
             let _lock = self
                 .mutation_lock
                 .lock()
@@ -642,6 +661,15 @@ impl CoreEtsTable {
         }
         if obj_or_list.is_nil() {
             return Ok(true);
+        }
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.enforce_ets_bytes(64)
+            })
+            .unwrap_or(true);
+            if !ok {
+                return Err(HeapErr::SystemLimit);
+            }
         }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
             validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
@@ -1731,6 +1759,39 @@ impl Default for CoreEtsRegistry {
     }
 }
 
+/// Portable boot-time snapshot of one ETS table inside [`CoreEtsRegistry`].
+#[derive(Clone)]
+pub struct EtsTableSnapshot {
+    /// Internal table ID (`1..`).
+    pub id_num: u64,
+    /// Table reference ID (`ETS_TID_REF_FLAG | id_num`).
+    pub tid_ref_id: u64,
+    /// Logical ETS table type.
+    pub table_type: TableType,
+    /// Whether registered by `name_atom`.
+    pub named_table: bool,
+    /// Name atom index (`0..N_frozen`).
+    pub name_atom: u32,
+    /// Owner process PID word.
+    pub owner_pid: RawWord,
+    /// Access policy.
+    pub access: AccessMode,
+    /// One-based tuple key position.
+    pub keypos_1based: usize,
+    /// `read_concurrency` flag.
+    pub read_concurrency: bool,
+    /// `write_concurrency` policy.
+    pub write_concurrency: WriteConcurrency,
+    /// `compressed` flag.
+    pub compressed: bool,
+    /// `decentralized_counters` flag.
+    pub decentralized_counters: bool,
+    /// Optional heir `(heir_pid, optional_heir_data)`.
+    pub heir: Option<(RawWord, Option<DetachedRow>)>,
+    /// Detached rows stored in this table at snapshot freeze.
+    pub rows: Vec<DetachedRow>,
+}
+
 impl CoreEtsRegistry {
     /// Creates an empty ETS registry with an internal bootstrap [`AtomTable`].
     #[must_use]
@@ -1917,6 +1978,15 @@ impl CoreEtsRegistry {
             debug_random_split_join: false,
         };
 
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.enforce_ets_bytes(512)
+            })
+            .unwrap_or(true);
+            if !ok {
+                return Err(HeapErr::SystemLimit);
+            }
+        }
         let b_before = Ets::live_bytes();
         let inner_table = Arc::new(EtsTable::with_options(
             to_heap_table_type(opts.table_type),
@@ -1943,6 +2013,15 @@ impl CoreEtsRegistry {
         let id_num = guard.next_id;
         if id_num > ETS_REF_ID_MASK {
             return Err(HeapErr::SystemLimit);
+        }
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let acquired = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.try_acquire_ets_table()
+            })
+            .unwrap_or(true);
+            if !acquired {
+                return Err(HeapErr::SystemLimit);
+            }
         }
         guard.next_id = id_num.checked_add(1).ok_or(HeapErr::SystemLimit)?;
         let tid_ref_id = ETS_TID_REF_FLAG | id_num;
@@ -3052,9 +3131,151 @@ impl CoreEtsRegistry {
             eot,
         )
     }
+    /// Exports `(next_id, tables_in_creation_order)` for `SNAP-1` boot snapshot capture.
+    #[must_use]
+    pub fn export_boot_snapshot(&self) -> (u64, Vec<EtsTableSnapshot>) {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::with_capacity(guard.order.len());
+        for &id_num in &guard.order {
+            let Some(tbl) = guard.tables.get(&id_num) else {
+                continue;
+            };
+            let meta = tbl
+                .metadata
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            out.push(EtsTableSnapshot {
+                id_num,
+                tid_ref_id: tbl.tid_ref_id,
+                table_type: tbl.table_type,
+                named_table: tbl.named_table,
+                name_atom: meta.name_atom,
+                owner_pid: meta.owner_pid,
+                access: meta.access,
+                keypos_1based: tbl.keypos_1based,
+                read_concurrency: tbl.read_concurrency,
+                write_concurrency: tbl.write_concurrency,
+                compressed: tbl.compressed,
+                decentralized_counters: tbl.decentralized_counters,
+                heir: meta.heir.clone(),
+                rows: tbl.table.export_rows(),
+            });
+        }
+        (guard.next_id, out)
+    }
+
+    /// Rehydrates boot ETS tables at their exact `TableId` / `tid_ref_id` handles (`SNAP-1`).
+    ///
+    /// # Errors
+    /// Returns [`HeapErr`] if table creation or row insertion fails.
+    pub fn restore_boot_snapshot(
+        &self,
+        next_id: u64,
+        snapshots: Vec<EtsTableSnapshot>,
+    ) -> Result<(), HeapErr> {
+        let node_atom = self.atoms.intern("nonode@nohost");
+        let atoms_ptr = Arc::as_ptr(&self.atoms) as usize;
+        let mut built = Vec::with_capacity(snapshots.len());
+        for snap in snapshots {
+            let heap_wc = match snap.write_concurrency {
+                WriteConcurrency::Off => EtsWriteConcurrency::Off,
+                WriteConcurrency::On => EtsWriteConcurrency::On,
+                WriteConcurrency::Auto => EtsWriteConcurrency::Auto,
+                WriteConcurrency::ExplicitLocks(n) => EtsWriteConcurrency::ExplicitLocks(n),
+            };
+            let heap_opts = EtsTableOptions {
+                private: snap.access == AccessMode::Private,
+                read_concurrency: snap.read_concurrency,
+                write_concurrency: heap_wc,
+                decentralized_counters: snap.decentralized_counters,
+                debug_random_split_join: false,
+            };
+            let b_before = Ets::live_bytes();
+            let inner_table = Arc::new(EtsTable::with_options(
+                to_heap_table_type(snap.table_type),
+                snap.keypos_1based,
+                Some(Arc::clone(&self.atoms)),
+                heap_opts,
+            )?);
+            let base_ets_bytes = Ets::live_bytes().saturating_sub(b_before).max(256);
+            let base_ets_words = (base_ets_bytes / core::mem::size_of::<RawWord>()) as u64;
+            for row in snap.rows {
+                inner_table.insert_detached_row(row)?;
+            }
+            let table = Arc::new(CoreEtsTable {
+                id: TableId(snap.id_num),
+                tid_ref_id: snap.tid_ref_id,
+                table_type: snap.table_type,
+                named_table: snap.named_table,
+                keypos_1based: snap.keypos_1based,
+                read_concurrency: snap.read_concurrency,
+                write_concurrency: snap.write_concurrency,
+                compressed: snap.compressed,
+                decentralized_counters: snap.decentralized_counters,
+                node_atom,
+                atoms_ptr,
+                boot_instant: self.boot_instant,
+                base_ets_words,
+                alive_in_registry: AtomicBool::new(true),
+                registered_name_atom: AtomicU32::new(if snap.named_table {
+                    snap.name_atom
+                } else {
+                    u32::MAX
+                }),
+                owner_pid_raw: AtomicU64::new(snap.owner_pid.0),
+                access_raw: AtomicU8::new(access_to_u8(snap.access)),
+                metadata: RwLock::new(CoreEtsTableMetadata {
+                    name_atom: snap.name_atom,
+                    owner_pid: snap.owner_pid,
+                    access: snap.access,
+                    heir: snap.heir,
+                }),
+                fixation: Mutex::new(CoreEtsFixationState::default()),
+                mutation_lock: Mutex::new(()),
+                literal_ms_cache: RwLock::new(LiteralMsCache::default()),
+                table: inner_table,
+                super_users: Arc::clone(&self.super_users),
+            });
+            built.push((snap.id_num, snap.named_table, snap.name_atom, table));
+        }
+
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.tables.clear();
+        guard.named.clear();
+        guard.order.clear();
+        guard.next_id = next_id.max(1);
+        for (id_num, named_table, name_atom, table) in built {
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let acquired = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.try_acquire_ets_table()
+                })
+                .unwrap_or(true);
+                if !acquired {
+                    return Err(HeapErr::SystemLimit);
+                }
+            }
+            if named_table {
+                guard.named.insert(name_atom, id_num);
+            }
+            guard.order.push(id_num);
+            guard.tables.insert(id_num, table);
+        }
+        Ok(())
+    }
 }
 
 fn remove_table_indexes_locked(guard: &mut CoreEtsRegistryInner, removed: &CoreEtsTable) {
+    if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            acct.release_ets_table();
+        });
+    }
     removed
         .alive_in_registry
         .store(false, AtomicOrdering::Release);

@@ -46,6 +46,13 @@ impl Desc {
             Ok((a, _)) => a,
             Err(e) => return error(e),
         };
+        let ip_sock = match &target {
+            addr::Addr::Ip(sa) => Some(*sa),
+            addr::Addr::Local(_) => None,
+        };
+        if !dreamvm_bif_inet::check_current_net_egress("connect", ip_sock) {
+            return error("eacces");
+        }
         let Some(os_target) = target.os() else {
             return error("einval");
         };
@@ -139,6 +146,16 @@ impl Desc {
             return;
         };
         let connected = self.state & F_ACTIVE != 0;
+        if !connected {
+            let ip_sock = match &target {
+                addr::Addr::Ip(sa) => Some(*sa),
+                addr::Addr::Local(_) => None,
+            };
+            if !dreamvm_bif_inet::check_current_net_egress("sendto", ip_sock) {
+                cx.inet_reply_error(caller, cx.atom("eacces"));
+                return;
+            }
+        }
         let sent = if anc.is_empty() {
             self.stats.output(payload.len());
             if connected {

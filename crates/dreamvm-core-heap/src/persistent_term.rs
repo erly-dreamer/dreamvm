@@ -32,7 +32,7 @@ use dreamvm_core_word::{
     TAG_CONS, TAG_HEADER, TAG_MASK,
 };
 
-use crate::cold_resources::{ColdRef, cold_handle_key};
+use crate::cold_resources::{ColdHandleId, ColdRef, cold_handle_key};
 use crate::ets_full::{DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact, term_eq_exact_cross};
 use crate::flatmap::alloc_flatmap_pairs_raw;
 use crate::literal_pool::LiteralPool;
@@ -47,6 +47,17 @@ pub enum PersistentPutNewResult {
     Ok,
     /// Key already mapped to a distinct (`=/=`) value; OTP `persistent_term:put_new/2` raises `badarg`.
     Conflict,
+}
+
+/// Portable `persistent_term` binding descriptor inside a [`PrevalidatedBootImage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistentSnapshotEntry {
+    pub hash: u64,
+    pub key: RawWord,
+    pub value: RawWord,
+    pub words_len: usize,
+    pub base: usize,
+    pub cold_ids: Vec<ColdHandleId>,
 }
 
 const WORD_BYTES: usize = core::mem::size_of::<RawWord>();
@@ -369,6 +380,50 @@ impl CorePersistentTermTable {
                 (k_mem, RawWord::small(mem as i64)),
             ],
         )
+    }
+
+    /// Exports all active bindings in deterministic table order for `SNAP-1` capture.
+    #[must_use]
+    pub fn export_boot_snapshot(&self) -> Vec<PersistentSnapshotEntry> {
+        let snap = self.snapshot();
+        snap.entries
+            .iter()
+            .map(|e| PersistentSnapshotEntry {
+                hash: e.hash,
+                key: e.key,
+                value: e.value,
+                words_len: e.words_len,
+                base: e.base,
+                cold_ids: e.cold_refs.iter().map(ColdRef::id).collect(),
+            })
+            .collect()
+    }
+
+    /// Rehydrates bindings against an already-restored [`LiteralPool`] at `lit_version`.
+    pub fn restore_boot_snapshot(
+        &self,
+        entries: &[PersistentSnapshotEntry],
+        lit_version: u64,
+        resolve_cold: impl Fn(ColdHandleId) -> Option<ColdRef>,
+    ) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let built: Vec<Arc<PersistentEntry>> = entries
+            .iter()
+            .map(|e| {
+                let cold_refs: Vec<ColdRef> =
+                    e.cold_ids.iter().filter_map(|&id| resolve_cold(id)).collect();
+                Arc::new(PersistentEntry {
+                    hash: e.hash,
+                    key: e.key,
+                    value: e.value,
+                    words_len: e.words_len,
+                    base: e.base,
+                    cold_refs: Arc::from(cold_refs),
+                    release_on_drop: OnceLock::new(),
+                })
+            })
+            .collect();
+        self.publish(PersistentTermSnapshot::reindexed(built, lit_version));
     }
 }
 

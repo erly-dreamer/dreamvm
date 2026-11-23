@@ -481,6 +481,36 @@ impl IsolateQuotaAccount {
             });
     }
 
+    /// Attempts to reserve one process slot against `max_processes`.
+    pub fn try_acquire_process(&self) -> bool {
+        let max = self.quota.max_processes as usize;
+        let mut cur = self.processes.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                self.note_hard_refusal(IsolateQuotaKind::Processes, 1, cur, max);
+                return false;
+            }
+            match self.processes.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn release_process(&self) {
+        let _ = self
+            .processes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
     /// Records a `Processes` limit refusal (`max_processes`).
     pub fn note_process_limit_refusal(&self, current: usize) {
         self.note_hard_refusal(

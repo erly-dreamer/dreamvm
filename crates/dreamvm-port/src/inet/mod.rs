@@ -833,6 +833,13 @@ impl Desc {
             Ok((addr, _)) => addr,
             Err(e) => return error(e),
         };
+        let ip_sock = match &addr {
+            Addr::Ip(sa) => Some(*sa),
+            Addr::Local(_) => None,
+        };
+        if !dreamvm_bif_inet::check_current_net_bind(ip_sock) {
+            return error("eacces");
+        }
         let Some(addr) = addr.os() else {
             return error("einval");
         };
@@ -854,6 +861,12 @@ impl Desc {
         let Some(family) = Family::from_code(af) else {
             return error("eafnosupport");
         };
+        if !dreamvm_bif_inet::check_current_net_open(
+            matches!(family, Family::Inet | Family::Inet6),
+            false,
+        ) {
+            return error("eacces");
+        }
         let (want_kind, sock_type, protocols): (u8, _, &[u8]) = match self.proto {
             InetProto::Tcp => (1, rustix::net::SocketType::STREAM, &[0, 1, 4]),
             InetProto::Udp => (2, rustix::net::SocketType::DGRAM, &[0, 2]),

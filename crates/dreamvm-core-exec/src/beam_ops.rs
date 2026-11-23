@@ -9701,6 +9701,13 @@ fn eval_load_nif(
         predecessor.is_some_and(|module| module.has_nif_loaded())
     });
     let cur_mod_name = atoms.resolve(name_atom);
+    if let Some(cs) = env.code_server
+        && cs.is_dynamic_nif_denied()
+    {
+        cs.note_nif_load_rejected(cur_mod_name.as_deref().unwrap_or("<unknown>"), &path_str);
+        let denied = RawWord::atom(atoms.intern("capability_denied"));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), denied]));
+    }
     if let (Some(cs), Some(mname)) = (env.code_server, cur_mod_name.as_deref()) {
         let load_info = env.regs[1];
         if cs.is_dev_reload_enabled()
@@ -10622,7 +10629,7 @@ fn eval_system_info(
             os_time_source_gc(env, atoms, "CLOCK_MONOTONIC", true, now)
         }
         "os_system_time_source" => {
-            let now = dreamvm_core_heap::clock::system_time_ns();
+            let now = dreamvm_core_heap::clock::system_time_ns().max(0) as u128;
             os_time_source_gc(env, atoms, "CLOCK_REALTIME", false, now)
         }
         // Erlang monotonic time counts native nanoseconds from the VM's clock
@@ -12262,7 +12269,7 @@ fn eval_load_binary_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let Some(_mod_name) = atoms.resolve(mod_atom) else {
+    let Some(mod_name) = atoms.resolve(mod_atom) else {
         return Err(raise_beam_error(
             env,
             pc,
@@ -12292,6 +12299,11 @@ fn eval_load_binary_bif(
             return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
         }
         _ => {}
+    }
+
+    if let Err(reason_str) = cs.check_code_load_policy(mod_atom, &mod_name, &bytes) {
+        let reason = RawWord::atom(atoms.intern(reason_str));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
     }
 
     let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
@@ -12371,7 +12383,7 @@ fn eval_prepare_loading_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let Some(_mod_name) = atoms.resolve(mod_atom) else {
+    let Some(mod_name) = atoms.resolve(mod_atom) else {
         return Err(raise_beam_error(
             env,
             pc,
@@ -12380,6 +12392,10 @@ fn eval_prepare_loading_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+    if let Err(reason_str) = cs.check_code_load_policy(mod_atom, &mod_name, &bytes) {
+        let reason = RawWord::atom(atoms.intern(reason_str));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
+    }
     let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
         &bytes,
         atoms,

@@ -6106,6 +6106,92 @@ impl EtsTable {
         acc
     }
 
+    /// Exports a cloned snapshot of all live [`DetachedRow`] entries in `self` (`SNAP-1`).
+    #[must_use]
+    pub fn export_rows(&self) -> Vec<DetachedRow> {
+        let mut rows = Vec::new();
+        match &self.storage {
+            EtsStorage::OrderedSet(store) => {
+                let guard = store.read().unwrap();
+                rows.reserve(guard.len());
+                let mut cursor = guard.cursor_first();
+                while let Some(e) = cursor.next_forward() {
+                    rows.push(e.row.clone());
+                }
+            }
+            EtsStorage::OrderedCatree(tree) => {
+                tree.visit_all_bases(self.atoms.as_deref(), |st| {
+                    rows.reserve(st.len());
+                    let mut cursor = st.cursor_first();
+                    while let Some(e) = cursor.next_forward() {
+                        rows.push(e.row.clone());
+                    }
+                });
+            }
+            EtsStorage::Set(shards) => {
+                for s in shards.iter() {
+                    let guard = s.read().unwrap();
+                    for slot in guard.slots.iter() {
+                        if let SetSlot::Occupied(e) = slot {
+                            rows.push(e.row.clone());
+                        }
+                    }
+                }
+            }
+            EtsStorage::Bag { shards, .. } => {
+                for s in shards.iter() {
+                    let guard = s.read().unwrap();
+                    for slot in guard.slots.iter() {
+                        if let BagSlot::Occupied(e) = slot {
+                            for r in &e.rows {
+                                rows.push(r.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// Inserts a pre-built [`DetachedRow`] directly into `self` without touching a `HeapMut`.
+    pub fn insert_detached_row(&self, row: DetachedRow) -> Result<(), HeapErr> {
+        let key_word = row
+            .root_tuple_element_1based(self.keypos_1based)
+            .ok_or(HeapErr::BadArg)?;
+        match &self.storage {
+            EtsStorage::Set(shards) => {
+                let hash = hash_term_exact(&row, key_word);
+                let shard_idx = (hash as usize) & self.shard_mask;
+                let mut guard = shards[shard_idx].write().unwrap();
+                let (di, dw) = guard.insert_row(hash, key_word, row);
+                self.record_deltas(di, dw);
+            }
+            EtsStorage::OrderedSet(store) => {
+                let atoms = self.atoms.as_deref();
+                let mut guard = store.write().unwrap();
+                let (ins, dw) = guard.insert_delta(OrderedEntry { key_word, row }, true, atoms);
+                self.record_deltas(i64::from(ins), dw);
+            }
+            EtsStorage::OrderedCatree(tree) => {
+                let atoms = self.atoms.as_deref();
+                let row_src = row.clone();
+                tree.with_write_base(&row_src, key_word, atoms, |st| {
+                    let (ins, dw) = st.insert_delta(OrderedEntry { key_word, row }, true, atoms);
+                    self.record_deltas(i64::from(ins), dw);
+                });
+            }
+            EtsStorage::Bag { shards, dedup_rows } => {
+                let hash = hash_term_exact(&row, key_word);
+                let shard_idx = (hash as usize) & self.shard_mask;
+                let mut guard = shards[shard_idx].write().unwrap();
+                let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows);
+                self.record_deltas(di, dw);
+            }
+        }
+        Ok(())
+    }
+
     // --- Select / Count / Delete / MatchObject ---
 
     pub fn select_in_heap(

@@ -10,7 +10,6 @@ use std::io::Write as _;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use adler::{Adler32, adler32_slice};
 use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _, Utc};
@@ -373,10 +372,7 @@ fn monotonic_ns() -> i128 {
 }
 
 fn system_ns() -> i128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0)
+    i128::from(dreamvm_core_heap::clock::system_time_ns())
 }
 
 fn impl_erlang_monotonic_time_0<'call>(
@@ -5550,10 +5546,242 @@ inventory::submit! {
     }
 }
 
+fn encode_regex_boot_spec(prog: &CompiledRegex) -> Vec<u8> {
+    let f = &prog.flags;
+    let mut bits: u16 = 0;
+    if f.case_insensitive {
+        bits |= 1 << 0;
+    }
+    if f.multi_line {
+        bits |= 1 << 1;
+    }
+    if f.dot_matches_new_line {
+        bits |= 1 << 2;
+    }
+    if f.ignore_whitespace {
+        bits |= 1 << 3;
+    }
+    if f.unicode {
+        bits |= 1 << 4;
+    }
+    if f.ucp {
+        bits |= 1 << 5;
+    }
+    if f.swap_greed {
+        bits |= 1 << 6;
+    }
+    if f.anchored {
+        bits |= 1 << 7;
+    }
+    if f.no_auto_capture {
+        bits |= 1 << 8;
+    }
+    if f.firstline {
+        bits |= 1 << 9;
+    }
+    if f.dupnames {
+        bits |= 1 << 10;
+    }
+    if f.dollar_endonly {
+        bits |= 1 << 11;
+    }
+    if f.export {
+        bits |= 1 << 12;
+    }
+    if f.notbol {
+        bits |= 1 << 13;
+    }
+    if f.noteol {
+        bits |= 1 << 14;
+    }
+    if f.notempty {
+        bits |= 1 << 15;
+    }
+    let nl_byte: u8 = match f.newline {
+        NewlineConvention::Lf => 0,
+        NewlineConvention::Cr => 1,
+        NewlineConvention::CrLf => 2,
+        NewlineConvention::AnyCrLf => 3,
+        NewlineConvention::Any => 4,
+    };
+    let bsr_byte: u8 = match f.bsr {
+        BsrMode::Unicode => 0,
+        BsrMode::AnyCrLf => 1,
+    };
+    let mut out = Vec::with_capacity(4 + prog.source.len());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.push(nl_byte);
+    out.push(bsr_byte);
+    out.extend_from_slice(prog.source.as_bytes());
+    out
+}
+
+fn decode_regex_boot_spec(spec: &[u8]) -> Option<Arc<CompiledRegex>> {
+    if spec.len() < 4 {
+        return None;
+    }
+    let bits = u16::from_le_bytes([spec[0], spec[1]]);
+    let newline = match spec[2] {
+        0 => NewlineConvention::Lf,
+        1 => NewlineConvention::Cr,
+        2 => NewlineConvention::CrLf,
+        3 => NewlineConvention::AnyCrLf,
+        4 => NewlineConvention::Any,
+        _ => return None,
+    };
+    let bsr = match spec[3] {
+        0 => BsrMode::Unicode,
+        1 => BsrMode::AnyCrLf,
+        _ => return None,
+    };
+    let source = core::str::from_utf8(&spec[4..]).ok()?.to_owned();
+    let flags = CompileFlags {
+        case_insensitive: (bits & (1 << 0)) != 0,
+        multi_line: (bits & (1 << 1)) != 0,
+        dot_matches_new_line: (bits & (1 << 2)) != 0,
+        ignore_whitespace: (bits & (1 << 3)) != 0,
+        unicode: (bits & (1 << 4)) != 0,
+        ucp: (bits & (1 << 5)) != 0,
+        swap_greed: (bits & (1 << 6)) != 0,
+        anchored: (bits & (1 << 7)) != 0,
+        no_auto_capture: (bits & (1 << 8)) != 0,
+        firstline: (bits & (1 << 9)) != 0,
+        newline,
+        bsr,
+        dupnames: (bits & (1 << 10)) != 0,
+        dollar_endonly: (bits & (1 << 11)) != 0,
+        export: (bits & (1 << 12)) != 0,
+        notbol: (bits & (1 << 13)) != 0,
+        noteol: (bits & (1 << 14)) != 0,
+        notempty: (bits & (1 << 15)) != 0,
+    };
+    crate::re::compile_engine(&source, &flags)
+        .ok()
+        .map(|eng| crate::re::CompiledRegex::new(eng, source, flags))
+}
+
+fn ensure_erlang_boot_cold_serializers_registered() {
+    use dreamvm_core_heap::cold_resources::{
+        BootColdDescriptor, BootColdSerializer, ResourceDtor, register_boot_cold_serializer,
+    };
+
+    struct ErlangColdSerializer;
+    impl BootColdSerializer for ErlangColdSerializer {
+        fn try_capture(
+            &self,
+            any: &(dyn core::any::Any + Send + Sync + 'static),
+        ) -> Option<BootColdDescriptor> {
+            if let Some(slot) = any.downcast_ref::<CountersSlot>() {
+                let values = (0..slot.0.len)
+                    .map(|i| slot.0.get(i).unwrap_or(0))
+                    .collect();
+                return Some(BootColdDescriptor::Counters {
+                    size: slot.0.len,
+                    stripes: slot.0.stripes,
+                    values,
+                });
+            }
+            if let Some(atomics) = any.downcast_ref::<CoreAtomicsRes>() {
+                let words = atomics
+                    .cells
+                    .iter()
+                    .map(|c| c.load(Ordering::Acquire))
+                    .collect();
+                return Some(BootColdDescriptor::Atomics {
+                    signed: atomics.signed,
+                    words,
+                });
+            }
+            if let Some(re_res) = any.downcast_ref::<CoreRegexRes>() {
+                return Some(BootColdDescriptor::CompiledRegex {
+                    spec_bytes: encode_regex_boot_spec(&re_res.program),
+                });
+            }
+            if let Some(bytes) = crate::prim_buffer::try_capture_prim_buffer(any) {
+                return Some(BootColdDescriptor::PrimBuffer { bytes });
+            }
+            if let Some(spec_bytes) = crate::prim_tty_nif::try_capture_tty_resource(any) {
+                return Some(BootColdDescriptor::Tty { spec_bytes });
+            }
+            None
+        }
+
+        fn try_rehydrate(
+            &self,
+            desc: &BootColdDescriptor,
+        ) -> Option<(
+            Arc<dyn core::any::Any + Send + Sync + 'static>,
+            Option<ResourceDtor>,
+            usize,
+            &'static str,
+        )> {
+            match desc {
+                BootColdDescriptor::Counters {
+                    size,
+                    stripes,
+                    values,
+                } => {
+                    let res = CoreCountersRes::try_new(*size, *stripes)?;
+                    for (idx, &val) in values.iter().enumerate() {
+                        let _ = res.put(0, idx, val);
+                    }
+                    let mem = res.memory_bytes();
+                    Some((
+                        Arc::new(CountersSlot(res)),
+                        None,
+                        mem,
+                        core::any::type_name::<CountersSlot>(),
+                    ))
+                }
+                BootColdDescriptor::Atomics { signed, words } => {
+                    let mut cells = Vec::new();
+                    cells.try_reserve_exact(words.len()).ok()?;
+                    cells.extend(words.iter().map(|&v| AtomicU64::new(v)));
+                    let mem = atomics_memory_bytes(words.len());
+                    Some((
+                        Arc::new(CoreAtomicsRes {
+                            signed: *signed,
+                            cells: cells.into_boxed_slice(),
+                        }),
+                        None,
+                        mem,
+                        core::any::type_name::<CoreAtomicsRes>(),
+                    ))
+                }
+                BootColdDescriptor::CompiledRegex { spec_bytes } => {
+                    let program = decode_regex_boot_spec(spec_bytes)?;
+                    let mem = spec_bytes.len() + 64;
+                    Some((
+                        Arc::new(CoreRegexRes { program }),
+                        None,
+                        mem,
+                        core::any::type_name::<CoreRegexRes>(),
+                    ))
+                }
+                BootColdDescriptor::PrimBuffer { bytes } => {
+                    let (arc, mem, name) = crate::prim_buffer::rehydrate_prim_buffer(bytes);
+                    Some((arc, None, mem, name))
+                }
+                BootColdDescriptor::Tty { spec_bytes } => {
+                    let (arc, mem, name) = crate::prim_tty_nif::rehydrate_tty_resource(spec_bytes)?;
+                    Some((arc, None, mem, name))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        register_boot_cold_serializer(Arc::new(ErlangColdSerializer));
+    });
+}
+
 /// Link anchor retaining all `dreamvm-bif-erlang` `CoreBifRegistration`s in the assembled VM.
 #[doc(hidden)]
 #[must_use]
 pub fn core_bif_link_anchor() -> usize {
+    ensure_erlang_boot_cold_serializers_registered();
     let fns = [
         cbif_monotonic_time_0 as *const (),
         cbif_monotonic_time_1 as *const (),

@@ -170,6 +170,29 @@ impl AppEnvTable {
         drop(prev);
         true
     }
+
+    /// Exports all active fallback application-environment `(hash, key, value)` entries.
+    #[must_use]
+    pub fn export_boot_snapshot(&self) -> Vec<(u64, DetachedRow, DetachedRow)> {
+        let snap = self.snapshot();
+        snap.entries
+            .iter()
+            .map(|e| (e.hash, e.key.clone(), e.value.clone()))
+            .collect()
+    }
+
+    /// Restores fallback application-environment entries from a boot snapshot.
+    pub fn restore_boot_snapshot(&self, items: Vec<(u64, DetachedRow, DetachedRow)>) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = Vec::with_capacity(items.len());
+        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(items.len());
+        for (idx, (hash, key, value)) in items.into_iter().enumerate() {
+            entries.push(Arc::new(AppEnvEntry { hash, key, value }));
+            buckets.entry(hash).or_default().push(idx);
+        }
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new(AppEnvSnapshot { entries, buckets });
+    }
 }
 
 #[inline]

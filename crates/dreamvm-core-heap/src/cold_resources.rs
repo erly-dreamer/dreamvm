@@ -326,6 +326,40 @@ impl ColdCustodyTable {
         self.entries.iter().map(|e| &e.carrier)
     }
 
+    /// Marks every retained carrier as promoted into `SPACE_OLD` (used when compacting a
+    /// resident actor into `OldSpace` for build-time snapshot capture or restore).
+    #[inline]
+    pub fn mark_all_in_old(&mut self) {
+        for entry in &mut self.entries {
+            entry.flags |= CUSTODY_FLAG_IN_OLD;
+            entry.flags &= !CUSTODY_FLAG_MARKED_YOUNG;
+        }
+    }
+
+    /// Exports all retained [`ColdHandleId`]s in deterministic slot order for snapshot capture.
+    #[must_use]
+    pub fn export_handle_ids(&self) -> Vec<ColdHandleId> {
+        let mut ids: Vec<ColdHandleId> = self.entries.iter().map(|e| e.carrier.id()).collect();
+        ids.sort_unstable_by_key(|id| (id.slot_idx, id.generation));
+        ids
+    }
+
+    /// Reconstructs a [`ColdCustodyTable`] from snapshot-rehydrated [`ColdRef`] carriers,
+    /// marking each carrier as resident in `SPACE_OLD`.
+    #[must_use]
+    pub fn from_snapshot_carriers(carriers: Vec<ColdRef>) -> Self {
+        let mut tbl = Self::new();
+        for c in carriers {
+            let id = c.id();
+            let key = custody_key(id.slot_idx, id.generation);
+            if !tbl.has_custody(key, &c) {
+                tbl.push_entry(key, c);
+            }
+        }
+        tbl.mark_all_in_old();
+        tbl
+    }
+
     #[inline]
     fn has_custody(&self, key: u64, cold: &ColdRef) -> bool {
         if let Some(idx) = self.index.as_deref() {

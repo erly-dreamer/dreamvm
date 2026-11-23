@@ -2428,9 +2428,25 @@ fn gc_turn_roots_impl(
         cold.collect_when_scheduled = false;
     }
     let monitor = dreamvm_core_actor::system_monitor::gc_watch();
+    let mut shrink_to_live = shrink_to_live;
+    let mut quota_pressure = false;
+    if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        quota_pressure = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            let max_tot = acct.quota().max_total_bytes;
+            let max_bin = acct.quota().max_binary_bytes;
+            let need_bytes = min_free_after.saturating_mul(8);
+            acct.total_live_bytes().saturating_add(need_bytes) > max_tot
+                || acct.binary_live_bytes() > (max_bin / 4).saturating_mul(3)
+        })
+        .unwrap_or(false);
+        if quota_pressure {
+            shrink_to_live = true;
+        }
+    }
     let monitored = !shrink_to_live && monitor != GcWatch::default();
     let gc_since = (monitored && monitor.long_gc != 0).then(std::time::Instant::now);
-    let full_requested = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
+    let full_requested =
+        full_gc || quota_pressure || env.heap.minor_gc_count as usize >= fullsweep_after(env);
     let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
     let stack_words = env.stack_words();
     let min_heap = process_min_heap_size(env).max(64);

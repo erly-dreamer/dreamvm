@@ -1973,12 +1973,63 @@ fn extract_raw_patterns(heap: &HeapMut<'_>, pat_w: RawWord) -> Option<Vec<Vec<u8
     Some(out)
 }
 
+/// Registers the idempotent [`dreamvm_core_heap::cold_resources::BootColdSerializer`]
+/// for `binary:compile_pattern/1` (`CompiledPattern`) magic references (`SNAP-1`).
+pub(crate) fn ensure_compiled_pattern_serializer_registered() {
+    use dreamvm_core_heap::cold_resources::{
+        BootColdDescriptor, BootColdSerializer, ResourceDtor, register_boot_cold_serializer,
+    };
+    struct CompiledPatternSerializer;
+    impl BootColdSerializer for CompiledPatternSerializer {
+        fn try_capture(
+            &self,
+            any: &(dyn core::any::Any + Send + Sync + 'static),
+        ) -> Option<BootColdDescriptor> {
+            let cp = any.downcast_ref::<CompiledPattern>()?;
+            Some(BootColdDescriptor::CompiledPattern {
+                is_bm: cp.tag == "bm",
+                patterns: cp.patterns.clone(),
+            })
+        }
+
+        fn try_rehydrate(
+            &self,
+            desc: &BootColdDescriptor,
+        ) -> Option<(
+            std::sync::Arc<dyn core::any::Any + Send + Sync + 'static>,
+            Option<ResourceDtor>,
+            usize,
+            &'static str,
+        )> {
+            let BootColdDescriptor::CompiledPattern { is_bm, patterns } = desc else {
+                return None;
+            };
+            let tag = if *is_bm { "bm" } else { "ac" };
+            let bytes = patterns.iter().map(Vec::len).sum();
+            Some((
+                std::sync::Arc::new(CompiledPattern {
+                    tag,
+                    patterns: patterns.clone(),
+                }),
+                None,
+                bytes,
+                core::any::type_name::<CompiledPattern>(),
+            ))
+        }
+    }
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        register_boot_cold_serializer(std::sync::Arc::new(CompiledPatternSerializer));
+    });
+}
+
 /// `binary:compile_pattern/1`: `{bm, MagicRef}` for one pattern and `{ac, MagicRef}`
 /// for several. A compiled pair is not itself a valid argument.
 fn cbif_binary_compile_pattern_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    ensure_compiled_pattern_serializer_registered();
     let Some(patterns) = extract_raw_patterns(&env.ctx.heap, args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
