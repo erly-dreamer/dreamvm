@@ -1412,6 +1412,7 @@ impl ColdResourceTable {
         let id = self.alloc_entry(
             ColdKind::Resource,
             ColdEntry::Resource(ResourceEntry {
+                type_name: layout.type_name,
                 arc: Arc::clone(&erased),
                 dtor: dtor.map(Mutex::new),
                 monitors: Vec::new(),
@@ -2481,6 +2482,7 @@ impl SharedColdResourceTable {
                 dtor: None,
                 monitors: Vec::new(),
                 lifecycle,
+                layout: ResourceLayoutMeta::new(type_name, 0, 0),
             })
         };
         self.insert_restored_entry_at(id, entry, backing_bytes)

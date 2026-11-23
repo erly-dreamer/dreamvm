@@ -921,6 +921,7 @@ dependencies = [
 name = "dreamvm"
 version = "0.1.0-dev"
 dependencies = [
+ "ciborium",
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
@@ -946,6 +947,9 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "ring",
+ "serde",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -1168,9 +1172,12 @@ dependencies = [
 name = "dreamvm-build"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm",
  "dreamvm-core-code",
+ "dreamvm-core-exec",
  "dreamvm-core-word",
  "erly-app-resource",
+ "erly-symbols",
  "sha2",
  "thiserror",
  "zip",
@@ -1249,6 +1256,7 @@ dependencies = [
  "erly-config",
  "erly-erl-term",
  "erly-etf",
+ "erly-release",
  "erly-symbols",
  "serde",
  "thiserror",
@@ -1328,6 +1336,7 @@ name = "dreamvm-core-heap"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
+ "erly-term-hash",
  "num-bigint",
  "num-traits",
 ]
@@ -1447,6 +1456,7 @@ dependencies = [
 name = "dreamvm-host-runtime"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm",
  "dreamvm-alloc",
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
@@ -1973,6 +1983,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "x509-parser",
 ]
 
 [[package]]

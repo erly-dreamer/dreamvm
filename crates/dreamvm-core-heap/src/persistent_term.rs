@@ -49,7 +49,7 @@ pub enum PersistentPutNewResult {
     Conflict,
 }
 
-/// Portable `persistent_term` binding descriptor inside a [`PrevalidatedBootImage`].
+/// Portable `persistent_term` binding descriptor inside a prevalidated boot image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistentSnapshotEntry {
     pub hash: u64,

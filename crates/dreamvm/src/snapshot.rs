@@ -4,15 +4,15 @@
 //!
 //! Captures a booted single-scheduler [`CoreVm`] at the pre-I/O readiness barrier (`before_listen`),
 //! compacting every resident BEAM actor into `SPACE_OLD` (`0` `HDR_MATCH_CTX` words), sealing the
-//! shared [`FrozenAtomBase`], deduplicating off-heap binaries (`BootBinTable`), serializing
+//! shared [`dreamvm_core_word::FrozenAtomBase`], deduplicating off-heap binaries (`BootBinTable`), serializing
 //! typed cold resources (`BootColdDescriptor`), and recording the reference watermark
 //! (`min_next_ref_id`).
 //!
 //! Snapshots support both:
 //! - Static `64 B`-aligned `.rodata` embedding (`AlignedWords`, `AlignedInsns`, `AlignedBytes`)
 //!   emitted by `dreamvm build --snapshot` so resident actors start directly on
-//!   [`OldSpace::StaticBorrowed`] (`0` `OriginAlloc<Processes>` bytes until tenuring or Full GC), and
-//! - Validated binary serialization (`to_bytes` / `from_bytes`) backed by [`OldSpace::SharedSlice`]
+//!   [`dreamvm_core_heap::OldSpace::StaticBorrowed`] (`0` `OriginAlloc<Processes>` bytes until tenuring or Full GC), and
+//! - Validated binary serialization (`to_bytes` / `from_bytes`) backed by [`dreamvm_core_heap::OldSpace::SharedSlice`]
 //!   for multi-tenant [`CoreVm`] isolates sharing `Arc<PrevalidatedBootImage>` in memory.
 
 use std::collections::{HashMap, HashSet};

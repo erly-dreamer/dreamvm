@@ -1677,7 +1677,7 @@ fn format_forensic_etf(term: &EtfTerm) -> String {
 // Explicit Cross-Isolate `IsolateBridge` (`CapabilityChannel`)
 // ============================================================================
 
-/// Errors returned by [`IsolateEndpoint::send`] and [`IsolateEndpoint::deliver_next_into`].
+/// Errors returned by [`IsolateEndpoint::send`] and [`IsolateEndpoint::deliver_next_to_registered`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IsolateBridgeError {
     /// Serialized ETF payload exceeded `max_message_bytes`.

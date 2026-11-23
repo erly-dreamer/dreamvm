@@ -146,6 +146,7 @@ name = "dreamvm-core-heap"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
+ "erly-term-hash",
  "num-bigint",
  "num-traits",
 ]

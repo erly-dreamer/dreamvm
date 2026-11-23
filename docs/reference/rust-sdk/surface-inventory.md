@@ -49,7 +49,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:resource_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:resource_info/1` | `experimental` | `dreamvm-host-runtime` |
 
-## The Rust SDK surface: `dreamvm-native` (235 items, 13 modules)
+## The Rust SDK surface: `dreamvm-native` (275 items, 14 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -185,7 +185,7 @@ The named modules below remain the complete facade.
 | `Vm` | `dreamvm-host-runtime` |
 | `VmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::embed::core` (tier `experimental`, 5 items)
+### `dreamvm_native::embed::core` (tier `experimental`, 9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -194,6 +194,51 @@ The named modules below remain the complete facade.
 | `CoreVm` | `dreamvm-host-runtime` |
 | `CoreVmBuilder` | `dreamvm-host-runtime` |
 | `CoreVmConfig` | `dreamvm-host-runtime` |
+| `PrevalidatedBootImage` | `dreamvm-host-runtime` |
+| `SnapshotCaptureError` | `dreamvm-host-runtime` |
+| `SnapshotDecodeError` | `dreamvm-host-runtime` |
+| `SnapshotVm` | `dreamvm-host-runtime` |
+
+### `dreamvm_native::sandbox` (tier `experimental`, 36 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `AuditEvent` | `dreamvm-host-runtime` |
+| `AuditRecord` | `dreamvm-host-runtime` |
+| `AuditSink` | `dreamvm-host-runtime` |
+| `BoundedMemFs` | `dreamvm-host-runtime` |
+| `CapabilityChannel` | `dreamvm-host-runtime` |
+| `CborVecAuditSink` | `dreamvm-host-runtime` |
+| `ClockEntropyProvider` | `dreamvm-host-runtime` |
+| `CodeLoadPolicy` | `dreamvm-host-runtime` |
+| `ExhaustionPolicy` | `dreamvm-host-runtime` |
+| `IpCidr` | `dreamvm-host-runtime` |
+| `IsolateBridge` | `dreamvm-host-runtime` |
+| `IsolateBridgeError` | `dreamvm-host-runtime` |
+| `IsolateConfig` | `dreamvm-host-runtime` |
+| `IsolateEndpoint` | `dreamvm-host-runtime` |
+| `IsolateExitReason` | `dreamvm-host-runtime` |
+| `IsolateFuelBudget` | `dreamvm-host-runtime` |
+| `IsolateId` | `dreamvm-host-runtime` |
+| `IsolateMemoryQuota` | `dreamvm-host-runtime` |
+| `IsolateMemorySnapshot` | `dreamvm-host-runtime` |
+| `IsolateOutcome` | `dreamvm-host-runtime` |
+| `IsolateSchedulerPool` | `dreamvm-host-runtime` |
+| `PortCapability` | `dreamvm-host-runtime` |
+| `PrevalidatedBootImage` | `dreamvm-host-runtime` |
+| `SignedCodeVerifier` | `dreamvm-host-runtime` |
+| `SnapshotCaptureError` | `dreamvm-host-runtime` |
+| `SnapshotDecodeError` | `dreamvm-host-runtime` |
+| `SnapshotVm` | `dreamvm-host-runtime` |
+| `SocketProvider` | `dreamvm-host-runtime` |
+| `VfsProvider` | `dreamvm-host-runtime` |
+| `VirtualDuplexPipe` | `dreamvm-host-runtime` |
+| `VirtualIoRealm` | `dreamvm-host-runtime` |
+| `VirtualPipeRegistry` | `dreamvm-host-runtime` |
+| `VirtualPortRegistry` | `dreamvm-host-runtime` |
+| `VmProfile` | `dreamvm-host-runtime` |
+| `attach_signed_beam_envelope` | `dreamvm-host-runtime` |
+| `sign_beam_ed25519` | `dreamvm-host-runtime` |
 
 ### `dreamvm_native::distribution` (tier `experimental`, 12 items)
 

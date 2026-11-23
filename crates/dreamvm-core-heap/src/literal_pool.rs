@@ -214,7 +214,7 @@ impl LiteralWords {
     }
 }
 
-/// Backing word slice used to rehydrate a [`LiteralPool`] from a [`PrevalidatedBootImage`].
+/// Backing word slice used to rehydrate a [`LiteralPool`] from a prevalidated boot image.
 pub enum LiteralWordsSource {
     /// Zero-copy `.rodata` static slice (`0` heap allocations for `LiteralSnapshot` and `PoolState`!).
     Static(&'static [RawWord]),

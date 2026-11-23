@@ -212,8 +212,7 @@ impl Scratch {
                 RawWord::atom(ATOM_ERROR),
             ),
         ]);
-        let time_us =
-            i64::try_from(dreamvm_core_heap::clock::system_time_ns() / 1_000).unwrap_or(i64::MAX);
+        let time_us = dreamvm_core_heap::clock::system_time_ns() / 1_000;
         let meta = self.map(&[
             (RawWord::atom(atoms.intern("error_logger")), error_logger),
             (RawWord::atom(atoms.intern("gl")), group_leader),

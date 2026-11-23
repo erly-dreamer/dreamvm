@@ -295,7 +295,7 @@ pub enum LocalClusterStartError {
         node: NodeName,
         /// The coordinator or listener failure.
         #[source]
-        source: CoreNodeError,
+        source: Box<CoreNodeError>,
     },
     /// One full-mesh connection could not be established.
     #[error("local-cluster connection {from:?} -> {to:?} failed: {source}")]
@@ -306,7 +306,7 @@ pub enum LocalClusterStartError {
         to: NodeName,
         /// The coordinator or transport failure.
         #[source]
-        source: CoreNodeError,
+        source: Box<CoreNodeError>,
     },
     /// Physical dials completed but the peer views did not converge before the deadline.
     #[error(
@@ -348,7 +348,7 @@ pub enum LocalClusterMemberError {
     Restart {
         /// Underlying boot, dial, or convergence failure.
         #[source]
-        source: LocalClusterStartError,
+        source: Box<LocalClusterStartError>,
     },
     /// A link operation targeted a member that is currently down.
     #[error("cluster member {node:?} is currently down")]
@@ -361,7 +361,7 @@ pub enum LocalClusterMemberError {
     Heal {
         /// Underlying dial or convergence failure.
         #[source]
-        source: LocalClusterStartError,
+        source: Box<LocalClusterStartError>,
     },
     /// Tokio cancelled a blocking cluster task.
     #[error("Tokio cancelled DREAM's cluster member task")]
@@ -632,7 +632,9 @@ impl LocalCluster {
 
         let mut runtime = boot_member(&boot_name, &base_config, &cookie, epmd_addr)
             .await
-            .map_err(|source| LocalClusterMemberError::Restart { source })?;
+            .map_err(|source| LocalClusterMemberError::Restart {
+                source: Box::new(source),
+            })?;
         let restarted_pair = (boot_name.clone(), runtime.node_arc(), base_config.visible);
 
         for (peer_name, _, _) in &peers {
@@ -643,7 +645,9 @@ impl LocalCluster {
             {
                 runtime.begin_shutdown().await;
                 runtime.finish_shutdown().await;
-                return Err(LocalClusterMemberError::Restart { source });
+                return Err(LocalClusterMemberError::Restart {
+                    source: Box::new(source),
+                });
             }
         }
 
@@ -654,7 +658,9 @@ impl LocalCluster {
         {
             runtime.begin_shutdown().await;
             runtime.finish_shutdown().await;
-            return Err(LocalClusterMemberError::Restart { source });
+            return Err(LocalClusterMemberError::Restart {
+                source: Box::new(source),
+            });
         }
 
         self.members[index].state = MemberState::Running { runtime };
@@ -717,15 +723,19 @@ impl LocalCluster {
             if should_connect_pair(a, b, self.hub_tier.as_ref())
                 && let (Some(node_a), true) = (self.node_arc(a), self.is_member_running(b))
             {
-                connect_edge(a, &node_a, b)
-                    .await
-                    .map_err(|source| LocalClusterMemberError::Heal { source })?;
+                connect_edge(a, &node_a, b).await.map_err(|source| {
+                    LocalClusterMemberError::Heal {
+                        source: Box::new(source),
+                    }
+                })?;
             }
         }
         let snapshot = self.running_nodes();
         await_cluster_topology(&snapshot, &HashSet::new(), self.hub_tier.as_ref())
             .await
-            .map_err(|source| LocalClusterMemberError::Heal { source })?;
+            .map_err(|source| LocalClusterMemberError::Heal {
+                source: Box::new(source),
+            })?;
         self.severed.clear();
         Ok(())
     }
@@ -928,7 +938,7 @@ async fn boot_member(
     let mut node = CoreDreamNode::start(name.clone(), cookie, atoms, nodes, dir)
         .map_err(|source| LocalClusterStartError::NodeBoot {
             node: name.clone(),
-            source,
+            source: Box::new(source),
         })?
         .with_epmd(epmd_address)
         .with_visibility(cfg.visible)
@@ -945,12 +955,12 @@ async fn boot_member(
         .await
         .map_err(|source| LocalClusterStartError::NodeBoot {
             node: name.clone(),
-            source,
+            source: Box::new(source),
         })?;
 
     CoreDistributionRuntime::start(node, None).map_err(|source| LocalClusterStartError::NodeBoot {
         node: name.clone(),
-        source,
+        source: Box::new(source),
     })
 }
 
@@ -1006,16 +1016,16 @@ async fn connect_edge(
         LocalClusterStartError::Connect {
             from: from_name.clone(),
             to: to_name.clone(),
-            source,
+            source: Box::new(source),
         }
     })?;
     if !ok {
         return Err(LocalClusterStartError::Connect {
             from: from_name.clone(),
             to: to_name.clone(),
-            source: CoreNodeError::NotConnected {
+            source: Box::new(CoreNodeError::NotConnected {
                 peer: to_name.clone(),
-            },
+            }),
         });
     }
     Ok(())

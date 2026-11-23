@@ -354,6 +354,13 @@ fn impl_dreamvm_snapshot_1<'call>(
     match encode_live_snapshot_cbor(&inner.dir, cs.as_deref(), &inner.atoms, &opts) {
         Ok(cbor) => {
             if let Some(ref p) = output_path {
+                if dreamvm_core_heap::has_active_isolate_quota() {
+                    return call.return_built(|b| {
+                        let err = b.atom_str("error")?;
+                        let reason = b.atom_str("eacces")?;
+                        b.tuple(&[err, reason])
+                    });
+                }
                 if let Some(fs_err) =
                     dreamvm_core_exec::sim_cluster_multi::check_current_sim_fs_fault(p)
                 {

@@ -13349,8 +13349,7 @@ pub(crate) fn report_emulator_log(
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
         })
         .unwrap_or(env.self_pid);
-    let time_us =
-        i64::try_from(dreamvm_core_heap::clock::system_time_ns() / 1_000).unwrap_or(i64::MAX);
+    let time_us = dreamvm_core_heap::clock::system_time_ns() / 1_000;
 
     // Every boxed intermediate stays in `saved_words` until the last allocation that
     // could collect it; the `alloc_*_gc` helpers root only their own arguments.

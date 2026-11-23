@@ -143,7 +143,7 @@ Format (`etf_wire`) wire encoding and decoding.
   at their exact `(slot_idx, generation)` coordinates while failing closed on
   live OS descriptors, native callables, or arbitrary NIF resources.
 - **ETS engines and match specifications (`ets`, `ets_full`, `match_spec`).**
-  `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full` implements all four
+  `ets` provides the `EtsRegistry` facade, and `ets_full` implements all four
   BEAM table modes (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`) in
   `SPACE_DETACHED` `DetachedRow` slabs with `update_element`, `update_counter`,
   sharing-preserving `copy_shared_to_heap`, and resumable chunked select walks.

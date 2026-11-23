@@ -2542,6 +2542,8 @@ impl CodeModule {
             has_debug_table: self.has_debug_table,
             line_breakpoints_instrumented: self.line_breakpoints_instrumented,
             debug_line_sites: alloc_code_slice(&self.debug_line_sites),
+            cow_line_debug: self.cow_line_debug,
+            cow_line_sites: alloc_code_slice(&self.cow_line_sites),
             debug_info_lit: self.debug_info_lit,
             lit_table_roots: alloc_code_slice(&self.lit_table_roots),
             imports_table: alloc_code_slice(&self.imports_table),
@@ -3973,6 +3975,7 @@ impl CodeServer {
                 old,
                 pending: None,
                 on_load_owner_pid: None,
+                instrumented: None,
             };
             Self::sync_slot_gen_epochs(&gen_slot, &mod_gen_epochs);
             slots.insert(s.mod_atom, gen_slot);
@@ -4017,10 +4020,16 @@ impl CodeServer {
                 real_application_controller: core::sync::atomic::AtomicBool::new(false),
                 export_redirect,
                 nif_on_load: std::sync::RwLock::new(None),
+                dev_reload_enabled: core::sync::atomic::AtomicBool::new(false),
+                dev_epoch: AtomicU64::new(1),
+                dev_nif_loader: std::sync::RwLock::new(None),
                 observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
                 on_load_requests: breakpoints::OnLoadRequests::default(),
                 line_breakpoints: line_breakpoints::LineBreakpoints::default(),
+                cow_line_breakpoints: line_breakpoints::LineBreakpoints::default(),
+                cow_instrumented_by_mod: std::sync::RwLock::new(HashMap::new()),
+                cow_by_gen: std::sync::OnceLock::new(),
                 debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
                 autoload_paths: std::sync::RwLock::new(

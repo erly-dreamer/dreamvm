@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Binary encoder and zero-copy `.rodata` decoder for pre-lowered [`CodeModule`]
-//! side-tables and [`CodeServer`] boot snapshots (`SNAP-1` & `ISO-1`).
+//! side-tables and [`crate::CodeServer`] boot snapshots.
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
@@ -1519,6 +1519,8 @@ pub fn decode_module_meta(
         has_debug_table,
         line_breakpoints_instrumented,
         debug_line_sites: alloc_code_slice(&dls),
+        cow_line_debug: false,
+        cow_line_sites: alloc_code_slice(&[]),
         debug_info_lit,
         lit_table_roots: alloc_code_slice(&lit_table_roots),
         imports_table: alloc_code_slice(&imports_table),

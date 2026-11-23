@@ -21,8 +21,8 @@ const FORBIDDEN_CALLS: &[&str] = &[
 /// `Instant::now` or `SystemTime::now` call inside an allowlisted file fails
 /// immediately unless audited.
 const AUDITED_ALLOWLIST: &[(&str, usize)] = &[
-    // `clock` real-clock fallback when `VIRTUAL_ELAPSED_NS` is `None`:
-    ("crates/dreamvm-core-heap/src/lib.rs", 3),
+    // `clock` real-clock fallback (`Instant::now`, `SystemTime::now`) and `EntropyRealmMode::HostOsRng` variant:
+    ("crates/dreamvm-core-heap/src/lib.rs", 4),
     // `RealDriver::new()` wall-clock boot anchor:
     ("crates/dreamvm-core-exec/src/runtime.rs", 1),
     // Real-time scheduler parking, `msacc` wall sampling, and host sync deadlines:
