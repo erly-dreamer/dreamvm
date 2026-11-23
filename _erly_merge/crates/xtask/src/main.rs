@@ -2692,6 +2692,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // same-layer DAG over erly-etf + erly-symbols per ADR 0009.
         ("erly-ei-print", 2),
         ("erly-etf", 2),
+        ("erly-packet", 2),
         // Sans-io io_lib output-formatting port (format / write / print).
         // Same-layer DAG above erly-etf per ADR 0009 (consumes Term and
         // erly-symbols atom-quoting); siblings with erly-erl-term.

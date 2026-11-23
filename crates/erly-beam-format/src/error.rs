@@ -123,6 +123,10 @@ pub enum BeamError {
         /// Number of filenames declared in the Line chunk header.
         num_fnames: u32,
     },
+    /// Decoding an OTP 29 `"Recs"` native-record metadata chunk failed.
+    RecsChunk(crate::recs::RecsChunkError),
+    /// Decoding an OTP 28/29 `"DbgB"` BEAM debug-info chunk failed.
+    DbgBChunk(crate::dbgb::DebugInfoChunkError),
 }
 
 /// Errors returned by [`crate::ParsedBeam::encode`].
@@ -242,6 +246,8 @@ impl fmt::Display for BeamError {
                      declared num_fnames={num_fnames} (valid: 0..={num_fnames})"
                 )
             }
+            Self::RecsChunk(source) => write!(f, "malformed Recs chunk: {source}"),
+            Self::DbgBChunk(source) => write!(f, "malformed DbgB chunk: {source}"),
         }
     }
 }
@@ -252,6 +258,8 @@ impl std::error::Error for BeamError {
             Self::EtfDecode { source, .. } => Some(source),
             Self::BadAtomConstruction { source, .. } => Some(source),
             Self::Decompress { source, .. } => Some(source.as_ref()),
+            Self::RecsChunk(source) => Some(source),
+            Self::DbgBChunk(source) => Some(source),
             _ => None,
         }
     }

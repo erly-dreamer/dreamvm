@@ -609,6 +609,7 @@ fn elixir_simple_dbgi_decodes_as_elixir() {
 fn elixir_simple_round_trip() {
     // encode() should reproduce elixir_simple.beam byte-for-byte.
     let parsed = ParsedBeam::parse(ELIXIR_SIMPLE).expect("elixir_simple.beam should parse");
+    assert!(!parsed.is_gzipped());
     let reencoded = parsed
         .encode()
         .expect("encode() should not fail for a valid fixture");
@@ -616,4 +617,91 @@ fn elixir_simple_round_trip() {
         reencoded, ELIXIR_SIMPLE,
         "encode() should reproduce elixir_simple.beam byte-for-byte"
     );
+}
+
+#[test]
+fn otp29_recs_and_dbgb_decode_from_real_fixture() {
+    use erly_beam_format::{
+        BeamError, BeamFrameSize, NativeRecordDefault, Term, debug_info_entries, decode_dbgb_chunk,
+        decode_recs_chunk,
+    };
+
+    let parsed = ParsedBeam::parse(OTP29_MD5_CHUNKS).expect("otp29_md5_chunks.beam should parse");
+
+    let recs = parsed
+        .native_records()
+        .expect("Recs chunk must be present")
+        .expect("Recs chunk must decode cleanly");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].name.as_str(), "point");
+    assert!(recs[0].is_exported);
+    assert_eq!(recs[0].fields.len(), 2);
+    assert_eq!(recs[0].fields[0].name.as_str(), "x");
+    assert_eq!(
+        recs[0].fields[0].default,
+        Some(NativeRecordDefault::Inline(Term::SmallInteger(0)))
+    );
+    assert_eq!(recs[0].fields[1].name.as_str(), "y");
+    assert_eq!(
+        recs[0].fields[1].default,
+        Some(NativeRecordDefault::Inline(Term::SmallInteger(0)))
+    );
+
+    let dbgb = parsed
+        .dbgb()
+        .expect("DbgB chunk must be present")
+        .expect("DbgB chunk must decode cleanly")
+        .expect("version 1 DbgB must yield items");
+    assert!(!dbgb.items.is_empty());
+    assert!(
+        dbgb.items
+            .iter()
+            .any(|item| item.frame_size == BeamFrameSize::Entry)
+    );
+    let lines: Vec<Option<u32>> = (0..dbgb.items.len())
+        .map(|i| Some((i as u32) + 1))
+        .collect();
+    let entries = debug_info_entries(&dbgb, &lines);
+    assert_eq!(entries.len(), dbgb.items.len());
+
+    assert!(matches!(
+        decode_recs_chunk(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], parsed.atoms(), &[]),
+        Err(BeamError::RecsChunk(_))
+    ));
+    assert_eq!(
+        decode_dbgb_chunk(&[0, 0, 0, 99], parsed.atoms(), &[]),
+        Ok(None)
+    );
+}
+
+#[test]
+fn gzipped_beam_parses_transparently_and_rejects_corrupt_gzip() {
+    use std::io::Write;
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(OTP29_MD5_CHUNKS).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    // `probe` stays strictly on raw FOR1...BEAM per ADR 0018 (so .tar.gz is not misclassified).
+    assert!(!erly_beam_format::probe(&gz_bytes));
+
+    let plain = ParsedBeam::parse(OTP29_MD5_CHUNKS).unwrap();
+    let from_gz = ParsedBeam::parse(&gz_bytes).expect("gzipped .beam must parse");
+    assert!(from_gz.is_gzipped());
+    assert_eq!(from_gz.atoms(), plain.atoms());
+    assert_eq!(from_gz.module_md5(), plain.module_md5());
+    assert_eq!(from_gz.encode().unwrap(), OTP29_MD5_CHUNKS);
+
+    let exec_gz =
+        ParsedBeam::parse_executable(&gz_bytes).expect("gzipped executable .beam must parse");
+    assert!(exec_gz.is_gzipped());
+    assert_eq!(exec_gz.module_md5(), plain.module_md5());
+
+    // Raw uncompressed bytes appended to a gzip header must fail with BeamError::Decompress.
+    let mut bad_gz = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 3];
+    bad_gz.extend_from_slice(OTP29_MD5_CHUNKS);
+    assert!(matches!(
+        ParsedBeam::parse(&bad_gz),
+        Err(erly_beam_format::BeamError::Decompress { chunk, .. }) if &chunk == b"BEAM"
+    ));
 }

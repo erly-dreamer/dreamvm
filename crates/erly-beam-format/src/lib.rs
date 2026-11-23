@@ -89,8 +89,10 @@
 #![warn(missing_docs)]
 
 mod chunk;
+mod dbgb;
 mod error;
 mod iff;
+mod recs;
 
 // Foreign types this crate's own surface hands back:
 // `DebugInfo::Erlang.abstract_code` is a `Term`, `BeamError::EtfDecode`
@@ -100,9 +102,19 @@ pub use erly_etf::{DecodeError, Term};
 pub use erly_symbols::{Atom, AtomError};
 
 pub use chunk::{DebugInfo, Export, Import, LineEntry, LineFile, LineTable, Local};
+pub use dbgb::{
+    AtomOrBinary, BeamDebugCall, BeamDebugInfo, BeamDebugItem, BeamFrameSize, BeamVarMapping,
+    BeamVarName, BeamVarValue, DebugInfoChunkError, DebugInfoEntry, RawAtomOrBinary, RawCall,
+    RawDebugInfo, RawDebugItem, RawFrameSize, RawVarMapping, RawVarName, RawVarValue,
+    debug_info_entries, decode_dbgb_chunk,
+};
 pub use error::{BeamError, EncodeError};
 pub use iff::{
-    AtomEncoding, Chunk, ChunkId, ParsedBeam, RawChunk, encode_chunks, module_md5_from_chunks,
+    AtomEncoding, Chunk, ChunkId, ParsedBeam, RawChunk, decompress_beam, encode_chunks,
+    module_md5_from_chunks,
+};
+pub use recs::{
+    NativeRecordDef, NativeRecordDefault, NativeRecordField, RecsChunkError, decode_recs_chunk,
 };
 
 /// Return `true` if `bytes` looks like a BEAM IFF container.

@@ -46,6 +46,10 @@
 //! - [`from_term`]: parse a `Term` into an [`App`]. Use this when you
 //!   already have the term decoded (for example extracted from a release
 //!   archive by `erly-release`). It consumes the term.
+//! - [`App::to_packed_term`]: materialize the normalized
+//!   `{application, Name, Properties}` [`Term`] (with defaults filled and
+//!   `start_phases`, `mod`, `runtime_dependencies`, and vendor keys
+//!   preserved) expected by `application_controller` and release packers.
 //! - [`render`]: pretty-print an [`App`] back to source-level Erlang.
 //! - [`App`]: the typed value; each property is a named field.
 //!

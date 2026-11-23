@@ -543,6 +543,7 @@ when the crate actually lands. Scope docs at
 | ------------------------------ | ---- | ----- | ------ |
 | `erly-symbols`                | 1    | 1     | ready (v0.1) |
 | `erly-etf`                    | 2    | 2     | ready (v0.1) |
+| `erly-packet`                 | 2    | 2     | ready (v0.1) |
 | `erly-beam-format`            | 2    | 2     | ready (v0.1) |
 | `erly-erl-ast`                | 2    | 2     | ready (v0.1) |
 | `erly-cookie`                 | 2    | 2     | ready (v0.1) |

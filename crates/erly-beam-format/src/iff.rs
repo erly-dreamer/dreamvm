@@ -14,6 +14,9 @@
 //! `lib/compiler/src/beam_asm.erl::build_chunks/1` in the OTP source
 //! tree.
 
+use std::borrow::Cow;
+use std::io::Read;
+
 use md5::{Digest, Md5};
 
 use crate::chunk::{
@@ -76,19 +79,28 @@ fn be_u32(bytes: &[u8], offset: usize) -> u32 {
 
 /// A parsed BEAM file.
 ///
-/// Holds the chunk index plus a pre-decoded atom table. Chunk
-/// payloads are borrowed slices into the input buffer; the parsed
-/// value borrows for its lifetime.
+/// Holds the chunk index plus a pre-decoded atom table. Plain IFF inputs
+/// borrow directly from the caller's slice; gzip-wrapped `.beam` inputs
+/// (`0x1f 0x8b`, emitted by `compile:file/2` with `compressed`) are
+/// transparently decompressed into owned storage.
 #[derive(Debug, Clone)]
 pub struct ParsedBeam<'a> {
-    chunks: Vec<RawChunk<'a>>,
+    container: Cow<'a, [u8]>,
+    spans: Vec<ChunkSpan>,
     atoms: Vec<Atom>,
     atom_encoding: AtomEncoding,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ChunkSpan {
+    id: ChunkId,
+    start: usize,
+    end: usize,
+}
+
 /// A single raw chunk: 4-byte id and a borrowed slice of payload
 /// bytes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawChunk<'a> {
     /// 4-byte ASCII chunk identifier.
     pub id: ChunkId,
@@ -142,8 +154,61 @@ impl BeamChunk for Chunk {
     }
 }
 
+/// Transparently decompress a compiler-produced gzip `.beam` stream (`0x1f 0x8b`),
+/// or borrow plain `FOR1...BEAM` bytes verbatim without copying.
+///
+/// Validates the inner `FOR1...BEAM` header and signed executable form length
+/// (`<= i32::MAX`) before allocating the form buffer, then drains any trailing
+/// gzip members so truncated or corrupt gzip trailers surface as
+/// [`BeamError::Decompress`].
+pub fn decompress_beam(bytes: &[u8]) -> Result<Cow<'_, [u8]>, BeamError> {
+    if !bytes.starts_with(b"\x1f\x8b") {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let map_gz = |e: std::io::Error| BeamError::Decompress {
+        chunk: *b"BEAM",
+        source: std::sync::Arc::new(e),
+    };
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    let mut header = [0u8; 12];
+    decoder.read_exact(&mut header).map_err(map_gz)?;
+    if &header[..4] != b"FOR1" || &header[8..] != b"BEAM" {
+        return Err(BeamError::InvalidMagic);
+    }
+    let declared = be_u32(&header, 4) as usize;
+    let length = declared
+        .checked_add(8)
+        .filter(|len| *len >= header.len() && declared <= i32::MAX as usize)
+        .ok_or(BeamError::BadFormSize {
+            declared,
+            actual: header.len(),
+        })?;
+    let mut form = Vec::new();
+    form.try_reserve_exact(header.len()).map_err(|_| {
+        map_gz(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "gzip BEAM header capacity overflow",
+        ))
+    })?;
+    form.extend_from_slice(&header);
+    let mut scratch = [0u8; 8192];
+    while form.len() < length {
+        let count = scratch.len().min(length - form.len());
+        decoder.read_exact(&mut scratch[..count]).map_err(map_gz)?;
+        form.try_reserve_exact(count).map_err(|_| {
+            map_gz(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "gzip BEAM form capacity overflow",
+            ))
+        })?;
+        form.extend_from_slice(&scratch[..count]);
+    }
+    while decoder.read(&mut scratch).map_err(map_gz)? != 0 {}
+    Ok(Cow::Owned(form))
+}
+
 // The tooling and executable entries share the byte-level container walk.
-fn parse_chunks(bytes: &[u8]) -> Result<Vec<RawChunk<'_>>, BeamError> {
+fn parse_chunk_spans(bytes: &[u8]) -> Result<Vec<ChunkSpan>, BeamError> {
     // --- 1. Header validation ------------------------------------------
     if bytes.len() < 12 {
         return Err(BeamError::Truncated {
@@ -174,7 +239,7 @@ fn parse_chunks(bytes: &[u8]) -> Result<Vec<RawChunk<'_>>, BeamError> {
     let form_end = total_expected;
 
     // --- 3. Chunk walk -------------------------------------------------
-    let mut chunks: Vec<RawChunk<'_>> = Vec::new();
+    let mut spans: Vec<ChunkSpan> = Vec::new();
     let mut pos = 12usize;
 
     while pos < form_end {
@@ -203,9 +268,10 @@ fn parse_chunks(bytes: &[u8]) -> Result<Vec<RawChunk<'_>>, BeamError> {
         // OTP `beam_lib:chunk_too_big/4`'s `Len` field.
         let data_end = chunk_data_end(id, pos, data_start, size, form_end)?;
 
-        chunks.push(RawChunk {
+        spans.push(ChunkSpan {
             id,
-            data: &bytes[data_start..data_end],
+            start: data_start,
+            end: data_end,
         });
 
         // Advance past payload plus 4-byte alignment pad. Computing
@@ -214,37 +280,39 @@ fn parse_chunks(bytes: &[u8]) -> Result<Vec<RawChunk<'_>>, BeamError> {
         let pad = (4 - (size % 4)) % 4;
         pos = data_end + pad;
     }
-    Ok(chunks)
+    Ok(spans)
 }
 
 impl<'a> ParsedBeam<'a> {
-    /// Parse a BEAM IFF form from raw bytes.
+    /// Parse a BEAM IFF form (plain or gzip-wrapped) from raw bytes.
     ///
     /// Returns a [`ParsedBeam`] with chunks indexed and the atom
     /// table pre-decoded. Malformed input surfaces as a typed
     /// [`BeamError`] (bad magic, truncation, oversized chunks,
-    /// atom-table corruption, missing mandatory chunks).
+    /// atom-table corruption, decompression error, missing mandatory chunks).
     pub fn parse(bytes: &'a [u8]) -> Result<Self, BeamError> {
-        let chunks = parse_chunks(bytes)?;
+        let container = decompress_beam(bytes)?;
+        let spans = parse_chunk_spans(&container)?;
 
         // --- 4. Atom table decode ------------------------------------------
-        let (atoms, atom_encoding) = decode_atom_table(&chunks)?;
+        let (atoms, atom_encoding) = decode_atom_table(&container, &spans)?;
 
         // --- 5. Mandatory-chunk gate ---------------------------------------
         for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
-            if !chunks.iter().any(|c| &c.id == required) {
+            if !spans.iter().any(|c| &c.id == required) {
                 return Err(BeamError::MandatoryChunkMissing { id: *required });
             }
         }
 
         Ok(ParsedBeam {
-            chunks,
+            container,
+            spans,
             atoms,
             atom_encoding,
         })
     }
 
-    /// Parse the chunk index used by executable admission.
+    /// Parse the chunk index used by executable admission (plain or gzip-wrapped).
     ///
     /// Selects final chunk occurrences before decoding atoms, treats empty
     /// optional tables as absent, and permits an absent string table. A modern
@@ -253,57 +321,64 @@ impl<'a> ParsedBeam<'a> {
     /// signal so the executable caller can reject it with its own error type.
     ///
     /// Unlike [`Self::parse`], this index is not a verbatim tooling image.
-    /// Chunk payloads still borrow the original bytes; no file is re-encoded.
+    /// Plain IFF inputs still borrow the original bytes; gzip-wrapped `.beam`
+    /// streams (`0x1f 0x8b`) are transparently decompressed.
     ///
     /// # Errors
     ///
-    /// Returns [`BeamError`] for malformed IFF framing, signed executable FORM
-    /// lengths, missing required chunks, or a malformed selected atom table.
+    /// Returns [`BeamError`] for malformed IFF framing, gzip decompression
+    /// errors, signed executable FORM lengths, missing required chunks, or a
+    /// malformed selected atom table.
     pub fn parse_executable(bytes: &'a [u8]) -> Result<Self, BeamError> {
-        if bytes.len() >= 8 {
-            let declared = be_u32(bytes, 4) as usize;
+        let container = decompress_beam(bytes)?;
+        if container.len() >= 8 {
+            let declared = be_u32(&container, 4) as usize;
             if !(4..=i32::MAX as usize).contains(&declared) {
                 return Err(BeamError::BadFormSize {
                     declared,
-                    actual: bytes.len(),
+                    actual: container.len(),
                 });
             }
         }
-        let mut chunks = parse_chunks(bytes)?;
+        let mut spans = parse_chunk_spans(&container)?;
         let mut seen = std::collections::HashSet::new();
-        chunks.reverse();
-        chunks.retain(|chunk| seen.insert(chunk.id));
-        chunks.reverse();
-        let modern = chunks.iter().any(|chunk| &chunk.id == b"AtU8");
-        chunks.retain(|chunk| {
-            if modern && &chunk.id == b"Atom" {
+        spans.reverse();
+        spans.retain(|span| seen.insert(span.id));
+        spans.reverse();
+        let modern = spans.iter().any(|span| &span.id == b"AtU8");
+        spans.retain(|span| {
+            if modern && &span.id == b"Atom" {
                 return false;
             }
-            !chunk.data.is_empty()
+            span.start < span.end
                 || !matches!(
-                    &chunk.id,
+                    &span.id,
                     b"Attr" | b"CInf" | b"Line" | b"LocT" | b"FunT" | b"LitT" | b"Recs" | b"Type"
                 )
         });
-        let (atoms, atom_encoding) = decode_atom_table(&chunks)?;
+        let (atoms, atom_encoding) = decode_atom_table(&container, &spans)?;
         for required in [b"Code", b"ExpT", b"ImpT"] {
-            if !chunks
+            if !spans
                 .iter()
-                .any(|chunk| &chunk.id == required && !chunk.data.is_empty())
+                .any(|span| &span.id == required && span.start < span.end)
             {
                 return Err(BeamError::MandatoryChunkMissing { id: *required });
             }
         }
         for (id, imports) in [(b"ImpT", true), (b"ExpT", false)] {
-            let data = chunks
+            let span = spans
                 .iter()
-                .find(|chunk| &chunk.id == id)
-                .expect("required selected table")
-                .data;
-            validate_executable_index_table(data, atoms.len(), imports)?;
+                .find(|span| &span.id == id)
+                .expect("required selected table");
+            validate_executable_index_table(
+                &container[span.start..span.end],
+                atoms.len(),
+                imports,
+            )?;
         }
         Ok(Self {
-            chunks,
+            container,
+            spans,
             atoms,
             atom_encoding,
         })
@@ -315,11 +390,29 @@ impl<'a> ParsedBeam<'a> {
     /// would reject before `encode()` is ever reached.
     #[cfg(test)]
     pub(crate) fn from_chunks_for_test(chunks: Vec<RawChunk<'a>>) -> Self {
+        let mut buf = Vec::new();
+        let mut spans = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let start = buf.len();
+            buf.extend_from_slice(chunk.data);
+            let end = buf.len();
+            spans.push(ChunkSpan {
+                id: chunk.id,
+                start,
+                end,
+            });
+        }
         ParsedBeam {
-            chunks,
+            container: Cow::Owned(buf),
+            spans,
             atoms: Vec::new(),
             atom_encoding: AtomEncoding::Utf8,
         }
+    }
+
+    /// Whether the input `.beam` was gzip-compressed (`0x1f 0x8b`).
+    pub fn is_gzipped(&self) -> bool {
+        matches!(self.container, Cow::Owned(_))
     }
 
     /// Indexed chunks in their on-disk order. [`Self::parse_executable`]
@@ -327,13 +420,22 @@ impl<'a> ParsedBeam<'a> {
     /// Order matters for the
     /// atom-table chunk, which must precede anything that
     /// references atoms by index.
-    pub fn chunks(&self) -> &[RawChunk<'a>] {
-        &self.chunks
+    pub fn chunks(&self) -> Vec<RawChunk<'_>> {
+        self.spans
+            .iter()
+            .map(|s| RawChunk {
+                id: s.id,
+                data: &self.container[s.start..s.end],
+            })
+            .collect()
     }
 
     /// Look up the first chunk matching the given 4-byte id.
-    pub fn chunk(&self, id: &ChunkId) -> Option<&RawChunk<'a>> {
-        self.chunks.iter().find(|c| &c.id == id)
+    pub fn chunk(&self, id: &ChunkId) -> Option<RawChunk<'_>> {
+        self.spans.iter().find(|s| &s.id == id).map(|s| RawChunk {
+            id: s.id,
+            data: &self.container[s.start..s.end],
+        })
     }
 
     /// Pre-decoded atom table, indexed 1-based per OTP convention
@@ -479,6 +581,67 @@ impl<'a> ParsedBeam<'a> {
         self.chunk(b"LitT").map(|c| decode_litt(c.data))
     }
 
+    /// Decoded OTP 29 `"Recs"` (native-record metadata) chunk, or `None` if absent.
+    ///
+    /// Decodes `LitT` automatically when present to resolve literal default values.
+    /// Call [`Self::native_records_with_literals`] when `LitT` has already been
+    /// decoded by the caller.
+    pub fn native_records(&self) -> Option<Result<Vec<crate::recs::NativeRecordDef>, BeamError>> {
+        let raw = self.chunk(b"Recs")?;
+        let literals = match self.literals() {
+            Some(Ok(lits)) => lits,
+            Some(Err(err)) => return Some(Err(err)),
+            None => Vec::new(),
+        };
+        Some(crate::recs::decode_recs_chunk(
+            raw.data,
+            &self.atoms,
+            &literals,
+        ))
+    }
+
+    /// Decoded OTP 29 `"Recs"` chunk using a pre-decoded `literals` slice.
+    pub fn native_records_with_literals(
+        &self,
+        literals: &[Term],
+    ) -> Option<Result<Vec<crate::recs::NativeRecordDef>, BeamError>> {
+        let raw = self.chunk(b"Recs")?;
+        Some(crate::recs::decode_recs_chunk(
+            raw.data,
+            &self.atoms,
+            literals,
+        ))
+    }
+
+    /// Decoded OTP 28/29 `"DbgB"` (`+beam_debug_info`) chunk, or `None` if absent.
+    ///
+    /// Returns `Some(Ok(None))` when `"DbgB"` is present with an unsupported
+    /// future version word or zero items (matching `beam_file.c`).
+    pub fn dbgb(&self) -> Option<Result<Option<crate::dbgb::BeamDebugInfo>, BeamError>> {
+        let raw = self.chunk(b"DbgB")?;
+        let literals = match self.literals() {
+            Some(Ok(lits)) => lits,
+            Some(Err(err)) => return Some(Err(err)),
+            None => Vec::new(),
+        };
+        Some(
+            crate::dbgb::decode_dbgb_chunk(raw.data, &self.atoms, &literals)
+                .map_err(BeamError::DbgBChunk),
+        )
+    }
+
+    /// Decoded OTP 28/29 `"DbgB"` chunk using a pre-decoded `literals` slice.
+    pub fn dbgb_with_literals(
+        &self,
+        literals: &[Term],
+    ) -> Option<Result<Option<crate::dbgb::BeamDebugInfo>, BeamError>> {
+        let raw = self.chunk(b"DbgB")?;
+        Some(
+            crate::dbgb::decode_dbgb_chunk(raw.data, &self.atoms, literals)
+                .map_err(BeamError::DbgBChunk),
+        )
+    }
+
     /// Re-emit a BEAM file from the parsed value.
     ///
     /// Chunks re-emit their borrowed bytes; padding bytes are written
@@ -498,7 +661,8 @@ impl<'a> ParsedBeam<'a> {
     /// fixture whose original emitter zeroed the pad bytes (every
     /// modern OTP/Elixir/Gleam toolchain does).
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
-        encode_inner(&self.chunks)
+        let chunks = self.chunks();
+        encode_inner(&chunks)
     }
 
     /// Copy every chunk into owned storage, detaching the input borrow.
@@ -510,11 +674,11 @@ impl<'a> ParsedBeam<'a> {
     /// substitution works on raw payloads, and a caller that decodes an
     /// ETF-bearing chunk re-encodes it independently.
     pub fn to_chunks(&self) -> Vec<Chunk> {
-        self.chunks
+        self.spans
             .iter()
-            .map(|c| Chunk {
-                id: c.id,
-                data: c.data.to_vec(),
+            .map(|s| Chunk {
+                id: s.id,
+                data: self.container[s.start..s.end].to_vec(),
             })
             .collect()
     }
@@ -548,7 +712,8 @@ impl<'a> ParsedBeam<'a> {
     /// call `attributes()` and extract the `vsn` key from the resulting
     /// `Term::Map`.
     pub fn module_md5(&self) -> [u8; 16] {
-        module_md5_from_chunks(&self.chunks)
+        let chunks = self.chunks();
+        module_md5_from_chunks(&chunks)
     }
 }
 
@@ -736,15 +901,21 @@ fn update_funt_md5(hasher: &mut Md5, data: &[u8]) {
 /// file whose only atom table is the legacy `Atom` chunk
 /// (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE` -> `PLEASE_RECOMPILE` load error).
 /// erly surfaces the fact; it does not enforce the policy.
-fn decode_atom_table(chunks: &[RawChunk<'_>]) -> Result<(Vec<Atom>, AtomEncoding), BeamError> {
+fn decode_atom_table(
+    container: &[u8],
+    spans: &[ChunkSpan],
+) -> Result<(Vec<Atom>, AtomEncoding), BeamError> {
     // AtU8 preferred; Atom is the legacy latin-1 fallback. The preference
     // order mirrors C BEAM, which consults `UTF8_ATOM_CHUNK` first and only
     // looks at the obsolete chunk when `AtU8` is absent.
-    if let Some(chunk) = chunks.iter().find(|c| &c.id == b"AtU8") {
-        Ok((decode_atu8(chunk.data)?, AtomEncoding::Utf8))
-    } else if let Some(chunk) = chunks.iter().find(|c| &c.id == b"Atom") {
+    if let Some(span) = spans.iter().find(|c| &c.id == b"AtU8") {
         Ok((
-            decode_atom_latin1(chunk.data)?,
+            decode_atu8(&container[span.start..span.end])?,
+            AtomEncoding::Utf8,
+        ))
+    } else if let Some(span) = spans.iter().find(|c| &c.id == b"Atom") {
+        Ok((
+            decode_atom_latin1(&container[span.start..span.end])?,
             AtomEncoding::Latin1Obsolete,
         ))
     } else {

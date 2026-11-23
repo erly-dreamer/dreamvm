@@ -266,15 +266,25 @@ carries one, and `App::modules` (and every other name in the resource)
 is an `Atom`. Same reasoning -- a caller is handed them by this crate
 and should not need a second dependency to spell them.
 
-### Pretty-printer
+### Pretty-printer and packed ETF conversion
 
 ```text
 pub fn render(app: &App) -> String;
+impl App {
+    pub fn to_packed_term(&self) -> erly_etf::Term;
+}
 ```
 
 Renders an `App` back to canonical `.app` source text. Round-trip
 is a property-test invariant: `from_source_bytes(&render(&app)) ==
 Ok(app.clone())`. Atom quoting follows `erly_symbols::push_atom_name`.
+
+`App::to_packed_term` constructs the normalized
+`{application, Name, Properties}` ETF `Term` expected by OTP's
+`application_controller` and `systools_make:pack_app/1`, populating
+default `""` / `infinity` values for omitted scalar keys and preserving
+`start_phases`, `mod`, `runtime_dependencies`, and vendor keys in
+`App::other`.
 
 ## Out of scope
 

@@ -10,6 +10,7 @@ members = [
     "crates/erly-symbols",
     "crates/erly-term-hash",
     "crates/erly-etf",
+    "crates/erly-packet",
     "crates/erly-beam-format",
     "crates/erly-boot-script",
     "crates/erly-cookie",

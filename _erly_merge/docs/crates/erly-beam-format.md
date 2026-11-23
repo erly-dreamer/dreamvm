@@ -34,13 +34,16 @@ length-guarded (minimum 12 bytes). Byte-level; never allocates;
 reuses the same two-field guard as `ParsedBeam::parse` step 1.
 
 - **IFF container.** `ParsedBeam::parse(&[u8]) -> Result<ParsedBeam,
-  BeamError>` validates the `FOR1 / size / BEAM` header, walks
+  BeamError>` validates the `FOR1 / size / BEAM` header (transparently
+  decompressing gzip-wrapped `0x1f 0x8b` `.beam` streams emitted by
+  `compile:file/2` with `compressed` via `decompress_beam`), walks
   chunks (4-byte ASCII id, big-endian `u32` size, payload, 0..3
   zero-byte pad to 4-byte alignment), and rejects malformed input
   with typed errors (truncation, invalid magic, non-ASCII chunk id,
-  chunk size exceeding form size, bad form size). Chunk payloads
-  are borrowed slices into the input buffer; the parsed value
-  borrows for its lifetime. Trailing bytes after the declared FOR1
+  chunk size exceeding form size, bad form size, gzip decompression
+  failure). Plain IFF inputs borrow directly from the caller's slice;
+  `ParsedBeam::is_gzipped()` reports whether the container was
+  decompressed from a gzip stream. Trailing bytes after the declared FOR1
   form size are silently ignored. This is the IFF-spec-correct
   behaviour but diverges from `beam_lib:scan_beam2` which reads
   chunks until EOF regardless of the declared form size
@@ -140,6 +143,19 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
     27 and earlier). Decompression via `flate2`. The literal table
     body is a `u32` count followed by `<<N:32, Term:N/binary>>`
     pairs of ETF-encoded terms.
+  - `Recs` -- `Vec<NativeRecordDef { name: Atom, is_exported: bool,
+    fields: Vec<NativeRecordField> }>` for OTP 29 native record
+    metadata (`decode_recs_chunk`, `ParsedBeam::native_records`,
+    `ParsedBeam::native_records_with_literals`). Field defaults
+    resolve to `Option<NativeRecordDefault>` (`Inline(Term)` or
+    `Literal { index, term }`).
+  - `DbgB` -- `Option<BeamDebugInfo>` (also aliased under the `Raw*`
+    names `RawDebugInfo`, `RawDebugItem`, `RawFrameSize`,
+    `RawVarMapping`, `RawVarName`, `RawVarValue`, `RawCall`,
+    `RawAtomOrBinary`) for OTP 28/29 `+beam_debug_info` chunks
+    (`decode_dbgb_chunk`, `ParsedBeam::dbgb`,
+    `ParsedBeam::dbgb_with_literals`), plus `debug_info_entries`
+    (`Vec<DebugInfoEntry>`) matching `code:get_debug_info/1`.
 - **Module identity digest.** `ParsedBeam::module_md5(&self) ->
   [u8; 16]` computes the module's MD5 identity per `beam_lib:md5/1`
   and `code:module_md5/1`. The digest covers the raw payload bytes of
@@ -164,10 +180,11 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   compiler-assigned `vsn` attribute should call `attributes()` and
   extract the `vsn` key from the resulting term.
 - **Opaque chunks.** `Code`, `StrT`, `FunT`, `Type`,
-  `Meta`, `Recs`, `DbgB`, and any unknown chunk id are exposed
-  via `chunk(&ChunkId) -> Option<&RawChunk<'a>>` (returns the
+  `Meta`, and any unknown chunk id (as well as the raw bytes of
+  structurally-decoded chunks) are exposed
+  via `chunk(&ChunkId) -> Option<RawChunk<'_>>` (returns the
   4-byte id plus the borrowed payload slice) and
-  `chunks() -> &[RawChunk<'a>]`. `Code` in particular is bytecode
+  `chunks() -> Vec<RawChunk<'_>>`. `Code` in particular is bytecode
   and its semantic decode lives in interpreter territory, out
   of scope here. `Type` is out of domain for this
   crate -- its structural decoder belongs in the spec family
@@ -220,8 +237,11 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   (`BadAtomConstruction` with
   typed `AtomError` source from `erly-symbols`), mandatory chunk
   missing, malformed version-0 Line chunk, ETF decode failure inside
-  an ETF-bearing chunk, and `flate2` errors during `LitT`
-  decompression (error chain preserved via `Arc<io::Error>`).
+  an ETF-bearing chunk, structural validation errors in `Recs`
+  (`RecsChunk(RecsChunkError)`) and `DbgB`
+  (`DbgBChunk(DebugInfoChunkError)`), and `flate2` errors during
+  `LitT` or whole-file gzip `BEAM` decompression (error chain
+  preserved via `Arc<io::Error>`).
   `EncodeError` covers form-size and chunk-size overflow on encode.
   No `panic!` on user input.
 
@@ -293,13 +313,6 @@ re-emit a normalized file before instruction decoding.
 
 ### Deferred (with engineering reason)
 
-- **Whole-file gzip wrapper.** In-domain; `compile:file/2`'s
-  `compressed` option gzip-wraps the BEAM. Deferred because a
-  transparent `GzDecoder` wrapper at the `parse` entry point
-  would require a gzip-wrapped real fixture to validate correct
-  decode, and no such fixture is yet in the suite. Pre-decompressed
-  input is the current contract; callers wrap with
-  `flate2::read::GzDecoder` themselves.
 - **Structural re-encoding from decoded form.** In-domain; the
   original design intended `AtU8`, `ExpT`, `ImpT`, `LocT`, `Line`,
   and `LitT` to re-encode from their structural representations
@@ -542,22 +555,18 @@ who cannot.
    works, so functional completeness is not at stake. The
    borrowed-first decision made at skeleton time stands.
 
-2. **Whole-file gzip wrapper.** Classified as Deferred in the
-   Out of scope section above. Engineering reason: requires a
-   gzip-wrapped real fixture to validate transparent decode.
-
-3. **Fuzz target.** Deferred (engineering reason: fuzz
+2. **Fuzz target.** Deferred (engineering reason: fuzz
    harness and corpus infrastructure not yet in workspace;
    the IFF parser's reject cases are exhaustively covered by
    named unit tests in the interim).
 
-4. **Performance benchmark suite.** Deferred (engineering reason:
+3. **Performance benchmark suite.** Deferred (engineering reason:
    not yet authored; the performance budget is workload-described
    but not measured against a real workload. The framework lists
    "needs a benchmark we have not built" as a valid deferral).
    Criterion target at `crates/erly-beam-format/benches/parse.rs`.
 
-5. **Pre-OTP-28 compressed-`LitT` real fixture.** Deferred
+4. **Pre-OTP-28 compressed-`LitT` real fixture.** Deferred
    (engineering reason: requires an OTP-27 toolchain
    regeneration cycle that is not yet justified; the
    compression toggle is covered by the unit-test

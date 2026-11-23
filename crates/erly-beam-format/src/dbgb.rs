@@ -1,0 +1,833 @@
+//! OTP 28/29 `"DbgB"` BEAM debug-information chunk decoder (`+beam_debug_info`).
+//!
+//! Layout (`beam_asm` / `beam_bif_load.c`):
+//! - Three big-endian `u32` header words: `version` (`1`; other versions return
+//!   `Ok(None)` per OTP convention), `count` (number of debug items), and
+//!   `total_num_terms`.
+//! - A stream of compact-encoded `call/2` (opcode `4`) entries:
+//!   - `entry_type == 0`: frame size (`none`, `entry`, or non-negative word count).
+//!   - `entry_type == 1`: active variable mappings (`Name -> X | Y | Value`).
+//!   - `entry_type == 2`: call sites (`Local`, `Remote`, or dynamic `Variable`).
+//!   - `entry_type > 2`: forward-compatible skipped operands.
+
+use std::fmt;
+
+use erly_etf::{BigInt, Sign, Term};
+use erly_symbols::Atom;
+
+const DEBUG_CHUNK_VERSION: u32 = 1;
+const DEBUG_INSTRUCTION_OPCODE: u8 = 4;
+
+/// Decoded debug information from the `"DbgB"` chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeamDebugInfo {
+    /// Decoded items in definition order (each delimited by a frame-size record).
+    pub items: Vec<BeamDebugItem>,
+}
+
+/// Type alias matching runtime callers migrating from `RawDebugInfo`.
+pub type RawDebugInfo = BeamDebugInfo;
+
+/// One decoded item in `"DbgB"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeamDebugItem {
+    /// Frame size for this item.
+    pub frame_size: BeamFrameSize,
+    /// Local variable mappings active at this item.
+    pub vars: Vec<BeamVarMapping>,
+    /// Call sites recorded for this item.
+    pub calls: Vec<BeamDebugCall>,
+}
+
+/// Type alias for `BeamDebugItem`.
+pub type RawDebugItem = BeamDebugItem;
+
+/// Frame size recorded in a `"DbgB"` item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeamFrameSize {
+    /// Atom `none` (no stack frame).
+    None,
+    /// Atom `entry` (function entry frame).
+    Entry,
+    /// Explicit frame size in words.
+    Size(u32),
+}
+
+/// Type alias for `BeamFrameSize`.
+pub type RawFrameSize = BeamFrameSize;
+
+/// One variable mapping entry in `"DbgB"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeamVarMapping {
+    /// Variable identifier (small integer or binary literal).
+    pub name: BeamVarName,
+    /// Register slot or constant value.
+    pub value: BeamVarValue,
+}
+
+/// Type alias for `BeamVarMapping`.
+pub type RawVarMapping = BeamVarMapping;
+
+/// Variable name in `"DbgB"` debug info.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeamVarName {
+    /// Signed integer variable identifier.
+    Integer(i64),
+    /// Binary literal variable identifier.
+    Binary(Term),
+}
+
+/// Type alias for `BeamVarName`.
+pub type RawVarName = BeamVarName;
+
+/// Location or constant value of a variable in `"DbgB"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeamVarValue {
+    /// X register index.
+    X(u32),
+    /// Y register index.
+    Y(u32),
+    /// Constant value (integer, atom, nil, or literal).
+    Value(Term),
+}
+
+/// Type alias for `BeamVarValue`.
+pub type RawVarValue = BeamVarValue;
+
+/// A recorded call site in `"DbgB"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeamDebugCall {
+    /// Local call `{Fun, Arity}`.
+    Local {
+        /// Function name atom or binary literal.
+        fun: AtomOrBinary,
+        /// Function arity.
+        arity: u32,
+    },
+    /// Remote call `{Mod, Fun, Arity}`.
+    Remote {
+        /// Target module atom or binary literal.
+        module: AtomOrBinary,
+        /// Target function atom or binary literal.
+        fun: AtomOrBinary,
+        /// Function arity.
+        arity: u32,
+    },
+    /// Dynamic call target held in a binary literal.
+    Variable(Term),
+}
+
+/// Type alias for `BeamDebugCall`.
+pub type RawCall = BeamDebugCall;
+
+/// An atom or binary literal operand in a `"DbgB"` call target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomOrBinary {
+    /// Atom operand.
+    Atom(Atom),
+    /// Binary literal operand.
+    Binary(Term),
+}
+
+/// Type alias for `AtomOrBinary`.
+pub type RawAtomOrBinary = AtomOrBinary;
+
+/// Structural decode failure in a `"DbgB"` chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebugInfoChunkError {
+    /// The chunk ended before a complete structure could be read.
+    Truncated(usize),
+    /// An integer does not fit the range required by the format.
+    IntegerOutOfRange(usize),
+    /// An atom operand referenced an index outside the atom table.
+    AtomOutOfRange(u64),
+    /// A literal operand referenced an index outside the literal table.
+    LiteralOutOfRange(u64),
+    /// An operand carried an unexpected tag byte.
+    UnexpectedTag {
+        /// Raw tag value encountered.
+        tag: u8,
+        /// Byte offset in the chunk.
+        offset: usize,
+    },
+    /// An instruction did not start with opcode 4 (`call/2`).
+    UnexpectedOpcode {
+        /// Raw opcode value encountered.
+        opcode: u8,
+        /// Byte offset in the chunk.
+        offset: usize,
+    },
+    /// Malformed debug item structure.
+    Malformed(usize),
+}
+
+impl fmt::Display for DebugInfoChunkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated(off) => write!(f, "truncated DbgB chunk at offset {off}"),
+            Self::IntegerOutOfRange(off) => {
+                write!(f, "DbgB chunk integer is out of range at offset {off}")
+            }
+            Self::AtomOutOfRange(idx) => write!(f, "DbgB chunk atom index {idx} out of range"),
+            Self::LiteralOutOfRange(idx) => {
+                write!(f, "DbgB chunk literal index {idx} out of range")
+            }
+            Self::UnexpectedTag { tag, offset } => {
+                write!(
+                    f,
+                    "DbgB chunk: unexpected operand tag {tag} at offset {offset}"
+                )
+            }
+            Self::UnexpectedOpcode { opcode, offset } => {
+                write!(
+                    f,
+                    "DbgB chunk: expected opcode 4, found {opcode} at offset {offset}"
+                )
+            }
+            Self::Malformed(off) => write!(f, "DbgB chunk: malformed debug item at offset {off}"),
+        }
+    }
+}
+
+impl std::error::Error for DebugInfoChunkError {}
+
+/// Decode a `"DbgB"` chunk into [`BeamDebugInfo`].
+///
+/// Returns `Ok(None)` if the chunk version is not `1` (ignored per OTP
+/// `beam_file.c` forward-compatibility convention) or contains zero items.
+pub fn decode_dbgb_chunk(
+    bytes: &[u8],
+    atoms: &[Atom],
+    literals: &[Term],
+) -> Result<Option<BeamDebugInfo>, DebugInfoChunkError> {
+    if bytes.len() < 4 {
+        return Err(DebugInfoChunkError::Truncated(bytes.len()));
+    }
+    let version = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if version != DEBUG_CHUNK_VERSION {
+        return Ok(None);
+    }
+    if bytes.len() < 12 {
+        return Err(DebugInfoChunkError::Truncated(bytes.len()));
+    }
+    let count = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let total_num_terms = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if count > i32::MAX as u32 || total_num_terms > i32::MAX as u32 {
+        return Err(DebugInfoChunkError::IntegerOutOfRange(4));
+    }
+
+    let mut cursor = Cursor {
+        bytes: &bytes[12..],
+        pos: 0,
+        atoms,
+        literals,
+    };
+
+    let mut items = Vec::with_capacity((count as usize).min(bytes.len() / 2));
+    let mut remaining_items = count as usize;
+    let mut remaining_terms = total_num_terms as usize;
+    let mut last_entry = usize::MAX;
+
+    while remaining_items > 0 || remaining_terms > 0 {
+        if cursor.remaining() == 0 {
+            return Err(DebugInfoChunkError::Truncated(cursor.pos + 12));
+        }
+        let opcode_offset = cursor.pos;
+        let opcode = cursor.next_byte()?;
+        if opcode != DEBUG_INSTRUCTION_OPCODE {
+            return Err(DebugInfoChunkError::UnexpectedOpcode {
+                opcode,
+                offset: opcode_offset + 12,
+            });
+        }
+
+        let entry_type_u = cursor.decode_nested_u()?;
+        if entry_type_u > i32::MAX as u64 {
+            return Err(DebugInfoChunkError::IntegerOutOfRange(cursor.pos + 12));
+        }
+        let entry_type = entry_type_u as usize;
+
+        if entry_type == 0 {
+            if remaining_items == 0 {
+                return Err(DebugInfoChunkError::Malformed(cursor.pos + 12));
+            }
+            remaining_items -= 1;
+            last_entry = 0;
+
+            let frame_size = cursor.decode_frame_size()?;
+            items.push(BeamDebugItem {
+                frame_size,
+                vars: Vec::new(),
+                calls: Vec::new(),
+            });
+        } else {
+            if items.is_empty() || entry_type < last_entry {
+                return Err(DebugInfoChunkError::Malformed(cursor.pos + 12));
+            }
+            last_entry = entry_type;
+
+            let extra_args_u = cursor.decode_list_or_u_count()?;
+            if extra_args_u > remaining_terms as u64 {
+                return Err(DebugInfoChunkError::Malformed(cursor.pos + 12));
+            }
+            let extra_args = extra_args_u as usize;
+            remaining_terms -= extra_args;
+
+            let current_item = items.last_mut().expect("items is non-empty");
+
+            match entry_type {
+                1 => {
+                    if !extra_args.is_multiple_of(2) {
+                        return Err(DebugInfoChunkError::Malformed(cursor.pos + 12));
+                    }
+                    let num_vars = extra_args / 2;
+                    current_item
+                        .vars
+                        .reserve(num_vars.min(cursor.remaining() / 2));
+                    for _ in 0..num_vars {
+                        let name = cursor.decode_var_name()?;
+                        let value = cursor.decode_var_value()?;
+                        current_item.vars.push(BeamVarMapping { name, value });
+                    }
+                }
+                2 => {
+                    let mut consumed = 0;
+                    while consumed < extra_args {
+                        let (call, num_consumed) =
+                            cursor.decode_call_entry(extra_args - consumed)?;
+                        consumed += num_consumed;
+                        current_item.calls.push(call);
+                    }
+                }
+                _ => {
+                    for _ in 0..extra_args {
+                        cursor.skip_operand()?;
+                    }
+                }
+            }
+        }
+    }
+
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(BeamDebugInfo { items }))
+}
+
+enum Magnitude<'a> {
+    Word(u64),
+    Bytes(&'a [u8]),
+}
+
+fn unsigned_word(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() > std::mem::size_of::<u64>() {
+        return None;
+    }
+    let value = bytes
+        .iter()
+        .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
+    (value <= i64::MAX as u64).then_some(value)
+}
+
+fn signed_word(negative: bool, magnitude: u64) -> Option<i64> {
+    if negative {
+        (magnitude <= i64::MIN.unsigned_abs()).then(|| (magnitude as i64).wrapping_neg())
+    } else {
+        (magnitude <= i64::MAX as u64).then_some(magnitude as i64)
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    atoms: &'a [Atom],
+    literals: &'a [Term],
+}
+
+impl<'a> Cursor<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn next_byte(&mut self) -> Result<u8, DebugInfoChunkError> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or(DebugInfoChunkError::Truncated(self.pos + 12))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DebugInfoChunkError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(DebugInfoChunkError::Truncated(self.pos + 12))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or(DebugInfoChunkError::Truncated(self.pos + 12))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_magnitude(&mut self, b: u8) -> Result<Magnitude<'a>, DebugInfoChunkError> {
+        let operand_offset = self.pos.saturating_sub(1);
+        if b & 0x08 == 0 {
+            return Ok(Magnitude::Word((b >> 4) as u64));
+        }
+        if b & 0x10 == 0 {
+            let next = self.next_byte()?;
+            return Ok(Magnitude::Word((((b & 0xE0) as u64) << 3) | next as u64));
+        }
+        let n = (b >> 5) as usize;
+        let len = if n < 7 {
+            n + 2
+        } else {
+            let nested = self.decode_nested_u()?;
+            usize::try_from(nested)
+                .map_err(|_| DebugInfoChunkError::IntegerOutOfRange(operand_offset + 12))?
+                .checked_add(9)
+                .ok_or(DebugInfoChunkError::IntegerOutOfRange(operand_offset + 12))?
+        };
+        Ok(Magnitude::Bytes(self.take(len)?))
+    }
+
+    fn decode_nested_u(&mut self) -> Result<u64, DebugInfoChunkError> {
+        let start = self.pos;
+        let b = self.next_byte()?;
+        if b & 0b111 != 0 {
+            return Err(DebugInfoChunkError::UnexpectedTag {
+                tag: b & 0b111,
+                offset: start + 12,
+            });
+        }
+        self.decode_u_magnitude(b)
+    }
+
+    fn decode_u_magnitude(&mut self, b: u8) -> Result<u64, DebugInfoChunkError> {
+        let operand_offset = self.pos.saturating_sub(1);
+        match self.read_magnitude(b)? {
+            Magnitude::Word(val) => Ok(val),
+            Magnitude::Bytes(bytes) => unsigned_word(bytes)
+                .ok_or(DebugInfoChunkError::IntegerOutOfRange(operand_offset + 12)),
+        }
+    }
+
+    fn decode_signed_int(&mut self, b: u8) -> Result<i64, DebugInfoChunkError> {
+        let operand_offset = self.pos.saturating_sub(1);
+        match self.read_magnitude(b)? {
+            Magnitude::Word(val) => Ok(val as i64),
+            Magnitude::Bytes(bytes) => {
+                let negative = (bytes[0] & 0x80) != 0;
+                let val = unsigned_word(bytes)
+                    .ok_or(DebugInfoChunkError::IntegerOutOfRange(operand_offset + 12))?;
+                signed_word(negative, val)
+                    .ok_or(DebugInfoChunkError::IntegerOutOfRange(operand_offset + 12))
+            }
+        }
+    }
+
+    fn decode_frame_size(&mut self) -> Result<BeamFrameSize, DebugInfoChunkError> {
+        let start = self.pos;
+        let b = self.next_byte()?;
+        let tag = b & 0b111;
+        match tag {
+            0 => {
+                let size = self.decode_u_magnitude(b)?;
+                if size > i32::MAX as u64 {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                Ok(BeamFrameSize::Size(size as u32))
+            }
+            2 => {
+                let index = self.decode_u_magnitude(b)?;
+                if index == 0 {
+                    Ok(BeamFrameSize::None)
+                } else {
+                    let atom = self
+                        .atoms
+                        .get(
+                            usize::try_from(index - 1)
+                                .map_err(|_| DebugInfoChunkError::AtomOutOfRange(index))?,
+                        )
+                        .ok_or(DebugInfoChunkError::AtomOutOfRange(index))?;
+                    if atom.as_str() == "entry" {
+                        Ok(BeamFrameSize::Entry)
+                    } else {
+                        Err(DebugInfoChunkError::Malformed(start + 12))
+                    }
+                }
+            }
+            _ => Err(DebugInfoChunkError::UnexpectedTag {
+                tag,
+                offset: start + 12,
+            }),
+        }
+    }
+
+    fn decode_list_or_u_count(&mut self) -> Result<u64, DebugInfoChunkError> {
+        let start = self.pos;
+        let b = self.next_byte()?;
+        let tag = b & 0b111;
+        match tag {
+            0 => self.decode_u_magnitude(b),
+            7 if (b >> 4) == 1 => self.decode_nested_u(),
+            _ => Err(DebugInfoChunkError::UnexpectedTag {
+                tag,
+                offset: start + 12,
+            }),
+        }
+    }
+
+    fn decode_var_name(&mut self) -> Result<BeamVarName, DebugInfoChunkError> {
+        let start = self.pos;
+        let b = self.next_byte()?;
+        let tag = b & 0b111;
+        match tag {
+            1 => Ok(BeamVarName::Integer(self.decode_signed_int(b)?)),
+            7 if (b >> 4) == 4 => {
+                let lit_idx = self.decode_nested_u()?;
+                let term = self
+                    .literals
+                    .get(
+                        usize::try_from(lit_idx)
+                            .map_err(|_| DebugInfoChunkError::LiteralOutOfRange(lit_idx))?,
+                    )
+                    .cloned()
+                    .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
+                if !matches!(term, Term::Binary(_)) {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                Ok(BeamVarName::Binary(term))
+            }
+            _ => Err(DebugInfoChunkError::UnexpectedTag {
+                tag,
+                offset: start + 12,
+            }),
+        }
+    }
+
+    fn decode_var_value(&mut self) -> Result<BeamVarValue, DebugInfoChunkError> {
+        let start = self.pos;
+        let b = self.next_byte()?;
+        let tag = b & 0b111;
+        match tag {
+            1 => {
+                let val = self.decode_signed_int(b)?;
+                Ok(BeamVarValue::Value(int_term(val)))
+            }
+            2 => {
+                let index = self.decode_u_magnitude(b)?;
+                if index == 0 {
+                    Ok(BeamVarValue::Value(Term::Nil))
+                } else {
+                    let atom = self
+                        .atoms
+                        .get(
+                            usize::try_from(index - 1)
+                                .map_err(|_| DebugInfoChunkError::AtomOutOfRange(index))?,
+                        )
+                        .cloned()
+                        .ok_or(DebugInfoChunkError::AtomOutOfRange(index))?;
+                    Ok(BeamVarValue::Value(Term::Atom(atom)))
+                }
+            }
+            3 => {
+                let reg = self.decode_u_magnitude(b)?;
+                if reg > i32::MAX as u64 {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                Ok(BeamVarValue::X(reg as u32))
+            }
+            4 => {
+                let reg = self.decode_u_magnitude(b)?;
+                if reg > i32::MAX as u64 {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                Ok(BeamVarValue::Y(reg as u32))
+            }
+            7 => match b >> 4 {
+                4 => {
+                    let lit_idx = self.decode_nested_u()?;
+                    let term = self
+                        .literals
+                        .get(
+                            usize::try_from(lit_idx)
+                                .map_err(|_| DebugInfoChunkError::LiteralOutOfRange(lit_idx))?,
+                        )
+                        .cloned()
+                        .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
+                    Ok(BeamVarValue::Value(term))
+                }
+                5 => {
+                    let inner_start = self.pos;
+                    let inner_b = self.next_byte()?;
+                    let inner_tag = inner_b & 0b111;
+                    let reg = self.decode_u_magnitude(inner_b)?;
+                    if reg > i32::MAX as u64 {
+                        return Err(DebugInfoChunkError::Malformed(inner_start + 12));
+                    }
+                    let _type_idx = self.decode_nested_u()?;
+                    match inner_tag {
+                        3 => Ok(BeamVarValue::X(reg as u32)),
+                        4 => Ok(BeamVarValue::Y(reg as u32)),
+                        _ => Err(DebugInfoChunkError::UnexpectedTag {
+                            tag: inner_tag,
+                            offset: inner_start + 12,
+                        }),
+                    }
+                }
+                _ => Err(DebugInfoChunkError::UnexpectedTag {
+                    tag,
+                    offset: start + 12,
+                }),
+            },
+            _ => Err(DebugInfoChunkError::UnexpectedTag {
+                tag,
+                offset: start + 12,
+            }),
+        }
+    }
+
+    fn decode_atom_or_binary(&mut self) -> Result<AtomOrBinary, DebugInfoChunkError> {
+        let start = self.pos;
+        let b = self.next_byte()?;
+        let tag = b & 0b111;
+        match tag {
+            2 => {
+                let index = self.decode_u_magnitude(b)?;
+                if index == 0 {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                let atom = self
+                    .atoms
+                    .get(
+                        usize::try_from(index - 1)
+                            .map_err(|_| DebugInfoChunkError::AtomOutOfRange(index))?,
+                    )
+                    .cloned()
+                    .ok_or(DebugInfoChunkError::AtomOutOfRange(index))?;
+                Ok(AtomOrBinary::Atom(atom))
+            }
+            7 if (b >> 4) == 4 => {
+                let lit_idx = self.decode_nested_u()?;
+                let term = self
+                    .literals
+                    .get(
+                        usize::try_from(lit_idx)
+                            .map_err(|_| DebugInfoChunkError::LiteralOutOfRange(lit_idx))?,
+                    )
+                    .cloned()
+                    .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
+                if !matches!(term, Term::Binary(_)) {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                Ok(AtomOrBinary::Binary(term))
+            }
+            _ => Err(DebugInfoChunkError::UnexpectedTag {
+                tag,
+                offset: start + 12,
+            }),
+        }
+    }
+
+    fn decode_call_entry(
+        &mut self,
+        remaining: usize,
+    ) -> Result<(BeamDebugCall, usize), DebugInfoChunkError> {
+        let start = self.pos;
+        let b = self.next_byte()?;
+        let tag = b & 0b111;
+        match tag {
+            0 => {
+                let arity_raw = self.decode_u_magnitude(b)?;
+                if arity_raw > 511 {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                let arity_val = arity_raw as u32;
+                if arity_val > 255 {
+                    if remaining < 2 {
+                        return Err(DebugInfoChunkError::Malformed(start + 12));
+                    }
+                    let arity = arity_val - 256;
+                    let fun = self.decode_atom_or_binary()?;
+                    Ok((BeamDebugCall::Local { fun, arity }, 2))
+                } else {
+                    if remaining < 3 {
+                        return Err(DebugInfoChunkError::Malformed(start + 12));
+                    }
+                    let arity = arity_val;
+                    let module = self.decode_atom_or_binary()?;
+                    let fun = self.decode_atom_or_binary()?;
+                    Ok((BeamDebugCall::Remote { module, fun, arity }, 3))
+                }
+            }
+            7 if (b >> 4) == 4 => {
+                let lit_idx = self.decode_nested_u()?;
+                let term = self
+                    .literals
+                    .get(
+                        usize::try_from(lit_idx)
+                            .map_err(|_| DebugInfoChunkError::LiteralOutOfRange(lit_idx))?,
+                    )
+                    .cloned()
+                    .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
+                if !matches!(term, Term::Binary(_)) {
+                    return Err(DebugInfoChunkError::Malformed(start + 12));
+                }
+                Ok((BeamDebugCall::Variable(term), 1))
+            }
+            _ => Err(DebugInfoChunkError::UnexpectedTag {
+                tag,
+                offset: start + 12,
+            }),
+        }
+    }
+
+    fn skip_operand(&mut self) -> Result<(), DebugInfoChunkError> {
+        let b = self.next_byte()?;
+        let tag = b & 0b111;
+        match tag {
+            0..=6 => {
+                let _ = self.read_magnitude(b)?;
+                Ok(())
+            }
+            7 => match b >> 4 {
+                1 => {
+                    let count = self.decode_nested_u()?;
+                    for _ in 0..count {
+                        self.skip_operand()?;
+                    }
+                    Ok(())
+                }
+                4 => {
+                    let _ = self.decode_nested_u()?;
+                    Ok(())
+                }
+                5 => {
+                    self.skip_operand()?;
+                    let _ = self.decode_nested_u()?;
+                    Ok(())
+                }
+                _ => {
+                    let _ = self.read_magnitude(b)?;
+                    Ok(())
+                }
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One element of `code:get_debug_info/1`'s reply:
+/// `{Line, #{frame_size => FrameSize, vars => Vars, calls => Calls}}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugInfoEntry {
+    /// Source line integer term.
+    pub line: Term,
+    /// `entry`, `none`, or frame-size integer term.
+    pub frame_size: Term,
+    /// Proper list of `{Name, {x | y | value, Val}}` tuples.
+    pub vars: Term,
+    /// Proper list of `{Fun, Arity}` / `{Mod, Fun, Arity}` / binary call entries.
+    pub calls: Term,
+}
+
+/// Materialize `code:get_debug_info/1` entries (`code_get_debug_info_1` in
+/// `beam_bif_load.c`) for items referenced by an instrumented `debug_line`
+/// instruction. `item_lines[i]` supplies item `i`'s 1-based line, or `None`
+/// if unreferenced.
+#[must_use]
+pub fn debug_info_entries(info: &BeamDebugInfo, item_lines: &[Option<u32>]) -> Vec<DebugInfoEntry> {
+    info.items
+        .iter()
+        .zip(item_lines)
+        .filter_map(|(item, line)| Some((item, (*line)?)))
+        .map(|(item, line)| {
+            let frame_size = match item.frame_size {
+                BeamFrameSize::Entry => Term::Atom(Atom::from_static("entry")),
+                BeamFrameSize::None => Term::Atom(Atom::from_static("none")),
+                BeamFrameSize::Size(n) => int_term(i64::from(n)),
+            };
+            let vars = item
+                .vars
+                .iter()
+                .map(|var| {
+                    let name = match &var.name {
+                        BeamVarName::Integer(n) => int_term(*n),
+                        BeamVarName::Binary(t) => t.clone(),
+                    };
+                    let (tag, value) = match &var.value {
+                        BeamVarValue::X(n) => ("x", int_term(i64::from(*n))),
+                        BeamVarValue::Y(n) => ("y", int_term(i64::from(*n))),
+                        BeamVarValue::Value(t) => ("value", t.clone()),
+                    };
+                    Term::Tuple(vec![
+                        name,
+                        Term::Tuple(vec![Term::Atom(Atom::from_static(tag)), value]),
+                    ])
+                })
+                .collect();
+            let calls = item
+                .calls
+                .iter()
+                .map(|call| match call {
+                    BeamDebugCall::Local { fun, arity } => {
+                        Term::Tuple(vec![atom_or_binary(fun), int_term(i64::from(*arity))])
+                    }
+                    BeamDebugCall::Remote { module, fun, arity } => Term::Tuple(vec![
+                        atom_or_binary(module),
+                        atom_or_binary(fun),
+                        int_term(i64::from(*arity)),
+                    ]),
+                    BeamDebugCall::Variable(t) => t.clone(),
+                })
+                .collect();
+            DebugInfoEntry {
+                line: int_term(i64::from(line)),
+                frame_size,
+                vars: proper_list(vars),
+                calls: proper_list(calls),
+            }
+        })
+        .collect()
+}
+
+fn atom_or_binary(value: &AtomOrBinary) -> Term {
+    match value {
+        AtomOrBinary::Atom(a) => Term::Atom(a.clone()),
+        AtomOrBinary::Binary(t) => t.clone(),
+    }
+}
+
+fn proper_list(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn int_term(n: i64) -> Term {
+    if let Ok(small) = u8::try_from(n) {
+        Term::SmallInteger(small)
+    } else if let Ok(int) = i32::try_from(n) {
+        Term::Integer(int)
+    } else {
+        let digits = n.unsigned_abs().to_le_bytes();
+        let len = digits.iter().rposition(|&d| d != 0).map_or(1, |i| i + 1);
+        Term::BigInt(BigInt {
+            sign: if n < 0 {
+                Sign::Negative
+            } else {
+                Sign::Positive
+            },
+            digits: digits[..len].to_vec(),
+        })
+    }
+}

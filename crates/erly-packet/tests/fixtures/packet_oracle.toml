@@ -1,0 +1,247 @@
+# packet_oracle.toml -- committed differential oracle for erly-packet
+# OTP (mise-pinned canonical): 29.0.5
+otp_version = "29.0.5"
+
+[[cases]]
+name = "raw_empty"
+ptype = "raw"
+input_hex = ""
+expected_etf_hex = "83680277046d6f72657709756e646566696e6564"
+
+[[cases]]
+name = "raw_zero_int"
+ptype = "0"
+input_hex = "616263"
+expected_etf_hex = "83680377026f6b6d000000036162636d00000000"
+
+[[cases]]
+name = "sized1_ok"
+ptype = "1"
+input_hex = "0368656c6c6f"
+expected_etf_hex = "83680377026f6b6d0000000368656c6d000000026c6f"
+
+[[cases]]
+name = "sized1_more"
+ptype = "1"
+input_hex = "056869"
+expected_etf_hex = "83680277046d6f72656106"
+
+[[cases]]
+name = "sized1_cap_exceeded"
+ptype = "1"
+input_hex = "0568656c6c6f"
+packet_size = 4
+expected_etf_hex = "83680277056572726f727707696e76616c6964"
+
+[[cases]]
+name = "sized2_ok"
+ptype = "2"
+input_hex = "00047465737421"
+expected_etf_hex = "83680377026f6b6d00000004746573746d0000000121"
+
+[[cases]]
+name = "sized2_short_hdr"
+ptype = "2"
+input_hex = "00"
+expected_etf_hex = "83680277046d6f72657709756e646566696e6564"
+
+[[cases]]
+name = "sized4_ok"
+ptype = "4"
+input_hex = "0000000378797a2e"
+expected_etf_hex = "83680377026f6b6d0000000378797a6d000000012e"
+
+[[cases]]
+name = "sized4_int_max_overflow"
+ptype = "4"
+input_hex = "8000000078"
+expected_etf_hex = "83680277056572726f727707696e76616c6964"
+
+[[cases]]
+name = "sunrm_ok_masked"
+ptype = "sunrm"
+input_hex = "800000040102030409"
+expected_etf_hex = "83680377026f6b6d0000000880000004010203046d0000000109"
+
+[[cases]]
+name = "sunrm_more"
+ptype = "sunrm"
+input_hex = "000000060102"
+expected_etf_hex = "83680277046d6f7265610a"
+
+[[cases]]
+name = "asn1_short_ok"
+ptype = "asn1"
+input_hex = "3003010203ff"
+expected_etf_hex = "83680377026f6b6d0000000530030102036d00000001ff"
+
+[[cases]]
+name = "asn1_long_tag_long_len"
+ptype = "asn1"
+input_hex = "1f81018102aabbcc"
+expected_etf_hex = "83680377026f6b6d000000071f81018102aabb6d00000001cc"
+
+[[cases]]
+name = "asn1_indefinite_invalid"
+ptype = "asn1"
+input_hex = "30800000"
+expected_etf_hex = "83680377026f6b6d0000000230806d000000020000"
+
+[[cases]]
+name = "cdr_big_endian_ok"
+ptype = "cdr"
+input_hex = "47494f50010200000000000361626321"
+expected_etf_hex = "83680377026f6b6d0000000f47494f5001020000000000036162636d0000000121"
+
+[[cases]]
+name = "cdr_little_endian_ok"
+ptype = "cdr"
+input_hex = "47494f50010201000300000061626321"
+expected_etf_hex = "83680377026f6b6d0000000f47494f5001020100030000006162636d0000000121"
+
+[[cases]]
+name = "cdr_bad_magic"
+ptype = "cdr"
+input_hex = "4e4f50450102000000000000"
+expected_etf_hex = "83680277056572726f727707696e76616c6964"
+
+[[cases]]
+name = "fcgi_strips_padding"
+ptype = "fcgi"
+input_hex = "010100010003020068657900007461696c"
+expected_etf_hex = "83680377026f6b6d0000000b01010001000302006865796d000000047461696c"
+
+[[cases]]
+name = "fcgi_bad_version"
+ptype = "fcgi"
+input_hex = "0201000100000000"
+expected_etf_hex = "83680277056572726f727707696e76616c6964"
+
+[[cases]]
+name = "tpkt_ok"
+ptype = "tpkt"
+input_hex = "03000006aabbcc"
+expected_etf_hex = "83680377026f6b6d0000000603000006aabb6d00000001cc"
+
+[[cases]]
+name = "tpkt_too_small_invalid"
+ptype = "tpkt"
+input_hex = "03000003"
+expected_etf_hex = "83680277056572726f727707696e76616c6964"
+
+[[cases]]
+name = "ssl_tls_record_ok"
+ptype = "ssl_tls"
+input_hex = "160303000301020363"
+expected_etf_hex = "83680377026f6b6805770773736c5f746c736a61166802610361036d000000030102036d0000000163"
+
+[[cases]]
+name = "ssl_tls_v2_client_hello"
+ptype = "ssl_tls"
+input_hex = "8005010301aabbcc"
+expected_etf_hex = "83680377026f6b6805770773736c5f746c736a61166802610361016d00000008010000040301aabb6d00000001cc"
+
+[[cases]]
+name = "ssl_tls_invalid_type"
+ptype = "ssl_tls"
+input_hex = "000303000100"
+expected_etf_hex = "83680377026f6b6805770773736c5f746c736a61006802610361036d00000001006d00000000"
+
+[[cases]]
+name = "line_default_nl"
+ptype = "line"
+input_hex = "68656c6c6f0a776f726c64"
+expected_etf_hex = "83680377026f6b6d0000000668656c6c6f0a6d00000005776f726c64"
+
+[[cases]]
+name = "line_custom_delim"
+ptype = "line"
+input_hex = "613b623b63"
+delimiter = 59
+expected_etf_hex = "83680377026f6b6d00000002613b6d00000003623b63"
+
+[[cases]]
+name = "line_truncation"
+ptype = "line"
+input_hex = "6162636465660a"
+line_length = 4
+expected_etf_hex = "83680377026f6b6d00000004616263646d0000000365660a"
+
+[[cases]]
+name = "line_packet_size_invalid"
+ptype = "line"
+input_hex = "6162636465660a"
+packet_size = 5
+expected_etf_hex = "83680277056572726f727707696e76616c6964"
+
+[[cases]]
+name = "http_get_charlist"
+ptype = "http"
+input_hex = "474554202f696e6465782e68746d6c20485454502f312e310d0a486f73743a20780d0a"
+expected_etf_hex = "83680377026f6b6804770c687474705f726571756573747703474554680277086162735f706174686b000b2f696e6465782e68746d6c6802610161016d00000009486f73743a20780d0a"
+
+[[cases]]
+name = "http_bin_abs_uri"
+ptype = "http_bin"
+input_hex = "504f53542068747470733a2f2f4578616d706c652e434f4d3a383434332f76312f72756e20485454502f312e300d0a"
+expected_etf_hex = "83680377026f6b6804770c687474705f726571756573747704504f53546805770b6162736f6c757465555249770568747470736d0000000b4578616d706c652e434f4d62000020fb6d000000072f76312f72756e6802610161006d00000000"
+
+[[cases]]
+name = "http_bin_ipv6_uri"
+ptype = "http_bin"
+input_hex = "47455420687474703a2f2f5b3a3a315d3a383038302f6f6b20485454502f312e310d0a"
+expected_etf_hex = "83680377026f6b6804770c687474705f7265717565737477034745546805770b6162736f6c7574655552497704687474706d000000055b3a3a315d6200001f906d000000032f6f6b6802610161016d00000000"
+
+[[cases]]
+name = "http_star_options"
+ptype = "http_bin"
+input_hex = "4f5054494f4e53202a20485454502f312e310d0a"
+expected_etf_hex = "83680377026f6b6804770c687474705f7265717565737477074f5054494f4e5377012a6802610161016d00000000"
+
+[[cases]]
+name = "http_custom_method"
+ptype = "http_bin"
+input_hex = "5041544348202f6974656d20485454502f312e310d0a"
+expected_etf_hex = "83680377026f6b6804770c687474705f726571756573746d000000055041544348680277086162735f706174686d000000052f6974656d6802610161016d00000000"
+
+[[cases]]
+name = "http_v09_request"
+ptype = "http_bin"
+input_hex = "474554202f6c65676163790d0a"
+expected_etf_hex = "83680377026f6b6804770c687474705f726571756573747703474554680277086162735f706174686d000000072f6c65676163796802610061096d00000000"
+
+[[cases]]
+name = "http_response_ok"
+ptype = "http_bin"
+input_hex = "485454502f312e3120323034204e6f20436f6e74656e740d0a0d0a"
+expected_etf_hex = "83680377026f6b6804770d687474705f726573706f6e736568026101610161cc6d0000000a4e6f20436f6e74656e746d000000020d0a"
+
+[[cases]]
+name = "http_error_line"
+ptype = "http_bin"
+input_hex = "4e4f545f414e5f485454505f53544152540d0a"
+expected_etf_hex = "83680377026f6b6802770a687474705f6572726f726d000000134e4f545f414e5f485454505f53544152540d0a6d00000000"
+
+[[cases]]
+name = "httph_known_header_charlist"
+ptype = "httph"
+input_hex = "636f6e74656e742d747970653a206170706c69636174696f6e2f6a736f6e0d0a0d0a"
+expected_etf_hex = "83680377026f6b6805770b687474705f686561646572612a770c436f6e74656e742d547970656b000c636f6e74656e742d747970656b00106170706c69636174696f6e2f6a736f6e6d000000020d0a"
+
+[[cases]]
+name = "httph_bin_folded_header"
+ptype = "httph_bin"
+input_hex = "582d437573746f6d2d4e616d653a2070617274310d0a2070617274320d0a4e6578743a20760d0a"
+expected_etf_hex = "83680377026f6b6805770b687474705f68656164657261006d0000000d582d437573746f6d2d4e616d656d0000000d582d437573746f6d2d4e616d656d0000000d70617274310d0a2070617274326d000000094e6578743a20760d0a"
+
+[[cases]]
+name = "httph_bin_long_51_no_titlecase"
+ptype = "httph_bin"
+input_hex = "782d6162636465666768696a6b6c6d6e6f707172737475767778797a2d303132333435363738392d6162636465666768696a6b3a2076616c0d0a0d0a"
+expected_etf_hex = "83680377026f6b6805770b687474705f68656164657261006d00000033782d6162636465666768696a6b6c6d6e6f707172737475767778797a2d303132333435363738392d6162636465666768696a6b6d00000033782d6162636465666768696a6b6c6d6e6f707172737475767778797a2d303132333435363738392d6162636465666768696a6b6d0000000376616c6d000000020d0a"
+
+[[cases]]
+name = "httph_bin_eoh"
+ptype = "httph_bin"
+input_hex = "0d0a626f6479"
+expected_etf_hex = "83680377026f6b7708687474705f656f686d00000004626f6479"

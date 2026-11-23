@@ -108,11 +108,19 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cpu_topology;
 mod decoding;
 mod encoding;
 mod error;
 mod keys;
 mod types;
+
+pub use cpu_topology::{
+    CpuCoord, CpuTermShape, CpuTopology, InvalidCpuTopology, SCHEDULER_BIND_TYPES,
+    SchedulerBindType, SysfsCpuEntry, detect_cpu_topology, detect_from_sysfs_root,
+    detected_cpu_topology, parse_cpu_list, scheduler_bind_type_index, validate_cpu_topology_term,
+    validate_internal_cpu_topology_term,
+};
 
 pub use decoding::{
     apply_system_info_value, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,

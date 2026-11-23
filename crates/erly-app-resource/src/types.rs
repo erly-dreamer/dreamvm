@@ -175,3 +175,187 @@ pub struct StartPhase {
     /// `term()` (any Erlang term).
     pub args: Term,
 }
+
+fn charlist_term(value: &str) -> Term {
+    if value.is_empty() {
+        return Term::Nil;
+    }
+    let elements: Vec<Term> = value
+        .chars()
+        .map(|ch| {
+            let cp = ch as u32;
+            match u8::try_from(cp) {
+                Ok(b) => Term::SmallInteger(b),
+                Err(_) => Term::Integer(cp as i32),
+            }
+        })
+        .collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn proper_list(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn max_limit_term(limit: MaxLimit) -> Term {
+    match limit {
+        MaxLimit::Infinity => Term::Atom(Atom::from_static("infinity")),
+        MaxLimit::Limit(v) => {
+            if let Ok(b) = u8::try_from(v) {
+                Term::SmallInteger(b)
+            } else if let Ok(i) = i32::try_from(v) {
+                Term::Integer(i)
+            } else {
+                let le = v.to_le_bytes();
+                let len = le.iter().rposition(|&d| d != 0).map_or(1, |i| i + 1);
+                Term::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Positive,
+                    digits: le[..len].to_vec(),
+                })
+            }
+        }
+    }
+}
+
+fn vsn_term(vsn: Option<&Vsn>) -> Term {
+    match vsn {
+        None => charlist_term(""),
+        Some(Vsn::Literal(s)) => charlist_term(s),
+        Some(Vsn::Vcs(atom)) => Term::Atom(atom.clone()),
+        Some(Vsn::Cmd(cmd)) => Term::Tuple(vec![
+            Term::Atom(Atom::from_static("cmd")),
+            charlist_term(cmd),
+        ]),
+        Some(Vsn::File(path)) => Term::Tuple(vec![
+            Term::Atom(Atom::from_static("file")),
+            charlist_term(path),
+        ]),
+        Some(Vsn::VcsTagged { vcs, args }) => {
+            Term::Tuple(vec![Term::Atom(vcs.clone()), args.clone()])
+        }
+    }
+}
+
+impl App {
+    /// Convert this [`App`] into the canonical packed
+    /// `{application, Name, Properties}` [`Term`] expected by OTP's
+    /// `application_controller:load/1` and `systools_make:pack_app/1`.
+    ///
+    /// Missing optional scalar defaults (`description`, `vsn`, `id`, `maxT`,
+    /// `maxP`) are materialized with their OTP defaults (`""` and `infinity`),
+    /// and `start_phases`, `mod`, `runtime_dependencies`, and unrecognized
+    /// vendor keys in [`App::other`] are preserved in full.
+    #[must_use]
+    pub fn to_packed_term(&self) -> Term {
+        let kv = |key: &'static str, val: Term| {
+            Term::Tuple(vec![Term::Atom(Atom::from_static(key)), val])
+        };
+        let atom_list =
+            |items: &[Atom]| proper_list(items.iter().cloned().map(Term::Atom).collect());
+
+        let mut props = Vec::with_capacity(14 + self.other.len());
+        props.push(kv(
+            "description",
+            charlist_term(self.description.as_deref().unwrap_or("")),
+        ));
+        props.push(kv("vsn", vsn_term(self.vsn.as_ref())));
+        props.push(kv("id", charlist_term(self.id.as_deref().unwrap_or(""))));
+        props.push(kv("modules", atom_list(&self.modules)));
+        props.push(kv("registered", atom_list(&self.registered)));
+        props.push(kv("applications", atom_list(&self.applications)));
+        props.push(kv(
+            "optional_applications",
+            atom_list(&self.optional_applications),
+        ));
+        props.push(kv(
+            "included_applications",
+            atom_list(&self.included_applications),
+        ));
+        props.push(kv(
+            "env",
+            proper_list(
+                self.env
+                    .iter()
+                    .map(|(k, v)| Term::Tuple(vec![Term::Atom(k.clone()), v.clone()]))
+                    .collect(),
+            ),
+        ));
+        props.push(kv(
+            "maxT",
+            max_limit_term(self.max_t.unwrap_or(MaxLimit::Infinity)),
+        ));
+        props.push(kv(
+            "maxP",
+            max_limit_term(self.max_p.unwrap_or(MaxLimit::Infinity)),
+        ));
+        if let Some(phases) = &self.start_phases {
+            let phase_terms = phases
+                .iter()
+                .map(|sp| Term::Tuple(vec![Term::Atom(sp.phase.clone()), sp.args.clone()]))
+                .collect();
+            props.push(kv("start_phases", proper_list(phase_terms)));
+        }
+        if let Some(cb) = &self.mod_callback {
+            props.push(kv(
+                "mod",
+                Term::Tuple(vec![Term::Atom(cb.module.clone()), cb.args.clone()]),
+            ));
+        }
+        if !self.runtime_dependencies.is_empty() {
+            let deps = self
+                .runtime_dependencies
+                .iter()
+                .map(|d| charlist_term(d))
+                .collect();
+            props.push(kv("runtime_dependencies", proper_list(deps)));
+        }
+        for (k, v) in &self.other {
+            props.push(Term::Tuple(vec![Term::Atom(k.clone()), v.clone()]));
+        }
+
+        Term::Tuple(vec![
+            Term::Atom(Atom::from_static("application")),
+            Term::Atom(self.name.clone()),
+            proper_list(props),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn to_packed_term_preserves_start_phases_and_roundtrips() {
+        let src = br#"{application, sample_app,
+ [{description, "Sample"},
+  {vsn, "0.2.0"},
+  {id, "sample-id"},
+  {modules, [sample_a, sample_b]},
+  {registered, [sample_sup]},
+  {applications, [kernel, stdlib]},
+  {optional_applications, [crypto]},
+  {included_applications, [sasl]},
+  {env, [{port, 4000}]},
+  {maxT, 5000},
+  {maxP, infinity},
+  {start_phases, [{init_db, [primary]}, {warm_cache, ok}]},
+  {mod, {sample_app, [prod]}},
+  {runtime_dependencies, ["erts-15.0", "kernel-10.0"]},
+  {licenses, ["Apache-2.0"]}]}.
+"#;
+        let parsed = crate::from_source_bytes(src).expect("parse sample app");
+        let packed = parsed.to_packed_term();
+        let reparsed = crate::from_term(packed).expect("reparse packed term");
+        assert_eq!(reparsed, parsed);
+        assert_eq!(reparsed.start_phases.as_ref().map(Vec::len), Some(2));
+    }
+}

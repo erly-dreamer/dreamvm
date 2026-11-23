@@ -100,6 +100,18 @@ pub fn parse_system_flag_reply(
 pub fn apply_system_info_value(
     info: &mut SystemInfo, key: &SystemInfoKey, val: SystemInfoValue,
 );
+
+// CPU topology model, grammar validator (`cput_e2i` / `cput_i2e`), sysfs
+// helpers, and scheduler-binding strategy order (`erl_cpu_topology.c`).
+pub fn validate_cpu_topology_term(term: &Term)
+    -> Result<Option<CpuTopology>, InvalidCpuTopology>;
+pub fn validate_internal_cpu_topology_term(term: &Term)
+    -> Result<Option<CpuTopology>, InvalidCpuTopology>;
+pub fn parse_cpu_list(s: &str) -> Vec<u32>;
+pub fn detect_from_sysfs_root(system_dir: &Path) -> Option<CpuTopology>;
+pub fn detect_cpu_topology() -> Option<CpuTopology>;
+pub fn detected_cpu_topology() -> Option<&'static CpuTopology>;
+pub fn scheduler_bind_type_index(name: &str) -> Option<u8>;
 ```
 
 ### Typed keys + values
@@ -189,6 +201,11 @@ pub fn apply_system_info_value(
 - `StatisticsValue` -- typed union per statistics key.
 - `MemorySnapshot` -- 9 typed `Option<u64>` fields for the
   full `memory()` proplist.
+- `CpuTopology`, `CpuCoord`, `CpuTermShape`, `SysfsCpuEntry`,
+  `InvalidCpuTopology`, `SchedulerBindType`, and `SCHEDULER_BIND_TYPES`
+  -- pure model of OTP 29's CPU topology hierarchy (`cput_e2i`,
+  `cput_i2e`, `verify_topology`, `internal_cpu_topology`), Linux sysfs
+  CPU-list and topology parsing, and `scheduler_bind_type` indices.
 - `SystemInfo` -- assembled struct keyed by `SystemInfoKey`
   for multi-call accumulation (`apply_system_info_value`
   applies one decoded value to one field), including typed ETS

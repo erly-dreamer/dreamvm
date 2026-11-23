@@ -2762,6 +2762,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-packet"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "erly-persistent-term"
 version = "0.1.0"
 dependencies = [
