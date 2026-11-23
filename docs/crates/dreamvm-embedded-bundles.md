@@ -40,14 +40,23 @@ embedded OTP and Elixir ZIP archives.
     Stamp hits also reuse the cached OTP ZIP policy metadata and SHA-256
     sidecars with write-if-changed semantics so unchanged archives never re-read
     blobs or bump sidecar modification timestamps.
-- **Process-wide cached archive handles (`src/lib.rs`).**
-  - Re-exports `EmbeddedArchive` from `dreamvm-core-code`.
+  - **Deterministic frozen atom table emission (`frozen_atoms.bin`).** When
+    `embedded-otp` (and optionally `embedded-elixir`) is active, `build.rs`
+    scans every `.beam` entry's `AtU8`/`Atom` chunk across the packed ZIP
+    archives in sorted archive-entry order, deduplicates them above
+    `BOOTSTRAP_ATOMS` (`1..=48`), and emits `$OUT_DIR/frozen_atoms.bin` via
+    `FrozenAtomBase` with `.stamp` SHA-256 caching (`frozen_atoms.stamp`).
+- **Process-wide cached archive and frozen-atom handles (`src/lib.rs`).**
+  - Re-exports `EmbeddedArchive` from `dreamvm-core-code` and `FrozenAtomBase`
+    from `dreamvm-core-word`.
   - Exports `SUPPORTED_OTP_RELEASE`, `MISE_PIN_REBAR`, `MISE_PIN_GLEAM`, and
     the `OTP_ZIP_*` build metadata constants.
   - Exposes `embedded_otp_zip()`, `embedded_elixir_zip()`, `embedded_otp()`,
-    and `embedded_elixir()`. The archive constructors cache their
-    `Arc`-backed `EmbeddedArchive` inside a `std::sync::OnceLock` so repeated
-    VM boots share one parsed ZIP central directory in `O(1)`.
+    `embedded_elixir()`, `embedded_frozen_atoms()`, and
+    `embedded_frozen_atoms_arc()`. Both the archive constructors and the frozen
+    atom base cache their parsed handles inside `std::sync::OnceLock` so
+    repeated VM boots share one ZIP central directory and one `FrozenAtomBase`
+    in `O(1)`.
 
 ## Cargo features
 

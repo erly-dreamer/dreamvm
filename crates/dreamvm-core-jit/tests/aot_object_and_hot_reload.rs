@@ -358,13 +358,23 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
         let _ = server.register_module(pad_mod);
 
         let rt_target_v1 = load_beam_module(&target_v1_beam, &runtime_atoms).unwrap();
-        // Verify SHA-256 mismatch is rejected fail-closed before registration.
+        // Verify SHA-256 mismatch, zero-digest, and fast-slot count mismatch are rejected fail-closed.
         let mut wrong_sha = aot_target.meta.beam_sha256;
         wrong_sha[0] ^= 0xFF;
         let probe_dummy = entry_only_artifact_from_addr(static_target.entry_rx_addr());
         assert!(matches!(
             bind_static_aot_module(&rt_target_v1, wrong_sha, probe_dummy),
             Err(JitCompileError::AotSha256Mismatch)
+        ));
+        let probe_zero = entry_only_artifact_from_addr(static_target.entry_rx_addr());
+        assert!(matches!(
+            bind_static_aot_module(&rt_target_v1, [0u8; 32], probe_zero),
+            Err(JitCompileError::AotSha256Mismatch)
+        ));
+        let probe_bad_slots = entry_only_artifact_from_addr(static_target.entry_rx_addr());
+        assert!(matches!(
+            bind_static_aot_module(&rt_target_v1, aot_target.meta.beam_sha256, probe_bad_slots),
+            Err(JitCompileError::AotFastSlotsMismatch { .. })
         ));
 
         let target_atom = rt_target_v1.name_atom;
@@ -479,6 +489,432 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
             "aot_caller (.text AOT) must seamlessly transition ExportIC to hot-reloaded v2 .beam"
         );
         let _ = v2_stats;
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn tier1_aot_rejects_unfrozen_synthetic_map_ic_atoms() {
+    use dreamvm_core_code::{CodeModule, Insn};
+
+    let frozen = FrozenAtomBase::bootstrap();
+    let unfrozen_atom = (frozen.len() as u32) + 77;
+    for map_insn in [
+        Insn::map_get_atom_ic(0, 1, 0, unfrozen_atom),
+        Insn::map_update_exact_ic(0, 1, 2, 0, unfrozen_atom),
+    ] {
+        let mut m = CodeModule::new(1, &[map_insn, Insn::ret(0)], [], &[], 1);
+        m.raw_sha256 = [0xAA; 32];
+        let err = compile_module_aot_object(&m, frozen, None)
+            .expect_err("must reject unfrozen atom in MapGetAtomIc / MapUpdateExactIc");
+        assert!(matches!(
+            err,
+            JitCompileError::UnfrozenAtom { atom_id, .. } if atom_id == unfrozen_atom
+        ));
+    }
+}
+
+#[test]
+fn tier1_aot_and_jit_entry_caller_cross_module_fast_callee_gc_restores_mod_views() {
+    let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = std::env::temp_dir().join(format!("dreamvm_aot_gc_p0_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    // `m2_gc_fast`: ZERO compound literals and ZERO imports (`export_ics` empty = null ptr in
+    // `JitModView`), compiles `alloc_and_sum/2` as a `CallConv::Tail` `FastFunc` that builds a
+    // long list on `Young` to force `rt_gc_alloc` (`ctx.refresh_raw_views()`) during the call!
+    let m2_erl = r#"-module(m2_gc_fast).
+-export([alloc_and_sum/2]).
+
+alloc_and_sum(N, Seed) ->
+    L = build_list(N, Seed, []),
+    Res = sum_list(L, 0),
+    Res band 16#3FFFFFFF.
+
+build_list(0, _Seed, Acc) -> Acc;
+build_list(K, Seed, Acc) ->
+    build_list(K - 1, Seed, [K + Seed | Acc]).
+
+sum_list([], Acc) -> Acc;
+sum_list([H | T], Acc) -> sum_list(T, Acc + H).
+"#;
+
+    // `m3_post`: separate module called via `ExportIC` AFTER `m2_gc_fast:alloc_and_sum/2` returns!
+    let m3_erl = r#"-module(m3_post).
+-export([scale_tag/2, bonus_a/1, bonus_b/1]).
+
+scale_tag({tag_v1, [A, B, C]}, Val) ->
+    (Val * 3) + A + B + C.
+
+bonus_a({extra_lit_a, X}) -> X + 3.
+bonus_b({extra_lit_b, Y}) -> Y + 7.
+"#;
+
+    // `m1_entry_caller`:
+    // - `entry_with_try/1` uses `try ... catch` so `is_fast_callable_func` is `false` (runs in
+    //   `LowerMode::Entry`, where `load_cur_root_lits_ptr`, `load_cur_export_ics_ptr`, and
+    //   `load_cur_fun_entry_id32` read live from `JitTurnCtx`!),
+    // - Calls `m2_gc_fast:alloc_and_sum/2` AND `m2_null_views:force_gc/1` (which has literally
+    //   `0` `root_literals` and `0` `export_ics`, so `ctx.refresh_raw_views()` during GC writes
+    //   `null` into `ctx.root_lits_ptr` and `ctx.export_ics_ptr`!) both directly and transitively
+    //   via `fast_bridge/1` (`M1 (Entry) -> M1:fast_bridge -> M2:fast_F_k`),
+    // - Immediately reads `M1`'s compound `SPACE_LITERAL`s, creates a closure (`fun_entry_id`),
+    //   and invokes `m3_post` exports via `M1`'s higher-indexed `ExportIC` slots!
+    let m2_null_erl = r#"-module(m2_null_views).
+-export([force_gc/3]).
+force_gc(0, X, _Acc) ->
+    X + 1;
+force_gc(K, X, Acc) ->
+    force_gc(K - 1, X, [X + K | Acc]).
+"#;
+    let m1_erl = r#"-module(m1_entry_caller).
+-export([entry_with_try/1]).
+
+entry_with_try(N) ->
+    Direct = try m2_gc_fast:alloc_and_sum(N, 5) of
+        V -> V
+    catch
+        throw:impossible -> -1
+    end,
+    NullDirect = m2_null_views:force_gc(80, Direct, []),
+    ViaBridge = try fast_bridge(N) of
+        W -> W
+    catch
+        error:impossible -> -2
+    end,
+    Lit = {tag_v1, [11, 22, 33]},
+    Bonus = m3_post:bonus_a({extra_lit_a, 10}) + m3_post:bonus_b({extra_lit_b, 20}),
+    F = fun(X) -> X + NullDirect + Bonus end,
+    Post = m3_post:scale_tag(Lit, F(ViaBridge)),
+    Post.
+
+fast_bridge(N) ->
+    A = m2_gc_fast:alloc_and_sum(N, 9),
+    m2_null_views:force_gc(80, A, []) + 17.
+"#;
+
+    let m1_beam = compile_erl_to_beam(&scratch, "m1_entry_caller", m1_erl);
+    let m2_beam = compile_erl_to_beam(&scratch, "m2_gc_fast", m2_erl);
+    let m2_null_beam = compile_erl_to_beam(&scratch, "m2_null_views", m2_null_erl);
+    let m3_beam = compile_erl_to_beam(&scratch, "m3_post", m3_erl);
+    let expected = eval_otp_oracle(&[&scratch], "m1_entry_caller:entry_with_try(120)");
+
+    let frozen = Arc::new(
+        FrozenAtomBase::from_beam_iff_slices([
+            m1_beam.as_slice(),
+            m2_beam.as_slice(),
+            m2_null_beam.as_slice(),
+            m3_beam.as_slice(),
+        ])
+        .expect("FrozenAtomBase"),
+    );
+
+    let make_null_views_gc_mod = |atoms: &AtomTable| -> dreamvm_core_code::CodeModule {
+        let mut m = load_beam_module(&m2_null_beam, atoms).unwrap();
+        let empty = dreamvm_core_code::CodeModule::new(m.name_atom, &[], [], &[], 0);
+        m.root_literals = empty.root_literals;
+        m.export_ics = empty.export_ics;
+        assert!(m.root_literals.is_empty() && m.export_ics.is_empty());
+        m
+    };
+
+    // 1. Verify runtime `JitEngine` (with warm `ExportIC`s + tight `young_cap = 32` to force GCs):
+    {
+        let atoms = AtomTable::with_frozen_base(Arc::clone(&frozen));
+        let mut server = CodeServer::new();
+        let m1_mod = load_beam_module(&m1_beam, &atoms).unwrap();
+        let m2_mod = load_beam_module(&m2_beam, &atoms).unwrap();
+        let m2_null_mod = make_null_views_gc_mod(&atoms);
+        let m3_mod = load_beam_module(&m3_beam, &atoms).unwrap();
+        assert!(
+            m1_mod.export_ics.len() > m2_mod.export_ics.len() && m2_mod.lambdas.is_empty(),
+            "m2_gc_fast has fewer ExportICs and 0 lambdas compared to m1_entry_caller"
+        );
+        let m1_a = m1_mod.name_atom;
+        let m2_a = m2_mod.name_atom;
+        let m2_null_a = m2_null_mod.name_atom;
+        let m3_a = m3_mod.name_atom;
+        let _ = server.register_module(m1_mod);
+        let _ = server.register_module(m2_mod);
+        let _ = server.register_module(m2_null_mod);
+        let _ = server.register_module(m3_mod);
+
+        let mut jit = JitEngine::new(false).unwrap();
+        let _ = jit
+            .get_or_compile(&server, server.active_id_of(m1_a).unwrap())
+            .unwrap();
+        let _ = jit
+            .get_or_compile(&server, server.active_id_of(m2_a).unwrap())
+            .unwrap();
+        let _ = jit
+            .get_or_compile(&server, server.active_id_of(m2_null_a).unwrap())
+            .unwrap();
+        let _ = jit
+            .get_or_compile(&server, server.active_id_of(m3_a).unwrap())
+            .unwrap();
+
+        // Round 1 populates `ExportIC`s; Round 2 hits `fast_ext_blk` (`EXPORT_IC_RX_FAST_TAG`)!
+        for round in 1..=3 {
+            let (res, stats) = jit
+                .execute_beam_mfa_with_stats(
+                    &server,
+                    &atoms,
+                    "m1_entry_caller",
+                    "entry_with_try",
+                    &[RawWord::small(120)],
+                    32,
+                    512,
+                )
+                .unwrap();
+            assert_eq!(
+                unwrap_small_ok(res, &format!("JIT round {round}")),
+                expected
+            );
+            if round >= 2 {
+                assert!(stats.native_ext_calls >= 5);
+            }
+        }
+    }
+
+    // 2. Verify linked `.text` `StaticNativeArtifact` AOT under the exact same GC stress:
+    #[cfg(unix)]
+    {
+        let offline_atoms = AtomTable::with_frozen_base(Arc::clone(&frozen));
+        let off_m1 = load_beam_module(&m1_beam, &offline_atoms).unwrap();
+        let off_m2 = load_beam_module(&m2_beam, &offline_atoms).unwrap();
+        let off_m2_null = make_null_views_gc_mod(&offline_atoms);
+        let off_m3 = load_beam_module(&m3_beam, &offline_atoms).unwrap();
+        let aot_m1 = compile_module_aot_object(&off_m1, &frozen, None).unwrap();
+        let aot_m2 = compile_module_aot_object(&off_m2, &frozen, None).unwrap();
+        let aot_m2_null = compile_module_aot_object(&off_m2_null, &frozen, None).unwrap();
+        let aot_m3 = compile_module_aot_object(&off_m3, &frozen, None).unwrap();
+        assert_eq!(
+            aot_m1.meta.func_fast_symbols[0], None,
+            "entry_with_try/1 with try..catch must run in LowerMode::Entry"
+        );
+        assert!(
+            aot_m2.meta.func_fast_symbols[0].is_some()
+                && aot_m2_null.meta.func_fast_symbols[0].is_some(),
+            "both m2_gc_fast and m2_null_views must export CallConv::Tail FastFunc symbols"
+        );
+
+        let mut linked = link_and_load_aot_artifacts(
+            &scratch,
+            &[
+                ("m1_entry_caller", &aot_m1.object_bytes, &aot_m1.meta),
+                ("m2_gc_fast", &aot_m2.object_bytes, &aot_m2.meta),
+                (
+                    "m2_null_views",
+                    &aot_m2_null.object_bytes,
+                    &aot_m2_null.meta,
+                ),
+                ("m3_post", &aot_m3.object_bytes, &aot_m3.meta),
+            ],
+        );
+        let st_m3 = linked.pop().unwrap();
+        let st_m2_null = linked.pop().unwrap();
+        let st_m2 = linked.pop().unwrap();
+        let st_m1 = linked.pop().unwrap();
+
+        let rt_atoms = AtomTable::with_frozen_base(Arc::clone(&frozen));
+        let mut server = CodeServer::new();
+        let rt_m1 = load_beam_module(&m1_beam, &rt_atoms).unwrap();
+        let rt_m2 = load_beam_module(&m2_beam, &rt_atoms).unwrap();
+        let rt_m2_null = make_null_views_gc_mod(&rt_atoms);
+        let rt_m3 = load_beam_module(&m3_beam, &rt_atoms).unwrap();
+        let m1_a = rt_m1.name_atom;
+        let m2_a = rt_m2.name_atom;
+        let m2_null_a = rt_m2_null.name_atom;
+        let m3_a = rt_m3.name_atom;
+        let _ = server.register_module(rt_m1);
+        let _ = server.register_module(rt_m2);
+        let _ = server.register_module(rt_m2_null);
+        let _ = server.register_module(rt_m3);
+
+        let mut jit = JitEngine::new(false).unwrap();
+        jit.register_static_aot(
+            &server,
+            server.active_id_of(m1_a).unwrap(),
+            aot_m1.meta.beam_sha256,
+            st_m1,
+        )
+        .unwrap();
+        jit.register_static_aot(
+            &server,
+            server.active_id_of(m2_a).unwrap(),
+            aot_m2.meta.beam_sha256,
+            st_m2,
+        )
+        .unwrap();
+        jit.register_static_aot(
+            &server,
+            server.active_id_of(m2_null_a).unwrap(),
+            aot_m2_null.meta.beam_sha256,
+            st_m2_null,
+        )
+        .unwrap();
+        jit.register_static_aot(
+            &server,
+            server.active_id_of(m3_a).unwrap(),
+            aot_m3.meta.beam_sha256,
+            st_m3,
+        )
+        .unwrap();
+
+        for round in 1..=3 {
+            let (res, stats) = jit
+                .execute_tiered_mfa(
+                    &server,
+                    &rt_atoms,
+                    "m1_entry_caller",
+                    "entry_with_try",
+                    &[RawWord::small(120)],
+                    32,
+                    512,
+                )
+                .unwrap();
+            assert_eq!(
+                unwrap_small_ok(res, &format!("AOT round {round}")),
+                expected
+            );
+            assert_eq!(stats.tiered_compilations, 0);
+            if round >= 2 {
+                assert!(stats.native_ext_calls >= 5);
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn per_function_entry_intra_sysv_to_cross_module_fast_tail_bif_preserves_caller_slots() {
+    let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch =
+        std::env::temp_dir().join(format!("dreamvm_fast_tail_bif_p0_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    // Reproduces the exact `filelib:wildcard` (`compile_wildcard_2 -> compile_part/1 ->
+    // compile_part/3 -> tail lists:reverse/1 (FastFunc) -> tail lists:reverse/2 (BIF)`) shape:
+    // 1. `wc_like` has multiple `Entry`-mode functions (`outer_loop/2`, `mid_step/1`, `part_acc/2`)
+    //    because each uses `BCallOnly` to another local function (or `try ... catch`), PLUS an
+    //    unrelated function `poison_slot/5` at a matching slot index in `rev_like`!
+    // 2. `mid_step/1` (`Entry`, entered via `probe_sysv_blk` with `native_floor_depth == call_depth`)
+    //    tail-calls `part_acc/2`, which tail-calls `rev_like:rev1/1` (`FastFunc` in `rev_like`),
+    //    which tail-calls native BIF `lists:reverse/2` (`finish_fast_tail_bif_return` at
+    //    `call_depth == native_floor_depth` -> `RAW_KIND_COMPLETED`)!
+    // 3. On return to `outer_loop/2` in `wc_like`, `wc_like` immediately invokes another local
+    //    function `post_local/2` via `func_jit_slots_ptr` — which previously jumped into
+    //    `rev_like:poison_slot/5` when `ctx.func_jit_slots_ptr` remained pointing at `rev_like`!
+    let rev_like_erl = r#"-module(rev_like).
+-export([rev1/1, poison_a/5, poison_b/5, poison_c/5, poison_d/5]).
+
+rev1([]) -> [];
+rev1([X]) -> [X];
+rev1([A, B]) -> [B, A];
+rev1([A, B | Rest]) -> lists:reverse(Rest, [B, A]).
+
+poison_a(bad_atom_only, _, _, _, _) -> 0.
+poison_b(bad_atom_only, _, _, _, _) -> 0.
+poison_c(bad_atom_only, _, _, _, _) -> 0.
+poison_d(bad_atom_only, _, _, _, _) -> 0.
+"#;
+
+    let wc_like_erl = r#"-module(wc_like).
+-export([run_many/2]).
+
+run_many(0, Acc) -> Acc;
+run_many(K, Acc) ->
+    V = outer_entry(["tmp", "nonexistent_probe_xyz"], {root, 0, "/"}),
+    run_many(K - 1, (Acc + V) band 16#3FFFFFFF).
+
+outer_entry([], {root, Z, _}) ->
+    Z;
+outer_entry([Seg | Rest], State) ->
+    Rev = try mid_step(Seg) of
+        R -> R
+    catch
+        throw:never -> []
+    end,
+    NextState = post_local(Rev, State),
+    outer_entry(Rest, NextState).
+
+mid_step(Chars) ->
+    part_acc(Chars, []).
+
+part_acc([C | Rest], Acc) ->
+    part_acc(Rest, [C + 1 | Acc]);
+part_acc([], Acc) ->
+    rev_like:rev1(Acc).
+
+post_local(Rev, {root, Score, Tag}) ->
+    try score_chars(Rev, Score) of
+        S -> {root, S, Tag}
+    catch
+        throw:never -> {root, -1, Tag}
+    end.
+
+score_chars([], S) -> S;
+score_chars([H | T], S) -> score_chars(T, (S * 31 + H) band 16#1FFFFFFF).
+"#;
+
+    let rev_beam = compile_erl_to_beam(&scratch, "rev_like", rev_like_erl);
+    let wc_beam = compile_erl_to_beam(&scratch, "wc_like", wc_like_erl);
+    let expected = eval_otp_oracle(&[&scratch], "wc_like:run_many(2000, 0)");
+
+    let frozen = Arc::new(
+        FrozenAtomBase::from_beam_iff_slices([rev_beam.as_slice(), wc_beam.as_slice()])
+            .expect("FrozenAtomBase"),
+    );
+    let atoms = AtomTable::with_frozen_base(Arc::clone(&frozen));
+    let mut server = CodeServer::new();
+    let rev_mod = load_beam_module(&rev_beam, &atoms).unwrap();
+    let wc_mod = load_beam_module(&wc_beam, &atoms).unwrap();
+    let rev_a = rev_mod.name_atom;
+    let wc_a = wc_mod.name_atom;
+    let _ = server.register_module(rev_mod);
+    let _ = server.register_module(wc_mod);
+
+    // 1. Per-function tiered JIT warmup across 2,000 iterations:
+    let mut jit = JitEngine::new(false).unwrap();
+    let (tiered_res, _stats) = jit
+        .execute_tiered_mfa(
+            &server,
+            &atoms,
+            "wc_like",
+            "run_many",
+            &[RawWord::small(2000), RawWord::small(0)],
+            64,
+            512,
+        )
+        .unwrap();
+    assert_eq!(unwrap_small_ok(tiered_res, "tiered wc_like"), expected);
+
+    // 2. Also compile every function of both modules explicitly (`probe_sysv_blk` + `fast_ext_blk` armed):
+    let rev_id = server.active_id_of(rev_a).unwrap();
+    let wc_id = server.active_id_of(wc_a).unwrap();
+    let _ = jit.get_or_compile(&server, rev_id).unwrap();
+    let wc_len = server.get_by_id(wc_id).unwrap().functions.len();
+    for fi in 0..wc_len {
+        let _ = jit.get_or_compile_function(&server, wc_id, fi);
+    }
+    for _ in 0..2 {
+        let (res, _) = jit
+            .execute_beam_mfa_with_stats(
+                &server,
+                &atoms,
+                "wc_like",
+                "run_many",
+                &[RawWord::small(2000), RawWord::small(0)],
+                64,
+                512,
+            )
+            .unwrap();
+        assert_eq!(
+            unwrap_small_ok(res, "explicit per-fn JIT wc_like"),
+            expected
+        );
     }
 
     let _ = std::fs::remove_dir_all(&scratch);

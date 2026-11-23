@@ -51,14 +51,34 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   selective-receive fast paths (`BRecvMarker` via `rt_recv_marker`, `BLoopRec`
   via `rt_loop_rec`, inline `BLoopRecEnd` cursor step + reduction yield, and
   `BRemoveMessage` via `rt_remove_message` when `seq_trace` is inactive),
-  inline `BsMatch` (`BsStartMatch4` over
-  `HDR_HEAP_BIN`/`HDR_REFC_BIN`/`HDR_SUB_BIN` plus in-place `HDR_MATCH_CTX`
-  reuse, `BsGetInteger2` with native `bswap`, `BsGetBinary2` for `unit` 1 or 8
-  including `preserve_pos` tail extraction, and `BBsGetPos`/`BBsSetPos`/
-  `BBsSkipBits2`), closures (`BMakeFun3`, `BCallFun`), `Catch`/`Try` exception
-  landing paths, intra-module `BCallOnly` tail loops, and `DenseInt` `br_table`
-  plus `SortedWord` / `BSelectTupleArity` binary-search jump trees. Reductions
-  are charged at calls and loop backedges, never at `BReturn`.
+  inline and multi-segment fused `BsMatch` (`BsStartMatch4` over
+  `HDR_HEAP_BIN`/`HDR_REFC_BIN`/`HDR_SUB_BIN` with single-owner in-place
+  `HDR_MATCH_CTX` reuse across both `same_reg` and `X0 -> Xn` recursive loops,
+  basic-block multi-segment `FusedBsRun` lowering across `BBsStartMatch4` +
+  `BBsGetPos` + `BBsTestTail` + aligned and unaligned `1..=59`-bit
+  signed/unsigned big/little-endian `BsGetInteger2` + `EqBits` + `MatchString` +
+  `Skip` with `ctx.cached_bin_word` O(1) root-binary lookup, single bounds check,
+  batched `bswap` window loads, and atomic clause-rollback cursor commit,
+  `BsGetBinary2` for `unit` 1 or 8 including inline `<= 64`-byte `HDR_HEAP_BIN`
+  copy and `> 64`-byte `HDR_SUB_BIN` slices, and `BBsGetPos`/`BBsSetPos`/
+  `BBsSkipBits2`), closures (`BMakeFun3`, `BCallFun`
+  loading dynamic `fun_entry_id` from `JitTurnCtx`/`JitModView`),
+  position-independent compound `SPACE_LITERAL` loads via `ctx.root_lits_ptr`,
+  `Catch`/`Try` exception landing paths, intra-module `BCallOnly` tail loops,
+  and `DenseInt` `br_table` plus `SortedWord` / `BSelectTupleArity`
+  binary-search jump trees. Reductions are charged at calls and loop backedges,
+  never at `BReturn`.
+- **Tier-1 open-world `.text` AOT object compiler (`aot`).**
+  `compile_module_aot_object` (`#![forbid(unsafe_code)]`) validates immediate
+  atom coverage against a deterministic `FrozenAtomBase` and lowers a
+  `CodeModule` via `cranelift-object` into relocatable PIC `.o` bytes
+  (`AotCompiledObject` + `AotModuleMeta`) containing 16-byte-aligned exported
+  `entry_symbol` and colocated `CallConv::Tail` `func_fast_symbols` with zero
+  stackmaps, zero unexpected traps, and zero baked runtime `LiteralPool` or
+  `fun_entry_id` constants. `bind_static_aot_module` and
+  `JitEngine::register_static_aot` verify `beam_sha256` and publish linked
+  `.text` addresses via `StaticNativeArtifact` with zero `mmap` syscalls and
+  full open-world `code:load_binary/3` `ModuleEpoch` hot-reload invalidation.
 - **Zero-Stackmap Pre-Callout Sync (`helpers`).** Before invoking any
   `extern "C"` helper in `JitHelperTable` (`JIT_HELPERS`), generated code
   flushes pinned `ActorHot` fields so `collect_minor_all` inspects only safe
@@ -73,17 +93,20 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   `EXPORT_IC_RX_SYSV_TAG` for `SystemV` `entry_fn`), and helpers signal guard
   failure, intra-module jumps, or turn exit using `ERR_SENTINEL_TAG` (`0x7D`)
   values in `rax`.
-- **Audited W^X native loader (`safe_loader`, [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)).**
-  `SealedNativeArtifact::seal_wx` (under 250 lines in `safe_loader.rs`) rejects
-  empty buffers, artifacts exceeding `MAX_ARTIFACT_BYTES` (`4 MiB`), any
-  external relocations, any hardware traps, and any stackmaps, copies bytes into
-  anonymous `MmapMut`, transitions to `PROT_READ | PROT_EXEC` (`make_exec`)
-  before any call, and bounds-checks `entry_offset` on `enter_jit_module`.
-  Before calling `seal_wx`, `compiler.rs` filters out Cranelift's static x64
-  `idiv` trap metadata (`INTEGER_DIVISION_BY_ZERO` and `INTEGER_OVERFLOW`),
-  which are unreachable because inline `BDiv`/`BRem` guard `rhs != 0` and
-  operate on sign-extended `i61` operands; all other trap codes remain
-  fail-closed rejected.
+- **Audited W^X and linked-`.text` native loader (`safe_loader`, [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)).**
+  `SealedNativeArtifact::seal_wx` and `StaticNativeArtifact::from_linked_text`
+  (under 250 lines total in `safe_loader.rs`) enforce the native execution seam:
+  `seal_wx` rejects empty buffers, artifacts exceeding `MAX_ARTIFACT_BYTES`
+  (`4 MiB`), any external relocations, any hardware traps, and any stackmaps,
+  copies bytes into anonymous `MmapMut`, transitions to `PROT_READ | PROT_EXEC`
+  (`make_exec`) before any call, and bounds-checks `entry_offset` on
+  `enter_jit_module`; `StaticNativeArtifact` validates non-null, 4-byte-aligned
+  static `.text` function pointers for `enter_static_module`.
+  Before calling `seal_wx` (and in `aot`), the compiler filters out Cranelift's
+  static x64 `idiv` trap metadata (`INTEGER_DIVISION_BY_ZERO` and
+  `INTEGER_OVERFLOW`), which are unreachable because inline `BDiv`/`BRem` guard
+  `rhs != 0` and operate on sign-extended `i61` operands; all other trap codes
+  remain fail-closed rejected.
 - **Cross-module `ExportIC` native calls, per-function compilation, and OSR (`JitEngine`, `SharedJitEngine`).**
   Compiles and caches `SealedNativeArtifact` instances per `mod_id` for small
   modules up to `JIT_WHOLE_MODULE_LIMIT` (`512` instructions, preserving
@@ -129,25 +152,34 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
 
 ### Deferred (with engineering reason)
 
-- **Ahead-of-time (`--eject`) native object emission.** `JitCompiler` currently
-  targets in-memory `SealedNativeArtifact` execution; emitting linkable static
-  object archives awaits re-hosting `dreamvm-build` onto `dreamvm-core-code`.
+- **CLI static link integration (`dreamvm build` AOT linking).** `dreamvm-core-jit`
+  emits relocatable `.o` objects (`compile_module_aot_object`) and binds linked
+  `.text` symbols (`StaticNativeArtifact`, `bind_static_aot_module`); wiring CLI
+  package builds to emit and link `.o` archives belongs to `dreamvm-cli`.
 
 ## Runtime stance
 
-`#![deny(unsafe_code)]`. `compiler.rs` and `helpers.rs` carry
+`#![deny(unsafe_code)]`. `compiler.rs`, `helpers.rs`, and `aot.rs` carry
 `#![forbid(unsafe_code)]`; `unsafe` is confined exclusively to `safe_loader.rs`
-for `memmap2` RX sealing and the bounds-checked `extern "C"` function-pointer
-cast. Generated code runs synchronously on the scheduler thread; compiling
-happens on the engine's `dream-jit` thread.
+for `memmap2` RX sealing, static `.text` pointer validation, and the
+bounds-checked `extern "C"` function-pointer call seam. Generated code runs
+synchronously on the scheduler thread; runtime JIT compiling happens on the
+engine's `dream-jit` threads.
 
 ## Verification
 
 - `tests/safe_loader_wx_and_faults.rs`: verifies fail-closed rejection of
   empty, oversized, relocating, trapping, or stackmap-bearing code buffers and
   out-of-bounds entry offsets, plus W^X RX sealing.
+- `tests/aot_object_and_hot_reload.rs`: verifies `compile_module_aot_object`
+  `.o` symbol/section/alignment layout, zero undefined imports, linked `.text`
+  `StaticNativeArtifact` execution across shifted `LiteralPool`/`fun_entry_id`
+  offsets, cross-module `FastFunc` GC pointer restoration, and open-world hot
+  reload (`v1` `.text` AOT -> `v2` `.beam`) against `erl`.
 - `tests/i61_interval_boundary_proofs.rs`: verifies exact `SMALL_MIN..=SMALL_MAX`
   boundary arithmetic and `BigInt` promotion parity across JIT and interpreter.
-- `tests/jit_beam_differential_parity.rs`: runs real OTP 29 `.beam` fixtures
-  through both `JitEngine` and `dreamvm-core-exec`, asserting identical
-  results, exceptions, and `erl` parity.
+- `tests/jit_beam_differential_parity.rs` and
+  `tests/jit_wave3b_bsmatch_export_ic_tierup.rs`: run real OTP 29 `.beam`
+  fixtures (including fused multi-segment `BsMatch` aligned/unaligned packet
+  headers and rollback cursor restoration) through both `JitEngine` and
+  `dreamvm-core-exec`, asserting identical results, exceptions, and `erl` parity.

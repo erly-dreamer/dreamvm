@@ -280,6 +280,10 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub cached_refc_bin_id: u64,
     pub cached_refc_ptr: *const u8,
     pub cached_refc_len: usize,
+    /// Last verified `TAG_BOXED` root binary word (`HDR_HEAP_BIN` or `HDR_REFC_BIN`), or `u64::MAX`
+    /// when empty/invalidated by GC or slice movement; enables 1-compare `data_base` lookup in `BsMatch`.
+    pub cached_bin_word: u64,
+    pub cached_bin_ptr: *const u8,
     pub native_ext_calls: u64,
     /// Cached `RawWord::atom(local_node)` for zero-callout `erlang:node/0`, or `NON_VALUE_RAW` if unknown.
     pub local_node_atom: RawWord,
@@ -450,6 +454,8 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             cached_refc_bin_id: u64::MAX,
             cached_refc_ptr: core::ptr::null(),
             cached_refc_len: 0,
+            cached_bin_word: u64::MAX,
+            cached_bin_ptr: core::ptr::null(),
             native_ext_calls: 0,
             local_node_atom,
             cache_view_stamp,
@@ -567,7 +573,10 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             }
         }
 
-        // Refresh cached `RefcBin` slice pointer in case `bins` compacted during Minor GC!
+        // Invalidate `cached_bin_word` across GC / slow helpers (`Young`/`Old` may relocate)
+        // and refresh cached `RefcBin` slice pointer in case `bins` compacted during Minor GC!
+        self.cached_bin_word = u64::MAX;
+        self.cached_bin_ptr = core::ptr::null();
         if self.cached_refc_bin_id != u64::MAX {
             if let Some(slice) = self
                 .rust_env
@@ -1061,6 +1070,8 @@ pub extern "C" fn rt_call_ext(
                         let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
                         ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
                         ctx.cached_refc_bin_id = u64::MAX;
+                        ctx.cached_bin_word = u64::MAX;
+                        ctx.cached_bin_ptr = core::ptr::null();
                     }
                     if let Some(cold) = ctx.rust_env.exec.cold_suspended.as_mut()
                         && cold.save_calls > 0
@@ -1468,6 +1479,8 @@ pub extern "C" fn rt_call_bif_site(
                         let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
                         ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
                         ctx.cached_refc_bin_id = u64::MAX;
+                        ctx.cached_bin_word = u64::MAX;
+                        ctx.cached_bin_ptr = core::ptr::null();
                     }
                     return val.0;
                 }

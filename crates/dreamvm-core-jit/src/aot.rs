@@ -158,7 +158,11 @@ fn validate_frozen_atoms_coverage(
         }
     }
     for &insn in &code_mod.insns {
-        if insn.op_byte() == Opcode::LoadAtom as u8 {
+        let op = insn.op_byte();
+        if op == Opcode::LoadAtom as u8
+            || op == Opcode::MapGetAtomIc as u8
+            || op == Opcode::MapUpdateExactIc as u8
+        {
             check_id(insn.imm_u32())?;
         }
     }

@@ -36,12 +36,20 @@ decoder.
 - **Branded turn words and infallible adapters.** `BrandWord<'turn>` carries an
   invariant `'turn` brand so borrowed heap words cannot escape an active read
   scope. `unwrap_infallible` consumes `Result<T, !>` using Rust's never type.
-- **VM-global identity tables.** `AtomTable::with_bootstrap()` seeds a compact
-  48-entry `BOOTSTRAP_ATOMS` table containing the VM's internal static atoms
-  (`ATOM_OK`, `ATOM_ERROR`, exception reasons, port and trace atoms) with O(1)
-  slice and hash lookup. `AtomLimit` enforces the configured `+t` atom limit
-  with exact capacity (`AtomLimit::capacity() == requested`). `try_intern`
-  interns atoms named by BEAM code or external input and fails with
+- **VM-global identity tables and pre-indexed frozen atom base (`AtomTable`, `FrozenAtomBase`).**
+  `AtomTable::with_bootstrap()` seeds a compact 48-entry `BOOTSTRAP_ATOMS` table
+  (`1..=48`) containing the VM's internal static atoms (`ATOM_OK`, `ATOM_ERROR`,
+  exception reasons, port and trace atoms) with O(1) slice and hash lookup.
+  `FrozenAtomBase` (`frozen_atoms`) provides a deterministic, zero-copy-friendly
+  binary format (`DRMFAT01`) and open-addressed `(hash32, id)` O(1) static index
+  keeping `1..=48` identical to `BOOTSTRAP_ATOMS` followed by deduplicated UTF-8
+  atom names in strict lexical order (`49..=N_frozen`), plus `scan_beam_iff_atoms`
+  for extracting `.beam` `AtU8`/`Atom` chunks offline. `AtomTable::with_frozen_base`
+  and `AtomTable::with_frozen_base_and_limit` share an `Arc<FrozenAtomBase>` in O(1)
+  with zero startup `HashMap` insertions and intern dynamic runtime atoms strictly
+  above `N_frozen` in admission order. `AtomLimit` enforces the configured `+t`
+  atom limit with exact capacity (`AtomLimit::capacity() == requested`).
+  `try_intern` interns atoms named by BEAM code or external input and fails with
   `AtomTableFull` at capacity; `intern` creates VM-defined names without the
   check. Looking up an existing atom costs the same on both paths.
 - **Local reference ids (`local_ref`).** `alloc_ref_id` is the only source of
@@ -111,6 +119,10 @@ decoder.
   `unwrap_infallible`, `AtomTable`, and `NodeIdentityTable`.
 - `tests/atom_table_limit.rs` verifies exact `AtomLimit` capacity and
   `AtomTableFull` enforcement at capacity.
+- `tests/frozen_atom_base.rs` verifies `FrozenAtomBase` bootstrap-ID invariance,
+  deterministic lexical ordering, `DRMFAT01` zero-copy binary round-trips,
+  `.beam` `AtU8`/`Atom` scanning, and `AtomTable::with_frozen_base` dynamic
+  interning above `N_frozen`.
 - Integration tests in `tests/erly_symbols_bridge_otp29.rs` verify lossless
   round-trips for bootstrap and 255-codepoint Unicode atoms, `NodeName` +
   `creation`, local and remote `Pid` and `Port`, 96-bit and 5-word `Ref`, and

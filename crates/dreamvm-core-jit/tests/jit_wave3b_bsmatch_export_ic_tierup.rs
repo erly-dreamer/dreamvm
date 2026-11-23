@@ -782,3 +782,200 @@ hot_loop(N, Acc) ->
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn cranelift_jit_fused_bsmatch_ipv4_unaligned_and_rollback_otp29_parity() {
+    let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = std::env::temp_dir().join(format!("dreamvm_n4_fused_bs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let n4_erl = r#"-module(n4_fused_bs).
+-export([
+    run_ipv4_matrix/0,
+    run_unaligned_offsets/0,
+    run_rollback_cursor_restore/0,
+    run_stream_gc_and_clause_tail_fault/0
+]).
+
+make_ipv4_pkt(PayLen, Seq) ->
+    TotalLen = 20 + PayLen,
+    Payload = binary:copy(<<((Seq + 3) band 16#FF):8>>, PayLen),
+    <<4:4, 5:4, 16#10:8, TotalLen:16/big, (1000 + Seq):16/big,
+      16#4000:16/big, 64:8, 6:8, 16#ABCD:16/big,
+      16#7F000001:32/big, 16#0A000002:32/big, Payload/binary>>.
+
+parse_ipv4(<<Vsn:4, Ihl:4, Tos:8, TotalLen:16, Id:16, FlagsFrag:16,
+             Ttl:8, Proto:8, Csum:16, Src:32, Dst:32, Payload/binary>>) ->
+    RefSz = binary:referenced_byte_size(Payload),
+    PaySz = erlang:byte_size(Payload),
+    %% Verify OTP on-heap (`<= 64B`) vs sub-binary (`> 64B`) contract too:
+    KindScore = case PaySz =< 64 of
+        true ->
+            case RefSz =:= PaySz of
+                true -> 11;
+                false -> -999999
+            end;
+        false ->
+            case RefSz >= PaySz of
+                true -> 29;
+                false -> -888888
+            end
+    end,
+    ((Vsn * 100 + Ihl * 10 + Tos + TotalLen + Id + FlagsFrag + Ttl + Proto + Csum)
+        + (Src band 16#FFFF) + (Dst band 16#FFFF) + PaySz * 7 + KindScore) band 16#3FFFFFFF;
+parse_ipv4(_) ->
+    -1.
+
+run_ipv4_matrix() ->
+    %% 1. HeapBin (`0B` = 20B total, `20B` = 40B total)
+    H0 = parse_ipv4(make_ipv4_pkt(0, 1)),
+    H20 = parse_ipv4(make_ipv4_pkt(20, 2)),
+    %% 2. RefcBin (`200B` payload = 220B total, plus `30B` payload inside a sliced RefcBin SubBin!)
+    R200 = parse_ipv4(make_ipv4_pkt(200, 3)),
+    BigStream = <<(make_ipv4_pkt(30, 4))/binary, (binary:copy(<<77:8>>, 180))/binary>>,
+    <<Sub50:50/binary, _/binary>> = BigStream,
+    S30 = parse_ipv4(Sub50),
+    %% 3. Truncated (< 20B) failure path
+    Trunc = parse_ipv4(<<4:4, 5:4, 0:8, 20:16, 1:16>>),
+    H0 + H20 * 3 + R200 * 5 + S30 * 7 + Trunc.
+
+%% Exercises every unaligned bit offset `0..=7`, cross-64-bit-window straddling fields,
+%% signed big/little integers, `Skip`, `EqBits`, and `MatchString`, plus `r >= 2` trailing-byte edges!
+run_unaligned_offsets() ->
+    fold_offsets([0, 1, 2, 3, 4, 5, 6, 7], 0).
+
+fold_offsets([], Acc) ->
+    Acc;
+fold_offsets([Off | Rest], Acc) ->
+    Next = (Acc * 31 + check_unaligned_at(Off)) band 16#3FFFFFFF,
+    fold_offsets(Rest, Next).
+
+check_unaligned_at(Off) ->
+    BitStream = <<
+        0:Off,
+        4:4, 5:4,
+        (-377):13/signed-big,
+        2#101:3,
+        16#123456789ABC:48/big,
+        (-1234):16/signed-little,
+        "HDR",
+        99:7,
+        (Off + 11):5
+    >>,
+    <<_:Off, Rest/bits>> = BitStream,
+    decode_unaligned(Rest) + decode_short_tail_edge(<<0:Off, 2#1101011:7, 0:(8 - ((Off + 7) rem 8))>> , Off).
+
+decode_unaligned(<<4:4, Ihl:4, SBig:13/signed-big, _:3, Wide48:48/big,
+                   SLit:16/signed-little, "HDR", Tail7:7, Last5:5>>) ->
+    (Ihl + SBig + (Wide48 band 16#FFFFF) + SLit + Tail7 * 13 + Last5) band 16#1FFFFFFF;
+decode_unaligned(_) ->
+    -777.
+
+decode_short_tail_edge(Bin, Off) ->
+    <<_:Off, Sub/bits>> = Bin,
+    case Sub of
+        <<V:7, _/bits>> -> V;
+        _ -> -555
+    end.
+
+%% Exercises failure-branch cursor restoration (`bs_get_position`/`bs_set_position` + multi-clause
+%% fallback after partial field reads + late `EqBits`/`MatchString` mismatch)!
+run_rollback_cursor_restore() ->
+    Stream = <<
+        1:8, 10:16, "BAD!", 500:16,
+        2:8, 25:16, "GOOD", 9:8,
+        1:8, 30:16, "OKAY",
+        3:8, 7:8
+    >>,
+    rollback_loop(Stream, 0).
+
+rollback_loop(<<>>, Acc) ->
+    Acc;
+rollback_loop(<<1:8, A:16/big, "GOOD", B:8, Rest/binary>>, Acc) ->
+    rollback_loop(Rest, Acc * 17 + A + B + 100);
+rollback_loop(<<1:8, A:16/big, "OKAY", Rest/binary>>, Acc) ->
+    rollback_loop(Rest, Acc * 17 + A + 200);
+rollback_loop(<<1:8, A:16/big, _Tag:32/big, Fallback:16/big, Rest/binary>>, Acc) ->
+    rollback_loop(Rest, Acc * 17 + A + Fallback + 300);
+rollback_loop(<<2:8, X:16/big, "GOOD", Y:8, Rest/binary>>, Acc) ->
+    rollback_loop(Rest, Acc * 17 + X + Y + 400);
+rollback_loop(<<3:8, Z:8, Rest/binary>>, Acc) ->
+    rollback_loop(Rest, Acc * 17 + Z + 500).
+
+stream_ipv4(<<4:4, Ihl:4, Tos:8, TotalLen:16, Id:16, FlagsFrag:16,
+              Ttl:8, Proto:8, Csum:16, Src:32, Dst:32,
+              _Pay:20/binary, Rest/binary>>, Acc) ->
+    GcSum = churn_young(24, 0),
+    V = (Ihl + Tos + TotalLen + Id + FlagsFrag + Ttl + Proto + Csum
+         + (Src band 16#FFFF) + (Dst band 16#FFFF) + GcSum) band 16#3FFFFFFF,
+    stream_ipv4(Rest, (Acc + V) band 16#3FFFFFFF);
+stream_ipv4(<<>>, Acc) ->
+    Acc.
+
+churn_young(0, Acc) -> Acc;
+churn_young(N, Acc) ->
+    T = {N, Acc, N + 1, N + 2},
+    churn_young(N - 1, Acc + element(1, T)).
+
+run_stream_gc_and_clause_tail_fault() ->
+    %% Young `HDR_HEAP_BIN` (60B = 1.5 frames -> 1 full 40B frame + 1B `<<69>>` truncated tail)
+    %% exercises in-place `X0 -> X2` `HDR_MATCH_CTX` reuse, `cached_bin_word` invalidation across
+    %% minor GC, AND clause-rollback `bs_get_tail` reconstructing `<<69>>` for `function_clause`!
+    Full2 = <<(make_ipv4_pkt(20, 1))/binary, (make_ipv4_pkt(20, 2))/binary>>,
+    OkScore = stream_ipv4(Full2, 0),
+    TruncStream = <<(make_ipv4_pkt(20, 3))/binary, 4:4, 5:4>>,
+    TruncScore = try stream_ipv4(TruncStream, 10) of
+        _ -> -111
+    catch
+        error:function_clause:Stk1 ->
+            case Stk1 of
+                [{n4_fused_bs, stream_ipv4, [<<69>>, _], _} | _] -> 701;
+                _ -> -222
+            end
+    end,
+    NonBinScore = try stream_ipv4(not_a_bin, 77) of
+        _ -> -333
+    catch
+        error:function_clause:Stk2 ->
+            case Stk2 of
+                [{n4_fused_bs, stream_ipv4, [not_a_bin, 77], _} | _] -> 903;
+                _ -> -444
+            end
+    end,
+    OkScore + TruncScore + NonBinScore.
+"#;
+
+    let beam_bytes = compile_erl_to_beam(&scratch, "n4_fused_bs", n4_erl);
+    let atoms = AtomTable::with_bootstrap();
+    let mut server = CodeServer::new();
+    let mod_id = register_beam(&mut server, &atoms, &beam_bytes);
+
+    let mut jit = JitEngine::new(false).expect("host Cranelift JIT");
+    let _ = jit
+        .get_or_compile(&server, mod_id)
+        .expect("compile n4_fused_bs");
+
+    for fun in [
+        "run_ipv4_matrix",
+        "run_unaligned_offsets",
+        "run_rollback_cursor_restore",
+        "run_stream_gc_and_clause_tail_fault",
+    ] {
+        let expr = format!("n4_fused_bs:{fun}()");
+        let otp_val: i64 = eval_otp29_oracle(&[&scratch], &expr).parse().unwrap();
+        let interp_val = unwrap_small_ok(
+            execute_beam_mfa(&server, &atoms, "n4_fused_bs", fun, &[], 32, 256).unwrap(),
+            &format!("interp {fun}"),
+        );
+        let jit_val = unwrap_small_ok(
+            jit.execute_beam_mfa(&server, &atoms, "n4_fused_bs", fun, &[], 32, 256)
+                .unwrap()
+                .unwrap(),
+            &format!("jit {fun}"),
+        );
+        assert_eq!(interp_val, otp_val, "interp parity on {fun}");
+        assert_eq!(jit_val, otp_val, "jit fused BsMatch parity on {fun}");
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
