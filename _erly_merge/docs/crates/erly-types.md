@@ -157,9 +157,14 @@ impl TypeCtx {
     pub fn fork(&self) -> Self;
     pub fn fork_with_widening(&self, widening: WideningParams) -> Self;
 
-    // ctx-level algebra conveniences (n-ary; delegate to `ops`)
+    // ctx-level algebra conveniences (n-ary and slice/pair; delegate to `ops`)
     pub fn union(&self, types: Vec<Type>) -> Type;
+    pub fn union2(&self, types: &[Type]) -> Type;
+    pub fn union_slice(&self, types: &[Type]) -> Type;
+    pub fn union_pair(&self, a: Type, b: Type) -> Type;
     pub fn intersection(&self, types: Vec<Type>) -> Type;
+    pub fn intersection_slice(&self, types: &[Type]) -> Type;
+    pub fn intersection_pair(&self, a: Type, b: Type) -> Type;
     pub fn negation(&self, ty: Type) -> Type;
 
     // round-trip to the surface `TypeKind` view

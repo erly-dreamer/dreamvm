@@ -385,73 +385,151 @@ pub fn atom_hash(name: &[u8]) -> u32 {
 
 const BLOCK_HASH_BYTES_PER_ITER: usize = 12;
 
-fn block_hash(block: &[u8], initval: u32) -> u32 {
-    let mut a = HCONST;
-    let mut b = HCONST;
-    let mut c = initval;
-    let remainder = block.len() % BLOCK_HASH_BYTES_PER_ITER;
-    let loop_end = block.len() - remainder;
-    let mut index = 0;
+/// Incremental lookup2 block hasher matching OTP's `block_hash` and
+/// `erts_iov_block_hash` (`erts/emulator/beam/erl_term_hashing.c`).
+///
+/// Full 12-byte blocks are loaded directly as three little-endian `u32` words
+/// without per-byte staging; only sub-12-byte chunk remainders touch the
+/// internal stack buffer. Used both internally for binary/list portable
+/// hashing and externally by `LOCAL_EXT` (`tag 121`) wire frames.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectedBlockHash {
+    total_len: usize,
+    seen: usize,
+    a: u32,
+    b: u32,
+    c: u32,
+    buffer: [u8; BLOCK_HASH_BYTES_PER_ITER],
+    buffered: usize,
+}
 
-    while index < loop_end {
-        a = a.wrapping_add(
-            u32::from(block[index])
-                + (u32::from(block[index + 1]) << 8)
-                + (u32::from(block[index + 2]) << 16)
-                + (u32::from(block[index + 3]) << 24),
-        );
-        b = b.wrapping_add(
-            u32::from(block[index + 4])
-                + (u32::from(block[index + 5]) << 8)
-                + (u32::from(block[index + 6]) << 16)
-                + (u32::from(block[index + 7]) << 24),
-        );
-        c = c.wrapping_add(
-            u32::from(block[index + 8])
-                + (u32::from(block[index + 9]) << 8)
-                + (u32::from(block[index + 10]) << 16)
-                + (u32::from(block[index + 11]) << 24),
-        );
-        (a, b, c) = mix(a, b, c);
-        index += BLOCK_HASH_BYTES_PER_ITER;
+#[inline]
+fn mix_block_12(a: &mut u32, b: &mut u32, c: &mut u32, chunk: &[u8; BLOCK_HASH_BYTES_PER_ITER]) {
+    *a = a.wrapping_add(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    *b = b.wrapping_add(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+    *c = c.wrapping_add(u32::from_le_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11],
+    ]));
+    (*a, *b, *c) = mix(*a, *b, *c);
+}
+
+impl SelectedBlockHash {
+    /// Create a block hasher seeded with `seed` expecting `total_len` bytes.
+    #[must_use]
+    #[inline]
+    pub const fn new(seed: u32, total_len: usize) -> Self {
+        Self {
+            total_len,
+            seen: 0,
+            a: HCONST,
+            b: HCONST,
+            c: seed,
+            buffer: [0; BLOCK_HASH_BYTES_PER_ITER],
+            buffered: 0,
+        }
     }
 
-    let tail = &block[loop_end..];
-    c = c.wrapping_add(block.len() as u32);
-    if tail.len() >= 11 {
-        c = c.wrapping_add(u32::from(tail[10]) << 24);
+    /// Feed a contiguous slice of bytes into the lookup2 state.
+    #[inline]
+    pub fn push(&mut self, mut bytes: &[u8]) {
+        self.seen = self.seen.saturating_add(bytes.len());
+        if self.buffered > 0 {
+            let need = BLOCK_HASH_BYTES_PER_ITER - self.buffered;
+            if bytes.len() < need {
+                self.buffer[self.buffered..self.buffered + bytes.len()].copy_from_slice(bytes);
+                self.buffered += bytes.len();
+                return;
+            }
+            let (head, rest) = bytes.split_at(need);
+            self.buffer[self.buffered..BLOCK_HASH_BYTES_PER_ITER].copy_from_slice(head);
+            mix_block_12(&mut self.a, &mut self.b, &mut self.c, &self.buffer);
+            self.buffered = 0;
+            bytes = rest;
+        }
+
+        let (chunks, rem) = bytes.as_chunks::<BLOCK_HASH_BYTES_PER_ITER>();
+        for chunk in chunks {
+            mix_block_12(&mut self.a, &mut self.b, &mut self.c, chunk);
+        }
+        if !rem.is_empty() {
+            self.buffer[..rem.len()].copy_from_slice(rem);
+            self.buffered = rem.len();
+        }
     }
-    if tail.len() >= 10 {
-        c = c.wrapping_add(u32::from(tail[9]) << 16);
+
+    /// Finalize an unsplit byte stream, returning `None` if the number of
+    /// pushed bytes differs from `total_len`.
+    #[must_use]
+    #[inline]
+    pub fn finish(self) -> Option<u32> {
+        self.finish_with_last_iov_segment_len(None)
     }
-    if tail.len() >= 9 {
-        c = c.wrapping_add(u32::from(tail[8]) << 8);
+
+    /// Finalize with OTP's `erts_iov_block_hash` multi-iovec tail rule.
+    ///
+    /// In `erl_term_hashing.c::erts_iov_block_hash`, a final partial 12-byte
+    /// block assembled across multiple iovec fragments passes only the last
+    /// copied fragment's length to `block_hash_final_bytes`, while `total_len`
+    /// still folds every byte into `c`. Passing `None` uses the ordinary flat
+    /// remainder length. Returns `None` if pushed bytes differ from `total_len`.
+    #[must_use]
+    #[inline]
+    pub fn finish_with_last_iov_segment_len(
+        mut self,
+        last_iov_segment_len: Option<usize>,
+    ) -> Option<u32> {
+        if self.seen != self.total_len {
+            return None;
+        }
+        self.c = self.c.wrapping_add(self.total_len as u32);
+        let tail_len = last_iov_segment_len.map_or(self.buffered, |seg| seg.min(self.buffered));
+        let tail = &self.buffer[..tail_len];
+        if tail.len() >= 11 {
+            self.c = self.c.wrapping_add(u32::from(tail[10]) << 24);
+        }
+        if tail.len() >= 10 {
+            self.c = self.c.wrapping_add(u32::from(tail[9]) << 16);
+        }
+        if tail.len() >= 9 {
+            self.c = self.c.wrapping_add(u32::from(tail[8]) << 8);
+        }
+        if tail.len() >= 8 {
+            self.b = self.b.wrapping_add(u32::from(tail[7]) << 24);
+        }
+        if tail.len() >= 7 {
+            self.b = self.b.wrapping_add(u32::from(tail[6]) << 16);
+        }
+        if tail.len() >= 6 {
+            self.b = self.b.wrapping_add(u32::from(tail[5]) << 8);
+        }
+        if tail.len() >= 5 {
+            self.b = self.b.wrapping_add(u32::from(tail[4]));
+        }
+        if tail.len() >= 4 {
+            self.a = self.a.wrapping_add(u32::from(tail[3]) << 24);
+        }
+        if tail.len() >= 3 {
+            self.a = self.a.wrapping_add(u32::from(tail[2]) << 16);
+        }
+        if tail.len() >= 2 {
+            self.a = self.a.wrapping_add(u32::from(tail[1]) << 8);
+        }
+        if let Some(&first) = tail.first() {
+            self.a = self.a.wrapping_add(u32::from(first));
+        }
+        Some(mix(self.a, self.b, self.c).2)
     }
-    if tail.len() >= 8 {
-        b = b.wrapping_add(u32::from(tail[7]) << 24);
-    }
-    if tail.len() >= 7 {
-        b = b.wrapping_add(u32::from(tail[6]) << 16);
-    }
-    if tail.len() >= 6 {
-        b = b.wrapping_add(u32::from(tail[5]) << 8);
-    }
-    if tail.len() >= 5 {
-        b = b.wrapping_add(u32::from(tail[4]));
-    }
-    if tail.len() >= 4 {
-        a = a.wrapping_add(u32::from(tail[3]) << 24);
-    }
-    if tail.len() >= 3 {
-        a = a.wrapping_add(u32::from(tail[2]) << 16);
-    }
-    if tail.len() >= 2 {
-        a = a.wrapping_add(u32::from(tail[1]) << 8);
-    }
-    if !tail.is_empty() {
-        a = a.wrapping_add(u32::from(tail[0]));
-    }
-    mix(a, b, c).2
+}
+
+/// Compute OTP's lookup2 `block_hash` over a contiguous byte slice.
+#[must_use]
+#[inline]
+pub fn block_hash(block: &[u8], initval: u32) -> u32 {
+    let mut hasher = SelectedBlockHash::new(initval, block.len());
+    hasher.push(block);
+    hasher
+        .finish()
+        .expect("single-slice push matches declared total_len")
 }
 
 fn is_otp_small(value: i64) -> bool {
@@ -1382,6 +1460,45 @@ mod tests {
             make_hash2(&source),
             Err(HashError::InvalidSource {
                 detail: "map pair count differs from map size",
+            })
+        );
+    }
+
+    #[test]
+    fn selected_block_hash_matches_one_shot_across_chunk_boundaries() {
+        let payload: Vec<u8> = (0..73u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+        for len in 0..=payload.len() {
+            let slice = &payload[..len];
+            let expected = block_hash(slice, 0x1234_5678);
+            for step in [1usize, 2, 3, 5, 7, 11, 12, 13, 24, 31] {
+                let mut stream = SelectedBlockHash::new(0x1234_5678, len);
+                for chunk in slice.chunks(step) {
+                    stream.push(chunk);
+                }
+                assert_eq!(stream.finish(), Some(expected), "len={len} step={step}");
+            }
+        }
+
+        // Length mismatch returns None rather than fabricating a digest.
+        let mut short = SelectedBlockHash::new(0, 10);
+        short.push(b"abc");
+        assert_eq!(short.finish(), None);
+
+        // Multi-iovec final tail reproduces OTP's `erts_iov_block_hash` rule.
+        let mut split_tail = SelectedBlockHash::new(99, 5);
+        split_tail.push(b"abc");
+        split_tail.push(b"de");
+        let mut manual = SelectedBlockHash::new(99, 5);
+        manual.push(b"ab\0\0\0");
+        assert_eq!(
+            split_tail.finish_with_last_iov_segment_len(Some(2)),
+            Some({
+                let mut a = HCONST.wrapping_add(u32::from(b'a') | (u32::from(b'b') << 8));
+                let mut b = HCONST;
+                let mut c = 99u32.wrapping_add(5);
+                (a, b, c) = mix(a, b, c);
+                let _ = (a, b);
+                c
             })
         );
     }

@@ -252,22 +252,33 @@ mod tests {
 
     #[test]
     fn from_atom_retains_backing_storage() {
-        let atom = Atom::known("peer@host");
-        let original = atom.as_str().as_ptr();
+        // Shared (> 22 bytes) and Static atoms keep their exact backing slice
+        // pointer across move; Inline atoms (<= 22 bytes) avoid heap allocation.
+        let shared = Atom::known("peer_with_long_hostname@cluster.example.internal");
+        let shared_ptr = shared.as_str().as_ptr();
+        let node = NodeName::from_atom(shared).expect("valid node atom");
+        assert_eq!(node.as_atom().as_str().as_ptr(), shared_ptr);
 
-        let node = NodeName::from_atom(atom).expect("valid node atom");
+        let static_atom = Atom::from_static("peer@host");
+        let static_ptr = static_atom.as_str().as_ptr();
+        let static_node = NodeName::from_atom(static_atom).expect("valid static node atom");
+        assert_eq!(static_node.as_atom().as_str().as_ptr(), static_ptr);
 
-        assert_eq!(node.as_atom().as_str().as_ptr(), original);
+        let inline_node = NodeName::from_atom(Atom::known("peer@host")).expect("valid inline atom");
+        assert_eq!(inline_node.as_str(), "peer@host");
     }
 
     #[test]
     fn into_atom_retains_backing_storage() {
-        let node = nn("peer@host");
+        let node = nn("peer_with_long_hostname@cluster.example.internal");
         let original = node.as_atom().as_str().as_ptr();
 
         let atom: Atom = node.into();
 
-        assert_eq!(atom.as_str(), "peer@host");
+        assert_eq!(
+            atom.as_str(),
+            "peer_with_long_hostname@cluster.example.internal"
+        );
         assert_eq!(atom.as_str().as_ptr(), original);
     }
 }

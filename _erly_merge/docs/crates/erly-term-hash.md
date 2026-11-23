@@ -67,6 +67,10 @@ time.
 - `HashError` reports an unsupported additive term, missing native-record
   ordering information, or a broken adapter invariant. It never substitutes
   a plausible-looking hash.
+- `SelectedBlockHash` and `block_hash` expose OTP's 12-byte lookup2 byte-block
+  hash (`erl_term_hashing.c::block_hash` and `erts_iov_block_hash`) directly for
+  callers such as `LOCAL_EXT` (`tag 121`) wire codecs, loading full 12-byte
+  blocks as three little-endian `u32` words without per-byte staging.
 
 ### Algorithms
 

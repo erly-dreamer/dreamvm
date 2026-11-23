@@ -143,7 +143,7 @@ impl fmt::Display for Pid {
 // ---------------------------------------------------------------------------
 
 /// Errors returned when parsing a [`Pid`] from its display string.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PidParseError {
     /// The input does not match the `<node.id.serial>` shape.
     Format,

@@ -256,7 +256,7 @@ impl fmt::Display for Ref {
 // ---------------------------------------------------------------------------
 
 /// Errors returned when parsing a [`Ref`] from its display string.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefParseError {
     /// The input does not match the `#Ref<node.id0[.id1...]>` shape.
     Format,

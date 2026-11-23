@@ -89,7 +89,7 @@ impl fmt::Display for Port {
 // ---------------------------------------------------------------------------
 
 /// Errors returned when parsing a [`Port`] from its display string.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortParseError {
     /// The input does not match the `#Port<node.id>` shape.
     Format,

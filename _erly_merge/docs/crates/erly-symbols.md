@@ -17,9 +17,13 @@ with `std`-only dependencies.
 
 Identity types and their construction / conversion helpers:
 
-- **`Atom`** -- an Erlang atom backed by `Arc<str>`: cheap to
-  clone (one atomic increment), content-based equality and
-  hashing. Three fallible construction paths, all returning
+- **`Atom`** -- a 24-byte Erlang atom (on 64-bit targets) with inline
+  small-string storage (`<= 22` UTF-8 bytes), zero-copy `'static`
+  literal storage (`Atom::from_static`), and shared `Arc<str>` storage
+  for longer dynamic names (`23..=255` characters). Content-based
+  equality, ordering, and hashing across all three representations;
+  implements `Deref<Target = str>`, `AsRef<str>`, `AsRef<[u8]>`, and
+  `Borrow<str>`. Fallible construction paths, all returning
   `Result<Atom, AtomError>`:
   - `Atom::from_utf8(&[u8])` validates bytes claimed as UTF-8
     (`ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`, tags 118 / 119).
@@ -29,11 +33,15 @@ Identity types and their construction / conversion helpers:
     them losslessly into UTF-8 at construction. Cannot fail on
     encoding (every byte in `0..=255` is a valid latin-1
     codepoint), but can fail on length cap.
-  - `impl FromStr for Atom { type Err = AtomError; }` covers the
-    native Rust call site `"foo".parse::<Atom>()`.
-  - All three enforce a length cap of 255 *characters* per OTP
-    (not bytes; UTF-8 makes those non-equal). Construction
+  - `impl FromStr for Atom`, `TryFrom<&str>`, and `TryFrom<String>`
+    cover Rust string call sites (`"foo".parse::<Atom>()`,
+    `Atom::try_from(s)`).
+  - All fallible constructors enforce a length cap of 255 *characters*
+    per OTP (not bytes; UTF-8 makes those non-equal). Construction
     returns `AtomError::TooLong` past the cap.
+  - `Atom::from_static(&'static str) -> Atom` is a `const fn`
+    allocation-free constructor for compile-time literals; panics at
+    compile time (or runtime) if the literal exceeds 255 characters.
   - `Atom::known(&str) -> Atom` is the infallible convenience for
     statically-known atom literals (`"ok"`, `"reply"`, `"badrpc"`
     and similar short keyword atoms). Panics past the cap; the
@@ -155,10 +163,13 @@ Identity types and their construction / conversion helpers:
   `CprofMfa`, and the arity-only half of `erly-trace-events::Mfa`.
 
 Public surface beyond the types: `Atom::as_str`, `Atom::as_bytes`,
-the typed `AtomError`, `NodeNameError`, and `ConstructionError`
-(shared by `Pid`, `Port`, `Ref`), the four module conversion
-helpers (`elixir_module_to_erlang_atom`, `erlang_atom_to_elixir_module`,
-`gleam_module_to_erlang_atom`, `erlang_atom_to_gleam_module`),
+the typed `AtomError`, `NodeNameError`, `ConstructionError`
+(shared by `Pid`, `Port`, `Ref`), and display-parse errors
+`PidParseError`, `PortParseError`, `RefParseError`, and
+`MfaParseError` (all deriving `Debug + Clone + PartialEq + Eq`), the
+four module conversion helpers (`elixir_module_to_erlang_atom`,
+`erlang_atom_to_elixir_module`, `gleam_module_to_erlang_atom`,
+`erlang_atom_to_gleam_module`),
 `ModuleRef::write_erlang_atom_form<W: fmt::Write>(&self, out: &mut W)
 -> fmt::Result` (the streaming counterpart to `ModuleRef::to_atom`,
 writing the BEAM atom in Erlang source form without allocating and
@@ -539,10 +550,10 @@ implemented or classified as out-of-domain above.
     `Pid`, `Port`, `Ref`, `MonitorTarget`, `Mfa` serde feature
     round-trips, plus a pinned-shape assertion on `Ref`'s emitted
     JSON (requires `features = ["serde"]`).
-- **Inline tests in source files** (90 tests total):
+- **Inline tests in source files** (91 tests total):
   `src/atom_quoting.rs` (33), `src/function_ref.rs` (13),
   `src/mfa.rs` (18), `src/type_ref.rs` (10), `src/node_name.rs` (4),
-  `src/atom.rs` (2), `src/pid.rs` (5), `src/port.rs` (5).
+  `src/atom.rs` (3), `src/pid.rs` (5), `src/port.rs` (5).
 - **Fuzz targets.** Not in v0.1. Atom construction is finite
   (length-capped, single decode rule); ModuleRef conversions are
   pure string manipulation. Revisit if a real caller surfaces

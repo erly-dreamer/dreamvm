@@ -26,8 +26,10 @@
 //! - **Atoms** are named constants. `ok`, `error`, `true`, `undefined`
 //!   are atoms. There is a fixed vocabulary per OTP version but the
 //!   set is open; atoms are garbage-collected on the BEAM. Here an
-//!   [`Atom`] is backed by `Arc<str>`, so cloning is cheap and
-//!   content-equal atoms compare equal.
+//!   [`Atom`] is 24 bytes on 64-bit targets: names up to 22 UTF-8 bytes
+//!   live inline without heap allocation, static literals borrow directly
+//!   via [`Atom::from_static`], and longer dynamic names share an
+//!   `Arc<str>`. Content-equal atoms always compare and hash equal.
 //! - **Pids** identify processes. A [`crate::Pid`] carries a node name,
 //!   a numeric id, a serial, and a creation counter.
 //! - **Ports** identify external resources (file handles, sockets). A

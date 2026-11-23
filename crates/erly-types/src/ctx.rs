@@ -736,6 +736,44 @@ impl TypeCtx {
         balanced_reduce(&mut widened, none, |a, b| crate::ops::sup(self, a, b))
     }
 
+    /// Slice-accepting multi-type union helper (allocation-free for up to 8
+    /// elements when within convergence limits).
+    ///
+    /// Preserves the exact semantics of [`union`](Self::union), including
+    /// [`WideningParams`] pre-reduction, without requiring callers to allocate
+    /// a temporary `Vec<Type>`.
+    pub fn union2(&self, types: &[Type]) -> Type {
+        match types {
+            [] => self.none(),
+            [only] => *only,
+            [a, b] => self.union_pair(*a, *b),
+            many if many.len() <= 8 => {
+                let params = self.widening();
+                let within_atom_cap =
+                    params.set_size_limit == 0 || many.len() as u32 <= params.set_size_limit;
+                let within_tuple_cap =
+                    params.tuple_arity_widen == 0 || many.len() as u32 <= params.tuple_arity_widen;
+                if within_atom_cap && within_tuple_cap {
+                    let none = self.none();
+                    let mut buf = [none; 8];
+                    buf[..many.len()].copy_from_slice(many);
+                    balanced_reduce(&mut buf[..many.len()], none, |a, b| {
+                        crate::ops::sup(self, a, b)
+                    })
+                } else {
+                    self.union(many.to_vec())
+                }
+            }
+            many => self.union(many.to_vec()),
+        }
+    }
+
+    /// Alias for [`union2`](Self::union2) accepting a borrowed slice of types.
+    #[inline]
+    pub fn union_slice(&self, types: &[Type]) -> Type {
+        self.union2(types)
+    }
+
     /// Intersection of types. Intersection of zero types (the identity
     /// element for intersection) is `any()`. (Not to be confused with the
     /// set-theoretic "empty intersection" which would be `none()`.)
@@ -744,11 +782,33 @@ impl TypeCtx {
         balanced_reduce(&mut types, any, |a, b| crate::ops::inf(self, a, b))
     }
 
-    pub(crate) fn union_pair(&self, a: Type, b: Type) -> Type {
+    /// Slice-accepting multi-type intersection helper (allocation-free for up
+    /// to 8 elements).
+    pub fn intersection_slice(&self, types: &[Type]) -> Type {
+        match types {
+            [] => self.any(),
+            [only] => *only,
+            [a, b] => self.intersection_pair(*a, *b),
+            many if many.len() <= 8 => {
+                let any = self.any();
+                let mut buf = [any; 8];
+                buf[..many.len()].copy_from_slice(many);
+                balanced_reduce(&mut buf[..many.len()], any, |a, b| {
+                    crate::ops::inf(self, a, b)
+                })
+            }
+            many => self.intersection(many.to_vec()),
+        }
+    }
+
+    /// Binary union of two types without allocating a `Vec`, preserving
+    /// [`WideningParams`] convergence behaviour.
+    pub fn union_pair(&self, a: Type, b: Type) -> Type {
         crate::widening::widen_union_pair(self, a, b).unwrap_or_else(|| crate::ops::sup(self, a, b))
     }
 
-    fn intersection_pair(&self, a: Type, b: Type) -> Type {
+    /// Binary intersection of two types without allocating a `Vec`.
+    pub fn intersection_pair(&self, a: Type, b: Type) -> Type {
         crate::ops::inf(self, a, b)
     }
 
@@ -788,15 +848,16 @@ impl TypeCtx {
 /// returns that element unchanged. Reduction rounds are O(log N)
 /// instead of O(N) for a left-fold over N values, keeping the
 /// intermediate BDD shape balanced.
-fn balanced_reduce<F>(types: &mut Vec<Type>, identity: Type, mut combine: F) -> Type
+fn balanced_reduce<F>(types: &mut [Type], identity: Type, mut combine: F) -> Type
 where
     F: FnMut(Type, Type) -> Type,
 {
     if types.is_empty() {
         return identity;
     }
-    while types.len() > 1 {
-        let round_len = types.len();
+    let mut len = types.len();
+    while len > 1 {
+        let round_len = len;
         let mut read = 0;
         let mut write = 0;
         while read + 1 < round_len {
@@ -808,7 +869,7 @@ where
             types[write] = types[read];
             write += 1;
         }
-        types.truncate(write);
+        len = write;
     }
     types[0]
 }
@@ -991,6 +1052,23 @@ mod tests {
         assert_eq!(
             nonempty,
             ctx.improper_list(element, ctx.union(vec![ctx.empty_list(), term]),)
+        );
+
+        // Slice-accepting union2 / union_slice / intersection_slice match Vec forms.
+        assert_eq!(ctx.union2(&[]), ctx.none());
+        assert_eq!(ctx.union2(&[element]), element);
+        assert_eq!(
+            ctx.union2(&[true_atom, false_atom]),
+            ctx.union(vec![true_atom, false_atom])
+        );
+        let four = [true_atom, false_atom, element, ctx.float()];
+        assert_eq!(ctx.union2(&four), ctx.union(four.to_vec()));
+        assert_eq!(ctx.union_slice(&four), ctx.union(four.to_vec()));
+        assert_eq!(ctx.intersection_slice(&[]), ctx.any());
+        assert_eq!(ctx.intersection_slice(&[element]), element);
+        assert_eq!(
+            ctx.intersection_slice(&[proper, not_nil, ctx.any()]),
+            ctx.intersection(vec![proper, not_nil, ctx.any()])
         );
     }
 

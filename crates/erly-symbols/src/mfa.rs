@@ -61,7 +61,7 @@ impl fmt::Display for Mfa {
 // ---------------------------------------------------------------------------
 
 /// Errors returned when parsing an [`Mfa`] from its display string.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MfaParseError {
     /// The input does not match the `module:function/arity` shape.
     Format,
