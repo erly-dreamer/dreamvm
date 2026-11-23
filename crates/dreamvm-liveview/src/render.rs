@@ -1,0 +1,462 @@
+//! Eager typed render preparation; the companion's nested closures only read it.
+
+use std::collections::HashSet;
+
+use crate::{
+    Assigns, Field, ListVisitError, MapValueRef, Payload, ProjectionBudget, Value, ViewError,
+};
+
+/// The insertion context checked before prepared content is published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentContext {
+    /// Ordinary HTML content, including complete SVG elements.
+    Html,
+    /// Content inside an SVG element, excluding integration points.
+    Svg,
+    /// Escaped scalar text only, such as SVG title and desc.
+    TextOnly,
+}
+
+/// Compiled structural shape and typed slot projection.
+pub struct Template<A: 'static> {
+    /// Required outer insertion context, selected by the template macro.
+    pub context: ContentContext,
+    /// One more static segment than dynamic slots.
+    pub statics: &'static [&'static str],
+    /// Deterministic identity of the static shape and slot contexts.
+    pub fingerprint: u64,
+    /// True only for a checked single static element root.
+    pub root: bool,
+    /// Slots with both owned-assign and scoped socket projection.
+    pub slots: &'static [Slot<A>],
+}
+
+/// One checked dynamic slot, constructed by `heex!` or `heex_svg!`.
+pub struct Slot<A> {
+    /// Its declared top-level assign dependency.
+    pub field: &'static str,
+    /// Prepare from already decoded typed component assigns.
+    pub render: fn(&A, &ProjectionBudget) -> Result<Dynamic, ViewError>,
+    /// Project only this field from the original socket.
+    pub project: for<'a> fn(Payload<'a>, &ProjectionBudget) -> Result<Dynamic, ViewError>,
+}
+
+/// Opaque prepared output. Only contextual encoders can construct text,
+/// so a callback cannot mark an arbitrary String as trusted HTML.
+#[derive(Debug)]
+pub struct Dynamic(pub(crate) DynamicValue);
+
+impl Dynamic {
+    /// Borrow encoded text or a complete encoded attribute for inspection.
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match &self.0 {
+            DynamicValue::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Consume encoded text for a scalar-only adapter; structural values are not strings.
+    #[must_use]
+    pub fn into_text(self) -> Option<String> {
+        match self.0 {
+            DynamicValue::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Whether this result explicitly clears optional content.
+    #[must_use]
+    pub fn is_empty_content(&self) -> bool {
+        matches!(self.0, DynamicValue::Empty)
+    }
+
+    /// Whether actual tracked rendering can reuse the previous slot.
+    #[must_use]
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self.0, DynamicValue::Unchanged)
+    }
+
+    pub(crate) fn text(value: String) -> Self {
+        Self(DynamicValue::Text(value))
+    }
+    pub(crate) fn empty() -> Self {
+        Self(DynamicValue::Empty)
+    }
+    pub(crate) fn unchanged() -> Self {
+        Self(DynamicValue::Unchanged)
+    }
+    fn rendered(value: Prepared) -> Self {
+        Self(DynamicValue::Rendered(value))
+    }
+    fn rows(value: PreparedRows) -> Self {
+        Self(DynamicValue::Rows(value))
+    }
+}
+
+/// Bounded prepared dynamic; no variant permits unescaped user markup.
+#[derive(Debug)]
+pub(crate) enum DynamicValue {
+    /// Reuse the previous slot, only under actual tracking.
+    Unchanged,
+    /// Clear a previous optional child.
+    Empty,
+    /// Escaped text or a completely encoded contextual attribute.
+    Text(String),
+    /// Stateless child, with every dynamic already prepared.
+    Rendered(Prepared),
+    /// Actual Phoenix keyed-comprehension input.
+    Rows(PreparedRows),
+}
+
+/// Immutable static metadata and complete prepared dynamics.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    /// Required insertion context, retained through custom field forwarding.
+    pub context: ContentContext,
+    /// Compiled static segments.
+    pub statics: &'static [&'static str],
+    /// Static template shape identity.
+    pub fingerprint: u64,
+    /// Checked single-root status.
+    pub root: bool,
+    /// Fully prepared dynamic values.
+    pub dynamics: Vec<Dynamic>,
+}
+
+/// One bounded comprehension, sharing row statics once.
+#[derive(Debug)]
+pub(crate) struct PreparedRows {
+    /// Required insertion context, including when the collection is empty.
+    pub context: ContentContext,
+    /// Row static segments.
+    pub statics: &'static [&'static str],
+    /// Row template identity.
+    pub fingerprint: u64,
+    /// Row keys, comparison snapshots and complete dynamics.
+    pub entries: Vec<(RowKey, Value, Vec<Dynamic>)>,
+}
+
+/// A stateless component's assign type selects its immutable compiled template.
+pub trait ComponentAssigns: Assigns {
+    /// The typed template for this component.
+    fn template() -> &'static Template<Self>;
+}
+
+/// Typed stateless child assigns. The socket retains its ordinary term record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Component<A>(pub A);
+
+impl<A> Component<A> {
+    /// Wrap typed child assigns.
+    pub fn new(assigns: A) -> Self {
+        Self(assigns)
+    }
+}
+
+impl<A: Assigns> Field for Component<A> {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        A::read(v, b).map(Self)
+    }
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        self.0.write(b)
+    }
+}
+
+/// Stable typed row identity. Integer and textual keys remain distinct.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RowKey {
+    /// Exact integer identity.
+    Integer(i64),
+    /// UTF-8 identity.
+    Text(String),
+}
+
+impl From<i64> for RowKey {
+    fn from(v: i64) -> Self {
+        Self::Integer(v)
+    }
+}
+impl From<String> for RowKey {
+    fn from(v: String) -> Self {
+        Self::Text(v)
+    }
+}
+impl From<&str> for RowKey {
+    fn from(v: &str) -> Self {
+        Self::Text(v.into())
+    }
+}
+
+impl Field for RowKey {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        if let Some(n) = v.as_i64()? {
+            b.nodes(1)?;
+            Ok(Self::Integer(n))
+        } else {
+            String::read(v, b).map(Self::Text)
+        }
+    }
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        match self {
+            Self::Integer(v) => v.write(b),
+            Self::Text(v) => v.write(b),
+        }
+    }
+}
+
+/// Ordered checked row collection. Construct with `new` to reject duplicate keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyedRows<A> {
+    rows: Vec<(RowKey, A)>,
+}
+
+impl<A> KeyedRows<A> {
+    /// Validate row count and unique keys before exposing the collection.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::DuplicateKey`] for repeated row identity, [`ViewError::LimitExceeded`] for excess rows,
+    /// or [`ViewError::AllocationRefused`].
+    pub fn new(rows: Vec<(RowKey, A)>) -> Result<Self, ViewError> {
+        if rows.len() > crate::Limits::default().rows {
+            return Err(ViewError::LimitExceeded);
+        }
+        let mut seen = HashSet::new();
+        seen.try_reserve(rows.len())
+            .map_err(|_| ViewError::AllocationRefused)?;
+        for (key, _) in &rows {
+            if !seen.insert(key) {
+                return Err(ViewError::DuplicateKey);
+            }
+        }
+        Ok(Self { rows })
+    }
+
+    /// Empty collection, which clears any previously rendered rows.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self { rows: Vec::new() }
+    }
+
+    /// Borrow rows in their supplied order.
+    #[must_use]
+    pub fn rows(&self) -> &[(RowKey, A)] {
+        &self.rows
+    }
+}
+
+impl<A: Assigns> Field for KeyedRows<A> {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        b.nested(|| {
+            let mut rows = Vec::new();
+            v.try_for_each_list(b.row_limit(), |_, row| {
+                b.nodes(1)?; // list cell, independent of logical container depth
+                b.nested(|| {
+                    if row.tuple_arity()? != Some(2) {
+                        return Err(ViewError::InvalidField);
+                    }
+                    let key = row
+                        .with_tuple_element(0, |v| RowKey::read(v, b))?
+                        .ok_or(ViewError::InvalidField)??;
+                    let fields = row
+                        .with_tuple_element(1, |v| A::read(v, b))?
+                        .ok_or(ViewError::InvalidField)??;
+                    rows.try_reserve(1)
+                        .map_err(|_| ViewError::AllocationRefused)?;
+                    rows.push((key, fields));
+                    Ok(())
+                })
+            })
+            .map_err(|error| match error {
+                ListVisitError::Visitor(e) => e,
+                ListVisitError::Limit => ViewError::LimitExceeded,
+                ListVisitError::Projection => ViewError::ProjectionRefused,
+                ListVisitError::NotProperList => ViewError::InvalidField,
+            })?;
+            Self::new(rows)
+        })
+    }
+
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        b.nested(|| {
+            if self.rows.len() > b.row_limit() {
+                return Err(ViewError::LimitExceeded);
+            }
+            let mut values = Vec::new();
+            values
+                .try_reserve(self.rows.len())
+                .map_err(|_| ViewError::AllocationRefused)?;
+            for (key, row) in &self.rows {
+                b.nodes(1)?;
+                values.push(b.nested(|| Ok(Value::Tuple(vec![key.write(b)?, row.write(b)?])))?);
+            }
+            Ok(Value::List(values))
+        })
+    }
+}
+
+/// Renderable text or structural field. Templates choose this typed boundary.
+pub trait RenderField: Field {
+    /// Prepare dynamic output with the existing ledger, without authorizing insertion.
+    /// Use [`render_content`] to check the parent's insertion context.
+    ///
+    /// # Errors
+    /// Returns the typed field, projection or admission failure before publishing any prepared tree.
+    fn render(&self, budget: &ProjectionBudget) -> Result<Dynamic, ViewError>;
+}
+
+impl RenderField for String {
+    fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        crate::html::escape_bounded(self, b).map(Dynamic::text)
+    }
+}
+impl RenderField for i64 {
+    fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        crate::html::escape_bounded(&self.to_string(), b).map(Dynamic::text)
+    }
+}
+impl RenderField for bool {
+    fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        crate::html::escape_bounded(if *self { "true" } else { "false" }, b).map(Dynamic::text)
+    }
+}
+impl<A: ComponentAssigns> RenderField for Component<A> {
+    fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        prepare(A::template(), &self.0, b).map(Dynamic::rendered)
+    }
+}
+impl<T: RenderField> RenderField for Option<T> {
+    fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        match self {
+            Some(v) => v.render(b),
+            None => {
+                b.nodes(1)?;
+                Ok(Dynamic::empty())
+            }
+        }
+    }
+}
+impl<A: ComponentAssigns> RenderField for KeyedRows<A> {
+    fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        b.nested(|| {
+            if self.rows.len() > b.row_limit() {
+                return Err(ViewError::LimitExceeded);
+            }
+            let template = A::template();
+            metadata(template.statics, b)?;
+            let mut entries = Vec::new();
+            entries
+                .try_reserve(self.rows.len())
+                .map_err(|_| ViewError::AllocationRefused)?;
+            for (key, row) in &self.rows {
+                b.nodes(5)?;
+                if let RowKey::Text(text) = key {
+                    if text.len() > b.limits.binary_bytes {
+                        return Err(ViewError::LimitExceeded);
+                    }
+                    b.bytes(text.len())?;
+                }
+                let snapshot = row.write(b)?;
+                let dynamics = prepare_dynamics(template, row, b)?;
+                entries.push((key.clone(), snapshot, dynamics));
+            }
+            Ok(Dynamic::rows(PreparedRows {
+                context: template.context,
+                statics: template.statics,
+                fingerprint: template.fingerprint,
+                entries,
+            }))
+        })
+    }
+}
+
+pub(crate) fn metadata(statics: &[&str], b: &ProjectionBudget) -> Result<(), ViewError> {
+    b.nodes(statics.len() + 4)?;
+    for text in statics {
+        if text.len() > b.limits.binary_bytes {
+            return Err(ViewError::LimitExceeded);
+        }
+        b.bytes(text.len())?;
+    }
+    Ok(())
+}
+
+fn prepare<A>(template: &Template<A>, a: &A, b: &ProjectionBudget) -> Result<Prepared, ViewError> {
+    b.nested(|| {
+        metadata(template.statics, b)?;
+        Ok(Prepared {
+            context: template.context,
+            statics: template.statics,
+            fingerprint: template.fingerprint,
+            root: template.root,
+            dynamics: prepare_dynamics(template, a, b)?,
+        })
+    })
+}
+
+fn prepare_dynamics<A>(
+    template: &Template<A>,
+    a: &A,
+    b: &ProjectionBudget,
+) -> Result<Vec<Dynamic>, ViewError> {
+    b.nodes(template.slots.len())?;
+    let mut result = Vec::new();
+    result
+        .try_reserve(template.slots.len())
+        .map_err(|_| ViewError::AllocationRefused)?;
+    for slot in template.slots {
+        result.push((slot.render)(a, b)?);
+    }
+    Ok(result)
+}
+
+/// Prepare a field for ordinary HTML content.
+///
+/// # Errors
+/// Returns [`ViewError::InvalidContext`] for SVG fragments, or the field's render/admission error.
+pub fn render_text<T: RenderField>(value: &T, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+    render_content(value, ContentContext::Html, b)
+}
+
+/// Prepare and validate content for its compiled insertion context.
+///
+/// Escaped scalar text and absent options are valid in every context. Structural
+/// children must match Html or Svg; TextOnly rejects even empty structural rows.
+/// The check inspects opaque prepared metadata, including custom RenderField
+/// forwarding. Direct `RenderField::render` prepares a value without authorizing
+/// its insertion.
+///
+/// # Errors
+/// Returns [`ViewError::InvalidContext`] on structural mismatch, or the field's render/admission error.
+pub fn render_content<T: RenderField>(
+    value: &T,
+    context: ContentContext,
+    b: &ProjectionBudget,
+) -> Result<Dynamic, ViewError> {
+    let dynamic = value.render(b)?;
+    let actual = match &dynamic.0 {
+        DynamicValue::Rendered(prepared) => Some(prepared.context),
+        DynamicValue::Rows(prepared) => Some(prepared.context),
+        _ => None,
+    };
+    if actual.is_some_and(|actual| context == ContentContext::TextOnly || actual != context) {
+        Err(ViewError::InvalidContext)
+    } else {
+        Ok(dynamic)
+    }
+}
+
+/// Infer a field's type from the compiler-checked selector, then project only it.
+///
+/// # Errors
+/// Returns a missing/incompatible field, source failure, or shared projection/render admission error.
+pub fn project_slot<A, F: Field>(
+    payload: Payload<'_>,
+    key: &'static str,
+    _selector: fn(&A) -> &F,
+    render: fn(&F, &ProjectionBudget) -> Result<Dynamic, ViewError>,
+    b: &ProjectionBudget,
+) -> Result<Dynamic, ViewError> {
+    let field = payload.assign::<F>(key, b)?;
+    render(&field, b)
+}

@@ -1,12 +1,12 @@
-//! End-to-end Next-Gen (`CoreBifRegistration` + `CorePayload`) round-trip tests
-//! for `dreamvm-liveview`:
-//! - Compile-time lexical atom key sorting (`#[derive(Assigns)]` with unsorted fields),
-//! - 1-slot `FlatMapFieldCache` (keys tuple) inline cache + `> 32`-key `HDR_HAMT_NODE`
-//!   fallback for both atom-keyed assigns and binary-keyed client payloads,
-//! - Full signed `i64` range (`i64::MIN..=i64::MAX`, covering `TAG_SMALL` and `HDR_BIGNUM`),
-//! - Minimal diff emission on `handle_event` & `handle_info`,
-//! - `EventOutcome::NoReply` (`nil`), `EventOutcome::Reply`, and `ctx.push_event(...)`,
-//! - HTML-escaped `render_dynamics` with `__changed__` tracking (`nil`, map, invalid list).
+//! End-to-end Wave-6 (`CoreBifRegistration` + `TurnRead` + `OverflowScratch`)
+//! round-trip tests for `dreamvm-liveview`:
+//! - Canonical runtime `AtomIndex` map key ordering (`#[derive(Assigns)]` with unsorted fields),
+//! - `> 32`-key `HDR_HAMT_NODE` fallback for both atom-keyed assigns and binary-keyed client payloads,
+//! - Full signed `i64` range (`i64::MIN..=i64::MAX`, covering `TAG_SMALL` and `HDR_BIG_INT`),
+//! - `ViewAction::Ready` (`:ready` 5-tuple), `EventOutcome::NoReply` (`nil`), `EventOutcome::Reply`,
+//!   and `ViewEffects::push_event(...)`,
+//! - HTML-escaped `render_dynamics` with `__changed__` tracking (`nil`, map, invalid list),
+//! - Direct `TAG_OVERFLOW` spilled inputs across `mount/5`, `handle_event/4`, and `render_dynamics/3`.
 
 #![forbid(unsafe_code)]
 
@@ -27,8 +27,7 @@ use dreamvm_native::__private::core_word::{
 };
 use dreamvm_native::codec::{Decode, TurnByteScratch, TurnDecoder};
 
-// Deliberately declared out of lexical order (`zebra`, `alpha`, `flag`) to prove
-// `#[derive(Assigns)]` pre-sorts keys to `["alpha", "flag", "zebra"]` at compile time!
+// Deliberately declared out of lexical order (`zebra`, `alpha`, `flag`).
 #[derive(Assigns, Clone, Debug, PartialEq, Eq)]
 struct DashboardAssigns {
     zebra: i64,
@@ -58,6 +57,7 @@ impl LiveView for DashboardView {
     type Assigns = DashboardAssigns;
     type Event = DashboardEvent;
     type Info = DashboardEvent;
+    type Host = NoHost;
 
     fn template() -> &'static Template<DashboardAssigns> {
         heex!(
@@ -69,64 +69,75 @@ impl LiveView for DashboardView {
     fn mount(
         params: Payload<'_>,
         session: Payload<'_>,
-        ctx: &mut ViewCtx<'_>,
-    ) -> Result<DashboardAssigns, ViewError> {
-        let initial = params.get::<i64>("initial")?;
-        let title = session.get::<String>("title")?;
-        let flag = params.get::<bool>("flag")?;
+        _connect: Payload<'_>,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        let initial = params.get::<i64>("initial", ctx.budget())?;
+        let title = session.get::<String>("title", ctx.budget())?;
+        let flag = params.get::<bool>("flag", ctx.budget())?;
+        let mut ready = ViewReady::new(DashboardAssigns {
+            zebra: initial,
+            alpha: title,
+            flag,
+        });
         if ctx.connected() {
-            ctx.push_event(
+            ready = ready.push_event(
                 "mounted",
                 [
                     ("initial", Value::from(initial)),
                     ("connected", Value::from(true)),
                 ],
-            );
+            )?;
         }
-        Ok(DashboardAssigns {
-            zebra: initial,
-            alpha: title,
-            flag,
-        })
+        Ok(ViewAction::Ready(ready))
     }
 
     fn handle_event(
         event: DashboardEvent,
-        assigns: &mut DashboardAssigns,
-        ctx: &mut ViewCtx<'_>,
-    ) -> Result<EventOutcome, ViewError> {
+        mut assigns: DashboardAssigns,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         match event {
-            DashboardEvent::Noop => Ok(EventOutcome::NoReply),
+            DashboardEvent::Noop => Ok(ViewAction::ready(assigns)),
             DashboardEvent::ToggleFlag => {
                 assigns.flag = !assigns.flag;
-                Ok(EventOutcome::NoReply)
+                Ok(ViewAction::ready(assigns))
             }
             DashboardEvent::Bump { delta } => {
                 assigns.zebra = assigns.zebra.wrapping_add(delta);
-                ctx.push_event("bumped", [("zebra", Value::from(assigns.zebra))]);
-                Ok(EventOutcome::NoReply)
+                let zebra = assigns.zebra;
+                Ok(ViewAction::Ready(
+                    ViewReady::new(assigns)
+                        .push_event("bumped", [("zebra", Value::from(zebra))])?,
+                ))
             }
             DashboardEvent::RenameAndReply { label, code } => {
                 assigns.alpha = label;
-                Ok(EventOutcome::Reply(vec![
+                Ok(ViewAction::Ready(ViewReady::new(assigns).reply(vec![
                     ("status".to_owned(), Value::from("updated")),
                     ("code".to_owned(), Value::from(code)),
-                ]))
+                ])))
             }
-            DashboardEvent::EmptyReply => Ok(EventOutcome::Reply(Vec::new())),
+            DashboardEvent::EmptyReply => {
+                Ok(ViewAction::Ready(ViewReady::new(assigns).reply(Vec::new())))
+            }
         }
     }
 
     fn handle_info(
         info: DashboardEvent,
-        assigns: &mut DashboardAssigns,
-        ctx: &mut ViewCtx<'_>,
-    ) -> Result<(), ViewError> {
+        mut assigns: DashboardAssigns,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         if matches!(info, DashboardEvent::ToggleFlag) {
             assigns.flag = !assigns.flag;
-            ctx.push_event("info_toggled", [("flag", Value::from(assigns.flag))]);
+            let flag = assigns.flag;
+            return Ok(ViewAction::Ready(
+                ViewReady::new(assigns)
+                    .push_event("info_toggled", [("flag", Value::from(flag))])?,
+            ));
         }
-        Ok(())
+        Ok(ViewAction::ready(assigns))
     }
 }
 
@@ -266,13 +277,13 @@ fn read_flatmap_atom_keys_and_vals(
 }
 
 #[test]
-fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
+fn core_liveview_template_mount_escape_and_scalar_extremes() {
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
     let self_pid = RawWord::local_pid(0, 1, 7);
 
     let tpl_bif = lookup_core_liveview_bif("template", 1).expect("template/1 registered");
-    let mount_bif = lookup_core_liveview_bif("mount", 4).expect("mount/4 registered");
+    let mount_bif = lookup_core_liveview_bif("mount", 5).expect("mount/5 registered");
     let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
     let info_bif = lookup_core_liveview_bif("handle_info", 3).expect("handle_info/3 registered");
     let render_bif =
@@ -280,7 +291,7 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
 
     let mut owner = RegionOwner::with_capacity(4096, 64);
 
-    // 1. template/1 returns `{Fingerprint, [Statics...]}`.
+    // 1. template/1 returns `{[Statics...], Fingerprint, RootBool}` (`root = false`).
     let tpl_raw = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
@@ -305,7 +316,7 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
     );
     assert_eq!(tpl_elems[2], RawWord::atom(ATOM_FALSE));
 
-    // 2. Full `i64` scalar extremes round-trip through `mount/4` and `render_dynamics/3`!
+    // 2. Full `i64` scalar extremes round-trip through `mount/5` and `render_dynamics/3`!
     let extremes = [
         i64::MIN,
         -(1_i64 << 60) - 7,
@@ -317,7 +328,7 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
     ];
     for &extreme in &extremes {
         let mut turn = RegionOwner::with_capacity(2048, 32);
-        let mounted_assigns = turn
+        let mounted_action = turn
             .with_bif_ctx(|ctx| {
                 let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
                 let k_init = alloc_binary_raw(&mut ctx.heap, b"initial");
@@ -336,28 +347,38 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
                 let v_title = alloc_binary_raw(&mut ctx.heap, b"<script>&\"'");
                 let session_w =
                     alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_title, v_title)]).expect("session");
+                let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("connect");
                 invoke_core_bif(
                     ctx,
                     &atoms,
                     &ets,
                     self_pid,
                     mount_bif,
-                    &[key_w, params_w, session_w, RawWord::atom(ATOM_TRUE)],
+                    &[
+                        key_w,
+                        params_w,
+                        session_w,
+                        connect_w,
+                        RawWord::atom(ATOM_TRUE),
+                    ],
                 )
                 .expect("mount ok")
             })
             .expect("bif ctx")
             .0;
 
-        let pair = read_tuple_elems(&turn, mounted_assigns);
-        assert_eq!(pair.len(), 2);
-        let assigns_map = pair[0];
-        let pushes_list = read_list_elems(&turn, pair[1]);
+        let ready_tup = read_tuple_elems(&turn, mounted_action);
+        assert_eq!(ready_tup.len(), 5);
+        assert_eq!(ready_tup[0], RawWord::atom(atoms.intern("ready")));
+        assert_eq!(ready_tup[1], RawWord::atom(atoms.intern("nil")));
+        let assigns_map = ready_tup[2];
+        let pushes_list = read_list_elems(&turn, ready_tup[3]);
         assert_eq!(
             pushes_list.len(),
             1,
             "connected mount pushes `mounted` event"
         );
+        assert_eq!(ready_tup[4], RawWord::atom(atoms.intern("nil")));
 
         // Atom keys sit in atom-index order, as in OTP; compare them as a set.
         let kv = read_flatmap_atom_keys_and_vals(&turn, &atoms, assigns_map);
@@ -399,8 +420,7 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
         );
     }
 
-    // 3. `handle_event/4`: minimal diff emission, 1-slot IC hits across turns,
-    // `NoReply` (`nil`), `Reply(map)`, `EmptyReply` (`%{}`), and `handle_info/3`!
+    // 3. `handle_event/4`: `NoReply` (`nil`), `Reply(pairs)`, `EmptyReply` (`[]`), and `handle_info/3`!
     let base_assigns = owner
         .with_bif_ctx(|ctx| {
             let k_alpha = RawWord::atom(atoms.intern("alpha"));
@@ -420,7 +440,6 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
 
-    // `custom-bump` mutates ONLY `zebra` -> diff map MUST have arity 1 (`zebra => 125`)!
     let bump_out = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
@@ -442,15 +461,13 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let bump_tup = read_tuple_elems(&owner, bump_out);
-    assert_eq!(bump_tup.len(), 3);
-    assert_eq!(bump_tup[0], RawWord::atom(atoms.intern("nil")));
-    let diff_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, bump_tup[1]);
-    assert_eq!(diff_kv.len(), 1);
-    assert_eq!(diff_kv[0].0, "zebra");
-    assert_eq!(diff_kv[0].1, RawWord::small(125));
-    assert_eq!(read_list_elems(&owner, bump_tup[2]).len(), 1);
+    assert_eq!(bump_tup.len(), 5);
+    assert_eq!(bump_tup[0], RawWord::atom(atoms.intern("ready")));
+    assert_eq!(bump_tup[1], RawWord::atom(atoms.intern("nil")));
+    let fields_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, bump_tup[2]);
+    assert_eq!(kv_value(&fields_kv, "zebra"), RawWord::small(125));
+    assert_eq!(read_list_elems(&owner, bump_tup[3]).len(), 1);
 
-    // `rename_and_reply` mutates ONLY `alpha` and returns non-empty reply map!
     let reply_out = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
@@ -477,63 +494,72 @@ fn core_liveview_template_mount_diff_escape_and_scalar_extremes() {
         .0;
     let reply_tup = read_tuple_elems(&owner, reply_out);
     assert_eq!(
-        reply_tup[0].tag(),
+        reply_tup[1].tag(),
         TAG_CONS,
         "Reply outcome encodes to a pair list"
     );
-    assert_eq!(read_list_elems(&owner, reply_tup[0]).len(), 2);
-    let rename_diff = read_flatmap_atom_keys_and_vals(&owner, &atoms, reply_tup[1]);
-    assert_eq!(rename_diff.len(), 1);
-    assert_eq!(rename_diff[0].0, "alpha");
+    assert_eq!(read_list_elems(&owner, reply_tup[1]).len(), 2);
+    let rename_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, reply_tup[2]);
     assert_eq!(
-        decode_utf8_from_owner(&owner, rename_diff[0].1),
+        decode_utf8_from_owner(&owner, kv_value(&rename_kv, "alpha")),
         "next & title"
     );
 
-    // `handle_info`: known `toggle_flag` mutates `flag`; unknown atom returns `{%{}, []}`!
+    // `handle_info`: known `toggle_flag` mutates `flag`; unknown atom returns `{:ready, nil, %{}, [], nil}`!
     let info_known = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
-            let msg_w = RawWord::atom(atoms.intern("toggle_flag"));
+            let wrapped_w = alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[(
+                    RawWord::atom(atoms.intern("__dreamvm_value__")),
+                    RawWord::atom(atoms.intern("toggle_flag")),
+                )],
+            )
+            .expect("wrapped");
             invoke_core_bif(
                 ctx,
                 &atoms,
                 &ets,
                 self_pid,
                 info_bif,
-                &[key_w, msg_w, base_assigns],
+                &[key_w, wrapped_w, base_assigns],
             )
             .expect("info toggle ok")
         })
         .expect("bif ctx")
         .0;
     let info_known_tup = read_tuple_elems(&owner, info_known);
-    let info_diff = read_flatmap_atom_keys_and_vals(&owner, &atoms, info_known_tup[0]);
-    assert_eq!(
-        info_diff,
-        vec![("flag".to_owned(), RawWord::atom(ATOM_TRUE))]
-    );
-    assert_eq!(read_list_elems(&owner, info_known_tup[1]).len(), 1);
+    let info_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, info_known_tup[2]);
+    assert_eq!(kv_value(&info_kv, "flag"), RawWord::atom(ATOM_TRUE));
+    assert_eq!(read_list_elems(&owner, info_known_tup[3]).len(), 1);
 
     let info_unknown = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
-            let msg_w = RawWord::atom(atoms.intern("unrecognized_server_ping"));
+            let wrapped_w = alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[(
+                    RawWord::atom(atoms.intern("__dreamvm_value__")),
+                    RawWord::atom(atoms.intern("unrecognized_server_ping")),
+                )],
+            )
+            .expect("wrapped");
             invoke_core_bif(
                 ctx,
                 &atoms,
                 &ets,
                 self_pid,
                 info_bif,
-                &[key_w, msg_w, base_assigns],
+                &[key_w, wrapped_w, base_assigns],
             )
             .expect("unknown info ignored cleanly")
         })
         .expect("bif ctx")
         .0;
     let info_unk_tup = read_tuple_elems(&owner, info_unknown);
-    assert!(read_flatmap_atom_keys_and_vals(&owner, &atoms, info_unk_tup[0]).is_empty());
-    assert!(info_unk_tup[1].is_nil());
+    assert!(read_flatmap_atom_keys_and_vals(&owner, &atoms, info_unk_tup[2]).is_empty());
+    assert!(info_unk_tup[3].is_nil());
 }
 
 #[test]
@@ -624,7 +650,7 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
     assert_eq!(bad_changed.unwrap_err(), BifErr::BadArg);
 
     // 3. `> 32`-key `HDR_HAMT_NODE` socket assigns AND `> 32`-key `HDR_HAMT_NODE` binary
-    // client event payload both decode with zero allocation and emit exact diff!
+    // client event payload both decode cleanly!
     let hamt_event_res = owner
         .with_bif_ctx(|ctx| {
             let mut socket_hamt = alloc_empty_hamt_raw(&mut ctx.heap);
@@ -683,8 +709,8 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
         .expect("bif ctx")
         .0;
     let hamt_tup = read_tuple_elems(&owner, hamt_event_res);
-    let hamt_diff = read_flatmap_atom_keys_and_vals(&owner, &atoms, hamt_tup[1]);
-    assert_eq!(hamt_diff, vec![("zebra".to_owned(), RawWord::small(555))]);
+    let hamt_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, hamt_tup[2]);
+    assert_eq!(kv_value(&hamt_kv, "zebra"), RawWord::small(555));
 }
 
 #[derive(Assigns, Clone, Debug, PartialEq, Eq)]
@@ -705,6 +731,7 @@ impl LiveView for ZetaAlphaView {
     type Assigns = ZetaAlphaAssigns;
     type Event = ZetaAlphaEvent;
     type Info = ZetaAlphaEvent;
+    type Host = NoHost;
 
     fn template() -> &'static Template<ZetaAlphaAssigns> {
         heex!(ZetaAlphaAssigns, "<div>{@alpha}:{@zeta}</div>")
@@ -713,24 +740,25 @@ impl LiveView for ZetaAlphaView {
     fn mount(
         params: Payload<'_>,
         _session: Payload<'_>,
-        _ctx: &mut ViewCtx<'_>,
-    ) -> Result<ZetaAlphaAssigns, ViewError> {
-        Ok(ZetaAlphaAssigns {
-            alpha: params.get::<String>("alpha")?,
-            zeta: params.get::<i64>("zeta")?,
-        })
+        _connect: Payload<'_>,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        Ok(ViewAction::ready(ZetaAlphaAssigns {
+            alpha: params.get::<String>("alpha", ctx.budget())?,
+            zeta: params.get::<i64>("zeta", ctx.budget())?,
+        }))
     }
 
     fn handle_event(
         event: ZetaAlphaEvent,
-        assigns: &mut ZetaAlphaAssigns,
-        _ctx: &mut ViewCtx<'_>,
-    ) -> Result<EventOutcome, ViewError> {
+        mut assigns: ZetaAlphaAssigns,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         match event {
             ZetaAlphaEvent::AddZeta { delta } => {
                 assigns.zeta += delta;
                 assigns.alpha = format!("{}+{}", assigns.alpha, assigns.zeta);
-                Ok(EventOutcome::NoReply)
+                Ok(ViewAction::ready(assigns))
             }
         }
     }
@@ -758,7 +786,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
 
     let ets = EtsRegistry::new();
     let self_pid = RawWord::local_pid(0, 1, 11);
-    let mount_bif = lookup_core_liveview_bif("mount", 4).expect("mount/4 registered");
+    let mount_bif = lookup_core_liveview_bif("mount", 5).expect("mount/5 registered");
     let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
 
     let mut owner = RegionOwner::with_capacity(2048, 64);
@@ -774,22 +802,29 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
             )
             .expect("params");
             let session_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("session");
+            let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("connect");
             let res = invoke_core_bif(
                 ctx,
                 &atoms,
                 &ets,
                 self_pid,
                 mount_bif,
-                &[key_w, params_w, session_w, RawWord::atom(ATOM_FALSE)],
+                &[
+                    key_w,
+                    params_w,
+                    session_w,
+                    connect_w,
+                    RawWord::atom(ATOM_FALSE),
+                ],
             )
             .expect("mount ok");
 
-            // Also verify `flatmap_or_hamt_get_in_heap` (`erlang:map_get/2`) directly inside `HeapMut`!
+            // Verify `flatmap_or_hamt_get_in_heap` (`erlang:map_get/2`) directly inside `HeapMut`!
             let tup_tail = ctx
                 .heap
                 .object_tail(res, TAG_TUPLE)
                 .expect("mount tuple tail");
-            let assigns_map = tup_tail[1];
+            let assigns_map = tup_tail[3];
             assert_eq!(
                 flatmap_or_hamt_get_in_heap(&ctx.heap, assigns_map, RawWord::atom(zeta_id)),
                 Ok(RawWord::small(55))
@@ -804,7 +839,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
         .0;
 
     let mount_elems = read_tuple_elems(&owner, mounted);
-    let assigns_map = mount_elems[0];
+    let assigns_map = mount_elems[2];
 
     // Inspect the raw keys tuple, the flatmap header flags, and verify `map_get_general` +
     // `FlatMapFieldCache`!
@@ -878,7 +913,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
         );
     }
 
-    // Also run `handle_event` updating both `"zeta"` and `"alpha"` and verify its diff map is canonical!
+    // Also run `handle_event` updating both `"zeta"` and `"alpha"` and verify its output map is canonical!
     let ev_res = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_zeta_alpha_order_v2");
@@ -899,7 +934,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
         .expect("bif ctx")
         .0;
     let ev_elems = read_tuple_elems(&owner, ev_res);
-    let diff_pairs = read_flatmap_atom_keys_and_vals(&owner, &atoms, ev_elems[1]);
+    let diff_pairs = read_flatmap_atom_keys_and_vals(&owner, &atoms, ev_elems[2]);
     assert_eq!(diff_pairs.len(), 2);
     assert_eq!(diff_pairs[0], ("zeta".to_owned(), RawWord::small(60)));
     assert_eq!(diff_pairs[1].0, "alpha");
@@ -913,7 +948,7 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
     let self_pid = RawWord::local_pid(0, 1, 12);
-    let mount_bif = lookup_core_liveview_bif("mount", 4).expect("mount/4 registered");
+    let mount_bif = lookup_core_liveview_bif("mount", 5).expect("mount/5 registered");
     let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
     let render_bif =
         lookup_core_liveview_bif("render_dynamics", 3).expect("render_dynamics/3 registered");
@@ -951,6 +986,7 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
             let session_w =
                 alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_title, v_title)]).expect("session");
             assert!(session_w.as_overflow_ref().is_some(), "session in overflow");
+            let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("connect");
 
             let mount_res = invoke_core_bif(
                 ctx,
@@ -958,7 +994,13 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
                 &ets,
                 self_pid,
                 mount_bif,
-                &[key_w, params_w, session_w, RawWord::atom(ATOM_FALSE)],
+                &[
+                    key_w,
+                    params_w,
+                    session_w,
+                    connect_w,
+                    RawWord::atom(ATOM_FALSE),
+                ],
             )
             .expect("mount from TAG_OVERFLOW inputs");
 
@@ -966,7 +1008,7 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
                 .heap
                 .object_tail(mount_res, TAG_TUPLE)
                 .expect("mount tuple in overflow");
-            let ov_assigns = mount_tail[1];
+            let ov_assigns = mount_tail[3];
             assert!(
                 ov_assigns.as_overflow_ref().is_some(),
                 "mounted assigns also spilled into TAG_OVERFLOW"
@@ -1014,7 +1056,7 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
     let _ = owner.collect_minor(&mut roots, ov.as_ref());
 
     let mount_elems = read_tuple_elems(&owner, roots[0]);
-    let mounted_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, mount_elems[0]);
+    let mounted_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, mount_elems[2]);
     assert_eq!(mounted_kv.len(), 3);
     assert_eq!(
         decode_utf8_from_owner(&owner, kv_value(&mounted_kv, "alpha")),
@@ -1027,11 +1069,9 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
     );
 
     let ev_elems = read_tuple_elems(&owner, roots[1]);
-    let diff_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, ev_elems[1]);
-    assert_eq!(diff_kv.len(), 1);
-    assert_eq!(diff_kv[0].0, "alpha");
+    let diff_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, ev_elems[2]);
     assert_eq!(
-        decode_utf8_from_owner(&owner, diff_kv[0].1),
+        decode_utf8_from_owner(&owner, kv_value(&diff_kv, "alpha")),
         "updated <overflow>"
     );
 

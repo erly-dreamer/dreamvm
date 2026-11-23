@@ -1,4 +1,8 @@
 //! Phoenix keeps the socket and assigns; Rust implements only view logic.
+#![forbid(unsafe_code)]
+
+mod structural;
+
 use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::sync::{OnceLock, mpsc};
@@ -33,6 +37,7 @@ impl LiveView for Counter {
     type Assigns = CounterAssigns;
     type Event = CounterEvent;
     type Info = CounterInfo;
+    type Host = NoHost;
 
     fn template() -> &'static Template<CounterAssigns> {
         heex!(
@@ -43,47 +48,54 @@ impl LiveView for Counter {
     fn mount(
         _: Payload<'_>,
         _: Payload<'_>,
-        ctx: &mut ViewCtx<'_>,
-    ) -> Result<CounterAssigns, ViewError> {
+        _: Payload<'_>,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         if ctx.connected()
             && let Some(observer) = CONNECTED.get()
         {
             let _ = observer.try_send(ctx.pid().clone());
         }
-        Ok(CounterAssigns {
+        Ok(ViewAction::ready(CounterAssigns {
             count: 0,
             label: "<Rust & Phoenix>".into(),
             owner: ctx.pid().to_string(),
-        })
+        }))
     }
     fn handle_event(
         event: CounterEvent,
-        assigns: &mut CounterAssigns,
-        ctx: &mut ViewCtx<'_>,
-    ) -> Result<EventOutcome, ViewError> {
+        mut assigns: CounterAssigns,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         if assigns.owner != ctx.pid().to_string() {
             return Err(ViewError::InvalidField);
         }
+        let push = matches!(event, CounterEvent::Push);
         match event {
             CounterEvent::Increment => assigns.count += 1,
             CounterEvent::Rename { label } => assigns.label = label,
-            CounterEvent::Push => {
-                ctx.push_event("counter-push", [("count", assigns.count.into())]);
-            }
+            CounterEvent::Push => {}
         }
-        Ok(EventOutcome::NoReply)
+        let count = assigns.count;
+        let mut ready = ViewReady::new(assigns);
+        if push {
+            ready = ready.push_event("counter-push", [("count", count.into())])?;
+        }
+        Ok(ViewAction::Ready(ready))
     }
     fn handle_info(
         CounterInfo::Tick: CounterInfo,
-        assigns: &mut CounterAssigns,
-        ctx: &mut ViewCtx<'_>,
-    ) -> Result<(), ViewError> {
+        mut assigns: CounterAssigns,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         if assigns.owner != ctx.pid().to_string() {
             return Err(ViewError::InvalidField);
         }
         assigns.count += 1;
-        ctx.push_event("server-push", [("count", assigns.count.into())]);
-        Ok(())
+        let count = assigns.count;
+        Ok(ViewAction::Ready(
+            ViewReady::new(assigns).push_event("server-push", [("count", count.into())])?,
+        ))
     }
 }
 register_live_view!(Counter);
@@ -103,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .library_dir(root("TOKENBOARD_BEAM_ROOT")?.join("lib"))
             .start_application("tokenboard"),
     )?;
+    structural::start(vm.node())?;
     println!("READY");
     let mut channel = None;
     for line in io::stdin().lock().lines() {
@@ -125,6 +138,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .send_blocking(atom("tick"))?;
                 println!("TICK_SENT={pid}");
             }
+            "snapshot" => {
+                let html = vm.node().eval_blocking::<Pid, String>(
+                    "Elixir.Tokenboard.StructuralProbe",
+                    "html",
+                    std::slice::from_ref(pid),
+                    Duration::from_secs(5),
+                )?;
+                println!("HTML={html}");
+            }
             "retired" => {
                 let address = vm.node().try_assume_pid_scope(pid)?;
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -136,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("CHANNEL_RETIRED={pid}");
             }
-            _ => println!("Commands: pid, tick, retired, quit"),
+            _ => println!("Commands: pid, tick, snapshot, retired, quit"),
         }
     }
     println!("shutdown: {:?}", vm.stop_blocking());

@@ -18,8 +18,23 @@ defmodule Tokenboard.Router do
       live("/", DreamVM.LiveView.Adapter, :index, as: :rust_counter)
     end
 
+    live_session :rust_structural, session: %{"dreamvm_view" => "structural"} do
+      live("/structure", DreamVM.LiveView.Adapter, :index, as: :rust_structure)
+      live("/structure-next", DreamVM.LiveView.Adapter, :next, as: :rust_structure_next)
+    end
+
     if Mix.env() == :test do
+      live_session :host_first, session: %{"dreamvm_view" => "host_fixture_first"} do
+        live("/host-first", DreamVM.LiveView.Adapter, :index, as: :host_first)
+      end
+
+      live_session :host_second, session: %{"dreamvm_view" => "host_fixture_second"} do
+        live("/host-second", DreamVM.LiveView.Adapter, :index, as: :host_second)
+      end
+
       live("/stock", Tokenboard.StockCounterLive, :index)
+      live("/stock-structure", Tokenboard.StockStructuralLive, :index)
+      live("/stock-structure-next", Tokenboard.StockStructuralLive, :next)
     end
   end
 end

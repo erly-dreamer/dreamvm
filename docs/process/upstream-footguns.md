@@ -9,6 +9,111 @@ even when upstream behavior is intentional or cannot change yet.
 Keep this list selective. Add behavior that would plausibly mislead another
 implementer, and include the audit question, mechanism, mitigation, and test.
 
+## Phoenix rapid navigation with a server canonical patch
+
+**Upstream issue candidate; not reported.** Ordinary stock HEEx reproduces a
+LiveView 1.1.33 browser exception when a server canonical URL patch overlaps two
+client navigation patches. The failure requires no DREAM descriptor or callback.
+Keep the historical LiveView 1.1.30 oracle unchanged; this observation qualifies
+only the graph below.
+
+- **Audit:** does a successful serial navigation test hide a failure when a
+  user follows another link before the previous patch reply arrives?
+- **Mechanism:** `View.update` queues the first detail diff while a newer client
+  link is pending. A server `live_patch` calls `onLivePatch`, whose
+  `historyPatch` creates and commits a fresh link reference, clearing that pending
+  link. The newer reply can then clear the optional Activity subtree before
+  `pushLinkPatch` calls `applyPendingUpdates`. The older queued detail diff has
+  no statics because it describes the former subtree. Applying it after the
+  clear produces `Rendered.toOutputBuffer`'s
+  `Cannot read properties of undefined (reading '0')` at `statics[0]`.
+- **Mitigation:** qualify overlapping links as well as serial navigation.
+  Applications can generate exact observation links and resolve unqualified
+  destinations internally without an additional server canonical patch. Keep
+  explicit latest selection meaningful even when its URL is unchanged. Changing
+  SDK fingerprints, fragment root flags or the dynamic protocol does not address
+  the demonstrated stock-client ordering defect.
+- **Authority:** LiveView 1.1.33
+  [View.update, pushWithReply, onLivePatch and pushLinkPatch](https://github.com/phoenixframework/phoenix_live_view/blob/v1.1.33/assets/js/phoenix_live_view/view.js),
+  [LiveSocket.historyPatch](https://github.com/phoenixframework/phoenix_live_view/blob/v1.1.33/assets/js/phoenix_live_view/live_socket.js)
+  and [Rendered.doMutableMerge/toOutputBuffer](https://github.com/phoenixframework/phoenix_live_view/blob/v1.1.33/assets/js/phoenix_live_view/rendered.js).
+  The server's [Channel.handle_changed](https://github.com/phoenixframework/phoenix_live_view/blob/v1.1.33/lib/phoenix_live_view/channel.ex)
+  sends the canonical `live_patch` before the reply diff.
+
+### Portable ordinary HEEx reproduction
+
+Use an ordinary Phoenix endpoint, root layout, LiveSocket and route `/` to a
+LiveView with these callbacks. Render no Rust components or handcrafted diffs.
+The delay keeps both client patches outstanding; it is fixture control only.
+
+```elixir
+def mount(_, _, socket),
+  do: {:ok, assign(socket, page: "activity", detail: "", canonical: true)}
+
+def handle_params(params, _, socket) do
+  page = Map.get(params, "view", "activity")
+  detail = Map.get(params, "operation", "")
+  canonical = Map.get(params, "canonical", "on") == "on"
+  if detail != "", do: Process.sleep(100)
+  socket = assign(socket, page: page, detail: detail, canonical: canonical)
+  if page == "overview" and canonical and !Map.has_key?(params, "at") do
+    {:noreply, push_patch(socket, to: "/?view=overview&at=0&canonical=on", replace: true)}
+  else
+    {:noreply, socket}
+  end
+end
+
+defp activity(assigns) do
+  ~H|<section id="activity"><p>Retained operations</p><.link id="detail" patch={"/?view=activity&operation=8&canonical=" <> @policy}>Inspect operation</.link><p id="selected">{@detail}</p></section><span>Activity footer</span>|
+end
+
+def render(assigns) do
+  ~H|<main><.link id="source" patch={"/?view=overview&canonical=" <> if(@canonical, do: "on", else: "off")}>Source</.link><.link id="activity-link" patch={"/?view=activity&canonical=" <> if(@canonical, do: "on", else: "off")}>Activity</.link><.activity :if={@page == "activity"} detail={@detail} policy={if(@canonical, do: "on", else: "off")}/><section :if={@page == "overview"} id="overview">Overview</section></main>|
+end
+```
+
+Open `/?view=activity&canonical=on` and wait for the normal LiveSocket connection.
+Click `#detail` and `#source` in the same browser task without awaiting a patch
+between them. For the serial control, wait until `#selected` displays `8` before
+clicking `#source`. Repeat both cases with `canonical=off`. Use the same framework
+browser assets as the server; repeat with WebSocket unavailable to force long
+polling. The observed control matrix is:
+
+| Clicks | Server canonical patch | WebSocket | Long polling |
+| --- | --- | --- | --- |
+| Serial | Off | Pass | Pass |
+| Serial | On | Pass | Pass |
+| Rapid | Off | Pass | Pass |
+| Rapid | On | Missing-statics exception | Missing-statics exception |
+
+The exercised graph was stock OTP 29.0.1, Elixir 1.20.5, Phoenix 1.8.9,
+LiveView 1.1.33, phoenix_html 4.4.0, phoenix_template 1.1.0,
+phoenix_pubsub 2.2.0, Plug 1.20.3, plug_crypto 2.2.1, Bandit 1.14.1,
+ThousandIsland 1.6.0, websock 0.5.3, websock_adapter 0.7.2, HPAX 1.1.0,
+MIME 2.0.7, telemetry 1.4.2 and Jason 1.4.5. Both browser transports reproduced
+the exception with ordinary HEEx and all six control cases passed. This is a
+specific rendering-order reproduction, not a claim about other releases or
+all navigation races.
+
+## Phoenix long-poll channel leave acknowledgement
+
+- **Audit:** does a test treat `Channel.leave().receive("ok", ...)` as proof that
+  the server consumed `phx_leave` before disconnecting the socket?
+- **Mechanism:** Phoenix 1.8.9's client marks the channel as leaving, sends its
+  leave push, then synthesizes local `ok` when `canPush()` is false. LongPoll
+  batches sends on a deferred timer; immediate socket disconnect can cancel that
+  batch before any leave POST reaches the server. The root remains until normal
+  transport inactivity or application teardown.
+- **Mitigation:** keep the transport open through actual dispatch. Qualification
+  can observe the normal LP POST containing `phx_leave` and its successful
+  response, then disconnect and independently confirm server channel retirement.
+  Do not increase teardown deadlines to hide an unsent leave.
+- **Authority:** pinned Phoenix `assets/js/phoenix/channel.js::leave` and
+  `assets/js/phoenix/longpoll.js::send/close`.
+- **Test:** Tokenboard's `structural_browser.cjs` uses real browser transports on
+  independent stock HEEx and DREAM; `liveview_wire.rs` checks actual final channel
+  retirement and preserves the five-second complete Quit assertion.
+
 ## Graph traversal order
 
 - **Audit:** does a graph example require one exact topological sequence when

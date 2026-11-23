@@ -1,88 +1,129 @@
 # dreamvm-liveview
 
-Layer: 10. The crate consumes the public `dreamvm-native` SDK. Its procedural
-macros live in `dreamvm-liveview-macro`.
+Layer: 10. The crate consumes the public `dreamvm-native` SDK; procedural macros
+live in `dreamvm-liveview-macro`.
 
-## Scope
+## Scope and ownership
 
-Rust applications supply typed LiveView callbacks and flat escaped templates.
-Phoenix owns its channel process, socket, assign change tracking, rendering
-and WebSocket protocol. Assigns remain BEAM terms in the original socket;
-there is no Rust view-state process or retained state registry.
+Typed Rust callbacks run on Phoenix's original static-render/channel process.
+Phoenix owns the Socket, persistent assigns, change tracking, render/comprehension
+fingerprint trees, navigation, transport and lifecycle. Immutable inventory
+registration selects compiled callbacks; no Rust view-state registry exists.
 
-The linked `dreamvm_liveview` functions use the public scoped `#[bif]` API.
-A view key selects a registered application implementation. Mount, event and
-info callbacks run on the original Phoenix caller; results contain assign
-updates and ordered server-push events. Templates return static segments,
-a fingerprint and bounded escaped dynamics. The tracking flag comes from
-Phoenix, and an untracked render always returns every dynamic value.
+The companion source and normalized BEAM fixture implement the real Phoenix
+adapter. The public [guide](../guides/phoenix-liveview.md) explains authoring;
+[structural design](../design/rust-liveview-structural-components.md) owns resource
+and acceptance constraints. Framework source is pinned by the existing
+[runtime contract](../design/rust-liveview.md); newer consumer locks require their
+own structural/browser qualification and do not silently replace historical fixtures.
 
-The companion `DreamVM.LiveView.Adapter` is committed Elixir source and BEAM
-bytecode. It owns the actual Socket and the `Rendered.dynamic` BEAM fun,
-merges updates through `Phoenix.Component.assign/2`, and applies outgoing
-events through `Phoenix.LiveView.push_event/3`. Its closure captures the
-original assigns map and view key. Callback exceptions propagate through
-ordinary Phoenix channel lifecycle; no helper PID or alternate dispatcher
-owns their results.
+## Typed values and prepared rendering
 
-## Typed callback contract
+`Assigns` derives named records through `Field`. Nested input accepts exact static
+atom or binary schema keys through `read_named_field`; duplicate aliases refuse,
+missing required fields fail and optional absence/nil remains `None`. Each alias
+lookup shares the input candidate ledger. Root socket input and all record
+output remain atom-keyed; no input key is interned. The vocabulary includes
+strict `i64`, `String`, `bool`, bounded records, `Option`, `Component<A>` and `KeyedRows<A>`.
+`ComponentAssigns` selects a child's compiled template. Optional records accept
+missing fields and explicit nil on input; socket output writes explicit nil to
+clear prior presence. Native SDK `Encode`/`Decode` on structural wrappers preserves
+these same values and canonical integer/text row keys. `LiveEvent` uses the native
+codec's snake-case tag naming; paired explicit rename attributes must agree.
+Browser params/events carry `String`s, which handlers parse explicitly.
 
-`LiveView` declares `NAME`, `Assigns`, `Event`, `Info`, a compiled `Template`,
-and synchronous mount, event and info callbacks. `ViewCtx` exposes the actual
-caller PID, connected-mount state and ordered push events. It creates no
-executor, timer owner or mailbox. Host-origin info messages use the channel's
-ordinary address and mailbox.
+`heex!` supports escaped text and complete contextual attributes. HTML booleans
+omit the complete attribute when false. `InternalRoute` rejects external or
+ambiguous request targets. SVG numeric/`ViewBox`/`Translate` values are checked finite
+text. The macro rejects executable/raw-text elements and foreign-content contexts;
+assets belong in the application layout. Fragment root metadata stays false:
+lexical HTML balance does not prove browser tree shape.
 
-`#[derive(Assigns)]` supports named fields of `i64`, `String` and `bool`.
-Signed integers round-trip over the full Rust `i64` range.
-The scoped `Payload` projects only requested atom-keyed assigns or
-string-keyed params, session and event values. Each field lookup has an
-explicit SDK work bound of 4096 candidate pairs. Immutable maps follow
-the existing hash route, without limiting logical map size. Exceeding the
-work bound is a conversion failure, never a successful partial decode. This
-is a borrowed semantic map lookup, not an ioctl projection or detached
-document snapshot.
+`heex_svg!` selects SVG outer context for fragment components and rows without a
+wrapper. `Template` and opaque prepared values retain `Html`/`Svg` context; generated
+content slots validate `Html`/`Svg`/`TextOnly` before publication. `TextOnly` enforces
+SVG `title`/`desc` scalar content even through custom `RenderField` forwarding. Empty
+rows retain context; absent options clear safely. `LiveView` template publication
+and projection both require `Html` outer context, including all-static roots.
+Mismatches return `InvalidContext` without changing Phoenix descriptors or owners.
 
-`#[derive(LiveEvent)]` maps client names to unit or named-field variants.
-Unit variants also decode atom-shaped server info messages. Unknown info
-messages leave assigns unchanged. Event replies and push payloads contain
-string-keyed scalar pairs, which the companion converts to maps.
+`InternalRoute` preserves encoded query/fragment data, including encoded backslash
+in query keys and values, under its existing size bound. Raw backslash, raw/encoded
+ASCII controls and encoded path slash/backslash remain rejected. Validation does
+not decode or normalize the route. The structural design's
+[query/fragment contract](../design/rust-liveview-structural-components.md#internalroute-query-and-fragment-data-coverage)
+owns the component distinction and stock/browser acceptance.
 
-`heex!(AssignsType, "...")` accepts `{@field}` slots. Rust checks each field
-against the assigns type. The template records per-slot dependencies;
-Phoenix's `__changed__` map controls tracked slots. An absent or nil change
-map requests a complete render. The adapter owns the actual BEAM dynamic
-fun; Rust returns only escaped binary dynamics or the Elixir `nil` atom for
-unchanged slots. The no-reply event result and nil change metadata use that
-same atom. Proper empty lists remain container values, including empty
-pushes and dynamic lists.
+One native render invocation eagerly prepares all selected subtrees under one
+`ProjectionBudget`. Child closures never call Rust again. The companion turns
+prepared values into actual `Rendered`/`Comprehension` structures and BEAM closures.
+A keyed row uses one canonical bounded row snapshot variable; Phoenix computes
+`vars_changed`, and the closure returns complete prepared dynamics for a changed
+row or nil slots for an unchanged row. Empty optional content is an empty binary;
+Elixir nil exclusively means reuse during tracking. Untracked renders are complete.
 
-## Boundaries
+## Bounds and projection
 
-The supported initial template is flat static HTML with escaped dynamic
-values. Components, comprehensions, uploads, navigation, layouts supplied by
-Rust and code migration require separate actual consumers. Dynamic text is
-always escaped; no raw-HTML opt-out is exposed. Phoenix scaffolding, routes,
-endpoint and application supervision belong to the application.
+Input and output callback phases have distinct operation-wide ledgers. A complete
+native render has one ledger spanning field projection, row snapshots, escaping,
+descriptor metadata and output. No field/row/child closure resets it. Defaults:
+logical depth 16, nodes 65,536, rows 1,024, visible/final binary 65,536 bytes,
+aggregate 1,048,576 bytes, individual lookup 4,096 candidates and shared 262,144
+candidate pairs. A six-field 1,024-row fixture qualifies feasible admission.
+Resource acceptance separately bounds complete cold native preparation and
+observed sibling gaps during full Adapter preparation/closure evaluation in the
+canonical test profile. Single scheduler topology does not promise physical
+same-thread placement. Full first-preparation latency is reported separately;
+the [resource contract](../design/rust-liveview-structural-components.md#reviewed-resource-contract-amendment)
+retains the unmet former 100 ms full-path target and its optimization trigger.
 
-The public facade does not advertise a complete loaded native BEAM module.
-The companion is a real loaded module and supplies the LiveView callback
-metadata and BEAM closure that Phoenix requires. Application Rust callbacks
-remain linked functions reached through ordinary remote calls.
+`MapValueRef` reads directly from `TurnRead` and `OverflowScratch`, checking
+visible binary length before copying and charging actual admitted map cohorts
+through `MapLookupBudget`. Proper lists use an iterative visitor: cons tails do
+not deepen logical nesting or the Rust stack. Malformed shape, work/size refusal,
+allocation refusal and source rejection are distinct Rust errors; malformed
+linked inputs retain the adapter's `badarg` mapping.
 
-## Fixture maintenance
+## Callbacks and host bridge
 
-Compile `sources/dreamvm_liveview_adapter.ex` with the mise-pinned Elixir and
-OTP, emitting `fixtures/Elixir.DreamVM.LiveView.Adapter.beam`. The source uses
-plain runtime calls, so compilation needs no Phoenix dependency. Expected
-undefined-remote warnings do not replace runtime qualification against the
-locked Phoenix package. Normalize its build path with the existing
-`cargo xtask normalize-fixture-paths` command, then commit the bytecode.
+`LiveView` mount receives bounded params, session and framework `connect_params`
+(empty during dead render), plus a read-only `ViewCtx` with actual `Pid`/connected
+state and the shared input budget. Event/info/params callbacks receive owned
+temporary assigns. `Ready` publishes final assigns/effects and, for events, an
+optional acknowledgement. `Host` carries only a request and finite continuation;
+temporary UI mutation is discarded and no intermediate push/navigation is applied.
+Resume returns `ViewReady` directly, so each callback has at most one host exchange.
 
-The exact Phoenix contract and callback result shapes live in
-[the design](../design/rust-liveview.md). Real WebSocket consumers use the
-application's locked Phoenix code; Rust template and event tests qualify
-escaping, field decoding and change tracking separately.
+`HostProtocol` fixes at most eight compiled `HostService` names/deadlines (positive
+whole milliseconds through `u32::MAX`, matching OTP receive-after) and a pure
+request-to-index selector; the default selects index zero. Invalid lists, names,
+deadlines or indices fail before publication. Its `Request` is both bounded
+`Field` and native `Request` with the same `Reply`. The BEAM companion constructs
+`{self(), request}`, calls ordinary `GenServer.call`, and resumes exactly once on
+result/host failure, or zero times after caller/VM termination. `HostEnvelope<Q>`
+implements `Encode`/`Decode`/`Request` and passes naturally into a typed native
+service. The service captures app capability, answers bounded admission or
+published projections, and uses its existing `send`/`monitor`/`DOWN` owners for channel
+notifications/subscription cleanup. Timeouts cannot disprove accepted app work.
+Authentication, replay/idempotency, priority cleanup admission and app claims remain
+application protocol responsibilities. No generic host-runtime hook is added.
+
+`handle_params` uses Phoenix's lifecycle and connected state. `ViewEffects` applies
+`push_event` plus at most one checked `push_patch`/`push_navigate` through framework
+functions. Protected adapter identity/connection assigns cannot be overwritten.
+
+## Boundaries and fixture maintenance
+
+No stateful `LiveComponent`/CID, streams, uploads, arbitrary expression/slot language,
+raw HTML or arbitrary dynamic URL/style/script context is exposed. Endpoint/router,
+root layout, production packaging, auth/origin/CSRF and transport budgets belong to
+the application. The web protocol remains stock Phoenix LiveSocket.
+
+Compile `sources/dreamvm_liveview_adapter.ex` with pinned Elixir/OTP into its committed
+fixture, then run `cargo xtask normalize-fixture-paths` and `cargo xtask gen-fixtures`.
+The source compiles without Phoenix on its own code path. Actual qualification still uses
+ordinary independently authored HEEx on stock OTP and the Rust component consumer
+on DREAM; shared handcrafted descriptors are not an independent semantic oracle.
 
 ## Verification
 

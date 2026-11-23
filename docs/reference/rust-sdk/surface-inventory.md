@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (12 verbs)
+## The BEAM-visible surface (14 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -34,8 +34,10 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm_liveview:handle_event/4` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:handle_info/3` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:mount/4` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:handle_params/5` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:mount/5` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:resume_host/6` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
 ## The Rust SDK surface: `dreamvm-native` (216 items, 12 modules)

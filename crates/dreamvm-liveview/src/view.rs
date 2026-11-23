@@ -1,0 +1,398 @@
+//! Owned callback actions on the original Phoenix caller.
+
+use std::time::Duration;
+
+use crate::{
+    Assigns, Field, InternalRoute, LiveEvent, Payload, ProjectionBudget, Template, Value, ViewError,
+};
+use dreamvm_native::codec::{
+    BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
+};
+use dreamvm_native::prelude::Pid;
+
+/// Optional acknowledgement of a client event.
+#[derive(Debug)]
+pub enum EventOutcome {
+    /// No client reply.
+    NoReply,
+    /// String-keyed bounded scalar/record payload pairs.
+    Reply(Vec<(String, Value)>),
+}
+
+/// Ordered outgoing effects, published only with a successful Ready result.
+#[derive(Default, Debug)]
+pub struct ViewEffects {
+    pub(crate) pushes: Vec<(String, Vec<(String, Value)>)>,
+    pub(crate) navigation: Option<Navigation>,
+    budget: ProjectionBudget,
+}
+
+#[derive(Debug)]
+pub(crate) enum Navigation {
+    Patch(InternalRoute, bool),
+    Navigate(InternalRoute, bool),
+}
+
+impl ViewEffects {
+    /// Queue an event with admission before allocating its collected payload.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before collecting excess payload data.
+    pub fn push_event(
+        &mut self,
+        name: impl AsRef<str>,
+        payload: impl IntoIterator<Item = (impl AsRef<str>, Value)>,
+    ) -> Result<(), ViewError> {
+        self.budget.nodes(3)?;
+        crate::dispatch::admit_text(name.as_ref(), &self.budget)?;
+        let mut pairs = Vec::new();
+        for (key, value) in payload {
+            self.budget.nodes(3)?;
+            crate::dispatch::admit_text(key.as_ref(), &self.budget)?;
+            crate::dispatch::admit_value(&value, &self.budget)?;
+            pairs
+                .try_reserve(1)
+                .map_err(|_| ViewError::AllocationRefused)?;
+            pairs.push((key.as_ref().to_owned(), value));
+        }
+        self.pushes
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.pushes.push((name.as_ref().to_owned(), pairs));
+        Ok(())
+    }
+
+    /// Select one local live patch; a second navigation is refused.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::MultipleNavigation`] if this result already selected navigation.
+    pub fn push_patch(&mut self, to: InternalRoute, replace: bool) -> Result<(), ViewError> {
+        self.navigate(Navigation::Patch(to, replace))
+    }
+
+    /// Select one live navigation; a second navigation is refused.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::MultipleNavigation`] if this result already selected navigation.
+    pub fn push_navigate(&mut self, to: InternalRoute, replace: bool) -> Result<(), ViewError> {
+        self.navigate(Navigation::Navigate(to, replace))
+    }
+
+    fn navigate(&mut self, navigation: Navigation) -> Result<(), ViewError> {
+        if self.navigation.is_some() {
+            return Err(ViewError::MultipleNavigation);
+        }
+        self.navigation = Some(navigation);
+        Ok(())
+    }
+}
+
+/// Final callback result. No intermediate host-stage changes are published.
+#[derive(Debug)]
+pub struct ViewReady<A> {
+    /// Complete typed application assigns; Phoenix compares assigned values.
+    pub assigns: A,
+    /// Event acknowledgement, permitted only for handle_event/resume thereof.
+    pub event_reply: EventOutcome,
+    /// Ordered framework effects.
+    pub effects: ViewEffects,
+}
+
+impl<A> ViewReady<A> {
+    /// Ready with no acknowledgement or outgoing effects.
+    pub fn new(assigns: A) -> Self {
+        Self {
+            assigns,
+            event_reply: EventOutcome::NoReply,
+            effects: ViewEffects::default(),
+        }
+    }
+
+    /// Add an explicit event acknowledgement.
+    #[must_use]
+    pub fn reply(mut self, payload: Vec<(String, Value)>) -> Self {
+        self.event_reply = EventOutcome::Reply(payload);
+        self
+    }
+
+    /// Queue an outgoing event; limits fail before collecting an oversized iterator.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before collecting excess payload data.
+    pub fn push_event(
+        mut self,
+        name: impl AsRef<str>,
+        payload: impl IntoIterator<Item = (impl AsRef<str>, Value)>,
+    ) -> Result<Self, ViewError> {
+        self.effects.push_event(name, payload)?;
+        Ok(self)
+    }
+
+    /// Select a live patch.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::MultipleNavigation`] if this result already selected navigation.
+    pub fn push_patch(mut self, to: InternalRoute, replace: bool) -> Result<Self, ViewError> {
+        self.effects.push_patch(to, replace)?;
+        Ok(self)
+    }
+
+    /// Select a live navigation.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::MultipleNavigation`] if this result already selected navigation.
+    pub fn push_navigate(mut self, to: InternalRoute, replace: bool) -> Result<Self, ViewError> {
+        self.effects.push_navigate(to, replace)?;
+        Ok(self)
+    }
+}
+
+/// Exactly one bounded host exchange or a completed callback.
+pub enum ViewAction<V: LiveView> {
+    /// Publish the final assigns/effects and optional acknowledgement.
+    Ready(ViewReady<V::Assigns>),
+    /// Ask the fixed VM-local service; temporary callback assigns are discarded.
+    Host {
+        /// Bounded admission or snapshot request.
+        request: <V::Host as HostProtocol>::Request,
+        /// Finite app continuation, encoded as ordinary bounded BEAM data.
+        continuation: <V::Host as HostProtocol>::Continuation,
+    },
+}
+
+impl<V: LiveView> ViewAction<V> {
+    /// Complete a callback without additional effects.
+    pub fn ready(assigns: V::Assigns) -> Self {
+        Self::Ready(ViewReady::new(assigns))
+    }
+
+    /// Select the only host exchange permitted by this callback.
+    pub fn host(
+        request: <V::Host as HostProtocol>::Request,
+        continuation: <V::Host as HostProtocol>::Continuation,
+    ) -> Self {
+        Self::Host {
+            request,
+            continuation,
+        }
+    }
+}
+
+/// One compiled service capability in the executing VM.
+#[derive(Clone, Copy, Debug)]
+pub struct HostService {
+    /// Static registered name; never derived from client/session text.
+    pub name: &'static str,
+    /// Whole-millisecond admission/snapshot deadline in `1..=u32::MAX`, matching OTP.
+    pub timeout: Duration,
+}
+
+impl HostService {
+    /// Declare a capability; the Host action validates its name and deadline.
+    #[must_use]
+    pub const fn new(name: &'static str, timeout: Duration) -> Self {
+        Self { name, timeout }
+    }
+}
+
+/// Typed protocol to a finite set of compiled services in the executing VM.
+pub trait HostProtocol: Send + Sync + 'static {
+    /// Native service request; its wire shape must match the bounded Field codec.
+    type Request: Field
+        + for<'a> Decode<'a>
+        + dreamvm_native::messaging::Request<Reply = Self::Reply>;
+    /// Native service reply; projection happens before arbitrary decoding.
+    type Reply: Field + Encode + for<'a> Decode<'a>;
+    /// Finite serializable continuation enum, never a retained Rust closure.
+    type Continuation: Field;
+    /// At most eight compiled capabilities; NoHost uses the empty list.
+    const SERVICES: &'static [HostService];
+    /// Pure request-to-capability selection. No dynamic address is accepted.
+    fn service_index(_request: &Self::Request) -> usize {
+        0
+    }
+}
+
+/// Uninhabited protocol value used by views with no host service.
+#[derive(crate::LiveEvent)]
+pub enum Never {}
+
+impl Encode for Never {
+    fn encode_beam<S: TermSink>(&self, _: &mut S) -> Result<RawWord, EncodeError> {
+        match *self {}
+    }
+}
+
+impl<'a> Decode<'a> for Never {
+    fn decode_beam<'turn>(
+        _: &TurnDecoder<'a, 'turn>,
+        _: BrandWord<'turn>,
+    ) -> Result<Self, DecodeError> {
+        Err(DecodeError::WrongType {
+            expected: "no host message",
+            actual: "term",
+        })
+    }
+}
+
+/// No host service. Selecting Host is impossible through its uninhabited request.
+pub struct NoHost;
+
+impl HostProtocol for NoHost {
+    type Request = Never;
+    type Reply = Never;
+    type Continuation = Never;
+    const SERVICES: &'static [HostService] = &[];
+}
+
+/// Finite host failure. A timeout does not establish that admission failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::LiveEvent)]
+pub enum HostError {
+    /// No acknowledged reply by the declared deadline.
+    Timeout,
+    /// Service exited or was unavailable.
+    ServerDown,
+    /// Recognized reply failed bounded shape validation.
+    InvalidReply,
+}
+
+/// Service request envelope manufactured by the BEAM companion, not browser data.
+pub struct HostEnvelope<Q> {
+    /// Original connected channel/static-render process address.
+    pub subscriber: Pid,
+    /// Typed application request.
+    pub request: Q,
+}
+
+impl<Q: Encode> Encode for HostEnvelope<Q> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        (&self.subscriber, &self.request).encode_beam(sink)
+    }
+}
+
+impl<Q: dreamvm_native::messaging::Request> dreamvm_native::messaging::Request for HostEnvelope<Q> {
+    type Reply = Q::Reply;
+}
+
+impl dreamvm_native::messaging::Request for Never {
+    type Reply = Never;
+}
+
+impl<'a, Q: Decode<'a>> Decode<'a> for HostEnvelope<Q> {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, DecodeError> {
+        let (subscriber, request) = <(Pid, Q) as Decode<'a>>::decode_beam(dec, word)?;
+        Ok(Self {
+            subscriber,
+            request,
+        })
+    }
+}
+
+/// Read-only context for the actual Phoenix caller. No effect can be queued here.
+pub struct ViewCtx<'a> {
+    pub(crate) pid: &'a Pid,
+    pub(crate) connected: bool,
+    pub(crate) budget: &'a ProjectionBudget,
+}
+
+impl ViewCtx<'_> {
+    /// Original callback process; connected callbacks use the channel itself.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        self.pid
+    }
+
+    /// Distinguish dead render from a connected socket mount.
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Shared operation ledger for all declared payload projections.
+    #[must_use]
+    pub fn budget(&self) -> &ProjectionBudget {
+        self.budget
+    }
+}
+
+/// Typed callbacks on Phoenix's original process. Callbacks perform bounded local
+/// work; Host requests return admission/published data, never native I/O completion.
+pub trait LiveView: Send + Sync + Sized + 'static {
+    /// Session-selected immutable view key.
+    const NAME: &'static str;
+    /// Socket-owned application assigns.
+    type Assigns: Assigns;
+    /// Client event protocol (browser numbers remain string fields).
+    type Event: LiveEvent;
+    /// Ordinary atom or `{tag, record}` server messages.
+    type Info: LiveEvent;
+    /// VM-local service protocol or NoHost.
+    type Host: HostProtocol;
+    /// Compiled checked template.
+    fn template() -> &'static Template<Self::Assigns>;
+
+    /// Build initial socket assigns. Dead render must not subscribe or replay effects.
+    ///
+    /// # Errors
+    /// Returns the application callback or bounded field error; Phoenix handles it through its ordinary callback failure lifecycle.
+    fn mount(
+        params: Payload<'_>,
+        session: Payload<'_>,
+        connect_params: Payload<'_>,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError>;
+
+    /// Handle one declared browser event with owned temporary assigns.
+    ///
+    /// # Errors
+    /// Returns the application callback or bounded field error before assign/effect publication.
+    fn handle_event(
+        event: Self::Event,
+        assigns: Self::Assigns,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError>;
+
+    /// Handle a declared server notification. Unknown tags are ignored by dispatch.
+    ///
+    /// # Errors
+    /// Returns a recognized-message or application callback error; unknown tags are ignored before dispatch.
+    fn handle_info(
+        info: Self::Info,
+        assigns: Self::Assigns,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        let _ = (info, ctx);
+        Ok(ViewAction::ready(assigns))
+    }
+
+    /// Handle Phoenix's initial route and live patches without rerunning mount.
+    ///
+    /// # Errors
+    /// Returns a route, projection or application callback error before publication.
+    fn handle_params(
+        params: Payload<'_>,
+        route: InternalRoute,
+        assigns: Self::Assigns,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        let _ = (params, route, ctx);
+        Ok(ViewAction::ready(assigns))
+    }
+
+    /// Complete the single host exchange. This return type cannot request another.
+    ///
+    /// # Errors
+    /// Returns the application continuation error; the default returns [`ViewError::HostUnavailable`].
+    fn resume_host(
+        continuation: <Self::Host as HostProtocol>::Continuation,
+        reply: Result<<Self::Host as HostProtocol>::Reply, HostError>,
+        original: Option<Self::Assigns>,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, ViewError> {
+        let _ = (continuation, reply, original, ctx);
+        Err(ViewError::HostUnavailable)
+    }
+}

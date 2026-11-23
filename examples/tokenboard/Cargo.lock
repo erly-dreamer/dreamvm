@@ -719,6 +719,7 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-resources",
  "erly-symbols",
  "inventory",
  "libc",
@@ -943,6 +944,7 @@ dependencies = [
 name = "dreamvm-liveview-macro"
 version = "0.8.0-dev"
 dependencies = [
+ "heck",
  "proc-macro2",
  "quote",
  "syn",

@@ -257,6 +257,45 @@ pub struct WsClient {
 }
 
 impl WsClient {
+    /// Observe peer transport closure without responding to protocol frames.
+    /// Reads buffered data too, with one timeout and an 8 KiB drain ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a timeout, excess trailing data, or an I/O failure
+    /// that does not establish EOF or a closed/reset connection.
+    pub async fn wait_for_peer_close(&mut self, timeout: Duration) -> Result<(), String> {
+        let drain = async {
+            let mut received = 0;
+            let mut bytes = [0; 1024];
+            loop {
+                match self.stream.read(&mut bytes).await {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => {
+                        received += count;
+                        if received >= 8192 {
+                            return Err("peer close exceeded 8 KiB trailing data".into());
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(format!("peer close read: {error}")),
+                }
+            }
+        };
+        tokio::time::timeout(timeout, drain)
+            .await
+            .map_err(|_| "timed out waiting for peer close".to_owned())?
+    }
+
     /// Send a TEXT frame with the given payload.
     ///
     /// # Errors

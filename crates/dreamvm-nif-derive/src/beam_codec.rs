@@ -435,12 +435,12 @@ fn beam_decode_named_map_fields(
         let ic_static = format_ident!("__IC_{idx}");
         let ty = &field.ty;
 
-        let extract = if let Some(inner_ty) = option_inner(ty) {
+        let extract = if option_inner(ty).is_some() {
             quote! {
                 let #var: #ty = match __dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)? {
-                    ::core::option::Option::Some(__fw) => ::core::option::Option::Some(
-                        <#inner_ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)?
-                    ),
+                    ::core::option::Option::Some(__fw) => {
+                        <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)?
+                    }
                     ::core::option::Option::None => ::core::option::Option::None,
                 };
             }

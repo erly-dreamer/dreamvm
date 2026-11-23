@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-21T18:00:00Z"
-git_commit       = "4c842ccb30045f8f01b04533036a7ea50dc39923"
+generated_at     = "2026-11-22T23:49:52Z"
+git_commit       = "2e128ecaada1fa5c135136c5d414402a9dcba5e8"
 
 [sources]
-"Elixir.DreamVM.LiveView.Adapter" = "fa1cbecdcb0182dc57deb50292e82e1412fd5d6b44ee11f6a0e123064d629baf"
+"Elixir.DreamVM.LiveView.Adapter" = "bf89ec1d9dd43827f658cc1ba53856088e3295f5900fdb9d9e41922d6225310c"
