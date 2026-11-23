@@ -1051,9 +1051,24 @@ impl_call_args_tuples!(
 /// lowers each module once when the runtime boots).
 fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmError> {
     if bytes.starts_with(b"\x1f\x8b") {
-        static GZIP_ATOMS: OnceLock<dreamvm_core_word::AtomTable> = OnceLock::new();
-        let atoms = GZIP_ATOMS.get_or_init(dreamvm_core_word::AtomTable::with_bootstrap);
-        let loaded = dreamvm_core_code::beam_loader::load_beam_module(bytes, atoms)
+        use std::sync::{Arc, RwLock};
+        static GZIP_ATOMS: OnceLock<RwLock<Arc<dreamvm_core_word::AtomTable>>> = OnceLock::new();
+        let lock = GZIP_ATOMS
+            .get_or_init(|| RwLock::new(Arc::new(dreamvm_core_word::AtomTable::with_bootstrap())));
+        let atoms = {
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            if guard.len() <= 32_768 {
+                Arc::clone(&guard)
+            } else {
+                drop(guard);
+                let mut wguard = lock.write().unwrap_or_else(|e| e.into_inner());
+                if wguard.len() > 32_768 {
+                    *wguard = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+                }
+                Arc::clone(&wguard)
+            }
+        };
+        let loaded = dreamvm_core_code::beam_loader::load_beam_module(bytes, &atoms)
             .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))?;
         return Ok(atoms.resolve(loaded.name_atom).unwrap_or_default());
     }
@@ -1184,6 +1199,11 @@ fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmE
         cursor = rest;
         let text = core::str::from_utf8(name_bytes)
             .map_err(|_| TestVmError::BeamLoad("invalid UTF-8 in AtU8".to_owned()))?;
+        if text.chars().count() > 255 {
+            return Err(TestVmError::BeamLoad(
+                "AtU8 atom exceeds 255 characters".to_owned(),
+            ));
+        }
         if idx == 0 {
             if text.is_empty() {
                 return Err(TestVmError::BeamLoad("empty module atom".to_owned()));

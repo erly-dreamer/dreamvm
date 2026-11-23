@@ -1690,11 +1690,14 @@ impl CoreSharedState {
         peer: &NodeName,
         hint_slot: Option<NodeSlot>,
     ) -> &'a mut CoreDistPeer {
-        map.entry(peer.clone()).or_insert_with(|| {
-            let creation = hint_slot
-                .and_then(|s| self.nodes.resolve(s))
+        let hinted = hint_slot.and_then(|s| {
+            self.nodes
+                .resolve(s)
                 .filter(|(n, _)| n == peer.as_str())
-                .map_or(DEFAULT_STATIC_CREATION, |(_, cr)| cr);
+                .map(|(_, cr)| (s, cr))
+        });
+        let entry = map.entry(peer.clone()).or_insert_with(|| {
+            let creation = hinted.map_or(DEFAULT_STATIC_CREATION, |(_, cr)| cr);
             let mut vp = CoreDistPeer::new(
                 self.vm_identity(),
                 peer.as_str(),
@@ -1715,7 +1718,14 @@ impl CoreSharedState {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             vp
-        })
+        });
+        if let Some((slot, cr)) = hinted
+            && entry.peer_creation != cr
+        {
+            entry.peer_creation = cr;
+            entry.peer_slot = slot;
+        }
+        entry
     }
 
     fn route_inner_frames(
@@ -1741,6 +1751,7 @@ impl CoreSharedState {
             .map(|e| e.handle.clone())
             .ok_or_else(|| CoreNodeError::NotConnected { peer: dst.clone() })?;
         let local = self.local_name();
+        let local_creation = self.local_creation();
         let src_hash = hub_node_hash(local.as_str().as_bytes());
         let sender = SenderKey::Routed {
             src_hash,
@@ -1750,6 +1761,7 @@ impl CoreSharedState {
             let wrapped = encode_hub_routed_body(
                 MAX_HUB_ROUTE_TTL,
                 local.as_str(),
+                local_creation,
                 dst.as_str(),
                 sender_key_u64,
                 &inner,
@@ -5844,12 +5856,13 @@ fn process_inbound_hub_routed_frame(
     inner_wire.extend_from_slice(&inner_len.to_be_bytes());
     inner_wire.extend_from_slice(env.inner_frame);
 
+    let src_slot = shared.nodes.intern(src_name.as_str(), env.src_creation);
     let reply_frames = {
         let mut routed = shared
             .routed_peers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let vp = shared.ensure_routed_peer_entry(&mut routed, &src_name, None);
+        let vp = shared.ensure_routed_peer_entry(&mut routed, &src_name, Some(src_slot));
         let events = vp
             .feed_wire_bytes(&inner_wire, &shared.atoms, &shared.nodes, &shared.dir)
             .map_err(|_| CoreNodeDownCause::BadFrame)?

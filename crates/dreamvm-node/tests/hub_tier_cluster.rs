@@ -13,7 +13,7 @@ use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_distribution::core_dist::CoreMonitorTarget;
-use dreamvm_host_runtime::{Delivery, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
+use dreamvm_host_runtime::{Delivery, FiberExit, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
 use dreamvm_nif::Bytes;
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_node::embedded::{VmCluster, VmClusterConfig};
@@ -272,14 +272,22 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
 
     // `worker_fanout_k = 1` forces each Worker to maintain ONLY 1 Core socket, exercising
     // both 2-hop (`W -> C -> W`) and inter-Core (`W -> C1 -> C2 -> W`) relays!
+    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("dist_closure_spawn_probe").to_vec();
+    let base_vm_cfg = || {
+        let mut cfg = VmConfig::new().with_beam_bytes(probe_bytes.clone());
+        if let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() {
+            cfg = cfg.library_dir(otp.root().join("lib"));
+        }
+        cfg
+    };
     let cluster = VmCluster::start(
         VmClusterConfig::new("vm-hub-tier-cookie")
             .hub_tier([c1.clone(), c2.clone()], 1)
-            .node(c1.clone(), VmConfig::new())
-            .node(c2.clone(), VmConfig::new())
-            .node(w1.clone(), VmConfig::new())
-            .node(w2.clone(), VmConfig::new())
-            .node(w3.clone(), VmConfig::new()),
+            .node(c1.clone(), base_vm_cfg())
+            .node(c2.clone(), base_vm_cfg())
+            .node(w1.clone(), base_vm_cfg())
+            .node(w2.clone(), base_vm_cfg())
+            .node(w3.clone(), base_vm_cfg()),
     )
     .await
     .expect("start 5-node hub_tier VmCluster");
@@ -376,6 +384,120 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
         .expect("channel open");
     assert_eq!(first, (1, big_96k));
     assert_eq!(second, (2, vec![7u8, 8, 9]));
+
+    // 4. Verify 2-hop `Worker 1 <-> Worker 3` `link` AND `spawn_opt(..., [link, monitor])`
+    //    crash propagation with real EPMD-assigned `creation = 1..3` (confirming `dist_links`
+    //    and `HubRoutedEnvelope::src_creation` preserve exact `NodeSlot` creations so linked
+    //    exit signals are never discarded as stale incarnations)!
+    //
+    //    (a) `w1` links a process on `w3` and sends `exit(Target, boom_from_w1)`; `w1`
+    //        (`trap_exit = true`) receives `{'EXIT', TargetOnW3, boom_from_w1}`!
+    let victim_w3 = vm_w3
+        .node()
+        .spawn_process(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            while ctx.recv::<OwnedTerm>().is_some() {}
+            Ok(())
+        }))
+        .await
+        .expect("spawn victim on w3")
+        .pid();
+    let (link_a_tx, link_a_rx) = tokio::sync::oneshot::channel();
+    let target_w3 = victim_w3.clone();
+    vm_w1
+        .node()
+        .spawn_process(
+            ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.ready();
+                ctx.link(&target_w3).expect("link w1 -> w3");
+                ctx.exit(&target_w3, Atom::known("boom_from_w1"))
+                    .expect("exit w1 -> w3");
+                let deliv = ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await.ok();
+                let _ = link_a_tx.send(deliv);
+                Ok(())
+            })
+            .trap_exit(true),
+        )
+        .await
+        .expect("spawn linker on w1");
+    let got_a = tokio::time::timeout(TIMEOUT, link_a_rx)
+        .await
+        .expect("w1 link exit timeout")
+        .expect("w1 link exit channel");
+    assert!(
+        matches!(
+            got_a,
+            Some(Delivery::Exit {
+                ref pid,
+                ref reason_atom,
+                ..
+            }) if pid.node() == w3.as_atom() && reason_atom.as_deref() == Some("boom_from_w1")
+        ),
+        "expected linked EXIT from w3 with reason boom_from_w1, got {got_a:?}"
+    );
+
+    //    (b) Reverse direction: a process on `w1` links to a trapping watcher on `w3` and
+    //        terminates with `FiberExit::stop("bye_from_w1")`; `w3` receives `{'EXIT', W1Pid, bye_from_w1}`!
+    let (link_b_tx, link_b_rx) = tokio::sync::oneshot::channel();
+    let watcher_w3 = vm_w3
+        .node()
+        .spawn_process(
+            ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                let deliv = ctx.recv_timeout::<OwnedTerm>(TIMEOUT).ok();
+                let _ = link_b_tx.send(deliv);
+                Ok(())
+            })
+            .trap_exit(true),
+        )
+        .await
+        .expect("spawn watcher on w3")
+        .pid();
+    vm_w1
+        .node()
+        .spawn_process(ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            ctx.link(&watcher_w3).expect("link w1 -> watcher_w3");
+            ctx.sleep(Duration::from_millis(50)).await;
+            Err(FiberExit::stop("bye_from_w1"))
+        }))
+        .await
+        .expect("spawn crashing linker on w1");
+    let got_b = tokio::time::timeout(TIMEOUT, link_b_rx)
+        .await
+        .expect("w3 link exit timeout")
+        .expect("w3 link exit channel");
+    assert!(
+        matches!(
+            got_b,
+            Some(Delivery::Exit {
+                ref pid,
+                ref reason_atom,
+                ..
+            }) if pid.node() == w1.as_atom() && reason_atom.as_deref() == Some("bye_from_w1")
+        ),
+        "expected linked EXIT from w1 with reason bye_from_w1, got {got_b:?}"
+    );
+
+    //    (c) Real `.beam` `dist_closure_spawn_probe:verify_outbound_probes(w3, 53)` from `w1`
+    //        (exercises remote `spawn` + `spawn_opt(..., [link, monitor])` normal AND abnormal
+    //        crash propagation `{remote_closure_boom, ...}` across the 2-hop Core relay)!
+    if dreamvm_test_toolchain::OtpInstallation::discover().is_ok() {
+        let probe_ok: Atom = vm_w1
+            .node()
+            .eval(
+                "dist_closure_spawn_probe",
+                "verify_outbound_probes",
+                vec![
+                    OwnedTerm::encode(&w3.as_atom()).expect("encode w3 node atom"),
+                    OwnedTerm::from_i64(53),
+                ],
+                TIMEOUT,
+            )
+            .await
+            .expect("verify_outbound_probes on hub_tier w1 -> Core -> w3");
+        assert_eq!(probe_ok.as_str(), "ok");
+    }
 
     // Confirm zero Worker-to-Worker sockets were dialed!
     assert_eq!(vm_w1.connected_nodes().len(), 1);

@@ -180,6 +180,8 @@ pub struct HubRoutedEnvelope<'a> {
     pub ttl: u8,
     /// Authenticated originating node name (`"name@host"`).
     pub src_node: &'a str,
+    /// Originating node incarnation `creation` (`1..`).
+    pub src_creation: u32,
     /// Final destination node name (`"name@host"`).
     pub dst_node: &'a str,
     /// Per-sender causal FIFO key (`sender_pid.0` or `0` for anonymous).
@@ -188,12 +190,13 @@ pub struct HubRoutedEnvelope<'a> {
     pub inner_frame: &'a [u8],
 }
 
-/// Wraps an inner distribution frame body (`[131, 'D'|'E'|'F', ...]`) into a length-prefixed
-/// (`[len: u32 BE, 131, 'R', ...]`) or body-only routed hub frame.
+/// Wraps an inner distribution frame body (`[131, 'D'|'E'|'F', ...]`) into a body-only
+/// `[131, 'R', ...]` routed hub frame carrying the sender's `src_creation`.
 #[must_use]
 pub fn encode_hub_routed_body(
     ttl: u8,
     src_node: &str,
+    src_creation: u32,
     dst_node: &str,
     sender_key: u64,
     inner_frame: &[u8],
@@ -205,6 +208,7 @@ pub fn encode_hub_routed_body(
     let total = 3usize
         .checked_add(2)?
         .checked_add(src_b.len())?
+        .checked_add(4)?
         .checked_add(2)?
         .checked_add(dst_b.len())?
         .checked_add(8)?
@@ -215,6 +219,7 @@ pub fn encode_hub_routed_body(
     out.push(ttl);
     out.extend_from_slice(&src_len.to_be_bytes());
     out.extend_from_slice(src_b);
+    out.extend_from_slice(&src_creation.to_be_bytes());
     out.extend_from_slice(&dst_len.to_be_bytes());
     out.extend_from_slice(dst_b);
     out.extend_from_slice(&sender_key.to_be_bytes());
@@ -226,7 +231,7 @@ pub fn encode_hub_routed_body(
 /// without decoding or copying the inner ETF payload.
 #[must_use]
 pub fn decrement_hub_routed_body_ttl(routed_body: &[u8]) -> Option<Vec<u8>> {
-    if routed_body.len() < 16
+    if routed_body.len() < 20
         || routed_body.first().copied() != Some(ETF_VERSION_MAGIC)
         || routed_body.get(1).copied() != Some(DIST_HUB_ROUTE_TAG)
     {
@@ -255,6 +260,9 @@ pub fn decode_hub_routed_body(body: &[u8]) -> Option<HubRoutedEnvelope<'_>> {
     let (src_raw, rest) = rest.split_at_checked(src_len)?;
     let src_node = core::str::from_utf8(src_raw).ok()?;
 
+    let (src_cr_b, rest) = rest.split_first_chunk::<4>()?;
+    let src_creation = u32::from_be_bytes(*src_cr_b);
+
     let (dst_len_b, rest) = rest.split_first_chunk::<2>()?;
     let dst_len = u16::from_be_bytes(*dst_len_b) as usize;
     let (dst_raw, rest) = rest.split_at_checked(dst_len)?;
@@ -267,6 +275,7 @@ pub fn decode_hub_routed_body(body: &[u8]) -> Option<HubRoutedEnvelope<'_>> {
     Some(HubRoutedEnvelope {
         ttl,
         src_node,
+        src_creation,
         dst_node,
         sender_key: u64::from_be_bytes(*key_b),
         inner_frame,

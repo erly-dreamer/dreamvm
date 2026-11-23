@@ -168,6 +168,7 @@ enum StreamContainer {
         m_atom: Option<u32>,
         n_atom: Option<u32>,
         field_atoms: Vec<u32>,
+        vals_seen: usize,
         vals: Vec<RawWord>,
     },
 }
@@ -674,6 +675,7 @@ impl EtfStreamDecoder {
                     m_atom: None,
                     n_atom: None,
                     field_atoms: Vec::with_capacity(field_count.min(256)),
+                    vals_seen: 0,
                     vals: Vec::with_capacity(if self.discard_only {
                         0
                     } else {
@@ -731,11 +733,17 @@ impl EtfStreamDecoder {
                 }
                 let sub_items = arity.checked_mul(2).ok_or(EtfDecodeErr::SystemLimit)?;
                 self.push_containers(sub_items)?;
-                self.frames.push(StreamContainer::Map {
-                    pairs: Vec::with_capacity(arity.min(256)),
-                    arity,
-                    pending_key: None,
-                });
+                if self.discard_only {
+                    self.frames.push(StreamContainer::SkipItems {
+                        remaining: sub_items,
+                    });
+                } else {
+                    self.frames.push(StreamContainer::Map {
+                        pairs: Vec::with_capacity(arity.min(256)),
+                        arity,
+                        pending_key: None,
+                    });
+                }
                 Ok(None)
             }
             other => Err(EtfDecodeErr::UnsupportedTag(other)),
@@ -1103,6 +1111,7 @@ impl EtfStreamDecoder {
                     m_atom,
                     n_atom,
                     field_atoms,
+                    vals_seen,
                     vals,
                     ..
                 } => {
@@ -1132,9 +1141,12 @@ impl EtfStreamDecoder {
                         }
                         return Ok(None);
                     } else {
-                        vals.push(val);
+                        if !self.discard_only {
+                            vals.push(val);
+                        }
+                        *vals_seen += 1;
                         self.pending_containers = self.pending_containers.saturating_sub(1);
-                        if vals.len() < *arity {
+                        if *vals_seen < *arity {
                             return Ok(None);
                         }
                     }

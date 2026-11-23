@@ -1998,3 +1998,172 @@ fn etf_stream_decoder_prime_chunk_splits_champ_hamt_and_early_drop_reg_send() {
         })
         .unwrap();
 }
+
+#[test]
+fn reg_name_monitored_process_256k_reply_arrives_strictly_before_down_on_exit() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let mut peer_a = CoreDistPeer::new(
+        VmIdentity::new(&atoms_a, "mon_srv@127.0.0.1", 1),
+        "mon_cli@127.0.0.1",
+        1,
+        DFlags::default(),
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        VmIdentity::new(&atoms_b, "mon_cli@127.0.0.1", 1),
+        "mon_srv@127.0.0.1",
+        1,
+        DFlags::default(),
+        &atoms_b,
+        &nodes_b,
+    );
+
+    let (_, pid_srv_a, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_other_a, _) = dir_a.reserve_pid_on(0);
+    let _actor_srv_a = make_actor(pid_srv_a);
+    assert!(dir_a.register_name(atoms_a.intern("monitored_srv"), pid_srv_a));
+
+    let (_, pid_watcher_b, _) = dir_b.reserve_pid_on(0);
+    let mut actor_watcher_b = make_actor(pid_watcher_b);
+    let mut wheel_b = LocalTimerWheel::new(1);
+
+    // 1. Watcher on node B monitors `{monitored_srv, 'mon_srv@127.0.0.1'}` by registered name!
+    peer_b
+        .send_dop_monitor_p(
+            pid_watcher_b,
+            CoreMonitorTarget::RegisteredName {
+                name_atom: atoms_b.intern("monitored_srv"),
+            },
+            99_001,
+            None,
+            &atoms_b,
+            &nodes_b,
+        )
+        .unwrap();
+    peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert_eq!(peer_a.active_inbound_monitor_count(), 1);
+
+    // 2. `pid_srv_a` sends a `256 KiB` fragmented reply (`SenderKey::Pid(pid_srv_a.0)`) and
+    //    IMMEDIATELY exits `normal`, while `pid_other_a` queues a small message to `pid_watcher_b`!
+    let (sched_wb, gen_wb, lid_wb) = pid_watcher_b.as_pid().unwrap();
+    let serial_wb = (u32::from(sched_wb) << 14) | u32::from(gen_wb);
+
+    let mut owner_a = RegionOwner::with_capacity(4096, 512);
+    let hdr_ext_wb = RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(peer_a.peer_slot.0),
+        )
+        .0,
+    );
+    let pay_ext_wb = RawWord((u64::from(serial_wb) << 32) | u64::from(lid_wb));
+    let idx = owner_a.young_top;
+    owner_a.young[idx] = hdr_ext_wb;
+    owner_a.young[idx + 1] = pay_ext_wb;
+    owner_a.young_top = idx + 2;
+    let ext_wb_young = RawWord::direct(
+        dreamvm_core_word::TAG_BOXED,
+        dreamvm_core_word::SPACE_YOUNG,
+        idx,
+    );
+
+    let reply_bytes: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+    let reply_bin = owner_a.try_alloc_refc_bin(&reply_bytes).unwrap();
+    let srv_reply = owner_a
+        .try_alloc_tuple2(RawWord::atom(atoms_a.intern("srv_reply_256k")), reply_bin)
+        .unwrap();
+    let other_msg = owner_a
+        .try_alloc_tuple2(
+            RawWord::atom(atoms_a.intern("other_fast_msg")),
+            RawWord::small(1),
+        )
+        .unwrap();
+
+    owner_a.with_turn_read(srv_reply, |read, w| {
+        peer_a
+            .send_dop_send_from_turn_read(
+                dreamvm_distribution::SenderKey::Pid(pid_srv_a.0),
+                read,
+                ext_wb_young,
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+    let normal_slab = DetachedEtfSlab::new();
+    let (_, mon_notified) = peer_a
+        .notify_local_process_exit(
+            pid_srv_a,
+            &normal_slab.as_turn_read(),
+            RawWord::atom(atoms_a.intern("normal")),
+            None,
+            &mut Vec::new(),
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    assert_eq!(mon_notified, 1);
+
+    owner_a.with_turn_read(other_msg, |read, w| {
+        peer_a
+            .send_dop_send_from_turn_read(
+                dreamvm_distribution::SenderKey::Pid(pid_other_a.0),
+                read,
+                ext_wb_young,
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+
+    // 3. Drain fair interleaved wire frames and deliver into `peer_b`!
+    let wire = peer_a.drain_wire_bytes();
+    peer_b
+        .feed_wire_bytes(&wire, &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    drain_actor_signals(&mut actor_watcher_b, &dir_b, &mut wheel_b);
+
+    let mut mh = actor_watcher_b.hot.msg_head;
+    let mut sc = actor_watcher_b.hot.save_cursor;
+    let mut observed_tags = Vec::new();
+    while let Some(msg) = actor_watcher_b.exec.mailbox.pop_front(&mut mh, &mut sc) {
+        let tag = actor_watcher_b
+            .exec
+            .heap
+            .with_turn_read(msg, |read, bw| {
+                let tw = read.tuple_element_1based(bw, 1).unwrap().raw();
+                atoms_b.resolve(tw.as_atom().unwrap()).unwrap()
+            })
+            .unwrap();
+        observed_tags.push(tag);
+    }
+    assert_eq!(
+        observed_tags,
+        vec!["other_fast_msg", "srv_reply_256k", "DOWN"],
+        "Unrelated small send bypasses 256 KiB stream, while {{RegName, Node}} 'DOWN' strictly waits behind dying PID's 256 KiB reply"
+    );
+}

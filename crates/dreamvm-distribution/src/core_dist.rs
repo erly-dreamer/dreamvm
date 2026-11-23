@@ -863,8 +863,8 @@ pub struct CoreDistPeer {
     rx_tail: Vec<u8>,
     /// Tracked in-flight reassembly bytes per `seq_id` enforcing `max_peer_frag_bytes`.
     inflight_seq_bytes: HashMap<u64, usize>,
-    /// Active `(local_pid.0, remote_id_serial)` links with `peer_node`.
-    dist_links: Vec<(u64, u64)>,
+    /// Active `(local_pid.0, remote_slot, remote_id_serial)` links with `peer_node`.
+    dist_links: Vec<(u64, NodeSlot, u64)>,
     /// Pending outbound `DOP_UNLINK_ID` operations: `(local_pid.0, remote_id_serial) -> unlink_id`.
     pending_unlinks: HashMap<(u64, u64), u64>,
     /// Active outbound monitors created locally targeting `peer_node`: `mon_ref_id -> entry`.
@@ -1002,6 +1002,25 @@ impl CoreDistPeer {
         self.tx_queue.drain_all_wire_bytes()
     }
 
+    #[inline]
+    fn upsert_dist_link(
+        &mut self,
+        local_pid_raw: u64,
+        remote_slot: NodeSlot,
+        remote_id_serial: u64,
+    ) {
+        if let Some(existing) = self
+            .dist_links
+            .iter_mut()
+            .find(|(lp, _, rser)| *lp == local_pid_raw && *rser == remote_id_serial)
+        {
+            existing.1 = remote_slot;
+        } else {
+            self.dist_links
+                .push((local_pid_raw, remote_slot, remote_id_serial));
+        }
+    }
+
     // ========================================================================
     // Outbound Control & Message Encoders (Zero AST!)
     // ========================================================================
@@ -1036,14 +1055,12 @@ impl CoreDistPeer {
             atoms,
             nodes,
         )?;
-        let key = (from_local_pid.0, remote_id_serial);
-        if !self.dist_links.contains(&key) {
-            self.dist_links.push(key);
-        }
+        self.upsert_dist_link(from_local_pid.0, to_slot, remote_id_serial);
         // `link/1` during an unlink in progress makes the link active again, so the
         // pending unlink's acknowledgement no longer removes it
         // (`erl_proc_sig_queue.c`, `ERTS_SIG_Q_OP_UNLINK_ACK` matches `unlinking`).
-        self.pending_unlinks.remove(&key);
+        self.pending_unlinks
+            .remove(&(from_local_pid.0, remote_id_serial));
         Ok(())
     }
 
@@ -1059,7 +1076,7 @@ impl CoreDistPeer {
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
-        let (_, remote_id_serial) = read_external_pid_parts(remote_src, to_remote_pid)?;
+        let (remote_slot, remote_id_serial) = read_external_pid_parts(remote_src, to_remote_pid)?;
         let mut slab = DetachedEtfSlab::new();
         let remote_w = copy_word_into_slab(remote_src, to_remote_pid, &mut slab)?;
         let ctrl = alloc_slab_tuple(
@@ -1078,14 +1095,12 @@ impl CoreDistPeer {
             atoms,
             nodes,
         )?;
-        let key = (from_local_pid.0, remote_id_serial);
-        if !self.dist_links.contains(&key) {
-            self.dist_links.push(key);
-        }
+        self.upsert_dist_link(from_local_pid.0, remote_slot, remote_id_serial);
         // `link/1` during an unlink in progress makes the link active again, so the
         // pending unlink's acknowledgement no longer removes it
         // (`erl_proc_sig_queue.c`, `ERTS_SIG_Q_OP_UNLINK_ACK` matches `unlinking`).
-        self.pending_unlinks.remove(&key);
+        self.pending_unlinks
+            .remove(&(from_local_pid.0, remote_id_serial));
         Ok(())
     }
 
@@ -1580,7 +1595,8 @@ impl CoreDistPeer {
         Ok(())
     }
 
-    /// Queues `DOP_MONITOR_P_EXIT (21)` (or `DOP_PAYLOAD_MONITOR_P_EXIT (28)` if negotiated).
+    /// Queues `DOP_MONITOR_P_EXIT (21)` (or `DOP_PAYLOAD_MONITOR_P_EXIT (28)` if negotiated),
+    /// defaulting causal sender attribution to `from_proc` when `from_proc` is a local PID.
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if the reference exceeds 5 words or ETF encoding fails.
@@ -1591,6 +1607,41 @@ impl CoreDistPeer {
         watcher_slot: NodeSlot,
         watcher_id_serial: u64,
         remote_ref: RemoteWireRef,
+        reason_src: &impl RawWordSource,
+        reason: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let sender = from_proc
+            .as_pid()
+            .map_or(SenderKey::Anonymous, |_| SenderKey::Pid(from_proc.0));
+        self.send_dop_monitor_p_exit_for_sender(
+            from_proc,
+            watcher_slot,
+            watcher_id_serial,
+            remote_ref,
+            sender,
+            reason_src,
+            reason,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Queues `DOP_MONITOR_P_EXIT (21)` (or `DOP_PAYLOAD_MONITOR_P_EXIT (28)` if negotiated)
+    /// under an explicit causal `sender` key so `'DOWN'` frames from `{RegName, Node}`-monitored
+    /// processes wait behind any in-flight `'F'` fragments sent by the dying PID.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if the reference exceeds 5 words or ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_monitor_p_exit_for_sender(
+        &mut self,
+        from_proc: RawWord,
+        watcher_slot: NodeSlot,
+        watcher_id_serial: u64,
+        remote_ref: RemoteWireRef,
+        sender: SenderKey,
         reason_src: &impl RawWordSource,
         reason: RawWord,
         atoms: &AtomTable,
@@ -1611,7 +1662,9 @@ impl CoreDistPeer {
                     ref_w,
                 ],
             );
-            self.encode_ctrl_and_payload(&ctrl_slab, ctrl, reason_src, reason, atoms, nodes)
+            self.encode_ctrl_and_payload_for_sender(
+                &ctrl_slab, ctrl, sender, reason_src, reason, atoms, nodes,
+            )
         } else {
             let reason_w = copy_word_into_slab(reason_src, reason, &mut ctrl_slab)?;
             let ctrl = alloc_slab_tuple(
@@ -1624,7 +1677,7 @@ impl CoreDistPeer {
                     reason_w,
                 ],
             );
-            self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)
+            self.encode_ctrl_only_for_sender(&ctrl_slab, ctrl, false, sender, atoms, nodes)
         }
     }
 
@@ -1813,10 +1866,7 @@ impl CoreDistPeer {
         local_pid: RawWord,
     ) -> Option<u64> {
         if (flags & 1) != 0 {
-            let key = (local_pid.0, watcher_id_serial);
-            if !self.dist_links.contains(&key) {
-                self.dist_links.push(key);
-            }
+            self.upsert_dist_link(local_pid.0, watcher_slot, watcher_id_serial);
         }
         if (flags & 2) != 0 {
             let mon_tag = self.next_inbound_mon_tag;
@@ -3131,9 +3181,7 @@ impl CoreDistPeer {
                         target_pid: Some(to_pid),
                     }));
                 }
-                if !self.dist_links.contains(&link_key) {
-                    self.dist_links.push(link_key);
-                }
+                self.upsert_dist_link(to_pid.0, from_slot, from_id_serial);
                 let delivered = dir.send_signal(
                     to_pid,
                     SignalEnvelope::RemoteLinked {
@@ -3141,10 +3189,11 @@ impl CoreDistPeer {
                     },
                 );
                 if !delivered {
-                    self.dist_links.retain(|&k| k != link_key);
+                    self.dist_links
+                        .retain(|&(lp, _, rser)| (lp, rser) != link_key);
                     self.enqueue_noproc_exit_for_dead_target(
                         to_pid,
-                        from_w,
+                        from_slot,
                         from_id_serial,
                         atoms,
                         nodes,
@@ -3171,7 +3220,8 @@ impl CoreDistPeer {
                     .pending_unlinks
                     .contains_key(&(to_pid.0, from_id_serial))
                 {
-                    self.dist_links.retain(|&k| k != (to_pid.0, from_id_serial));
+                    self.dist_links
+                        .retain(|&(lp, _, rser)| (lp, rser) != (to_pid.0, from_id_serial));
                     let _ = dir.send_signal(
                         to_pid,
                         SignalEnvelope::RemoteUnlinked {
@@ -3212,7 +3262,7 @@ impl CoreDistPeer {
                 // The local `unlink/1` already removed the process's own link.
                 if self.pending_unlinks.get(&key).copied() == Some(unlink_id) {
                     self.pending_unlinks.remove(&key);
-                    self.dist_links.retain(|&k| k != key);
+                    self.dist_links.retain(|&(lp, _, rser)| (lp, rser) != key);
                 }
                 Ok(Some(CoreDistEvent::UnlinkAck {
                     unlink_id,
@@ -3376,7 +3426,8 @@ impl CoreDistPeer {
                     // `DOP_UNLINK_ID` is awaiting its `DOP_UNLINK_ID_ACK`.
                     return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
                 }
-                self.dist_links.retain(|&k| k != link_key);
+                self.dist_links
+                    .retain(|&(lp, _, rser)| (lp, rser) != link_key);
                 let reason = detached_slab_to_term(slab, reason_w);
                 if dir.send_signal(
                     to_pid,
@@ -3715,10 +3766,7 @@ impl CoreDistPeer {
                     self.validate_peer_bound_pid(&slab, result_w, nodes)
                 {
                     if (flags & 1) != 0 {
-                        let key = (to_pid.0, spawn_id_serial);
-                        if !self.dist_links.contains(&key) {
-                            self.dist_links.push(key);
-                        }
+                        self.upsert_dist_link(to_pid.0, spawn_slot, spawn_id_serial);
                         let _ = dir.send_signal(
                             to_pid,
                             SignalEnvelope::RemoteLinked {
@@ -4025,14 +4073,13 @@ impl CoreDistPeer {
     fn enqueue_noproc_exit_for_dead_target(
         &mut self,
         local_dead_pid: RawWord,
-        remote_pid: RawWord,
+        remote_slot: NodeSlot,
         remote_id_serial: u64,
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
         let mut temp = DetachedEtfSlab::new();
-        let _ = remote_pid;
-        let to_w = alloc_external_pid_into_slab(&mut temp, self.peer_slot, remote_id_serial);
+        let to_w = alloc_external_pid_into_slab(&mut temp, remote_slot, remote_id_serial);
         let noproc = RawWord::atom(self.atoms_id.noproc);
         self.send_dop_exit(
             local_dead_pid,
@@ -4068,9 +4115,9 @@ impl CoreDistPeer {
         nodes: &NodeIdentityTable,
     ) -> Result<(usize, usize), CoreDistErr> {
         let mut linked_remotes = Vec::new();
-        self.dist_links.retain(|&(lp, rp)| {
+        self.dist_links.retain(|&(lp, rslot, rp)| {
             if lp == local_pid.0 {
-                linked_remotes.push(rp);
+                linked_remotes.push((rslot, rp));
                 false
             } else {
                 true
@@ -4094,20 +4141,16 @@ impl CoreDistPeer {
 
         let link_count = linked_remotes.len();
         let mut serial = seq_token.map(|t| t.serial);
-        for remote_id_serial in linked_remotes {
+        for (remote_slot, remote_id_serial) in linked_remotes {
             let mut ext_slab = DetachedEtfSlab::new();
-            let to_w =
-                alloc_external_pid_into_slab(&mut ext_slab, self.peer_slot, remote_id_serial);
+            let to_w = alloc_external_pid_into_slab(&mut ext_slab, remote_slot, remote_id_serial);
             let mut tok_slab = DetachedEtfSlab::new();
             let tok_w = match (seq_token, serial.as_mut()) {
                 (Some(token), Some(serial)) => {
                     *serial += 1;
                     let mut to_slab = DetachedEtfSlab::new();
-                    let to = alloc_external_pid_into_slab(
-                        &mut to_slab,
-                        self.peer_slot,
-                        remote_id_serial,
-                    );
+                    let to =
+                        alloc_external_pid_into_slab(&mut to_slab, remote_slot, remote_id_serial);
                     traced.push((*serial, detached_slab_to_term(to_slab, to)));
                     Some(seq_token_into_slab(token, *serial, &mut tok_slab)?)
                 }
@@ -4132,11 +4175,12 @@ impl CoreDistPeer {
                 Some(name_atom) => RawWord::atom(name_atom),
                 None => m.target_pid,
             };
-            self.send_dop_monitor_p_exit(
+            self.send_dop_monitor_p_exit_for_sender(
                 from_proc,
                 m.watcher_slot,
                 m.watcher_id_serial,
                 m.remote_ref,
+                SenderKey::Pid(m.target_pid.0),
                 reason_src,
                 reason,
                 atoms,
@@ -4192,13 +4236,13 @@ impl CoreDistPeer {
 
         // Each link gets its own `{'EXIT', RemotePid, noconnection}`.
         let mut links_notified = 0usize;
-        for (local_pid_raw, remote_id_serial) in links {
+        for (local_pid_raw, remote_slot, remote_id_serial) in links {
             let local_pid = RawWord(local_pid_raw);
             if dir.send_signal(
                 local_pid,
                 SignalEnvelope::RemoteExit {
-                    link: remote_link(self.peer_slot, remote_id_serial),
-                    sender: detached_external_pid(self.peer_slot, remote_id_serial),
+                    link: remote_link(remote_slot, remote_id_serial),
+                    sender: detached_external_pid(remote_slot, remote_id_serial),
                     reason: DetachedTerm::immediate(RawWord::atom(noconn_atom)),
                     linked: true,
                 },
