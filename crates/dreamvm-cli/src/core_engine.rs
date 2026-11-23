@@ -117,6 +117,11 @@ pub(crate) fn build_core_vm_configured(
         "dreamvm_native.beam",
     )
     .map_err(|e| format!("failed to load the dreamvm_native support module: {e}"))?;
+    vm.load_bytes(
+        dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
+        "dreamvm_debug.beam",
+    )
+    .map_err(|e| format!("failed to load the dreamvm_debug support module: {e}"))?;
     vm.set_online_schedulers(online);
     vm.enable_real_time_clock();
     if crate::dev_cmd::is_dev_mode_active() {

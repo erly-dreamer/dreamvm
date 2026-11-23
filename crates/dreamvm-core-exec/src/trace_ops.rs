@@ -2765,6 +2765,41 @@ fn eval_register(
     {
         return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
     }
+    if pid_w.as_pid().is_some()
+        && kctx
+            .dir
+            .any_recent_crash
+            .load(core::sync::atomic::Ordering::Relaxed)
+    {
+        let now_ns = env.timer_wheel.current_ms.saturating_mul(1_000_000);
+        if kctx.dir.should_auto_arm_shadow(
+            dreamvm_core_actor::RecentCrashKey::RegisteredName(name_atom),
+            now_ns,
+        ) {
+            if pid_w == env.self_pid {
+                *kctx.gates |= dreamvm_core_actor::gate_bits::SHADOW_STACK
+                    | dreamvm_core_actor::gate_bits::JIT_EXCLUDE;
+                let cold = env
+                    .cold_suspended
+                    .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+                if cold.shadow_ring.is_none() {
+                    cold.shadow_ring = Some(Box::new(dreamvm_core_actor::ShadowRing::new()));
+                }
+                cold.shadow_backtrace_depth = Some(32);
+            } else {
+                let _ = kctx.dir.send_signal(
+                    pid_w,
+                    dreamvm_core_actor::SignalEnvelope::DebugControl(
+                        dreamvm_core_actor::DebugControlOp::ArmShadow {
+                            head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
+                            tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
+                            backtrace_depth: Some(32),
+                        },
+                    ),
+                );
+            }
+        }
+    }
     if let Some(cs) = env.code_server {
         if name_atom == dreamvm_core_word::ATOM_INIT && pid_w.as_pid().is_some() {
             let _ = cs.boot_init.set(pid_w);

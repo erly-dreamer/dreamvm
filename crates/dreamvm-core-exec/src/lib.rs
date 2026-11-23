@@ -20,6 +20,7 @@ pub const DREAMVM_USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user
 pub mod backtrace;
 pub mod beam_ops;
 pub mod cluster;
+pub mod dream_debug;
 mod emulator_log;
 mod erl_ddll;
 mod erl_debugger;

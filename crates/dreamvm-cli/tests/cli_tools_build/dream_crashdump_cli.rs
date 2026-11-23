@@ -105,7 +105,13 @@ fn crashdump_on_missing_file_is_a_usage_error() {
 fn crashdump_query_supports_summary_and_section_tiers() {
     let path = write_temp_crashdump();
     let summary_out = dreamvm_cli()
-        .args(["crashdump", "query", path.to_str().unwrap(), "--tier", "summary"])
+        .args([
+            "crashdump",
+            "query",
+            path.to_str().unwrap(),
+            "--tier",
+            "summary",
+        ])
         .assert()
         .success();
     let summary: serde_json::Value =

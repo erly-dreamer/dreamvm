@@ -1062,6 +1062,20 @@ fn materialize_slab_into(
 // Cross-Scheduler MPSC `SignalEnvelope`, `Doorbell`, & `PidSlotDirectory`
 // ============================================================================
 
+/// Asynchronous per-actor debug gate mutation (`dreamvm_debug` / DAP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugControlOp {
+    ArmShadow {
+        head_cap: usize,
+        tail_cap: usize,
+        backtrace_depth: Option<u32>,
+    },
+    DisarmShadow,
+    ArmBreak {
+        on: bool,
+    },
+}
+
 /// Causal cross-scheduler OTP signal envelope queued on a target `PidSlot`.
 #[derive(Debug)]
 pub enum SignalEnvelope {
@@ -1238,6 +1252,8 @@ pub enum SignalEnvelope {
     /// A dirty NIF job this process started has finished off the scheduler. The
     /// process re-runs the parked call, which takes the job's result.
     DirtyNifDone,
+    /// Per-actor `SHADOW_STACK` / `DEBUG_BREAK` gate mutation (`dreamvm_debug`).
+    DebugControl(DebugControlOp),
     PollHome,
 }
 
@@ -1487,6 +1503,8 @@ pub struct PidSlot {
     pub parked_frame_overflow: AtomicBool,
     /// `OriginAlloc` `u16` account slot attributed to a native Rust process (`0` for BEAM).
     pub native_origin_slot: AtomicU16,
+    /// Spawning parent / supervisor PID word (`0` when unlinked/root), used for `tree` freeze scope.
+    pub parent_pid: AtomicU64,
     /// Active [`crate::WaitBucket`] (`0..=4`), single-writer on the owning scheduler.
     wait_bucket: AtomicU8,
     /// Timestamp (`ns`) when the actor entered `wait_bucket`.
@@ -1540,6 +1558,7 @@ impl PidSlot {
             parked_frame_mods: core::array::from_fn(|_| AtomicU32::new(u32::MAX)),
             parked_frame_overflow: AtomicBool::new(false),
             native_origin_slot: AtomicU16::new(0),
+            parent_pid: AtomicU64::new(0),
             wait_bucket: AtomicU8::new(crate::WaitBucket::RunQueueWait as u8),
             wait_since_ns: AtomicU64::new(0),
             executing_ns: AtomicU64::new(0),
@@ -1707,6 +1726,7 @@ impl PidSlot {
             .store(MaxHeapSize::DEFAULT.pack(), Ordering::Relaxed);
         self.off_heap_message_queue.store(false, Ordering::Relaxed);
         self.native_origin_slot.store(0, Ordering::Relaxed);
+        self.parent_pid.store(0, Ordering::Relaxed);
         self.wait_bucket
             .store(crate::WaitBucket::RunQueueWait as u8, Ordering::Relaxed);
         self.wait_since_ns.store(0, Ordering::Relaxed);
@@ -3459,6 +3479,13 @@ pub struct PidSlotDirectory {
     pub shard_flight_rings: Vec<Arc<crate::FlightRing>>,
     /// Bounded registry of crash-frozen [`crate::IncidentRecord`]s (`dreamvm:incident_info/1`).
     pub incidents: crate::IncidentRegistry,
+    /// Single relaxed `AtomicBool` fast-path gate (`false` in healthy steady state) guarding
+    /// post-crash `SHADOW_STACK` auto-arming on `spawn` / `register`.
+    pub any_recent_crash: AtomicBool,
+    /// Bounded set of recently crashed worker keys (`(registered_name | initial_mfa)`).
+    pub recently_crashed: crate::RecentlyCrashedSet,
+    /// Active scoped debugger freezes (`process | tree | node`) and auto-thaw leases.
+    pub debug_freezes: crate::DebugFreezeTable,
 }
 
 impl PidSlotDirectory {
@@ -3518,7 +3545,33 @@ impl PidSlotDirectory {
             statistics: VmStatistics::new(),
             shard_flight_rings,
             incidents: crate::IncidentRegistry::new(),
+            any_recent_crash: AtomicBool::new(false),
+            recently_crashed: crate::RecentlyCrashedSet::new(),
+            debug_freezes: crate::DebugFreezeTable::new(),
         })
+    }
+
+    /// Records an abnormal worker crash key for automatic post-crash `SHADOW_STACK` arming
+    /// on the next respawn.
+    pub fn record_abnormal_crash(&self, key: crate::RecentCrashKey, now_ns: u64) -> u32 {
+        let count = self.recently_crashed.record_crash(key, now_ns);
+        self.any_recent_crash.store(true, Ordering::Relaxed);
+        count
+    }
+
+    /// Single-instruction relaxed load fast path (`false` in healthy steady state); only
+    /// consults [`RecentlyCrashedSet`] when `any_recent_crash` is `true`.
+    #[inline(always)]
+    #[must_use]
+    pub fn should_auto_arm_shadow(&self, key: crate::RecentCrashKey, now_ns: u64) -> bool {
+        if !self.any_recent_crash.load(Ordering::Relaxed) {
+            return false;
+        }
+        let matched = self.recently_crashed.matches(key, now_ns);
+        if !matched && self.recently_crashed.is_empty() {
+            self.any_recent_crash.store(false, Ordering::Relaxed);
+        }
+        matched
     }
 
     /// Merges coherent events across all per-scheduler `FlightRing`s ordered by `(ts/seq)`.
@@ -3536,6 +3589,38 @@ impl PidSlotDirectory {
     #[must_use]
     pub fn native_type_name_of(&self, pid: RawWord) -> Option<u32> {
         self.native_type_name(pid)
+    }
+
+    /// Computes the transitive child subtree rooted at `root` (`root` plus any live process
+    /// whose `parent_pid` chain leads to `root`).
+    #[must_use]
+    pub fn collect_process_subtree(&self, root: RawWord) -> Vec<RawWord> {
+        if !self.is_alive(root) {
+            return Vec::new();
+        }
+        let mut live_with_parent: Vec<(RawWord, u64)> = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.slots.read().unwrap_or_else(|e| e.into_inner());
+            for (slot_idx, ps) in guard.iter().enumerate() {
+                if let Some(generation) = ps.live_generation() {
+                    let pid = RawWord::local_pid(shard.sched_id, generation, slot_idx as u32);
+                    let parent = ps.parent_pid.load(Ordering::Acquire);
+                    live_with_parent.push((pid, parent));
+                }
+            }
+        }
+        let mut subtree = vec![root];
+        let mut cursor = 0;
+        while cursor < subtree.len() {
+            let cur = subtree[cursor].0;
+            cursor += 1;
+            for &(cand, parent) in &live_with_parent {
+                if parent == cur && !subtree.contains(&cand) {
+                    subtree.push(cand);
+                }
+            }
+        }
+        subtree
     }
 
     /// Marks whether every scheduler shard runs on its own dedicated OS thread
@@ -4325,6 +4410,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::AliasExit { .. }
                 | SignalEnvelope::ProcessInfoReply { .. }
                 | SignalEnvelope::DirtyNifDone
+                | SignalEnvelope::DebugControl(_)
                 | SignalEnvelope::Suspend(
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
@@ -4711,7 +4797,10 @@ impl PidSlotDirectory {
             pending,
             type_name: self.native_type_name(pid),
             origin_slot: slot.native_origin_slot(),
-            vm_heap_bytes: slot.total_heap_words.load(Ordering::Acquire).saturating_mul(8),
+            vm_heap_bytes: slot
+                .total_heap_words
+                .load(Ordering::Acquire)
+                .saturating_mul(8),
             queue_depth: slot
                 .msg_queue_len
                 .load(Ordering::Acquire)
@@ -5482,6 +5571,47 @@ pub fn fold_signal_into_actor(
                     .dirty_nif_done = true;
             }
             SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::DebugControl(op) => {
+            let cold = actor
+                .exec
+                .cold_suspended
+                .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+            match op {
+                DebugControlOp::ArmShadow {
+                    head_cap,
+                    tail_cap,
+                    backtrace_depth,
+                } => {
+                    actor.hot.gates |=
+                        crate::gate_bits::SHADOW_STACK | crate::gate_bits::JIT_EXCLUDE;
+                    cold.shadow_ring = Some(Box::new(crate::ShadowRing::with_capacities(
+                        head_cap, tail_cap,
+                    )));
+                    cold.shadow_backtrace_depth = backtrace_depth;
+                }
+                DebugControlOp::DisarmShadow => {
+                    actor.hot.gates &= !crate::gate_bits::SHADOW_STACK;
+                    if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0 {
+                        actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
+                    }
+                    cold.shadow_ring = None;
+                    cold.shadow_backtrace_depth = None;
+                }
+                DebugControlOp::ArmBreak { on } => {
+                    if on {
+                        actor.hot.gates |=
+                            crate::gate_bits::DEBUG_BREAK | crate::gate_bits::JIT_EXCLUDE;
+                    } else {
+                        actor.hot.gates &= !crate::gate_bits::DEBUG_BREAK;
+                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0 {
+                            actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
+                        }
+                        cold.cow_step_skip = None;
+                    }
+                }
+            }
+            SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::DisplayBacktrace { requester, tag } => {
             // A scheduler that runs BEAM code renders the dump before folding; a

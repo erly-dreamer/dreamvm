@@ -995,14 +995,25 @@ fn enter_same_pid_beam_apply(
     actor.hot.home_tag = HomeTag::Beam;
     actor.hot.gates |= gate_bits::SUSPENDED_CONT;
     let prev_home = core::mem::replace(&mut actor.exec.home, ExecutionHome::Beam(beam_home));
-    actor
-        .cold_mut()
-        .suspended_continuations
-        .push(SuspendedContinuation {
-            parked_home_tag: prev_tag,
-            parked_home: prev_home,
-            catch_exceptions,
+    let bkind = match prev_tag {
+        HomeTag::RustService => dreamvm_core_actor::BoundaryKind::Service,
+        _ => dreamvm_core_actor::BoundaryKind::Import,
+    };
+    let cold = actor.cold_mut();
+    cold.boundary_stack
+        .push(dreamvm_core_actor::BoundaryMarker {
+            mod_atom,
+            fun_atom,
+            arity,
+            kind: bkind,
+            home_tag: prev_tag as u8,
+            _pad: [0; 5],
         });
+    cold.suspended_continuations.push(SuspendedContinuation {
+        parked_home_tag: prev_tag,
+        parked_home: prev_home,
+        catch_exceptions,
+    });
 
     TurnOutcome::YIELD
 }
@@ -1038,12 +1049,10 @@ pub fn try_resume_suspended_continuation(
     if !can_catch {
         return false;
     }
-    let Some(sc) = actor
-        .exec
-        .cold_suspended
-        .as_mut()
-        .and_then(|c| c.suspended_continuations.pop())
-    else {
+    let Some(sc) = actor.exec.cold_suspended.as_mut().and_then(|c| {
+        let _ = c.boundary_stack.pop();
+        c.suspended_continuations.pop()
+    }) else {
         return false;
     };
     if actor

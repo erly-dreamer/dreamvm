@@ -49,4 +49,19 @@ impl LineBreakpoints {
         armed.retain(|&(m, _)| m != module);
         self.any.store(!armed.is_empty(), Ordering::Release);
     }
+
+    pub(crate) fn lines_of(&self, module: u32) -> Vec<u32> {
+        if !self.has_any() {
+            return Vec::new();
+        }
+        let mut out: Vec<u32> = self
+            .armed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|&(m, line)| (m == module).then_some(line))
+            .collect();
+        out.sort_unstable();
+        out
+    }
 }

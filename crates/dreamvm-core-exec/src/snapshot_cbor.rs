@@ -9,8 +9,8 @@ use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_logging::crashdump::{
     CrashDump, FlightEventEntry, FlightRingCoverage, IncidentEntry, MemoryStats, ModuleInfo,
-    NativeActorEntry, NodeInfo, ProcessInfo, SchedulerInfo, SnapshotPreface, SnapshotTier,
-    TruncationMarker, WaitProfileEntry, write_crashdump,
+    NativeActorEntry, NodeInfo, ProcessInfo, SchedulerInfo, ShadowStackEntry, SnapshotPreface,
+    SnapshotTier, TruncationMarker, WaitProfileEntry, write_crashdump,
 };
 
 /// Options controlling `dreamvm:snapshot/1` and live crashdump population.
@@ -171,9 +171,7 @@ pub fn capture_live_crashdump(
 
             let pid_str = format_pid_for_dump(pid);
             if wants("processes") {
-                let reg_name = dir
-                    .registered_name_of(pid)
-                    .and_then(|a| atoms.resolve(a));
+                let reg_name = dir.registered_name_of(pid).and_then(|a| atoms.resolve(a));
                 let bits = slot
                     .proc_flags_bits
                     .load(std::sync::atomic::Ordering::Acquire);
@@ -355,6 +353,28 @@ pub fn capture_live_crashdump(
                 continue;
             }
             let pid_str = format_pid_for_dump(rec.crashed_pid);
+            let shadow_strs: Vec<String> = rec
+                .shadow_frames
+                .iter()
+                .map(|sf| {
+                    let loc = match (&sf.file, sf.line) {
+                        (Some(f), l) if l > 0 => format!(" ({f}:{l})"),
+                        _ => String::new(),
+                    };
+                    if sf.repeats > 1 {
+                        format!("{} x{}{loc}", sf.mfa, sf.repeats)
+                    } else {
+                        format!("{}{loc}", sf.mfa)
+                    }
+                })
+                .collect();
+            if !shadow_strs.is_empty() && wants("shadow_stacks") {
+                dump.shadow_stacks.push(ShadowStackEntry {
+                    pid: pid_str.clone(),
+                    frames: shadow_strs.clone(),
+                    elided_gap: rec.shadow_dropped,
+                });
+            }
             dump.incidents.push(IncidentEntry {
                 incident_id: rec.id.0,
                 timestamp_ns: rec.timestamp_ns,
@@ -380,6 +400,11 @@ pub fn capture_live_crashdump(
                 }),
                 native_backtrace: rec.native_backtrace,
                 inspected_state: rec.inspected_state,
+                fingerprint: rec.fingerprint,
+                occurrence: rec.occurrence,
+                stitched_stack: rec.stitched_stack,
+                shadow_frames: shadow_strs,
+                shadow_dropped: rec.shadow_dropped,
             });
         }
     }

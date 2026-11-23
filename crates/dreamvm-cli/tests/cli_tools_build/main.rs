@@ -11,6 +11,7 @@ mod dream_common_test_suite_diff;
 mod dream_cover_live_run_diff;
 mod dream_crashdump_cli;
 mod dream_ct_run_oracle;
+mod dream_debug_dap_cli;
 mod dream_debugger_inspection_diff;
 mod dream_dialyzer_live_analysis_diff;
 mod dream_dot_erlang_startup_diff;

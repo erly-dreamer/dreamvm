@@ -15,6 +15,9 @@ pub const DREAMVM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm.beam"
 /// `dreamvm_native:get_state/1,2` (`sources/dreamvm_native.erl`).
 pub const DREAMVM_NATIVE_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_native.beam");
 
+/// `dreamvm_debug:*` (`sources/dreamvm_debug.erl`).
+pub const DREAMVM_DEBUG_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_debug.beam");
+
 /// The embedded `init` surrogate (`sources/dreamvm_host_init.erl`).
 #[cfg(feature = "beam")]
 pub(crate) const DREAMVM_HOST_INIT_BEAM: &[u8] =
@@ -30,6 +33,7 @@ pub(crate) const DREAMVM_BOOT_DRIVER_BEAM: &[u8] =
 pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
     DREAMVM_MODULE_BEAM,
     DREAMVM_NATIVE_MODULE_BEAM,
+    DREAMVM_DEBUG_MODULE_BEAM,
     DREAMVM_HOST_INIT_BEAM,
     DREAMVM_BOOT_DRIVER_BEAM,
     dreamvm_core_exec::DREAMVM_USER_IO_BEAM,

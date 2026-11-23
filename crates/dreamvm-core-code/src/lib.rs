@@ -871,6 +871,7 @@ impl BifIC {
 // Jump Tables & `.beam` Side-Table Descriptors Accounted Under `OriginAlloc<Code>`
 // ============================================================================
 
+#[derive(Clone)]
 pub enum JumpTableDesc {
     /// `O(1)` dense small-integer jump table (`select_val` over contiguous integer ranges).
     DenseInt {
@@ -988,6 +989,7 @@ impl JumpTableDesc {
 }
 
 /// Maps compile-time `receive` block IDs to actor mailbox marker slots (`0..4`).
+#[derive(Clone)]
 pub struct RecvMarkerTable {
     pub slots: Box<[u32], OriginAlloc<Code>>,
 }
@@ -1142,10 +1144,12 @@ pub struct TaggedTupleDesc {
     pub tag_atom: u32,
 }
 
+#[derive(Clone)]
 pub struct TupleBuildDesc {
     pub elems: Box<[Op16], OriginAlloc<Code>>,
 }
 
+#[derive(Clone)]
 pub struct UpdateRecordDesc {
     pub size: u32,
     pub src: Op16,
@@ -1202,11 +1206,13 @@ impl FunCode<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct MakeFunDesc {
     pub lambda_idx: u32,
     pub env: Box<[Op16], OriginAlloc<Code>>,
 }
 
+#[derive(Clone)]
 pub struct MapOpDesc {
     pub fail_pc: u32,
     pub src: Op16,
@@ -1239,6 +1245,7 @@ pub struct BsTailDesc {
     pub exact: bool,
 }
 
+#[derive(Clone)]
 pub enum BsGeneralOp {
     Int {
         ctx: Op16,
@@ -1287,12 +1294,14 @@ pub enum BsGeneralOp {
     NeverMatches,
 }
 
+#[derive(Clone)]
 pub struct BsGeneralDesc {
     pub fail_pc: u32,
     pub op: BsGeneralOp,
 }
 
 /// Lowered segment operation for `Opcode::BBsCreateBin`.
+#[derive(Clone)]
 pub enum BsCreateSegOp {
     Integer {
         seg: u32,
@@ -1358,6 +1367,7 @@ impl BsCreateSegOp {
     }
 }
 
+#[derive(Clone)]
 pub struct BsCreateBinDesc {
     pub fail_pc: u32,
     pub dst: Reg16,
@@ -1366,6 +1376,7 @@ pub struct BsCreateBinDesc {
 }
 
 /// OTP 29 native-record definition decoded from the `"Recs"` chunk.
+#[derive(Clone)]
 pub struct RecordDefDesc {
     pub name_atom: u32,
     pub is_exported: bool,
@@ -1376,6 +1387,7 @@ pub struct RecordDefDesc {
 }
 
 /// Lowered OTP 29 native-record instruction descriptor (`Opcode::BNativeRecord`).
+#[derive(Clone)]
 pub enum NativeRecordOp {
     Put {
         fail_pc: u32,
@@ -1563,6 +1575,9 @@ pub const TRAP_HALT_MAGIC: u32 = 0x4841_4C54;
 /// High-32-bit tag in `TurnOutcome::TRAP` `payload` committing a staged `code:load_binary/3`
 /// or `erlang:load_module/2` `.beam` payload for `mod_atom` (`payload as u32`).
 pub const TRAP_LOAD_BINARY_MAGIC: u32 = 0x4C42_494E;
+/// High-32-bit tag in `TurnOutcome::TRAP` `payload` indicating an actor with `DEBUG_BREAK`
+/// hit an armed CoW line breakpoint at `line` (`payload as u32`).
+pub const TRAP_COW_DEBUG_BREAK_MAGIC: u32 = 0x4442_4742;
 
 #[inline(always)]
 pub const fn pack_on_load_trap_payload(mod_atom: u32) -> u64 {
@@ -1620,6 +1635,13 @@ pub fn is_kernel_bif_stub(module: &str, function: &str, arity: u8) -> bool {
             | ("erl_ddll", "monitor", 2)
             | ("erl_ddll", "demonitor", 1)
             | ("erl_ddll", "format_error_int", 1)
+            | ("dreamvm_debug", "shadow_stack", 1 | 2)
+            | ("dreamvm_debug", "arm_break", 2)
+            | ("dreamvm_debug", "breakpoint", 3)
+            | ("dreamvm_debug", "breakpoints", 1)
+            | ("dreamvm_debug", "freeze", 2 | 3)
+            | ("dreamvm_debug", "thaw", 1)
+            | ("dreamvm_debug", "guardrails", 0)
     )
 }
 
@@ -1673,6 +1695,20 @@ pub const fn pack_load_binary_trap_payload(mod_atom: u32) -> u64 {
 #[inline(always)]
 pub const fn unpack_load_binary_trap_payload(payload: u64) -> Option<u32> {
     if (payload >> 32) as u32 == TRAP_LOAD_BINARY_MAGIC {
+        Some(payload as u32)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub const fn pack_cow_debug_break_trap_payload(line: u32) -> u64 {
+    ((TRAP_COW_DEBUG_BREAK_MAGIC as u64) << 32) | (line as u64)
+}
+
+#[inline(always)]
+pub const fn unpack_cow_debug_break_trap_payload(payload: u64) -> Option<u32> {
+    if (payload >> 32) as u32 == TRAP_COW_DEBUG_BREAK_MAGIC {
         Some(payload as u32)
     } else {
         None
@@ -1865,6 +1901,10 @@ pub struct CodeModule {
     pub line_breakpoints_instrumented: bool,
     /// Each instrumented `debug_line`'s [`Opcode::BDebugLine`] pc and line, in pc order.
     pub debug_line_sites: Box<[DebugLineSite], OriginAlloc<Code>>,
+    /// `true` on a per-actor CoW `ModuleGenerationSlot.instrumented` clone woven from `line_spans`.
+    pub cow_line_debug: bool,
+    /// Sorted `(pc, line)` executable line entry sites on a CoW-instrumented `CodeModule`.
+    pub cow_line_sites: Box<[DebugLineSite], OriginAlloc<Code>>,
     /// `code:get_debug_info/1`'s literal list for a module with a debug table:
     /// its located items when loaded instrumented, else `[]`.
     pub debug_info_lit: RawWord,
@@ -1962,6 +2002,8 @@ impl CodeModule {
             has_debug_table: false,
             line_breakpoints_instrumented: false,
             debug_line_sites: alloc_code_slice(&[]),
+            cow_line_debug: false,
+            cow_line_sites: alloc_code_slice(&[]),
             debug_info_lit: RawWord::nil(),
             lit_table_roots: alloc_code_slice(&[]),
             imports_table: alloc_code_slice(&[]),
@@ -2571,6 +2613,158 @@ impl CodeModule {
         self.line_spans.iter().any(|span| span.line == line)
     }
 
+    /// Sorted deduplicated executable line numbers carried by this module's line/debug tables.
+    #[must_use]
+    pub fn executable_lines(&self) -> Vec<u32> {
+        let mut lines: Vec<u32> = self
+            .line_spans
+            .iter()
+            .filter_map(|s| (s.line > 0).then_some(s.line))
+            .chain(
+                self.debug_line_sites
+                    .iter()
+                    .filter_map(|s| (s.line > 0).then_some(s.line)),
+            )
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// Binary-searches `self.cow_line_sites` for a CoW line-breakpoint entry at `pc`.
+    #[inline]
+    #[must_use]
+    pub fn cow_debug_line_at(&self, pc: u32) -> Option<u32> {
+        let i = self
+            .cow_line_sites
+            .binary_search_by_key(&pc, |site| site.pc)
+            .ok()?;
+        Some(self.cow_line_sites[i].line)
+    }
+
+    /// Clones this `CodeModule` into a per-actor CoW `instrumented` variant (`cow_line_debug = true`)
+    /// with 1-to-1 identical PC offsets and precomputed `cow_line_sites` derived from `line_spans`
+    /// (working on standard optimized `.beam` bytecode without `+beam_debug_info`), while refusing
+    /// JIT tier-up on the instrumented variant so uninstrumented actors keep running `curr` in JIT.
+    #[must_use]
+    pub fn weave_cow_instrumented(&self) -> Arc<Self> {
+        let mut sites: Vec<DebugLineSite> = Vec::new();
+        if self.functions.is_empty() {
+            let mut prev_line = 0u32;
+            for span in &*self.line_spans {
+                if span.line > 0 && span.line != prev_line {
+                    sites.push(DebugLineSite {
+                        pc: span.pc,
+                        line: span.line,
+                    });
+                    prev_line = span.line;
+                }
+            }
+        } else {
+            for idx in 0..self.functions.len() {
+                let f = self.functions[idx];
+                let end_pc = self
+                    .functions
+                    .get(idx + 1)
+                    .map_or(self.insns.len() as u32, |next| next.func_info_pc);
+                let mut prev_line = 0u32;
+                for span in &*self.line_spans {
+                    if span.pc < f.entry_pc {
+                        continue;
+                    }
+                    if span.pc >= end_pc {
+                        break;
+                    }
+                    if span.line > 0 && span.line != prev_line {
+                        sites.push(DebugLineSite {
+                            pc: span.pc,
+                            line: span.line,
+                        });
+                        prev_line = span.line;
+                    }
+                }
+            }
+        }
+        for ds in &*self.debug_line_sites {
+            if ds.line > 0 && sites.binary_search_by_key(&ds.pc, |s| s.pc).is_err() {
+                sites.push(*ds);
+                sites.sort_by_key(|s| s.pc);
+            }
+        }
+        sites.sort_by_key(|s| s.pc);
+        sites.dedup_by_key(|s| s.pc);
+
+        let slot_len = self.func_jit_slots.len().max(1);
+        let func_jit_slots = alloc_code_vec_with(slot_len, |_| {
+            let s = FuncJitSlot::new();
+            s.state.store(JIT_STATE_REFUSED, Ordering::Relaxed);
+            s
+        });
+        let func_fast_rx_ptrs = alloc_code_vec_with(slot_len, |_| AtomicU64::new(0));
+        let func_jit_keepalives = alloc_code_vec_with(slot_len, |_| std::sync::OnceLock::new());
+
+        Arc::new(Self {
+            name_atom: self.name_atom,
+            module_epoch: Arc::clone(&self.module_epoch),
+            flags: AtomicU8::new(self.flags.load(Ordering::Relaxed)),
+            on_load_entry_pc: self.on_load_entry_pc,
+            insns: self.insns.clone(),
+            literal_pool: self.literal_pool.clone(),
+            literal_block: self.literal_block,
+            root_literals: self.root_literals.clone(),
+            jump_tables: self.jump_tables.clone(),
+            recv_markers: self.recv_markers.clone(),
+            export_ics: alloc_code_vec_with(self.export_ics.len(), |i| ExportIC::new(i as u64)),
+            map_key_ics: alloc_code_vec_with(self.map_key_ics.len(), |i| MapKeyIC::new(i as u32)),
+            bif_ics: alloc_code_vec_with(self.bif_ics.len(), |i| BifIC::new(i as u64)),
+            functions: self.functions.clone(),
+            exports: self.exports.clone(),
+            ext_calls: self.ext_calls.clone(),
+            ext_call_inline_kinds: self.ext_call_inline_kinds.clone(),
+            insn_type_hints: self.insn_type_hints.clone(),
+            bif_sites: self.bif_sites.clone(),
+            bif_inline_kinds: self.bif_inline_kinds.clone(),
+            tagged_tuples: self.tagged_tuples.clone(),
+            tuple_builds: self.tuple_builds.clone(),
+            update_records: self.update_records.clone(),
+            lambdas: self.lambdas.clone(),
+            make_funs: self.make_funs.clone(),
+            map_ops: self.map_ops.clone(),
+            bs_binaries: self.bs_binaries.clone(),
+            bs_tails: self.bs_tails.clone(),
+            bs_generals: self.bs_generals.clone(),
+            bs_creates: self.bs_creates.clone(),
+            record_defs: self.record_defs.clone(),
+            native_record_ops: self.native_record_ops.clone(),
+            md5: self.md5,
+            fun_entry_id: self.fun_entry_id,
+            raw_sha256: self.raw_sha256,
+            attributes_lit: self.attributes_lit,
+            compile_info_lit: self.compile_info_lit,
+            has_debug_table: self.has_debug_table,
+            line_breakpoints_instrumented: true,
+            debug_line_sites: self.debug_line_sites.clone(),
+            cow_line_debug: true,
+            cow_line_sites: alloc_code_slice(&sites),
+            debug_info_lit: self.debug_info_lit,
+            lit_table_roots: self.lit_table_roots.clone(),
+            imports_table: self.imports_table.clone(),
+            exports_table: self.exports_table.clone(),
+            locals_table: self.locals_table.clone(),
+            disasm_functions: self.disasm_functions.clone(),
+            line_files: self.line_files.clone(),
+            line_spans: self.line_spans.clone(),
+            func_jit_slots,
+            func_fast_rx_ptrs,
+            func_jit_keepalives,
+            pending_func_tierup: AtomicU32::new(u32::MAX),
+            module_rx_entry_ptr: AtomicU64::new(0),
+            jit_keepalive: std::sync::OnceLock::new(),
+            ic_count: self.ic_count,
+            x_regs_needed: self.x_regs_needed,
+        })
+    }
+
     pub fn location_at_pc(&self, pc: u32, min_pc: u32) -> Option<(&str, u32)> {
         if self.line_spans.is_empty() {
             return None;
@@ -2589,13 +2783,15 @@ impl CodeModule {
     }
 }
 
-/// 2-generation `(curr, old, pending)` slot for a single module atom.
+/// 2-generation `(curr, old, pending)` slot for a single module atom, plus optional
+/// per-actor CoW `instrumented` variant routed exclusively to `DEBUG_BREAK` actors.
 #[derive(Clone)]
 pub struct ModuleGenerationSlot {
     pub epoch: Arc<ModuleEpoch>,
     pub curr: Option<(u32, Arc<CodeModule>)>,
     pub old: Option<(u32, Arc<CodeModule>)>,
     pub pending: Option<(u32, Arc<CodeModule>)>,
+    pub instrumented: Option<Arc<CodeModule>>,
     pub on_load_owner_pid: Option<RawWord>,
 }
 
@@ -2606,6 +2802,7 @@ impl ModuleGenerationSlot {
             curr: None,
             old: None,
             pending: None,
+            instrumented: None,
             on_load_owner_pid: None,
         }
     }
@@ -2684,6 +2881,9 @@ pub struct CodeServerShared {
     breakpoints: breakpoints::BreakpointTable,
     on_load_requests: breakpoints::OnLoadRequests,
     line_breakpoints: line_breakpoints::LineBreakpoints,
+    cow_line_breakpoints: line_breakpoints::LineBreakpoints,
+    cow_instrumented_by_mod: std::sync::RwLock<HashMap<u32, (u32, Arc<CodeModule>)>>,
+    cow_by_gen: std::sync::OnceLock<Box<[std::sync::OnceLock<Arc<CodeModule>>]>>,
     /// `erl_debugger` support flags and the registered debugger.
     pub debugger: debugger::DebuggerSupport,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
@@ -2962,6 +3162,9 @@ impl CodeServer {
                 breakpoints: breakpoints::BreakpointTable::default(),
                 on_load_requests: breakpoints::OnLoadRequests::default(),
                 line_breakpoints: line_breakpoints::LineBreakpoints::default(),
+                cow_line_breakpoints: line_breakpoints::LineBreakpoints::default(),
+                cow_instrumented_by_mod: std::sync::RwLock::new(HashMap::new()),
+                cow_by_gen: std::sync::OnceLock::new(),
                 debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
                 autoload_paths: std::sync::RwLock::new(HashMap::new()),
@@ -3727,6 +3930,146 @@ impl CodeServer {
         self.line_breakpoints.is_armed(module, line)
     }
 
+    /// Arms or disarms a per-actor CoW line breakpoint on `module` (`dreamvm_debug` / DAP),
+    /// weaving `ModuleGenerationSlot.instrumented` on demand from standard `.beam` `line_spans`
+    /// without disturbing `curr` or Cranelift JIT execution for uninstrumented actors (`DEBUG_BREAK == 0`),
+    /// and dropping the instrumented variant when the last breakpoint in `module` is cleared.
+    pub fn set_cow_line_breakpoint(
+        &self,
+        module: u32,
+        line: u32,
+        on: bool,
+    ) -> Result<u32, &'static str> {
+        let Some(slot) = self.slots.get(&module) else {
+            return Err("not_loaded");
+        };
+        let Some(&(curr_id, ref curr_mod)) = slot.curr.as_ref() else {
+            return Err("not_loaded");
+        };
+        let exec_lines = curr_mod.executable_lines();
+        if exec_lines.is_empty() {
+            return Err("no_line_table");
+        }
+        let verified_line = if on {
+            exec_lines
+                .iter()
+                .copied()
+                .find(|&l| l >= line)
+                .ok_or("badline")?
+        } else {
+            exec_lines
+                .iter()
+                .copied()
+                .find(|&l| l >= line)
+                .unwrap_or(line)
+        };
+        self.cow_line_breakpoints.set(module, verified_line, on);
+        let remaining = self.cow_line_breakpoints.lines_of(module);
+        let mut guard = self
+            .cow_instrumented_by_mod
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if remaining.is_empty() {
+            guard.remove(&module);
+        } else if guard.get(&module).is_none_or(|&(id, _)| id != curr_id) {
+            guard.insert(module, (curr_id, curr_mod.weave_cow_instrumented()));
+        }
+        Ok(verified_line)
+    }
+
+    /// Clears all CoW line breakpoints on `module` and drops its instrumented `CodeModule` variant.
+    pub fn clear_cow_module_breakpoints(&self, module: u32) {
+        self.cow_line_breakpoints.forget(module);
+        self.cow_instrumented_by_mod
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&module);
+    }
+
+    /// Whether `line` of `module` has an armed per-actor CoW line breakpoint.
+    #[inline]
+    #[must_use]
+    pub fn cow_line_breakpoint_armed(&self, module: u32, line: u32) -> bool {
+        self.cow_line_breakpoints.is_armed(module, line)
+    }
+
+    /// Sorted armed CoW breakpoint lines for `module`.
+    #[must_use]
+    pub fn cow_breakpoints_of_module(&self, module: u32) -> Vec<u32> {
+        self.cow_line_breakpoints.lines_of(module)
+    }
+
+    /// Whether `module` currently retains a live CoW `instrumented` `CodeModule` variant.
+    #[must_use]
+    pub fn has_cow_instrumented(&self, module: u32) -> bool {
+        self.slots
+            .get(&module)
+            .is_some_and(|s| s.instrumented.is_some())
+            || self
+                .cow_instrumented_by_mod
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&module)
+    }
+
+    /// Returns the CoW `instrumented` `CodeModule` matching `mod_id` (`curr` generation)
+    /// for actors carrying `gate_bits::DEBUG_BREAK`.
+    #[inline]
+    #[must_use]
+    pub fn instrumented_for_mod_id(&self, mod_id: u32) -> Option<Arc<CodeModule>> {
+        if !self.cow_line_breakpoints.has_any() {
+            return None;
+        }
+        let mod_atom = self.module_atom_of_id(mod_id)?;
+        if let Some(slot) = self.slots.get(&mod_atom)
+            && slot.curr.as_ref().is_some_and(|&(id, _)| id == mod_id)
+            && let Some(ref inst) = slot.instrumented
+        {
+            return Some(Arc::clone(inst));
+        }
+        let guard = self
+            .cow_instrumented_by_mod
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&mod_atom)
+            .and_then(|(id, arc)| (*id == mod_id).then(|| Arc::clone(arc)))
+    }
+
+    /// Borrowed `&CodeModule` variant for `DEBUG_BREAK` actors entering `mod_id` (`O(1)` after
+    /// first weave, `0 B` in non-debugged VMs). Returns `None` immediately when no CoW line
+    /// breakpoints remain armed on `mod_id`'s module.
+    #[inline]
+    #[must_use]
+    pub fn instrumented_ref_for_mod_id(&self, mod_id: u32) -> Option<&CodeModule> {
+        if !self.cow_line_breakpoints.has_any() {
+            return None;
+        }
+        let mod_atom = self.module_atom_of_id(mod_id)?;
+        if self.cow_line_breakpoints.lines_of(mod_atom).is_empty() {
+            return None;
+        }
+        if let Some(slot) = self.slots.get(&mod_atom)
+            && slot.curr.as_ref().is_some_and(|&(id, _)| id == mod_id)
+            && let Some(ref inst) = slot.instrumented
+        {
+            return Some(inst.as_ref());
+        }
+        let table = self.cow_by_gen.get_or_init(|| {
+            (0..MAX_MODULE_GENERATIONS)
+                .map(|_| std::sync::OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let cell = table.get(mod_id as usize)?;
+        if let Some(arc) = cell.get() {
+            return Some(arc.as_ref());
+        }
+        let inst = self.instrumented_for_mod_id(mod_id)?;
+        let _ = cell.set(inst);
+        cell.get().map(Arc::as_ref)
+    }
+
     /// How a module loaded now is lowered: with line-breakpoint instrumentation
     /// while debugger support and its line breakpoints are on.
     pub fn load_options(&self) -> beam_loader::LoadOptions {
@@ -4239,6 +4582,44 @@ impl CodeServer {
             slot.old = Some((prev_id, prev_arc));
         }
         slot.curr = Some((pend_id, Arc::clone(&pend_arc)));
+        // Re-weave active per-actor CoW line breakpoints atomically onto the new `curr` generation!
+        let active_cow_lines = self.shared.cow_line_breakpoints.lines_of(name_atom);
+        if active_cow_lines.is_empty() {
+            slot.instrumented = None;
+            self.shared
+                .cow_instrumented_by_mod
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&name_atom);
+        } else {
+            let new_exec = pend_arc.executable_lines();
+            self.shared.cow_line_breakpoints.forget(name_atom);
+            let mut kept_any = false;
+            for old_line in active_cow_lines {
+                if let Some(&mapped) = new_exec.iter().find(|&&l| l >= old_line) {
+                    self.shared
+                        .cow_line_breakpoints
+                        .set(name_atom, mapped, true);
+                    kept_any = true;
+                }
+            }
+            if kept_any {
+                let inst = pend_arc.weave_cow_instrumented();
+                slot.instrumented = Some(Arc::clone(&inst));
+                self.shared
+                    .cow_instrumented_by_mod
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(name_atom, (pend_id, inst));
+            } else {
+                slot.instrumented = None;
+                self.shared
+                    .cow_instrumented_by_mod
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&name_atom);
+            }
+        }
         slot.epoch.bump();
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         self.epoch = self.epoch.wrapping_add(1);
@@ -4385,8 +4766,16 @@ impl CodeServer {
             return Err(CodeLoadError::NotPurged);
         }
         let Some((prev_id, prev_arc)) = slot.curr.take() else {
+            slot.instrumented = None;
             return Ok(true);
         };
+        slot.instrumented = None;
+        self.shared.cow_line_breakpoints.forget(name_atom);
+        self.shared
+            .cow_instrumented_by_mod
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&name_atom);
         Self::retain_export_entries(&mut self.active_export_stubs, name_atom, &prev_arc);
         prev_arc
             .flags

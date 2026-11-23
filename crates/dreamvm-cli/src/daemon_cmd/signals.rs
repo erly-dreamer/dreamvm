@@ -402,7 +402,13 @@ fn build_crashdump(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|h| Some((h.dir.upgrade()?, h.code_server.upgrade(), h.atoms.upgrade()?)));
+            .and_then(|h| {
+                Some((
+                    h.dir.upgrade()?,
+                    h.code_server.upgrade(),
+                    h.atoms.upgrade()?,
+                ))
+            });
         if let Some((dir, cs, atoms)) = handles {
             let now_ns = dir
                 .real_time_origin()

@@ -188,6 +188,16 @@ fn classify_host_intercept(
                     | ("stack_frames", 2)
                     | ("peek_stack_frame_slot", 4)
             )),
+            "dreamvm_debug" => Some(matches!(
+                (fname, arity),
+                ("shadow_stack", 1 | 2)
+                    | ("arm_break", 2)
+                    | ("breakpoint", 3)
+                    | ("breakpoints", 1)
+                    | ("freeze", 2 | 3)
+                    | ("thaw", 1)
+                    | ("guardrails", 0)
+            )),
             "net_kernel" => Some(matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
@@ -3172,10 +3182,27 @@ pub(crate) fn alloc_utf8_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -
 
 /// The process's `backtrace_depth` flag: how many frames a stacktrace keeps.
 fn backtrace_depth(env: &InterpTurnEnv<'_, '_>) -> usize {
+    if let Some(d) = env
+        .cold_suspended
+        .as_deref()
+        .and_then(|c| c.shadow_backtrace_depth)
+    {
+        return d as usize;
+    }
     env.code_server.map_or(8, |cs| {
         cs.backtrace_depth
             .load(core::sync::atomic::Ordering::Acquire)
     }) as usize
+}
+
+fn has_stitched_trace_extras(env: &InterpTurnEnv<'_, '_>) -> bool {
+    let Some(cold) = env.cold_suspended.as_deref() else {
+        return false;
+    };
+    cold.shadow_ring
+        .as_deref()
+        .is_some_and(|r| !r.head.is_empty() || !r.tail.is_empty())
+        || !cold.boundary_stack.is_empty()
 }
 
 /// The trace a raise at `pc` keeps: `{CATCH_VAL, Class, Frames}`, where
@@ -3188,9 +3215,12 @@ fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom:
     let frames = gather_trace_frames(env, Some(pc), depth.max(1));
     // Code the code server does not hold cannot be found again later, and a
     // frame packs its module version into the bits above its instruction.
-    if !frames
-        .iter()
-        .all(|&(mod_id, _)| mod_id.is_some_and(|id| id < RAW_TRACE_MOD_LIMIT))
+    // Armed `ShadowRing` or cross-language `boundary_stack` frames also materialize
+    // immediately so caught and uncaught stacktraces retain the full stitched chain.
+    if has_stitched_trace_extras(env)
+        || !frames
+            .iter()
+            .all(|&(mod_id, _)| mod_id.is_some_and(|id| id < RAW_TRACE_MOD_LIMIT))
     {
         let symbolic = resolve_trace_frames(env, &frames);
         let list = alloc_symbolic_frames(env, symbolic);
@@ -3354,32 +3384,21 @@ fn is_apply_entry(env: &InterpTurnEnv<'_, '_>, fun_atom: u32) -> bool {
 }
 
 /// The symbolic `[{M, F, A, Location}]` list of `frames`, innermost first
-/// (`erts_build_mfa_item`, beam_common.c).
+/// (`erts_build_mfa_item`, beam_common.c), interleaved with `ShadowRing` elided
+/// tail-call frames and `BoundaryMarker` cross-language transitions when armed.
 fn alloc_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) -> RawWord {
+    if !has_stitched_trace_extras(env) {
+        return alloc_plain_symbolic_frames(env, mfas);
+    }
+    alloc_stitched_symbolic_frames(env, mfas)
+}
+
+fn alloc_plain_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) -> RawWord {
     let mut list = RawWord::nil();
     for (m, f, a, loc) in mfas.into_iter().rev() {
         let base = env.saved_words.len();
         env.saved_words.push(list);
-        let info_list = if let (Some((file_str, line_num)), Some(atoms)) = (loc, env.atoms) {
-            let file_atom = RawWord::atom(atoms.intern("file"));
-            let line_atom = RawWord::atom(atoms.intern("line"));
-            let tail_info = if line_num > 0 {
-                let line_tup =
-                    alloc_tuple_gc(env, &[line_atom, RawWord::small(i64::from(line_num))]);
-                alloc_cons_gc(env, line_tup, RawWord::nil())
-            } else {
-                RawWord::nil()
-            };
-            env.saved_words.push(tail_info);
-            let file_chars = alloc_utf8_charlist_gc(env, &file_str);
-            env.saved_words.push(file_chars);
-            let fc = env.saved_words.pop().unwrap_or(RawWord::nil());
-            let file_tup = alloc_tuple_gc(env, &[file_atom, fc]);
-            let ti = env.saved_words.pop().unwrap_or(RawWord::nil());
-            alloc_cons_gc(env, file_tup, ti)
-        } else {
-            RawWord::nil()
-        };
+        let info_list = build_frame_loc_proplist(env, loc, RawWord::nil());
         let entry = alloc_tuple_gc(
             env,
             &[
@@ -3389,6 +3408,201 @@ fn alloc_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) 
                 info_list,
             ],
         );
+        let prev_list = env.saved_words.pop().unwrap_or(RawWord::nil());
+        debug_assert_eq!(env.saved_words.len(), base);
+        list = alloc_cons_gc(env, entry, prev_list);
+    }
+    list
+}
+
+fn build_frame_loc_proplist(
+    env: &mut InterpTurnEnv<'_, '_>,
+    loc: Option<(String, u32)>,
+    extra_tail: RawWord,
+) -> RawWord {
+    if let (Some((file_str, line_num)), Some(atoms)) = (loc, env.atoms) {
+        let file_atom = RawWord::atom(atoms.intern("file"));
+        let line_atom = RawWord::atom(atoms.intern("line"));
+        env.saved_words.push(extra_tail);
+        let tail_info = if line_num > 0 {
+            let line_tup = alloc_tuple_gc(env, &[line_atom, RawWord::small(i64::from(line_num))]);
+            let et = env.saved_words.pop().unwrap_or(RawWord::nil());
+            alloc_cons_gc(env, line_tup, et)
+        } else {
+            env.saved_words.pop().unwrap_or(RawWord::nil())
+        };
+        env.saved_words.push(tail_info);
+        let file_chars = alloc_utf8_charlist_gc(env, &file_str);
+        env.saved_words.push(file_chars);
+        let fc = env.saved_words.pop().unwrap_or(RawWord::nil());
+        let file_tup = alloc_tuple_gc(env, &[file_atom, fc]);
+        let ti = env.saved_words.pop().unwrap_or(RawWord::nil());
+        alloc_cons_gc(env, file_tup, ti)
+    } else {
+        extra_tail
+    }
+}
+
+enum StitchedTraceItem {
+    Real(FrameDesc),
+    Shadow(dreamvm_core_actor::ShadowFrame, Option<(String, u32)>),
+    ShadowGap(u64),
+    Boundary(dreamvm_core_actor::BoundaryMarker),
+}
+
+fn alloc_stitched_symbolic_frames(
+    env: &mut InterpTurnEnv<'_, '_>,
+    mfas: Vec<FrameDesc>,
+) -> RawWord {
+    let shadow_data = env
+        .cold_suspended
+        .as_deref()
+        .and_then(|c| c.shadow_ring.as_deref())
+        .map(dreamvm_core_actor::ShadowRing::ordered_frames);
+    let boundaries: Vec<dreamvm_core_actor::BoundaryMarker> = env
+        .cold_suspended
+        .as_deref()
+        .map_or_else(Vec::new, |c| c.boundary_stack.clone());
+    // Also collect any outer BEAM continuations parked beneath Rust frames!
+    let mut outer_beam_frames: Vec<FrameDesc> = Vec::new();
+    if let (Some(cold), Some(cs)) = (env.cold_suspended.as_deref(), env.code_server) {
+        for sc in cold.suspended_continuations.iter().rev() {
+            if let dreamvm_core_actor::ExecutionHome::Beam(ref outer_beam) = sc.parked_home {
+                let outer_mod = cs
+                    .get_by_id(outer_beam.active_mod_id)
+                    .unwrap_or(&outer_beam.module);
+                for cf in outer_beam.call_frames.iter().rev() {
+                    if cf.ret_dst == CALL_FRAME_BEAM_MARKER {
+                        let call_pc = cf.ret_pc.saturating_sub(1);
+                        let cm = cs.get_by_id(cf.caller_mod_id).unwrap_or(outer_mod);
+                        if let Some(f) = cm.function_containing_pc(call_pc) {
+                            let loc = frame_location(env.atoms, cm, call_pc, f.func_info_pc);
+                            outer_beam_frames.push((cm.name_atom, f.fun_atom, f.arity, loc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seq: Vec<StitchedTraceItem> = Vec::new();
+    let mut mfa_iter = mfas.into_iter();
+    if let Some(first) = mfa_iter.next() {
+        seq.push(StitchedTraceItem::Real(first));
+    }
+    if let Some((head, dropped, tail)) = shadow_data {
+        // Note: if the most-recently recorded tail frame duplicates `first`'s MFA or only one
+        // frame exists, preserve all recorded elided frames newest-first (`tail.rev()`, gap, `head.rev()`).
+        for sf in tail.into_iter().rev() {
+            let loc = crate::dream_debug::resolve_shadow_frame_loc(env, sf);
+            seq.push(StitchedTraceItem::Shadow(sf, loc));
+        }
+        if dropped > 0 {
+            seq.push(StitchedTraceItem::ShadowGap(dropped));
+        }
+        for sf in head.into_iter().rev() {
+            let loc = crate::dream_debug::resolve_shadow_frame_loc(env, sf);
+            seq.push(StitchedTraceItem::Shadow(sf, loc));
+        }
+    }
+    for rest in mfa_iter {
+        seq.push(StitchedTraceItem::Real(rest));
+    }
+    for bm in boundaries.into_iter().rev() {
+        seq.push(StitchedTraceItem::Boundary(bm));
+    }
+    for ob in outer_beam_frames {
+        seq.push(StitchedTraceItem::Real(ob));
+    }
+
+    let mut list = RawWord::nil();
+    for item in seq.into_iter().rev() {
+        let base = env.saved_words.len();
+        env.saved_words.push(list);
+        let entry = match item {
+            StitchedTraceItem::Real((m, f, a, loc)) => {
+                let info_list = build_frame_loc_proplist(env, loc, RawWord::nil());
+                alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(m),
+                        RawWord::atom(f),
+                        RawWord::small(i64::from(a)),
+                        info_list,
+                    ],
+                )
+            }
+            StitchedTraceItem::Shadow(sf, loc) => {
+                let mut tail_tags = RawWord::nil();
+                if let Some(atoms) = env.atoms {
+                    if sf.repeat > 1 {
+                        let rep_tup = alloc_tuple_gc(
+                            env,
+                            &[
+                                RawWord::atom(atoms.intern("repeats")),
+                                RawWord::small(i64::from(sf.repeat)),
+                            ],
+                        );
+                        tail_tags = alloc_cons_gc(env, rep_tup, tail_tags);
+                    }
+                    env.saved_words.push(tail_tags);
+                    let elided_tup = alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(atoms.intern("elided")),
+                            RawWord::atom(ATOM_TRUE),
+                        ],
+                    );
+                    let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    tail_tags = alloc_cons_gc(env, elided_tup, prev);
+                }
+                let info_list = build_frame_loc_proplist(env, loc, tail_tags);
+                alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(sf.module_atom),
+                        RawWord::atom(sf.fun_atom),
+                        RawWord::small(i64::from(sf.arity)),
+                        info_list,
+                    ],
+                )
+            }
+            StitchedTraceItem::ShadowGap(gap) => {
+                let gap_atom = env.atoms.map_or(dreamvm_core_word::ATOM_UNDEFINED, |a| {
+                    a.intern("dreamvm_elided_gap")
+                });
+                alloc_tuple_gc(env, &[RawWord::atom(gap_atom), RawWord::small(gap as i64)])
+            }
+            StitchedTraceItem::Boundary(bm) => {
+                let (b_mod, b_fun, info_list) = if let Some(atoms) = env.atoms {
+                    let b_mod = atoms.intern("dreamvm_boundary");
+                    let b_fun = atoms.intern(bm.kind.as_str());
+                    let target_tup = alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(bm.mod_atom),
+                            RawWord::atom(bm.fun_atom),
+                            RawWord::small(i64::from(bm.arity)),
+                        ],
+                    );
+                    let kv =
+                        alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("target")), target_tup]);
+                    let info = alloc_cons_gc(env, kv, RawWord::nil());
+                    (b_mod, b_fun, info)
+                } else {
+                    (bm.mod_atom, bm.fun_atom, RawWord::nil())
+                };
+                alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(b_mod),
+                        RawWord::atom(b_fun),
+                        RawWord::small(i64::from(bm.arity)),
+                        info_list,
+                    ],
+                )
+            }
+        };
         let prev_list = env.saved_words.pop().unwrap_or(RawWord::nil());
         debug_assert_eq!(env.saved_words.len(), base);
         list = alloc_cons_gc(env, entry, prev_list);
@@ -5710,6 +5924,27 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             *reds = reds.saturating_sub(1);
             return match dbg_res {
                 Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
+        if mname == "dreamvm_debug"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(ddbg_res) = crate::dream_debug::try_eval_dreamvm_debug_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            let jit_excluded = (*kc.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0;
+            return match ddbg_res {
+                Ok(val) => match finish_bif_call_return(env, pc, reds, val, is_tail, kctx) {
+                    Ok(None) if jit_excluded => Ok(Some(pc + 1)),
+                    other => other,
+                },
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }

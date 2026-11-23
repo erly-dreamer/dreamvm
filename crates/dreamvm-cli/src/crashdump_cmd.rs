@@ -62,7 +62,9 @@ pub fn dispatch(args: CrashdumpArgs) -> ExitCode {
         return run_query(&q);
     }
     let Some(file) = args.file else {
-        eprintln!("error: missing crashdump file path (usage: dreamvm crashdump <FILE> or dreamvm crashdump query <FILE>)");
+        eprintln!(
+            "error: missing crashdump file path (usage: dreamvm crashdump <FILE> or dreamvm crashdump query <FILE>)"
+        );
         return ExitCode::from(EXIT_USAGE);
     };
     run(&file)

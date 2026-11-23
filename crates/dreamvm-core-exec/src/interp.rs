@@ -259,6 +259,28 @@ pub fn run_turn_with_kernel_osr_tracked(
             *env.reductions_left = 0;
             return TurnOutcome::YIELD;
         }
+        if env.module.cow_line_debug
+            && kctx
+                .as_deref()
+                .is_some_and(|kc| (*kc.gates & dreamvm_core_actor::gate_bits::DEBUG_BREAK) != 0)
+            && let Some(line) = env.module.cow_debug_line_at(pc as u32)
+            && env
+                .code_server
+                .is_some_and(|cs| cs.cow_line_breakpoint_armed(env.module.name_atom, line))
+        {
+            let skip = env
+                .cold_suspended
+                .as_mut()
+                .and_then(|c| c.cow_step_skip.take());
+            if skip != Some((*env.active_mod_id, pc as u32)) {
+                *env.pc = pc as u32;
+                *env.reductions_left = reds;
+                return TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_cow_debug_break_trap_payload(line),
+                };
+            }
+        }
         let Some(&insn) = env.module.insns.get(pc) else {
             *env.pc = pc as u32;
             *env.reductions_left = reds;
@@ -982,6 +1004,20 @@ pub fn run_turn_with_kernel_osr_tracked(
             }
             x if x == Opcode::BCallOnly as u8 => {
                 let target_pc = insn.imm_u32();
+                if let Some(ring) = env
+                    .cold_suspended
+                    .as_deref_mut()
+                    .and_then(|c| c.shadow_ring.as_deref_mut())
+                    && let Some(caller_f) = env.module.function_containing_pc(pc as u32)
+                {
+                    ring.record_tail_call(
+                        env.module.name_atom,
+                        caller_f.fun_atom,
+                        u16::from(caller_f.arity),
+                        *env.active_mod_id,
+                        pc as u32,
+                    );
+                }
                 if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
                     && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
                 {
@@ -1102,6 +1138,19 @@ pub fn run_turn_with_kernel_osr_tracked(
                             ret_dst: CALL_FRAME_BEAM_MARKER,
                             saved_count: 0,
                         });
+                    } else if let Some(ring) = env
+                        .cold_suspended
+                        .as_deref_mut()
+                        .and_then(|c| c.shadow_ring.as_deref_mut())
+                        && let Some(caller_f) = env.module.function_containing_pc(pc as u32)
+                    {
+                        ring.record_tail_call(
+                            env.module.name_atom,
+                            caller_f.fun_atom,
+                            u16::from(caller_f.arity),
+                            *env.active_mod_id,
+                            pc as u32,
+                        );
                     }
                     if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
                         let depth = env.call_frames.len() as u32;
@@ -1130,11 +1179,23 @@ pub fn run_turn_with_kernel_osr_tracked(
                             continue;
                         }
                     }
-                    if target_mod_id != *env.active_mod_id
-                        && let Some(cs) = env.code_server
-                        && let Some(next_mod) = cs.get_by_id(target_mod_id)
-                    {
-                        env.enter_module(next_mod);
+                    let debug_break = kctx.as_deref().is_some_and(|kc| {
+                        (*kc.gates & dreamvm_core_actor::gate_bits::DEBUG_BREAK) != 0
+                    });
+                    if let Some(cs) = env.code_server {
+                        let want_mod = if debug_break {
+                            cs.instrumented_ref_for_mod_id(target_mod_id)
+                                .or_else(|| cs.get_by_id(target_mod_id))
+                        } else if target_mod_id != *env.active_mod_id {
+                            cs.get_by_id(target_mod_id)
+                        } else {
+                            None
+                        };
+                        if let Some(next_mod) = want_mod
+                            && !core::ptr::eq(env.module, next_mod)
+                        {
+                            env.enter_module(next_mod);
+                        }
                         *env.active_mod_id = target_mod_id;
                     }
                     if !boot_suppress {
@@ -1196,10 +1257,20 @@ pub fn run_turn_with_kernel_osr_tracked(
                     env.clamp_young_stack_watermark();
                     if frame.caller_mod_id != *env.active_mod_id
                         && let Some(cs) = env.code_server
-                        && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
                     {
-                        env.enter_module(caller_mod);
-                        *env.active_mod_id = frame.caller_mod_id;
+                        let debug_break = kctx.as_deref().is_some_and(|kc| {
+                            (*kc.gates & dreamvm_core_actor::gate_bits::DEBUG_BREAK) != 0
+                        });
+                        let caller_mod_opt = if debug_break {
+                            cs.instrumented_ref_for_mod_id(frame.caller_mod_id)
+                                .or_else(|| cs.get_by_id(frame.caller_mod_id))
+                        } else {
+                            cs.get_by_id(frame.caller_mod_id)
+                        };
+                        if let Some(caller_mod) = caller_mod_opt {
+                            env.enter_module(caller_mod);
+                            *env.active_mod_id = frame.caller_mod_id;
+                        }
                     }
                     pc = frame.ret_pc as usize;
                 } else {

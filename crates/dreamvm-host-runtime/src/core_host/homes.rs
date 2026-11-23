@@ -2190,10 +2190,11 @@ impl<F: Future> Future for EnterTokio<F> {
         let _entered = this.handle.enter();
         let _acct = dreamvm_alloc::enter_origin_slot(this.origin_slot);
         match &this.owner {
-            Some(owner) => dreamvm_resources::core_resource::with_core_resource_owner(
-                owner.clone(),
-                || this.future.as_mut().poll(cx),
-            ),
+            Some(owner) => {
+                dreamvm_resources::core_resource::with_core_resource_owner(owner.clone(), || {
+                    this.future.as_mut().poll(cx)
+                })
+            }
             None => this.future.as_mut().poll(cx),
         }
     }
@@ -4031,9 +4032,10 @@ impl CoreNode {
                 }
                 let inner_coro = {
                     let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-                    dreamvm_resources::core_resource::with_core_resource_owner(owner.clone(), || {
-                        coro_builder(Arc::clone(&self.inner))
-                    })
+                    dreamvm_resources::core_resource::with_core_resource_owner(
+                        owner.clone(),
+                        || coro_builder(Arc::clone(&self.inner)),
+                    )
                 };
                 let coro = BoxedCoro {
                     _guard: drop_guard,

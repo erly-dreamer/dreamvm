@@ -293,12 +293,12 @@ fn impl_native_info_1<'call>(
         let diagnostics = code_diagnostics(call);
         let held: Vec<(&'static str, usize)> = call
             .with_atoms(NativeChildHost::for_vm)
-            .zip(dreamvm_resources::core_resource::CorePid::from_raw(process.pid))
+            .zip(dreamvm_resources::core_resource::CorePid::from_raw(
+                process.pid,
+            ))
             .map(|(host, cpid)| host.node.core().inner.owners.held_resources_for(cpid))
             .unwrap_or_default();
-        return call.return_built(|b| {
-            process_fields(b, &process, &type_name, &diagnostics, &held)
-        });
+        return call.return_built(|b| process_fields(b, &process, &type_name, &diagnostics, &held));
     }
     let after = continuation_position(arg);
     match after {

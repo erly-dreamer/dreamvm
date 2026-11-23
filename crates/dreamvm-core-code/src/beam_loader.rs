@@ -382,7 +382,8 @@ pub fn load_beam_module_with(
         None => None,
     };
     let has_debug_table = debug_info.is_some();
-    let default_source = format!("{}.erl", disasm.module.as_str());
+    let default_source = extract_non_erl_primary_source(&parsed, compile_info_etf.as_ref())
+        .unwrap_or_else(|| format!("{}.erl", disasm.module.as_str()));
     let named_files: std::collections::HashSet<&str> = line_table
         .as_ref()
         .map(|lt| lt.files.iter().map(String::as_str).collect())
@@ -425,7 +426,9 @@ pub fn load_beam_module_with(
             let cur_pc = ctx.insns.len() as u32;
             let resolved_loc: Option<(&str, u32)> = if let Some(loc) = &insn.location {
                 let loc_file: &str = &loc.file;
-                let file = if named_files.contains(loc_file) {
+                let file = if !loc_file.is_empty()
+                    && (named_files.contains(loc_file) || is_non_erl_source_path(loc_file))
+                {
                     loc_file
                 } else {
                     default_source.as_str()
@@ -546,6 +549,89 @@ pub fn load_beam_module_with(
             line_spans,
         },
     ))
+}
+
+/// Whether a source filename belongs to a non-Erlang BEAM language (`.gleam`, `.ex`, `.exs`)
+/// whose primary source path is carried in `CInf` / `Abst` / `Dbgi` rather than `{module}.erl`.
+fn is_non_erl_source_path(path: &str) -> bool {
+    path.ends_with(".gleam") || path.ends_with(".ex") || path.ends_with(".exs")
+}
+
+fn term_to_utf8_string(term: &Term) -> Option<String> {
+    match term {
+        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            let mut out = String::with_capacity(elements.len());
+            for el in elements {
+                let cp_u32 = match el {
+                    Term::SmallInteger(b) => u32::from(*b),
+                    Term::Integer(i) => u32::try_from(*i).ok()?,
+                    _ => return None,
+                };
+                out.push(char::from_u32(cp_u32)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn find_file_attr_in_forms(forms: &Term) -> Option<String> {
+    let items: &[Term] = match forms {
+        Term::List { elements, .. } => elements,
+        _ => return None,
+    };
+    for form in items {
+        let Term::Tuple(elems) = form else {
+            continue;
+        };
+        if elems.len() == 4
+            && matches!(&elems[0], Term::Atom(a) if a.as_str() == "attribute")
+            && matches!(&elems[2], Term::Atom(a) if a.as_str() == "file")
+            && let Term::Tuple(pair) = &elems[3]
+            && let Some(path_term) = pair.first()
+            && let Some(path) = term_to_utf8_string(path_term)
+            && is_non_erl_source_path(&path)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn extract_non_erl_primary_source(
+    parsed: &ParsedBeam<'_>,
+    compile_info: Option<&Term>,
+) -> Option<String> {
+    if let Some(Term::List { elements, .. }) = compile_info {
+        for item in elements {
+            if let Term::Tuple(pair) = item
+                && pair.len() == 2
+                && matches!(&pair[0], Term::Atom(a) if a.as_str() == "source")
+                && let Some(src) = term_to_utf8_string(&pair[1])
+                && is_non_erl_source_path(&src)
+            {
+                return Some(src);
+            }
+        }
+    }
+    if let Some(abst_chunk) = parsed.chunk(b"Abst")
+        && let Ok(Term::Tuple(ref abst)) = erly_etf::decode_with_prefix(abst_chunk.data)
+        && abst.len() == 2
+        && let Some(found) = find_file_attr_in_forms(&abst[1])
+    {
+        return Some(found);
+    }
+    if let Some(dbgi_chunk) = parsed.chunk(b"Dbgi")
+        && let Ok(Term::Tuple(ref dbgi)) = erly_etf::decode_with_prefix(dbgi_chunk.data)
+        && dbgi.len() == 3
+        && let Term::Tuple(inner) = &dbgi[2]
+        && let Some(forms) = inner.first()
+        && let Some(found) = find_file_attr_in_forms(forms)
+    {
+        return Some(found);
+    }
+    None
 }
 
 /// Whether a `debug_line` is a line marker rather than a function entry.
@@ -889,6 +975,8 @@ impl<'a> LowerCtx<'a> {
             has_debug_table: meta.has_debug_table,
             line_breakpoints_instrumented: self.line_breakpoints,
             debug_line_sites: alloc_code_slice(&self.debug_line_sites),
+            cow_line_debug: false,
+            cow_line_sites: alloc_code_slice(&[]),
             debug_info_lit: meta.debug_info_lit,
             lit_table_roots: alloc_code_slice(&self.lit_table_roots),
             imports_table: alloc_code_slice(&meta.imports_table),

@@ -151,7 +151,7 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CopyLiteralsPhase,
-    CopyLiteralsReplies, CopyLiteralsRequest, CoreSubsystemHooks, DetachedTerm,
+    CopyLiteralsReplies, CopyLiteralsRequest, CoreSubsystemHooks, DebugControlOp, DetachedTerm,
     LingeringCodeProcess, MalformedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending,
     NativeProcess, PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT,
     PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES,
@@ -166,8 +166,11 @@ pub use kernel::{
     send_tagged_reply, unpack_alias_ref_id,
 };
 pub use observability::{
-    ActorWaitProfile, DEFAULT_SCHED_FLIGHT_RING_SLOTS, DescheduleReason, FlightEvent, FlightKind,
-    FlightRing, IncidentId, IncidentRecord, IncidentRegistry, IncidentSnapshot, WaitBucket,
+    ActorWaitProfile, BoundaryKind, BoundaryMarker, DEFAULT_FREEZE_LEASE_MS,
+    DEFAULT_SCHED_FLIGHT_RING_SLOTS, DebugFreezeTable, DebugGuardrailEvent, DescheduleReason,
+    FlightEvent, FlightKind, FlightRing, FreezeLease, FreezeScope, IncidentAnnotation, IncidentId,
+    IncidentRecord, IncidentRegistry, IncidentSnapshot, RecentCrashKey, RecentlyCrashedSet,
+    SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, ShadowFrame, ShadowFrameSnapshot, ShadowRing, WaitBucket,
     gate_bits,
 };
 
@@ -2178,6 +2181,14 @@ pub struct ColdSuspendedState {
     /// Links to processes on other nodes, one per remote pid, as OTP keeps one
     /// link per pair (`process_info(_, links)` lists each).
     pub remote_links: Vec<RemoteLink, OriginAlloc<Processes>>,
+    /// ShadowChicken tail-call ring (`gate_bits::SHADOW_STACK`), `None` (`0 B`) when disarmed.
+    pub shadow_ring: Option<Box<observability::ShadowRing>>,
+    /// Raised stacktrace depth while `SHADOW_STACK` is armed.
+    pub shadow_backtrace_depth: Option<u32>,
+    /// Cross-language transition frames (`Rust <-> BEAM`) for stitched stacktraces.
+    pub boundary_stack: Vec<observability::BoundaryMarker>,
+    /// Single-step skip `(mod_id, pc)` after resuming from a CoW line breakpoint.
+    pub cow_step_skip: Option<(u32, u32)>,
 }
 
 /// A link to a process on another node: the remote pid's node slot and packed
@@ -2255,6 +2266,10 @@ impl ColdSuspendedState {
                 parked_bif: None,
                 pending_fiber_outcome: None,
                 remote_links: Vec::new_in(OriginAlloc::new()),
+                shadow_ring: None,
+                shadow_backtrace_depth: None,
+                boundary_stack: Vec::new(),
+                cow_step_skip: None,
             },
             OriginAlloc::new(),
         )

@@ -2323,7 +2323,10 @@ struct TypedGenServerHome<S: TypedGenServer> {
             &S,
             Arc<dreamvm_core_word::AtomTable>,
             Option<Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
-        ) -> Result<dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab, dreamvm_nif::CoreEncodeError>,
+        ) -> Result<
+            dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab,
+            dreamvm_nif::CoreEncodeError,
+        >,
     >,
 }
 
@@ -3755,7 +3758,10 @@ fn spawn_typed_service_inner_ext<S, F>(
             &S,
             Arc<dreamvm_core_word::AtomTable>,
             Option<Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
-        ) -> Result<dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab, dreamvm_nif::CoreEncodeError>,
+        ) -> Result<
+            dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab,
+            dreamvm_nif::CoreEncodeError,
+        >,
     >,
     init: F,
 ) -> Result<ProcessHandle, SpawnError>

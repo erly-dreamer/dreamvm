@@ -281,7 +281,12 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         OwnedTerm,
         (Atom, OwnedTerm),
     ) = node
-        .eval_blocking("dbg1_probe", "spawn_and_check_scorer", &[] as &[i64], timeout)
+        .eval_blocking(
+            "dbg1_probe",
+            "spawn_and_check_scorer",
+            &[] as &[i64],
+            timeout,
+        )
         .expect("spawn_and_check_scorer");
 
     assert_eq!(
@@ -388,12 +393,18 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         .expect("spawn owner_proc");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while kept_clone.lock().unwrap().is_none() {
-        assert!(std::time::Instant::now() < deadline, "owner_proc init timeout");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "owner_proc init timeout"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(owner_proc.exit("abnormal_owner_crash"));
     while OWNER_DOWN_AT.load(Ordering::SeqCst) == 0 {
-        assert!(std::time::Instant::now() < deadline, "on_owner_down timeout");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "on_owner_down timeout"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let down_seq = OWNER_DOWN_AT.load(Ordering::SeqCst);
@@ -452,7 +463,12 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
     // 4. Verify always-on `FlightRing` (`gates == 0`), 4-bucket `ActorWaitProfile`,
     //    crash-frozen `IncidentId`, and unified `dreamvm:snapshot/1` CBOR!
     let (_parent_pid, _victim_pid): (Pid, Pid) = node
-        .eval_blocking("dbg1_probe", "trigger_crash_incident", &[] as &[i64], timeout)
+        .eval_blocking(
+            "dbg1_probe",
+            "trigger_crash_incident",
+            &[] as &[i64],
+            timeout,
+        )
         .expect("trigger_crash_incident");
 
     let incident_term: OwnedTerm = node

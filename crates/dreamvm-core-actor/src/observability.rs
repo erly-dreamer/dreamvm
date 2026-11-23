@@ -257,6 +257,24 @@ pub struct IncidentSnapshot {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct IncidentId(pub u64);
 
+/// Human-readable snapshot of one [`ShadowFrame`] attached to an [`IncidentRecord`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ShadowFrameSnapshot {
+    pub mfa: String,
+    pub file: Option<String>,
+    pub line: u32,
+    pub repeats: u32,
+}
+
+/// Attributed operator or agent triage note stamped onto an [`IncidentRecord`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct IncidentAnnotation {
+    pub principal: String,
+    pub summary: String,
+    pub proposed_next_steps: Vec<String>,
+    pub timestamp_ns: u64,
+}
+
 /// Frozen post-mortem incident record retrievable via `dreamvm:incident_info/1`.
 #[derive(Clone, Debug)]
 pub struct IncidentRecord {
@@ -265,11 +283,17 @@ pub struct IncidentRecord {
     pub crashed_pid: RawWord,
     pub sched_id: u16,
     pub exit_reason: String,
+    pub fingerprint: u64,
+    pub occurrence: u32,
     pub recent_senders: Vec<RawWord>,
     pub actor_events: Vec<FlightEvent>,
     pub wait_profile: ActorWaitProfile,
     pub native_backtrace: Option<String>,
     pub inspected_state: Option<String>,
+    pub stitched_stack: Vec<String>,
+    pub shadow_frames: Vec<ShadowFrameSnapshot>,
+    pub shadow_dropped: u64,
+    pub annotations: Vec<IncidentAnnotation>,
 }
 
 /// Bounded per-VM registry of crash-frozen [`IncidentRecord`]s (`dreamvm:incident_info/1`).
@@ -295,6 +319,7 @@ impl IncidentRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_incident(
         &self,
         timestamp_ns: u64,
@@ -306,11 +331,52 @@ impl IncidentRegistry {
         native_backtrace: Option<String>,
         inspected_state: Option<String>,
     ) -> IncidentId {
+        self.record_incident_ext(
+            timestamp_ns,
+            crashed_pid,
+            sched_id,
+            exit_reason,
+            0,
+            snapshot,
+            wait_profile,
+            native_backtrace,
+            inspected_state,
+            Vec::new(),
+            Vec::new(),
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_incident_ext(
+        &self,
+        timestamp_ns: u64,
+        crashed_pid: RawWord,
+        sched_id: u16,
+        exit_reason: String,
+        fingerprint: u64,
+        snapshot: IncidentSnapshot,
+        wait_profile: ActorWaitProfile,
+        native_backtrace: Option<String>,
+        inspected_state: Option<String>,
+        stitched_stack: Vec<String>,
+        shadow_frames: Vec<ShadowFrameSnapshot>,
+        shadow_dropped: u64,
+    ) -> IncidentId {
         let id = IncidentId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let mut guard = self
             .records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_occ = if fingerprint != 0 {
+            guard
+                .iter()
+                .rev()
+                .find(|r| r.fingerprint == fingerprint)
+                .map_or(0, |r| r.occurrence)
+        } else {
+            0
+        };
         if guard.len() >= Self::MAX_RETAINED_INCIDENTS {
             guard.remove(0);
         }
@@ -320,13 +386,35 @@ impl IncidentRegistry {
             crashed_pid,
             sched_id,
             exit_reason,
+            fingerprint,
+            occurrence: prev_occ.saturating_add(1),
             recent_senders: snapshot.recent_senders,
             actor_events: snapshot.actor_events,
             wait_profile,
             native_backtrace,
             inspected_state,
+            stitched_stack,
+            shadow_frames,
+            shadow_dropped,
+            annotations: Vec::new(),
         });
         id
+    }
+
+    /// Appends an attributed triage note to `id`, returning `true` if `id` exists.
+    pub fn annotate(&self, id: IncidentId, note: IncidentAnnotation) -> bool {
+        let mut guard = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = guard.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        if rec.annotations.len() >= 16 {
+            rec.annotations.remove(0);
+        }
+        rec.annotations.push(note);
+        true
     }
 
     #[must_use]
@@ -586,5 +674,545 @@ impl FlightRing {
             recent_senders,
             actor_events,
         }
+    }
+}
+
+// ============================================================================
+// `ShadowRing` (`D1`), `BoundaryMarker` (`D6`), `RecentlyCrashedSet`, & Scoped Freezes (`D3`)
+// ============================================================================
+
+/// Default frozen entry-frame capacity in [`ShadowRing`] ("how did we enter?").
+pub const SHADOW_HEAD_CAP: usize = 16;
+/// Default rolling tail-frame capacity in [`ShadowRing`] ("what just happened?").
+pub const SHADOW_TAIL_CAP: usize = 48;
+
+/// One elided tail-call frame recorded when `gate_bits::SHADOW_STACK` is armed (`20 B`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(C)]
+pub struct ShadowFrame {
+    pub module_atom: u32,
+    pub fun_atom: u32,
+    pub arity: u16,
+    pub mod_id_low16: u16,
+    pub insn_pc: u32,
+    pub repeat: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ShadowFrame>() == 20);
+
+impl ShadowFrame {
+    #[inline(always)]
+    #[must_use]
+    pub const fn same_mfa(self, module_atom: u32, fun_atom: u32, arity: u16) -> bool {
+        self.module_atom == module_atom && self.fun_atom == fun_atom && self.arity == arity
+    }
+}
+
+/// Bounded ShadowChicken-style tail-call log (`0 B` when disarmed; `~1.3 KiB` when armed).
+#[derive(Clone, Debug)]
+pub struct ShadowRing {
+    pub head: Vec<ShadowFrame>,
+    pub head_cap: usize,
+    pub tail: Vec<ShadowFrame>,
+    pub tail_cap: usize,
+    pub tail_cursor: usize,
+    pub dropped: u64,
+}
+
+impl Default for ShadowRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShadowRing {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacities(SHADOW_HEAD_CAP, SHADOW_TAIL_CAP)
+    }
+
+    #[must_use]
+    pub fn with_capacities(head_cap: usize, tail_cap: usize) -> Self {
+        let hc = head_cap.clamp(1, 256);
+        let tc = tail_cap.clamp(2, 512);
+        Self {
+            head: Vec::with_capacity(hc),
+            head_cap: hc,
+            tail: Vec::with_capacity(tc),
+            tail_cap: tc,
+            tail_cursor: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Records a tail-eliminated caller frame, collapsing self-recursion (`A -> A`) and
+    /// two-step mutual recursion (`A -> B -> A -> B`) in `O(1)` constant space.
+    #[inline]
+    pub fn record_tail_call(
+        &mut self,
+        module_atom: u32,
+        fun_atom: u32,
+        arity: u16,
+        mod_id: u32,
+        insn_pc: u32,
+    ) {
+        let mod_id_low16 = (mod_id & 0xFFFF) as u16;
+        // 1. Self-recursion (`A -> A`): increment `repeat` on the most recent frame.
+        if let Some(last) = self.last_mut_frame()
+            && last.same_mfa(module_atom, fun_atom, arity)
+        {
+            last.repeat = last.repeat.saturating_add(1);
+            last.insn_pc = insn_pc;
+            return;
+        }
+
+        // 2. Mutual-recursion pair (`[..., A, B, A]` + incoming `B` -> `[..., A(r+1), B(r+1)]`).
+        if self.try_collapse_mutual_pair(module_atom, fun_atom, arity, insn_pc) {
+            return;
+        }
+
+        let frame = ShadowFrame {
+            module_atom,
+            fun_atom,
+            arity,
+            mod_id_low16,
+            insn_pc,
+            repeat: 1,
+        };
+        if self.head.len() < self.head_cap {
+            self.head.push(frame);
+        } else if self.tail.len() < self.tail_cap {
+            self.tail.push(frame);
+        } else {
+            let slot = self.tail_cursor % self.tail_cap;
+            self.tail[slot] = frame;
+            self.tail_cursor = self.tail_cursor.wrapping_add(1);
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    fn total_stored(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
+    fn get_chronological_mut(&mut self, rev_offset: usize) -> Option<&mut ShadowFrame> {
+        let total = self.total_stored();
+        if rev_offset >= total {
+            return None;
+        }
+        let chrono_idx = total - 1 - rev_offset;
+        if chrono_idx < self.head.len() {
+            return self.head.get_mut(chrono_idx);
+        }
+        let tail_rel = chrono_idx - self.head.len();
+        let tail_len = self.tail.len();
+        let phys = if tail_len < self.tail_cap {
+            tail_rel
+        } else {
+            (self.tail_cursor + tail_rel) % self.tail_cap
+        };
+        self.tail.get_mut(phys)
+    }
+
+    fn get_chronological(&self, rev_offset: usize) -> Option<ShadowFrame> {
+        let total = self.total_stored();
+        if rev_offset >= total {
+            return None;
+        }
+        let chrono_idx = total - 1 - rev_offset;
+        if chrono_idx < self.head.len() {
+            return self.head.get(chrono_idx).copied();
+        }
+        let tail_rel = chrono_idx - self.head.len();
+        let tail_len = self.tail.len();
+        let phys = if tail_len < self.tail_cap {
+            tail_rel
+        } else {
+            (self.tail_cursor + tail_rel) % self.tail_cap
+        };
+        self.tail.get(phys).copied()
+    }
+
+    fn last_mut_frame(&mut self) -> Option<&mut ShadowFrame> {
+        self.get_chronological_mut(0)
+    }
+
+    fn pop_newest_unwrapped(&mut self) -> bool {
+        if !self.tail.is_empty() {
+            if self.dropped == 0 {
+                self.tail.pop();
+                return true;
+            }
+            // Ring already wrapped: rewind cursor by 1 without losing `dropped`.
+            self.tail_cursor = if self.tail_cursor == 0 {
+                self.tail_cap - 1
+            } else {
+                self.tail_cursor - 1
+            };
+            self.dropped = self.dropped.saturating_sub(1);
+            return true;
+        }
+        if !self.head.is_empty() {
+            self.head.pop();
+            return true;
+        }
+        false
+    }
+
+    fn try_collapse_mutual_pair(
+        &mut self,
+        module_atom: u32,
+        fun_atom: u32,
+        arity: u16,
+        insn_pc: u32,
+    ) -> bool {
+        // Pattern at end of chronological log: `[..., f2=A, f1=B, f0=A(repeat==1)]` + incoming `B`.
+        let (Some(f0), Some(f1), Some(f2)) = (
+            self.get_chronological(0),
+            self.get_chronological(1),
+            self.get_chronological(2),
+        ) else {
+            return false;
+        };
+        if f0.repeat == 1
+            && f0.same_mfa(f2.module_atom, f2.fun_atom, f2.arity)
+            && f1.same_mfa(module_atom, fun_atom, arity)
+            && self.pop_newest_unwrapped()
+        {
+            // Now chronological end is `[..., f2=A, f1=B]`: increment both!
+            if let Some(b_slot) = self.get_chronological_mut(0) {
+                b_slot.repeat = b_slot.repeat.saturating_add(1);
+                b_slot.insn_pc = insn_pc;
+            }
+            if let Some(a_slot) = self.get_chronological_mut(1) {
+                a_slot.repeat = a_slot.repeat.saturating_add(1);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Returns `(head_oldest_first, dropped_middle_count, tail_oldest_first)`.
+    #[must_use]
+    pub fn ordered_frames(&self) -> (Vec<ShadowFrame>, u64, Vec<ShadowFrame>) {
+        let mut tail_ordered = Vec::with_capacity(self.tail.len());
+        if self.tail.len() < self.tail_cap || self.dropped == 0 {
+            tail_ordered.extend_from_slice(&self.tail);
+        } else {
+            let start = self.tail_cursor % self.tail_cap;
+            tail_ordered.extend_from_slice(&self.tail[start..]);
+            tail_ordered.extend_from_slice(&self.tail[..start]);
+        }
+        (self.head.clone(), self.dropped, tail_ordered)
+    }
+}
+
+/// Cross-language transition kind recorded on `ColdSuspendedState.boundary_stack`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum BoundaryKind {
+    Nif = 1,
+    Import = 2,
+    Eval = 3,
+    Service = 4,
+    Callback = 5,
+}
+
+impl BoundaryKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nif => "nif",
+            Self::Import => "import",
+            Self::Eval => "eval",
+            Self::Service => "service",
+            Self::Callback => "callback",
+        }
+    }
+}
+
+/// Compact `16 B` cross-language transition frame (`{dreamvm_boundary, Kind, Mfa}`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct BoundaryMarker {
+    pub mod_atom: u32,
+    pub fun_atom: u32,
+    pub arity: u8,
+    pub kind: BoundaryKind,
+    pub home_tag: u8,
+    pub _pad: [u8; 5],
+}
+
+const _: () = assert!(core::mem::size_of::<BoundaryMarker>() == 16);
+
+/// Key identifying a supervised/named worker across crashes (`RecentlyCrashedSet`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RecentCrashKey {
+    RegisteredName(u32),
+    InitialMfa(u32, u32, u8),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecentCrashEntry {
+    key: RecentCrashKey,
+    crashes: u32,
+    last_crash_ns: u64,
+}
+
+/// Bounded 64-entry set of recently crashed worker identities (`10 minute` default window).
+pub struct RecentlyCrashedSet {
+    entries: Mutex<Vec<RecentCrashEntry>>,
+}
+
+impl Default for RecentlyCrashedSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecentlyCrashedSet {
+    pub const MAX_ENTRIES: usize = 64;
+    pub const DEFAULT_WINDOW_NS: u64 = 600_000_000_000; // 10 minutes
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn record_crash(&self, key: RecentCrashKey, now_ns: u64) -> u32 {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|e| now_ns.saturating_sub(e.last_crash_ns) <= Self::DEFAULT_WINDOW_NS);
+        if let Some(existing) = guard.iter_mut().find(|e| e.key == key) {
+            existing.crashes = existing.crashes.saturating_add(1);
+            existing.last_crash_ns = now_ns;
+            return existing.crashes;
+        }
+        if guard.len() >= Self::MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(RecentCrashEntry {
+            key,
+            crashes: 1,
+            last_crash_ns: now_ns,
+        });
+        1
+    }
+
+    #[must_use]
+    pub fn matches(&self, key: RecentCrashKey, now_ns: u64) -> bool {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|e| now_ns.saturating_sub(e.last_crash_ns) <= Self::DEFAULT_WINDOW_NS);
+        guard.iter().any(|e| e.key == key)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
+/// Default mandatory auto-thaw timeout (`120s`) for `process` and `tree` debug freezes.
+pub const DEFAULT_FREEZE_LEASE_MS: u64 = 120_000;
+
+/// Debugger pause blast-radius scope (`unified-debugger.md` §3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FreezeScope {
+    /// Suspend only the hitting/target process (safe production default).
+    Process,
+    /// Suspend the transitive supervision/link subtree rooted at target.
+    Tree,
+    /// Pause non-system schedulers (gated strictly to `+D` dev mode).
+    Node,
+}
+
+impl FreezeScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Process => "process",
+            Self::Tree => "tree",
+            Self::Node => "node",
+        }
+    }
+}
+
+/// Active debugger freeze lease with mandatory auto-thaw deadline.
+#[derive(Clone, Debug)]
+pub struct FreezeLease {
+    pub lease_id: u64,
+    pub scope: FreezeScope,
+    pub holder_pid: RawWord,
+    pub frozen_pids: Vec<RawWord>,
+    pub armed_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Self-explaining runtime guardrail notification (`discussion.md` §6).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DebugGuardrailEvent {
+    pub kind: &'static str,
+    pub detail: String,
+    pub remediation_verb: &'static str,
+    pub timestamp_ms: u64,
+}
+
+/// VM-wide table of active scoped debugger freezes and auto-thaw guardrail events.
+pub struct DebugFreezeTable {
+    next_lease_id: AtomicU64,
+    active_count: AtomicU64,
+    leases: Mutex<Vec<FreezeLease>>,
+    guardrails: Mutex<Vec<DebugGuardrailEvent>>,
+}
+
+impl Default for DebugFreezeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DebugFreezeTable {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next_lease_id: AtomicU64::new(1),
+            active_count: AtomicU64::new(0),
+            leases: Mutex::new(Vec::new()),
+            guardrails: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn has_active_leases(&self) -> bool {
+        self.active_count.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn register_lease(
+        &self,
+        scope: FreezeScope,
+        holder_pid: RawWord,
+        frozen_pids: Vec<RawWord>,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> u64 {
+        let id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
+        let bounded_ms = if lease_ms == 0 {
+            DEFAULT_FREEZE_LEASE_MS
+        } else {
+            lease_ms.min(600_000)
+        };
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(FreezeLease {
+            lease_id: id,
+            scope,
+            holder_pid,
+            frozen_pids,
+            armed_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(bounded_ms),
+        });
+        self.active_count
+            .store(guard.len() as u64, Ordering::Relaxed);
+        id
+    }
+
+    pub fn thaw_lease(&self, lease_id: u64) -> Option<FreezeLease> {
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = guard.iter().position(|l| l.lease_id == lease_id)?;
+        let lease = guard.remove(pos);
+        self.active_count
+            .store(guard.len() as u64, Ordering::Relaxed);
+        Some(lease)
+    }
+
+    /// Collects all expired leases (`now_ms >= expires_at_ms`) and emits self-explaining
+    /// guardrail events so forgotten debugger pauses auto-thaw deterministically.
+    pub fn take_expired(&self, now_ms: u64) -> Vec<FreezeLease> {
+        if !self.has_active_leases() {
+            return Vec::new();
+        }
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < guard.len() {
+            if now_ms >= guard[i].expires_at_ms {
+                expired.push(guard.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        self.active_count
+            .store(guard.len() as u64, Ordering::Relaxed);
+        drop(guard);
+        if !expired.is_empty() {
+            let mut evs = self
+                .guardrails
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for l in &expired {
+                if evs.len() >= 64 {
+                    evs.remove(0);
+                }
+                evs.push(DebugGuardrailEvent {
+                    kind: "freeze_auto_thaw",
+                    detail: format!(
+                        "auto-thawed {} actor(s) in {} freeze lease #{} after {}ms lease expiry",
+                        l.frozen_pids.len(),
+                        l.scope.as_str(),
+                        l.lease_id,
+                        l.expires_at_ms.saturating_sub(l.armed_at_ms),
+                    ),
+                    remediation_verb: "dreamvm debug thaw <lease_id>",
+                    timestamp_ms: now_ms,
+                });
+            }
+        }
+        expired
+    }
+
+    pub fn record_guardrail(&self, event: DebugGuardrailEvent) {
+        let mut evs = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if evs.len() >= 64 {
+            evs.remove(0);
+        }
+        evs.push(event);
+    }
+
+    #[must_use]
+    pub fn active_leases(&self) -> Vec<FreezeLease> {
+        self.leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[must_use]
+    pub fn guardrail_events(&self) -> Vec<DebugGuardrailEvent> {
+        self.guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }

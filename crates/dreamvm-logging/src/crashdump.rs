@@ -1126,6 +1126,21 @@ pub struct IncidentEntry {
     /// Rendered `#[derive(Inspect)]` state when available.
     #[serde(default)]
     pub inspected_state: Option<String>,
+    /// Normalized crash spine fingerprint (`0` when uncomputed).
+    #[serde(default)]
+    pub fingerprint: u64,
+    /// Occurrence count of `fingerprint` within the retained incident window.
+    #[serde(default)]
+    pub occurrence: u32,
+    /// Continuous stitched polyglot stack frames (`BEAM + ShadowRing + Boundary + Rust`).
+    #[serde(default)]
+    pub stitched_stack: Vec<String>,
+    /// Elided tail-call frames captured by `ShadowRing` when armed.
+    #[serde(default)]
+    pub shadow_frames: Vec<String>,
+    /// Count of middle `ShadowRing` frames rolled off between `head` and `tail`.
+    #[serde(default)]
+    pub shadow_dropped: u64,
 }
 
 /// Serializable native Rust actor entry (`=proc_native_state` / `dreamvm_native:info`).
@@ -1296,7 +1311,10 @@ pub fn query_crashdump_value(
     if wants("summary") || wants("header") {
         map.insert("slogan".into(), serde_json::json!(dump.slogan));
         map.insert("created".into(), serde_json::json!(dump.created));
-        map.insert("system_version".into(), serde_json::json!(dump.system_version));
+        map.insert(
+            "system_version".into(),
+            serde_json::json!(dump.system_version),
+        );
         map.insert("preface".into(), serde_json::json!(dump.preface));
     }
     let mut extra_truncations: Vec<TruncationMarker> = dump.truncations.clone();

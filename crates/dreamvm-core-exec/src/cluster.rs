@@ -6471,6 +6471,9 @@ pub(crate) const TRACE_INFO_ASK: u8 = 0;
 /// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for an
 /// `erl_debugger` inspection of a suspended process.
 pub(crate) const DEBUGGER_INSPECT_ASK: u8 = u8::MAX;
+/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for
+/// `dreamvm_debug:shadow_stack(Pid)` on a foreign live process.
+pub(crate) const SHADOW_STACK_INSPECT_ASK: u8 = u8::MAX - 1;
 
 /// Asks the BEAM process `target` to answer `items` between its turns, after every
 /// signal this process sent it earlier, and parks this process as a trap until the
@@ -8150,7 +8153,12 @@ impl SchedulerShard {
     }
 
     #[inline(always)]
-    fn transition_slot_wait(&self, slot_idx: u32, next: dreamvm_core_actor::WaitBucket, now_ns: u64) {
+    fn transition_slot_wait(
+        &self,
+        slot_idx: u32,
+        next: dreamvm_core_actor::WaitBucket,
+        now_ns: u64,
+    ) {
         if let Some(Some(ps)) = self.slot_arcs.get(slot_idx as usize) {
             ps.transition_wait_bucket(next, now_ns);
         } else if let Some(ps) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) {
@@ -8201,7 +8209,7 @@ impl SchedulerShard {
     }
 
     /// The index here of `pid`'s process, if it runs on this scheduler.
-    fn local_index(&self, pid: RawWord) -> Option<u32> {
+    pub fn local_index(&self, pid: RawWord) -> Option<u32> {
         let (sched, _, idx) = pid.as_pid()?;
         if sched == self.sched_id
             && let Some(Some(actor)) = self.slots.get(idx as usize)
@@ -8438,6 +8446,17 @@ impl SchedulerShard {
         }
         let slot_idx = req.slot_idx;
         self.ensure_slot_len(slot_idx);
+        let spawned_mfa = match &req.target {
+            SpawnTarget::BeamMfa {
+                mod_atom,
+                fun_atom,
+                arity,
+                ..
+            } => u8::try_from(*arity)
+                .ok()
+                .map(|ar| (*mod_atom, *fun_atom, ar)),
+            _ => None,
+        };
         let built = match req.target {
             SpawnTarget::BeamMfa {
                 mod_atom,
@@ -8571,6 +8590,28 @@ impl SchedulerShard {
                 // gen_server that sets the flag in `init`.
                 actor.hot.trap_exit |= req.mem_opts.trap_exit;
                 let spawn_now_ns = self.sample_now_ns();
+                // Post-crash auto-arming (`ANY_RECENT_CRASH`): 1 relaxed `AtomicBool` load in
+                // healthy steady state; only checks `RecentlyCrashedSet` after an abnormal exit.
+                if !req.mem_opts.system && self.dir.any_recent_crash.load(Ordering::Relaxed) {
+                    let mfa_cand = spawned_mfa.or_else(|| {
+                        self.dir
+                            .slot_for_pid(req.pid)
+                            .and_then(|ps| ps.initial_call())
+                            .map(|(m, f, a)| (m, f, a as u8))
+                    });
+                    if let Some((m, f, a)) = mfa_cand
+                        && !(m == dreamvm_core_word::ATOM_ERLANG && self.atoms.eq_str(f, "apply"))
+                        && self.dir.should_auto_arm_shadow(
+                            dreamvm_core_actor::RecentCrashKey::InitialMfa(m, f, a),
+                            spawn_now_ns,
+                        )
+                    {
+                        actor.hot.gates |= gate_bits::SHADOW_STACK | gate_bits::JIT_EXCLUDE;
+                        let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
+                        cold.shadow_ring = Some(Box::new(dreamvm_core_actor::ShadowRing::new()));
+                        cold.shadow_backtrace_depth = Some(32);
+                    }
+                }
                 self.record_flight_event(
                     actor.hot.gates,
                     actor.hot.pid,
@@ -8665,6 +8706,12 @@ impl SchedulerShard {
                     actor.exec.monitors.push(mon);
                 }
                 self.register_active_slot(slot_idx);
+                if let Some(parent_w) = req.initial_link
+                    && parent_w.as_pid().is_some()
+                    && let Some(Some(ps)) = self.slot_arcs.get(slot_idx as usize)
+                {
+                    ps.parent_pid.store(parent_w.0, Ordering::Release);
+                }
                 self.sync_pid_slot_telemetry(&actor, slot_idx);
                 self.slots[slot_idx as usize] = Some(actor);
                 self.run_queue.push_back(slot_idx);
@@ -8924,30 +8971,30 @@ impl SchedulerShard {
                     .code_server
                     .get_by_id(beam.active_mod_id)
                     .unwrap_or(&beam.module);
-                    if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
-                        (1u64 << 63)
-                            | (u64::from(arity) << 48)
-                            | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
-                            | (u64::from(f_atom) & 0xFF_FFFF)
-                    } else {
-                        0
-                    }
-                } else {
-                    let mod_a = self.atoms.intern("dreamvm_native");
-                    let fn_a = self.dir.native_type_name(actor.hot.pid).unwrap_or_else(|| {
-                        let kind = match &actor.exec.home {
-                            ExecutionHome::RustFiber(_) => "fiber",
-                            ExecutionHome::RustThread(_) => "thread",
-                            ExecutionHome::RustService(_) => "gen_server",
-                            _ => "async",
-                        };
-                        self.atoms.intern(kind)
-                    });
+                if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
                     (1u64 << 63)
-                        | (1u64 << 62)
-                        | ((u64::from(mod_a) & 0xFF_FFFF) << 24)
-                        | (u64::from(fn_a) & 0xFF_FFFF)
-                };
+                        | (u64::from(arity) << 48)
+                        | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
+                        | (u64::from(f_atom) & 0xFF_FFFF)
+                } else {
+                    0
+                }
+            } else {
+                let mod_a = self.atoms.intern("dreamvm_native");
+                let fn_a = self.dir.native_type_name(actor.hot.pid).unwrap_or_else(|| {
+                    let kind = match &actor.exec.home {
+                        ExecutionHome::RustFiber(_) => "fiber",
+                        ExecutionHome::RustThread(_) => "thread",
+                        ExecutionHome::RustService(_) => "gen_server",
+                        _ => "async",
+                    };
+                    self.atoms.intern(kind)
+                });
+                (1u64 << 63)
+                    | (1u64 << 62)
+                    | ((u64::from(mod_a) & 0xFF_FFFF) << 24)
+                    | (u64::from(fn_a) & 0xFF_FFFF)
+            };
             if ps.cur_mfa_packed.load(Ordering::Relaxed) != cur_mfa {
                 ps.cur_mfa_packed.store(cur_mfa, Ordering::Release);
             }
@@ -9592,10 +9639,17 @@ impl SchedulerShard {
                     ExecutionHome::Beam(beam) => {
                         let x_window = self.xregs.load(&actor.hot.x, &actor.exec.x_ext);
 
-                        let active_mod: &CodeModule = self
-                            .code_server
-                            .get_by_id(beam.active_mod_id)
-                            .unwrap_or(&beam.module);
+                        let active_mod: &CodeModule =
+                            if (actor.hot.gates & gate_bits::DEBUG_BREAK) != 0 {
+                                self.code_server
+                                    .instrumented_ref_for_mod_id(beam.active_mod_id)
+                                    .or_else(|| self.code_server.get_by_id(beam.active_mod_id))
+                                    .unwrap_or(&beam.module)
+                            } else {
+                                self.code_server
+                                    .get_by_id(beam.active_mod_id)
+                                    .unwrap_or(&beam.module)
+                            };
                         let mut active_id = beam.active_mod_id;
 
                         let mut env = InterpTurnEnv {
@@ -10102,6 +10156,85 @@ impl SchedulerShard {
                 {
                     self.park_on_code_op(slot_idx);
                     self.on_load_waiters.push((wait_mod, slot_idx));
+                } else if let Some(hit_line) =
+                    dreamvm_core_code::unpack_cow_debug_break_trap_payload(outcome.payload)
+                {
+                    let now_ms = self.timer_wheel.current_ms;
+                    let holder = self
+                        .code_server
+                        .debugger
+                        .registered()
+                        .map_or(pid, |(d, _)| d);
+                    let lease_id = self.dir.debug_freezes.register_lease(
+                        dreamvm_core_actor::FreezeScope::Process,
+                        holder,
+                        vec![pid],
+                        now_ms,
+                        dreamvm_core_actor::DEFAULT_FREEZE_LEASE_MS,
+                    );
+                    let suspender = crate::dream_debug::lease_suspender_word(lease_id);
+                    let mut hit_mfa: Option<(u32, u32, u8)> = None;
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        if let ExecutionHome::Beam(ref beam) = actor.exec.home {
+                            let cur_pc = actor.hot.pc;
+                            let mod_id = beam.active_mod_id;
+                            let m = self.code_server.get_by_id(mod_id).unwrap_or(&beam.module);
+                            hit_mfa = m
+                                .function_containing_pc(cur_pc)
+                                .map(|f| (m.name_atom, f.fun_atom, f.arity));
+                            ensure_cold_state(&mut actor.exec.cold_suspended).cow_step_skip =
+                                Some((mod_id, cur_pc));
+                        }
+                        let _ = fold_signal_into_actor(
+                            actor,
+                            SignalEnvelope::Suspend(dreamvm_core_actor::SuspendSignal::Monitor {
+                                suspender,
+                            }),
+                            &self.dir,
+                            &mut self.timer_wheel,
+                        );
+                    }
+                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                        self.sync_pid_slot_telemetry(actor, slot_idx);
+                    }
+                    if let (Some((dbg_pid, _)), Some((m_a, f_a, ar))) =
+                        (self.code_server.debugger.registered(), hit_mfa)
+                        && dbg_pid != pid
+                        && self.dir.is_alive(dbg_pid)
+                    {
+                        let mut scratch = dreamvm_core_heap::RegionOwner::with_capacity(32, 8);
+                        let mfa_base = scratch.alloc_young(4);
+                        scratch.young[mfa_base] = RawWord::tuple_header(3);
+                        scratch.young[mfa_base + 1] = RawWord::atom(m_a);
+                        scratch.young[mfa_base + 2] = RawWord::atom(f_a);
+                        scratch.young[mfa_base + 3] = RawWord::small(i64::from(ar));
+                        let mfa_w = RawWord::direct(
+                            dreamvm_core_word::TAG_TUPLE,
+                            dreamvm_core_word::SPACE_YOUNG,
+                            mfa_base,
+                        );
+                        let ev_base = scratch.alloc_young(6);
+                        scratch.young[ev_base] = RawWord::tuple_header(5);
+                        scratch.young[ev_base + 1] =
+                            RawWord::atom(self.atoms.intern("dreamvm_breakpoint_hit"));
+                        scratch.young[ev_base + 2] = pid;
+                        scratch.young[ev_base + 3] = mfa_w;
+                        scratch.young[ev_base + 4] = RawWord::small(i64::from(hit_line));
+                        scratch.young[ev_base + 5] = RawWord::small(lease_id as i64);
+                        let ev_w = RawWord::direct(
+                            dreamvm_core_word::TAG_TUPLE,
+                            dreamvm_core_word::SPACE_YOUNG,
+                            ev_base,
+                        );
+                        let det = DetachedTerm::from_owner(&mut scratch, ev_w);
+                        self.route_signal(
+                            dbg_pid,
+                            SignalEnvelope::Message {
+                                from: pid,
+                                payload: det,
+                            },
+                        );
+                    }
                 } else {
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                         actor.hot.status = ActorStatus::Runnable;
@@ -11232,6 +11365,23 @@ impl SchedulerShard {
             a == ATOM_NORMAL || self.atoms.resolve(a).as_deref() == Some("shutdown")
         });
         if !is_benign_exit {
+            if let Some(reg_atom) = self.dir.registered_name_of(actor.hot.pid) {
+                let _ = self.dir.record_abnormal_crash(
+                    dreamvm_core_actor::RecentCrashKey::RegisteredName(reg_atom),
+                    exit_ns,
+                );
+            }
+            if let Some(ps) = self.dir.slot_for_pid(actor.hot.pid)
+                && let Some((m, f, a)) = ps.initial_call()
+                && m != 0
+                && !(m == dreamvm_core_word::ATOM_ERLANG && self.atoms.eq_str(f, "apply"))
+            {
+                let _ = self.dir.record_abnormal_crash(
+                    dreamvm_core_actor::RecentCrashKey::InitialMfa(m, f, a as u8),
+                    exit_ns,
+                );
+            }
+
             let mut merged = Vec::new();
             for ring in self
                 .dir
@@ -11261,15 +11411,128 @@ impl SchedulerShard {
                 ExecutionHome::RustService(svc) => svc.inspect_crash_summary(is_sens),
                 _ => None,
             };
-            let _ = self.dir.incidents.record_incident(
+
+            let mut shadow_snaps: Vec<dreamvm_core_actor::ShadowFrameSnapshot> = Vec::new();
+            let mut shadow_dropped: u64 = 0;
+            let mut stitched_stack: Vec<String> = Vec::new();
+            if let ExecutionHome::Beam(ref beam) = actor.exec.home {
+                let cur_mod = self
+                    .code_server
+                    .get_by_id(beam.active_mod_id)
+                    .unwrap_or(&beam.module);
+                if let Some(f) = cur_mod.function_containing_pc(actor.hot.pc) {
+                    let loc_s = crate::beam_ops::frame_location(
+                        Some(&self.atoms),
+                        cur_mod,
+                        actor.hot.pc,
+                        f.func_info_pc,
+                    )
+                    .map_or_else(String::new, |(fl, ln)| format!(" ({fl}:{ln})"));
+                    stitched_stack.push(format!(
+                        "{}:{}/{}{}",
+                        self.atoms.resolve(cur_mod.name_atom).unwrap_or_default(),
+                        self.atoms.resolve(f.fun_atom).unwrap_or_default(),
+                        f.arity,
+                        loc_s
+                    ));
+                }
+                if let Some(ring) = actor
+                    .exec
+                    .cold_suspended
+                    .as_deref()
+                    .and_then(|c| c.shadow_ring.as_deref())
+                {
+                    let (head, dropped, tail) = ring.ordered_frames();
+                    shadow_dropped = dropped;
+                    for sf in tail.into_iter().rev().chain(head.into_iter().rev()) {
+                        let m_s = self.atoms.resolve(sf.module_atom).unwrap_or_default();
+                        let f_s = self.atoms.resolve(sf.fun_atom).unwrap_or_default();
+                        let loc = self
+                            .code_server
+                            .get_by_id(u32::from(sf.mod_id_low16))
+                            .filter(|m| m.name_atom == sf.module_atom)
+                            .or_else(|| self.code_server.get_active(sf.module_atom).map(|a| &**a))
+                            .and_then(|m| {
+                                let fd = m.function_containing_pc(sf.insn_pc)?;
+                                crate::beam_ops::frame_location(
+                                    Some(&self.atoms),
+                                    m,
+                                    sf.insn_pc,
+                                    fd.func_info_pc,
+                                )
+                            });
+                        let mfa_str = format!("{m_s}:{f_s}/{}", sf.arity);
+                        if sf.repeat > 1 {
+                            stitched_stack.push(format!("[elided: {mfa_str} x{}]", sf.repeat));
+                        } else {
+                            stitched_stack.push(format!("[elided: {mfa_str}]"));
+                        }
+                        shadow_snaps.push(dreamvm_core_actor::ShadowFrameSnapshot {
+                            mfa: mfa_str,
+                            file: loc.as_ref().map(|(fl, _)| fl.clone()),
+                            line: loc.map_or(0, |(_, ln)| ln),
+                            repeats: sf.repeat,
+                        });
+                    }
+                }
+                for cf in beam.call_frames.iter().rev().take(16) {
+                    if cf.ret_dst == dreamvm_core_code::CALL_FRAME_BEAM_MARKER {
+                        let cpc = cf.ret_pc.saturating_sub(1);
+                        if let Some(cm) = self.code_server.get_by_id(cf.caller_mod_id)
+                            && let Some(fd) = cm.function_containing_pc(cpc)
+                        {
+                            stitched_stack.push(format!(
+                                "{}:{}/{}",
+                                self.atoms.resolve(cm.name_atom).unwrap_or_default(),
+                                self.atoms.resolve(fd.fun_atom).unwrap_or_default(),
+                                fd.arity,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+                for bm in cold.boundary_stack.iter().rev() {
+                    stitched_stack.push(format!(
+                        "{{dreamvm_boundary, {}, {}:{}/{}}}",
+                        bm.kind.as_str(),
+                        self.atoms.resolve(bm.mod_atom).unwrap_or_default(),
+                        self.atoms.resolve(bm.fun_atom).unwrap_or_default(),
+                        bm.arity,
+                    ));
+                }
+            }
+            // Normalized FNV-1a 64-bit crash fingerprint over `(frame spine sans lines, reason class)`.
+            let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+            let reason_class = reason_summary
+                .split(['(', ',', ' '])
+                .next()
+                .unwrap_or(&reason_summary);
+            for b in reason_class.as_bytes() {
+                fp ^= u64::from(*b);
+                fp = fp.wrapping_mul(0x0100_0000_01b3);
+            }
+            for s in stitched_stack.iter().filter(|s| !s.starts_with("[elided:")) {
+                let spine = s.split(" (").next().unwrap_or(s);
+                for b in spine.as_bytes() {
+                    fp ^= u64::from(*b);
+                    fp = fp.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+
+            let _ = self.dir.incidents.record_incident_ext(
                 exit_ns,
                 actor.hot.pid,
                 self.sched_id,
                 reason_summary,
+                fp,
                 snap,
                 wp,
                 None,
                 inspected_state,
+                stitched_stack,
+                shadow_snaps,
+                shadow_dropped,
             );
         }
         // A thread home parked under a same-pid apply waits for it too.
@@ -11485,6 +11748,19 @@ impl SchedulerShard {
             .advance_to(target_ms, &mut self.expired_pids);
         self.dir.shards[self.sched_id as usize]
             .set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+        if self.dir.debug_freezes.has_active_leases() {
+            for lease in self.dir.debug_freezes.take_expired(target_ms) {
+                let suspender = crate::dream_debug::lease_suspender_word(lease.lease_id);
+                for frozen in lease.frozen_pids {
+                    self.route_signal(
+                        frozen,
+                        SignalEnvelope::Suspend(dreamvm_core_actor::SuspendSignal::Demonitor {
+                            suspender,
+                        }),
+                    );
+                }
+            }
+        }
         for i in 0..self.expired_pids.len() {
             let pid = self.expired_pids[i];
             let mut timer_woke_slot: Option<u32> = None;
@@ -11682,6 +11958,11 @@ impl SimCluster {
     #[inline]
     pub const fn halt_status(&self) -> Option<i32> {
         self.halt_status
+    }
+
+    #[inline]
+    pub const fn virtual_ms(&self) -> u64 {
+        self.virtual_ms
     }
 
     pub fn clear_halt_status(&mut self) {
@@ -14422,6 +14703,11 @@ fn answer_process_info(
             crate::trace_ops::answer_trace_info(env, kctx.dir, items_w)
         } else if ask.arity == DEBUGGER_INSPECT_ASK {
             crate::erl_debugger::answer_inspection(env, items_w, self_status == "suspended")
+        } else if ask.arity == SHADOW_STACK_INSPECT_ASK {
+            Some(crate::dream_debug::build_shadow_stack_map(
+                env,
+                (*kctx.gates & gate_bits::SHADOW_STACK) != 0,
+            ))
         } else {
             compute_process_info(env, kctx, pc, 0, pid, ask.arity, items_w, self_status)
         };
