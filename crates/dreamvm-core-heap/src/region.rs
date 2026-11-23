@@ -2469,11 +2469,15 @@ fn relocate_non_cons_minor(
         }
     } else if let Some((orig_ptr_tag, ov_idx)) = word.as_overflow_ref() {
         cold_path();
-        if ov_forward[ov_idx].0 != 0 {
-            return ov_forward[ov_idx];
+        if let Some(&cached) = ov_forward.get(ov_idx)
+            && cached.0 != 0
+        {
+            return cached;
         }
         let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
-        let w0 = ov.words[ov_idx];
+        let Some(&w0) = ov.words.get(ov_idx) else {
+            return word;
+        };
         let obj_len = decode_header_layout(w0.0)
             .expect("valid header in OverflowScratch")
             .total_words;
@@ -2482,7 +2486,9 @@ fn relocate_non_cons_minor(
         to_space[dst_idx..dst_idx + obj_len].copy_from_slice(&ov.words[ov_idx..ov_idx + obj_len]);
         *to_top = dst_idx + obj_len;
         let materialized = RawWord::direct(orig_ptr_tag, SPACE_YOUNG, dst_idx);
-        ov_forward[ov_idx] = materialized;
+        if let Some(fwd_slot) = ov_forward.get_mut(ov_idx) {
+            *fwd_slot = materialized;
+        }
         stats.materialized_overflow_words += obj_len;
         materialized
     } else {
@@ -2725,11 +2731,15 @@ fn relocate_full_non_cons(
         RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx)
     } else if let Some((orig_ptr_tag, ov_idx)) = word.as_overflow_ref() {
         cold_path();
-        if ov_forward[ov_idx].0 != 0 {
-            return ov_forward[ov_idx];
+        if let Some(&cached) = ov_forward.get(ov_idx)
+            && cached.0 != 0
+        {
+            return cached;
         }
         let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
-        let w0 = ov.words[ov_idx];
+        let Some(&w0) = ov.words.get(ov_idx) else {
+            return word;
+        };
         let obj_len = decode_header_layout(w0.0)
             .expect("valid header in OverflowScratch")
             .total_words;
@@ -2738,7 +2748,9 @@ fn relocate_full_non_cons(
         to_space[dst_idx..dst_idx + obj_len].copy_from_slice(&ov.words[ov_idx..ov_idx + obj_len]);
         *to_top = dst_idx + obj_len;
         let materialized = RawWord::direct(orig_ptr_tag, SPACE_YOUNG, dst_idx);
-        ov_forward[ov_idx] = materialized;
+        if let Some(fwd_slot) = ov_forward.get_mut(ov_idx) {
+            *fwd_slot = materialized;
+        }
         stats.materialized_overflow_words += obj_len;
         materialized
     } else {

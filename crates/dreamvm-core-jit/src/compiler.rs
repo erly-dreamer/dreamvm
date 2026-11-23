@@ -5840,11 +5840,99 @@ impl<'m> LowerState<'m> {
                 self.emit_store_packed_call_frame(bx, prev_depth, f_prev_mod32, (pc + 1) as u32);
         }
         let f_target_mod32 = bx.ins().ireduce(types::I32, target_mod64);
+        let f_views_base = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_MOD_VIEWS_PTR,
+        );
+        let f_view_off = bx.ins().imul_imm(target_mod64, SIZE_JIT_MOD_VIEW as i64);
+        let f_view_ptr = bx.ins().iadd(f_views_base, f_view_off);
+        let f_target_x_need = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            f_view_ptr,
+            OFF_MV_X_REGS_NEEDED,
+        );
+        let f_cur_x_window = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_X_WINDOW,
+        );
+        let f_next_x_window = bx.ins().umax(f_cur_x_window, f_target_x_need);
+        bx.ins().store(
+            MemFlags::trusted(),
+            f_next_x_window,
+            self.val_ctx,
+            OFF_CTX_X_WINDOW,
+        );
+        let f_target_lits = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            f_view_ptr,
+            OFF_MV_ROOT_LITS,
+        );
+        let f_target_ics = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            f_view_ptr,
+            OFF_MV_EXPORT_ICS,
+        );
+        let f_target_func_slots = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            f_view_ptr,
+            OFF_MV_FUNC_JIT_SLOTS,
+        );
+        let f_target_fast_slots = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            f_view_ptr,
+            OFF_MV_FAST_FUNC_SLOTS,
+        );
+        let f_target_fe64 = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            f_view_ptr,
+            OFF_MV_FUN_ENTRY_ID,
+        );
+        let f_target_fe32 = bx.ins().ireduce(types::I32, f_target_fe64);
         bx.ins().store(
             MemFlags::trusted(),
             f_target_mod32,
             self.val_ctx,
             OFF_CTX_ACTIVE_MOD_ID,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            f_target_fe32,
+            self.val_ctx,
+            OFF_CTX_FUN_ENTRY_ID,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            f_target_lits,
+            self.val_ctx,
+            OFF_CTX_ROOT_LITS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            f_target_ics,
+            self.val_ctx,
+            OFF_CTX_EXPORT_ICS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            f_target_func_slots,
+            self.val_ctx,
+            OFF_CTX_FUNC_JIT_SLOTS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            f_target_fast_slots,
+            self.val_ctx,
+            OFF_CTX_FAST_FUNC_SLOTS_PTR,
         );
         let f_next_reds = bx.ins().iadd_imm(cur_reds, -1);
         let f_next_ncd = bx.ins().iadd_imm(prev_ncd, 1);

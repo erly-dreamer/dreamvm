@@ -4243,6 +4243,16 @@ fn decode_body_slice(
                     let (fa, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
                     field_atoms.push(fa);
                 }
+                let has_dup_field = if field_atoms.len() <= 16 {
+                    (1..field_atoms.len()).any(|i| field_atoms[..i].contains(&field_atoms[i]))
+                } else {
+                    let mut sorted = field_atoms.clone();
+                    sorted.sort_unstable();
+                    sorted.windows(2).any(|w| w[0] == w[1])
+                };
+                if has_dup_field {
+                    return Err(EtfDecodeErr::BadArg);
+                }
                 if field_count == 0 {
                     Some(arena.alloc_native_rec(m_atom, n_atom, is_exp_b != 0, &[], &[]))
                 } else {

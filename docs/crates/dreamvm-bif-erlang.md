@@ -30,9 +30,9 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `write_concurrency` backend (`erl_bif_counters.c`), plus direct zero-lock
   `counters:{add,sub,get,put}` fast paths (declining to `counters.beam` on
   invalid arguments for exact `erl_erts_errors` `error_info`): signed 64-bit
-  cells that wrap across 64 `128 B`-aligned (`#[repr(C, align(128))]`)
-  per-thread stripes (`& 63`) with thread-local atom and resource caching, and
-  `get` summing all stripes. An `atomics` or `write_concurrency` counters array
+  cells that wrap across scheduler-scaled (`1..=64`, power-of-two) `128 B`-aligned
+  (`#[repr(C, align(128))]`) per-thread stripes with thread-local atom and
+  resource caching, and `get` summing all stripes. An `atomics` or `write_concurrency` counters array
   carries its backing size, which its references charge to the binary virtual
   heap and `info/1` reports as `memory`.
 - **`src/stateless.rs`**: the `stateless_bif!` macro that registers a compat

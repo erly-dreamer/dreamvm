@@ -2458,6 +2458,7 @@ fn gc_turn_roots_impl(
             }
         };
 
+        let prev_young_len = env.heap.young.len();
         if full_gc && shrink_to_live {
             env.heap.collect_hibernate_visit(overflow, visit);
             env.ic_table.fill(0);
@@ -2466,8 +2467,14 @@ fn gc_turn_roots_impl(
                 .collect_full_visit(overflow, young_words, false, visit);
             env.ic_table.fill(0);
         } else {
-            let young_words = env.heap.young.len().max(min_heap);
+            let young_words = prev_young_len.max(min_heap);
             env.heap.collect_minor_visit(overflow, young_words, visit);
+        }
+        if !shrink_to_live && prev_young_len < min_heap {
+            // Expanding an initial sub-`min_heap_size` lazy nursery (`32 -> 233` words)
+            // must not prematurely mark brand-new survivors as mature for `Old` tenuring
+            // before the process has completed one full `min_heap_size` nursery cycle.
+            env.heap.young_mature_limit = 0;
         }
     }
 
@@ -2808,7 +2815,10 @@ fn old_generation_takes_mature(
     max_heap_size: u64,
 ) -> bool {
     let mature = heap.young_mature_limit;
-    if heap.old.is_empty() && mature != 0 {
+    if mature == 0 {
+        return true;
+    }
+    if heap.old.is_empty() {
         if max_heap_size > 0 {
             let init_old = mature.saturating_mul(2).max(128);
             if init_old.saturating_add(young_usage) as u64 > max_heap_size {

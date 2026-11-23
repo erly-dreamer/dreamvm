@@ -88,8 +88,9 @@ fn selected_portable_hash_matches_pinned_otp() {
     assert_eq!(dream, oracle);
 }
 
-// Repeated RECORD_EXT names are valid external input in pinned OTP. Keep
-// field atoms out of this module's atom table so their relative insertion
+// OTP 29.1.2 rejects duplicate RECORD_EXT field names with `error:badarg` and
+// canonicalizes distinct-field native records consistently across `phash2` and GC.
+// Keep field atoms out of this module's atom table so their relative insertion
 // order is authored identically by the actual runtime on both engines.
 const REPEATED_RECORD_PROBE: &str = r#"-module(dream_portable_hash_probe).
 -export([main/0]).
@@ -100,22 +101,40 @@ id(X) -> X.
 main() ->
     F = id(<<"dream_native_record_dup_f">>),
     G = id(<<"dream_native_record_dup_g">>),
+    H = id(<<"dream_native_record_dup_h">>),
     put(record_field_first, binary_to_atom(F, utf8)),
     put(record_field_second, binary_to_atom(G, utf8)),
-    Cases = [{adjacent, [F,F], [1,2], 0},
-             {reversed, [F,F], [2,1], 0},
-             {interspersed, [G,F,G,F], [11,22,33,44], 0},
-             {exported, [G,F,G,F], [11,22,33,44], 1},
-             {multiplicity, [F,F,F,F,F], [1,2,3,4,5], 0}],
-    lists:foreach(fun probe/1, Cases),
+    put(record_field_third, binary_to_atom(H, utf8)),
+    DupCases = [{adjacent, [F,F], [1,2], 0},
+                {reversed, [F,F], [2,1], 0},
+                {interspersed, [G,F,G,F], [11,22,33,44], 0},
+                {exported, [G,F,G,F], [11,22,33,44], 1},
+                {multiplicity, [F,F,F,F,F], [1,2,3,4,5], 0}],
+    lists:foreach(fun probe_dup/1, DupCases),
+    ValidCases = [{ordered, [F,G], [1,2], 0},
+                  {reordered, [G,F], [2,1], 0},
+                  {three_local, [H,F,G], [33,11,22], 0},
+                  {three_exported, [H,F,G], [33,11,22], 1}],
+    lists:foreach(fun probe_valid/1, ValidCases),
     halt(0).
 
-probe({Name, Fields, Values, Flags}) ->
+wire(Fields, Values, Flags) ->
     FieldBytes = iolist_to_binary([atom_bytes(F) || F <- Fields]),
     ValueBytes = iolist_to_binary([value_bytes(V) || V <- Values]),
     Count = length(Fields),
-    Wire = <<131,67,Count:32,Flags,119,1,$m,119,1,$r,
-             FieldBytes/binary,ValueBytes/binary>>,
+    <<131,67,Count:32,Flags,119,1,$m,119,1,$r,
+      FieldBytes/binary,ValueBytes/binary>>.
+
+probe_dup({Name, Fields, Values, Flags}) ->
+    Wire = wire(Fields, Values, Flags),
+    Res = try binary_to_term(Wire) of
+              _ -> accepted
+          catch error:badarg -> badarg
+          end,
+    io:format("phash_record_dup_~p|~p~n", [Name, Res]).
+
+probe_valid({Name, Fields, Values, Flags}) ->
+    Wire = wire(Fields, Values, Flags),
     Original = self(),
     put(record_hash_owner, Original),
     self() ! {record_hash_unread, Name},
@@ -127,7 +146,7 @@ probe({Name, Fields, Values, Flags}) ->
     Original = get(record_hash_owner),
     receive {record_hash_unread, Name} -> ok end,
     io:format("phash_record_~p|~p~n",
-              [Name, {term_to_binary(Record) =:= Wire, Before, After}]),
+              [Name, {Before =:= After, Before}]),
     io:format("phash_record_print_~p|~ts~n",
               [Name, erts_internal:term_to_string(Record)]).
 
@@ -163,16 +182,19 @@ fn repeated_native_record_fields_hash_like_pinned_otp() {
     let oracle = run(&otp_root.join("bin/erl"), false, &otp_root, &code_dir);
     assert_eq!(
         oracle,
-        "phash_record_adjacent|{true,662740590,662740590}\n\
-         phash_record_print_adjacent|#m:r{dream_native_record_dup_f=1,dream_native_record_dup_f=2}\n\
-         phash_record_reversed|{true,3712743112,3712743112}\n\
-         phash_record_print_reversed|#m:r{dream_native_record_dup_f=2,dream_native_record_dup_f=1}\n\
-         phash_record_interspersed|{true,3214062798,3214062798}\n\
-         phash_record_print_interspersed|#m:r{dream_native_record_dup_f=22,dream_native_record_dup_f=44,dream_native_record_dup_g=11,dream_native_record_dup_g=33}\n\
-         phash_record_exported|{true,2426986548,2426986548}\n\
-         phash_record_print_exported|#m:r{dream_native_record_dup_f=22,dream_native_record_dup_f=44,dream_native_record_dup_g=11,dream_native_record_dup_g=33}\n\
-         phash_record_multiplicity|{true,787187309,787187309}\n\
-         phash_record_print_multiplicity|#m:r{dream_native_record_dup_f=1,dream_native_record_dup_f=2,dream_native_record_dup_f=3,dream_native_record_dup_f=4,dream_native_record_dup_f=5}"
+        "phash_record_dup_adjacent|badarg\n\
+         phash_record_dup_reversed|badarg\n\
+         phash_record_dup_interspersed|badarg\n\
+         phash_record_dup_exported|badarg\n\
+         phash_record_dup_multiplicity|badarg\n\
+         phash_record_ordered|{true,1139827643}\n\
+         phash_record_print_ordered|#m:r{dream_native_record_dup_f=1,dream_native_record_dup_g=2}\n\
+         phash_record_reordered|{true,439528274}\n\
+         phash_record_print_reordered|#m:r{dream_native_record_dup_f=1,dream_native_record_dup_g=2}\n\
+         phash_record_three_local|{true,4077943028}\n\
+         phash_record_print_three_local|#m:r{dream_native_record_dup_f=11,dream_native_record_dup_g=22,dream_native_record_dup_h=33}\n\
+         phash_record_three_exported|{true,231549746}\n\
+         phash_record_print_three_exported|#m:r{dream_native_record_dup_f=11,dream_native_record_dup_g=22,dream_native_record_dup_h=33}"
     );
     let dream = run(&support::dream_bin(), true, &otp_root, &code_dir);
     assert_eq!(dream, oracle);

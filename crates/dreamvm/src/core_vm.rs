@@ -3751,7 +3751,6 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
         });
 
         let Some(Some((is_system, client_pid, raw_tag_w, alias_ref, req_etf))) = parsed else {
-            heap.young_top = 0;
             return ServiceTurnStep::YieldMore;
         };
 
@@ -3762,19 +3761,13 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
             self.handle_call(client_pid, req_etf)
         };
 
-        let mut reply_w = etf_to_raw_word_on_owner(heap, &self.atoms, &reply_etf);
+        let reply_w = etf_to_raw_word_on_owner(heap, &self.atoms, &reply_etf);
         let tag_w = raw_tag_det.materialize_into(heap);
-        let (mut tup, ov) = heap
-            .with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[tag_w, reply_w]))
-            .expect("valid RegionOwner");
-        if ov.is_some() {
-            let mut roots = [tup, reply_w];
-            heap.collect_minor(&mut roots, ov.as_ref());
-            tup = roots[0];
-            let _ = &mut reply_w;
-        }
+        heap.reserve_young(3);
+        let tup = heap
+            .try_alloc_tuple2(tag_w, reply_w)
+            .expect("reserved 3 young words for 2-tuple reply");
         let det = DetachedTerm::from_owner(heap, tup);
-        heap.young_top = 0;
 
         if let Some(ref_id) = alias_ref
             && (ref_id & dreamvm_core_actor::ALIAS_REF_FLAG) != 0

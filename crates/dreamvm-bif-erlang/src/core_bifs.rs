@@ -1631,12 +1631,12 @@ fn impl_atomics_info_1<'call>(
     })
 }
 
-/// Per-thread add stripes of a `write_concurrency` counter array. OTP keeps one
-/// cache-padded atomic stripe per scheduler (`erl_bif_counters.c`); here each
-/// thread adds into its own `128 B`-aligned stripe (`& 63`) so adjacent-sector
-/// hardware prefetchers never false-share across cores, and `put` rewrites the
-/// caller's stripe.
-const COUNTER_WC_STRIPES: usize = 64;
+/// Maximum per-thread add stripes of a `write_concurrency` counter array.
+/// Scales as `env.schedulers.clamp(1, 64).next_power_of_two()` (matching OTP
+/// `erl_bif_counters.c`'s scheduler-scaled backing while giving multi-scheduler
+/// VMs `128 B`-aligned stripes so adjacent-sector hardware prefetchers never
+/// false-share across cores).
+const COUNTER_WC_MAX_STRIPES: usize = 64;
 
 #[repr(C, align(128))]
 struct CounterCacheBlock([AtomicI64; 8]);
@@ -1651,20 +1651,23 @@ impl Default for CounterCacheBlock {
 /// backend of OTP's `counters.erl`. Counters are signed 64-bit and wrap.
 struct CoreCountersRes {
     len: usize,
+    stripes: usize,
     blocks_per_stripe: usize,
     retired: AtomicBool,
     blocks: Box<[CounterCacheBlock]>,
 }
 
 impl CoreCountersRes {
-    fn try_new(len: usize) -> Option<Arc<Self>> {
+    fn try_new(len: usize, stripes: usize) -> Option<Arc<Self>> {
+        let stripes = stripes.clamp(1, COUNTER_WC_MAX_STRIPES).next_power_of_two();
         let blocks_per_stripe = len.div_ceil(8);
-        let total_blocks = blocks_per_stripe.checked_mul(COUNTER_WC_STRIPES)?;
+        let total_blocks = blocks_per_stripe.checked_mul(stripes)?;
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(total_blocks).ok()?;
         blocks.resize_with(total_blocks, CounterCacheBlock::default);
         Some(Arc::new(Self {
             len,
+            stripes,
             blocks_per_stripe,
             retired: AtomicBool::new(false),
             blocks: blocks.into_boxed_slice(),
@@ -1690,7 +1693,7 @@ impl CoreCountersRes {
         let lane = idx & 7;
         let stride = self.blocks_per_stripe;
         let mut base = blk_off;
-        for _ in 0..COUNTER_WC_STRIPES {
+        for _ in 0..self.stripes {
             if let Some(blk) = self.blocks.get(base) {
                 sum = sum.wrapping_add(blk.0[lane].load(Ordering::Relaxed));
             }
@@ -1704,7 +1707,7 @@ impl CoreCountersRes {
         if idx >= self.len {
             return None;
         }
-        let s = stripe & (COUNTER_WC_STRIPES - 1);
+        let s = stripe & (self.stripes - 1);
         if let Some(blk) = self.blocks.get(s * self.blocks_per_stripe + (idx >> 3)) {
             blk.0[idx & 7].fetch_add(delta, Ordering::Relaxed);
         }
@@ -1716,12 +1719,13 @@ impl CoreCountersRes {
         if idx >= self.len {
             return None;
         }
-        let others = (0..COUNTER_WC_STRIPES)
-            .filter(|&s| s != stripe)
+        let my_stripe = stripe & (self.stripes - 1);
+        let others = (0..self.stripes)
+            .filter(|&s| s != my_stripe)
             .fold(0i64, |sum, s| {
                 sum.wrapping_add(self.cell(s, idx).load(Ordering::Relaxed))
             });
-        self.cell(stripe, idx)
+        self.cell(my_stripe, idx)
             .store(val.wrapping_sub(others), Ordering::Relaxed);
         Some(())
     }
@@ -1761,8 +1765,8 @@ impl CountersTlsCache {
     #[inline(always)]
     fn stripe_id(&mut self) -> usize {
         if self.stripe == usize::MAX {
-            self.stripe =
-                NEXT_COUNTER_TLS_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_WC_STRIPES - 1);
+            self.stripe = NEXT_COUNTER_TLS_STRIPE.fetch_add(1, Ordering::Relaxed)
+                & (COUNTER_WC_MAX_STRIPES - 1);
         }
         self.stripe
     }
@@ -1942,13 +1946,17 @@ fn cbif_erts_internal_counters_new_1<'call>(
         Ok(size) => size,
         Err(err) => return BifRet::err(err),
     };
-    if size > u64::MAX / (8 * COUNTER_WC_STRIPES as u64) {
+    let stripes = env
+        .schedulers
+        .clamp(1, COUNTER_WC_MAX_STRIPES)
+        .next_power_of_two();
+    if size > u64::MAX / (8 * stripes as u64) {
         return BifRet::err(BifErr::SystemLimit);
     }
     // An array this host cannot allocate is refused rather than aborting the VM.
     let Some(arc) = usize::try_from(size)
         .ok()
-        .and_then(CoreCountersRes::try_new)
+        .and_then(|len| CoreCountersRes::try_new(len, stripes))
     else {
         return BifRet::err(BifErr::SystemLimit);
     };
