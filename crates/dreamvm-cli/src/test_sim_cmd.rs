@@ -1,0 +1,501 @@
+//! `dreamvm test --sim`: Multi-Node Deterministic Simulation CLI runner, chaos
+//! fault generator, `ddmin` + preemption-coalescing counterexample shrinker, and
+//! `.sim.cbor` deterministic replay verifier.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Args;
+use dreamvm_core_actor::DetachedTerm;
+use dreamvm_core_exec::sim_cluster_multi::{
+    MultiNodeSimCluster, SimHierarchyRng, SimProbeFailure, SimStreamTag, shrink_sim_counterexample,
+};
+use dreamvm_core_word::ATOM_OK;
+use dreamvm_logging::sim_reproducer::{
+    SimCounterexampleArtifact, SimFaultEntry, read_sim_reproducer, write_sim_reproducer,
+};
+use serde_json::json;
+
+/// Arguments for `dreamvm test`.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct TestArgs {
+    /// Execute under the single-OS-thread deterministic multi-node simulation engine (`SimDriver`).
+    #[arg(long)]
+    pub sim: bool,
+    /// Number of deterministic seeds to explore (`--seeds 100`).
+    #[arg(long, default_value_t = 1)]
+    pub seeds: usize,
+    /// Explicit starting 64-bit seed (decimal or `0x...` hex).
+    #[arg(long, default_value = "0x51A02026")]
+    pub seed: String,
+    /// Number of isolated simulated nodes in the cluster (`1..=16`).
+    #[arg(long, default_value_t = 3)]
+    pub nodes: usize,
+    /// Scheduler shards per simulated node.
+    #[arg(long, default_value_t = 2)]
+    pub schedulers: usize,
+    /// Comma-separated chaos fault families (`net`, `vfs`, or `net,vfs`).
+    #[arg(long, default_value = "")]
+    pub chaos: String,
+    /// Automatically minimize failing fault & schedule traces via `ddmin` + preemption coalescing.
+    #[arg(long, default_value_t = true)]
+    pub shrink: bool,
+    /// Path to write a minimized `.sim.cbor` counterexample artifact when a seed fails.
+    #[arg(long)]
+    pub out_reproducer: Option<PathBuf>,
+    /// Replay a `.sim.cbor` counterexample artifact and verify bit-identical failure reproduction.
+    #[arg(long)]
+    pub replay: Option<PathBuf>,
+    /// Additional `.beam` file or directory paths loaded onto every simulated node.
+    #[arg(long = "pa")]
+    pub pa: Vec<PathBuf>,
+    /// Target BEAM module to run on node 0 (`Module:Function/0`).
+    #[arg(long)]
+    pub module: Option<String>,
+    /// Target BEAM function to run on node 0 (`0`-arity entrypoint returning `ok`).
+    #[arg(long, default_value = "sim_entry")]
+    pub function: String,
+    /// Maximum turns per simulated seed.
+    #[arg(long, default_value_t = 5_000)]
+    pub max_turns: usize,
+    /// Emit structured JSON summary on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn parse_seed_str(s: &str) -> Result<u64, String> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex seed {s:?}: {e}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| format!("invalid seed {s:?}: {e}"))
+    }
+}
+
+fn collect_beam_blobs(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
+    let mut blobs = Vec::new();
+    for p in paths {
+        if p.is_file() {
+            blobs.push(
+                std::fs::read(p).map_err(|e| format!("failed reading {}: {e}", p.display()))?,
+            );
+        } else if p.is_dir() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(p)
+                .map_err(|e| format!("failed reading dir {}: {e}", p.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|ep| ep.extension().and_then(|s| s.to_str()) == Some("beam"))
+                .collect();
+            entries.sort();
+            for ep in entries {
+                blobs.push(
+                    std::fs::read(&ep)
+                        .map_err(|e| format!("failed reading {}: {e}", ep.display()))?,
+                );
+            }
+        }
+    }
+    Ok(blobs)
+}
+
+fn generate_chaos_faults(seed: u64, node_names: &[String], chaos_spec: &str) -> Vec<SimFaultEntry> {
+    let net = chaos_spec.split(',').any(|t| t.trim() == "net");
+    let vfs = chaos_spec.split(',').any(|t| t.trim() == "vfs");
+    if (!net && !vfs) || node_names.len() < 2 {
+        return Vec::new();
+    }
+    let rng = SimHierarchyRng::new(seed);
+    let mut out = Vec::new();
+    for idx in 0..8u64 {
+        let step = (rng.draw(idx, SimStreamTag::VfsFault, 0) % 6) as usize;
+        let a = &node_names[(rng.draw(idx, SimStreamTag::VfsFault, 1) as usize) % node_names.len()];
+        let mut b_idx = (rng.draw(idx, SimStreamTag::VfsFault, 2) as usize) % node_names.len();
+        if node_names[b_idx] == *a {
+            b_idx = (b_idx + 1) % node_names.len();
+        }
+        let b = &node_names[b_idx];
+        let pick = rng.draw(idx, SimStreamTag::VfsFault, 3) % 5;
+        match pick {
+            0 if net => out.push(SimFaultEntry {
+                step,
+                kind: "asymmetric_partition".to_owned(),
+                node_a: a.clone(),
+                node_b: b.clone(),
+                param: 0,
+                detail: String::new(),
+            }),
+            1 if net => out.push(SimFaultEntry {
+                step,
+                kind: "link_delay".to_owned(),
+                node_a: a.clone(),
+                node_b: b.clone(),
+                param: 5 + (rng.draw(idx, SimStreamTag::VfsFault, 4) % 25),
+                detail: String::new(),
+            }),
+            2 if net => out.push(SimFaultEntry {
+                step,
+                kind: "reset_link".to_owned(),
+                node_a: a.clone(),
+                node_b: b.clone(),
+                param: 0,
+                detail: String::new(),
+            }),
+            3 if net => out.push(SimFaultEntry {
+                step: step + 4,
+                kind: "heal_network".to_owned(),
+                node_a: String::new(),
+                node_b: String::new(),
+                param: 0,
+                detail: String::new(),
+            }),
+            _ if vfs => out.push(SimFaultEntry {
+                step,
+                kind: "fs_fault".to_owned(),
+                node_a: a.clone(),
+                node_b: "/sim/data".to_owned(),
+                param: 0,
+                detail: "enospc".to_owned(),
+            }),
+            _ => {}
+        }
+    }
+    out.sort_by_key(|f| f.step);
+    out
+}
+
+fn execute_single_sim_run(
+    node_names: &[&str],
+    schedulers: usize,
+    seed: u64,
+    beam_blobs: &[Vec<u8>],
+    target_mfa: Option<(&str, &str)>,
+    faults: &[SimFaultEntry],
+    max_turns: usize,
+    burst_turns: usize,
+) -> Result<(u64, u64, usize), SimProbeFailure> {
+    let mut cluster = MultiNodeSimCluster::new(node_names, schedulers, seed);
+    cluster.set_burst_turns(burst_turns);
+    cluster.set_scheduled_faults(faults.to_vec());
+    for blob in beam_blobs {
+        if let Err(e) = cluster.load_beam_on_all_nodes(blob) {
+            return Err(SimProbeFailure {
+                failure_reason: e,
+                summary: cluster.run_until_quiescent(1_000, 0),
+            });
+        }
+    }
+
+    let root_pid = target_mfa.map(|(m, f)| cluster.nodes[0].spawn_beam_mfa(m, f, &[]));
+    let summary = cluster.run_until_quiescent(1_000, max_turns);
+
+    if let Some(pid) = root_pid {
+        match cluster.nodes[0].completed_record(pid) {
+            Some(rec) => {
+                if rec.uncaught_exception.is_some() {
+                    return Err(SimProbeFailure {
+                        failure_reason: format!("uncaught_exception:{:?}", rec.exit_reason),
+                        summary,
+                    });
+                }
+                if let Some(ref ret) = rec.normal_return
+                    && !matches!(ret, DetachedTerm::Immediate(w) if *w == dreamvm_core_word::RawWord::atom(ATOM_OK))
+                {
+                    // Non-`ok` return tuple `{error, ...}` counts as an invariant violation!
+                    let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(16, 2);
+                    let rw = ret.materialize_into(&mut tmp);
+                    let is_err_tuple = tmp
+                        .with_turn_read(rw, |read, bw| {
+                            read.tuple_arity(bw).is_some_and(|a| a >= 1)
+                                && read.tuple_element_1based(bw, 1).and_then(|e| e.as_atom())
+                                    == Some(dreamvm_core_word::ATOM_ERROR)
+                        })
+                        .unwrap_or(false);
+                    if is_err_tuple {
+                        return Err(SimProbeFailure {
+                            failure_reason: format!("invariant_failed:{ret:?}"),
+                            summary,
+                        });
+                    }
+                }
+            }
+            None => {
+                return Err(SimProbeFailure {
+                    failure_reason: format!("entrypoint_did_not_complete_within_{max_turns}_turns"),
+                    summary,
+                });
+            }
+        }
+    }
+
+    Ok((summary.trace_digest, summary.virtual_ms, summary.turns))
+}
+
+fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "dreamvm test --sim --replay: failed reading {}: {e}",
+                path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let art: SimCounterexampleArtifact = match read_sim_reproducer(bytes.as_slice()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("dreamvm test --sim --replay: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let node_refs: Vec<&str> = art.nodes.iter().map(String::as_str).collect();
+    let mfa_pair: Option<(&str, &str)> = art.scenario.split_once(':');
+
+    // Run TWICE to verify bit-for-bit replay determinism on the counterexample itself!
+    let r1 = execute_single_sim_run(
+        &node_refs,
+        art.schedulers_per_node,
+        art.master_seed,
+        beam_blobs,
+        mfa_pair,
+        &art.faults,
+        art.max_turns,
+        art.burst_turns,
+    );
+    let r2 = execute_single_sim_run(
+        &node_refs,
+        art.schedulers_per_node,
+        art.master_seed,
+        beam_blobs,
+        mfa_pair,
+        &art.faults,
+        art.max_turns,
+        art.burst_turns,
+    );
+
+    match (r1, r2) {
+        (Err(f1), Err(f2)) => {
+            let deterministic = f1.summary.trace_digest == f2.summary.trace_digest
+                && f1.summary.trace_digest == art.trace_digest;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "mode": "replay",
+                        "reproduced": true,
+                        "bit_identical_digest": deterministic,
+                        "master_seed": format!("0x{:016x}", art.master_seed),
+                        "trace_digest": format!("0x{:016x}", f1.summary.trace_digest),
+                        "failure_reason": f1.failure_reason,
+                        "fault_count": art.faults.len(),
+                        "schedule_switches": f1.summary.schedule_switches,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                eprintln!(
+                    "reproduced counterexample (seed=0x{:016x}, faults={}, digest=0x{:016x}, deterministic={deterministic}): {}",
+                    art.master_seed,
+                    art.faults.len(),
+                    f1.summary.trace_digest,
+                    f1.failure_reason
+                );
+            }
+            ExitCode::FAILURE
+        }
+        _ => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "mode": "replay",
+                        "reproduced": false,
+                        "master_seed": format!("0x{:016x}", art.master_seed),
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "counterexample resolved (seed=0x{:016x} now passes cleanly)",
+                    art.master_seed
+                );
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+pub(crate) fn dispatch(args: TestArgs) -> ExitCode {
+    if !args.sim {
+        eprintln!(
+            "dreamvm test: pass `--sim` to run the deterministic multi-node simulation engine"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let beam_blobs = match collect_beam_blobs(&args.pa) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("dreamvm test --sim: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(ref replay_path) = args.replay {
+        return dispatch_replay(replay_path, &beam_blobs, args.json);
+    }
+
+    let base_seed = match parse_seed_str(&args.seed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("dreamvm test --sim: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let node_count = args.nodes.clamp(1, 16);
+    let owned_names: Vec<String> = (0..node_count)
+        .map(|i| {
+            let suffix = (b'a' + (i as u8)) as char;
+            format!("node_{suffix}@sim")
+        })
+        .collect();
+    let node_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+    let target_mfa = args.module.as_deref().map(|m| (m, args.function.as_str()));
+    let scenario_label = target_mfa
+        .map(|(m, f)| format!("{m}:{f}"))
+        .unwrap_or_else(|| "builtin_cluster_quiescence".to_owned());
+
+    let total_seeds = args.seeds.max(1);
+    let mut last_digest = 0u64;
+    let mut total_turns = 0usize;
+
+    for idx in 0..total_seeds {
+        let seed = base_seed.wrapping_add(idx as u64);
+        let faults = generate_chaos_faults(seed, &owned_names, &args.chaos);
+        match execute_single_sim_run(
+            &node_refs,
+            args.schedulers,
+            seed,
+            &beam_blobs,
+            target_mfa,
+            &faults,
+            args.max_turns,
+            1,
+        ) {
+            Ok((digest, _vms, turns)) => {
+                last_digest = digest;
+                total_turns += turns;
+            }
+            Err(initial_fail) => {
+                let artifact = if args.shrink {
+                    shrink_sim_counterexample(
+                        &scenario_label,
+                        seed,
+                        &node_refs,
+                        args.schedulers,
+                        1_000,
+                        args.max_turns,
+                        &faults,
+                        |cand_faults, cand_max_turns, cand_burst| {
+                            execute_single_sim_run(
+                                &node_refs,
+                                args.schedulers,
+                                seed,
+                                &beam_blobs,
+                                target_mfa,
+                                cand_faults,
+                                cand_max_turns,
+                                cand_burst,
+                            )
+                            .err()
+                        },
+                    )
+                } else {
+                    None
+                }
+                .unwrap_or(SimCounterexampleArtifact {
+                    schema_version: 1,
+                    scenario: scenario_label.clone(),
+                    master_seed: seed,
+                    nodes: owned_names.clone(),
+                    schedulers_per_node: args.schedulers,
+                    reduction_budget: 1_000,
+                    max_turns: args.max_turns,
+                    burst_turns: 1,
+                    original_fault_count: faults.len(),
+                    faults,
+                    failure_reason: initial_fail.failure_reason.clone(),
+                    trace_digest: initial_fail.summary.trace_digest,
+                    schedule_switches: initial_fail.summary.schedule_switches,
+                    virtual_ms: initial_fail.summary.virtual_ms,
+                    causal_steps: initial_fail.summary.causal_steps,
+                });
+
+                let out_path = args
+                    .out_reproducer
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(format!("sim-0x{seed:016x}.sim.cbor")));
+                let mut cbor_buf = Vec::new();
+                if write_sim_reproducer(&artifact, &mut cbor_buf).is_ok() {
+                    let _ = std::fs::write(&out_path, &cbor_buf);
+                }
+
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "status": "failed",
+                            "seed": format!("0x{:016x}", seed),
+                            "original_faults": artifact.original_fault_count,
+                            "shrunk_faults": artifact.faults.len(),
+                            "max_turns": artifact.max_turns,
+                            "burst_turns": artifact.burst_turns,
+                            "schedule_switches": artifact.schedule_switches,
+                            "trace_digest": format!("0x{:016x}", artifact.trace_digest),
+                            "failure_reason": artifact.failure_reason,
+                            "reproducer_cbor": out_path.display().to_string(),
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    eprintln!(
+                        "FAIL seed=0x{seed:016x} ({}): shrunk {} -> {} faults, turns={}, switches={}, wrote {}",
+                        artifact.failure_reason,
+                        artifact.original_fault_count,
+                        artifact.faults.len(),
+                        artifact.max_turns,
+                        artifact.schedule_switches,
+                        out_path.display()
+                    );
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "status": "ok",
+                "seeds_passed": total_seeds,
+                "nodes": node_count,
+                "schedulers_per_node": args.schedulers,
+                "total_turns": total_turns,
+                "last_trace_digest": format!("0x{:016x}", last_digest),
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!(
+            "dreamvm test --sim: ok ({total_seeds} seed(s) across {node_count} node(s), {total_turns} turns, digest=0x{last_digest:016x})"
+        );
+    }
+    ExitCode::SUCCESS
+}

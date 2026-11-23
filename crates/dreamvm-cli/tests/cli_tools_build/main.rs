@@ -28,5 +28,6 @@ mod dream_otp_version_discovery_diff;
 mod dream_ram_file_tar_diff;
 mod dream_rebar3_compile;
 mod dream_snmpc_mib_compile_diff;
+mod dream_test_sim_cli;
 mod dream_typer_opaque_diff;
 mod dream_xref_live_analysis_diff;

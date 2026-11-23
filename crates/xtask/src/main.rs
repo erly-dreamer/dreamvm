@@ -212,6 +212,7 @@ mod bounded;
 mod check_bif_duplicates;
 mod check_build_locks;
 mod check_compat_matrix;
+mod check_determinism_hygiene;
 mod check_doc_links;
 mod check_doc_style;
 mod check_layers;
@@ -397,6 +398,9 @@ pub(crate) fn main() {
         Some("surface-inventory") => {
             let write = args.any(|a| a == "--write");
             exit_on_err(surface_inventory::cmd_surface_inventory(write))
+        }
+        Some("check-determinism-hygiene") => {
+            exit_on_err(check_determinism_hygiene::cmd_check_determinism_hygiene())
         }
         Some("prune-worktrees") => {
             let remaining: Vec<String> = args.collect();
@@ -964,6 +968,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-parity-hygiene",
             &["xtask", "check-parity-hygiene"],
+            None,
+        ),
+        (
+            "xtask check-determinism-hygiene",
+            &["xtask", "check-determinism-hygiene"],
             None,
         ),
         (

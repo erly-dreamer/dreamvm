@@ -3,7 +3,7 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-23T14:12:00Z"
+generated_at     = "2026-11-23T14:20:00Z"
 git_commit       = "bef61259a0aadace087c0dcd109ed6f204aa3f28"
 
 [sources]
@@ -16,6 +16,7 @@ dreamvm_host_init = "69e5cc93240c71535f1131632f9225e61c0dc1a4e9892fdb0609273f203
 dreamvm_info_contract = "e3a2099e6796f867d763844196732f01bd8d7a1308cb1abf75a633d13a91de60"
 dreamvm_native = "b0e4295c2f48f6c3c1241f43d1d57549b4d7db33e14765c632ccc65636e300be"
 dreamvm_native_contract = "e61829a9f4526c10642b3904a6609782bf264c6251e061df2aef882b096ba025"
+dreamvm_sim = "a4926d371e54dd2f2e7ca0a037c8ea4b4b17c09617500a3be1f88b09d34a884c"
 on_load_refused = "d8e0a5554cd06fdf0ac5f8a09a8cd5928ac62e02927669cc9155a766bfaf8ca9"
 safe_export_probe = "29ff8c84ea41d3a24201b09ccbe28e948bdbc36ab50be9f77eab9ae018ac1729"
 undef_inside = "8dde01fdb97ddb30c94849107fa0bde8494ff760ad7d0bdcba24695978f891ac"

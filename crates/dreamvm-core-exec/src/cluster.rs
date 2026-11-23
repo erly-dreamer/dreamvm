@@ -12509,6 +12509,11 @@ impl SimCluster {
         let mut turns = 0;
         let mut timer_advances = 0usize;
         let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
+        let _sim_clock_guard = (!self.dir.is_real_time_clock()).then(|| {
+            dreamvm_core_heap::clock::enter_virtual_clock_ns(
+                self.virtual_ms.saturating_mul(1_000_000),
+            )
+        });
 
         while turns < max_turns {
             if self.dir.is_real_time_clock() {
@@ -12518,6 +12523,10 @@ impl SimCluster {
                 for shard in &mut self.shards {
                     shard.advance_timers_to(now_ms);
                 }
+            } else {
+                dreamvm_core_heap::clock::set_virtual_clock_ns(
+                    self.virtual_ms.saturating_mul(1_000_000),
+                );
             }
             for _ in 0..64 {
                 for shard in &mut self.shards {

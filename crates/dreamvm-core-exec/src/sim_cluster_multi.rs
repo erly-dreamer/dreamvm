@@ -1,0 +1,2246 @@
+//! Multi-Node Deterministic Simulation Engine (`MultiNodeSimCluster`, `SimNetFabric`,
+//! Hierarchical PRNG, `dreamvm_sim` BEAM control BIFs, and `ddmin` + preemption-coalescing
+//! counterexample shrinker emitting `.sim.cbor`).
+
+use core::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use dreamvm_core_actor::{
+    CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, RemoteLink, SignalEnvelope,
+    TurnOutcome,
+};
+use dreamvm_core_code::CodeServer;
+use dreamvm_core_heap::binary::read_binary;
+use dreamvm_core_heap::etf_wire::{
+    EXT_KIND_PID, EtfDecodeOpts, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_heap,
+    encode_etf_v131,
+};
+use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_word::{
+    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_PROCESS, ATOM_TRUE, AtomTable,
+    HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_MASK, TAG_TUPLE,
+};
+use dreamvm_logging::sim_reproducer::{
+    SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, SimFaultEntry,
+};
+
+use crate::beam_ops::{alloc_cons_gc, alloc_tuple_gc, raise_bif_error_with_frame};
+use crate::cluster::{CodeServerView, KernelTurnCtx, SchedulerShard, SimCluster};
+use crate::interp::InterpTurnEnv;
+
+type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
+
+/// Maximum isolated nodes in a single-OS-thread [`MultiNodeSimCluster`].
+pub const MAX_SIM_NODES: usize = 16;
+
+/// Sub-stream tags for [`SimHierarchyRng`], isolating scheduler choices from network
+/// delivery, VFS faults, and actor-internal PRNG draws so shrinking one stream does
+/// not scramble unrelated decisions.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimStreamTag {
+    SchedChoice = 1,
+    NetDelivery = 2,
+    VfsFault = 3,
+    ActorRng = 4,
+}
+
+/// Hierarchical pure PRNG deriving independent deterministic streams from
+/// `(master_seed, epoch_id, stream_tag, sub_idx)`.
+#[derive(Clone, Copy, Debug)]
+pub struct SimHierarchyRng {
+    pub master_seed: u64,
+}
+
+impl SimHierarchyRng {
+    #[inline]
+    #[must_use]
+    pub const fn new(master_seed: u64) -> Self {
+        Self { master_seed }
+    }
+
+    /// Pure SplitMix64 mixing of `(master_seed, epoch_id, tag, sub_idx)`.
+    #[inline]
+    #[must_use]
+    pub const fn draw(&self, epoch_id: u64, tag: SimStreamTag, sub_idx: u64) -> u64 {
+        let mut z = self
+            .master_seed
+            .wrapping_add(epoch_id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add((tag as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .wrapping_add(sub_idx.wrapping_mul(0x94D0_49BB_1331_11EB));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Simulated filesystem fault kinds injectable per `(node, path_prefix)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsFaultKind {
+    Enospc,
+    Eio,
+    Eacces,
+    CorruptRead,
+}
+
+impl FsFaultKind {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "enospc" => Some(Self::Enospc),
+            "eio" => Some(Self::Eio),
+            "eacces" => Some(Self::Eacces),
+            "corrupt_read" => Some(Self::CorruptRead),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_atom_str(self) -> &'static str {
+        match self {
+            Self::Enospc => "enospc",
+            Self::Eio => "eio",
+            Self::Eacces => "eacces",
+            Self::CorruptRead => "corrupt_read",
+        }
+    }
+}
+
+/// Directed link fault & latency policy from `from_node` to `to_node`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkPolicy {
+    /// Drops all outbound frames (`true` under symmetric or asymmetric partition).
+    pub blocked: bool,
+    /// Deterministic packet drop rate in basis points (`0..=10_000`).
+    pub drop_bps: u16,
+    /// Base one-way propagation delay in virtual milliseconds.
+    pub base_delay_ms: u64,
+    /// Bounded random jitter (`0..=jitter_ms`), clamped to preserve per-pair causal FIFO.
+    pub jitter_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FlowDestKey {
+    Pid(u64),
+    Reg(u32),
+}
+
+#[derive(Clone, Debug)]
+enum WirePayload {
+    SendPid {
+        target_id_serial: u64,
+        etf_bytes: Vec<u8>,
+        sender_etf: Vec<u8>,
+    },
+    SendReg {
+        reg_name: String,
+        etf_bytes: Vec<u8>,
+        sender_etf: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct InFlightFrame {
+    deliver_at_ms: u64,
+    seq: u64,
+    from_node: usize,
+    to_node: usize,
+    payload: WirePayload,
+}
+
+#[derive(Clone, Debug)]
+struct RemoteProcMonitor {
+    watcher_node: usize,
+    watcher_pid: RawWord,
+    mon_ref_id: u64,
+    target_node: usize,
+    target_etf: Vec<u8>,
+    target_pid: Option<RawWord>,
+    tag_etf: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct RemoteProcLink {
+    node_a: usize,
+    pid_a: RawWord,
+    pid_a_etf: Vec<u8>,
+    node_b: usize,
+    pid_b: RawWord,
+    pid_b_etf: Vec<u8>,
+}
+
+struct NodeEndpoint {
+    name: String,
+    creation: u32,
+    atoms: Arc<AtomTable>,
+    code_view: CodeServerView,
+    dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
+}
+
+struct FabricState {
+    rng: SimHierarchyRng,
+    virtual_ms: u64,
+    pending_advance_ms: u64,
+    next_seq: u64,
+    endpoints: Vec<NodeEndpoint>,
+    connected: BTreeSet<(usize, usize)>,
+    links: BTreeMap<(usize, usize), LinkPolicy>,
+    /// Per-pair `(from_node, to_node, caller_pid_raw, dest_key)` last scheduled arrival (`ms`),
+    /// guaranteeing strict causal FIFO unless the link is reset!
+    flow_last_arrival_ms: BTreeMap<(usize, usize, u64, FlowDestKey), u64>,
+    in_flight: Vec<InFlightFrame>,
+    /// `(watcher_node, watched_node) -> Vec<watcher_pid>` for `erlang:monitor_node/2` & `net_kernel:monitor_nodes/1`.
+    node_watchers: BTreeMap<(usize, usize), Vec<RawWord>>,
+    monitor_all_nodes: BTreeMap<usize, BTreeSet<u64>>,
+    proc_monitors: Vec<RemoteProcMonitor>,
+    proc_links: Vec<RemoteProcLink>,
+    fs_faults: BTreeMap<(usize, String), FsFaultKind>,
+    delivered_frames: u64,
+    dropped_frames: u64,
+}
+
+impl FabricState {
+    fn node_idx_by_name(&self, name: &str) -> Option<usize> {
+        self.endpoints.iter().position(|e| e.name == name)
+    }
+
+    fn is_connected(&self, a: usize, b: usize) -> bool {
+        if a == b {
+            return false;
+        }
+        let key = if a < b { (a, b) } else { (b, a) };
+        self.connected.contains(&key)
+    }
+
+    fn policy(&self, from: usize, to: usize) -> LinkPolicy {
+        self.links.get(&(from, to)).copied().unwrap_or_default()
+    }
+
+    fn try_auto_connect(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.endpoints.len() || to >= self.endpoints.len() {
+            return false;
+        }
+        if self.is_connected(from, to) {
+            return true;
+        }
+        if self.policy(from, to).blocked || self.policy(to, from).blocked {
+            return false;
+        }
+        let key = if from < to { (from, to) } else { (to, from) };
+        self.connected.insert(key);
+        self.emit_nodeup(from, to);
+        self.emit_nodeup(to, from);
+        true
+    }
+
+    fn emit_nodeup(&self, observer_idx: usize, peer_idx: usize) {
+        let Some(watchers) = self.monitor_all_nodes.get(&observer_idx) else {
+            return;
+        };
+        if watchers.is_empty() {
+            return;
+        }
+        let obs = &self.endpoints[observer_idx];
+        let peer_name = &self.endpoints[peer_idx].name;
+        let nodeup_a = obs.atoms.intern("nodeup");
+        let peer_a = obs.atoms.intern(peer_name);
+        let payload = build_detached_tuple(&[RawWord::atom(nodeup_a), RawWord::atom(peer_a)]);
+        for &pid_raw in watchers {
+            let _ = obs.dir.send_signal(
+                RawWord(pid_raw),
+                SignalEnvelope::Message {
+                    from: RawWord::atom(peer_a),
+                    payload: payload.clone(),
+                },
+            );
+        }
+    }
+
+    fn reset_connection(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.endpoints.len() || b >= self.endpoints.len() {
+            return false;
+        }
+        let key = if a < b { (a, b) } else { (b, a) };
+        let was_connected = self.connected.remove(&key);
+
+        // Drop all in-flight frames across `(a, b)` and `(b, a)` and clear causal flow watermarks!
+        let before = self.in_flight.len();
+        self.in_flight.retain(|f| {
+            !((f.from_node == a && f.to_node == b) || (f.from_node == b && f.to_node == a))
+        });
+        self.dropped_frames += (before - self.in_flight.len()) as u64;
+        self.flow_last_arrival_ms.retain(|&(fn_i, tn_i, _, _), _| {
+            !((fn_i == a && tn_i == b) || (fn_i == b && tn_i == a))
+        });
+
+        if was_connected {
+            self.notify_nodedown_side(a, b);
+            self.notify_nodedown_side(b, a);
+        }
+        was_connected
+    }
+
+    fn notify_nodedown_side(&mut self, observer_idx: usize, peer_idx: usize) {
+        let peer_name = self.endpoints[peer_idx].name.clone();
+        let peer_creation = self.endpoints[peer_idx].creation;
+        let obs_atoms = Arc::clone(&self.endpoints[observer_idx].atoms);
+        let obs_cs = self.endpoints[observer_idx].code_view.current();
+        let obs_dir = Arc::clone(&self.endpoints[observer_idx].dir);
+
+        let nodedown_a = obs_atoms.intern("nodedown");
+        let peer_a = obs_atoms.intern(&peer_name);
+        let noconn_a = obs_atoms.intern("noconnection");
+        let nodedown_msg =
+            build_detached_tuple(&[RawWord::atom(nodedown_a), RawWord::atom(peer_a)]);
+
+        // 1. One-shot `erlang:monitor_node/2` watchers:
+        if let Some(list) = self.node_watchers.remove(&(observer_idx, peer_idx)) {
+            for pid in list {
+                let _ = obs_dir.send_signal(
+                    pid,
+                    SignalEnvelope::Message {
+                        from: RawWord::atom(peer_a),
+                        payload: nodedown_msg.clone(),
+                    },
+                );
+            }
+        }
+
+        // 2. Persistent `net_kernel:monitor_nodes/1` subscribers:
+        if let Some(subs) = self.monitor_all_nodes.get(&observer_idx) {
+            for &pid_raw in subs {
+                let _ = obs_dir.send_signal(
+                    RawWord(pid_raw),
+                    SignalEnvelope::Message {
+                        from: RawWord::atom(peer_a),
+                        payload: nodedown_msg.clone(),
+                    },
+                );
+            }
+        }
+
+        // 3. Active remote process monitors (`{'DOWN', Ref, process, Target, noconnection}`):
+        let mut remaining_mons = Vec::with_capacity(self.proc_monitors.len());
+        for mon in self.proc_monitors.drain(..) {
+            if mon.watcher_node == observer_idx && mon.target_node == peer_idx {
+                deliver_remote_down(&obs_atoms, &obs_cs, &obs_dir, &mon, RawWord::atom(noconn_a));
+            } else {
+                remaining_mons.push(mon);
+            }
+        }
+        self.proc_monitors = remaining_mons;
+
+        // 4. Active remote links (`SignalEnvelope::RemoteExit` with `noconnection`):
+        let peer_slot = obs_cs.nodes.intern(&peer_name, peer_creation);
+        let mut remaining_links = Vec::with_capacity(self.proc_links.len());
+        for lnk in self.proc_links.drain(..) {
+            if lnk.node_a == observer_idx && lnk.node_b == peer_idx {
+                if let Some((num, ser)) = lnk.pid_b.local_pid_numbers()
+                    && let Some(sender_det) =
+                        decode_etf_on_endpoint(&obs_atoms, &obs_cs, &lnk.pid_b_etf)
+                {
+                    let packed = (u64::from(ser) << 32) | u64::from(num);
+                    let _ = obs_dir.send_signal(
+                        lnk.pid_a,
+                        SignalEnvelope::RemoteExit {
+                            link: RemoteLink {
+                                slot: peer_slot,
+                                id_serial: packed,
+                            },
+                            sender: sender_det,
+                            reason: DetachedTerm::immediate(RawWord::atom(noconn_a)),
+                            linked: true,
+                        },
+                    );
+                }
+            } else if lnk.node_b == observer_idx && lnk.node_a == peer_idx {
+                if let Some((num, ser)) = lnk.pid_a.local_pid_numbers()
+                    && let Some(sender_det) =
+                        decode_etf_on_endpoint(&obs_atoms, &obs_cs, &lnk.pid_a_etf)
+                {
+                    let packed = (u64::from(ser) << 32) | u64::from(num);
+                    let _ = obs_dir.send_signal(
+                        lnk.pid_b,
+                        SignalEnvelope::RemoteExit {
+                            link: RemoteLink {
+                                slot: peer_slot,
+                                id_serial: packed,
+                            },
+                            sender: sender_det,
+                            reason: DetachedTerm::immediate(RawWord::atom(noconn_a)),
+                            linked: true,
+                        },
+                    );
+                }
+            } else {
+                remaining_links.push(lnk);
+            }
+        }
+        self.proc_links = remaining_links;
+    }
+
+    fn enqueue_wire_frame(
+        &mut self,
+        from_node: usize,
+        to_node: usize,
+        caller_pid: RawWord,
+        dest_key: FlowDestKey,
+        noconnect: bool,
+        payload: WirePayload,
+    ) -> &'static str {
+        if !self.is_connected(from_node, to_node) {
+            if noconnect {
+                return "noconnect";
+            }
+            if !self.try_auto_connect(from_node, to_node) {
+                self.dropped_frames += 1;
+                return "ok";
+            }
+        }
+        let pol = self.policy(from_node, to_node);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+
+        if pol.blocked {
+            self.dropped_frames += 1;
+            return "ok";
+        }
+        if pol.drop_bps > 0 {
+            let roll = self.rng.draw(seq, SimStreamTag::NetDelivery, 0) % 10_000;
+            if roll < u64::from(pol.drop_bps) {
+                self.dropped_frames += 1;
+                return "ok";
+            }
+        }
+
+        let jitter = if pol.jitter_ms > 0 {
+            self.rng.draw(seq, SimStreamTag::NetDelivery, 1) % (pol.jitter_ms + 1)
+        } else {
+            0
+        };
+        let raw_arrival = self
+            .virtual_ms
+            .saturating_add(pol.base_delay_ms)
+            .saturating_add(jitter);
+
+        // Enforce strict per-(from_node, to_node, sender_pid, dest) causal FIFO!
+        let flow_key = (from_node, to_node, caller_pid.0, dest_key);
+        let prev_max = self
+            .flow_last_arrival_ms
+            .get(&flow_key)
+            .copied()
+            .unwrap_or(0);
+        let deliver_at_ms = raw_arrival.max(prev_max);
+        self.flow_last_arrival_ms.insert(flow_key, deliver_at_ms);
+
+        self.in_flight.push(InFlightFrame {
+            deliver_at_ms,
+            seq,
+            from_node,
+            to_node,
+            payload,
+        });
+        "ok"
+    }
+}
+
+/// Shared network & VFS simulation fabric connecting all nodes in [`MultiNodeSimCluster`].
+#[derive(Clone)]
+pub struct SimNetFabric {
+    inner: Arc<Mutex<FabricState>>,
+}
+
+impl SimNetFabric {
+    fn new(rng: SimHierarchyRng) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FabricState {
+                rng,
+                virtual_ms: 0,
+                pending_advance_ms: 0,
+                next_seq: 1,
+                endpoints: Vec::new(),
+                connected: BTreeSet::new(),
+                links: BTreeMap::new(),
+                flow_last_arrival_ms: BTreeMap::new(),
+                in_flight: Vec::new(),
+                node_watchers: BTreeMap::new(),
+                monitor_all_nodes: BTreeMap::new(),
+                proc_monitors: Vec::new(),
+                proc_links: Vec::new(),
+                fs_faults: BTreeMap::new(),
+                delivered_frames: 0,
+                dropped_frames: 0,
+            })),
+        }
+    }
+
+    /// Configures a symmetric (`asymmetric == false`) or one-way (`asymmetric == true`)
+    /// network partition between `group_a` and `group_b`.
+    pub fn partition(&self, group_a: &[&str], group_b: &[&str], asymmetric: bool) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let idx_a: Vec<usize> = group_a
+            .iter()
+            .filter_map(|n| st.node_idx_by_name(n))
+            .collect();
+        let idx_b: Vec<usize> = group_b
+            .iter()
+            .filter_map(|n| st.node_idx_by_name(n))
+            .collect();
+        for &a in &idx_a {
+            for &b in &idx_b {
+                if a == b {
+                    continue;
+                }
+                st.links.entry((a, b)).or_default().blocked = true;
+                if !asymmetric {
+                    st.links.entry((b, a)).or_default().blocked = true;
+                }
+            }
+        }
+    }
+
+    /// Clears all link blocks, packet drops, and artificial link delays across the fabric.
+    pub fn heal_network(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for pol in st.links.values_mut() {
+            pol.blocked = false;
+            pol.drop_bps = 0;
+        }
+    }
+
+    /// Resets the distribution link between `node_a` and `node_b`, dropping in-flight frames
+    /// and delivering `{nodedown, Peer}` + `noconnection` monitor/link notifications.
+    pub fn reset_link(&self, node_a: &str, node_b: &str) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(a), Some(b)) = (st.node_idx_by_name(node_a), st.node_idx_by_name(node_b)) else {
+            return false;
+        };
+        st.reset_connection(a, b)
+    }
+
+    /// Configures one-way propagation delay and causal-FIFO-bounded jitter (`ms`).
+    pub fn set_link_delay(&self, from: &str, to: &str, base_delay_ms: u64, jitter_ms: u64) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(a), Some(b)) = (st.node_idx_by_name(from), st.node_idx_by_name(to))
+            && a != b
+        {
+            let entry = st.links.entry((a, b)).or_default();
+            entry.base_delay_ms = base_delay_ms;
+            entry.jitter_ms = jitter_ms;
+        }
+    }
+
+    /// Configures one-way packet drop rate in basis points (`0..=10_000`).
+    pub fn set_drop_rate_bps(&self, from: &str, to: &str, drop_bps: u16) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(a), Some(b)) = (st.node_idx_by_name(from), st.node_idx_by_name(to))
+            && a != b
+        {
+            st.links.entry((a, b)).or_default().drop_bps = drop_bps.min(10_000);
+        }
+    }
+
+    /// Injects a deterministic VFS fault on `node_name` for paths matching `path_prefix`.
+    pub fn inject_fs_fault(&self, node_name: &str, path_prefix: &str, fault: FsFaultKind) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = st.node_idx_by_name(node_name) else {
+            return false;
+        };
+        st.fs_faults.insert((idx, path_prefix.to_owned()), fault);
+        true
+    }
+
+    /// Queries whether `path` on `node_idx` triggers an injected [`FsFaultKind`].
+    #[must_use]
+    pub fn check_fs_fault(&self, node_idx: usize, path: &str) -> Option<FsFaultKind> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (&(idx, ref prefix), &kind) in &st.fs_faults {
+            if idx == node_idx && path.starts_with(prefix) {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
+    /// Requests an immediate virtual-clock advance of `delta_ms` on the next scheduler boundary.
+    pub fn request_advance_time(&self, delta_ms: u64) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_advance_ms = st.pending_advance_ms.saturating_add(delta_ms);
+    }
+
+    /// Total frames delivered and dropped across `SimNetFabric`.
+    #[must_use]
+    pub fn stats(&self) -> (u64, u64) {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (st.delivered_frames, st.dropped_frames)
+    }
+
+    fn earliest_delivery_ms(&self) -> Option<u64> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight.iter().map(|f| f.deliver_at_ms).min()
+    }
+
+    fn drain_due_frames(&self, now_ms: u64, trace_digest: &mut u64) -> usize {
+        let due: Vec<(
+            InFlightFrame,
+            Arc<AtomTable>,
+            Arc<CodeServer>,
+            Arc<dreamvm_core_actor::PidSlotDirectory>,
+        )> = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.virtual_ms = now_ms;
+            let prev_frames = core::mem::take(&mut st.in_flight);
+            let mut ready = Vec::new();
+            let mut keep = Vec::with_capacity(prev_frames.len());
+            for frame in prev_frames {
+                if frame.deliver_at_ms <= now_ms {
+                    let ep = &st.endpoints[frame.to_node];
+                    ready.push((
+                        frame,
+                        Arc::clone(&ep.atoms),
+                        ep.code_view.current(),
+                        Arc::clone(&ep.dir),
+                    ));
+                } else {
+                    keep.push(frame);
+                }
+            }
+            st.in_flight = keep;
+            ready.sort_by_key(|(f, _, _, _)| (f.deliver_at_ms, f.seq));
+            st.delivered_frames += ready.len() as u64;
+            ready
+        };
+
+        let count = due.len();
+        for (frame, dst_atoms, dst_cs, dst_dir) in due {
+            mix_digest(trace_digest, frame.seq);
+            mix_digest(trace_digest, frame.from_node as u64);
+            mix_digest(trace_digest, frame.to_node as u64);
+            mix_digest(trace_digest, frame.deliver_at_ms);
+
+            match frame.payload {
+                WirePayload::SendPid {
+                    target_id_serial,
+                    etf_bytes,
+                    sender_etf,
+                } => {
+                    let id = target_id_serial as u32;
+                    let serial = (target_id_serial >> 32) as u32;
+                    if let Some(dst_pid) = RawWord::local_pid_from_numbers(id, serial)
+                        && let Some(payload) =
+                            decode_etf_on_endpoint(&dst_atoms, &dst_cs, &etf_bytes)
+                    {
+                        let from_w = match decode_etf_on_endpoint(&dst_atoms, &dst_cs, &sender_etf)
+                        {
+                            Some(DetachedTerm::Immediate(w)) => w,
+                            _ => RawWord::nil(),
+                        };
+                        let _ = dst_dir.send_signal(
+                            dst_pid,
+                            SignalEnvelope::Message {
+                                from: from_w,
+                                payload,
+                            },
+                        );
+                    }
+                }
+                WirePayload::SendReg {
+                    reg_name,
+                    etf_bytes,
+                    sender_etf,
+                } => {
+                    let reg_atom = dst_atoms.intern(&reg_name);
+                    if let Some(dst_pid) = dst_dir.whereis_name(reg_atom)
+                        && let Some(payload) =
+                            decode_etf_on_endpoint(&dst_atoms, &dst_cs, &etf_bytes)
+                    {
+                        let from_w = match decode_etf_on_endpoint(&dst_atoms, &dst_cs, &sender_etf)
+                        {
+                            Some(DetachedTerm::Immediate(w)) => w,
+                            _ => RawWord::nil(),
+                        };
+                        let _ = dst_dir.send_signal(
+                            dst_pid,
+                            SignalEnvelope::Message {
+                                from: from_w,
+                                payload,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        count
+    }
+}
+
+struct SimNodeHooks {
+    node_idx: usize,
+    code_view: CodeServerView,
+    fabric: SimNetFabric,
+}
+
+impl CoreSubsystemHooks for SimNodeHooks {
+    fn dist_is_alive(&self) -> bool {
+        true
+    }
+
+    fn dist_longnames(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn dist_nodes(
+        &self,
+        filter_words: Option<&[RawWord]>,
+        atoms: &AtomTable,
+    ) -> Result<Vec<u32>, u32> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum NodesFilter {
+            Visible,
+            Hidden,
+            Connected,
+            This,
+            Known,
+        }
+        let kinds: Vec<NodesFilter> = match filter_words {
+            None => vec![NodesFilter::Visible],
+            Some(words) => {
+                let mut v = Vec::with_capacity(words.len());
+                for &w in words {
+                    let a = w.as_atom().ok_or(ATOM_BADARG)?;
+                    let k = match atoms.resolve(a).as_deref() {
+                        Some("visible") => NodesFilter::Visible,
+                        Some("hidden") => NodesFilter::Hidden,
+                        Some("connected") => NodesFilter::Connected,
+                        Some("this") => NodesFilter::This,
+                        Some("known") => NodesFilter::Known,
+                        _ => return Err(ATOM_BADARG),
+                    };
+                    v.push(k);
+                }
+                v
+            }
+        };
+
+        let st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (idx, ep) in st.endpoints.iter().enumerate() {
+            let include = if idx == self.node_idx {
+                kinds
+                    .iter()
+                    .any(|k| matches!(k, NodesFilter::This | NodesFilter::Known))
+            } else if st.is_connected(self.node_idx, idx) {
+                kinds.iter().any(|k| {
+                    matches!(
+                        k,
+                        NodesFilter::Visible | NodesFilter::Connected | NodesFilter::Known
+                    )
+                })
+            } else {
+                kinds.contains(&NodesFilter::Known)
+            };
+            if include {
+                let a = atoms.intern(&ep.name);
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+        let Some(peer_name) = atoms.resolve(node_atom) else {
+            return Ok(ATOM_FALSE);
+        };
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if peer_name == st.endpoints[self.node_idx].name {
+            return Ok(atoms.intern("ignored"));
+        }
+        let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
+            return Ok(ATOM_FALSE);
+        };
+        let disconnected = st.reset_connection(self.node_idx, peer_idx);
+        Ok(if disconnected { ATOM_TRUE } else { ATOM_FALSE })
+    }
+
+    fn dist_monitor_nodes(
+        &self,
+        caller_pid: RawWord,
+        flag: bool,
+        _opts: &[RawWord],
+        _heap: &RegionOwner,
+        _atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let set = st.monitor_all_nodes.entry(self.node_idx).or_default();
+        if flag {
+            set.insert(caller_pid.0);
+        } else {
+            set.remove(&caller_pid.0);
+        }
+        Ok(())
+    }
+
+    fn dist_monitor_node(
+        &self,
+        caller_pid: RawWord,
+        node_atom: u32,
+        flag: bool,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let Some(peer_name) = atoms.resolve(node_atom) else {
+            return Err(ATOM_BADARG);
+        };
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if peer_name == st.endpoints[self.node_idx].name {
+            return Ok(());
+        }
+        let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
+            if flag {
+                let nodedown_a = atoms.intern("nodedown");
+                let payload =
+                    build_detached_tuple(&[RawWord::atom(nodedown_a), RawWord::atom(node_atom)]);
+                let _ = st.endpoints[self.node_idx].dir.send_signal(
+                    caller_pid,
+                    SignalEnvelope::Message {
+                        from: RawWord::atom(node_atom),
+                        payload,
+                    },
+                );
+            }
+            return Ok(());
+        };
+        if flag {
+            if !st.try_auto_connect(self.node_idx, peer_idx) {
+                let nodedown_a = atoms.intern("nodedown");
+                let payload =
+                    build_detached_tuple(&[RawWord::atom(nodedown_a), RawWord::atom(node_atom)]);
+                let _ = st.endpoints[self.node_idx].dir.send_signal(
+                    caller_pid,
+                    SignalEnvelope::Message {
+                        from: RawWord::atom(node_atom),
+                        payload,
+                    },
+                );
+                return Ok(());
+            }
+            st.node_watchers
+                .entry((self.node_idx, peer_idx))
+                .or_default()
+                .push(caller_pid);
+        } else if let Some(list) = st.node_watchers.get_mut(&(self.node_idx, peer_idx)) {
+            if let Some(pos) = list.iter().position(|&p| p == caller_pid) {
+                list.remove(pos);
+            }
+        }
+        Ok(())
+    }
+
+    fn dist_send_remote_pid(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        msg_word: RawWord,
+        noconnect: bool,
+        _nosuspend: bool,
+        _seq_token: Option<DetachedSeqTraceToken>,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        let cs = self.code_view.current();
+        let (slot, target_id_serial) = read_ext_pid(heap, remote_pid_word).ok_or(ATOM_BADARG)?;
+        let Some((peer_name, _)) = cs.nodes.resolve(slot) else {
+            return Ok(if noconnect { "noconnect" } else { "ok" });
+        };
+        let local_vm_id = cs.local_vm_identity();
+        let Some(etf_bytes) = encode_word_on_owner(heap, msg_word, atoms, &cs.nodes, &local_vm_id)
+        else {
+            return Err(ATOM_BADARG);
+        };
+        let sender_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
+            .unwrap_or_default();
+
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(to_node) = st.node_idx_by_name(&peer_name) else {
+            return Ok(if noconnect { "noconnect" } else { "ok" });
+        };
+        Ok(st.enqueue_wire_frame(
+            self.node_idx,
+            to_node,
+            caller_pid,
+            FlowDestKey::Pid(target_id_serial),
+            noconnect,
+            WirePayload::SendPid {
+                target_id_serial,
+                etf_bytes,
+                sender_etf,
+            },
+        ))
+    }
+
+    fn dist_send_remote_reg(
+        &self,
+        caller_pid: RawWord,
+        reg_atom: u32,
+        node_atom: u32,
+        msg_word: RawWord,
+        noconnect: bool,
+        _nosuspend: bool,
+        _seq_token: Option<DetachedSeqTraceToken>,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<&'static str, u32> {
+        let Some(reg_name) = atoms.resolve(reg_atom) else {
+            return Err(ATOM_BADARG);
+        };
+        let Some(peer_name) = atoms.resolve(node_atom) else {
+            return Err(ATOM_BADARG);
+        };
+        let cs = self.code_view.current();
+        let local_vm_id = cs.local_vm_identity();
+        let Some(etf_bytes) = encode_word_on_owner(heap, msg_word, atoms, &cs.nodes, &local_vm_id)
+        else {
+            return Err(ATOM_BADARG);
+        };
+        let sender_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
+            .unwrap_or_default();
+
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(to_node) = st.node_idx_by_name(&peer_name) else {
+            return Ok(if noconnect { "noconnect" } else { "ok" });
+        };
+        Ok(st.enqueue_wire_frame(
+            self.node_idx,
+            to_node,
+            caller_pid,
+            FlowDestKey::Reg(reg_atom),
+            noconnect,
+            WirePayload::SendReg {
+                reg_name,
+                etf_bytes,
+                sender_etf,
+            },
+        ))
+    }
+
+    fn dist_monitor_remote(
+        &self,
+        caller_pid: RawWord,
+        target_word: RawWord,
+        mon_ref_id: u64,
+        tag: Option<RawWord>,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let cs = self.code_view.current();
+        let local_vm_id = cs.local_vm_identity();
+        let Some(target_etf) =
+            encode_word_on_owner(heap, target_word, atoms, &cs.nodes, &local_vm_id)
+        else {
+            return Err(ATOM_BADARG);
+        };
+        let tag_etf =
+            tag.and_then(|t| encode_word_on_owner(heap, t, atoms, &cs.nodes, &local_vm_id));
+
+        let parsed: Option<(String, Option<RawWord>, Option<String>)> =
+            if let Some((slot, id_ser)) = read_ext_pid(heap, target_word) {
+                cs.nodes.resolve(slot).map(|(peer, _)| {
+                    let pid = RawWord::local_pid_from_numbers(id_ser as u32, (id_ser >> 32) as u32);
+                    (peer, pid, None)
+                })
+            } else {
+                heap.with_turn_read(target_word, |read, bw| {
+                    if read.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    let reg_a = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                    let nd_a = read.tuple_element_1based(bw, 2)?.as_atom()?;
+                    Some((atoms.resolve(nd_a)?, None, Some(atoms.resolve(reg_a)?)))
+                })
+                .flatten()
+            };
+
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let noconn_a = atoms.intern("noconnection");
+        let noproc_a = atoms.intern("noproc");
+
+        let Some((peer_name, target_pid, target_reg)) = parsed else {
+            let obs = &st.endpoints[self.node_idx];
+            let dummy = RemoteProcMonitor {
+                watcher_node: self.node_idx,
+                watcher_pid: caller_pid,
+                mon_ref_id,
+                target_node: self.node_idx,
+                target_etf,
+                target_pid: None,
+                tag_etf,
+            };
+            deliver_remote_down(
+                atoms,
+                &obs.code_view.current(),
+                &obs.dir,
+                &dummy,
+                RawWord::atom(noconn_a),
+            );
+            return Ok(());
+        };
+
+        let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
+            let obs = &st.endpoints[self.node_idx];
+            let dummy = RemoteProcMonitor {
+                watcher_node: self.node_idx,
+                watcher_pid: caller_pid,
+                mon_ref_id,
+                target_node: self.node_idx,
+                target_etf,
+                target_pid: None,
+                tag_etf,
+            };
+            deliver_remote_down(
+                atoms,
+                &obs.code_view.current(),
+                &obs.dir,
+                &dummy,
+                RawWord::atom(noconn_a),
+            );
+            return Ok(());
+        };
+
+        if !st.try_auto_connect(self.node_idx, peer_idx) {
+            let obs = &st.endpoints[self.node_idx];
+            let dummy = RemoteProcMonitor {
+                watcher_node: self.node_idx,
+                watcher_pid: caller_pid,
+                mon_ref_id,
+                target_node: peer_idx,
+                target_etf,
+                target_pid,
+                tag_etf,
+            };
+            deliver_remote_down(
+                atoms,
+                &obs.code_view.current(),
+                &obs.dir,
+                &dummy,
+                RawWord::atom(noconn_a),
+            );
+            return Ok(());
+        }
+
+        // Check whether the remote target currently exists on `peer_idx`:
+        let resolved_remote_pid = {
+            let peer_ep = &st.endpoints[peer_idx];
+            if let Some(p) = target_pid {
+                peer_ep.dir.is_alive(p).then_some(p)
+            } else if let Some(ref rname) = target_reg {
+                let ra = peer_ep.atoms.intern(rname);
+                peer_ep
+                    .dir
+                    .whereis_name(ra)
+                    .filter(|&p| peer_ep.dir.is_alive(p))
+            } else {
+                None
+            }
+        };
+
+        let mon = RemoteProcMonitor {
+            watcher_node: self.node_idx,
+            watcher_pid: caller_pid,
+            mon_ref_id,
+            target_node: peer_idx,
+            target_etf,
+            target_pid: resolved_remote_pid,
+            tag_etf,
+        };
+
+        if resolved_remote_pid.is_none() {
+            let obs = &st.endpoints[self.node_idx];
+            deliver_remote_down(
+                atoms,
+                &obs.code_view.current(),
+                &obs.dir,
+                &mon,
+                RawWord::atom(noproc_a),
+            );
+            return Ok(());
+        }
+
+        st.proc_monitors.push(mon);
+        Ok(())
+    }
+
+    fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.proc_monitors.retain(|m| {
+            !(m.watcher_node == self.node_idx
+                && m.watcher_pid == caller_pid
+                && m.mon_ref_id == mon_ref_id)
+        });
+    }
+
+    fn dist_link_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        trap_exit: bool,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let cs = self.code_view.current();
+        let (slot, id_ser) = read_ext_pid(heap, remote_pid_word).ok_or(ATOM_BADARG)?;
+        let noconn_a = atoms.intern("noconnection");
+        let Some((peer_name, _)) = cs.nodes.resolve(slot) else {
+            return Err(noconn_a);
+        };
+        let Some(remote_local_pid) =
+            RawWord::local_pid_from_numbers(id_ser as u32, (id_ser >> 32) as u32)
+        else {
+            return Err(ATOM_BADARG);
+        };
+        let local_vm_id = cs.local_vm_identity();
+        let Some(pid_a_etf) =
+            encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
+        else {
+            return Err(ATOM_BADARG);
+        };
+        let Some(pid_b_etf) =
+            encode_word_on_owner(heap, remote_pid_word, atoms, &cs.nodes, &local_vm_id)
+        else {
+            return Err(ATOM_BADARG);
+        };
+
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
+            return Err(noconn_a);
+        };
+        if !st.try_auto_connect(self.node_idx, peer_idx) {
+            if !trap_exit {
+                return Err(noconn_a);
+            }
+            let pid_det = DetachedTerm::from_owner(heap, remote_pid_word);
+            let _ = st.endpoints[self.node_idx].dir.send_signal(
+                caller_pid,
+                SignalEnvelope::RemoteExit {
+                    link: RemoteLink {
+                        slot,
+                        id_serial: id_ser,
+                    },
+                    sender: pid_det,
+                    reason: DetachedTerm::immediate(RawWord::atom(noconn_a)),
+                    linked: true,
+                },
+            );
+            return Ok(());
+        }
+        st.proc_links.push(RemoteProcLink {
+            node_a: self.node_idx,
+            pid_a: caller_pid,
+            pid_a_etf,
+            node_b: peer_idx,
+            pid_b: remote_local_pid,
+            pid_b_etf,
+        });
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Thread-Local Simulation Context & `dreamvm_sim` BEAM Control BIFs
+// ============================================================================
+
+#[derive(Clone)]
+struct ActiveSimCtx {
+    node_idx: usize,
+    fabric: SimNetFabric,
+}
+
+std::thread_local! {
+    static ACTIVE_SIM_CTX: RefCell<Option<ActiveSimCtx>> = const { RefCell::new(None) };
+}
+
+struct ActiveSimGuard {
+    prev: Option<ActiveSimCtx>,
+}
+
+impl Drop for ActiveSimGuard {
+    fn drop(&mut self) {
+        ACTIVE_SIM_CTX.with(|c| {
+            *c.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+fn enter_active_sim_ctx(node_idx: usize, fabric: SimNetFabric) -> ActiveSimGuard {
+    let prev = ACTIVE_SIM_CTX.with(|c| c.borrow_mut().replace(ActiveSimCtx { node_idx, fabric }));
+    ActiveSimGuard { prev }
+}
+
+/// Evaluates `dreamvm_sim:*` BIFs. Returns `{error, not_in_simulation}` (or `false` for
+/// `is_active/0`) when invoked on `RealDriver` outside a deterministic simulation harness!
+pub fn try_eval_dreamvm_sim_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    _kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+) -> Option<BifResult> {
+    let known = matches!(
+        (fname, arity),
+        ("is_active", 0)
+            | ("node_names", 0)
+            | ("partition", 2 | 3)
+            | ("heal_network", 0)
+            | ("reset_link", 2)
+            | ("set_link_delay", 3)
+            | ("advance_time", 1)
+            | ("inject_fs_fault", 3)
+            | ("check_fs_fault", 1)
+    );
+    if !known {
+        return None;
+    }
+
+    let active = ACTIVE_SIM_CTX.with(|c| c.borrow().clone());
+    let Some(atoms) = env.atoms else {
+        return Some(Ok(RawWord::atom(ATOM_FALSE)));
+    };
+
+    if fname == "is_active" && arity == 0 {
+        let active_bool = active.is_some() || dreamvm_core_heap::clock::is_virtual_clock_active();
+        return Some(Ok(RawWord::atom(if active_bool {
+            ATOM_TRUE
+        } else {
+            ATOM_FALSE
+        })));
+    }
+
+    let Some(sim_ctx) = active else {
+        let not_in_sim = atoms.intern("not_in_simulation");
+        return Some(Ok(alloc_tuple_gc(
+            env,
+            &[RawWord::atom(ATOM_ERROR), RawWord::atom(not_in_sim)],
+        )));
+    };
+
+    Some(match (fname, arity) {
+        ("node_names", 0) => {
+            let names: Vec<String> = {
+                let st = sim_ctx
+                    .fabric
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.endpoints.iter().map(|e| e.name.clone()).collect()
+            };
+            let mut list = RawWord::nil();
+            for n in names.iter().rev() {
+                let a = atoms.intern(n);
+                list = alloc_cons_gc(env, RawWord::atom(a), list);
+            }
+            Ok(list)
+        }
+        ("partition", 2) => {
+            let Some(ga) = parse_node_group(env.heap, atoms, env.regs[0]) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let Some(gb) = parse_node_group(env.heap, atoms, env.regs[1]) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let ga_refs: Vec<&str> = ga.iter().map(String::as_str).collect();
+            let gb_refs: Vec<&str> = gb.iter().map(String::as_str).collect();
+            sim_ctx.fabric.partition(&ga_refs, &gb_refs, false);
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        ("partition", 3) => {
+            let Some(ga) = parse_node_group(env.heap, atoms, env.regs[0]) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let Some(gb) = parse_node_group(env.heap, atoms, env.regs[1]) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let Some(asymmetric) = parse_asymmetric_opt(env.heap, atoms, env.regs[2]) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let ga_refs: Vec<&str> = ga.iter().map(String::as_str).collect();
+            let gb_refs: Vec<&str> = gb.iter().map(String::as_str).collect();
+            sim_ctx.fabric.partition(&ga_refs, &gb_refs, asymmetric);
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        ("heal_network", 0) => {
+            sim_ctx.fabric.heal_network();
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        ("reset_link", 2) => {
+            let (Some(na), Some(nb)) = (
+                env.regs[0].as_atom().and_then(|a| atoms.resolve(a)),
+                env.regs[1].as_atom().and_then(|a| atoms.resolve(a)),
+            ) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let _ = sim_ctx.fabric.reset_link(&na, &nb);
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        ("set_link_delay", 3) => {
+            let (Some(na), Some(nb), Some(delay)) = (
+                env.regs[0].as_atom().and_then(|a| atoms.resolve(a)),
+                env.regs[1].as_atom().and_then(|a| atoms.resolve(a)),
+                env.regs[2].as_small().filter(|&d| d >= 0),
+            ) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            sim_ctx.fabric.set_link_delay(&na, &nb, delay as u64, 0);
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        ("advance_time", 1) => {
+            let Some(ms) = env.regs[0].as_small().filter(|&m| m >= 0) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            sim_ctx.fabric.request_advance_time(ms as u64);
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        ("inject_fs_fault", 3) => {
+            let Some(node_str) = env.regs[0].as_atom().and_then(|a| atoms.resolve(a)) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let Some(path_str) = read_utf8_arg(env.heap, env.regs[1]) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            let Some(fault_kind) = env.regs[2]
+                .as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .and_then(|s| FsFaultKind::parse(&s))
+            else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            if !sim_ctx
+                .fabric
+                .inject_fs_fault(&node_str, &path_str, fault_kind)
+            {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            }
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        ("check_fs_fault", 1) => {
+            let Some(path_str) = read_utf8_arg(env.heap, env.regs[0]) else {
+                return Some(sim_badarg(env, pc, reds, fname, arity));
+            };
+            match sim_ctx.fabric.check_fs_fault(sim_ctx.node_idx, &path_str) {
+                Some(kind) => {
+                    let fa = atoms.intern(kind.as_atom_str());
+                    Ok(alloc_tuple_gc(
+                        env,
+                        &[RawWord::atom(ATOM_ERROR), RawWord::atom(fa)],
+                    ))
+                }
+                None => Ok(RawWord::atom(ATOM_OK)),
+            }
+        }
+        _ => unreachable!(),
+    })
+}
+
+fn sim_badarg(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+) -> BifResult {
+    let atoms = env.atoms.expect("atom table");
+    let m = atoms.intern("dreamvm_sim");
+    let f = atoms.intern(fname);
+    let args: Vec<RawWord> = env.regs[..usize::from(arity)].to_vec();
+    Err(raise_bif_error_with_frame(
+        env,
+        pc,
+        reds,
+        RawWord::atom(ATOM_BADARG),
+        m,
+        f,
+        &args,
+        None,
+    ))
+}
+
+// ============================================================================
+// Single-OS-Thread Multi-Node `MultiNodeSimCluster` (`2..=16` Isolated Nodes)
+// ============================================================================
+
+/// Summary returned after running [`MultiNodeSimCluster`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiNodeRunSummary {
+    /// Total scheduler turns executed across all nodes.
+    pub turns: usize,
+    /// Number of `(node, scheduler)` context switches executed.
+    pub schedule_switches: usize,
+    /// Final virtual monotonic clock in milliseconds.
+    pub virtual_ms: u64,
+    /// Canonical 64-bit deterministic execution trace digest.
+    pub trace_digest: u64,
+    /// Total cross-node frames delivered and dropped on `SimNetFabric`.
+    pub net_delivered_and_dropped: (u64, u64),
+    /// Short bounded log of key schedule/fault milestones.
+    pub causal_steps: Vec<String>,
+}
+
+/// Multi-node deterministic simulation cluster (`1..=16` isolated `SimCluster` nodes
+/// stepped on a single OS thread with `O(1)` virtual-clock timeout compression).
+pub struct MultiNodeSimCluster {
+    pub master_seed: u64,
+    pub rng: SimHierarchyRng,
+    pub fabric: SimNetFabric,
+    pub nodes: Vec<SimCluster>,
+    pub node_names: Vec<String>,
+    pub virtual_ms: u64,
+    pub epoch: u64,
+    pub burst_turns: usize,
+    pub trace_digest: u64,
+    pub schedule_switches: usize,
+    pub causal_steps: Vec<String>,
+    scheduled_faults: Vec<SimFaultEntry>,
+    next_fault_cursor: usize,
+}
+
+impl MultiNodeSimCluster {
+    /// Constructs an isolated multi-node simulation cluster (`1..=MAX_SIM_NODES` nodes,
+    /// each with `schedulers_per_node` schedulers) driven on one OS thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node_names` is empty or exceeds [`MAX_SIM_NODES`].
+    #[must_use]
+    pub fn new(node_names: &[&str], schedulers_per_node: usize, master_seed: u64) -> Self {
+        assert!(
+            !node_names.is_empty() && node_names.len() <= MAX_SIM_NODES,
+            "MultiNodeSimCluster supports 1..={MAX_SIM_NODES} nodes, got {}",
+            node_names.len()
+        );
+        let rng = SimHierarchyRng::new(master_seed);
+        let fabric = SimNetFabric::new(rng);
+        let mut nodes = Vec::with_capacity(node_names.len());
+        let mut names_vec = Vec::with_capacity(node_names.len());
+
+        for (idx, &raw_name) in node_names.iter().enumerate() {
+            let full_name = if raw_name.contains('@') {
+                raw_name.to_owned()
+            } else {
+                format!("{raw_name}@sim")
+            };
+            let creation = (idx as u32) + 1;
+            let atoms = Arc::new(AtomTable::with_bootstrap());
+            let cs = Arc::new(CodeServer::new());
+            let vm_id = VmIdentity::new(&atoms, &full_name, creation);
+            cs.set_local_vm_identity(vm_id);
+
+            let node_seed = rng.draw(idx as u64, SimStreamTag::ActorRng, 0);
+            let sim = SimCluster::with_code_and_atoms(
+                schedulers_per_node.max(1),
+                node_seed,
+                Arc::clone(&cs),
+                Arc::clone(&atoms),
+            );
+            sim.dir.set_local_node_atom(atoms.intern(&full_name));
+
+            let code_view = sim.code_server_view();
+            {
+                let mut st = fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.endpoints.push(NodeEndpoint {
+                    name: full_name.clone(),
+                    creation,
+                    atoms: Arc::clone(&atoms),
+                    code_view: code_view.clone(),
+                    dir: Arc::clone(&sim.dir),
+                });
+            }
+
+            let hooks = Arc::new(SimNodeHooks {
+                node_idx: idx,
+                code_view,
+                fabric: fabric.clone(),
+            });
+            sim.dir.set_subsystems(Some(hooks));
+
+            nodes.push(sim);
+            names_vec.push(full_name);
+        }
+
+        // Pre-populate peer `NodeIdentityTable` slots and initial mesh connectivity:
+        {
+            let mut st = fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let count = st.endpoints.len();
+            for i in 0..count {
+                for j in 0..count {
+                    if i != j {
+                        let peer_name = st.endpoints[j].name.clone();
+                        let peer_creation = st.endpoints[j].creation;
+                        let _ = st.endpoints[i]
+                            .code_view
+                            .current()
+                            .nodes
+                            .intern(&peer_name, peer_creation);
+                        if i < j {
+                            st.connected.insert((i, j));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut trace_digest = 0xCBF2_9CE4_8422_2325_u64;
+        mix_digest(&mut trace_digest, master_seed);
+        mix_digest(&mut trace_digest, nodes.len() as u64);
+
+        Self {
+            master_seed,
+            rng,
+            fabric,
+            nodes,
+            node_names: names_vec,
+            virtual_ms: 0,
+            epoch: 0,
+            burst_turns: 1,
+            trace_digest,
+            schedule_switches: 0,
+            causal_steps: Vec::new(),
+            scheduled_faults: Vec::new(),
+            next_fault_cursor: 0,
+        }
+    }
+
+    /// Registers a `.beam` module across all simulated nodes in the cluster.
+    pub fn load_beam_on_all_nodes(&mut self, beam_bytes: &[u8]) -> Result<(), String> {
+        for (idx, sim) in self.nodes.iter_mut().enumerate() {
+            let module = dreamvm_core_code::beam_loader::load_beam_module_with(
+                beam_bytes,
+                &sim.atoms,
+                sim.code_server.load_options(),
+            )
+            .map_err(|e| format!("node {} beam load error: {e:?}", self.node_names[idx]))?;
+            let _ = sim.mutate_code_server(|cs| cs.register_module(module));
+        }
+        Ok(())
+    }
+
+    /// Schedules an ordered list of fault events to fire at their `step` index.
+    pub fn set_scheduled_faults(&mut self, mut faults: Vec<SimFaultEntry>) {
+        faults.sort_by_key(|f| f.step);
+        self.scheduled_faults = faults;
+        self.next_fault_cursor = 0;
+    }
+
+    /// Sets the preemption-coalescing burst size (`1` = finest per-turn interleaving).
+    pub fn set_burst_turns(&mut self, burst_turns: usize) {
+        self.burst_turns = burst_turns.max(1);
+    }
+
+    /// Resolves a node index by bare or `@sim`-qualified name.
+    #[must_use]
+    pub fn node_index(&self, name: &str) -> Option<usize> {
+        self.node_names
+            .iter()
+            .position(|n| n == name || n.split('@').next() == Some(name))
+    }
+
+    fn apply_due_scheduled_faults(&mut self, current_step: usize) {
+        while let Some(fault) = self.scheduled_faults.get(self.next_fault_cursor).cloned() {
+            if fault.step > current_step {
+                break;
+            }
+            self.next_fault_cursor += 1;
+            self.apply_fault_entry(&fault);
+        }
+    }
+
+    /// Applies one [`SimFaultEntry`] directly to the cluster and records a causal step.
+    pub fn apply_fault_entry(&mut self, fault: &SimFaultEntry) {
+        let resolve_name = |raw: &str, names: &[String]| -> String {
+            if raw.contains('@') {
+                raw.to_owned()
+            } else {
+                names
+                    .iter()
+                    .find(|n| n.split('@').next() == Some(raw))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{raw}@sim"))
+            }
+        };
+        let na = resolve_name(&fault.node_a, &self.node_names);
+        let nb = resolve_name(&fault.node_b, &self.node_names);
+        match fault.kind.as_str() {
+            "partition" => {
+                self.fabric.partition(&[na.as_str()], &[nb.as_str()], false);
+                self.record_step(format!("step {}: partition({na} <-> {nb})", fault.step));
+            }
+            "asymmetric_partition" => {
+                self.fabric.partition(&[na.as_str()], &[nb.as_str()], true);
+                self.record_step(format!(
+                    "step {}: asymmetric_partition({na} -> {nb})",
+                    fault.step
+                ));
+            }
+            "heal_network" => {
+                self.fabric.heal_network();
+                self.record_step(format!("step {}: heal_network()", fault.step));
+            }
+            "reset_link" => {
+                self.fabric.reset_link(&na, &nb);
+                self.record_step(format!("step {}: reset_link({na}, {nb})", fault.step));
+            }
+            "link_delay" => {
+                self.fabric.set_link_delay(&na, &nb, fault.param, 0);
+                self.record_step(format!(
+                    "step {}: set_link_delay({na} -> {nb}, {}ms)",
+                    fault.step, fault.param
+                ));
+            }
+            "drop_rate" => {
+                self.fabric.set_drop_rate_bps(&na, &nb, fault.param as u16);
+                self.record_step(format!(
+                    "step {}: set_drop_rate({na} -> {nb}, {} bps)",
+                    fault.step, fault.param
+                ));
+            }
+            "fs_fault" => {
+                if let Some(fk) = FsFaultKind::parse(&fault.detail) {
+                    self.fabric.inject_fs_fault(&na, &fault.node_b, fk);
+                    self.record_step(format!(
+                        "step {}: inject_fs_fault({na}, {:?}, {})",
+                        fault.step, fault.node_b, fault.detail
+                    ));
+                }
+            }
+            "advance_time" => {
+                self.advance_virtual_clock_to(self.virtual_ms.saturating_add(fault.param));
+                self.record_step(format!(
+                    "step {}: advance_time(+{}ms)",
+                    fault.step, fault.param
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn record_step(&mut self, msg: String) {
+        if self.causal_steps.len() < 32 {
+            self.causal_steps.push(msg);
+        }
+    }
+
+    /// Advances virtual time across all `M` nodes' BIF timers, `LocalTimerWheel`s, and
+    /// `SimNetFabric` in-flight packets in `O(1)` (`0ms` real sleep!).
+    pub fn advance_virtual_clock_to(&mut self, target_ms: u64) {
+        let next_ms = target_ms.max(self.virtual_ms);
+        self.virtual_ms = next_ms;
+        dreamvm_core_heap::clock::set_virtual_clock_ns(next_ms.saturating_mul(1_000_000));
+        mix_digest(&mut self.trace_digest, 0x714E_AD7A);
+        mix_digest(&mut self.trace_digest, next_ms);
+
+        let _ = self
+            .fabric
+            .drain_due_frames(next_ms, &mut self.trace_digest);
+        for sim in &mut self.nodes {
+            sim.virtual_ms = next_ms;
+            sim.wake_epochs_ms.push(next_ms);
+            let _ = sim.dir.advance_bif_timers_to(next_ms);
+            for shard in &mut sim.shards {
+                shard.advance_timers_to(next_ms);
+            }
+        }
+    }
+
+    fn drain_remote_process_exits(&mut self) {
+        // Check if any monitored or linked remote process on any node has exited:
+        let mut dead_mons = Vec::new();
+        {
+            let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_mons = core::mem::take(&mut st.proc_monitors);
+            let mut keep_mons = Vec::with_capacity(prev_mons.len());
+            for mon in prev_mons {
+                let alive = mon
+                    .target_pid
+                    .is_some_and(|p| st.endpoints[mon.target_node].dir.is_alive(p));
+                if alive {
+                    keep_mons.push(mon);
+                } else {
+                    dead_mons.push(mon);
+                }
+            }
+            st.proc_monitors = keep_mons;
+        }
+        for mon in dead_mons {
+            let exit_reason_etf = mon.target_pid.and_then(|tp| {
+                let target_sim = &self.nodes[mon.target_node];
+                let rec = target_sim.completed_record(tp)?;
+                let mut temp = RegionOwner::with_capacity(32, 4);
+                let rw = rec.exit_reason.materialize_into(&mut temp);
+                let vm_id = target_sim.code_server.local_vm_identity();
+                encode_word_on_owner(
+                    &mut temp,
+                    rw,
+                    &target_sim.atoms,
+                    &target_sim.code_server.nodes,
+                    &vm_id,
+                )
+            });
+            let obs_sim = &self.nodes[mon.watcher_node];
+            let reason_w = exit_reason_etf
+                .and_then(|bytes| {
+                    decode_etf_on_endpoint(&obs_sim.atoms, &obs_sim.code_server, &bytes)
+                })
+                .map(|det| {
+                    let mut tmp = RegionOwner::with_capacity(16, 2);
+                    let w = det.materialize_into(&mut tmp);
+                    (tmp, w)
+                });
+            if let Some((mut tmp, rw)) = reason_w {
+                deliver_remote_down_with_owner(
+                    &mut tmp,
+                    &obs_sim.atoms,
+                    &obs_sim.code_server,
+                    &obs_sim.dir,
+                    &mon,
+                    rw,
+                );
+            } else {
+                let noproc_a = obs_sim.atoms.intern("noproc");
+                deliver_remote_down(
+                    &obs_sim.atoms,
+                    &obs_sim.code_server,
+                    &obs_sim.dir,
+                    &mon,
+                    RawWord::atom(noproc_a),
+                );
+            }
+        }
+    }
+
+    /// Runs the multi-node simulated cluster until all nodes & in-flight `SimNetFabric`
+    /// channels reach quiescence (or `max_turns` elapses).
+    pub fn run_until_quiescent(
+        &mut self,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> MultiNodeRunSummary {
+        let _clock_guard = dreamvm_core_heap::clock::enter_virtual_clock_ns(
+            self.virtual_ms.saturating_mul(1_000_000),
+        );
+        let mut turns = 0usize;
+        let mut timer_advances = 0usize;
+        let mut ready: Vec<(usize, usize)> = Vec::new();
+        let mut last_picked: Option<(usize, usize)> = None;
+
+        while turns < max_turns {
+            self.apply_due_scheduled_faults(turns);
+
+            // Honor any programmatic `dreamvm_sim:advance_time/1` request queued by BEAM:
+            let pending_adv = {
+                let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let adv = st.pending_advance_ms;
+                st.pending_advance_ms = 0;
+                adv
+            };
+            if pending_adv > 0 {
+                self.advance_virtual_clock_to(self.virtual_ms.saturating_add(pending_adv));
+            }
+
+            let _ = self
+                .fabric
+                .drain_due_frames(self.virtual_ms, &mut self.trace_digest);
+
+            for _ in 0..32 {
+                let mut any_progress = false;
+                for sim in &mut self.nodes {
+                    for shard in &mut sim.shards {
+                        shard.drain_spawns_and_signals();
+                    }
+                    if sim.service_code_traps() {
+                        any_progress = true;
+                    }
+                }
+                self.drain_remote_process_exits();
+                if !any_progress
+                    && !self.nodes.iter().any(|sim| {
+                        sim.shards
+                            .iter()
+                            .any(SchedulerShard::has_pending_inbox_work)
+                    })
+                {
+                    break;
+                }
+            }
+
+            ready.clear();
+            for (n_idx, sim) in self.nodes.iter().enumerate() {
+                for (s_idx, shard) in sim.shards.iter().enumerate() {
+                    if !shard.run_queue.is_empty() {
+                        ready.push((n_idx, s_idx));
+                    }
+                }
+            }
+
+            if ready.is_empty() {
+                if timer_advances >= max_turns {
+                    break;
+                }
+                let mut earliest: Option<u64> = self.fabric.earliest_delivery_ms();
+                for sim in &self.nodes {
+                    let shard_min = sim
+                        .shards
+                        .iter()
+                        .filter_map(|s| s.timer_wheel.earliest_active_deadline())
+                        .min();
+                    for cand in [shard_min, sim.dir.earliest_bif_timer_deadline()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        earliest = Some(earliest.map_or(cand, |cur| cur.min(cand)));
+                    }
+                }
+                // Also check if a scheduled fault sits further ahead even while idle:
+                if earliest.is_none()
+                    && let Some(f) = self.scheduled_faults.get(self.next_fault_cursor)
+                    && f.step <= turns
+                {
+                    continue;
+                }
+                let Some(next_ms) = earliest else {
+                    break;
+                };
+                timer_advances += 1;
+                self.advance_virtual_clock_to(next_ms);
+                continue;
+            }
+
+            self.epoch = self.epoch.wrapping_add(1);
+            let draw = self.rng.draw(self.epoch, SimStreamTag::SchedChoice, 0);
+            let (node_idx, sched_idx) = ready[(draw as usize) % ready.len()];
+
+            if last_picked != Some((node_idx, sched_idx)) {
+                if last_picked.is_some() {
+                    self.schedule_switches += 1;
+                }
+                last_picked = Some((node_idx, sched_idx));
+                if self.causal_steps.len() < 24 {
+                    self.causal_steps.push(format!(
+                        "turn {turns} (@{}ms): run {}[sched {sched_idx}]",
+                        self.virtual_ms, self.node_names[node_idx]
+                    ));
+                }
+            }
+
+            let _sim_guard = enter_active_sim_ctx(node_idx, self.fabric.clone());
+            dreamvm_core_heap::clock::set_virtual_clock_ns(
+                self.virtual_ms.saturating_mul(1_000_000),
+            );
+
+            let burst_limit = self.burst_turns.min(max_turns - turns);
+            for _ in 0..burst_limit {
+                if self.nodes[node_idx].shards[sched_idx].run_queue.is_empty() {
+                    break;
+                }
+                if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None)
+                {
+                    turns += 1;
+                    mix_digest(&mut self.trace_digest, node_idx as u64);
+                    mix_digest(&mut self.trace_digest, sched_idx as u64);
+                    mix_digest(&mut self.trace_digest, self.virtual_ms);
+                } else {
+                    break;
+                }
+                // Drain local spawns/signals inside burst so intra-burst wakeups stay responsive:
+                self.nodes[node_idx].shards[sched_idx].drain_spawns_and_signals();
+            }
+        }
+
+        MultiNodeRunSummary {
+            turns,
+            schedule_switches: self.schedule_switches,
+            virtual_ms: self.virtual_ms,
+            trace_digest: self.trace_digest,
+            net_delivered_and_dropped: self.fabric.stats(),
+            causal_steps: self.causal_steps.clone(),
+        }
+    }
+}
+
+// ============================================================================
+// Zeller `ddmin` Fault Shrinker & Preemption-Coalescing Schedule Minimizer
+// ============================================================================
+
+/// Outcome of one candidate evaluation during [`shrink_sim_counterexample`].
+#[derive(Clone, Debug)]
+pub struct SimProbeFailure {
+    pub failure_reason: String,
+    pub summary: MultiNodeRunSummary,
+}
+
+/// Reduces a failing multi-node simulation schedule via:
+/// 1. **Fault-Event Delta Debugging (`ddmin`)**: binary-searches `initial_faults` to find a
+///    1-minimal fault subset reproducing the failure;
+/// 2. **Turn-Horizon Prefix Truncation**: binary-searches `max_turns` to the shortest failing prefix;
+/// 3. **Schedule-Switch Coalescing**: tests larger `burst_turns` (`[16, 8, 4, 2]`) to collapse
+///    interleaving switches down to a minimal human-readable counterexample.
+#[allow(clippy::too_many_arguments)]
+pub fn shrink_sim_counterexample<F>(
+    scenario: &str,
+    master_seed: u64,
+    node_names: &[&str],
+    schedulers_per_node: usize,
+    reduction_budget: u32,
+    initial_max_turns: usize,
+    initial_faults: &[SimFaultEntry],
+    mut run_probe: F,
+) -> Option<SimCounterexampleArtifact>
+where
+    F: FnMut(&[SimFaultEntry], usize, usize) -> Option<SimProbeFailure>,
+{
+    let mut best_failure = run_probe(initial_faults, initial_max_turns, 1)?;
+    let mut best_faults: Vec<SimFaultEntry> = initial_faults.to_vec();
+
+    // Phase 1: Zeller's `ddmin` over `best_faults`:
+    if !best_faults.is_empty() {
+        // First check if 0 faults already fails!
+        if let Some(zero_fail) = run_probe(&[], initial_max_turns, 1) {
+            best_faults.clear();
+            best_failure = zero_fail;
+        } else {
+            let mut n = 2usize;
+            while best_faults.len() >= 2 {
+                let len = best_faults.len();
+                let chunks = n.min(len);
+                let mut reduced = false;
+
+                // Try `subset` (single chunk) first when `chunks >= 2`:
+                for i in 0..chunks {
+                    let start = (i * len) / chunks;
+                    let end = ((i + 1) * len) / chunks;
+                    let subset = best_faults[start..end].to_vec();
+                    if !subset.is_empty()
+                        && subset.len() < len
+                        && let Some(fail) = run_probe(&subset, initial_max_turns, 1)
+                    {
+                        best_faults = subset;
+                        best_failure = fail;
+                        n = 2;
+                        reduced = true;
+                        break;
+                    }
+                }
+                if reduced {
+                    continue;
+                }
+
+                // Try `complement` (all except chunk `i`):
+                for i in 0..chunks {
+                    let start = (i * len) / chunks;
+                    let end = ((i + 1) * len) / chunks;
+                    let mut comp = Vec::with_capacity(len - (end - start));
+                    comp.extend_from_slice(&best_faults[..start]);
+                    comp.extend_from_slice(&best_faults[end..]);
+                    if !comp.is_empty()
+                        && comp.len() < len
+                        && let Some(fail) = run_probe(&comp, initial_max_turns, 1)
+                    {
+                        best_faults = comp;
+                        best_failure = fail;
+                        n = (n - 1).max(2);
+                        reduced = true;
+                        break;
+                    }
+                }
+                if reduced {
+                    continue;
+                }
+
+                if n >= len {
+                    break;
+                }
+                n = (n * 2).min(len);
+            }
+        }
+    }
+
+    // Phase 2: Prefix turn-horizon binary search:
+    let mut best_max_turns = best_failure.summary.turns.max(1).min(initial_max_turns);
+    let mut lo = 1usize;
+    let mut hi = best_max_turns;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(fail) = run_probe(&best_faults, mid, 1) {
+            best_max_turns = mid;
+            best_failure = fail;
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+
+    // Phase 3: Preemption coalescing (prefer larger uninterrupted bursts with fewer switches):
+    let mut best_burst = 1usize;
+    for &cand_burst in &[16usize, 8, 4, 2] {
+        if let Some(fail) = run_probe(&best_faults, best_max_turns, cand_burst)
+            && fail.summary.schedule_switches <= best_failure.summary.schedule_switches
+        {
+            best_burst = cand_burst;
+            best_failure = fail;
+            break;
+        }
+    }
+
+    let qualified_names: Vec<String> = node_names
+        .iter()
+        .map(|s| {
+            if s.contains('@') {
+                (*s).to_owned()
+            } else {
+                format!("{s}@sim")
+            }
+        })
+        .collect();
+
+    Some(SimCounterexampleArtifact {
+        schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
+        scenario: scenario.to_owned(),
+        master_seed,
+        nodes: qualified_names,
+        schedulers_per_node,
+        reduction_budget,
+        max_turns: best_max_turns,
+        burst_turns: best_burst,
+        original_fault_count: initial_faults.len(),
+        faults: best_faults,
+        failure_reason: best_failure.failure_reason,
+        trace_digest: best_failure.summary.trace_digest,
+        schedule_switches: best_failure.summary.schedule_switches,
+        virtual_ms: best_failure.summary.virtual_ms,
+        causal_steps: best_failure.summary.causal_steps,
+    })
+}
+
+// ============================================================================
+// Wire / Heap Helper Functions (`#![forbid(unsafe_code)]`)
+// ============================================================================
+
+#[inline]
+fn mix_digest(digest: &mut u64, val: u64) {
+    for b in val.to_le_bytes() {
+        *digest ^= u64::from(b);
+        *digest = digest.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+}
+
+fn build_detached_tuple(elems: &[RawWord]) -> DetachedTerm {
+    let mut owner = RegionOwner::with_capacity(elems.len() + 8, 2);
+    owner.reserve_young(elems.len() + 1);
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::tuple_header(elems.len());
+    owner.young[idx + 1..idx + 1 + elems.len()].copy_from_slice(elems);
+    owner.young_top = idx + 1 + elems.len();
+    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    DetachedTerm::from_owner(&mut owner, tup)
+}
+
+fn encode_word_on_owner(
+    owner: &RegionOwner,
+    word: RawWord,
+    atoms: &AtomTable,
+    nodes: &dreamvm_core_word::NodeIdentityTable,
+    local_id: &VmIdentity,
+) -> Option<Vec<u8>> {
+    owner
+        .with_turn_read(word, |read, _| {
+            encode_etf_v131(
+                read,
+                word,
+                atoms,
+                nodes,
+                local_id,
+                EtfEncodeOpts {
+                    deterministic: true,
+                    local: false,
+                },
+            )
+            .ok()
+        })
+        .flatten()
+}
+
+fn decode_etf_on_endpoint(
+    atoms: &AtomTable,
+    cs: &CodeServer,
+    bytes: &[u8],
+) -> Option<DetachedTerm> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let vm_id = cs.local_vm_identity();
+    let mut owner = RegionOwner::with_capacity(64, 8);
+    let (dec_res, ov) = owner.with_heap_mut(|hm| {
+        decode_etf_v131_to_heap(
+            bytes,
+            hm,
+            atoms,
+            &cs.nodes,
+            &vm_id,
+            None,
+            EtfDecodeOpts::default(),
+        )
+    })?;
+    let mut root = dec_res.ok()?.root;
+    if let Some(ov_ref) = ov {
+        let mut roots = [root];
+        owner.collect_minor(&mut roots, Some(&ov_ref));
+        root = roots[0];
+    }
+    Some(DetachedTerm::from_owner(&mut owner, root))
+}
+
+fn deliver_remote_down(
+    atoms: &AtomTable,
+    cs: &CodeServer,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    mon: &RemoteProcMonitor,
+    reason_word: RawWord,
+) {
+    let mut owner = RegionOwner::with_capacity(32, 4);
+    deliver_remote_down_with_owner(&mut owner, atoms, cs, dir, mon, reason_word);
+}
+
+fn deliver_remote_down_with_owner(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    cs: &CodeServer,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    mon: &RemoteProcMonitor,
+    reason_word: RawWord,
+) {
+    let tag_w = mon
+        .tag_etf
+        .as_deref()
+        .and_then(|b| decode_etf_on_endpoint(atoms, cs, b))
+        .map_or(RawWord::atom(ATOM_DOWN), |d| d.materialize_into(owner));
+    let obj_w = decode_etf_on_endpoint(atoms, cs, &mon.target_etf)
+        .map_or(RawWord::nil(), |d| d.materialize_into(owner));
+    owner.reserve_young(2 + 6);
+    let ref_idx = owner.young_top;
+    owner.young[ref_idx] = RawWord::local_ref_header();
+    owner.young[ref_idx + 1] = RawWord(mon.mon_ref_id);
+    let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, ref_idx);
+    let tup_idx = ref_idx + 2;
+    owner.young[tup_idx] = RawWord::tuple_header(5);
+    owner.young[tup_idx + 1] = tag_w;
+    owner.young[tup_idx + 2] = ref_w;
+    owner.young[tup_idx + 3] = RawWord::atom(ATOM_PROCESS);
+    owner.young[tup_idx + 4] = obj_w;
+    owner.young[tup_idx + 5] = reason_word;
+    owner.young_top = tup_idx + 6;
+    let tup_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, tup_idx);
+    let payload = DetachedTerm::from_owner(owner, tup_w);
+    let _ = dir.send_signal(
+        mon.watcher_pid,
+        SignalEnvelope::Message {
+            from: RawWord::nil(),
+            payload,
+        },
+    );
+}
+
+fn read_ext_pid(owner: &RegionOwner, word: RawWord) -> Option<(NodeSlot, u64)> {
+    if (word.0 & TAG_MASK) != TAG_BOXED {
+        return None;
+    }
+    owner
+        .with_turn_read(word, |read, _| {
+            let idx = (word.0 >> 5) as usize;
+            let tail = read.space_slice(word.0).get(idx..idx + 2)?;
+            let hdr = tail.first()?.0;
+            if (hdr & HDR_SUBTAG_MASK) != HDR_EXTERNAL_ID
+                || (HeaderWord(hdr).flags() & 0b11) != EXT_KIND_PID
+            {
+                return None;
+            }
+            let id_ser = tail.get(1)?.0;
+            let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
+            Some((slot, id_ser))
+        })
+        .flatten()
+}
+
+fn parse_node_group(heap: &RegionOwner, atoms: &AtomTable, w: RawWord) -> Option<Vec<String>> {
+    if let Some(a) = w.as_atom() {
+        return Some(vec![atoms.resolve(a)?]);
+    }
+    if w.is_nil() {
+        return Some(Vec::new());
+    }
+    heap.with_turn_read(w, |read, bw| {
+        let mut cur = bw;
+        let mut out = Vec::new();
+        for _ in 0..64 {
+            if cur.raw().is_nil() {
+                return Some(out);
+            }
+            if cur.raw().tag() != TAG_CONS {
+                return None;
+            }
+            let (h, t) = read.as_cons(cur)?;
+            let a = h.as_atom()?;
+            out.push(atoms.resolve(a)?);
+            cur = t;
+        }
+        None
+    })
+    .flatten()
+}
+
+fn parse_asymmetric_opt(heap: &RegionOwner, atoms: &AtomTable, w: RawWord) -> Option<bool> {
+    if let Some(a) = w.as_atom() {
+        return match atoms.resolve(a).as_deref() {
+            Some("asymmetric" | "true") => Some(true),
+            Some("symmetric" | "false") => Some(false),
+            _ => None,
+        };
+    }
+    let asym_atom = atoms.intern("asymmetric");
+    heap.with_turn_read(w, |read, bw| {
+        let mut ic = 0u32;
+        if let Some(val_bw) = dreamvm_core_heap::flatmap::map_get_atom(read, bw, asym_atom, &mut ic)
+        {
+            return match val_bw.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            };
+        }
+        Some(false)
+    })
+    .flatten()
+}
+
+fn read_utf8_arg(heap: &RegionOwner, w: RawWord) -> Option<String> {
+    heap.with_turn_read(w, |read, bw| {
+        if let Some(view) = read_binary(read, bw) {
+            return std::str::from_utf8(view.as_slice()).ok().map(str::to_owned);
+        }
+        let mut cur = bw;
+        let mut chars = String::new();
+        for _ in 0..4096 {
+            if cur.raw().is_nil() {
+                return Some(chars);
+            }
+            if cur.raw().tag() != TAG_CONS {
+                return None;
+            }
+            let (h, t) = read.as_cons(cur)?;
+            let code = u32::try_from(h.as_small()?).ok()?;
+            chars.push(char::from_u32(code)?);
+            cur = t;
+        }
+        None
+    })
+    .flatten()
+}

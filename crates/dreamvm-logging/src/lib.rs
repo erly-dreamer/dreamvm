@@ -88,6 +88,7 @@ pub mod log_bridge;
 pub mod native_panic;
 pub mod ring;
 pub mod rolling;
+pub mod sim_reproducer;
 
 pub use backend::{Backend, configure, recent_events, set_primary_level};
 pub use boot_preamble::make_logger_preamble;

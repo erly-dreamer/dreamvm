@@ -198,6 +198,18 @@ fn classify_host_intercept(
                     | ("thaw", 1)
                     | ("guardrails", 0)
             )),
+            "dreamvm_sim" => Some(matches!(
+                (fname, arity),
+                ("is_active", 0)
+                    | ("node_names", 0)
+                    | ("partition", 2 | 3)
+                    | ("heal_network", 0)
+                    | ("reset_link", 2)
+                    | ("set_link_delay", 3)
+                    | ("advance_time", 1)
+                    | ("inject_fs_fault", 3)
+                    | ("check_fs_fault", 1)
+            )),
             "net_kernel" => Some(matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
@@ -6163,6 +6175,27 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
+        if mname == "dreamvm_sim"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(sim_res) = crate::sim_cluster_multi::try_eval_dreamvm_sim_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            let jit_excluded = (*kc.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0;
+            return match sim_res {
+                Ok(val) => match finish_bif_call_return(env, pc, reds, val, is_tail, kctx) {
+                    Ok(None) if jit_excluded => Ok(Some(pc + 1)),
+                    other => other,
+                },
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
         if mname == "erl_ddll"
             && let Some(kc) = kctx.as_deref_mut()
             && let Some(ddll_res) =
@@ -10596,15 +10629,11 @@ fn eval_system_info(
             list
         }
         "os_monotonic_time_source" => {
-            let now = dreamvm_core_heap::clock::core_monotonic_epoch()
-                .elapsed()
-                .as_nanos();
+            let now = dreamvm_core_heap::clock::elapsed_monotonic_ns();
             os_time_source_gc(env, atoms, "CLOCK_MONOTONIC", true, now)
         }
         "os_system_time_source" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
+            let now = dreamvm_core_heap::clock::system_time_ns();
             os_time_source_gc(env, atoms, "CLOCK_REALTIME", false, now)
         }
         // Erlang monotonic time counts native nanoseconds from the VM's clock
@@ -12849,9 +12878,8 @@ pub(crate) fn report_emulator_log(
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
         })
         .unwrap_or(env.self_pid);
-    let time_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+    let time_us =
+        i64::try_from(dreamvm_core_heap::clock::system_time_ns() / 1_000).unwrap_or(i64::MAX);
 
     // Every boxed intermediate stays in `saved_words` until the last allocation that
     // could collect it; the `alloc_*_gc` helpers root only their own arguments.

@@ -1258,6 +1258,7 @@ fn is_emulator_self_exec(args: &[String]) -> bool {
 mod crashdump_cmd;
 pub(crate) mod debug_cmd;
 pub(crate) mod mcp_cmd;
+pub(crate) mod test_sim_cmd;
 // The `link` subcommand creates compatibility command entries for each
 // argv[0] basename the dispatcher handles. See `link_cmd.rs`.
 pub(crate) mod link_cmd;
@@ -1390,6 +1391,8 @@ enum Command {
     Debug(debug_cmd::DebugArgs),
     /// Serve the 4-surface Model Context Protocol (MCP) triage and operability server.
     Mcp(mcp_cmd::McpArgs),
+    /// Run deterministic multi-node simulation suites (`dreamvm test --sim`).
+    Test(test_sim_cmd::TestArgs),
     /// Run DREAM as a long-lived node.
     Daemon(daemon_cmd::DaemonArgs),
     /// Inspect or probe a DREAM cluster.
@@ -1802,6 +1805,7 @@ fn run_with_bundle_provider_inner(mut provider: RuntimeBundleProvider) -> ExitCo
         Command::Crashdump(args) => crashdump_cmd::dispatch(args),
         Command::Debug(args) => debug_cmd::dispatch(args),
         Command::Mcp(args) => mcp_cmd::dispatch(args),
+        Command::Test(args) => test_sim_cmd::dispatch(args),
         Command::Daemon(args) => {
             let bundle = provider.resolve();
             daemon_cmd::run_with_bundle(args, bundle)

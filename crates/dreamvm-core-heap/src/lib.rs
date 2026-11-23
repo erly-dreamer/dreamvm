@@ -36,6 +36,7 @@ pub mod bs_create;
 pub mod bs_match;
 #[forbid(unsafe_code)]
 pub mod clock {
+    use core::cell::Cell;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -44,9 +45,80 @@ pub mod clock {
     static NEXT_MONOTONIC_UNIQUE: AtomicI64 = AtomicI64::new(1);
     static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
 
+    /// Fixed simulation UNIX epoch base (`2023-11-14T22:13:20Z` in nanoseconds) so
+    /// `os:system_time/0,1` and `erlang:now/0` are bit-identical across simulation runs.
+    pub const VIRTUAL_UNIX_BASE_NS: u128 = 1_700_000_000_000_000_000;
+
+    std::thread_local! {
+        static VIRTUAL_ELAPSED_NS: Cell<Option<u64>> = const { Cell::new(None) };
+        static VIRTUAL_LAST_NOW_US: Cell<i64> = const { Cell::new(0) };
+    }
+
+    /// RAII guard restoring the previous virtual-clock state on drop.
+    pub struct VirtualClockGuard {
+        prev: Option<u64>,
+    }
+
+    impl Drop for VirtualClockGuard {
+        fn drop(&mut self) {
+            VIRTUAL_ELAPSED_NS.with(|c| c.set(self.prev));
+        }
+    }
+
+    /// Enters a deterministic virtual-clock scope at `elapsed_ns` nanoseconds from VM boot.
+    #[inline]
+    pub fn enter_virtual_clock_ns(elapsed_ns: u64) -> VirtualClockGuard {
+        let prev = VIRTUAL_ELAPSED_NS.with(|c| {
+            let old = c.get();
+            c.set(Some(elapsed_ns));
+            if old.is_none() {
+                VIRTUAL_LAST_NOW_US.with(|u| u.set(0));
+            }
+            old
+        });
+        VirtualClockGuard { prev }
+    }
+
+    /// Updates the current thread's active virtual clock when already inside [`enter_virtual_clock_ns`].
+    #[inline]
+    pub fn set_virtual_clock_ns(elapsed_ns: u64) {
+        VIRTUAL_ELAPSED_NS.with(|c| {
+            if c.get().is_some() {
+                c.set(Some(elapsed_ns));
+            }
+        });
+    }
+
+    /// Whether the current thread is executing under a deterministic virtual clock.
+    #[inline]
+    pub fn is_virtual_clock_active() -> bool {
+        VIRTUAL_ELAPSED_NS.with(|c| c.get().is_some())
+    }
+
     #[inline]
     pub fn core_monotonic_epoch() -> Instant {
         *CORE_MONOTONIC_EPOCH
+    }
+
+    /// Elapsed monotonic nanoseconds since VM boot (`VIRTUAL_ELAPSED_NS` in simulation,
+    /// or `core_monotonic_epoch().elapsed()` on `RealDriver`).
+    #[inline]
+    pub fn elapsed_monotonic_ns() -> u128 {
+        if let Some(v_ns) = VIRTUAL_ELAPSED_NS.with(Cell::get) {
+            return u128::from(v_ns);
+        }
+        core_monotonic_epoch().elapsed().as_nanos()
+    }
+
+    /// System wall-clock time in nanoseconds since `UNIX_EPOCH` (deterministic in simulation).
+    #[inline]
+    pub fn system_time_ns() -> u128 {
+        if let Some(v_ns) = VIRTUAL_ELAPSED_NS.with(Cell::get) {
+            return VIRTUAL_UNIX_BASE_NS.saturating_add(u128::from(v_ns));
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
     }
 
     /// Erlang monotonic time when the VM starts, in nanoseconds, as OTP reports it
@@ -55,10 +127,9 @@ pub mod clock {
     pub const MONOTONIC_START_NS: i64 = -576_460_752_000_000_000;
 
     /// `erlang:monotonic_time/0` in nanoseconds: OTP's start plus the time since
-    /// [`core_monotonic_epoch`].
+    /// [`core_monotonic_epoch`] (or virtual elapsed time in simulation).
     pub fn monotonic_time_ns() -> i64 {
-        let elapsed =
-            i64::try_from(core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(i64::MAX);
+        let elapsed = i64::try_from(elapsed_monotonic_ns()).unwrap_or(i64::MAX);
         MONOTONIC_START_NS.saturating_add(elapsed)
     }
 
@@ -71,6 +142,15 @@ pub mod clock {
     /// `erlang:now/0`'s microseconds since the epoch: the system time, made strictly
     /// increasing across all callers.
     pub fn erlang_now_us() -> i64 {
+        if let Some(v_ns) = VIRTUAL_ELAPSED_NS.with(Cell::get) {
+            let sample = ((VIRTUAL_UNIX_BASE_NS / 1_000) as i64)
+                .saturating_add(i64::try_from(v_ns / 1_000).unwrap_or(i64::MAX));
+            return VIRTUAL_LAST_NOW_US.with(|u| {
+                let next = sample.max(u.get() + 1);
+                u.set(next);
+                next
+            });
+        }
         let sample = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as i64)
