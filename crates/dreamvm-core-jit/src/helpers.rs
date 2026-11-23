@@ -169,7 +169,7 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
 };
 
 /// Per-module view enabling zero-callout `JitTurnCtx` switching across direct
-/// native-to-native `ExportIC` calls (`mod_views_ptr + target_mod_id * 48`).
+/// native-to-native `ExportIC` calls (`mod_views_ptr + target_mod_id * 64`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct JitModView {
@@ -184,10 +184,13 @@ pub struct JitModView {
     pub func_jit_slots_ptr: *const dreamvm_core_code::FuncJitSlot,
     /// Per-function fast `CallConv::Tail` RX pointer array (`CodeModule::func_fast_rx_ptrs`).
     pub fast_func_slots_ptr: *const core::sync::atomic::AtomicU64,
+    /// Dynamic `CodeModule::fun_entry_id` so AOT code never bakes a compile-time `fun_entry_id`.
+    pub fun_entry_id: u64,
+    pub _reserved: u64,
 }
 
 pub const SIZE_JIT_MOD_VIEW: usize = core::mem::size_of::<JitModView>();
-const _: () = assert!(SIZE_JIT_MOD_VIEW == 48);
+const _: () = assert!(SIZE_JIT_MOD_VIEW == 64);
 
 const CALL_FRAME_SLACK: usize = 128;
 const CATCH_FRAME_SLACK: usize = 16;
@@ -267,6 +270,7 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub catch_depth: u32,
     pub catch_frames_cap: u32,
     pub active_mod_id: u32,
+    pub fun_entry_id: u32,
     pub native_floor_depth: u32,
     pub native_call_depth: u32,
     pub has_code_server: u32,
@@ -352,12 +356,30 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                     if let Some(m) = cs.get_by_id(id as u32) {
                         scanned_max = scanned_max.max(m.ic_count);
                         mod_views_storage.push(JitModView {
-                            root_lits_ptr: m.root_literals.as_ptr(),
-                            export_ics_ptr: m.export_ics.as_ptr(),
+                            root_lits_ptr: if m.root_literals.is_empty() {
+                                core::ptr::null()
+                            } else {
+                                m.root_literals.as_ptr()
+                            },
+                            export_ics_ptr: if m.export_ics.is_empty() {
+                                core::ptr::null()
+                            } else {
+                                m.export_ics.as_ptr()
+                            },
                             x_regs_needed: u64::from(m.x_regs_needed),
                             fun_generation,
-                            func_jit_slots_ptr: m.func_jit_slots.as_ptr(),
-                            fast_func_slots_ptr: m.func_fast_rx_ptrs.as_ptr(),
+                            func_jit_slots_ptr: if m.func_jit_slots.is_empty() {
+                                core::ptr::null()
+                            } else {
+                                m.func_jit_slots.as_ptr()
+                            },
+                            fast_func_slots_ptr: if m.func_fast_rx_ptrs.is_empty() {
+                                core::ptr::null()
+                            } else {
+                                m.func_fast_rx_ptrs.as_ptr()
+                            },
+                            fun_entry_id: u64::from(m.fun_entry_id),
+                            _reserved: 0,
                         });
                     } else {
                         mod_views_storage.push(JitModView {
@@ -367,6 +389,8 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                             fun_generation,
                             func_jit_slots_ptr: core::ptr::null(),
                             fast_func_slots_ptr: core::ptr::null(),
+                            fun_entry_id: u64::from(u32::MAX),
+                            _reserved: 0,
                         });
                     }
                 }
@@ -376,6 +400,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             mod_views_storage.clear();
         }
         let init_mod_id = rust_env.active_mod_id;
+        let init_fun_entry_id = rust_env.module.fun_entry_id;
         let has_cs = u32::from(rust_env.code_server.is_some());
         let local_node_id = rust_env
             .kernel
@@ -417,6 +442,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             catch_depth: 0,
             catch_frames_cap: 0,
             active_mod_id: init_mod_id,
+            fun_entry_id: init_fun_entry_id,
             native_floor_depth: 0,
             native_call_depth: 0,
             has_code_server: has_cs,
@@ -501,10 +527,27 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         self.reserve_module_x_regs();
         self.x_ext_ptr = self.rust_env.xregs.regs()[INLINE_X_REGS..].as_mut_ptr();
         self.fregs_ptr = self.rust_env.fregs.as_mut_ptr();
-        self.root_lits_ptr = self.rust_env.module.root_literals.as_ptr();
-        self.export_ics_ptr = self.rust_env.module.export_ics.as_ptr();
-        self.func_jit_slots_ptr = self.rust_env.module.func_jit_slots.as_ptr();
-        self.fast_func_slots_ptr = self.rust_env.module.func_fast_rx_ptrs.as_ptr();
+        self.root_lits_ptr = if self.rust_env.module.root_literals.is_empty() {
+            core::ptr::null()
+        } else {
+            self.rust_env.module.root_literals.as_ptr()
+        };
+        self.export_ics_ptr = if self.rust_env.module.export_ics.is_empty() {
+            core::ptr::null()
+        } else {
+            self.rust_env.module.export_ics.as_ptr()
+        };
+        self.func_jit_slots_ptr = if self.rust_env.module.func_jit_slots.is_empty() {
+            core::ptr::null()
+        } else {
+            self.rust_env.module.func_jit_slots.as_ptr()
+        };
+        self.fast_func_slots_ptr = if self.rust_env.module.func_fast_rx_ptrs.is_empty() {
+            core::ptr::null()
+        } else {
+            self.rust_env.module.func_fast_rx_ptrs.as_ptr()
+        };
+        self.fun_entry_id = self.rust_env.module.fun_entry_id;
         let has_bp = self
             .rust_env
             .code_server
@@ -592,10 +635,27 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         self.native_call_depth = 0;
         self.rust_env.active_mod_id = mod_id;
         self.rust_env.module = module;
-        self.root_lits_ptr = module.root_literals.as_ptr();
-        self.export_ics_ptr = module.export_ics.as_ptr();
-        self.func_jit_slots_ptr = module.func_jit_slots.as_ptr();
-        self.fast_func_slots_ptr = module.func_fast_rx_ptrs.as_ptr();
+        self.root_lits_ptr = if module.root_literals.is_empty() {
+            core::ptr::null()
+        } else {
+            module.root_literals.as_ptr()
+        };
+        self.export_ics_ptr = if module.export_ics.is_empty() {
+            core::ptr::null()
+        } else {
+            module.export_ics.as_ptr()
+        };
+        self.func_jit_slots_ptr = if module.func_jit_slots.is_empty() {
+            core::ptr::null()
+        } else {
+            module.func_jit_slots.as_ptr()
+        };
+        self.fast_func_slots_ptr = if module.func_fast_rx_ptrs.is_empty() {
+            core::ptr::null()
+        } else {
+            module.func_fast_rx_ptrs.as_ptr()
+        };
+        self.fun_entry_id = module.fun_entry_id;
         self.reserve_module_x_regs();
         if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
             beam.active_mod_id = mod_id;

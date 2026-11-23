@@ -383,7 +383,10 @@ command-fds = { version = "0.3", features = ["tokio"] }
 # workspace 1.100 MSRV and rust-toolchain.toml's 1.100.0 pin.
 cranelift-codegen = { version = "0.133", features = ["x86"] }
 cranelift-frontend = "0.133"
+cranelift-module = "0.133"
 cranelift-native = "0.133"
+cranelift-object = { version = "0.133", default-features = false }
+target-lexicon = "0.13"
 memmap2 = "=0.2.3"
 # v0.5 new crate dependencies (dreamvm-logging structured logging + CBOR
 # crashdump). `toml` (dream.toml parse) is already declared above.
@@ -484,6 +487,12 @@ opt-level = 2
 [profile.test.package.cranelift-codegen]
 opt-level = 2
 [profile.test.package.cranelift-frontend]
+opt-level = 2
+[profile.test.package.cranelift-module]
+opt-level = 2
+[profile.test.package.cranelift-object]
+opt-level = 2
+[profile.test.package.object]
 opt-level = 2
 [profile.test.package.regalloc2]
 opt-level = 2

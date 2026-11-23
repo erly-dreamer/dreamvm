@@ -59,10 +59,10 @@ const TRACKED_Y_REGS: usize = 8;
 use crate::helpers::{
     EXPORT_IC_RX_FAST_TAG, EXPORT_IC_RX_SYSV_TAG, EXPORT_IC_RX_TAG_MASK, JitHelperTable,
     JitKernelHooks, JitModView, JitRustEnv, JitTurnCtx, RAW_KIND_FAULT, RAW_KIND_MODULE_SWITCH,
-    RAW_KIND_YIELD, SENTINEL_EXIT_TURN, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG,
-    SIZE_JIT_MOD_VIEW, sentinel_jump_local,
+    RAW_KIND_YIELD, RawOutcomePair, SENTINEL_EXIT_TURN, SENTINEL_GUARD_FAIL,
+    SENTINEL_JUMP_LOCAL_TAG, SIZE_JIT_MOD_VIEW, sentinel_jump_local,
 };
-use crate::safe_loader::{SafeLoaderError, SealedNativeArtifact};
+use crate::safe_loader::{SafeLoaderError, SealedNativeArtifact, StaticNativeArtifact};
 
 // Compile-time verified struct byte offsets (`#![forbid(unsafe_code)]` `offset_of!`).
 const OFF_ACTOR_PID: i32 = offset_of!(ActorHot, pid) as i32;
@@ -107,6 +107,7 @@ const OFF_CTX_CATCH_DEPTH: i32 = offset_of!(JitTurnCtx<'static, 'static>, catch_
 const OFF_CTX_CATCH_FRAMES_CAP: i32 =
     offset_of!(JitTurnCtx<'static, 'static>, catch_frames_cap) as i32;
 const OFF_CTX_ACTIVE_MOD_ID: i32 = offset_of!(JitTurnCtx<'static, 'static>, active_mod_id) as i32;
+const OFF_CTX_FUN_ENTRY_ID: i32 = offset_of!(JitTurnCtx<'static, 'static>, fun_entry_id) as i32;
 const OFF_CTX_NATIVE_FLOOR_DEPTH: i32 =
     offset_of!(JitTurnCtx<'static, 'static>, native_floor_depth) as i32;
 const OFF_CTX_NATIVE_CALL_DEPTH: i32 =
@@ -155,6 +156,7 @@ const OFF_MV_X_REGS_NEEDED: i32 = offset_of!(JitModView, x_regs_needed) as i32;
 const OFF_MV_FUN_GENERATION: i32 = offset_of!(JitModView, fun_generation) as i32;
 const OFF_MV_FUNC_JIT_SLOTS: i32 = offset_of!(JitModView, func_jit_slots_ptr) as i32;
 const OFF_MV_FAST_FUNC_SLOTS: i32 = offset_of!(JitModView, fast_func_slots_ptr) as i32;
+const OFF_MV_FUN_ENTRY_ID: i32 = offset_of!(JitModView, fun_entry_id) as i32;
 
 const SIZE_FUNC_JIT_SLOT: i64 = core::mem::size_of::<FuncJitSlot>() as i64;
 const OFF_FJS_RX_PTR: i32 = offset_of!(FuncJitSlot, rx_entry_ptr) as i32;
@@ -185,6 +187,13 @@ pub enum JitCompileError {
     NotAdmitted {
         insns: usize,
     },
+    /// Offline AOT compilation encountered an immediate atom ID above `FrozenAtomBase::len()`.
+    UnfrozenAtom {
+        atom_id: u32,
+        frozen_len: usize,
+    },
+    /// Pre-linked `.text` AOT artifact's `beam_sha256` did not match `CodeModule::raw_sha256`.
+    AotSha256Mismatch,
 }
 
 impl core::fmt::Display for JitCompileError {
@@ -197,6 +206,16 @@ impl core::fmt::Display for JitCompileError {
                 f,
                 "unit of {insns} instructions exceeds the JIT's per-function limit {JIT_FUNC_INSN_LIMIT}"
             ),
+            Self::UnfrozenAtom {
+                atom_id,
+                frozen_len,
+            } => write!(
+                f,
+                "module references unfrozen runtime atom id {atom_id} (FrozenAtomBase len = {frozen_len})"
+            ),
+            Self::AotSha256Mismatch => {
+                f.write_str("AOT artifact SHA-256 does not match loaded CodeModule")
+            }
         }
     }
 }
@@ -235,18 +254,92 @@ pub fn admits_function(module: &CodeModule, func_idx: usize) -> bool {
         .is_some_and(|(s, e)| e > s && (e - s) <= JIT_FUNC_INSN_LIMIT)
 }
 
-/// Compiled native module pairing a W^X-sealed RX artifact with optional Cranelift disassembly.
+/// Executable native code backing for a [`CompiledModule`]: either a W^X `memmap2` JIT buffer
+/// (`SealedNativeArtifact`) or pre-linked Tier-1 `.text` AOT symbols (`StaticNativeArtifact`).
+pub enum CompiledArtifact {
+    Wx(SealedNativeArtifact),
+    Static(StaticNativeArtifact),
+}
+
+impl CompiledArtifact {
+    #[inline]
+    pub fn code_len(&self) -> usize {
+        match self {
+            Self::Wx(s) => s.code_len(),
+            Self::Static(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_static_aot(&self) -> bool {
+        matches!(self, Self::Static(_))
+    }
+
+    #[inline]
+    pub fn entry_rx_addr(&self, entry_offset: usize) -> Result<u64, SafeLoaderError> {
+        match self {
+            Self::Wx(s) => s.entry_rx_addr(entry_offset),
+            Self::Static(st) => {
+                if entry_offset != 0 {
+                    return Err(SafeLoaderError::EntryOutOfBounds {
+                        offset: entry_offset,
+                        len: 1,
+                    });
+                }
+                Ok(st.entry_rx_addr())
+            }
+        }
+    }
+
+    #[inline]
+    pub fn enter_jit_module(
+        &self,
+        entry_offset: usize,
+        actor_hot: &mut ActorHot,
+        ctx: &mut JitTurnCtx<'_, '_>,
+    ) -> Result<RawOutcomePair, SafeLoaderError> {
+        match self {
+            Self::Wx(s) => s.enter_jit_module(entry_offset, actor_hot, ctx),
+            Self::Static(st) => {
+                if entry_offset != 0 {
+                    return Err(SafeLoaderError::EntryOutOfBounds {
+                        offset: entry_offset,
+                        len: 1,
+                    });
+                }
+                Ok(st.enter_static_module(actor_hot, ctx))
+            }
+        }
+    }
+}
+
+/// Compiled native module pairing a W^X-sealed RX or static `.text` AOT artifact with optional disassembly.
 pub struct CompiledModule {
-    pub artifact: SealedNativeArtifact,
+    pub artifact: CompiledArtifact,
     pub disasm: String,
     pub inline_fast_ops: usize,
     pub helper_callouts_emitted: usize,
-    /// Per-function byte offsets into `artifact` for `CallConv::Tail` fast entries.
+    /// Per-function byte offsets into `artifact` for `CallConv::Tail` fast entries (`Wx` mode).
     pub fast_func_offsets: Vec<Option<usize>>,
 }
 
 impl CompiledModule {
+    /// Wraps a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] (`0` runtime JIT, `0` `mmap`).
+    #[must_use]
+    pub fn from_static_aot(artifact: StaticNativeArtifact) -> Self {
+        Self {
+            artifact: CompiledArtifact::Static(artifact),
+            disasm: String::new(),
+            inline_fast_ops: 0,
+            helper_callouts_emitted: 0,
+            fast_func_offsets: Vec::new(),
+        }
+    }
+
     fn fast_rx_addrs(&self) -> Result<Vec<u64>, JitCompileError> {
+        if let CompiledArtifact::Static(st) = &self.artifact {
+            return Ok(st.fast_rx_addrs().to_vec());
+        }
         let mut out = Vec::with_capacity(self.fast_func_offsets.len());
         for &off_opt in &self.fast_func_offsets {
             match off_opt {
@@ -264,6 +357,13 @@ impl CompiledModule {
     }
 
     fn fast_func_rx_addr(&self, func_idx: usize) -> Result<Option<u64>, JitCompileError> {
+        if let CompiledArtifact::Static(st) = &self.artifact {
+            return Ok(st
+                .fast_rx_addrs()
+                .get(func_idx)
+                .copied()
+                .filter(|&addr| addr != 0));
+        }
         let Some(Some(off)) = self.fast_func_offsets.get(func_idx).copied() else {
             return Ok(None);
         };
@@ -274,9 +374,36 @@ impl CompiledModule {
     }
 }
 
+/// Binds a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] to `module` after verifying
+/// `module.raw_sha256 == expected_beam_sha256`, publishing its entry and fast pointers so both
+/// `JitEngine` and `SharedJitEngine` execute `.text` immediately with `0` runtime compilation.
+pub fn bind_static_aot_module(
+    module: &CodeModule,
+    expected_beam_sha256: [u8; 32],
+    artifact: StaticNativeArtifact,
+) -> Result<Arc<CompiledModule>, JitCompileError> {
+    if module.raw_sha256 != expected_beam_sha256 {
+        return Err(JitCompileError::AotSha256Mismatch);
+    }
+    let rx_addr = artifact.entry_rx_addr();
+    let fast_ptrs = artifact.fast_rx_addrs().to_vec();
+    let compiled = Arc::new(CompiledModule::from_static_aot(artifact));
+    module.publish_jit_rx_with_fast(rx_addr, &fast_ptrs, Arc::clone(&compiled) as _);
+    Ok(compiled)
+}
+
 const FAST_USER_NS: u32 = 1;
 
-fn make_fast_call_sig() -> Signature {
+pub(crate) fn make_entry_call_sig() -> Signature {
+    let mut sig_entry = Signature::new(CallConv::SystemV);
+    sig_entry.params.push(AbiParam::new(types::I64)); // rdi: *mut ActorHot
+    sig_entry.params.push(AbiParam::new(types::I64)); // rsi: *mut JitTurnCtx
+    sig_entry.returns.push(AbiParam::new(types::I64)); // rax: RawOutcomePair.kind
+    sig_entry.returns.push(AbiParam::new(types::I64)); // rdx: RawOutcomePair.payload
+    sig_entry
+}
+
+pub(crate) fn make_fast_call_sig() -> Signature {
     let mut sig = Signature::new(CallConv::Tail);
     sig.params.push(AbiParam::new(types::I64)); // rdi: *mut ActorHot
     sig.params.push(AbiParam::new(types::I64)); // rsi: *mut JitTurnCtx
@@ -293,7 +420,7 @@ fn make_fast_call_sig() -> Signature {
 
 /// Checks whether BEAM function `func_idx` can also compile as a standalone single-entry
 /// `CallConv::Tail` fast native function (`fast_F_k`) for direct `call rel32` / `ret` and `ExportIC`.
-fn is_fast_callable_func(module: &CodeModule, func_idx: usize) -> bool {
+pub(crate) fn is_fast_callable_func(module: &CodeModule, func_idx: usize) -> bool {
     let Some(fd) = module.functions.get(func_idx) else {
         return false;
     };
@@ -620,7 +747,7 @@ impl JitCompiler {
                 continue;
             }
             if is_fast_callable_func(module, func_idx) {
-                let base_clause = detect_pure_base_clause(module, func_idx);
+                let base_clause = detect_pure_base_clause(module, func_idx, None);
                 fast_funcs.push(func_idx);
                 fast_by_entry_pc.insert(fd.entry_pc, (func_idx, fd.arity, base_clause));
             }
@@ -667,11 +794,7 @@ impl JitCompiler {
             }
         }
 
-        let mut sig_entry = Signature::new(CallConv::SystemV);
-        sig_entry.params.push(AbiParam::new(types::I64)); // rdi: *mut ActorHot
-        sig_entry.params.push(AbiParam::new(types::I64)); // rsi: *mut JitTurnCtx
-        sig_entry.returns.push(AbiParam::new(types::I64)); // rax: RawOutcomePair.kind
-        sig_entry.returns.push(AbiParam::new(types::I64)); // rdx: RawOutcomePair.payload
+        let sig_entry = make_entry_call_sig();
 
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut combined_code: Vec<u8> = Vec::new();
@@ -757,6 +880,8 @@ impl JitCompiler {
                 range_end,
                 &fast_by_entry_pc,
                 None,
+                None,
+                None,
             );
             bx.finalize();
             counts
@@ -783,6 +908,8 @@ impl JitCompiler {
                     f_end,
                     &fast_by_entry_pc,
                     Some((fd.entry_pc, fd.arity)),
+                    None,
+                    None,
                 );
                 bx.finalize();
                 counts
@@ -807,7 +934,7 @@ impl JitCompiler {
         .map_err(JitCompileError::LoaderError)?;
 
         Ok(CompiledModule {
-            artifact,
+            artifact: CompiledArtifact::Wx(artifact),
             disasm,
             inline_fast_ops,
             helper_callouts_emitted,
@@ -1122,24 +1249,54 @@ impl KnownRegType {
 }
 
 #[derive(Clone, Copy)]
+struct FastModPtrs {
+    root_lits_ptr: Value,
+    export_ics_ptr: Value,
+    func_slots_ptr: Value,
+    fast_func_slots_ptr: Value,
+    fun_entry_id32: Value,
+}
+
+#[derive(Clone, Copy)]
 enum LowerMode {
     Entry,
-    FastFunc { entry_pc: u32, val_ncd: Value },
+    FastFunc {
+        entry_pc: u32,
+        val_ncd: Value,
+        mod_ptrs: Option<FastModPtrs>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
-enum PureBaseGuard {
+pub(crate) enum PureBaseGuard {
     ExactImm { expected: u64 },
     MaskPairImm { mask: u64, expected: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PureBaseClause {
+pub(crate) struct PureBaseClause {
     guard: PureBaseGuard,
     ret_const: Option<u64>,
 }
 
-fn is_whole_mod_module_info_or_dead(
+/// Returns `true` when `w` is an immediate (`TAG_SMALL` or `TAG_IMM`, i.e. `(w.0 & 0b110) == 0`)
+/// whose raw 64-bit encoding is invariant across loads (and within `frozen_atom_limit` in AOT mode).
+/// Compound `SPACE_LITERAL` words (`TAG_CONS | TAG_TUPLE | TAG_BOXED`) always return `false` and
+/// load dynamically from `[ctx.root_lits_ptr + lit_idx * 8]`.
+#[inline]
+pub(crate) fn is_inlinable_lit(w: RawWord, frozen_atom_limit: Option<u32>) -> bool {
+    if (w.0 & 0b110) != 0 {
+        return false;
+    }
+    if let Some(lim) = frozen_atom_limit
+        && let Some(atom_id) = w.as_atom()
+    {
+        return atom_id <= lim;
+    }
+    w.as_pid().is_none() && w.as_port().is_none()
+}
+
+pub(crate) fn is_whole_mod_module_info_or_dead(
     module: &CodeModule,
     fd: &dreamvm_core_code::FunctionDesc,
     fs: usize,
@@ -1174,10 +1331,18 @@ fn is_whole_mod_module_info_or_dead(
     false
 }
 
-fn const_word_of_op16(module: &CodeModule, op: Op16) -> Option<RawWord> {
+fn const_word_of_op16(
+    module: &CodeModule,
+    op: Op16,
+    frozen_atom_limit: Option<u32>,
+) -> Option<RawWord> {
     match op.kind() {
         Op16::KIND_SMALL14 => Some(RawWord::small(op.as_signed_i14())),
-        Op16::KIND_LIT14 => module.root_literals.get(op.payload_u16() as usize).copied(),
+        Op16::KIND_LIT14 => module
+            .root_literals
+            .get(op.payload_u16() as usize)
+            .copied()
+            .filter(|&w| is_inlinable_lit(w, frozen_atom_limit)),
         _ => None,
     }
 }
@@ -1187,6 +1352,7 @@ fn decode_pure_base_return(
     ret_pc: usize,
     f_start: usize,
     f_end: usize,
+    frozen_atom_limit: Option<u32>,
 ) -> Option<Option<u64>> {
     if ret_pc < f_start || ret_pc >= f_end {
         return None;
@@ -1200,7 +1366,7 @@ fn decode_pure_base_return(
         if !dst.is_y()
             && dst.index() == 0
             && module.insns[ret_pc + 1].op_byte() == Opcode::BReturn as u8
-            && let Some(cw) = const_word_of_op16(module, i0.op_b16())
+            && let Some(cw) = const_word_of_op16(module, i0.op_b16(), frozen_atom_limit)
         {
             return Some(Some(cw.0));
         }
@@ -1211,7 +1377,11 @@ fn decode_pure_base_return(
 /// Detects a pure, allocation-free 1-arity base clause (`f([]) -> []`, `f(0) -> 0`,
 /// `f(0|1) -> N`, `f(0|1) -> Const`) so intra-unit `BCall` sites can evaluate leaf base
 /// hits without pushing/popping a `CallFrame` or saving/restoring callee-save registers.
-fn detect_pure_base_clause(module: &CodeModule, func_idx: usize) -> Option<PureBaseClause> {
+pub(crate) fn detect_pure_base_clause(
+    module: &CodeModule,
+    func_idx: usize,
+    frozen_atom_limit: Option<u32>,
+) -> Option<PureBaseClause> {
     let fd = module.functions.get(func_idx)?;
     if fd.arity != 1 {
         return None;
@@ -1232,7 +1402,8 @@ fn detect_pure_base_clause(module: &CodeModule, func_idx: usize) -> Option<PureB
             return None;
         }
         if kind == TypeTestKind::Nil {
-            let ret_const = decode_pure_base_return(module, ep + 1, f_start, f_end)?;
+            let ret_const =
+                decode_pure_base_return(module, ep + 1, f_start, f_end, frozen_atom_limit)?;
             return Some(PureBaseClause {
                 guard: PureBaseGuard::ExactImm { expected: NIL_RAW },
                 ret_const,
@@ -1246,7 +1417,13 @@ fn detect_pure_base_clause(module: &CodeModule, func_idx: usize) -> Option<PureB
                     && TypeTestKind::from_u8(f_insn.flags_u8()) == Some(TypeTestKind::Nil)
                     && is_x0(f_insn.op_a16())
                 {
-                    let ret_const = decode_pure_base_return(module, fail_pc + 1, f_start, f_end)?;
+                    let ret_const = decode_pure_base_return(
+                        module,
+                        fail_pc + 1,
+                        f_start,
+                        f_end,
+                        frozen_atom_limit,
+                    )?;
                     return Some(PureBaseClause {
                         guard: PureBaseGuard::ExactImm { expected: NIL_RAW },
                         ret_const,
@@ -1261,16 +1438,16 @@ fn detect_pure_base_clause(module: &CodeModule, func_idx: usize) -> Option<PureB
         let a = first.op_a16();
         let b = first.op_b16();
         let imm_w = if is_x0(a) {
-            const_word_of_op16(module, b)?
+            const_word_of_op16(module, b, frozen_atom_limit)?
         } else if is_x0(b) {
-            const_word_of_op16(module, a)?
+            const_word_of_op16(module, a, frozen_atom_limit)?
         } else {
             return None;
         };
-        if (imm_w.0 & 7) >= 2 {
+        if !is_inlinable_lit(imm_w, frozen_atom_limit) {
             return None;
         }
-        let ret_const = decode_pure_base_return(module, ep + 1, f_start, f_end)?;
+        let ret_const = decode_pure_base_return(module, ep + 1, f_start, f_end, frozen_atom_limit)?;
         return Some(PureBaseClause {
             guard: PureBaseGuard::ExactImm { expected: imm_w.0 },
             ret_const,
@@ -1284,12 +1461,18 @@ fn detect_pure_base_clause(module: &CodeModule, func_idx: usize) -> Option<PureB
         && keys.len() == 2
         && targets.len() == 2
         && targets[0] == targets[1]
-        && (keys[0].0 & 7) < 2
-        && (keys[1].0 & 7) < 2
+        && is_inlinable_lit(keys[0], frozen_atom_limit)
+        && is_inlinable_lit(keys[1], frozen_atom_limit)
     {
         let diff = keys[0].0 ^ keys[1].0;
         if diff.is_power_of_two() {
-            let ret_const = decode_pure_base_return(module, targets[0] as usize, f_start, f_end)?;
+            let ret_const = decode_pure_base_return(
+                module,
+                targets[0] as usize,
+                f_start,
+                f_end,
+                frozen_atom_limit,
+            )?;
             let mask = !diff;
             return Some(PureBaseClause {
                 guard: PureBaseGuard::MaskPairImm {
@@ -1376,6 +1559,7 @@ fn y_init_mask_after_allocate(
 struct LowerState<'m> {
     module: &'m CodeModule,
     mode: LowerMode,
+    frozen_atom_limit: Option<u32>,
     range_start: usize,
     range_end: usize,
     pinned_x_count: usize,
@@ -1384,7 +1568,7 @@ struct LowerState<'m> {
     sig_helper: cranelift_codegen::ir::SigRef,
     sig_entry_ref: cranelift_codegen::ir::SigRef,
     sig_fast_ref: cranelift_codegen::ir::SigRef,
-    fast_callees: HashMap<u32, (FuncRef, u8, Option<PureBaseClause>)>,
+    fast_callees: FastCalleeMap,
     var_young_top: Variable,
     var_y_top: Variable,
     var_reds: Variable,
@@ -2069,13 +2253,48 @@ fn discover_cfg_range(
     }
 }
 
-fn lower_pc_range(
+fn range_needs_fast_mod_ptrs(
+    module: &CodeModule,
+    range_start: usize,
+    range_end: usize,
+    fast_by_entry_pc: &HashMap<u32, (usize, u8, Option<PureBaseClause>)>,
+    frozen_atom_limit: Option<u32>,
+) -> bool {
+    if module
+        .root_literals
+        .iter()
+        .any(|&w| !is_inlinable_lit(w, frozen_atom_limit))
+    {
+        return true;
+    }
+    for &insn in &module.insns[range_start..range_end] {
+        let op = insn.op_byte();
+        if op == Opcode::BCallExt as u8
+            || op == Opcode::BCallExtOnly as u8
+            || op == Opcode::BMakeFun3 as u8
+            || op == Opcode::BCallFun as u8
+        {
+            return true;
+        }
+        if op == Opcode::BCall as u8 && !fast_by_entry_pc.contains_key(&insn.imm_u32()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) type FastCalleeMap = HashMap<u32, (FuncRef, u8, Option<PureBaseClause>)>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_pc_range(
     bx: &mut FunctionBuilder<'_>,
     module: &CodeModule,
     range_start: usize,
     range_end: usize,
     fast_by_entry_pc: &HashMap<u32, (usize, u8, Option<PureBaseClause>)>,
     fast_func_spec: Option<(u32, u8)>,
+    predeclared_fast_callees: Option<FastCalleeMap>,
+    frozen_atom_limit: Option<u32>,
 ) -> (usize, usize) {
     let (pinned_x_count, uses_floats) = scan_unit_reg_needs(module, range_start, range_end);
 
@@ -2096,19 +2315,27 @@ fn lower_pc_range(
 
     let sig_fast_ref = bx.import_signature(make_fast_call_sig());
 
-    let mut fast_callees = HashMap::with_capacity(fast_by_entry_pc.len());
-    for (&entry_pc, &(callee_idx, callee_arity, base_clause)) in fast_by_entry_pc {
-        let user_ref = bx
-            .func
-            .declare_imported_user_function(UserExternalName::new(FAST_USER_NS, callee_idx as u32));
-        let fref = bx.import_function(ExtFuncData {
-            name: ExternalName::User(user_ref),
-            signature: sig_fast_ref,
-            colocated: true,
-            patchable: false,
-        });
-        fast_callees.insert(entry_pc, (fref, callee_arity, base_clause));
-    }
+    let fast_callees = if let Some(pre) = predeclared_fast_callees {
+        pre
+    } else {
+        let mut fc = HashMap::with_capacity(fast_by_entry_pc.len());
+        for (&entry_pc, &(callee_idx, callee_arity, base_clause)) in fast_by_entry_pc {
+            let user_ref = bx
+                .func
+                .declare_imported_user_function(UserExternalName::new(
+                    FAST_USER_NS,
+                    callee_idx as u32,
+                ));
+            let fref = bx.import_function(ExtFuncData {
+                name: ExternalName::User(user_ref),
+                signature: sig_fast_ref,
+                colocated: true,
+                patchable: false,
+            });
+            fc.insert(entry_pc, (fref, callee_arity, base_clause));
+        }
+        fc
+    };
 
     let entry_blk = bx.create_block();
     bx.append_block_params_for_function_params(entry_blk);
@@ -2214,6 +2441,136 @@ fn lower_pc_range(
             bx.ins()
                 .store(MemFlags::trusted(), next_xw, val_ctx, OFF_CTX_X_WINDOW);
         }
+        // Resolve active module view pointers once in `entry_blk` only when this `FastFunc`
+        // actually accesses compound `SPACE_LITERAL` roots, `ExportIC`s, intra-module slot
+        // arrays, or closures (`fun_entry_id`). Pure compute `FastFunc`s emit 0 extra ops.
+        let mod_ptrs = if range_needs_fast_mod_ptrs(
+            module,
+            range_start,
+            range_end,
+            fast_by_entry_pc,
+            frozen_atom_limit,
+        ) {
+            let cur_mod32 = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_ACTIVE_MOD_ID,
+            );
+            let cur_mod64 = bx.ins().uextend(types::I64, cur_mod32);
+            let views_len = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_MOD_VIEWS_LEN,
+            );
+            let in_vw = bx.ins().icmp(IntCC::UnsignedLessThan, cur_mod64, views_len);
+            let from_vw_blk = bx.create_block();
+            let from_ctx_blk = bx.create_block();
+            let ptrs_ready_blk = bx.create_block();
+            bx.append_block_param(ptrs_ready_blk, types::I64);
+            bx.append_block_param(ptrs_ready_blk, types::I64);
+            bx.append_block_param(ptrs_ready_blk, types::I64);
+            bx.append_block_param(ptrs_ready_blk, types::I64);
+            bx.append_block_param(ptrs_ready_blk, types::I32);
+            bx.ins().brif(in_vw, from_vw_blk, &[], from_ctx_blk, &[]);
+
+            bx.switch_to_block(from_vw_blk);
+            let views_base = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_MOD_VIEWS_PTR,
+            );
+            let v_off = bx.ins().imul_imm(cur_mod64, SIZE_JIT_MOD_VIEW as i64);
+            let v_ptr = bx.ins().iadd(views_base, v_off);
+            let v_rl = bx
+                .ins()
+                .load(types::I64, MemFlags::trusted(), v_ptr, OFF_MV_ROOT_LITS);
+            let v_eic = bx
+                .ins()
+                .load(types::I64, MemFlags::trusted(), v_ptr, OFF_MV_EXPORT_ICS);
+            let v_fjs = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                v_ptr,
+                OFF_MV_FUNC_JIT_SLOTS,
+            );
+            let v_ffs = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                v_ptr,
+                OFF_MV_FAST_FUNC_SLOTS,
+            );
+            let v_fe64 = bx
+                .ins()
+                .load(types::I64, MemFlags::trusted(), v_ptr, OFF_MV_FUN_ENTRY_ID);
+            let v_fe32 = bx.ins().ireduce(types::I32, v_fe64);
+            bx.ins().jump(
+                ptrs_ready_blk,
+                &[
+                    BlockArg::Value(v_rl),
+                    BlockArg::Value(v_eic),
+                    BlockArg::Value(v_fjs),
+                    BlockArg::Value(v_ffs),
+                    BlockArg::Value(v_fe32),
+                ],
+            );
+
+            bx.switch_to_block(from_ctx_blk);
+            let c_rl = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_ROOT_LITS_PTR,
+            );
+            let c_eic = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_EXPORT_ICS_PTR,
+            );
+            let c_fjs = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_FUNC_JIT_SLOTS_PTR,
+            );
+            let c_ffs = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_FAST_FUNC_SLOTS_PTR,
+            );
+            let c_fe32 = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                val_ctx,
+                OFF_CTX_FUN_ENTRY_ID,
+            );
+            bx.ins().jump(
+                ptrs_ready_blk,
+                &[
+                    BlockArg::Value(c_rl),
+                    BlockArg::Value(c_eic),
+                    BlockArg::Value(c_fjs),
+                    BlockArg::Value(c_ffs),
+                    BlockArg::Value(c_fe32),
+                ],
+            );
+
+            bx.switch_to_block(ptrs_ready_blk);
+            let params = bx.block_params(ptrs_ready_blk);
+            Some(FastModPtrs {
+                root_lits_ptr: params[0],
+                export_ics_ptr: params[1],
+                func_slots_ptr: params[2],
+                fast_func_slots_ptr: params[3],
+                fun_entry_id32: params[4],
+            })
+        } else {
+            None
+        };
         let start_blk = block_at
             .get((fast_ep as usize).saturating_sub(range_start))
             .and_then(|&b| b)
@@ -2228,6 +2585,7 @@ fn lower_pc_range(
         LowerMode::FastFunc {
             entry_pc: fast_ep,
             val_ncd,
+            mod_ptrs,
         }
     } else {
         let init_ytop = bx.ins().load(
@@ -2348,6 +2706,7 @@ fn lower_pc_range(
     let mut st = LowerState {
         module,
         mode,
+        frozen_atom_limit,
         range_start,
         range_end,
         pinned_x_count,
@@ -2492,35 +2851,99 @@ impl<'m> LowerState<'m> {
         }
     }
 
+    #[inline]
+    fn load_cur_root_lits_ptr(&self, bx: &mut FunctionBuilder<'_>) -> Value {
+        match self.mode {
+            LowerMode::Entry => bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_ROOT_LITS_PTR,
+            ),
+            LowerMode::FastFunc { mod_ptrs, .. } => {
+                mod_ptrs
+                    .expect("FastModPtrs resolved when compound root literals exist")
+                    .root_lits_ptr
+            }
+        }
+    }
+
+    #[inline]
+    fn load_cur_fun_entry_id32(&self, bx: &mut FunctionBuilder<'_>) -> Value {
+        match self.mode {
+            LowerMode::Entry => bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_FUN_ENTRY_ID,
+            ),
+            LowerMode::FastFunc { mod_ptrs, .. } => {
+                mod_ptrs
+                    .expect("FastModPtrs resolved when MakeFun3/CallFun present")
+                    .fun_entry_id32
+            }
+        }
+    }
+
     fn load_cur_export_ics_ptr(&self, bx: &mut FunctionBuilder<'_>) -> Value {
-        let addr = if self.module.export_ics.is_empty() {
-            0
-        } else {
-            self.module.export_ics.as_ptr() as usize as i64
-        };
-        bx.ins().iconst(types::I64, addr)
+        if self.module.export_ics.is_empty() {
+            return bx.ins().iconst(types::I64, 0);
+        }
+        match self.mode {
+            LowerMode::Entry => bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_EXPORT_ICS_PTR,
+            ),
+            LowerMode::FastFunc { mod_ptrs, .. } => {
+                mod_ptrs
+                    .expect("FastModPtrs resolved when BCallExt present")
+                    .export_ics_ptr
+            }
+        }
     }
 
     fn load_cur_func_slots_ptr(&self, bx: &mut FunctionBuilder<'_>) -> Value {
-        let addr = if self.module.func_jit_slots.is_empty() {
-            0
-        } else {
-            self.module.func_jit_slots.as_ptr() as usize as i64
-        };
-        bx.ins().iconst(types::I64, addr)
+        if self.module.func_jit_slots.is_empty() {
+            return bx.ins().iconst(types::I64, 0);
+        }
+        match self.mode {
+            LowerMode::Entry => bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_FUNC_JIT_SLOTS_PTR,
+            ),
+            LowerMode::FastFunc { mod_ptrs, .. } => {
+                mod_ptrs
+                    .expect("FastModPtrs resolved when slot BCall present")
+                    .func_slots_ptr
+            }
+        }
     }
 
     fn load_cur_fast_func_slots_ptr(&self, bx: &mut FunctionBuilder<'_>) -> Value {
-        let addr = if self.module.func_fast_rx_ptrs.is_empty() {
-            0
-        } else {
-            self.module.func_fast_rx_ptrs.as_ptr() as usize as i64
-        };
-        bx.ins().iconst(types::I64, addr)
+        if self.module.func_fast_rx_ptrs.is_empty() {
+            return bx.ins().iconst(types::I64, 0);
+        }
+        match self.mode {
+            LowerMode::Entry => bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_FAST_FUNC_SLOTS_PTR,
+            ),
+            LowerMode::FastFunc { mod_ptrs, .. } => {
+                mod_ptrs
+                    .expect("FastModPtrs resolved when slot BCall present")
+                    .fast_func_slots_ptr
+            }
+        }
     }
 
-    /// Restores `ctx.{root_lits,export_ics,func_jit_slots,fast_func_slots}_ptr` from
-    /// `ctx.mod_views_ptr[mod_id32]` on cold cross-module sentinel landing paths.
+    /// Restores `ctx.{root_lits,export_ics,func_jit_slots,fast_func_slots}_ptr` and `fun_entry_id`
+    /// from `ctx.mod_views_ptr[mod_id32]` on cold cross-module sentinel landing paths.
     fn emit_restore_mod_views_from_id(&self, bx: &mut FunctionBuilder<'_>, mod_id32: Value) {
         let mod_id64 = bx.ins().uextend(types::I64, mod_id32);
         let views_len = bx.ins().load(
@@ -2561,6 +2984,10 @@ impl<'m> LowerState<'m> {
             v_ptr,
             OFF_MV_FAST_FUNC_SLOTS,
         );
+        let feid64 = bx
+            .ins()
+            .load(types::I64, MemFlags::trusted(), v_ptr, OFF_MV_FUN_ENTRY_ID);
+        let feid32 = bx.ins().ireduce(types::I32, feid64);
         bx.ins()
             .store(MemFlags::trusted(), rl, self.val_ctx, OFF_CTX_ROOT_LITS_PTR);
         bx.ins().store(
@@ -2580,6 +3007,12 @@ impl<'m> LowerState<'m> {
             ffs,
             self.val_ctx,
             OFF_CTX_FAST_FUNC_SLOTS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            feid32,
+            self.val_ctx,
+            OFF_CTX_FUN_ENTRY_ID,
         );
         bx.ins().jump(done_blk, &[]);
 
@@ -3250,15 +3683,21 @@ impl<'m> LowerState<'m> {
                 bx.ins().iconst(types::I64, raw)
             }
             _ => {
-                let raw = self
+                let idx = op.payload_u16() as usize;
+                let lit = self
                     .module
                     .root_literals
-                    .get(op.payload_u16() as usize)
+                    .get(idx)
                     .copied()
-                    .unwrap_or(RawWord::nil())
-                    .0 as i64;
-                let _ = OFF_CTX_ROOT_LITS_PTR;
-                bx.ins().iconst(types::I64, raw)
+                    .unwrap_or(RawWord::nil());
+                if is_inlinable_lit(lit, self.frozen_atom_limit) {
+                    bx.ins().iconst(types::I64, lit.0 as i64)
+                } else {
+                    let lits_base = self.load_cur_root_lits_ptr(bx);
+                    let byte_off = (idx * 8) as i32;
+                    bx.ins()
+                        .load(types::I64, MemFlags::trusted(), lits_base, byte_off)
+                }
             }
         }
     }
@@ -4783,6 +5222,12 @@ impl<'m> LowerState<'m> {
             self.val_ctx,
             OFF_CTX_FAST_FUNC_SLOTS_PTR,
         );
+        let prev_fun_entry32 = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_FUN_ENTRY_ID,
+        );
         let prev_floor32 = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -4849,12 +5294,25 @@ impl<'m> LowerState<'m> {
             view_ptr,
             OFF_MV_FAST_FUNC_SLOTS,
         );
+        let target_fe64 = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            view_ptr,
+            OFF_MV_FUN_ENTRY_ID,
+        );
+        let target_fe32 = bx.ins().ireduce(types::I32, target_fe64);
 
         bx.ins().store(
             MemFlags::trusted(),
             target_mod32,
             self.val_ctx,
             OFF_CTX_ACTIVE_MOD_ID,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            target_fe32,
+            self.val_ctx,
+            OFF_CTX_FUN_ENTRY_ID,
         );
         bx.ins().store(
             MemFlags::trusted(),
@@ -4961,6 +5419,12 @@ impl<'m> LowerState<'m> {
             prev_fast_slots,
             self.val_ctx,
             OFF_CTX_FAST_FUNC_SLOTS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            prev_fun_entry32,
+            self.val_ctx,
+            OFF_CTX_FUN_ENTRY_ID,
         );
         let nytop = bx.ins().load(
             types::I32,
@@ -5096,6 +5560,12 @@ impl<'m> LowerState<'m> {
                 prev_fast_slots,
                 self.val_ctx,
                 OFF_CTX_FAST_FUNC_SLOTS_PTR,
+            );
+            bx.ins().store(
+                MemFlags::trusted(),
+                prev_fun_entry32,
+                self.val_ctx,
+                OFF_CTX_FUN_ENTRY_ID,
             );
             self.emit_reload_from_actor(bx);
             let target_pc32 = bx.ins().ireduce(types::I32, ret_payload);
@@ -5759,9 +6229,22 @@ impl<'m> LowerState<'m> {
                 false
             }
             x if x == Opcode::LoadLiteral as u8 => {
-                if let Some(&lit) = self.module.root_literals.get(insn.imm_u32() as usize) {
+                let idx = insn.imm_u32() as usize;
+                if let Some(&lit) = self.module.root_literals.get(idx) {
                     self.inline_fast_ops += 1;
-                    let v = bx.ins().iconst(types::I64, lit.0 as i64);
+                    let v = if is_inlinable_lit(lit, self.frozen_atom_limit) {
+                        bx.ins().iconst(types::I64, lit.0 as i64)
+                    } else {
+                        let lits_base = self.load_cur_root_lits_ptr(bx);
+                        let byte_off = idx.saturating_mul(8);
+                        if let Ok(off32) = i32::try_from(byte_off) {
+                            bx.ins()
+                                .load(types::I64, MemFlags::trusted(), lits_base, off32)
+                        } else {
+                            let addr = bx.ins().iadd_imm(lits_base, byte_off as i64);
+                            bx.ins().load(types::I64, MemFlags::trusted(), addr, 0)
+                        }
+                    };
                     let ty = KnownRegType::from_literal_word(self.module, lit);
                     self.write_x(bx, insn.a(), v);
                     self.set_x_type(insn.a(), ty);
@@ -7905,6 +8388,7 @@ impl<'m> LowerState<'m> {
                                 && let Some(&kw) =
                                     self.module.root_literals.get(k_op.payload_u16() as usize)
                                 && kw.is_atom()
+                                && is_inlinable_lit(kw, self.frozen_atom_limit)
                             {
                                 out.push((Reg16(dst_u16), ic_idx as usize, kw));
                             } else {
@@ -8091,6 +8575,7 @@ impl<'m> LowerState<'m> {
                                 && let Some(&kw) =
                                     self.module.root_literals.get(k_op.payload_u16() as usize)
                                 && kw.is_atom()
+                                && is_inlinable_lit(kw, self.frozen_atom_limit)
                             {
                                 out.push((ic_idx as usize, kw));
                             } else {
@@ -8498,11 +8983,10 @@ impl<'m> LowerState<'m> {
                         .iconst(types::I64, RawWord::closure_header(env_len, 0).0 as i64);
                     let hdr_val = bx.ins().select(cs_cond, hdr_id, hdr_atom);
 
-                    // The generation's funs name its fun entry (`CodeModule::fun_entry_id`).
-                    let packed_id = bx.ins().iconst(
-                        types::I64,
-                        (u64::from(self.module.fun_entry_id) | ((lam_idx as u64) << 32)) as i64,
-                    );
+                    // The generation's funs name its runtime fun entry (`JitTurnCtx::fun_entry_id`).
+                    let feid32 = self.load_cur_fun_entry_id32(bx);
+                    let feid64 = bx.ins().uextend(types::I64, feid32);
+                    let packed_id = bx.ins().bor_imm(feid64, ((lam_idx as u64) << 32) as i64);
                     let packed_atom = bx.ins().iconst(
                         types::I64,
                         ((self.module.name_atom as u64) | ((lam_idx as u64) << 32)) as i64,
@@ -8576,18 +9060,17 @@ impl<'m> LowerState<'m> {
 
                     // A fun of this code's entry runs this code when this generation is
                     // the one its entry runs (`JitModView::fun_generation`).
-                    let entry = i64::from(self.module.fun_entry_id);
+                    let entry32 = self.load_cur_fun_entry_id32(bx);
+                    let entry64 = bx.ins().uextend(types::I64, entry32);
                     let cls_mod32 = bx.ins().ireduce(types::I32, packed);
-                    let same_entry = bx.ins().icmp_imm(IntCC::Equal, cls_mod32, entry);
+                    let same_entry = bx.ins().icmp(IntCC::Equal, cls_mod32, entry32);
                     let views_len = bx.ins().load(
                         types::I64,
                         MemFlags::trusted(),
                         self.val_ctx,
                         OFF_CTX_MOD_VIEWS_LEN,
                     );
-                    let in_views = bx
-                        .ins()
-                        .icmp_imm(IntCC::UnsignedGreaterThan, views_len, entry);
+                    let in_views = bx.ins().icmp(IntCC::UnsignedLessThan, entry64, views_len);
                     let ok_entry = bx.ins().band(is_mod_cls, same_entry);
                     let ok_entry = bx.ins().band(ok_entry, in_views);
                     let generation_blk = bx.create_block();
@@ -8601,9 +9084,8 @@ impl<'m> LowerState<'m> {
                         self.val_ctx,
                         OFF_CTX_MOD_VIEWS_PTR,
                     );
-                    let view_ptr = bx
-                        .ins()
-                        .iadd_imm(views_base, entry * SIZE_JIT_MOD_VIEW as i64);
+                    let view_off = bx.ins().imul_imm(entry64, SIZE_JIT_MOD_VIEW as i64);
+                    let view_ptr = bx.ins().iadd(views_base, view_off);
                     let generation = bx.ins().load(
                         types::I64,
                         MemFlags::trusted(),
@@ -9276,6 +9758,23 @@ impl JitEngine {
             compiled_by_id: HashMap::new(),
             compiled_funcs: HashMap::new(),
         })
+    }
+
+    /// Registers a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] for `mod_id` after
+    /// verifying `module.raw_sha256 == expected_beam_sha256` (`0` runtime JIT compilations).
+    pub fn register_static_aot(
+        &mut self,
+        code_server: &CodeServer,
+        mod_id: u32,
+        expected_beam_sha256: [u8; 32],
+        artifact: StaticNativeArtifact,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        let module = code_server
+            .get_by_id(mod_id)
+            .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        let compiled = bind_static_aot_module(module, expected_beam_sha256, artifact)?;
+        self.compiled_by_id.insert(mod_id, Arc::clone(&compiled));
+        Ok(compiled)
     }
 
     pub fn get_or_compile(
