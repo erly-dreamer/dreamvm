@@ -13,8 +13,8 @@ use dreamvm_core_word::{
     BrandWord, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_BIG_INT, HDR_CLOSURE,
     HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
     HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER,
-    TAG_MASK, TAG_TUPLE,
+    HDR_TUPLE, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_FORWARD,
+    TAG_HEADER, TAG_MASK, TAG_TUPLE,
 };
 
 use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
@@ -1612,6 +1612,7 @@ impl RegionOwner {
         to_space.resize(young_words.max(survivors_max), RawWord(0));
 
         let mut to_top: usize = 0;
+        let mut young_scan: usize = 0;
         let mut old_scan: usize = self.old_top;
         let mature_limit = self.young_mature_limit;
 
@@ -1623,154 +1624,149 @@ impl RegionOwner {
         let mut stats = MinorGcStats::default();
         let mut surviving_vheap_young: usize = 0;
 
-        // Phase 1: Relocate root set in place.
         {
             let from_young = &mut self.young[..self.young_top];
-            let old = &mut self.old;
-            let old_top = &mut self.old_top;
-            let mut relocate_root = |root: &mut RawWord| {
-                *root = relocate_one(
-                    *root,
-                    from_young,
-                    mature_limit,
-                    &mut to_space,
-                    &mut to_top,
-                    old,
-                    old_top,
-                    overflow,
-                    &mut ov_forward,
-                    &mut stats,
-                );
-            };
-            visit_roots(&mut relocate_root);
-        }
 
-        // Phases 2 & 3: Single-pass Cheney transitive scan over `to_space` and newly tenured `Old`.
-        let mut young_scan: usize = 0;
-        while young_scan < to_top || old_scan < self.old_top {
-            while young_scan < to_top {
-                let w0 = to_space[young_scan];
-                if (w0.0 & TAG_MASK) != TAG_HEADER {
-                    let h = to_space[young_scan];
-                    to_space[young_scan] = relocate_one(
-                        h,
-                        &mut self.young[..self.young_top],
+            // Phase 1: Relocate root set in place (with iterative cons-spine evacuation).
+            {
+                let old = &mut self.old;
+                let old_top = &mut self.old_top;
+                let mut relocate_root = |root: &mut RawWord| {
+                    *root = relocate_one(
+                        *root,
+                        from_young,
                         mature_limit,
                         &mut to_space,
                         &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
+                        &mut young_scan,
+                        old,
+                        old_top,
+                        &mut old_scan,
                         overflow,
                         &mut ov_forward,
                         &mut stats,
                     );
-                    let t = to_space[young_scan + 1];
-                    to_space[young_scan + 1] = relocate_one(
-                        t,
-                        &mut self.young[..self.young_top],
-                        mature_limit,
-                        &mut to_space,
-                        &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    young_scan += 2;
-                } else {
-                    let layout = decode_header_layout(w0.0)
-                        .expect("valid heap header at object boundary in to_space");
-                    if layout.marks_refc_bin {
-                        let byte_len = RawWord::header_payload(w0.0);
-                        let bin_id = to_space[young_scan + 1].0 as u32;
-                        let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
-                    } else if track_cold
-                        && let Some((slot, generation)) = cold_handle_key(&to_space[young_scan..])
-                    {
-                        self.cold.mark_young(slot, generation);
-                    }
-                    for off in layout.traced_start..layout.traced_end {
-                        let child = to_space[young_scan + off];
-                        to_space[young_scan + off] = relocate_one(
-                            child,
-                            &mut self.young[..self.young_top],
-                            mature_limit,
-                            &mut to_space,
-                            &mut to_top,
-                            &mut self.old,
-                            &mut self.old_top,
-                            overflow,
-                            &mut ov_forward,
-                            &mut stats,
-                        );
-                    }
-                    young_scan += layout.total_words;
-                }
+                };
+                visit_roots(&mut relocate_root);
             }
 
-            while old_scan < self.old_top {
-                let w0 = self.old[old_scan];
-                if (w0.0 & TAG_MASK) != TAG_HEADER {
-                    let h = self.old[old_scan];
-                    self.old[old_scan] = relocate_one(
-                        h,
-                        &mut self.young[..self.young_top],
-                        mature_limit,
-                        &mut to_space,
-                        &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    let t = self.old[old_scan + 1];
-                    self.old[old_scan + 1] = relocate_one(
-                        t,
-                        &mut self.young[..self.young_top],
-                        mature_limit,
-                        &mut to_space,
-                        &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    old_scan += 2;
-                } else {
-                    let layout = decode_header_layout(w0.0)
-                        .expect("valid heap header at object boundary in old_space");
-                    if layout.marks_refc_bin {
-                        let byte_len = RawWord::header_payload(w0.0);
-                        let bin_id = self.old[old_scan + 1].0 as u32;
-                        if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
-                            self.bin_vheap_old =
-                                self.bin_vheap_old.saturating_add(vheap_charge(charge));
-                        }
-                    } else if track_cold
-                        && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
-                    {
-                        self.cold.mark_promoted_old(slot, generation);
-                    }
-                    for off in layout.traced_start..layout.traced_end {
-                        let child = self.old[old_scan + off];
-                        self.old[old_scan + off] = relocate_one(
-                            child,
-                            &mut self.young[..self.young_top],
+            // Phases 2 & 3: Single-pass Cheney transitive scan over `to_space` and newly tenured `Old`.
+            // Every evacuated `TAG_CONS` cell already has its `tail` (`cell[1]`) relocated by
+            // `evacuate_cons_spine`, so scanning a cons cell only inspects `cell[0]` (`head`).
+            while young_scan < to_top || old_scan < self.old_top {
+                while young_scan < to_top {
+                    let w0 = to_space[young_scan];
+                    if (w0.0 & 0b110) == 0 {
+                        young_scan += 2;
+                    } else if (w0.0 & TAG_MASK) != TAG_HEADER {
+                        let head_idx = young_scan;
+                        young_scan += 2;
+                        let relocated_h = relocate_one(
+                            w0,
+                            from_young,
                             mature_limit,
                             &mut to_space,
                             &mut to_top,
+                            &mut young_scan,
                             &mut self.old,
                             &mut self.old_top,
+                            &mut old_scan,
                             overflow,
                             &mut ov_forward,
                             &mut stats,
                         );
+                        to_space[head_idx] = relocated_h;
+                    } else {
+                        let layout = decode_header_layout(w0.0)
+                            .expect("valid heap header at object boundary in to_space");
+                        if layout.marks_refc_bin {
+                            let byte_len = RawWord::header_payload(w0.0);
+                            let bin_id = to_space[young_scan + 1].0 as u32;
+                            let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                            surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                        } else if track_cold
+                            && let Some((slot, generation)) =
+                                cold_handle_key(&to_space[young_scan..])
+                        {
+                            self.cold.mark_young(slot, generation);
+                        }
+                        for off in layout.traced_start..layout.traced_end {
+                            let child = to_space[young_scan + off];
+                            to_space[young_scan + off] = relocate_one(
+                                child,
+                                from_young,
+                                mature_limit,
+                                &mut to_space,
+                                &mut to_top,
+                                &mut young_scan,
+                                &mut self.old,
+                                &mut self.old_top,
+                                &mut old_scan,
+                                overflow,
+                                &mut ov_forward,
+                                &mut stats,
+                            );
+                        }
+                        young_scan += layout.total_words;
                     }
-                    old_scan += layout.total_words;
+                }
+
+                while old_scan < self.old_top {
+                    let w0 = self.old[old_scan];
+                    if (w0.0 & 0b110) == 0 {
+                        old_scan += 2;
+                    } else if (w0.0 & TAG_MASK) != TAG_HEADER {
+                        let head_idx = old_scan;
+                        old_scan += 2;
+                        let relocated_h = relocate_one(
+                            w0,
+                            from_young,
+                            mature_limit,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut young_scan,
+                            &mut self.old,
+                            &mut self.old_top,
+                            &mut old_scan,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                        self.old[head_idx] = relocated_h;
+                    } else {
+                        let layout = decode_header_layout(w0.0)
+                            .expect("valid heap header at object boundary in old_space");
+                        if layout.marks_refc_bin {
+                            let byte_len = RawWord::header_payload(w0.0);
+                            let bin_id = self.old[old_scan + 1].0 as u32;
+                            if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
+                                self.bin_vheap_old =
+                                    self.bin_vheap_old.saturating_add(vheap_charge(charge));
+                            }
+                        } else if track_cold
+                            && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
+                        {
+                            self.cold.mark_promoted_old(slot, generation);
+                        }
+                        for off in layout.traced_start..layout.traced_end {
+                            let child = self.old[old_scan + off];
+                            self.old[old_scan + off] = relocate_one(
+                                child,
+                                from_young,
+                                mature_limit,
+                                &mut to_space,
+                                &mut to_top,
+                                &mut young_scan,
+                                &mut self.old,
+                                &mut self.old_top,
+                                &mut old_scan,
+                                overflow,
+                                &mut ov_forward,
+                                &mut stats,
+                            );
+                        }
+                        old_scan += layout.total_words;
+                    }
                 }
             }
         }
@@ -1862,6 +1858,7 @@ impl RegionOwner {
             v
         };
         let mut to_top: usize = 0;
+        let mut scan: usize = 0;
 
         let mut ov_forward: ProcWordVec = match overflow {
             Some(ov) => alloc_zeroed_proc_vec(ov.words.len()),
@@ -1871,80 +1868,77 @@ impl RegionOwner {
         let mut stats = MinorGcStats::default();
         let mut surviving_vheap_young: usize = 0;
 
-        // Phase 1: Relocate root set in place.
         {
             let from_young = &mut self.young[..self.young_top];
             let from_old = &mut self.old[..self.old_top];
-            let mut relocate_root = |root: &mut RawWord| {
-                *root = relocate_full_one(
-                    *root,
-                    from_young,
-                    from_old,
-                    &mut to_space,
-                    &mut to_top,
-                    overflow,
-                    &mut ov_forward,
-                    &mut stats,
-                );
-            };
-            visit_roots(&mut relocate_root);
-        }
 
-        // Phase 2: Single-pass Cheney transitive scan.
-        let mut scan: usize = 0;
-        while scan < to_top {
-            let w0 = to_space[scan];
-            if (w0.0 & TAG_MASK) != TAG_HEADER {
-                let h = to_space[scan];
-                to_space[scan] = relocate_full_one(
-                    h,
-                    &mut self.young[..self.young_top],
-                    &mut self.old[..self.old_top],
-                    &mut to_space,
-                    &mut to_top,
-                    overflow,
-                    &mut ov_forward,
-                    &mut stats,
-                );
-                let t = to_space[scan + 1];
-                to_space[scan + 1] = relocate_full_one(
-                    t,
-                    &mut self.young[..self.young_top],
-                    &mut self.old[..self.old_top],
-                    &mut to_space,
-                    &mut to_top,
-                    overflow,
-                    &mut ov_forward,
-                    &mut stats,
-                );
-                scan += 2;
-            } else {
-                let layout = decode_header_layout(w0.0)
-                    .expect("valid heap header at object boundary in full GC to_space");
-                if layout.marks_refc_bin {
-                    let byte_len = RawWord::header_payload(w0.0);
-                    let bin_id = to_space[scan + 1].0 as u32;
-                    let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                    surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
-                } else if track_cold
-                    && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
-                {
-                    self.cold.mark_young(slot, generation);
-                }
-                for off in layout.traced_start..layout.traced_end {
-                    let child = to_space[scan + off];
-                    to_space[scan + off] = relocate_full_one(
-                        child,
-                        &mut self.young[..self.young_top],
-                        &mut self.old[..self.old_top],
+            // Phase 1: Relocate root set in place (with iterative cons-spine evacuation).
+            {
+                let mut relocate_root = |root: &mut RawWord| {
+                    *root = relocate_full_one(
+                        *root,
+                        from_young,
+                        from_old,
                         &mut to_space,
                         &mut to_top,
+                        &mut scan,
                         overflow,
                         &mut ov_forward,
                         &mut stats,
                     );
+                };
+                visit_roots(&mut relocate_root);
+            }
+
+            // Phase 2: Single-pass Cheney transitive scan.
+            while scan < to_top {
+                let w0 = to_space[scan];
+                if (w0.0 & 0b110) == 0 {
+                    scan += 2;
+                } else if (w0.0 & TAG_MASK) != TAG_HEADER {
+                    let head_idx = scan;
+                    scan += 2;
+                    let relocated_h = relocate_full_one(
+                        w0,
+                        from_young,
+                        from_old,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut scan,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    to_space[head_idx] = relocated_h;
+                } else {
+                    let layout = decode_header_layout(w0.0)
+                        .expect("valid heap header at object boundary in full GC to_space");
+                    if layout.marks_refc_bin {
+                        let byte_len = RawWord::header_payload(w0.0);
+                        let bin_id = to_space[scan + 1].0 as u32;
+                        let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                    } else if track_cold
+                        && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
+                    {
+                        self.cold.mark_young(slot, generation);
+                    }
+                    for off in layout.traced_start..layout.traced_end {
+                        let child = to_space[scan + off];
+                        to_space[scan + off] = relocate_full_one(
+                            child,
+                            from_young,
+                            from_old,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut scan,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                    }
+                    scan += layout.total_words;
                 }
-                scan += layout.total_words;
             }
         }
 
@@ -1996,8 +1990,329 @@ impl RegionOwner {
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn relocate_one(
+    word: RawWord,
+    from_young: &mut [RawWord],
+    mature_limit: usize,
+    to_space: &mut ProcWordVec,
+    to_top: &mut usize,
+    young_scan: &mut usize,
+    old_space: &mut ProcWordVec,
+    old_top: &mut usize,
+    old_scan: &mut usize,
+    overflow: Option<&OverflowScratch>,
+    ov_forward: &mut [RawWord],
+    stats: &mut MinorGcStats,
+) -> RawWord {
+    if (word.0 & 0b110) == 0 {
+        return word;
+    }
+    if (word.0 & 0x1F) == TAG_CONS {
+        return evacuate_cons_spine(
+            word,
+            from_young,
+            mature_limit,
+            to_space,
+            to_top,
+            young_scan,
+            old_space,
+            old_top,
+            old_scan,
+            overflow,
+            ov_forward,
+            stats,
+        );
+    }
+    relocate_non_young_cons(
+        word,
+        from_young,
+        mature_limit,
+        to_space,
+        to_top,
+        young_scan,
+        old_space,
+        old_top,
+        old_scan,
+        overflow,
+        ov_forward,
+        stats,
+    )
+}
+
+/// Evacuates a `TAG_CONS` spine iteratively (`0` Rust call-stack recursion), following
+/// unforwarded `SPACE_YOUNG` (and `OverflowScratch`) `TAG_CONS` tails linearly while
+/// preserving exact `mature_limit` promotion and `TAG_FORWARD` DAG sharing.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn evacuate_cons_spine(
+    start_word: RawWord,
+    from_young: &mut [RawWord],
+    mature_limit: usize,
+    to_space: &mut ProcWordVec,
+    to_top: &mut usize,
+    young_scan: &mut usize,
+    old_space: &mut ProcWordVec,
+    old_top: &mut usize,
+    old_scan: &mut usize,
+    overflow: Option<&OverflowScratch>,
+    ov_forward: &mut [RawWord],
+    stats: &mut MinorGcStats,
+) -> RawWord {
+    let (mut head, mut tail, mut dst_space, mut dst_idx) = if (start_word.0 & 0x1F) == TAG_CONS {
+        let cur_from = (start_word.0 >> 5) as usize;
+        let Some(pair) = from_young
+            .get_mut(cur_from..)
+            .and_then(|s| s.first_chunk_mut::<2>())
+        else {
+            return start_word;
+        };
+        let w0 = pair[0];
+        if (w0.0 & TAG_MASK) == TAG_FORWARD {
+            return RawWord((w0.0 & !TAG_MASK) | TAG_CONS);
+        }
+        let t0 = pair[1];
+        if cur_from >= mature_limit {
+            let idx = *to_top;
+            ensure_proc_vec_space(to_space, idx, 2);
+            *to_top = idx + 2;
+            pair[0] = RawWord::forward(SPACE_YOUNG, idx);
+            stats.copied_young_words += 2;
+            (w0, t0, SPACE_YOUNG, idx)
+        } else {
+            let idx = *old_top;
+            ensure_proc_vec_space(old_space, idx, 2);
+            *old_top = idx + 2;
+            pair[0] = RawWord::forward(SPACE_OLD, idx);
+            stats.promoted_old_words += 2;
+            (w0, t0, SPACE_OLD, idx)
+        }
+    } else if let Some((_, ov_idx)) = start_word.as_overflow_ref() {
+        cold_path();
+        if let Some(&cached) = ov_forward.get(ov_idx)
+            && cached.0 != 0
+        {
+            return cached;
+        }
+        let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
+        let Some(&[w0, t0]) = ov.words.get(ov_idx..).and_then(|s| s.first_chunk::<2>()) else {
+            return start_word;
+        };
+        let idx = *to_top;
+        ensure_proc_vec_space(to_space, idx, 2);
+        *to_top = idx + 2;
+        let materialized = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+        if let Some(fwd_slot) = ov_forward.get_mut(ov_idx) {
+            *fwd_slot = materialized;
+        }
+        stats.materialized_overflow_words += 2;
+        (w0, t0, SPACE_YOUNG, idx)
+    } else {
+        return start_word;
+    };
+
+    let first_out = RawWord::direct(TAG_CONS, dst_space, dst_idx);
+
+    loop {
+        if (tail.0 & 0x1F) == TAG_CONS {
+            let next_from = (tail.0 >> 5) as usize;
+            let Some(pair) = from_young
+                .get_mut(next_from..)
+                .and_then(|s| s.first_chunk_mut::<2>())
+            else {
+                write_cons_cell(
+                    dst_space, dst_idx, head, tail, to_space, young_scan, old_space, old_scan,
+                );
+                return first_out;
+            };
+            let next_w0 = pair[0];
+            if (next_w0.0 & TAG_MASK) == TAG_FORWARD {
+                let fwd_tail = RawWord((next_w0.0 & !TAG_MASK) | TAG_CONS);
+                write_cons_cell(
+                    dst_space, dst_idx, head, fwd_tail, to_space, young_scan, old_space, old_scan,
+                );
+                return first_out;
+            }
+            let next_tail = pair[1];
+            let (next_space, next_idx) = if next_from >= mature_limit {
+                let idx = *to_top;
+                ensure_proc_vec_space(to_space, idx, 2);
+                *to_top = idx + 2;
+                pair[0] = RawWord::forward(SPACE_YOUNG, idx);
+                stats.copied_young_words += 2;
+                (SPACE_YOUNG, idx)
+            } else {
+                let idx = *old_top;
+                ensure_proc_vec_space(old_space, idx, 2);
+                *old_top = idx + 2;
+                pair[0] = RawWord::forward(SPACE_OLD, idx);
+                stats.promoted_old_words += 2;
+                (SPACE_OLD, idx)
+            };
+            let next_ptr = RawWord::direct(TAG_CONS, next_space, next_idx);
+            write_cons_cell(
+                dst_space, dst_idx, head, next_ptr, to_space, young_scan, old_space, old_scan,
+            );
+            head = next_w0;
+            tail = next_tail;
+            dst_space = next_space;
+            dst_idx = next_idx;
+            continue;
+        }
+
+        if (tail.0 & 0b110) == 0 {
+            write_cons_cell(
+                dst_space, dst_idx, head, tail, to_space, young_scan, old_space, old_scan,
+            );
+            return first_out;
+        }
+
+        if let Some((orig_tag, ov_idx)) = tail.as_overflow_ref() {
+            cold_path();
+            if orig_tag == TAG_CONS {
+                if let Some(&cached) = ov_forward.get(ov_idx)
+                    && cached.0 != 0
+                {
+                    write_cons_cell(
+                        dst_space, dst_idx, head, cached, to_space, young_scan, old_space, old_scan,
+                    );
+                    return first_out;
+                }
+                let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
+                let Some(&[next_w0, next_tail]) =
+                    ov.words.get(ov_idx..).and_then(|s| s.first_chunk::<2>())
+                else {
+                    write_cons_cell(
+                        dst_space, dst_idx, head, tail, to_space, young_scan, old_space, old_scan,
+                    );
+                    return first_out;
+                };
+                let next_idx = *to_top;
+                ensure_proc_vec_space(to_space, next_idx, 2);
+                *to_top = next_idx + 2;
+                let next_ptr = RawWord::direct(TAG_CONS, SPACE_YOUNG, next_idx);
+                if let Some(fwd_slot) = ov_forward.get_mut(ov_idx) {
+                    *fwd_slot = next_ptr;
+                }
+                stats.materialized_overflow_words += 2;
+                write_cons_cell(
+                    dst_space, dst_idx, head, next_ptr, to_space, young_scan, old_space, old_scan,
+                );
+                head = next_w0;
+                tail = next_tail;
+                dst_space = SPACE_YOUNG;
+                dst_idx = next_idx;
+                continue;
+            }
+        }
+
+        let term_tail = relocate_non_cons_minor(
+            tail,
+            from_young,
+            mature_limit,
+            to_space,
+            to_top,
+            old_space,
+            old_top,
+            overflow,
+            ov_forward,
+            stats,
+        );
+        write_cons_cell(
+            dst_space, dst_idx, head, term_tail, to_space, young_scan, old_space, old_scan,
+        );
+        return first_out;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_cons_cell(
+    dst_space: usize,
+    dst_idx: usize,
+    head: RawWord,
+    relocated_tail: RawWord,
+    to_space: &mut [RawWord],
+    young_scan: &mut usize,
+    old_space: &mut [RawWord],
+    old_scan: &mut usize,
+) {
+    if dst_space == SPACE_YOUNG {
+        if let Some(dst_pair) = to_space
+            .get_mut(dst_idx..)
+            .and_then(|s| s.first_chunk_mut::<2>())
+        {
+            *dst_pair = [head, relocated_tail];
+        }
+        if *young_scan == dst_idx && (head.0 & 0b110) == 0 {
+            *young_scan = dst_idx + 2;
+        }
+    } else {
+        if let Some(dst_pair) = old_space
+            .get_mut(dst_idx..)
+            .and_then(|s| s.first_chunk_mut::<2>())
+        {
+            *dst_pair = [head, relocated_tail];
+        }
+        if *old_scan == dst_idx && (head.0 & 0b110) == 0 {
+            *old_scan = dst_idx + 2;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn relocate_non_young_cons(
+    word: RawWord,
+    from_young: &mut [RawWord],
+    mature_limit: usize,
+    to_space: &mut ProcWordVec,
+    to_top: &mut usize,
+    young_scan: &mut usize,
+    old_space: &mut ProcWordVec,
+    old_top: &mut usize,
+    old_scan: &mut usize,
+    overflow: Option<&OverflowScratch>,
+    ov_forward: &mut [RawWord],
+    stats: &mut MinorGcStats,
+) -> RawWord {
+    if let Some((orig_ptr_tag, _)) = word.as_overflow_ref() {
+        cold_path();
+        if orig_ptr_tag == TAG_CONS {
+            return evacuate_cons_spine(
+                word,
+                from_young,
+                mature_limit,
+                to_space,
+                to_top,
+                young_scan,
+                old_space,
+                old_top,
+                old_scan,
+                overflow,
+                ov_forward,
+                stats,
+            );
+        }
+    }
+    relocate_non_cons_minor(
+        word,
+        from_young,
+        mature_limit,
+        to_space,
+        to_top,
+        old_space,
+        old_top,
+        overflow,
+        ov_forward,
+        stats,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn relocate_non_cons_minor(
     word: RawWord,
     from_young: &mut [RawWord],
     mature_limit: usize,
@@ -2010,23 +2325,20 @@ fn relocate_one(
     stats: &mut MinorGcStats,
 ) -> RawWord {
     if word.is_direct_ptr() {
-        let ptr_tag = word.tag();
         if word.ptr_space() != SPACE_YOUNG {
             return word;
         }
+        let ptr_tag = word.tag();
         let from_idx = word.ptr_index();
-        let w0 = from_young[from_idx];
-        // 1-word `TAG_FORWARD = 0b110` check (`(w0 & 7) == 6`).
-        if let Some((dst_space, dst_idx)) = w0.as_forward() {
-            return RawWord::direct(ptr_tag, dst_space, dst_idx);
-        }
-        let obj_len = if ptr_tag == TAG_CONS {
-            2
-        } else {
-            decode_header_layout(w0.0)
-                .expect("valid header in from_young")
-                .total_words
+        let Some(&w0) = from_young.get(from_idx) else {
+            return word;
         };
+        if (w0.0 & TAG_MASK) == TAG_FORWARD {
+            return RawWord((w0.0 & !TAG_MASK) | ptr_tag);
+        }
+        let obj_len = decode_header_layout(w0.0)
+            .expect("valid header in from_young")
+            .total_words;
         if from_idx < mature_limit {
             ensure_proc_vec_space(old_space, *old_top, obj_len);
             let dst_idx = *old_top;
@@ -2053,13 +2365,9 @@ fn relocate_one(
         }
         let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
         let w0 = ov.words[ov_idx];
-        let obj_len = if orig_ptr_tag == TAG_CONS {
-            2
-        } else {
-            decode_header_layout(w0.0)
-                .expect("valid header in OverflowScratch")
-                .total_words
-        };
+        let obj_len = decode_header_layout(w0.0)
+            .expect("valid header in OverflowScratch")
+            .total_words;
         ensure_proc_vec_space(to_space, *to_top, obj_len);
         let dst_idx = *to_top;
         to_space[dst_idx..dst_idx + obj_len].copy_from_slice(&ov.words[ov_idx..ov_idx + obj_len]);
@@ -2073,8 +2381,205 @@ fn relocate_one(
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn relocate_full_one(
+    word: RawWord,
+    from_young: &mut [RawWord],
+    from_old: &mut [RawWord],
+    to_space: &mut ProcWordVec,
+    to_top: &mut usize,
+    scan: &mut usize,
+    overflow: Option<&OverflowScratch>,
+    ov_forward: &mut [RawWord],
+    stats: &mut MinorGcStats,
+) -> RawWord {
+    if (word.0 & 0b110) == 0 {
+        return word;
+    }
+    if (word.0 & 0x17) == TAG_CONS {
+        return evacuate_full_cons_spine(
+            word, from_young, from_old, to_space, to_top, scan, overflow, ov_forward, stats,
+        );
+    }
+    if let Some((orig_ptr_tag, _)) = word.as_overflow_ref() {
+        cold_path();
+        if orig_ptr_tag == TAG_CONS {
+            return evacuate_full_cons_spine(
+                word, from_young, from_old, to_space, to_top, scan, overflow, ov_forward, stats,
+            );
+        }
+    }
+    relocate_full_non_cons(
+        word, from_young, from_old, to_space, to_top, overflow, ov_forward, stats,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn evacuate_full_cons_spine(
+    start_word: RawWord,
+    from_young: &mut [RawWord],
+    from_old: &mut [RawWord],
+    to_space: &mut ProcWordVec,
+    to_top: &mut usize,
+    scan: &mut usize,
+    overflow: Option<&OverflowScratch>,
+    ov_forward: &mut [RawWord],
+    stats: &mut MinorGcStats,
+) -> RawWord {
+    let (mut head, mut tail, mut dst_idx) = if (start_word.0 & 0x17) == TAG_CONS {
+        let src_slice: &mut [RawWord] = if start_word.ptr_space() == SPACE_YOUNG {
+            from_young
+        } else {
+            from_old
+        };
+        let cur_from = (start_word.0 >> 5) as usize;
+        let Some(pair) = src_slice
+            .get_mut(cur_from..)
+            .and_then(|s| s.first_chunk_mut::<2>())
+        else {
+            return start_word;
+        };
+        let w0 = pair[0];
+        if (w0.0 & TAG_MASK) == TAG_FORWARD {
+            return RawWord((w0.0 & !TAG_MASK) | TAG_CONS);
+        }
+        let t0 = pair[1];
+        let idx = *to_top;
+        ensure_proc_vec_space(to_space, idx, 2);
+        *to_top = idx + 2;
+        pair[0] = RawWord::forward(SPACE_YOUNG, idx);
+        stats.copied_young_words += 2;
+        (w0, t0, idx)
+    } else if let Some((_, ov_idx)) = start_word.as_overflow_ref() {
+        cold_path();
+        if let Some(&cached) = ov_forward.get(ov_idx)
+            && cached.0 != 0
+        {
+            return cached;
+        }
+        let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
+        let Some(&[w0, t0]) = ov.words.get(ov_idx..).and_then(|s| s.first_chunk::<2>()) else {
+            return start_word;
+        };
+        let idx = *to_top;
+        ensure_proc_vec_space(to_space, idx, 2);
+        *to_top = idx + 2;
+        let materialized = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+        if let Some(fwd_slot) = ov_forward.get_mut(ov_idx) {
+            *fwd_slot = materialized;
+        }
+        stats.materialized_overflow_words += 2;
+        (w0, t0, idx)
+    } else {
+        return start_word;
+    };
+
+    let first_out = RawWord::direct(TAG_CONS, SPACE_YOUNG, dst_idx);
+
+    loop {
+        if (tail.0 & 0x17) == TAG_CONS {
+            let src_slice: &mut [RawWord] = if tail.ptr_space() == SPACE_YOUNG {
+                from_young
+            } else {
+                from_old
+            };
+            let next_from = (tail.0 >> 5) as usize;
+            let Some(pair) = src_slice
+                .get_mut(next_from..)
+                .and_then(|s| s.first_chunk_mut::<2>())
+            else {
+                write_full_cons_cell(dst_idx, head, tail, to_space, scan);
+                return first_out;
+            };
+            let next_w0 = pair[0];
+            if (next_w0.0 & TAG_MASK) == TAG_FORWARD {
+                let fwd_tail = RawWord((next_w0.0 & !TAG_MASK) | TAG_CONS);
+                write_full_cons_cell(dst_idx, head, fwd_tail, to_space, scan);
+                return first_out;
+            }
+            let next_tail = pair[1];
+            let next_idx = *to_top;
+            ensure_proc_vec_space(to_space, next_idx, 2);
+            *to_top = next_idx + 2;
+            pair[0] = RawWord::forward(SPACE_YOUNG, next_idx);
+            stats.copied_young_words += 2;
+            let next_ptr = RawWord::direct(TAG_CONS, SPACE_YOUNG, next_idx);
+            write_full_cons_cell(dst_idx, head, next_ptr, to_space, scan);
+            head = next_w0;
+            tail = next_tail;
+            dst_idx = next_idx;
+            continue;
+        }
+
+        if (tail.0 & 0b110) == 0 {
+            write_full_cons_cell(dst_idx, head, tail, to_space, scan);
+            return first_out;
+        }
+
+        if let Some((orig_tag, ov_idx)) = tail.as_overflow_ref() {
+            cold_path();
+            if orig_tag == TAG_CONS {
+                if let Some(&cached) = ov_forward.get(ov_idx)
+                    && cached.0 != 0
+                {
+                    write_full_cons_cell(dst_idx, head, cached, to_space, scan);
+                    return first_out;
+                }
+                let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
+                let Some(&[next_w0, next_tail]) =
+                    ov.words.get(ov_idx..).and_then(|s| s.first_chunk::<2>())
+                else {
+                    write_full_cons_cell(dst_idx, head, tail, to_space, scan);
+                    return first_out;
+                };
+                let next_idx = *to_top;
+                ensure_proc_vec_space(to_space, next_idx, 2);
+                *to_top = next_idx + 2;
+                let next_ptr = RawWord::direct(TAG_CONS, SPACE_YOUNG, next_idx);
+                if let Some(fwd_slot) = ov_forward.get_mut(ov_idx) {
+                    *fwd_slot = next_ptr;
+                }
+                stats.materialized_overflow_words += 2;
+                write_full_cons_cell(dst_idx, head, next_ptr, to_space, scan);
+                head = next_w0;
+                tail = next_tail;
+                dst_idx = next_idx;
+                continue;
+            }
+        }
+
+        let term_tail = relocate_full_non_cons(
+            tail, from_young, from_old, to_space, to_top, overflow, ov_forward, stats,
+        );
+        write_full_cons_cell(dst_idx, head, term_tail, to_space, scan);
+        return first_out;
+    }
+}
+
+#[inline(always)]
+fn write_full_cons_cell(
+    dst_idx: usize,
+    head: RawWord,
+    relocated_tail: RawWord,
+    to_space: &mut [RawWord],
+    scan: &mut usize,
+) {
+    if let Some(dst_pair) = to_space
+        .get_mut(dst_idx..)
+        .and_then(|s| s.first_chunk_mut::<2>())
+    {
+        *dst_pair = [head, relocated_tail];
+    }
+    if *scan == dst_idx && (head.0 & 0b110) == 0 {
+        *scan = dst_idx + 2;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn relocate_full_non_cons(
     word: RawWord,
     from_young: &mut [RawWord],
     from_old: &mut [RawWord],
@@ -2092,17 +2597,15 @@ fn relocate_full_one(
             _ => return word,
         };
         let from_idx = word.ptr_index();
-        let w0 = src_slice[from_idx];
-        if let Some((dst_space, dst_idx)) = w0.as_forward() {
-            return RawWord::direct(ptr_tag, dst_space, dst_idx);
-        }
-        let obj_len = if ptr_tag == TAG_CONS {
-            2
-        } else {
-            decode_header_layout(w0.0)
-                .expect("valid header in full GC source")
-                .total_words
+        let Some(&w0) = src_slice.get(from_idx) else {
+            return word;
         };
+        if (w0.0 & TAG_MASK) == TAG_FORWARD {
+            return RawWord((w0.0 & !TAG_MASK) | ptr_tag);
+        }
+        let obj_len = decode_header_layout(w0.0)
+            .expect("valid header in full GC source")
+            .total_words;
         ensure_proc_vec_space(to_space, *to_top, obj_len);
         let dst_idx = *to_top;
         to_space[dst_idx..dst_idx + obj_len]
@@ -2118,13 +2621,9 @@ fn relocate_full_one(
         }
         let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
         let w0 = ov.words[ov_idx];
-        let obj_len = if orig_ptr_tag == TAG_CONS {
-            2
-        } else {
-            decode_header_layout(w0.0)
-                .expect("valid header in OverflowScratch")
-                .total_words
-        };
+        let obj_len = decode_header_layout(w0.0)
+            .expect("valid header in OverflowScratch")
+            .total_words;
         ensure_proc_vec_space(to_space, *to_top, obj_len);
         let dst_idx = *to_top;
         to_space[dst_idx..dst_idx + obj_len].copy_from_slice(&ov.words[ov_idx..ov_idx + obj_len]);
@@ -2500,5 +2999,131 @@ mod tests {
             }
         }
         assert!(owner.minor_gc_count >= 60);
+    }
+
+    #[test]
+    fn cons_spine_evacuation_100k_list_shared_suffixes_improper_and_promotion() {
+        // (a) 100,000-element proper cons list (`0` stack overflow across Minor and Full GC).
+        const N: usize = 100_000;
+        let mut big = RegionOwner::with_capacity(2 * N + 64, 0);
+        // Allocate dead interleaved garbage and build `[0, 1, ..., N - 1]`.
+        let mut list = RawWord::nil();
+        for i in (0..N).rev() {
+            list = big.try_alloc_cons(RawWord::small(i as i64), list).unwrap();
+        }
+        let _dead = big.try_alloc_cons(RawWord::small(-1), RawWord::nil());
+        let mut roots = [list];
+        let stats1 = big.collect_minor(&mut roots, None);
+        assert_eq!(stats1.copied_young_words, 2 * N);
+        assert_eq!(big.young_used(), 2 * N);
+
+        // Verify order iteratively (`0` recursion).
+        let mut cur = roots[0];
+        for i in 0..N {
+            assert_eq!(cur.tag(), TAG_CONS);
+            assert_eq!(cur.ptr_space(), SPACE_YOUNG);
+            let idx = cur.ptr_index();
+            assert_eq!(big.young[idx], RawWord::small(i as i64));
+            cur = big.young[idx + 1];
+        }
+        assert!(cur.is_nil());
+
+        // Second Minor GC promotes all 100,000 cells to `Old`, and Full GC compacts back to `Young`.
+        let stats2 = big.collect_minor(&mut roots, None);
+        assert_eq!(stats2.promoted_old_words, 2 * N);
+        assert_eq!(roots[0].ptr_space(), SPACE_OLD);
+        let stats_full = big.collect_full(&mut roots, None, false);
+        assert_eq!(stats_full.copied_young_words, 2 * N);
+        assert_eq!(roots[0].ptr_space(), SPACE_YOUNG);
+
+        // (b) Shared common suffixes (`L1 = [1, 2 | Shared]`, `L2 = [3, 4 | Shared]`)
+        //     + head sharing into a later cell of the same spine (`SelfSpine = [Shared | [5 | Shared]]`).
+        let mut dag = RegionOwner::with_capacity(128, 128);
+        let s2 = dag
+            .try_alloc_cons(RawWord::small(200), RawWord::nil())
+            .unwrap();
+        let shared = dag.try_alloc_cons(RawWord::small(100), s2).unwrap();
+        let l1_b = dag.try_alloc_cons(RawWord::small(2), shared).unwrap();
+        let l1 = dag.try_alloc_cons(RawWord::small(1), l1_b).unwrap();
+        let l2_b = dag.try_alloc_cons(RawWord::small(4), shared).unwrap();
+        let l2 = dag.try_alloc_cons(RawWord::small(3), l2_b).unwrap();
+        let self_inner = dag.try_alloc_cons(RawWord::small(5), shared).unwrap();
+        let self_spine = dag.try_alloc_cons(shared, self_inner).unwrap();
+
+        let mut dag_roots = [l1, l2, self_spine];
+        let dag_stats = dag.collect_minor(&mut dag_roots, None);
+        // Unique cells: `s2`, `shared`, `l1_b`, `l1`, `l2_b`, `l2`, `self_inner`, `self_spine` = 8 cells = 16 words!
+        assert_eq!(dag_stats.copied_young_words, 16);
+        dag.with_turn_read(dag_roots[0], |read, _| {
+            let (_, r1_1) = read.as_cons(read.brand(dag_roots[0])).unwrap();
+            let (_, r1_shared) = read.as_cons(r1_1).unwrap();
+            let (_, r2_1) = read.as_cons(read.brand(dag_roots[1])).unwrap();
+            let (_, r2_shared) = read.as_cons(r2_1).unwrap();
+            // Exact physical pointer identity preserved across shared suffix!
+            assert_eq!(r1_shared.raw(), r2_shared.raw());
+
+            let (ss_head, ss_tail) = read.as_cons(read.brand(dag_roots[2])).unwrap();
+            let (_, ss_shared) = read.as_cons(ss_tail).unwrap();
+            assert_eq!(ss_head.raw(), r1_shared.raw());
+            assert_eq!(ss_shared.raw(), r1_shared.raw());
+        })
+        .unwrap();
+
+        // (c) Improper lists (`[a | b]` immediate tail and `[a, b | {x, y}]` tuple tail)
+        // & (d) Mixed `Young` -> `Old` promotion watermarks across a single cons spine!
+        let mut mixed = RegionOwner::with_capacity(64, 64);
+        let mature_tail_tuple = mixed
+            .try_alloc_tuple2(RawWord::small(77), RawWord::small(88))
+            .unwrap();
+        let mature_improper = mixed
+            .try_alloc_cons(RawWord::small(20), mature_tail_tuple)
+            .unwrap();
+        let mature_imm_improper = mixed
+            .try_alloc_cons(RawWord::atom(ATOM_OK), RawWord::small(99))
+            .unwrap();
+        let mut m_roots = [mature_improper, mature_imm_improper];
+        // Minor GC #1 marks `mature_improper`, `mature_tail_tuple`, and `mature_imm_improper` mature.
+        mixed.collect_minor(&mut m_roots, None);
+        assert!(mixed.young_mature_limit > 0);
+
+        // Prepend fresh young cells (`>= young_mature_limit`) onto the mature tail!
+        let fresh_b = mixed
+            .try_alloc_cons(RawWord::small(11), m_roots[0])
+            .unwrap();
+        let fresh_a = mixed.try_alloc_cons(RawWord::small(10), fresh_b).unwrap();
+        let mut m_roots2 = [fresh_a, m_roots[1]];
+        // Minor GC #2 promotes the mature suffix (`2 + 3 + 2 = 7` words) to `Old` while keeping
+        // the 2 fresh prefix cells (`4` words) in `Young`, linked seamlessly across spaces!
+        let m_stats2 = mixed.collect_minor(&mut m_roots2, None);
+        assert_eq!(m_stats2.copied_young_words, 4);
+        assert_eq!(m_stats2.promoted_old_words, 7);
+        assert_eq!(m_roots2[0].ptr_space(), SPACE_YOUNG);
+        assert_eq!(m_roots2[1].ptr_space(), SPACE_OLD);
+
+        mixed
+            .with_turn_read(m_roots2[0], |read, root| {
+                let (e0, t0) = read.as_cons(root).unwrap();
+                assert_eq!(e0.as_small(), Some(10));
+                assert_eq!(t0.raw().ptr_space(), SPACE_YOUNG);
+                let (e1, t1) = read.as_cons(t0).unwrap();
+                assert_eq!(e1.as_small(), Some(11));
+                assert_eq!(t1.raw().ptr_space(), SPACE_OLD);
+                let (e2, tup) = read.as_cons(t1).unwrap();
+                assert_eq!(e2.as_small(), Some(20));
+                assert_eq!(tup.raw().ptr_space(), SPACE_OLD);
+                assert_eq!(
+                    read.tuple_element_1based(tup, 1).unwrap().as_small(),
+                    Some(77)
+                );
+                assert_eq!(
+                    read.tuple_element_1based(tup, 2).unwrap().as_small(),
+                    Some(88)
+                );
+
+                let (ih, it) = read.as_cons(read.brand(m_roots2[1])).unwrap();
+                assert_eq!(ih.as_atom(), Some(ATOM_OK));
+                assert_eq!(it.as_small(), Some(99));
+            })
+            .unwrap();
     }
 }

@@ -59,9 +59,11 @@ Format (`etf_wire`) wire encoding and decoding.
   `TurnRead<'a, 'turn>` branded read views. Single-pass zero-alloc root-visitor
   collection (`collect_minor_visit`, `collect_full_visit`,
   `collect_hibernate_visit`, plus slice wrappers) evacuates live data in place
-  without temporary root vectors, promotes survivors across generations,
-  collects off-heap binaries by real `bytes.len()`, and avoids `shrink_to_fit`
-  thrash unless hibernating.
+  without temporary root vectors, evacuates contiguous `TAG_CONS` spines
+  iteratively (`0` call-stack recursion while preserving `TAG_FORWARD` DAG
+  sharing and `young_mature_limit` tenuring), promotes survivors across
+  generations, collects off-heap binaries by real `bytes.len()`, and avoids
+  `shrink_to_fit` thrash unless hibernating.
 - **FlatMaps and 32-way `popcnt` HAMTs (`flatmap`, `hamt`).** `FlatMap`
   (`<= 32` entries) stores `[header, keys_tuple, V1..Vn]` with shared key
   tuples across updates, single-sort stack-buffered construction (`[RawWord; 32]`
@@ -93,10 +95,11 @@ Format (`etf_wire`) wire encoding and decoding.
 - **Inline `BigInt`, comparison, and physical sizing (`bigint`, `compare`, `term_cmp`, `term_size`).**
   Normalized inline `HDR_BIG_INT` base-`2^64` arithmetic with canonical `i61`
   `Small` demotion, dedicated in-place 1-limb scalar multiplication directly
-  into `heap.young` (`mul_bigint_by_u64_in_place`), slice schoolbook
-  multiplication (`< 40` limbs), balanced Karatsuba multiplication (`>= 40`
-  limbs), Erlang truncated `div`/`rem`, two's-complement bitwise ops, and exact
-  `f64` conversion. `compare` and `term_cmp` implement iterative,
+  into `heap.young` (`mul_bigint_by_u64_in_place`), in-place `heap.young`
+  schoolbook multiplication (`< 32` limbs), slice-partitioned thread-local
+  Karatsuba multiplication (`>= 32` limbs, zero recursive heap allocations,
+  bounded idle retention), Erlang truncated `div`/`rem`, two's-complement
+  bitwise ops, and exact `f64` conversion. `compare` and `term_cmp` implement iterative,
   stack-bounded BEAM exact (`=:=`), arithmetic (`==`), and total term ordering
   (`Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < List < Bitstring`,
   including cross-node `(serial, number, node, creation)` PID ordering across

@@ -5,6 +5,7 @@
 
 use core::cmp::Ordering;
 use core::hint::cold_path;
+use std::cell::RefCell;
 
 use dreamvm_core_word::{
     BrandWord, ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, SMALL_MIN,
@@ -621,8 +622,34 @@ pub fn bigint_mul(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawW
 }
 
 /// Threshold (in `u64` limbs of the shorter operand) above which `bigint_mul` switches from
-/// slice schoolbook multiplication to balanced Karatsuba multiplication (`P10`).
-const KARATSUBA_THRESHOLD: usize = 40;
+/// slice schoolbook multiplication to zero-churn thread-local Karatsuba multiplication (`N2`).
+const KARATSUBA_THRESHOLD: usize = 32;
+
+/// Upper bound (`262,144` `u64`s = `2 MiB`) on idle capacity kept in the thread-local
+/// Karatsuba workspace so one oversized bignum never pins RAM indefinitely.
+const MAX_RETAINED_KARATSUBA_SCRATCH_WORDS: usize = 262_144;
+
+thread_local! {
+    static KARATSUBA_WORKSPACE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_karatsuba_workspace<R>(need: usize, f: impl FnOnce(&mut [u64]) -> R) -> R {
+    KARATSUBA_WORKSPACE.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            if buf.len() < need {
+                buf.resize(need, 0);
+            }
+            let out = f(&mut buf[..need]);
+            if buf.capacity() > MAX_RETAINED_KARATSUBA_SCRATCH_WORDS {
+                *buf = Vec::new();
+            }
+            out
+        } else {
+            let mut fallback = vec![0u64; need];
+            f(&mut fallback)
+        }
+    })
+}
 
 #[cold]
 #[inline(never)]
@@ -633,58 +660,82 @@ fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
             // `(±2^60) * (±2^60) = ±2^120`, strictly inside `i128`.
             return Ok(from_i128(heap, (va as i128) * (vb as i128)));
         }
-        let sa = read_int_in_heap(heap, a)?;
-        let sb = read_int_in_heap(heap, b)?;
-        if sa.is_zero() || sb.is_zero() {
-            return Ok(RawWord::small(0));
-        }
-        let neg = sa.is_negative() ^ sb.is_negative();
-        let alen = sa.len();
-        let blen = sb.len();
+        let (neg, alen, blen) = {
+            let sa = read_int_in_heap(heap, a)?;
+            let sb = read_int_in_heap(heap, b)?;
+            if sa.is_zero() || sb.is_zero() {
+                return Ok(RawWord::small(0));
+            }
+            (sa.is_negative() ^ sb.is_negative(), sa.len(), sb.len())
+        };
         if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
             return Err(HeapErr::SystemLimit);
         }
 
         // Dedicated 1-limb scalar fast path (`BigInt * Small` / `BigInt * 1-limb BigInt`):
-        // writes directly into `heap.young` with zero intermediate `Vec<u64>` allocations.
+        // writes directly into `heap.young` (or `heap.overflow`) with zero `Vec<u64>` allocations.
         if blen == 1 {
-            return mul_bigint_by_u64_in_place(heap, neg, a, alen, sb.limb(0));
+            let scalar = read_int_in_heap(heap, b)?.limb(0);
+            return mul_bigint_by_u64_in_place(heap, neg, a, alen, scalar);
         }
         if alen == 1 {
-            return mul_bigint_by_u64_in_place(heap, neg, b, blen, sa.limb(0));
+            let scalar = read_int_in_heap(heap, a)?.limb(0);
+            return mul_bigint_by_u64_in_place(heap, neg, b, blen, scalar);
         }
 
-        let prod = match (sa, sb) {
-            (IntSource::Big { limbs: la, .. }, IntSource::Big { limbs: lb, .. }) => {
-                let (long, short) = if la.len() >= lb.len() {
-                    (la, lb)
-                } else {
-                    (lb, la)
-                };
-                if short.len() < KARATSUBA_THRESHOLD {
-                    mul_schoolbook_raw(long, short)
-                } else {
-                    let av: Vec<u64> = long.iter().map(|w| w.0).collect();
-                    let bv: Vec<u64> = short.iter().map(|w| w.0).collect();
-                    mul_karatsuba(&av, &bv)
-                }
-            }
-            _ => {
-                let av = sa.to_vec();
-                let bv = sb.to_vec();
-                if av.len() >= bv.len() {
-                    mul_mag_u64(&av, &bv)
-                } else {
-                    mul_mag_u64(&bv, &av)
-                }
-            }
+        let (long_raw, long_len, short_raw, short_len) = if alen >= blen {
+            (a, alen, b, blen)
+        } else {
+            (b, blen, a, alen)
         };
-        Ok(from_sign_and_limbs(heap, neg, &prod))
+
+        // Direct in-place `heap.young` schoolbook fast path (`2..KARATSUBA_THRESHOLD` limbs):
+        // zero `Vec<u64>` allocations and zero thread-local borrows!
+        if short_len < KARATSUBA_THRESHOLD
+            && let Some(res) =
+                try_mul_schoolbook_in_young(heap, neg, long_raw, long_len, short_raw, short_len)
+        {
+            return Ok(res);
+        }
+
+        let scratch_len = mul_scratch_words(long_len, short_len);
+        let total_ws = long_len + short_len + (long_len + short_len) + scratch_len;
+        Ok(with_karatsuba_workspace(total_ws, |ws| {
+            let (a_buf, r1) = ws.split_at_mut(long_len);
+            let (b_buf, r2) = r1.split_at_mut(short_len);
+            let (prod_buf, scratch) = r2.split_at_mut(long_len + short_len);
+            {
+                let sl = read_int_in_heap(heap, long_raw).expect("validated long BigInt");
+                let ss = read_int_in_heap(heap, short_raw).expect("validated short BigInt");
+                copy_int_source_to_u64(sl, a_buf);
+                copy_int_source_to_u64(ss, b_buf);
+            }
+            mul_limbs_into(prod_buf, a_buf, b_buf, scratch);
+            from_sign_and_limbs(heap, neg, prod_buf)
+        }))
     })())
 }
 
+#[inline]
+fn copy_int_source_to_u64(src: IntSource<'_>, dst: &mut [u64]) {
+    match src {
+        IntSource::Big { limbs, .. } => {
+            for (slot, &w) in dst.iter_mut().zip(limbs.iter()) {
+                *slot = w.0;
+            }
+        }
+        IntSource::Limbs { limbs, .. } => dst.copy_from_slice(limbs),
+        IntSource::Small { mag, .. } => {
+            if let Some(first) = dst.first_mut() {
+                *first = mag;
+            }
+        }
+    }
+}
+
 /// Multiplies a `BigInt` (`a_raw`, `alen` limbs) by a non-zero `u64` scalar, writing limbs
-/// directly into `heap.young` when headroom permits (`0` `Vec<u64>` allocs).
+/// directly into `heap.young` when headroom permits (or directly into `OverflowScratch`
+/// when `young` is full, with `0` `Vec<u64>` allocs in both cases).
 fn mul_bigint_by_u64_in_place(
     heap: &mut HeapMut<'_>,
     neg: bool,
@@ -706,23 +757,25 @@ fn mul_bigint_by_u64_in_place(
             _ => &[],
         };
         let a_idx = a_raw.ptr_index();
-        if let Some(a_limbs) = src_space.get(a_idx + 1..a_idx + 1 + alen) {
+        if let Some(a_limbs) = src_space.get(a_idx + 1..a_idx + 1 + alen)
+            && let Some(dst) = young_free.get_mut(..max_words)
+        {
             let s128 = scalar as u128;
             let mut carry = 0u128;
-            for (dst_slot, &a_w) in young_free[1..1 + alen].iter_mut().zip(a_limbs.iter()) {
+            for (dst_slot, &a_w) in dst[1..1 + alen].iter_mut().zip(a_limbs.iter()) {
                 let prod = (a_w.0 as u128) * s128 + carry;
                 *dst_slot = RawWord(prod as u64);
                 carry = prod >> 64;
             }
             let out_len = if carry != 0 {
-                young_free[1 + alen] = RawWord(carry as u64);
+                dst[1 + alen] = RawWord(carry as u64);
                 alen + 1
             } else {
                 alen
             };
             // Edge case: `+(1 << 60) * -1 == SMALL_MIN` must normalize back to `Small`.
             if out_len == 1 {
-                let mag = young_free[1].0;
+                let mag = dst[1].0;
                 if !neg && mag <= SMALL_MAX as u64 {
                     return Ok(RawWord::small(mag as i64));
                 }
@@ -730,71 +783,145 @@ fn mul_bigint_by_u64_in_place(
                     return Ok(RawWord::small((mag as i64).wrapping_neg()));
                 }
             }
-            young_free[0] = RawWord::big_int_header(neg, out_len);
+            dst[0] = RawWord::big_int_header(neg, out_len);
             heap.young_top = top + 1 + out_len;
             return Ok(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top));
         }
     }
 
-    // Fallback when `young` lacks headroom or `a_raw` sits in `OverflowScratch`.
-    let prod = {
-        let sa = read_int_in_heap(heap, a_raw)?;
-        let mut out = Vec::with_capacity(alen + 1);
+    // Cold fallback when `young` lacks headroom or `a_raw` sits in `OverflowScratch`:
+    // use the thread-local workspace so even overflow spill allocates zero temporary `Vec<u64>`.
+    Ok(with_karatsuba_workspace(alen + 1, |out| {
+        let sa = read_int_in_heap(heap, a_raw).expect("validated BigInt source");
         let s128 = scalar as u128;
         let mut carry = 0u128;
-        for i in 0..alen {
+        for (i, slot) in out[..alen].iter_mut().enumerate() {
             let p = (sa.limb(i) as u128) * s128 + carry;
-            out.push(p as u64);
+            *slot = p as u64;
             carry = p >> 64;
         }
-        if carry != 0 {
-            out.push(carry as u64);
-        }
-        out
-    };
-    Ok(from_sign_and_limbs(heap, neg, &prod))
+        let out_len = if carry != 0 {
+            out[alen] = carry as u64;
+            alen + 1
+        } else {
+            alen
+        };
+        from_sign_and_limbs(heap, neg, &out[..out_len])
+    }))
 }
 
-/// Schoolbook multiplication over raw heap limb slices (`long.len() >= short.len()`).
-fn mul_schoolbook_raw(long: &[RawWord], short: &[RawWord]) -> Vec<u64> {
-    let alen = long.len();
-    let blen = short.len();
-    let mut prod = vec![0u64; alen + blen];
-    for (j, &bw) in short.iter().enumerate() {
+/// Writes `long * short` (`2 <= short_len < KARATSUBA_THRESHOLD`) directly into `heap.young`
+/// when `young` has headroom, avoiding any intermediate `Vec<u64>` copy.
+fn try_mul_schoolbook_in_young(
+    heap: &mut HeapMut<'_>,
+    neg: bool,
+    long_raw: RawWord,
+    alen: usize,
+    short_raw: RawWord,
+    blen: usize,
+) -> Option<RawWord> {
+    if !long_raw.is_direct_ptr() || !short_raw.is_direct_ptr() {
+        return None;
+    }
+    let top = heap.young_top;
+    let prod_max = alen + blen;
+    let end = top.checked_add(1 + prod_max)?;
+    if end > heap.young.len() {
+        return None;
+    }
+    let (young_init, young_free) = heap.young.split_at_mut(top);
+    let space_of = |w: RawWord| -> &[RawWord] {
+        match w.ptr_space() {
+            dreamvm_core_word::SPACE_YOUNG => young_init,
+            dreamvm_core_word::SPACE_OLD => &*heap.old,
+            dreamvm_core_word::SPACE_LITERAL => heap.lit,
+            _ => &[],
+        }
+    };
+    let l_idx = long_raw.ptr_index();
+    let s_idx = short_raw.ptr_index();
+    let long = space_of(long_raw).get(l_idx + 1..l_idx + 1 + alen)?;
+    let short = space_of(short_raw).get(s_idx + 1..s_idx + 1 + blen)?;
+    let dst_block = young_free.get_mut(..1 + prod_max)?;
+    let prod = &mut dst_block[1..1 + prod_max];
+
+    let b0 = short[0].0 as u128;
+    if b0 == 0 {
+        prod[..alen + 1].fill(RawWord(0));
+    } else {
+        let mut carry = 0u128;
+        for (slot, &aw) in prod[..alen].iter_mut().zip(long.iter()) {
+            let acc = (aw.0 as u128) * b0 + carry;
+            *slot = RawWord(acc as u64);
+            carry = acc >> 64;
+        }
+        prod[alen] = RawWord(carry as u64);
+    }
+    prod[alen + 1..prod_max].fill(RawWord(0));
+
+    for (j, &bw) in short.iter().enumerate().skip(1) {
         let bj = bw.0 as u128;
         if bj == 0 {
             continue;
         }
         let mut carry = 0u128;
-        let dst = &mut prod[j..j + alen];
-        for (slot, &aw) in dst.iter_mut().zip(long.iter()) {
-            let acc = (aw.0 as u128) * bj + (*slot as u128) + carry;
+        for (slot, &aw) in prod[j..j + alen].iter_mut().zip(long.iter()) {
+            let acc = (aw.0 as u128) * bj + (slot.0 as u128) + carry;
+            *slot = RawWord(acc as u64);
+            carry = acc >> 64;
+        }
+        prod[j + alen] = RawWord(carry as u64);
+    }
+
+    let mut out_len = prod_max;
+    while out_len > 0 && prod[out_len - 1].0 == 0 {
+        out_len -= 1;
+    }
+    if out_len == 0 {
+        return Some(RawWord::small(0));
+    }
+    dst_block[0] = RawWord::big_int_header(neg, out_len);
+    heap.young_top = top + 1 + out_len;
+    Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top))
+}
+
+fn mul_schoolbook_into(out: &mut [u64], long: &[u64], short: &[u64]) {
+    let alen = long.len();
+    let blen = short.len();
+    let b0 = short[0] as u128;
+    if b0 == 0 {
+        out[..alen + 1].fill(0);
+    } else {
+        let mut carry = 0u128;
+        for (slot, &au) in out[..alen].iter_mut().zip(long.iter()) {
+            let acc = (au as u128) * b0 + carry;
             *slot = acc as u64;
             carry = acc >> 64;
         }
-        prod[j + alen] = carry as u64;
+        out[alen] = carry as u64;
     }
-    prod
-}
+    out[alen + 1..alen + blen].fill(0);
 
-fn mul_schoolbook_u64(long: &[u64], short: &[u64]) -> Vec<u64> {
-    let alen = long.len();
-    let blen = short.len();
-    let mut prod = vec![0u64; alen + blen];
-    for (j, &bj_u) in short.iter().enumerate() {
+    for (j, &bj_u) in short.iter().enumerate().skip(1) {
         let bj = bj_u as u128;
         if bj == 0 {
             continue;
         }
         let mut carry = 0u128;
-        let dst = &mut prod[j..j + alen];
+        let dst = &mut out[j..j + alen];
         for (slot, &au) in dst.iter_mut().zip(long.iter()) {
             let acc = (au as u128) * bj + (*slot as u128) + carry;
             *slot = acc as u64;
             carry = acc >> 64;
         }
-        prod[j + alen] = carry as u64;
+        out[j + alen] = carry as u64;
     }
+}
+
+#[cfg(test)]
+fn mul_schoolbook_u64(long: &[u64], short: &[u64]) -> Vec<u64> {
+    let mut prod = vec![0u64; long.len() + short.len()];
+    mul_schoolbook_into(&mut prod, long, short);
     prod
 }
 
@@ -805,30 +932,34 @@ fn trim_u64(mut s: &[u64]) -> &[u64] {
     s
 }
 
-fn add_slices_u64(a: &[u64], b: &[u64]) -> Vec<u64> {
+/// Writes `a + b` into `dst` (precondition: `dst.len() > a.len().max(b.len())`), returning
+/// the written length (`len` or `len + 1`).
+#[inline]
+fn add_slices_into_u64(dst: &mut [u64], a: &[u64], b: &[u64]) -> usize {
     let len = a.len().max(b.len());
-    let mut out = Vec::with_capacity(len + 1);
     let mut carry = 0u64;
-    for i in 0..len {
+    for (i, slot) in dst[..len].iter_mut().enumerate() {
         let la = a.get(i).copied().unwrap_or(0);
         let lb = b.get(i).copied().unwrap_or(0);
         let (s1, c1) = la.overflowing_add(lb);
         let (s2, c2) = s1.overflowing_add(carry);
-        out.push(s2);
+        *slot = s2;
         carry = u64::from(c1) + u64::from(c2);
     }
     if carry != 0 {
-        out.push(carry);
+        dst[len] = carry;
+        len + 1
+    } else {
+        len
     }
-    out
 }
 
 fn add_at_offset_u64(dst: &mut [u64], src: &[u64], offset: usize) {
     let mut carry = 0u64;
-    for (i, &val) in src.iter().enumerate() {
-        let (s1, c1) = dst[offset + i].overflowing_add(val);
+    for (slot, &val) in dst[offset..offset + src.len()].iter_mut().zip(src.iter()) {
+        let (s1, c1) = (*slot).overflowing_add(val);
         let (s2, c2) = s1.overflowing_add(carry);
-        dst[offset + i] = s2;
+        *slot = s2;
         carry = u64::from(c1) + u64::from(c2);
     }
     let mut idx = offset + src.len();
@@ -842,10 +973,10 @@ fn add_at_offset_u64(dst: &mut [u64], src: &[u64], offset: usize) {
 
 fn sub_in_place_u64(dst: &mut [u64], src: &[u64]) {
     let mut borrow = 0u64;
-    for (i, &val) in src.iter().enumerate() {
-        let (d1, b1) = dst[i].overflowing_sub(val);
+    for (slot, &val) in dst[..src.len()].iter_mut().zip(src.iter()) {
+        let (d1, b1) = (*slot).overflowing_sub(val);
         let (d2, b2) = d1.overflowing_sub(borrow);
-        dst[i] = d2;
+        *slot = d2;
         borrow = u64::from(b1) + u64::from(b2);
     }
     let mut idx = src.len();
@@ -857,39 +988,71 @@ fn sub_in_place_u64(dst: &mut [u64], src: &[u64]) {
     }
 }
 
-fn mul_mag_u64(a: &[u64], b: &[u64]) -> Vec<u64> {
-    let a = trim_u64(a);
-    let b = trim_u64(b);
-    if a.is_empty() || b.is_empty() {
-        return Vec::new();
+/// Upper bound on scratch `u64` words required by `mul_limbs_into` for balanced Karatsuba
+/// of max length `n`.
+#[inline]
+fn karatsuba_scratch_bound(mut n: usize) -> usize {
+    let mut total = 0usize;
+    while n >= KARATSUBA_THRESHOLD {
+        let m = n.div_ceil(2);
+        total += 4 * m + 4;
+        n = m + 1;
     }
-    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    if short.len() < KARATSUBA_THRESHOLD {
-        mul_schoolbook_u64(long, short)
+    total
+}
+
+/// Exact scratch `u64` words required by `mul_limbs_into` for `long_len >= short_len`.
+#[inline]
+fn mul_scratch_words(long_len: usize, short_len: usize) -> usize {
+    if short_len < KARATSUBA_THRESHOLD {
+        0
+    } else if long_len >= short_len.saturating_mul(2) {
+        2 * short_len + karatsuba_scratch_bound(short_len)
     } else {
-        mul_karatsuba(long, short)
+        karatsuba_scratch_bound(long_len)
     }
 }
 
-/// Balanced Karatsuba multiplication for `long.len() >= short.len() >= KARATSUBA_THRESHOLD`.
-fn mul_karatsuba(long: &[u64], short: &[u64]) -> Vec<u64> {
+/// Zero-allocation slice-partitioned multiplication (`out[..a.len() + b.len()] = a * b`).
+/// All intermediate buffers are sliced from `scratch` via `split_at_mut`, performing **zero**
+/// heap allocations across every recursive Karatsuba and unbalanced chunking step.
+fn mul_limbs_into(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
+    let out = &mut out[..a.len() + b.len()];
+    let a = trim_u64(a);
+    let b = trim_u64(b);
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    let prod_len = a.len() + b.len();
+    if prod_len < out.len() {
+        out[prod_len..].fill(0);
+    }
+    let out = &mut out[..prod_len];
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     let alen = long.len();
     let blen = short.len();
     if blen < KARATSUBA_THRESHOLD {
-        return mul_schoolbook_u64(long, short);
+        mul_schoolbook_into(out, long, short);
+        return;
     }
+
     // Unbalanced operands: chunk `long` into `blen`-sized pieces so each piece is balanced.
     if alen >= blen.saturating_mul(2) {
-        let mut out = vec![0u64; alen + blen];
+        out.fill(0);
+        let (partial, rem_scratch) = scratch.split_at_mut(2 * blen);
         let mut off = 0usize;
         while off < alen {
             let end = (off + blen).min(alen);
-            let partial = mul_mag_u64(&long[off..end], short);
-            add_at_offset_u64(&mut out, trim_u64(&partial), off);
+            let chunk = &long[off..end];
+            let plen = chunk.len() + blen;
+            mul_limbs_into(&mut partial[..plen], chunk, short, rem_scratch);
+            add_at_offset_u64(out, trim_u64(&partial[..plen]), off);
             off = end;
         }
-        return out;
+        return;
     }
+
     let m = alen.div_ceil(2);
     let (a_lo, a_hi) = long.split_at(m);
     let (b_lo, b_hi) = if m < blen {
@@ -897,19 +1060,37 @@ fn mul_karatsuba(long: &[u64], short: &[u64]) -> Vec<u64> {
     } else {
         (short, &[][..])
     };
-    let z0 = mul_mag_u64(a_lo, b_lo);
-    let z2 = mul_mag_u64(a_hi, b_hi);
-    let sa = add_slices_u64(a_lo, a_hi);
-    let sb = add_slices_u64(b_lo, b_hi);
-    let mut z1 = mul_mag_u64(&sa, &sb);
-    sub_in_place_u64(&mut z1, trim_u64(&z0));
-    sub_in_place_u64(&mut z1, trim_u64(&z2));
 
-    let mut out = vec![0u64; alen + blen];
-    add_at_offset_u64(&mut out, trim_u64(&z0), 0);
-    add_at_offset_u64(&mut out, trim_u64(&z1), m);
-    add_at_offset_u64(&mut out, trim_u64(&z2), m * 2);
-    out
+    // Compute `z0 = a_lo * b_lo` and `z2 = a_hi * b_hi` directly into disjoint halves of `out`!
+    let z0_cap = a_lo.len() + b_lo.len();
+    if !b_hi.is_empty() {
+        let (z0_dst, z2_dst) = out.split_at_mut(2 * m);
+        mul_limbs_into(z0_dst, a_lo, b_lo, scratch);
+        mul_limbs_into(z2_dst, a_hi, b_hi, scratch);
+    } else {
+        let (z0_dst, hi_zero) = out.split_at_mut(z0_cap);
+        mul_limbs_into(z0_dst, a_lo, b_lo, scratch);
+        hi_zero.fill(0);
+    }
+
+    let (sa_buf, s1) = scratch.split_at_mut(m + 1);
+    let (sb_buf, s2) = s1.split_at_mut(m + 1);
+    let sa_len = add_slices_into_u64(sa_buf, a_lo, a_hi);
+    let sb_len = add_slices_into_u64(sb_buf, b_lo, b_hi);
+    let z1_len = sa_len + sb_len;
+    let (z1_buf, rem_scratch) = s2.split_at_mut(2 * m + 2);
+    let z1 = &mut z1_buf[..z1_len];
+    mul_limbs_into(z1, &sa_buf[..sa_len], &sb_buf[..sb_len], rem_scratch);
+
+    if !b_hi.is_empty() {
+        let (z0_part, z2_part) = out.split_at(2 * m);
+        sub_in_place_u64(z1, trim_u64(z0_part));
+        sub_in_place_u64(z1, trim_u64(z2_part));
+    } else {
+        sub_in_place_u64(z1, trim_u64(&out[..z0_cap]));
+    }
+
+    add_at_offset_u64(out, trim_u64(z1), m);
 }
 
 /// Erlang truncated quotient (`a div b`) with `rax`-packed cold fallback (`0` `sret`).
@@ -1845,15 +2026,15 @@ impl OwnedBigInt {
             return Err(HeapErr::SystemLimit);
         }
         let mut prod = vec![0u64; alen + blen];
-        for (i, &ai) in self.limbs.iter().enumerate() {
-            let mut carry = 0u128;
-            for (j, &bj) in other.limbs.iter().enumerate() {
-                let acc = (ai as u128) * (bj as u128) + (prod[i + j] as u128) + carry;
-                prod[i + j] = acc as u64;
-                carry = acc >> 64;
-            }
-            prod[i + blen] = carry as u64;
-        }
+        let (long, short) = if alen >= blen {
+            (&self.limbs[..], &other.limbs[..])
+        } else {
+            (&other.limbs[..], &self.limbs[..])
+        };
+        let scratch_len = mul_scratch_words(long.len(), short.len());
+        with_karatsuba_workspace(scratch_len, |scratch| {
+            mul_limbs_into(&mut prod, long, short, scratch);
+        });
         Ok(Self::normalized(self.neg ^ other.neg, prod))
     }
 
@@ -2000,24 +2181,184 @@ mod p10_mul_tests {
                 let p_expected = from_sign_and_limbs(heap, false, &expected);
                 assert!(crate::compare::beam_eq_exact_in_heap(heap, p, p_expected));
 
-                // Karatsuba (`>= 40` limbs): balanced (55x55), asymmetric (95x45), unbalanced (130x42).
-                for (na, nb) in [(55usize, 55usize), (95, 45), (130, 42)] {
-                    let la: Vec<u64> = (0..na)
-                        .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-                        .collect();
-                    let lb: Vec<u64> = (0..nb)
-                        .map(|i| (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1)
-                        .collect();
-                    let wa = from_sign_and_limbs(heap, true, &la);
-                    let wb = from_sign_and_limbs(heap, false, &lb);
-                    let got = bigint_mul(heap, wa, wb).unwrap();
-                    let ref_limbs = mul_schoolbook_u64(&la, &lb);
-                    let want = from_sign_and_limbs(heap, true, &ref_limbs);
-                    assert!(
-                        crate::compare::beam_eq_exact_in_heap(heap, got, want),
-                        "Karatsuba mismatch for ({na}, {nb})"
-                    );
+                // Karatsuba (`>= 32` limbs) + schoolbook across `0..=500` limbs, sparse powers
+                // of two, all-ones carry chains, negative signs, and unbalanced splits.
+                for &(na, nb) in &[
+                    (0usize, 0usize),
+                    (0, 64),
+                    (1, 1),
+                    (1, 32),
+                    (17, 31),
+                    (32, 32),
+                    (33, 32),
+                    (63, 32),
+                    (64, 32),
+                    (65, 33),
+                    (55, 55),
+                    (95, 45),
+                    (130, 42),
+                    (256, 256),
+                    (500, 127),
+                    (500, 500),
+                ] {
+                    for pattern in 0..3 {
+                        let make_limbs = |len: usize, seed: u64| -> Vec<u64> {
+                            if len == 0 {
+                                return Vec::new();
+                            }
+                            match pattern {
+                                // Dense pseudo-random limbs
+                                0 => (0..len)
+                                    .map(|i| ((i as u64).wrapping_add(1)).wrapping_mul(seed) | 1)
+                                    .collect(),
+                                // Maximum carry chain (`u64::MAX` all-ones)
+                                1 => vec![u64::MAX; len],
+                                // Sparse power-of-two (`0` low limbs, `1` top limb: triggers inner unbalanced split!)
+                                _ => {
+                                    let mut v = vec![0u64; len];
+                                    v[len - 1] = 1;
+                                    v
+                                }
+                            }
+                        };
+                        let la = make_limbs(na, 0x9E37_79B9_7F4A_7C15);
+                        let lb = make_limbs(nb, 0xBF58_476D_1CE4_E5B9);
+                        for (neg_a, neg_b) in [(false, false), (true, false), (true, true)] {
+                            let wa = from_sign_and_limbs(heap, neg_a, &la);
+                            let wb = from_sign_and_limbs(heap, neg_b, &lb);
+                            let got = bigint_mul(heap, wa, wb).unwrap();
+                            let ref_limbs = if la.is_empty() || lb.is_empty() {
+                                Vec::new()
+                            } else if la.len() >= lb.len() {
+                                mul_schoolbook_u64(&la, &lb)
+                            } else {
+                                mul_schoolbook_u64(&lb, &la)
+                            };
+                            let want = from_sign_and_limbs(heap, neg_a ^ neg_b, &ref_limbs);
+                            assert!(
+                                crate::compare::beam_eq_exact_in_heap(heap, got, want),
+                                "mismatch for ({na}, {nb}) pattern={pattern} signs=({neg_a}, {neg_b})"
+                            );
+                        }
+                    }
                 }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn karatsuba_factorial_5k_20k_reentrancy_cap_and_system_limit() {
+        use num_bigint::BigUint;
+
+        // 1. Verify exact bit-for-bit equality of `5_000!` and `20_000!` via both sequential
+        //    scalar multiply (`fact(N) = N * fact(N-1)`) and binary-splitting tree product
+        //    (exercising multi-thousand-limb Karatsuba)!
+        fn tree_prod_raw(owner: &mut RegionOwner, lo: u64, hi: u64) -> RawWord {
+            if lo > hi {
+                return RawWord::small(1);
+            }
+            if lo == hi {
+                return RawWord::small(lo as i64);
+            }
+            if hi - lo == 1 {
+                let (res, ov) = owner
+                    .with_heap_mut(|h| {
+                        bigint_mul(h, RawWord::small(lo as i64), RawWord::small(hi as i64)).unwrap()
+                    })
+                    .unwrap();
+                let mut roots = [res];
+                if ov.is_some() || owner.should_trigger_minor_gc(64) {
+                    owner.collect_minor(&mut roots, ov.as_ref());
+                }
+                return roots[0];
+            }
+            let mid = lo + (hi - lo) / 2;
+            let left = tree_prod_raw(owner, lo, mid);
+            // Preserve `left` across any GC during `right` by copying `left` limbs or rooting:
+            let left_limbs = if let Some(s) = left.as_small() {
+                vec![s as u64]
+            } else {
+                owner
+                    .with_turn_read(left, |r, bw| read_bigint_limbs(r, bw).unwrap().1)
+                    .unwrap()
+            };
+            let right = tree_prod_raw(owner, mid + 1, hi);
+            let (prod, ov) = owner
+                .with_heap_mut(|h| {
+                    let lw = from_sign_and_limbs(h, false, &left_limbs);
+                    bigint_mul(h, lw, right).unwrap()
+                })
+                .unwrap();
+            let mut roots = [prod];
+            if ov.is_some() || owner.should_trigger_minor_gc(left_limbs.len() * 2 + 64) {
+                owner.collect_minor(&mut roots, ov.as_ref());
+            }
+            roots[0]
+        }
+
+        let mut owner = RegionOwner::with_capacity(65_536, 65_536);
+        for &n in &[5_000u64, 20_000u64] {
+            let mut seq = RawWord::small(1);
+            let mut ref_big = BigUint::from(1u64);
+            for k in 2..=n {
+                ref_big *= k;
+                let (next, ov) = owner
+                    .with_heap_mut(|h| bigint_mul(h, seq, RawWord::small(k as i64)).unwrap())
+                    .unwrap();
+                let mut roots = [next];
+                if ov.is_some() || owner.should_trigger_minor_gc(8192) {
+                    owner.collect_minor(&mut roots, ov.as_ref());
+                }
+                seq = roots[0];
+            }
+            let expected_limbs = ref_big.to_u64_digits();
+            let (neg_s, limbs_s) = owner
+                .with_turn_read(seq, |read, bw_seq| read_bigint_limbs(read, bw_seq).unwrap())
+                .unwrap();
+            assert!(!neg_s);
+            assert_eq!(limbs_s, expected_limbs, "sequential {n}! mismatch");
+
+            let mut tree_owner = RegionOwner::with_capacity(65_536, 65_536);
+            let tree = tree_prod_raw(&mut tree_owner, 2, n);
+            let (neg_t, limbs_t) = tree_owner
+                .with_turn_read(tree, |read, bw_tree| {
+                    read_bigint_limbs(read, bw_tree).unwrap()
+                })
+                .unwrap();
+            assert!(!neg_t);
+            assert_eq!(limbs_t, expected_limbs, "Karatsuba tree {n}! mismatch");
+        }
+
+        // 2. Verify re-entrant `try_borrow_mut` fallback and `MAX_RETAINED_KARATSUBA_SCRATCH_WORDS` cap.
+        with_karatsuba_workspace(64, |outer_ws| {
+            outer_ws.fill(7);
+            // Re-entrant borrow falls back cleanly without panicking:
+            with_karatsuba_workspace(128, |inner_ws| {
+                assert_eq!(inner_ws.len(), 128);
+            });
+            assert!(outer_ws.iter().all(|&x| x == 7));
+        });
+        with_karatsuba_workspace(MAX_RETAINED_KARATSUBA_SCRATCH_WORDS + 1024, |ws| {
+            assert_eq!(ws.len(), MAX_RETAINED_KARATSUBA_SCRATCH_WORDS + 1024);
+        });
+        KARATSUBA_WORKSPACE.with(|cell| {
+            assert!(
+                cell.borrow().capacity() <= MAX_RETAINED_KARATSUBA_SCRATCH_WORDS,
+                "oversized Karatsuba workspace must be released after completion"
+            );
+        });
+
+        // 3. Verify `MAX_BIGINT_LIMBS` `HeapErr::SystemLimit`.
+        let half_max = (MAX_BIGINT_LIMBS / 2) + 1;
+        let mut huge_owner = RegionOwner::with_capacity(half_max + 16, 0);
+        huge_owner
+            .with_heap_mut(|h| {
+                let top = h.young_top;
+                h.young[top] = RawWord::big_int_header(false, half_max);
+                h.young[top + 1..top + 1 + half_max].fill(RawWord(1));
+                h.young_top = top + 1 + half_max;
+                let huge = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+                assert_eq!(bigint_mul(h, huge, huge), Err(HeapErr::SystemLimit));
             })
             .unwrap();
     }
