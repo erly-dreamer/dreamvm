@@ -17,7 +17,7 @@ use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats, TimeoutStage}
 use erly_symbols::NodeName;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time;
 
 use crate::error::QuicDistError;
@@ -29,6 +29,7 @@ use crate::lane::{
 };
 
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+const BULK_READ_CHUNK: usize = 64 * 1024;
 const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 const MAX_INFLIGHT_BULK_RENDEZVOUS: usize = 256;
 
@@ -90,47 +91,173 @@ struct OutboundLaneSlot {
     tx: mpsc::UnboundedSender<LaneWriteCmd>,
 }
 
-enum BulkSlotState {
-    Ready(Result<(DistEvent, usize), DistError>),
+struct TaskRegistry {
+    handles: Mutex<Vec<AbortHandle>>,
+}
+
+impl TaskRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            handles: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn register(&self, handle: AbortHandle) {
+        let mut guard = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
+
+    fn abort_all(&self) {
+        let mut guard = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in guard.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+enum BulkSlotEntry {
+    Ready {
+        outcome: Result<(DistEvent, usize), DistError>,
+        reserved_bytes: usize,
+    },
     Waiting(oneshot::Sender<Result<(DistEvent, usize), DistError>>),
+}
+
+struct BulkRendezvousInner {
+    closed: bool,
+    inflight_bytes: usize,
+    slots: HashMap<BulkTransferToken, BulkSlotEntry>,
 }
 
 /// Thread-safe rendezvous table pairing Stream Class 2 ephemeral bulk streams
 /// with their `16 B` [`BulkTransferToken`] tickets on Stream Class 1 causal
-/// lanes, regardless of which stream arrives first over UDP.
+/// lanes, enforcing a connection-wide `max_inflight_bytes` memory budget across
+/// active bulk reads and unclaimed `Ready` entries.
 struct BulkRendezvous {
-    slots: Mutex<HashMap<BulkTransferToken, BulkSlotState>>,
+    max_inflight_bytes: usize,
+    inner: Mutex<BulkRendezvousInner>,
+}
+
+struct BulkByteLease {
+    rendezvous: Arc<BulkRendezvous>,
+    reserved: usize,
+}
+
+impl BulkByteLease {
+    fn new(rendezvous: Arc<BulkRendezvous>) -> Self {
+        Self {
+            rendezvous,
+            reserved: 0,
+        }
+    }
+
+    fn try_grow(&mut self, add: usize) -> Result<(), &'static str> {
+        let mut guard = self
+            .rendezvous
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return Err("bulk rendezvous closed");
+        }
+        let next = guard
+            .inflight_bytes
+            .checked_add(add)
+            .filter(|&n| n <= self.rendezvous.max_inflight_bytes)
+            .ok_or("inbound ephemeral bulk byte budget exceeded")?;
+        guard.inflight_bytes = next;
+        self.reserved += add;
+        Ok(())
+    }
+
+    fn take(&mut self) -> usize {
+        std::mem::replace(&mut self.reserved, 0)
+    }
+}
+
+impl Drop for BulkByteLease {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let mut guard = self
+                .rendezvous
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.inflight_bytes = guard.inflight_bytes.saturating_sub(self.reserved);
+        }
+    }
 }
 
 impl BulkRendezvous {
-    fn new() -> Arc<Self> {
+    fn new(max_inflight_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
-            slots: Mutex::new(HashMap::new()),
+            max_inflight_bytes,
+            inner: Mutex::new(BulkRendezvousInner {
+                closed: false,
+                inflight_bytes: 0,
+                slots: HashMap::new(),
+            }),
         })
+    }
+
+    fn close_all(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        guard.inflight_bytes = 0;
+        guard.slots.clear();
     }
 
     fn complete(
         &self,
         token: BulkTransferToken,
         outcome: Result<(DistEvent, usize), DistError>,
+        mut lease: BulkByteLease,
     ) -> Result<(), &'static str> {
+        let reserved_bytes = lease.take();
         let mut guard = self
-            .slots
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.remove(&token) {
-            Some(BulkSlotState::Waiting(waiter)) => {
+        if guard.closed {
+            guard.inflight_bytes = guard.inflight_bytes.saturating_sub(reserved_bytes);
+            return Ok(());
+        }
+        match guard.slots.remove(&token) {
+            Some(BulkSlotEntry::Waiting(waiter)) => {
+                guard.inflight_bytes = guard.inflight_bytes.saturating_sub(reserved_bytes);
                 let _ = waiter.send(outcome);
                 Ok(())
             }
-            Some(BulkSlotState::Ready(_)) => {
+            Some(BulkSlotEntry::Ready { .. }) => {
+                guard.closed = true;
+                guard.inflight_bytes = 0;
+                guard.slots.clear();
                 Err("duplicate BulkTransferToken on inbound ephemeral bulk stream")
             }
             None => {
-                if guard.len() >= MAX_INFLIGHT_BULK_RENDEZVOUS {
+                if guard.slots.len() >= MAX_INFLIGHT_BULK_RENDEZVOUS {
+                    guard.closed = true;
+                    guard.inflight_bytes = 0;
+                    guard.slots.clear();
                     return Err("inbound unclaimed BulkTransferToken cap exceeded");
                 }
-                guard.insert(token, BulkSlotState::Ready(outcome));
+                guard.slots.insert(
+                    token,
+                    BulkSlotEntry::Ready {
+                        outcome,
+                        reserved_bytes,
+                    },
+                );
                 Ok(())
             }
         }
@@ -142,15 +269,29 @@ impl BulkRendezvous {
     ) -> Option<Result<(DistEvent, usize), DistError>> {
         let rx = {
             let mut guard = self
-                .slots
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.remove(&token) {
-                Some(BulkSlotState::Ready(outcome)) => return Some(outcome),
-                Some(BulkSlotState::Waiting(_)) => return None,
+            if guard.closed {
+                return None;
+            }
+            match guard.slots.remove(&token) {
+                Some(BulkSlotEntry::Ready {
+                    outcome,
+                    reserved_bytes,
+                }) => {
+                    guard.inflight_bytes = guard.inflight_bytes.saturating_sub(reserved_bytes);
+                    return Some(outcome);
+                }
+                Some(BulkSlotEntry::Waiting(_)) => {
+                    guard.closed = true;
+                    guard.inflight_bytes = 0;
+                    guard.slots.clear();
+                    return None;
+                }
                 None => {
                     let (tx, rx) = oneshot::channel();
-                    guard.insert(token, BulkSlotState::Waiting(tx));
+                    guard.slots.insert(token, BulkSlotEntry::Waiting(tx));
                     rx
                 }
             }
@@ -209,6 +350,7 @@ pub(crate) struct EstablishedQuicParams {
     pub(crate) backpressure_recover_pct: u8,
     pub(crate) causal_lanes: usize,
     pub(crate) bulk_threshold_bytes: usize,
+    pub(crate) max_inflight_bulk_bytes: usize,
     pub(crate) peer_cert: Option<CertificateDer<'static>>,
     pub(crate) session_resumed: bool,
     pub(crate) used_0rtt_handshake: bool,
@@ -238,6 +380,7 @@ pub struct QuicDistConnection {
     backpressure_warned: bool,
     causal_lanes: usize,
     bulk_threshold_bytes: usize,
+    max_inflight_bulk_bytes: usize,
     peer_cert: Option<CertificateDer<'static>>,
     session_resumed: bool,
     used_0rtt_handshake: bool,
@@ -253,7 +396,8 @@ pub struct QuicDistConnection {
     inbound_rx: mpsc::UnboundedReceiver<InboundSignal>,
     inbound_tx_weak: mpsc::UnboundedSender<InboundSignal>,
     metrics: Arc<SharedMetrics>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    rendezvous: Arc<BulkRendezvous>,
+    task_registry: Arc<TaskRegistry>,
 
     event_queue: VecDeque<DistEvent>,
     lifecycle_queue: VecDeque<DistConnectionEvent>,
@@ -286,13 +430,8 @@ impl fmt::Debug for QuicDistConnection {
 
 impl Drop for QuicDistConnection {
     fn drop(&mut self) {
-        let guard = self
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for handle in guard.iter() {
-            handle.abort();
-        }
+        self.rendezvous.close_all();
+        self.task_registry.abort_all();
         self.quinn_conn
             .close(quinn::VarInt::from_u32(APP_ERR_NORMAL_CLOSE), b"dropped");
     }
@@ -328,15 +467,19 @@ impl QuicDistConnection {
 
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let rendezvous = BulkRendezvous::new();
+        let rendezvous = BulkRendezvous::new(params.max_inflight_bulk_bytes);
+        let task_registry = TaskRegistry::new();
 
-        let tasks = vec![
+        task_registry.register(
             spawn_control_writer_task(
                 params.ctrl_send,
                 ctrl_rx,
                 Arc::clone(&metrics),
                 inbound_tx.clone(),
-            ),
+            )
+            .abort_handle(),
+        );
+        task_registry.register(
             spawn_control_reader_task(
                 params.quinn_conn.clone(),
                 params.ctrl_recv,
@@ -344,7 +487,10 @@ impl QuicDistConnection {
                 ctrl_tx.clone(),
                 Arc::clone(&metrics),
                 inbound_tx.clone(),
-            ),
+            )
+            .abort_handle(),
+        );
+        task_registry.register(
             spawn_uni_acceptor_task(
                 params.quinn_conn.clone(),
                 params.negotiated_flags,
@@ -352,11 +498,13 @@ impl QuicDistConnection {
                 params.local_creation,
                 params.peer_info.creation,
                 params.causal_lanes,
-                rendezvous,
+                Arc::clone(&rendezvous),
+                Arc::clone(&task_registry),
                 Arc::clone(&metrics),
                 inbound_tx.clone(),
-            ),
-        ];
+            )
+            .abort_handle(),
+        );
 
         let conn_nonce: u64 = rand::random();
         let mut outbound_lanes = Vec::with_capacity(params.causal_lanes);
@@ -379,6 +527,7 @@ impl QuicDistConnection {
             backpressure_warned: false,
             causal_lanes: params.causal_lanes,
             bulk_threshold_bytes: params.bulk_threshold_bytes,
+            max_inflight_bulk_bytes: params.max_inflight_bulk_bytes,
             peer_cert: params.peer_cert,
             session_resumed: params.session_resumed,
             used_0rtt_handshake: params.used_0rtt_handshake,
@@ -393,7 +542,8 @@ impl QuicDistConnection {
             inbound_rx,
             inbound_tx_weak: inbound_tx,
             metrics,
-            tasks: Mutex::new(tasks),
+            rendezvous,
+            task_registry,
             event_queue: VecDeque::new(),
             lifecycle_queue,
             closed_signaled: false,
@@ -457,6 +607,12 @@ impl QuicDistConnection {
     #[must_use]
     pub fn bulk_threshold_bytes(&self) -> usize {
         self.bulk_threshold_bytes
+    }
+
+    /// Configured connection-wide inbound byte budget for Stream Class 2 bulk streams.
+    #[must_use]
+    pub fn max_inflight_bulk_bytes(&self) -> usize {
+        self.max_inflight_bulk_bytes
     }
 
     /// Current remote UDP socket address observed by QUIC (reflects NAT / port
@@ -632,29 +788,27 @@ impl QuicDistConnection {
         &mut self,
         timeout: Duration,
     ) -> Result<Vec<DistEvent>, QuicDistError> {
-        if self.post_close_failed {
-            return Err(QuicDistError::Closed);
-        }
-        if let Some(err) = self.metrics.take_fatal_write() {
-            self.emit_closed_once(NodeDownReason::ConnectionClosed);
-            self.post_close_failed = true;
-            if !self.event_queue.is_empty() {
-                return Ok(self.event_queue.drain(..).collect());
+        if !self.post_close_failed {
+            while let Ok(sig) = self.inbound_rx.try_recv() {
+                self.ingest_signal(sig);
             }
-            return Err(err);
+            self.maybe_update_backpressure_events();
+            if !self.closed_signaled && self.metrics.fatal_transport_closed.load(Ordering::Acquire)
+            {
+                self.emit_closed_once(NodeDownReason::ConnectionClosed);
+            }
         }
-
-        while let Ok(sig) = self.inbound_rx.try_recv() {
-            self.ingest_signal(sig);
-        }
-        self.maybe_update_backpressure_events();
         if !self.event_queue.is_empty() {
             if self.closed_signaled {
                 self.post_close_failed = true;
             }
             return Ok(self.event_queue.drain(..).collect());
         }
-        if self.closed_signaled {
+        if let Some(err) = self.metrics.take_fatal_write() {
+            self.post_close_failed = true;
+            return Err(err);
+        }
+        if self.post_close_failed || self.closed_signaled {
             self.post_close_failed = true;
             return Err(QuicDistError::Closed);
         }
@@ -729,6 +883,8 @@ impl QuicDistConnection {
         if self.ctrl_tx.send(ControlWriteCmd::Goaway(tx)).is_ok() {
             let _ = time::timeout(Duration::from_millis(250), rx).await;
         }
+        self.rendezvous.close_all();
+        self.task_registry.abort_all();
         self.quinn_conn
             .close(quinn::VarInt::from_u32(APP_ERR_NORMAL_CLOSE), b"closed");
         self.closed_signaled = true;
@@ -839,10 +995,7 @@ impl QuicDistConnection {
                 Arc::clone(&self.metrics),
                 self.inbound_tx_weak.clone(),
             );
-            self.tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(handle);
+            self.task_registry.register(handle.abort_handle());
             self.outbound_lanes[lane] = Some(OutboundLaneSlot { encoder, tx });
         }
         self.outbound_lanes[lane]
@@ -900,14 +1053,7 @@ impl QuicDistConnection {
                 self.inbound_tx_weak.clone(),
                 bulk_done_tx,
             );
-            {
-                let mut tasks = self
-                    .tasks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tasks.retain(|h| !h.is_finished());
-                tasks.push(bulk_handle);
-            }
+            self.task_registry.register(bulk_handle.abort_handle());
 
             let slot = self.ensure_outbound_lane(lane);
             if slot
@@ -1361,27 +1507,35 @@ fn spawn_uni_acceptor_task(
     peer_creation: u32,
     max_lanes: usize,
     rendezvous: Arc<BulkRendezvous>,
+    task_registry: Arc<TaskRegistry>,
     metrics: Arc<SharedMetrics>,
     inbound_tx: mpsc::UnboundedSender<InboundSignal>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut seen_lanes = vec![false; max_lanes];
-        let mut child_tasks: Vec<JoinHandle<()>> = Vec::new();
         loop {
-            child_tasks.retain(|h| !h.is_finished());
             let mut uni = match quinn_conn.accept_uni().await {
                 Ok(s) => s,
                 Err(_) => {
-                    for h in child_tasks {
-                        h.abort();
-                    }
+                    rendezvous.close_all();
                     return;
                 }
             };
 
             let mut hdr = [0u8; 2];
-            if uni.read_exact(&mut hdr).await.is_err() {
-                continue;
+            if let Err(e) = uni.read_exact(&mut hdr).await {
+                if quinn_conn.close_reason().is_some() {
+                    rendezvous.close_all();
+                    return;
+                }
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &inbound_tx,
+                    b"truncated unidirectional stream header",
+                    QuicDistError::ReadExact(e),
+                );
+                return;
             }
             metrics.bytes_received.fetch_add(2, Ordering::AcqRel);
             let class = hdr[0];
@@ -1390,18 +1544,17 @@ fn spawn_uni_acceptor_task(
             match class {
                 STREAM_CLASS_CAUSAL => {
                     if lane_idx >= max_lanes || seen_lanes[lane_idx] {
-                        quinn_conn.close(
-                            quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
+                        fail_bulk_or_uni_stream(
+                            &quinn_conn,
+                            &rendezvous,
+                            &inbound_tx,
                             b"invalid or duplicate causal lane stream",
-                        );
-                        let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                            reason: NodeDownReason::ConnectionClosed,
-                            fatal_err: Some(QuicDistError::ProtocolViolation {
+                            QuicDistError::ProtocolViolation {
                                 reason: format!(
                                     "invalid or duplicate Stream Class 1 lane index {lane_idx}"
                                 ),
-                            }),
-                        });
+                            },
+                        );
                         return;
                     }
                     seen_lanes[lane_idx] = true;
@@ -1413,15 +1566,23 @@ fn spawn_uni_acceptor_task(
                     let m = Arc::clone(&metrics);
                     let tx = inbound_tx.clone();
                     let qc = quinn_conn.clone();
-                    child_tasks.push(tokio::spawn(async move {
+                    let child = tokio::spawn(async move {
                         run_inbound_causal_lane(qc, uni, decoder, rv, m, tx).await;
-                    }));
+                    });
+                    task_registry.register(child.abort_handle());
                 }
                 STREAM_CLASS_BULK => {
                     if lane_idx >= max_lanes {
-                        quinn_conn.close(
-                            quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
+                        fail_bulk_or_uni_stream(
+                            &quinn_conn,
+                            &rendezvous,
+                            &inbound_tx,
                             b"invalid bulk lane index",
+                            QuicDistError::ProtocolViolation {
+                                reason: format!(
+                                    "invalid Stream Class 2 bulk lane index {lane_idx}"
+                                ),
+                            },
                         );
                         return;
                     }
@@ -1429,7 +1590,7 @@ fn spawn_uni_acceptor_task(
                     let m = Arc::clone(&metrics);
                     let tx = inbound_tx.clone();
                     let qc = quinn_conn.clone();
-                    child_tasks.push(tokio::spawn(async move {
+                    let child = tokio::spawn(async move {
                         run_inbound_bulk_stream(
                             qc,
                             uni,
@@ -1441,26 +1602,41 @@ fn spawn_uni_acceptor_task(
                             tx,
                         )
                         .await;
-                    }));
+                    });
+                    task_registry.register(child.abort_handle());
                 }
                 other => {
-                    quinn_conn.close(
-                        quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
+                    fail_bulk_or_uni_stream(
+                        &quinn_conn,
+                        &rendezvous,
+                        &inbound_tx,
                         b"unknown unidirectional stream class",
-                    );
-                    let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                        reason: NodeDownReason::ConnectionClosed,
-                        fatal_err: Some(QuicDistError::ProtocolViolation {
+                        QuicDistError::ProtocolViolation {
                             reason: format!(
                                 "unknown QUIC unidirectional stream class 0x{other:02x}"
                             ),
-                        }),
-                    });
+                        },
+                    );
                     return;
                 }
             }
         }
     })
+}
+
+fn fail_bulk_or_uni_stream(
+    quinn_conn: &quinn::Connection,
+    rendezvous: &BulkRendezvous,
+    inbound_tx: &mpsc::UnboundedSender<InboundSignal>,
+    close_reason: &[u8],
+    fatal_err: QuicDistError,
+) {
+    rendezvous.close_all();
+    quinn_conn.close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), close_reason);
+    let _ = inbound_tx.send(InboundSignal::TransportClosed {
+        reason: NodeDownReason::ConnectionClosed,
+        fatal_err: Some(fatal_err),
+    });
 }
 
 async fn run_inbound_causal_lane(
@@ -1569,7 +1745,18 @@ async fn run_inbound_bulk_stream(
     inbound_tx: mpsc::UnboundedSender<InboundSignal>,
 ) {
     let mut header = [0u8; 20];
-    if recv.read_exact(&mut header).await.is_err() {
+    if let Err(e) = recv.read_exact(&mut header).await {
+        if quinn_conn.close_reason().is_some() {
+            rendezvous.close_all();
+            return;
+        }
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &inbound_tx,
+            b"truncated bulk stream header",
+            QuicDistError::ReadExact(e),
+        );
         return;
     }
     metrics
@@ -1582,13 +1769,16 @@ async fn run_inbound_bulk_stream(
     let len = u32::from_be_bytes([header[16], header[17], header[18], header[19]]) as usize;
 
     if len == 0 || len > MAX_FRAME_LEN {
-        let _ = rendezvous.complete(
-            token,
-            Err(DistError::FrameLengthExceedsCap {
-                declared: len,
-                cap: MAX_FRAME_LEN,
-            }),
-        );
+        let _ = inbound_tx.send(InboundSignal::Event {
+            evt: DistEvent::BadFrame {
+                source: DistError::FrameLengthExceedsCap {
+                    declared: len,
+                    cap: MAX_FRAME_LEN,
+                },
+            },
+            wire_bytes: 20,
+        });
+        rendezvous.close_all();
         quinn_conn.close(
             quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
             b"invalid bulk frame length",
@@ -1596,18 +1786,101 @@ async fn run_inbound_bulk_stream(
         return;
     }
 
-    let mut frame = vec![0u8; 4 + len];
-    frame[..4].copy_from_slice(&header[16..20]);
-    if let Err(e) = recv.read_exact(&mut frame[4..]).await {
-        let _ = inbound_tx.send(InboundSignal::TransportClosed {
-            reason: NodeDownReason::ConnectionClosed,
-            fatal_err: Some(QuicDistError::ReadExact(e)),
-        });
+    if len.saturating_add(4) > rendezvous.max_inflight_bytes {
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &inbound_tx,
+            b"bulk frame exceeds max_inflight_bulk_bytes",
+            QuicDistError::ProtocolViolation {
+                reason: format!(
+                    "inbound bulk frame ({len} B) exceeds max_inflight_bulk_bytes ({} B)",
+                    rendezvous.max_inflight_bytes
+                ),
+            },
+        );
         return;
     }
-    metrics
-        .bytes_received
-        .fetch_add(len as u64, Ordering::AcqRel);
+
+    // Read incrementally in bounded `<= 64 KiB` chunks while reserving from the
+    // connection-wide `BulkRendezvous` byte budget so an unverified `len` prefix
+    // never pre-allocates `64 MiB` up front.
+    let mut lease = BulkByteLease::new(Arc::clone(&rendezvous));
+    if let Err(reason) = lease.try_grow(4) {
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &inbound_tx,
+            reason.as_bytes(),
+            QuicDistError::ProtocolViolation {
+                reason: reason.to_owned(),
+            },
+        );
+        return;
+    }
+
+    let total_frame_len = 4 + len;
+    let mut frame = Vec::with_capacity(4 + len.min(BULK_READ_CHUNK));
+    frame.extend_from_slice(&header[16..20]);
+    let mut scratch = vec![0u8; len.min(BULK_READ_CHUNK)];
+
+    while frame.len() < total_frame_len {
+        let remaining = total_frame_len - frame.len();
+        let want = remaining.min(scratch.len());
+        match recv.read(&mut scratch[..want]).await {
+            Ok(Some(0)) | Ok(None) => {
+                if quinn_conn.close_reason().is_some() {
+                    rendezvous.close_all();
+                    return;
+                }
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &inbound_tx,
+                    b"truncated bulk stream body",
+                    QuicDistError::ProtocolViolation {
+                        reason: "ephemeral bulk stream ended before declared frame length"
+                            .to_owned(),
+                    },
+                );
+                return;
+            }
+            Ok(Some(n)) => {
+                if let Err(reason) = lease.try_grow(n) {
+                    fail_bulk_or_uni_stream(
+                        &quinn_conn,
+                        &rendezvous,
+                        &inbound_tx,
+                        reason.as_bytes(),
+                        QuicDistError::ProtocolViolation {
+                            reason: reason.to_owned(),
+                        },
+                    );
+                    return;
+                }
+                metrics.bytes_received.fetch_add(n as u64, Ordering::AcqRel);
+                if frame.capacity() - frame.len() < n {
+                    let next_remaining = total_frame_len - (frame.len() + n);
+                    frame.reserve(n + next_remaining.min(BULK_READ_CHUNK));
+                }
+                frame.extend_from_slice(&scratch[..n]);
+            }
+            Err(e) => {
+                if quinn_conn.close_reason().is_some() {
+                    rendezvous.close_all();
+                    return;
+                }
+                fail_bulk_or_uni_stream(
+                    &quinn_conn,
+                    &rendezvous,
+                    &inbound_tx,
+                    b"bulk stream read error",
+                    QuicDistError::Read(e),
+                );
+                return;
+            }
+        }
+    }
 
     let mut decoder = Connection::establish(bulk_flags, local_creation, peer_creation);
     let mut events = decoder.feed_bytes(&frame);
@@ -1624,13 +1897,15 @@ async fn run_inbound_bulk_stream(
         }),
     };
 
-    if let Err(reason) = rendezvous.complete(token, outcome) {
-        quinn_conn.close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), reason.as_bytes());
-        let _ = inbound_tx.send(InboundSignal::TransportClosed {
-            reason: NodeDownReason::ConnectionClosed,
-            fatal_err: Some(QuicDistError::ProtocolViolation {
+    if let Err(reason) = rendezvous.complete(token, outcome, lease) {
+        fail_bulk_or_uni_stream(
+            &quinn_conn,
+            &rendezvous,
+            &inbound_tx,
+            reason.as_bytes(),
+            QuicDistError::ProtocolViolation {
                 reason: reason.to_owned(),
-            }),
-        });
+            },
+        );
     }
 }

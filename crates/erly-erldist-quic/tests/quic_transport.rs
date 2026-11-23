@@ -546,19 +546,19 @@ async fn ephemeral_bulk_streams_preserve_same_pair_fifo_and_avoid_hol_blocking()
         64,
     );
 
-    let mut from_fast = Pid::new(Atom::from_static("n2@127.0.0.1"), 11, 0, 1);
-    let to_fast = Pid::new(Atom::from_static("n1@127.0.0.1"), 21, 0, 1);
-    for candidate in 11..500u32 {
-        let cand = Pid::new(Atom::from_static("n2@127.0.0.1"), candidate, 0, 1);
+    let from_fast = Pid::new(Atom::from_static("n2@127.0.0.1"), 11, 0, 1);
+    let mut to_fast = Pid::new(Atom::from_static("n1@127.0.0.1"), 21, 0, 1);
+    for candidate in 21..500u32 {
+        let cand = Pid::new(Atom::from_static("n1@127.0.0.1"), candidate, 0, 1);
         let lane = causal_lane_for(
             &DistMessage::Link {
-                from: cand.clone(),
-                to: to_fast.clone(),
+                from: from_fast.clone(),
+                to: cand.clone(),
             },
             64,
         );
         if lane != bulk_lane {
-            from_fast = cand;
+            to_fast = cand;
             break;
         }
     }
@@ -783,19 +783,19 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
         64,
     );
 
-    let mut from_b = Pid::new(Atom::from_static("n2@127.0.0.1"), 3, 0, 1);
-    let to_b = Pid::new(Atom::from_static("n1@127.0.0.1"), 4, 0, 1);
-    for cand_id in 3..500u32 {
-        let cand = Pid::new(Atom::from_static("n2@127.0.0.1"), cand_id, 0, 1);
+    let from_b = Pid::new(Atom::from_static("n2@127.0.0.1"), 3, 0, 1);
+    let mut to_b = Pid::new(Atom::from_static("n1@127.0.0.1"), 4, 0, 1);
+    for cand_id in 4..500u32 {
+        let cand = Pid::new(Atom::from_static("n1@127.0.0.1"), cand_id, 0, 1);
         if causal_lane_for(
             &DistMessage::Link {
-                from: cand.clone(),
-                to: to_b.clone(),
+                from: from_b.clone(),
+                to: cand.clone(),
             },
             64,
         ) != lane_a
         {
-            from_b = cand;
+            to_b = cand;
             break;
         }
     }
@@ -1156,4 +1156,624 @@ async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
             .is_err(),
         "post-Closed poll must return Err(QuicDistError::Closed)"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_receiver_300k_reply_precedes_regname_monitor_down_and_exit2() {
+    let pki = TempPki::generate();
+    let (mut sender_conn, mut receiver_conn) = establish_mtls_pair(&pki).await;
+
+    let pid_s = Pid::new(Atom::from_static("n2@127.0.0.1"), 500, 0, 1);
+    let pid_w = Pid::new(Atom::from_static("n1@127.0.0.1"), 600, 0, 1);
+    let mon_ref = Ref::new(Atom::from_static("n1@127.0.0.1"), 1, &[42, 0, 0]).unwrap();
+    let reply_300k = vec![0xCCu8; 300 * 1024];
+
+    // 1. Registered server process `pid_s` sends a 300 KiB reply (`>= 256 KiB`
+    //    ephemeral bulk stream) to `pid_w`, followed IMMEDIATELY by an anonymous
+    //    `Send`, a `{srv, Node}` registered-name `PayloadMonitorPExit` ('DOWN'),
+    //    and a `PayloadExit2` signal targeting the same receiver `pid_w`.
+    sender_conn
+        .enqueue(DistMessage::SendSender {
+            from: pid_s.clone(),
+            to: pid_w.clone(),
+            message: Term::Binary(reply_300k.clone()),
+            trace_token: None,
+        })
+        .unwrap();
+    sender_conn
+        .enqueue(DistMessage::Send {
+            to: pid_w.clone(),
+            message: Term::Atom(Atom::from_static("plain_send_after_300k")),
+            trace_token: None,
+        })
+        .unwrap();
+    sender_conn
+        .enqueue(DistMessage::PayloadMonitorPExit {
+            from: MonitorTarget::Name(Atom::from_static("srv")),
+            to: pid_w.clone(),
+            ref_: mon_ref.clone(),
+            reason: Term::Atom(Atom::from_static("normal")),
+        })
+        .unwrap();
+    sender_conn
+        .enqueue(DistMessage::PayloadExit2 {
+            from: pid_s,
+            to: pid_w,
+            reason: Term::Atom(Atom::from_static("shutdown")),
+            trace_token: None,
+        })
+        .unwrap();
+
+    let mut tags = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tags.len() < 4 {
+        assert!(Instant::now() < deadline, "timed out waiting for signals");
+        for evt in receiver_conn
+            .poll_with_timeout(Duration::from_millis(200))
+            .await
+            .unwrap()
+        {
+            let DistEvent::Message(msg) = evt else {
+                continue;
+            };
+            match *msg {
+                DistMessage::SendSender { message, .. } => {
+                    let Term::Binary(ref bin) = message else {
+                        panic!("expected 300 KiB binary");
+                    };
+                    assert_eq!(bin.len(), 300 * 1024);
+                    tags.push("reply_300k");
+                }
+                DistMessage::Send { message, .. } => {
+                    assert_eq!(
+                        message,
+                        Term::Atom(Atom::from_static("plain_send_after_300k"))
+                    );
+                    tags.push("plain_send");
+                }
+                DistMessage::PayloadMonitorPExit { from, ref_, .. } => {
+                    assert_eq!(from, MonitorTarget::Name(Atom::from_static("srv")));
+                    assert_eq!(ref_, mon_ref);
+                    tags.push("regname_down");
+                }
+                DistMessage::PayloadExit2 { .. } => {
+                    tags.push("exit2");
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    }
+
+    assert_eq!(
+        tags,
+        vec!["reply_300k", "plain_send", "regname_down", "exit2"],
+        "300 KiB reply must arrive strictly before plain Send, {{RegName, Node}} 'DOWN', and Exit2"
+    );
+    assert_eq!(sender_conn.stats().bulk_transfers_sent, 1);
+    assert_eq!(receiver_conn.stats().bulk_transfers_received, 1);
+
+    sender_conn.close().await.unwrap();
+    receiver_conn.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::new(vec![]).unwrap();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Erly Multi-Node QUIC CA");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = dir.path().join("ca.pem");
+    std::fs::write(&ca_pem, ca_cert.pem()).unwrap();
+
+    let make_cert = |name: &str, cn: &str, ips: &[&str], dns: &[&str]| {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params =
+            CertificateParams::new(dns.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+                .unwrap();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        for ip in ips {
+            params
+                .subject_alt_names
+                .push(SanType::IpAddress(ip.parse().unwrap()));
+        }
+        let cert = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+        let cert_p = dir.path().join(format!("{name}.pem"));
+        let key_p = dir.path().join(format!("{name}.key"));
+        std::fs::write(&cert_p, cert.pem()).unwrap();
+        std::fs::write(&key_p, key.serialize_pem()).unwrap();
+        (cert_p, key_p)
+    };
+
+    let (n1_cert, n1_key) = make_cert(
+        "n1",
+        "n1@n1.cluster.local",
+        &["127.0.0.1"],
+        &["n1.cluster.local"],
+    );
+    let (n3_cert, n3_key) = make_cert("n3", "n3@127.0.0.1", &["127.0.0.1"], &[]);
+    let (cli_cert, cli_key) = make_cert(
+        "cli",
+        "cli@127.0.0.1",
+        &["127.0.0.1"],
+        &["cli.cluster.local"],
+    );
+
+    let n1_tls = DistTlsConfig::mutual_auth(&n1_cert, &n1_key, &ca_pem);
+    let n3_tls = DistTlsConfig::mutual_auth(&n3_cert, &n3_key, &ca_pem);
+    let cli_tls = DistTlsConfig::mutual_auth(&cli_cert, &cli_key, &ca_pem);
+
+    let n1_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let n3_id = identity("n3@127.0.0.1", HandshakeRole::Acceptor);
+    let cli_id = identity("cli@127.0.0.1", HandshakeRole::Initiator);
+
+    let mut n1_listener = bind_without_epmd(
+        &n1_id,
+        "cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        QuicAcceptOptions::from_dist_tls(&n1_tls).unwrap(),
+    )
+    .await
+    .unwrap();
+    let n1_addr = n1_listener.local_addr();
+
+    let mut n3_listener = bind_without_epmd(
+        &n3_id,
+        "cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        QuicAcceptOptions::from_dist_tls(&n3_tls).unwrap(),
+    )
+    .await
+    .unwrap();
+    let n3_addr = n3_listener.local_addr();
+
+    let endpoint = QuicClientEndpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connect_opts = QuicConnectOptions::from_dist_tls(&cli_tls).unwrap();
+
+    // 1. Cold connect to BOTH `n1@127.0.0.1` and `n3@127.0.0.1` on the same
+    //    `127.0.0.1` host and verify per-`NodeName` ticket stores do not thrash!
+    let a1 = tokio::spawn(async move {
+        let mut s = n1_listener.accept().await.unwrap();
+        let _ = s.poll_with_timeout(Duration::from_millis(50)).await;
+        (n1_listener, s)
+    });
+    let mut c1 = endpoint
+        .connect_at(n1_addr, &cli_id, &n1_id.node_name, "cookie", &connect_opts)
+        .await
+        .unwrap();
+    c1.sync_epoch().await.unwrap();
+    let (mut n1_listener, s1) = a1.await.unwrap();
+    c1.close().await.unwrap();
+    s1.close().await.unwrap();
+
+    let a3 = tokio::spawn(async move {
+        let mut s = n3_listener.accept().await.unwrap();
+        let _ = s.poll_with_timeout(Duration::from_millis(50)).await;
+        (n3_listener, s)
+    });
+    let mut c3 = endpoint
+        .connect_at(n3_addr, &cli_id, &n3_id.node_name, "cookie", &connect_opts)
+        .await
+        .unwrap();
+    c3.sync_epoch().await.unwrap();
+    let (mut n3_listener, s3) = a3.await.unwrap();
+    c3.close().await.unwrap();
+    s3.close().await.unwrap();
+
+    assert!(endpoint.session_tickets_stored_for(&n1_id.node_name) > 0);
+    assert!(endpoint.session_tickets_stored_for(&n3_id.node_name) > 0);
+
+    // Reconnect to BOTH `n1@127.0.0.1` and `n3@127.0.0.1` — both must resume!
+    let a1_res = tokio::spawn(async move {
+        let s = n1_listener.accept().await.unwrap();
+        (n1_listener, s)
+    });
+    let c1_res = endpoint
+        .connect_at(n1_addr, &cli_id, &n1_id.node_name, "cookie", &connect_opts)
+        .await
+        .unwrap();
+    assert!(
+        c1_res.is_session_resumed(),
+        "n1@127.0.0.1 ticket must survive dialing n3@127.0.0.1"
+    );
+    let (mut n1_listener, s1_res) = a1_res.await.unwrap();
+    c1_res.close().await.unwrap();
+    s1_res.close().await.unwrap();
+
+    // Direct cross-node check on `n1_listener`: dialing `n2@n2.cluster.local` on
+    // `n1`'s port (after `n1@127.0.0.1` cached a ticket) must be rejected with
+    // `TlsCertVerification`!
+    let mut n2_on_n1_opts = QuicConnectOptions::from_dist_tls(&cli_tls).unwrap();
+    n2_on_n1_opts.tls.server_name_override =
+        Some(rustls::pki_types::ServerName::try_from("n1.cluster.local".to_owned()).unwrap());
+    let n1_reject_task = tokio::spawn(async move {
+        let _ = n1_listener.accept().await;
+    });
+    let cross_err = endpoint
+        .connect_at(
+            n1_addr,
+            &cli_id,
+            &NodeName::parse("n2@n2.cluster.local").unwrap(),
+            "cookie",
+            &n2_on_n1_opts,
+        )
+        .await
+        .expect_err("dialing n2@n2.cluster.local on n1's port must fail ServerSidePinVerifier");
+    let _ = n1_reject_task.await;
+    assert!(
+        matches!(cross_err, QuicDistError::TlsCertVerification(_)),
+        "expected TlsCertVerification, got {cross_err:?}"
+    );
+
+    let a3_res = tokio::spawn(async move { n3_listener.accept().await.unwrap() });
+    let c3_res = endpoint
+        .connect_at(n3_addr, &cli_id, &n3_id.node_name, "cookie", &connect_opts)
+        .await
+        .unwrap();
+    assert!(
+        c3_res.is_session_resumed(),
+        "n3@127.0.0.1 ticket must also resume cleanly"
+    );
+    let s3_res = a3_res.await.unwrap();
+    c3_res.close().await.unwrap();
+    s3_res.close().await.unwrap();
+
+    // 2. Dialing `n2@n2.cluster.local` on `n1`'s port (even with SNI override
+    //    matching `n1.cluster.local` AND even after caching a PSK session ticket
+    //    for `n2@n2.cluster.local` with pinning disabled!) must be rejected with
+    //    `QuicDistError::TlsCertVerification` on PSK resumption!
+    let mut n1_dns_accept =
+        QuicAcceptOptions::from_dist_tls(&n1_tls.clone().with_node_name_pin(false)).unwrap();
+    let _ = &mut n1_dns_accept;
+    let n1_dns_id = identity("n2@n2.cluster.local", HandshakeRole::Acceptor);
+    let mut impersonator_listener = bind_without_epmd(
+        &n1_dns_id,
+        "cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        n1_dns_accept,
+    )
+    .await
+    .unwrap();
+    let imp_addr = impersonator_listener.local_addr();
+    let target_n2 = NodeName::parse("n2@n2.cluster.local").unwrap();
+
+    // First: seed a genuine TLS 1.3 PSK ticket in `endpoint`'s `n2@n2.cluster.local`
+    // store using a pin-disabled client config (`SNI = n1.cluster.local`), so the
+    // subsequent pinned reconnect genuinely exercises PSK resumption!
+    let unpinned_cli_tls = cli_tls.clone().with_node_name_pin(false);
+    let mut unpinned_opts = QuicConnectOptions::from_dist_tls(&unpinned_cli_tls).unwrap();
+    unpinned_opts.tls.server_name_override =
+        Some(rustls::pki_types::ServerName::try_from("n1.cluster.local".to_owned()).unwrap());
+
+    let imp_accept1 = tokio::spawn(async move {
+        let mut s = impersonator_listener.accept().await.unwrap();
+        let _ = s.poll_with_timeout(Duration::from_millis(50)).await;
+        (impersonator_listener, s)
+    });
+    let mut seed_conn = endpoint
+        .connect_at(imp_addr, &cli_id, &target_n2, "cookie", &unpinned_opts)
+        .await
+        .unwrap();
+    seed_conn.sync_epoch().await.unwrap();
+    let (mut impersonator_listener, imp_s1) = imp_accept1.await.unwrap();
+    seed_conn.close().await.unwrap();
+    imp_s1.close().await.unwrap();
+    assert!(
+        endpoint.session_tickets_stored_for(&target_n2) > 0,
+        "PSK ticket must be cached for n2@n2.cluster.local"
+    );
+
+    // Second: reconnect to `n2@n2.cluster.local` WITH `ServerSidePinVerifier`
+    // enabled! Even though `rustls` resumes the cached PSK session (`0-RTT` / `1-RTT`),
+    // `verify_resumed_server_cert` re-checks `ServerSidePinVerifier` against
+    // `quinn_conn.peer_identity()` (`SAN = [127.0.0.1, n1.cluster.local]`) and
+    // rejects it with `QuicDistError::TlsCertVerification`!
+    let mut pinned_opts = QuicConnectOptions::from_dist_tls(&cli_tls).unwrap();
+    pinned_opts.tls.server_name_override =
+        Some(rustls::pki_types::ServerName::try_from("n1.cluster.local".to_owned()).unwrap());
+
+    let imp_accept2 = tokio::spawn(async move {
+        let _ = impersonator_listener.accept().await;
+    });
+    let err = endpoint
+        .connect_at(imp_addr, &cli_id, &target_n2, "cookie", &pinned_opts)
+        .await
+        .expect_err("resumed PSK session with mismatched SAN must be rejected");
+    let _ = imp_accept2.await;
+    assert!(
+        matches!(err, QuicDistError::TlsCertVerification(_)),
+        "expected TlsCertVerification on resumed PSK session, got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
+    use erly_erldist::{Framing, Handshake, HandshakeEvent};
+
+    let pki = TempPki::generate();
+
+    // Helper: open a raw `quinn::Connection` to `listener`, complete Stream 0
+    // distribution handshake, and return `(quinn::Connection, QuicDistConnection)`.
+    async fn connect_raw_peer(
+        pki: &TempPki,
+        accept_opts: QuicAcceptOptions,
+    ) -> (quinn::Endpoint, quinn::Connection, QuicDistConnection) {
+        let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+        let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+        let mut listener = bind_without_epmd(
+            &server_id,
+            "raw-cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            accept_opts,
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let cli_tls = pki.client_dist_tls().build_client().unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let (root_store, chain, key) = match cli_tls.mode {
+            erly_erldist_quic::TlsClientMode::MutualAuth {
+                root_store,
+                client_cert_chain,
+                client_private_key,
+                ..
+            } => (root_store, client_cert_chain, client_private_key),
+            _ => unreachable!(),
+        };
+        let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            root_store,
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let mut rcfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_webpki_verifier(webpki)
+            .with_client_auth_cert(chain, key)
+            .unwrap();
+        rcfg.alpn_protocols = vec![erly_erldist_quic::QUIC_DIST_ALPN.to_vec()];
+        let qcrypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(std::sync::Arc::new(rcfg)).unwrap();
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(quinn::ClientConfig::new(std::sync::Arc::new(qcrypto)));
+
+        let qconn = ep.connect(addr, "127.0.0.1").unwrap().await.unwrap();
+        let (mut csend, mut crecv) = qconn.open_bi().await.unwrap();
+        let (mut hs, init_bytes) = Handshake::initiate(
+            client_id,
+            server_id.node_name.clone(),
+            "raw-cookie",
+            0,
+            Framing::Packet4,
+        );
+        csend.write_all(&init_bytes).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let mut done = false;
+        while !done {
+            let n = crecv.read(&mut buf).await.unwrap().unwrap();
+            for ev in hs.feed_bytes(&buf[..n]) {
+                match ev {
+                    HandshakeEvent::WriteBytes(b) => csend.write_all(&b).await.unwrap(),
+                    HandshakeEvent::HandshakeComplete { .. } => done = true,
+                    _ => {}
+                }
+            }
+        }
+        // Keep `csend` open in a background guard so Stream 0 doesn't send FIN prematurely.
+        tokio::spawn(async move {
+            let _keep = (csend, crecv);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let server_conn = accept_task.await.unwrap();
+        (ep, qconn, server_conn)
+    }
+
+    // 1. Mid-20B-header truncation/reset while Causal Lane 0 is parked waiting
+    //    on `BulkTransferToken` must wake `BulkRendezvous` immediately (`close_all`)
+    //    and surface `DistEvent::Closed` without hanging!
+    {
+        let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+
+        let tok = erly_erldist_quic::BulkTransferToken::new(1, 1);
+        let mut lane0 = qconn.open_uni().await.unwrap();
+        // Causal Lane 0 header `[0x01, 0]` + 22 B bulk ticket `[len=18, 131, 'B', tok[16]]`:
+        let mut ticket = vec![0x01u8, 0x00];
+        ticket.extend_from_slice(&18u32.to_be_bytes());
+        ticket.push(131);
+        ticket.push(b'B');
+        ticket.extend_from_slice(&tok.0);
+        lane0.write_all(&ticket).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Open `STREAM_CLASS_BULK` (`[0x02, 0]`), write ONLY 6 bytes of the 20 B
+        // bulk header, and reset the stream!
+        let mut bulk = qconn.open_uni().await.unwrap();
+        bulk.write_all(&[0x02, 0x00, 1, 2, 3, 4, 5, 6])
+            .await
+            .unwrap();
+        let _ = bulk.reset(quinn::VarInt::from_u32(1));
+
+        let events = tokio::time::timeout(
+            Duration::from_secs(2),
+            server_conn.poll_with_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .expect("mid-header bulk reset must NOT wedge causal lane")
+        .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "expected Closed event after mid-header bulk reset, got {events:?}"
+        );
+        drop(server_conn);
+    }
+
+    // 2. Mid-body reset after declaring a `1 MiB` bulk frame while Causal Lane 0
+    //    waits on `BulkTransferToken` must wake immediately and leave zero hung tasks!
+    {
+        let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+
+        let tok = erly_erldist_quic::BulkTransferToken::new(2, 1);
+        let mut lane0 = qconn.open_uni().await.unwrap();
+        let mut ticket = vec![0x01u8, 0x00];
+        ticket.extend_from_slice(&18u32.to_be_bytes());
+        ticket.push(131);
+        ticket.push(b'B');
+        ticket.extend_from_slice(&tok.0);
+        lane0.write_all(&ticket).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let mut bulk = qconn.open_uni().await.unwrap();
+        let mut hdr = Vec::with_capacity(22);
+        hdr.extend_from_slice(&[0x02, 0x00]);
+        hdr.extend_from_slice(&tok.0);
+        hdr.extend_from_slice(&(1024u32 * 1024).to_be_bytes());
+        bulk.write_all(&hdr).await.unwrap();
+        bulk.write_all(&vec![0xABu8; 8192]).await.unwrap();
+        let _ = bulk.reset(quinn::VarInt::from_u32(2));
+
+        let events = tokio::time::timeout(
+            Duration::from_secs(2),
+            server_conn.poll_with_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .expect("mid-body bulk reset must NOT wedge causal lane")
+        .unwrap();
+        assert!(events.iter().any(|e| matches!(e, DistEvent::Closed { .. })));
+        drop(server_conn);
+    }
+
+    // 3. Connection-wide `max_inflight_bulk_bytes` budget (`64 KiB`) rejects both
+    //    single oversized frames (`128 KiB`) and multiple unclaimed `Ready` bulk
+    //    streams (`2 x 40 KiB = 80 KiB > 64 KiB`).
+    {
+        let mut accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        accept_opts.transport.bulk_threshold_bytes = 4 * 1024;
+        accept_opts.transport.max_inflight_bulk_bytes = 64 * 1024;
+
+        let mut connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+        connect_opts.transport.bulk_threshold_bytes = 4 * 1024;
+
+        let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+        let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+        let mut listener = bind_without_epmd(
+            &server_id,
+            "budget-cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            accept_opts.clone_for_budget_test(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let mut client_conn = connect_at(
+            addr,
+            &client_id,
+            &server_id.node_name,
+            "budget-cookie",
+            &connect_opts,
+        )
+        .await
+        .unwrap();
+        let mut server_conn = accept_task.await.unwrap();
+
+        let _ = client_conn
+            .send(DistMessage::Send {
+                to: Pid::new(Atom::from_static("n1@127.0.0.1"), 1, 0, 1),
+                message: Term::Binary(vec![0x55u8; 128 * 1024]),
+                trace_token: None,
+            })
+            .await;
+
+        let events = server_conn
+            .poll_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "128 KiB bulk transfer must be rejected under 64 KiB max_inflight_bulk_bytes"
+        );
+        let fatal = server_conn
+            .poll_with_timeout(Duration::from_millis(10))
+            .await
+            .expect_err("subsequent poll must return ProtocolViolation");
+        assert!(
+            matches!(fatal, QuicDistError::ProtocolViolation { .. }),
+            "expected ProtocolViolation, got {fatal:?}"
+        );
+    }
+
+    // 4. Two unclaimed `40 KiB` bulk streams (`80 KiB > 64 KiB` budget) rejected!
+    {
+        let mut accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        accept_opts.transport.bulk_threshold_bytes = 4 * 1024;
+        accept_opts.transport.max_inflight_bulk_bytes = 64 * 1024;
+        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+
+        let mut enc = erly_erldist::Connection::establish(
+            DFlags::default()
+                .clear(DFlag::DistHdrAtomCache)
+                .clear(DFlag::Fragments),
+            1,
+            1,
+        );
+        for seq in 1..=2u64 {
+            let tok = erly_erldist_quic::BulkTransferToken::new(99, seq);
+            let frame = enc
+                .send(DistMessage::Send {
+                    to: Pid::new(Atom::from_static("n1@127.0.0.1"), 1, 0, 1),
+                    message: Term::Binary(vec![0x33u8; 40 * 1024]),
+                    trace_token: None,
+                })
+                .unwrap();
+            let mut s = qconn.open_uni().await.unwrap();
+            s.write_all(&[0x02, 0x00]).await.unwrap();
+            s.write_all(&tok.0).await.unwrap();
+            s.write_all(&frame).await.unwrap();
+            let _ = s.finish();
+        }
+
+        let events = server_conn
+            .poll_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "two unclaimed 40 KiB bulk streams must trip 64 KiB connection-wide budget"
+        );
+    }
+}
+
+trait BudgetAcceptClone {
+    fn clone_for_budget_test(&self) -> Self;
+}
+impl BudgetAcceptClone for QuicAcceptOptions {
+    fn clone_for_budget_test(&self) -> Self {
+        Self {
+            cookie_resolver: self.cookie_resolver.clone(),
+            epmd_address: self.epmd_address,
+            handshake_timeout: self.handshake_timeout,
+            net_ticktime: self.net_ticktime,
+            tick_intensity: self.tick_intensity,
+            max_pending_writes_bytes: self.max_pending_writes_bytes,
+            backpressure_warn_pct: self.backpressure_warn_pct,
+            backpressure_recover_pct: self.backpressure_recover_pct,
+            tls: erly_erldist_quic::TlsServerConfig {
+                mode: self.tls.mode.clone(),
+                server_cert_chain: self.tls.server_cert_chain.clone(),
+                server_private_key: self.tls.server_private_key.clone_key(),
+                allowed_versions: self.tls.allowed_versions.clone(),
+                ocsp_response: self.tls.ocsp_response.clone(),
+            },
+            transport: self.transport.clone(),
+            dynamic_name_assigner: self.dynamic_name_assigner.clone(),
+        }
+    }
 }

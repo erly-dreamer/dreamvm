@@ -24,29 +24,34 @@ mutual-TLS X.509 CN/SAN node-name pinning (reused from
   notifications, and explicit `QuicDistConnection::sync_epoch` barriers.
 - **Stream Class 1 (`StreamClass::CausalLane(0..L)`, default `L = 64`)** --
   Persistent unidirectional QUIC streams opened lazily on demand. Every
-  distribution signal (`Link`, `UnlinkId`, `UnlinkIdAck`, `GroupLeader`,
-  `SendSender`, `Exit`, `PayloadExit`, `Exit2`, `PayloadExit2`, `MonitorP`,
-  `DemonitorP`, `MonitorPExit`, `PayloadMonitorPExit`, `RegSend`, `AliasSend`,
-  `AltactSigSend`, `SpawnRequest`, `SpawnReply`, `Send`) hashes its canonical
-  `(sender, target)` endpoint pair via `causal_lane_for(&msg, L)` onto the
-  exact same QUIC stream. Each causal lane owns its own independent
-  `erly_erldist::Connection` (`AtomCache` + `DFLAG_FRAGMENTS` reassembler), so
-  UDP packet reordering across lanes never races or corrupts `ATOM_CACHE_REF`
-  slot indices and packet loss on one lane causes zero stall on the other
-  `L - 1` lanes.
+  PID-targeted distribution signal (`Send`, `SendSender`, `Exit`, `PayloadExit`,
+  `Exit2`, `PayloadExit2`, `MonitorPExit` and `PayloadMonitorPExit` for both
+  `Pid` and `Name` origins, `Link`, `UnlinkId`, `UnlinkIdAck`, `GroupLeader`,
+  `SpawnReply`, `MonitorP(Pid)`, `DemonitorP(Pid)`, `AltactSigSend(Pid)`)
+  hashes `Pid(to)` via `causal_lane_for(&msg, L)` onto the exact same QUIC
+  stream (while `RegSend`/`MonitorP(Name)` hash `Name(to_name)`, `AliasSend`
+  hashes `Alias(alias)`, and `SpawnRequest` hashes `SpawnFrom(from)`). Each
+  causal lane owns its own independent `erly_erldist::Connection` (`AtomCache`
+  + `DFLAG_FRAGMENTS` reassembler), so UDP packet reordering across lanes never
+  races or corrupts `ATOM_CACHE_REF` slot indices and packet loss on one lane
+  causes zero stall on the other `L - 1` lanes.
 - **Stream Class 2 (`StreamClass::EphemeralBulk`, default `>= 256 KiB`)** --
   Dedicated short-lived unidirectional QUIC stream opened per large payload
   (`estimated_payload_bytes(&msg, threshold) >= threshold`), encoded as a
   self-contained passthrough distribution frame so zero lane `AtomCache` state
-  is mutated. A `22 B` ticket carrying a `16 B` `BulkTransferToken` travels in
-  sequence on the originating causal lane; the receiver's lane reader awaits
-  that token in `BulkRendezvous` before delivering subsequent frames on that
-  same lane, preserving strict per-pair FIFO while keeping small RPCs on all
-  other lanes completely unblocked.
-- **Session resumption & NAT/port rebinding** -- `QuicClientEndpoint` retains a
-  TLS 1.3 session store (`1-RTT` session ticket resumption plus `0-RTT`-safe
-  initiator `send_name` transmission when `allow_0rtt_handshake` is enabled)
-  and supports live UDP socket migration via `QuicClientEndpoint::rebind` and
+  is mutated. Inbound bulk streams read incrementally in `<= 64 KiB` chunks
+  under a connection-wide `max_inflight_bulk_bytes` budget (default `64 MiB`).
+  A `22 B` ticket carrying a `16 B` `BulkTransferToken` travels in sequence on
+  the originating causal lane; the receiver's lane reader awaits that token in
+  `BulkRendezvous` before delivering subsequent frames on that same lane,
+  preserving strict same-receiver FIFO while keeping small RPCs on all other
+  lanes completely unblocked.
+- **Session resumption & NAT/port rebinding** -- `QuicClientEndpoint` partitions
+  TLS 1.3 session stores by target `NodeName` (`1-RTT` session ticket
+  resumption plus `0-RTT`-safe initiator `send_name` transmission when
+  `allow_0rtt_handshake` is enabled, re-verifying `ServerSidePinVerifier`
+  against the resumed peer certificate chain) and supports live UDP socket
+  migration via `QuicClientEndpoint::rebind` and
   `QuicDistConnection::rebind_local_socket` without dropping distribution links.
 
 ### Public surface
@@ -56,6 +61,7 @@ pub const QUIC_DIST_ALPN: &[u8];
 pub const DEFAULT_CAUSAL_LANES: usize = 64;
 pub const MAX_CAUSAL_LANES: usize = 256;
 pub const DEFAULT_BULK_THRESHOLD_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_INFLIGHT_BULK_BYTES: usize = 64 * 1024 * 1024;
 pub const BULK_TICKET_FRAME_LEN: usize = 22;
 
 pub enum StreamClass {

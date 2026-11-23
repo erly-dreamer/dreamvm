@@ -6,33 +6,36 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use erly_epmd_tokio::{EpmdClient, PortResponse, TimeoutStage as EpmdTimeoutStage};
 use erly_erldist::{
     AcceptCookieResolver, CloseReason, DFlags, DistError, Framing, Handshake, HandshakeEvent,
     HandshakeIdentity, PeerInfo,
 };
-use erly_erldist_tls_tokio::ClientCertVerifier;
+use erly_erldist_tls_tokio::{ClientCertVerifier, VerifyError};
 use erly_erldist_tokio::{AliveResolution, DynamicNameAssigner, TimeoutStage};
 use erly_symbols::NodeName;
 use rustls::pki_types::CertificateDer;
 use tokio::time;
 
 use crate::config::{
-    QuicAcceptOptions, QuicConnectOptions, RecordingClientSessionStore, build_quic_client_config,
-    invoke_client_verifier_catching_panic, take_captured_verify_error,
+    PerNodeSessionStores, QuicAcceptOptions, QuicConnectOptions, RecordingClientSessionStore,
+    additional_server_verifier, build_quic_client_config, invoke_client_verifier_catching_panic,
+    invoke_server_verifier_catching_panic, take_captured_verify_error,
 };
 use crate::connection::{EstablishedQuicParams, QuicDistConnection};
 use crate::error::QuicDistError;
 use crate::lane::APP_ERR_CERT_VERIFY;
 
-/// Reusable client-side QUIC UDP endpoint that caches TLS 1.3 session tickets
-/// across reconnects (`1-RTT` / `0-RTT`-safe resumption) and supports live
-/// UDP socket rebinding across NAT/port changes via [`QuicClientEndpoint::rebind`].
+/// Reusable client-side QUIC UDP endpoint that partitions TLS 1.3 session
+/// tickets by target [`NodeName`] (`1-RTT` / `0-RTT`-safe resumption without
+/// cross-node ticket thrashing) and supports live UDP socket rebinding across
+/// NAT/port changes via [`QuicClientEndpoint::rebind`].
 #[derive(Clone)]
 pub struct QuicClientEndpoint {
     endpoint: quinn::Endpoint,
-    session_store: Arc<RecordingClientSessionStore>,
+    session_stores: Arc<PerNodeSessionStores>,
 }
 
 impl fmt::Debug for QuicClientEndpoint {
@@ -41,9 +44,12 @@ impl fmt::Debug for QuicClientEndpoint {
             .field("local_addr", &self.endpoint.local_addr())
             .field(
                 "session_tickets_stored",
-                &self.session_store.tickets_stored(),
+                &self.session_stores.total_tickets_stored(),
             )
-            .field("session_tickets_taken", &self.session_store.tickets_taken())
+            .field(
+                "session_tickets_taken",
+                &self.session_stores.total_tickets_taken(),
+            )
             .finish()
     }
 }
@@ -59,7 +65,7 @@ impl QuicClientEndpoint {
             })?;
         Ok(Self {
             endpoint,
-            session_store: RecordingClientSessionStore::new(256),
+            session_stores: PerNodeSessionStores::new(),
         })
     }
 
@@ -68,10 +74,16 @@ impl QuicClientEndpoint {
         self.endpoint.local_addr()
     }
 
-    /// Number of TLS 1.3 session tickets cached by this endpoint.
+    /// Total number of TLS 1.3 session tickets cached across all peer `NodeName`s.
     #[must_use]
     pub fn session_tickets_stored(&self) -> u64 {
-        self.session_store.tickets_stored()
+        self.session_stores.total_tickets_stored()
+    }
+
+    /// Number of TLS 1.3 session tickets cached specifically for `peer`.
+    #[must_use]
+    pub fn session_tickets_stored_for(&self, peer: &NodeName) -> u64 {
+        self.session_stores.tickets_stored_for(peer)
     }
 
     /// Rebind this client endpoint onto a new local UDP socket without tearing
@@ -95,10 +107,11 @@ impl QuicClientEndpoint {
     ) -> Result<QuicDistConnection, QuicDistError> {
         options.validate()?;
         let peer_addr = resolve_peer_via_epmd(peer, options).await?;
+        let session_store = self.session_stores.store_for(peer);
         connect_with_endpoint(
             &self.endpoint,
             false,
-            Arc::clone(&self.session_store),
+            session_store,
             peer_addr,
             local,
             peer,
@@ -109,7 +122,7 @@ impl QuicClientEndpoint {
     }
 
     /// Connect directly to `peer_addr` (bypassing EPMD) using this endpoint's
-    /// shared UDP socket and TLS 1.3 resumption cache.
+    /// shared UDP socket and per-`NodeName` TLS 1.3 resumption cache.
     pub async fn connect_at(
         &self,
         peer_addr: SocketAddr,
@@ -119,10 +132,11 @@ impl QuicClientEndpoint {
         options: &QuicConnectOptions,
     ) -> Result<QuicDistConnection, QuicDistError> {
         options.validate()?;
+        let session_store = self.session_stores.store_for(peer);
         connect_with_endpoint(
             &self.endpoint,
             false,
-            Arc::clone(&self.session_store),
+            session_store,
             peer_addr,
             local,
             peer,
@@ -272,7 +286,7 @@ async fn connect_with_endpoint(
     options: &QuicConnectOptions,
 ) -> Result<QuicDistConnection, QuicDistError> {
     let tickets_before = session_store.tickets_taken();
-    let (client_cfg, captured_verify_err) = build_quic_client_config(
+    let (client_cfg, captured_verify_err, shim_verified) = build_quic_client_config(
         &options.tls,
         peer.clone(),
         &options.transport,
@@ -295,9 +309,16 @@ async fn connect_with_endpoint(
         let (quinn_conn, mut ctrl_send, mut ctrl_recv) = if options.transport.allow_0rtt_handshake {
             match connecting.into_0rtt() {
                 Ok((conn_0rtt, zero_rtt_accepted)) => {
+                    // Re-verify `ServerSidePinVerifier` / `additional_verifier`
+                    // against the resumed ticket's peer certificate BEFORE
+                    // transmitting any 0-RTT `send_name` bytes!
+                    verify_resumed_server_cert(&conn_0rtt, options, peer)?;
                     let (mut send, recv) = conn_0rtt.open_bi().await?;
                     send.write_all(&initial_out).await?;
                     let accepted = zero_rtt_accepted.await;
+                    if !shim_verified.load(Ordering::Acquire) {
+                        verify_resumed_server_cert(&conn_0rtt, options, peer)?;
+                    }
                     if accepted {
                         used_0rtt = true;
                         (conn_0rtt, send, recv)
@@ -316,6 +337,9 @@ async fn connect_with_endpoint(
                             QuicDistError::Connection(e)
                         }
                     })?;
+                    if !shim_verified.load(Ordering::Acquire) {
+                        verify_resumed_server_cert(&conn, options, peer)?;
+                    }
                     let (mut send, recv) = conn.open_bi().await?;
                     send.write_all(&initial_out).await?;
                     (conn, send, recv)
@@ -329,6 +353,9 @@ async fn connect_with_endpoint(
                     QuicDistError::Connection(e)
                 }
             })?;
+            if !shim_verified.load(Ordering::Acquire) {
+                verify_resumed_server_cert(&conn, options, peer)?;
+            }
             let (mut send, recv) = conn.open_bi().await?;
             send.write_all(&initial_out).await?;
             (conn, send, recv)
@@ -441,6 +468,7 @@ async fn connect_with_endpoint(
                 backpressure_recover_pct: options.backpressure_recover_pct,
                 causal_lanes: options.transport.causal_lanes,
                 bulk_threshold_bytes: options.transport.bulk_threshold_bytes,
+                max_inflight_bulk_bytes: options.transport.max_inflight_bulk_bytes,
                 peer_cert,
                 session_resumed,
                 used_0rtt_handshake: used_0rtt,
@@ -558,6 +586,7 @@ pub(crate) async fn run_acceptor_handshake(
                 backpressure_recover_pct: options.backpressure_recover_pct,
                 causal_lanes: options.transport.causal_lanes,
                 bulk_threshold_bytes: options.transport.bulk_threshold_bytes,
+                max_inflight_bulk_bytes: options.transport.max_inflight_bulk_bytes,
                 peer_cert,
                 session_resumed: false,
                 used_0rtt_handshake: false,
@@ -652,6 +681,36 @@ fn encode_not_allowed_frame() -> [u8; 16] {
     frame[..4].copy_from_slice(&(status.len() as u32).to_be_bytes());
     frame[4..].copy_from_slice(status);
     frame
+}
+
+fn verify_resumed_server_cert(
+    quinn_conn: &quinn::Connection,
+    options: &QuicConnectOptions,
+    peer: &NodeName,
+) -> Result<(), QuicDistError> {
+    let Some(verifier) = additional_server_verifier(&options.tls) else {
+        return Ok(());
+    };
+    let certs = extract_peer_cert_chain(quinn_conn);
+    let Some((leaf, intermediates)) = certs.as_deref().and_then(|c| c.split_first()) else {
+        quinn_conn.close(
+            quinn::VarInt::from_u32(APP_ERR_CERT_VERIFY),
+            b"missing server cert on resumed session",
+        );
+        return Err(QuicDistError::TlsCertVerification(VerifyError::new(
+            "resumed TLS 1.3 session retained no server certificate chain",
+        )));
+    };
+    if let Err(err) =
+        invoke_server_verifier_catching_panic(verifier.as_ref(), leaf, intermediates, peer)
+    {
+        quinn_conn.close(
+            quinn::VarInt::from_u32(APP_ERR_CERT_VERIFY),
+            b"server cert pin rejected on resumption",
+        );
+        return Err(QuicDistError::TlsCertVerification(err));
+    }
+    Ok(())
 }
 
 fn classify_handshake_close(reason: CloseReason) -> QuicDistError {

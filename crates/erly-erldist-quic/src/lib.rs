@@ -8,8 +8,8 @@
 //! | Stream Class | QUIC Stream Mapping | Ordering & Isolation Guarantee |
 //! | :--- | :--- | :--- |
 //! | **0. Control & Heartbeat** | `1` dedicated bidirectional stream | Runs the `Framing::Packet4` distribution handshake, `0x0000_0000` keepalive ticks, `GOAWAY`, and explicit [`QuicDistConnection::sync_epoch`] barriers. |
-//! | **1. Causal Actor Lanes (`0..L`, default `64`)** | `L` persistent unidirectional streams (`lane = causal_lane_for(&msg, L)`) | Every signal (`LINK`, `SEND_SENDER`, `EXIT2`, `MONITOR_P`, `ALIAS_SEND`, `REG_SEND`) for a `(sender, target)` pair maps to the exact same QUIC stream with its own per-lane `AtomCache`, so UDP packet loss or reordering on one lane causes zero stall and zero `ATOM_CACHE_REF` race on the other `L - 1` lanes. |
-//! | **2. Ephemeral Bulk Streams (`>= 256 KiB`)** | Short-lived unidirectional stream per large payload | Bound back to the originating causal lane by a `16 B` [`BulkTransferToken`] (`22 B` ticket on the causal lane) so same-pair causal FIFO holds while multi-megabyte transfers never block small RPCs on other lanes. |
+//! | **1. Causal Actor Lanes (`0..L`, default `64`)** | `L` persistent unidirectional streams (`lane = causal_lane_for(&msg, L)`) | Every PID-targeted signal (`SEND`, `SEND_SENDER`, `EXIT*`, `MONITOR_P_EXIT*` including `{RegName, Node}` `'DOWN'`, `LINK`, `UNLINK_ID*`, `GROUP_LEADER`, `SPAWN_REPLY`) hashes `Pid(to)` onto the exact same QUIC stream with its own per-lane `AtomCache`, so UDP packet loss or reordering on one lane causes zero stall and zero `ATOM_CACHE_REF` race on the other `L - 1` lanes. |
+//! | **2. Ephemeral Bulk Streams (`>= 256 KiB`)** | Short-lived unidirectional stream per large payload | Bound back to the originating causal lane by a `16 B` [`BulkTransferToken`] (`22 B` ticket on the causal lane) and reassembled in bounded `<= 64 KiB` chunks under [`DEFAULT_MAX_INFLIGHT_BULK_BYTES`] so same-receiver causal FIFO holds while multi-megabyte transfers never block small RPCs on other lanes. |
 //!
 //! ## Quick start
 //!
@@ -108,6 +108,7 @@ pub use error::QuicDistError;
 pub use handshake::{QuicClientEndpoint, connect, connect_at};
 pub use lane::{
     BULK_TICKET_FRAME_LEN, BulkTransferToken, DEFAULT_BULK_THRESHOLD_BYTES, DEFAULT_CAUSAL_LANES,
-    MAX_CAUSAL_LANES, QUIC_DIST_ALPN, StreamClass, causal_lane_for, estimated_payload_bytes,
+    DEFAULT_MAX_INFLIGHT_BULK_BYTES, MAX_CAUSAL_LANES, QUIC_DIST_ALPN, StreamClass,
+    causal_lane_for, estimated_payload_bytes,
 };
 pub use listener::{QuicDistListener, QuicDistListenerNoEpmd, bind, bind_without_epmd};

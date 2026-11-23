@@ -1,10 +1,11 @@
 //! QUIC + TLS 1.3 configuration, transport tuning, and session-resumption
 //! caches for `erly-erldist-quic`.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +25,8 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
 use crate::error::QuicDistError;
 use crate::lane::{
-    DEFAULT_BULK_THRESHOLD_BYTES, DEFAULT_CAUSAL_LANES, MAX_CAUSAL_LANES, QUIC_DIST_ALPN,
+    DEFAULT_BULK_THRESHOLD_BYTES, DEFAULT_CAUSAL_LANES, DEFAULT_MAX_INFLIGHT_BULK_BYTES,
+    MAX_CAUSAL_LANES, QUIC_DIST_ALPN,
 };
 
 // ---------------------------------------------------------------------------
@@ -46,6 +48,11 @@ pub struct QuicTransportTuning {
     ///
     /// Default: [`DEFAULT_BULK_THRESHOLD_BYTES`] (`256 KiB`).
     pub bulk_threshold_bytes: usize,
+    /// Connection-wide inbound byte budget across active Stream Class 2 bulk
+    /// reads and unclaimed `BulkRendezvous` entries.
+    ///
+    /// Default: [`DEFAULT_MAX_INFLIGHT_BULK_BYTES`] (`64 MiB`).
+    pub max_inflight_bulk_bytes: usize,
     /// Per-stream QUIC receive window in bytes. Default: `2 MiB`.
     pub stream_receive_window_bytes: u32,
     /// Connection-wide QUIC receive window in bytes. Default: `32 MiB`.
@@ -78,6 +85,7 @@ impl Default for QuicTransportTuning {
         Self {
             causal_lanes: DEFAULT_CAUSAL_LANES,
             bulk_threshold_bytes: DEFAULT_BULK_THRESHOLD_BYTES,
+            max_inflight_bulk_bytes: DEFAULT_MAX_INFLIGHT_BULK_BYTES,
             stream_receive_window_bytes: 2 * 1024 * 1024,
             receive_window_bytes: 32 * 1024 * 1024,
             send_window_bytes: 32 * 1024 * 1024,
@@ -102,6 +110,13 @@ impl QuicTransportTuning {
         if self.bulk_threshold_bytes < 1024 {
             return Err(QuicDistError::InvalidConfig {
                 reason: "bulk_threshold_bytes must be at least 1024 bytes",
+            });
+        }
+        if self.max_inflight_bulk_bytes < self.bulk_threshold_bytes
+            || self.max_inflight_bulk_bytes > DEFAULT_MAX_INFLIGHT_BULK_BYTES
+        {
+            return Err(QuicDistError::InvalidConfig {
+                reason: "max_inflight_bulk_bytes must be in bulk_threshold_bytes..=64 MiB",
             });
         }
         if (self.max_concurrent_uni_streams as usize) <= self.causal_lanes {
@@ -371,6 +386,79 @@ fn validate_common_timings(
 // RecordingClientSessionStore (tracks 1-RTT / 0-RTT TLS 1.3 ticket reuse)
 // ---------------------------------------------------------------------------
 
+const MAX_CACHED_PEER_NODES: usize = 1024;
+const PER_NODE_SESSION_CAPACITY: usize = 32;
+
+/// Bounded per-target-`NodeName` TLS 1.3 session store map so distinct BEAM
+/// nodes sharing a host (`n1@host` vs `n2@host`) never thrash or cross-reuse
+/// each other's PSK session tickets.
+#[derive(Debug)]
+pub(crate) struct PerNodeSessionStores {
+    inner: Mutex<PerNodeStoresInner>,
+}
+
+#[derive(Debug)]
+struct PerNodeStoresInner {
+    order: VecDeque<NodeName>,
+    stores: HashMap<NodeName, Arc<RecordingClientSessionStore>>,
+}
+
+impl PerNodeSessionStores {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(PerNodeStoresInner {
+                order: VecDeque::new(),
+                stores: HashMap::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn store_for(&self, peer: &NodeName) -> Arc<RecordingClientSessionStore> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.stores.get(peer) {
+            return Arc::clone(existing);
+        }
+        while guard.stores.len() >= MAX_CACHED_PEER_NODES {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.stores.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let store = RecordingClientSessionStore::new(PER_NODE_SESSION_CAPACITY);
+        guard.order.push_back(peer.clone());
+        guard.stores.insert(peer.clone(), Arc::clone(&store));
+        store
+    }
+
+    pub(crate) fn total_tickets_stored(&self) -> u64 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stores.values().map(|s| s.tickets_stored()).sum()
+    }
+
+    pub(crate) fn total_tickets_taken(&self) -> u64 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stores.values().map(|s| s.tickets_taken()).sum()
+    }
+
+    pub(crate) fn tickets_stored_for(&self, peer: &NodeName) -> u64 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stores.get(peer).map_or(0, |s| s.tickets_stored())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RecordingClientSessionStore {
     inner: rustls::client::ClientSessionMemoryCache,
@@ -462,13 +550,28 @@ fn clone_private_key(key: &PrivateKeyDer<'static>) -> PrivateKeyDer<'static> {
 
 pub(crate) type CapturedVerifyError = Arc<Mutex<Option<VerifyError>>>;
 
+pub(crate) fn additional_server_verifier(tls: &TlsConfig) -> Option<&Arc<dyn ServerCertVerifier>> {
+    match &tls.mode {
+        TlsClientMode::Insecure => None,
+        TlsClientMode::ServerAuth {
+            additional_verifier,
+            ..
+        }
+        | TlsClientMode::MutualAuth {
+            additional_verifier,
+            ..
+        } => additional_verifier.as_ref(),
+    }
+}
+
 pub(crate) fn build_quic_client_config(
     tls: &TlsConfig,
     peer_node: NodeName,
     tuning: &QuicTransportTuning,
     session_store: Arc<RecordingClientSessionStore>,
-) -> Result<(quinn::ClientConfig, CapturedVerifyError), QuicDistError> {
+) -> Result<(quinn::ClientConfig, CapturedVerifyError, Arc<AtomicBool>), QuicDistError> {
     let captured_err: CapturedVerifyError = Arc::new(Mutex::new(None));
+    let shim_verified = Arc::new(AtomicBool::new(false));
     let provider = ensure_ring_provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -497,6 +600,7 @@ pub(crate) fn build_quic_client_config(
                 peer_node,
                 require_ocsp_staple: tls.require_ocsp_staple,
                 captured_err: Arc::clone(&captured_err),
+                shim_verified: Arc::clone(&shim_verified),
             });
             builder
                 .dangerous()
@@ -523,6 +627,7 @@ pub(crate) fn build_quic_client_config(
                 peer_node,
                 require_ocsp_staple: tls.require_ocsp_staple,
                 captured_err: Arc::clone(&captured_err),
+                shim_verified: Arc::clone(&shim_verified),
             });
             builder
                 .dangerous()
@@ -545,7 +650,7 @@ pub(crate) fn build_quic_client_config(
         .map_err(QuicDistError::QuicCryptoConfig)?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(Arc::new(tuning.to_quinn_transport_config()?));
-    Ok((client_cfg, captured_err))
+    Ok((client_cfg, captured_err, shim_verified))
 }
 
 pub(crate) fn build_quic_server_config(
@@ -638,6 +743,24 @@ pub(crate) fn take_captured_verify_error(slot: &CapturedVerifyError) -> Option<V
         .take()
 }
 
+pub(crate) fn invoke_server_verifier_catching_panic(
+    verifier: &dyn ServerCertVerifier,
+    peer_cert: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    peer_node: &NodeName,
+) -> Result<(), VerifyError> {
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        verifier.verify(peer_cert, intermediates, peer_node)
+    }));
+    match res {
+        Ok(inner) => inner,
+        Err(payload) => Err(VerifyError::new(format!(
+            "verifier panicked: {}",
+            panic_payload_string(payload.as_ref())
+        ))),
+    }
+}
+
 pub(crate) fn invoke_client_verifier_catching_panic(
     verifier: &dyn ClientCertVerifier,
     peer_cert: &CertificateDer<'_>,
@@ -672,6 +795,7 @@ struct QuicServerVerifierShim {
     peer_node: NodeName,
     require_ocsp_staple: bool,
     captured_err: CapturedVerifyError,
+    shim_verified: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for QuicServerVerifierShim {
@@ -741,6 +865,7 @@ impl RustlsServerVerifier for QuicServerVerifierShim {
                 }
             }
         }
+        self.shim_verified.store(true, Ordering::Release);
         Ok(ServerCertVerified::assertion())
     }
 

@@ -9,12 +9,17 @@
 //!    shutdown markers, and explicit epoch synchronization barriers.
 //! 2. **Stream Class 1 (`StreamClass::CausalLane(0..L)`)** — Up to `L`
 //!    (default `64`) persistent unidirectional QUIC streams opened lazily on
-//!    demand. Every distribution signal between a given `(SenderKey, TargetKey)`
-//!    pair hashes deterministically to the same lane (`lane = hash & (L - 1)`),
-//!    preserving strict OTP per-pair causal FIFO while packet loss on one lane
-//!    never stalls the other `L - 1` lanes. Each causal lane owns its own
-//!    independent `AtomCache`, so UDP packet reordering across lanes can never
-//!    corrupt `ATOM_CACHE_REF` indices.
+//!    demand. Every distribution signal hashes its canonical destination
+//!    endpoint (`Pid(to)` for all PID-targeted mailbox/exit/monitor-down/link
+//!    signals including `{RegName, Node}` `'DOWN'`, `Name(to_name)` for
+//!    registered-name targets, `Alias(alias)` for alias replies, and
+//!    `SpawnFrom(from)` for spawn requests) to a deterministic lane
+//!    (`lane = hash & (L - 1)`), preserving strict OTP causal FIFO across
+//!    `Send`, `SendSender`, `Exit*`, and `{RegName, Node}` `MonitorPExit*` to
+//!    the same receiver while packet loss on one lane never stalls the other
+//!    `L - 1` lanes. Each causal lane owns its own independent `AtomCache`, so
+//!    UDP packet reordering across lanes can never corrupt `ATOM_CACHE_REF`
+//!    indices.
 //! 3. **Stream Class 2 (`StreamClass::EphemeralBulk`)** — Short-lived
 //!    unidirectional QUIC stream opened per `>= bulk_threshold_bytes`
 //!    (default `256 KiB`) payload. Bound back to the sender's causal lane by a
@@ -39,6 +44,10 @@ pub const MAX_CAUSAL_LANES: usize = 256;
 /// Default payload byte threshold (`256 KiB`) at or above which outbound
 /// messages are routed onto a dedicated [`StreamClass::EphemeralBulk`] stream.
 pub const DEFAULT_BULK_THRESHOLD_BYTES: usize = 256 * 1024;
+
+/// Default connection-wide inbound byte budget (`64 MiB`) across active
+/// [`StreamClass::EphemeralBulk`] reads and unclaimed `BulkRendezvous` entries.
+pub const DEFAULT_MAX_INFLIGHT_BULK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Wire length of a Stream Class 2 completion ticket emitted on a causal lane:
 /// `len(4) + ETF_VERSION(1) + TAG_QUIC_BULK_TICKET(1) + token(16) = 22` bytes.
@@ -133,7 +142,7 @@ enum EndpointKey<'a> {
     Pid(&'a Pid),
     Name(&'a Atom),
     Alias(&'a Ref),
-    NodeSpawn,
+    SpawnFrom(&'a Pid),
     Anonymous,
 }
 
@@ -173,7 +182,13 @@ fn hash_endpoint(mut h: u64, key: EndpointKey<'_>) -> u64 {
             }
             h
         }
-        EndpointKey::NodeSpawn => fnv_mix_bytes(h, &[0x04]),
+        EndpointKey::SpawnFrom(pid) => {
+            h = fnv_mix_bytes(h, &[0x04]);
+            h = fnv_mix_bytes(h, pid.node().as_bytes());
+            h = fnv_mix_u32(h, pid.id());
+            h = fnv_mix_u32(h, pid.serial());
+            fnv_mix_u32(h, pid.creation())
+        }
         EndpointKey::Anonymous => fnv_mix_bytes(h, &[0x05]),
     }
 }
@@ -205,51 +220,43 @@ fn altact_target_key(target: &AltactTarget) -> EndpointKey<'_> {
 /// for `msg`.
 ///
 /// `lane_count` must be a power of two in `1..=MAX_CAUSAL_LANES` (for example
-/// [`DEFAULT_CAUSAL_LANES`] = `64`). Every OTP signal and message sharing the
-/// same `(sender, target)` identity pair maps to the exact same lane.
+/// [`DEFAULT_CAUSAL_LANES`] = `64`). All PID-targeted mailbox/exit/monitor-down
+/// signals (`Send`, `SendSender`, `Exit*`, `PayloadExit*`, `MonitorPExit*` for
+/// both `Pid` and `Name` origins, `Link`, `UnlinkId*`, `GroupLeader`,
+/// `SpawnReply`, `MonitorP(Pid)`, `DemonitorP(Pid)`, `AltactSigSend(Pid)`) hash
+/// `EndpointKey::Pid(to)` so signals targeting the same receiver `Pid` can
+/// never overtake one another across lanes.
 #[must_use]
 pub fn causal_lane_for(msg: &DistMessage, lane_count: usize) -> usize {
     debug_assert!(
         lane_count.is_power_of_two() && (1..=MAX_CAUSAL_LANES).contains(&lane_count),
         "lane_count must be a power of two in 1..={MAX_CAUSAL_LANES}"
     );
-    let (sender, target) = match msg {
-        DistMessage::Link { from, to }
-        | DistMessage::GroupLeader { from, to }
-        | DistMessage::UnlinkId { from, to, .. }
-        | DistMessage::UnlinkIdAck { from, to, .. }
-        | DistMessage::Exit { from, to, .. }
-        | DistMessage::Exit2 { from, to, .. }
-        | DistMessage::SendSender { from, to, .. }
-        | DistMessage::PayloadExit { from, to, .. }
-        | DistMessage::PayloadExit2 { from, to, .. } => {
-            (EndpointKey::Pid(from), EndpointKey::Pid(to))
+    let target_key = match msg {
+        DistMessage::Link { to, .. }
+        | DistMessage::Send { to, .. }
+        | DistMessage::SendSender { to, .. }
+        | DistMessage::GroupLeader { to, .. }
+        | DistMessage::UnlinkId { to, .. }
+        | DistMessage::UnlinkIdAck { to, .. }
+        | DistMessage::Exit { to, .. }
+        | DistMessage::Exit2 { to, .. }
+        | DistMessage::PayloadExit { to, .. }
+        | DistMessage::PayloadExit2 { to, .. }
+        | DistMessage::MonitorPExit { to, .. }
+        | DistMessage::PayloadMonitorPExit { to, .. }
+        | DistMessage::SpawnReply { to, .. } => EndpointKey::Pid(to),
+        DistMessage::RegSend { to_name, .. } => EndpointKey::Name(to_name),
+        DistMessage::MonitorP { to, .. } | DistMessage::DemonitorP { to, .. } => {
+            monitor_target_key(to)
         }
-        DistMessage::Send { to, .. } => (EndpointKey::Anonymous, EndpointKey::Pid(to)),
-        DistMessage::RegSend { from, to_name, .. } => {
-            (EndpointKey::Pid(from), EndpointKey::Name(to_name))
-        }
-        DistMessage::MonitorP { from, to, .. } | DistMessage::DemonitorP { from, to, .. } => {
-            (EndpointKey::Pid(from), monitor_target_key(to))
-        }
-        DistMessage::MonitorPExit { from, to, .. }
-        | DistMessage::PayloadMonitorPExit { from, to, .. } => {
-            (monitor_target_key(from), EndpointKey::Pid(to))
-        }
-        DistMessage::AliasSend { from, alias, .. } => {
-            (EndpointKey::Pid(from), EndpointKey::Alias(alias))
-        }
-        DistMessage::SpawnRequest { from, .. } => (EndpointKey::Pid(from), EndpointKey::NodeSpawn),
-        DistMessage::SpawnReply { to, .. } => (EndpointKey::NodeSpawn, EndpointKey::Pid(to)),
-        DistMessage::AltactSigSend { from, to, .. } => {
-            (EndpointKey::Pid(from), altact_target_key(to))
-        }
-        _ => (EndpointKey::Anonymous, EndpointKey::Anonymous),
+        DistMessage::AliasSend { alias, .. } => EndpointKey::Alias(alias),
+        DistMessage::SpawnRequest { from, .. } => EndpointKey::SpawnFrom(from),
+        DistMessage::AltactSigSend { to, .. } => altact_target_key(to),
+        _ => EndpointKey::Anonymous,
     };
 
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = hash_endpoint(h, sender);
-    h = hash_endpoint(h, target);
+    let h = hash_endpoint(0xcbf2_9ce4_8422_2325, target_key);
     (splitmix64(h) as usize) & (lane_count - 1)
 }
 
@@ -430,13 +437,29 @@ mod tests {
         };
         let unlink = DistMessage::UnlinkId {
             id: 99,
-            from: a,
+            from: a.clone(),
+            to: b.clone(),
+        };
+        let anon_send = DistMessage::Send {
+            to: b.clone(),
+            message: Term::SmallInteger(8),
+            trace_token: None,
+        };
+        let regname_down = DistMessage::PayloadMonitorPExit {
+            from: MonitorTarget::Name(Atom::from_static("srv")),
             to: b,
+            ref_: r,
+            reason: Term::Atom(Atom::from_static("noproc")),
         };
 
         let expected = causal_lane_for(&link, DEFAULT_CAUSAL_LANES);
         assert_eq!(causal_lane_for(&mon, DEFAULT_CAUSAL_LANES), expected);
         assert_eq!(causal_lane_for(&send, DEFAULT_CAUSAL_LANES), expected);
+        assert_eq!(causal_lane_for(&anon_send, DEFAULT_CAUSAL_LANES), expected);
+        assert_eq!(
+            causal_lane_for(&regname_down, DEFAULT_CAUSAL_LANES),
+            expected
+        );
         assert_eq!(causal_lane_for(&exit2, DEFAULT_CAUSAL_LANES), expected);
         assert_eq!(causal_lane_for(&unlink, DEFAULT_CAUSAL_LANES), expected);
     }
