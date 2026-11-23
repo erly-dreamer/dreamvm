@@ -25,7 +25,6 @@ erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
-thiserror = { workspace = true }
 rand = { workspace = true }
 console-subscriber = { version = "0.4", optional = true }
 

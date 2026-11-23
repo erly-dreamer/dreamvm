@@ -24,6 +24,5 @@ serde = { workspace = true, optional = true }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
 
 [lints]

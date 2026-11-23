@@ -33,6 +33,5 @@ serde = { workspace = true, optional = true }
 [dev-dependencies]
 # The round-trip tests parse fixtures via the reader, re-encode, and
 # re-parse to assert section/field fidelity.
-erly-crashdump = { path = "../erly-crashdump", version = "0.1.0" }
 
 [lints]

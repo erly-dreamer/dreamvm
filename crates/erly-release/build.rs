@@ -22,14 +22,12 @@ fn main() {
     if !minimal_path.exists() {
         let tar_bytes = build_minimal_tar();
         std::fs::write(&minimal_path, &tar_bytes).expect("writing minimal_release.tar");
-        eprintln!("cargo:warning=generated {}", minimal_path.display());
     }
 
     if !comprehensive_path.exists() {
         let gz_bytes = build_comprehensive_tar_gz();
         std::fs::write(&comprehensive_path, &gz_bytes)
             .expect("writing comprehensive_release.tar.gz");
-        eprintln!("cargo:warning=generated {}", comprehensive_path.display());
     }
 
     // Re-run only if build.rs itself changes.

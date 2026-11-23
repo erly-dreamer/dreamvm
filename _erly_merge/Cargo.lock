@@ -1229,7 +1229,6 @@ name = "erly-anchor"
 version = "0.1.0"
 dependencies = [
  "erly-companion-beams",
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -1288,7 +1287,6 @@ name = "erly-app-runtime-blocking"
 version = "0.1.0"
 dependencies = [
  "erly-app-runtime",
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -1399,7 +1397,6 @@ dependencies = [
  "erly-app-runtime",
  "erly-code",
  "erly-companion-beams",
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -1435,7 +1432,6 @@ version = "0.1.0"
 dependencies = [
  "erly-cluster",
  "erly-dist-pool-blocking",
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -1451,7 +1447,6 @@ version = "0.1.0"
 dependencies = [
  "erly-cluster",
  "erly-code",
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -1509,7 +1504,6 @@ name = "erly-code-blocking"
 version = "0.1.0"
 dependencies = [
  "erly-code",
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -1796,7 +1790,6 @@ dependencies = [
  "erly-rpc",
  "erly-symbols",
  "rand 0.9.4",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1813,7 +1806,6 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "rand 0.9.4",
- "thiserror 2.0.18",
  "tokio",
 ]
 
@@ -1942,7 +1934,6 @@ dependencies = [
 name = "erly-eprof-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-eprof",
  "erly-erldist",
  "erly-erldist-blocking",
@@ -2089,8 +2080,6 @@ dependencies = [
  "erly-erldist-tls-blocking",
  "erly-erldist-tokio",
  "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
  "erly-symbols",
  "if-addrs",
  "rcgen",
@@ -2113,7 +2102,6 @@ dependencies = [
  "erly-erldist-blocking",
  "erly-etf",
  "erly-otp-harness",
- "erly-rpc",
  "erly-symbols",
  "thiserror 2.0.18",
  "tokio",
@@ -2220,7 +2208,6 @@ dependencies = [
 name = "erly-file-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2405,7 +2392,6 @@ dependencies = [
 name = "erly-global-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2494,7 +2480,6 @@ dependencies = [
 name = "erly-instrument-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2824,7 +2809,6 @@ dependencies = [
 name = "erly-persistent-term-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2870,7 +2854,6 @@ dependencies = [
 name = "erly-pg-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2952,7 +2935,6 @@ dependencies = [
 name = "erly-port-info-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2998,7 +2980,6 @@ dependencies = [
 name = "erly-process-info-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -3184,7 +3165,6 @@ dependencies = [
 name = "erly-supervisor-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -3274,7 +3254,6 @@ dependencies = [
 name = "erly-sys-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -3320,7 +3299,6 @@ dependencies = [
 name = "erly-system-info-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",

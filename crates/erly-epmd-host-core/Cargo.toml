@@ -20,6 +20,5 @@ description = "Sans-io EPMD daemon: server-side registration-table state machine
 erly-epmd = { path = "../erly-epmd", version = "0.1.0" }
 
 [dev-dependencies]
-erly-epmd = { path = "../erly-epmd", version = "0.1.0" }
 
 [lints]

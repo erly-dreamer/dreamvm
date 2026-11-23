@@ -46,7 +46,6 @@ libc = { workspace = true }
 # Dev-deps only: the layer rule applies to non-dev deps; erly-otp-harness
 # is excluded from the layer map, so check-layers does not fire on these.
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
 erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }

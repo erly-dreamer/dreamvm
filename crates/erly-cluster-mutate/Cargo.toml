@@ -25,11 +25,7 @@ erly-code = { path = "../erly-code", version = "0.1.0" }
 erly-supervisor = { path = "../erly-supervisor", version = "0.1.0" }
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
 erly-cluster = { path = "../erly-cluster", version = "0.1.0" }
 serde = { workspace = true, features = ["derive"] }

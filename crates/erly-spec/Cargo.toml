@@ -26,8 +26,5 @@ toml = "0.8"
 # absform ETF hex back into a `Module`. These crates are already
 # direct deps; listing them again as dev-deps is a no-op but
 # makes the test's reach explicit.
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 
 [lints]

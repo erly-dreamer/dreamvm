@@ -20,8 +20,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 

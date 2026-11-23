@@ -20,7 +20,6 @@ thiserror.workspace = true
 crossbeam-channel = "0.5"
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }

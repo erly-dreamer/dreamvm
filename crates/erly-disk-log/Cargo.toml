@@ -24,6 +24,5 @@ md-5 = { workspace = true }
 proptest = "1"
 toml = { workspace = true }
 serde = { version = "1", features = ["derive"] }
-md-5 = { workspace = true }
 
 [lints]

@@ -53,7 +53,6 @@ thiserror.workspace = true
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0", features = ["test-helpers"] }
-erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 

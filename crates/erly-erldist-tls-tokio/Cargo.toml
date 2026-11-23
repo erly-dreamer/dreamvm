@@ -34,10 +34,8 @@ bytes = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 if-addrs = { workspace = true }
 # rcgen for in-memory cert generation in unit tests.
