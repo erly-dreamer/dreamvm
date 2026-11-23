@@ -1752,7 +1752,7 @@ fn longest_common_impl<'call>(
     });
     let extra = u32::try_from(scanned >> 10).unwrap_or(u32::MAX);
     if extra > 0 {
-        crate::registry::charge_reductions(1u32.saturating_add(extra));
+        env.ctx.charge_work(extra);
     }
     BifRet::ok(BifVal::small(common as i64))
 }
@@ -3357,7 +3357,7 @@ fn characters_to_utf8_streamed<'call>(
     {
         let extra = u32::try_from(bytes.len() >> 10).unwrap_or(u32::MAX);
         if extra > 0 {
-            crate::registry::charge_reductions(1u32.saturating_add(extra));
+            env.ctx.charge_work(extra);
         }
         return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
     }
@@ -3375,10 +3375,7 @@ fn characters_to_utf8_streamed<'call>(
     );
     match step {
         Utf8ChunkStep::Done => {
-            let extra = u32::try_from(out_buf.len() >> 8).unwrap_or(u32::MAX);
-            if extra > 0 {
-                crate::registry::charge_reductions(1u32.saturating_add(extra));
-            }
+            env.ctx.charge_bytes(out_buf.len());
             let bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
             BifRet::ok(BifVal::from_raw_unchecked_call(bin))
         }
@@ -3386,7 +3383,7 @@ fn characters_to_utf8_streamed<'call>(
             let extra =
                 u32::try_from(processed >> UNICODE_ELEMENTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
             if extra > 0 {
-                crate::registry::charge_reductions(1u32.saturating_add(extra));
+                env.ctx.charge_work(extra);
             }
             crate::compat_v1_shim::yield_core_bif(
                 Box::new(CharactersToUtf8 { in_enc, out_buf }),

@@ -57,6 +57,7 @@ pub enum FlightKind {
     Gc = 8,
     BoundaryCross = 9,
     Dirty = 10,
+    SliceOverrun = 11,
 }
 
 impl FlightKind {
@@ -74,6 +75,7 @@ impl FlightKind {
             8 => Self::Gc,
             9 => Self::BoundaryCross,
             10 => Self::Dirty,
+            11 => Self::SliceOverrun,
             _ => Self::Empty,
         }
     }
@@ -93,6 +95,7 @@ impl FlightKind {
             Self::Gc => "gc",
             Self::BoundaryCross => "boundary_cross",
             Self::Dirty => "dirty",
+            Self::SliceOverrun => "slice_overrun",
         }
     }
 }

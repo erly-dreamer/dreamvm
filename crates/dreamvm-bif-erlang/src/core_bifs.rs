@@ -1598,8 +1598,7 @@ fn cbif_atomics_info_1<'call>(
     let [ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some((len, signed)) =
-        with_atomics(env, ref_v.raw(), |r| Some((r.cells.len(), r.signed)))
+    let Some((len, signed)) = with_atomics(env, ref_v.raw(), |r| Some((r.cells.len(), r.signed)))
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -2384,8 +2383,7 @@ fn cbif_erts_internal_counters_info_1<'call>(
     let [ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some((len, memory)) =
-        with_counters(env, *ref_v, |c, _| Some((c.len, c.memory_bytes())))
+    let Some((len, memory)) = with_counters(env, *ref_v, |c, _| Some((c.len, c.memory_bytes())))
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -3074,7 +3072,9 @@ fn run_single_or_global<'call>(
 
     if let Ok(Ok(run)) = &single_res {
         let scanned = re_scan_reductions(run, &subject, ropts.offset);
-        dreamvm_core_bif::registry::charge_reductions(1 + scanned);
+        if scanned > 0 {
+            call.charge_extra_reductions(scanned);
+        }
     }
     match single_res {
         Ok(Ok(RunResult::Nomatch)) => call.return_atom_str("nomatch"),

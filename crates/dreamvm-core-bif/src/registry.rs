@@ -2,6 +2,7 @@
 //! covering hot OTP 29 BIFs across `erlang:*`, `lists:*`, `maps:*`, `binary:*`, and `ets:*`,
 //! returning single-register `BifRet<'call>` (`8 B` in `rax`, `ERR_SENTINEL_TAG = 0x7D`).
 
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -35,7 +36,7 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
     EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN,
     HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_TUPLE,
+    TAG_OVERFLOW, TAG_TUPLE,
 };
 
 static FALLBACK_ETS: LazyLock<EtsRegistry> = LazyLock::new(EtsRegistry::new);
@@ -724,7 +725,6 @@ struct DevBifEntry {
     function: &'static str,
     arity: u8,
     is_public: bool,
-    base_cost: u32,
     func: CoreBifFn,
     crate_name: &'static str,
     dylib_gen: u32,
@@ -734,10 +734,418 @@ struct DevBifEntry {
 struct DevBifTable {
     slot_overrides: HashMap<usize, DevBifEntry>,
     dynamic_entries: Vec<DevBifEntry>,
+    dynamic_adaptive: Vec<Arc<AdaptiveBifSlot>>,
     public_index: HashMap<(&'static str, &'static str, u8), usize>,
     all_index: HashMap<(&'static str, &'static str, u8), usize>,
     crate_generations: HashMap<&'static str, u32>,
 }
+
+/// Target hardware CPU nanoseconds corresponding to one BEAM reduction (`~0.6 ms` per `4,000` reds).
+pub const TARGET_NS_PER_RED: u64 = 150;
+/// Turn-boundary slice-overrun threshold (`2 ms`) forcing immediate yield on `RealDriver`.
+pub const SLICE_OVERRUN_THRESHOLD_NS: u64 = 2_000_000;
+/// EWMA CPU threshold (`1 ms = 1,000 us`) for hysteresis-gated fairness warnings.
+pub const FAIRNESS_WARN_CPU_US: u32 = 1_000;
+/// Minimum slice overruns required before emitting a routine-unfairness warning.
+pub const FAIRNESS_WARN_OVERRUNS: u32 = 3;
+/// Maximum adaptive reductions billed by a single synchronous `CoreBifRegistry` call.
+pub const MAX_ADAPTIVE_BIF_REDS: u32 = 4_000;
+/// Terminal `warmup_stage` (`8`) after exponential cold-start calibration (`1..256`).
+pub const WARMUP_STAGE_WARMED: u8 = 8;
+
+const WARMUP_MASKS: [u32; 8] = [0, 1, 3, 7, 15, 31, 63, 255];
+
+/// Read-only snapshot of live hardware-calibrated reduction statistics for a `CoreBifRegistry` slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveBifStats {
+    pub slot: usize,
+    pub module: &'static str,
+    pub function: &'static str,
+    pub arity: u8,
+    pub is_rustler_nif: bool,
+    pub base_cost: u16,
+    pub per_kb_cost: u16,
+    pub warmup_stage: u8,
+    pub overrun_count: u32,
+    pub ewma_cpu_us: u32,
+    pub max_cpu_us: u32,
+    pub fairness_warnings: u32,
+}
+
+/// Hysteresis-gated fairness warning emitted when a warm synchronous native function
+/// routinely exceeds a `1 ms` scheduler slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FairnessWarningNotice {
+    pub slot: usize,
+    pub module: &'static str,
+    pub function: &'static str,
+    pub arity: u8,
+    pub is_rustler_nif: bool,
+    pub dylib_gen: u32,
+    pub base_cost: u16,
+    pub per_kb_cost: u16,
+    pub ewma_cpu_us: u32,
+    pub max_cpu_us: u32,
+    pub overrun_count: u32,
+}
+
+/// Cache-line-isolated (`64 B`) adaptive reduction state per BIF slot.
+///
+/// Once `warmup_stage == 8`, unsampled calls perform a single `Relaxed` load from a permanently
+/// `Shared` L1d cache line with zero atomic writes across all `+S` schedulers.
+#[repr(align(64))]
+pub struct AdaptiveBifSlot {
+    packed_cost: AtomicU32,
+    warmup_stage: AtomicU8,
+    is_rustler_nif: AtomicBool,
+    _pad0: [u8; 2],
+    overrun_count: AtomicU32,
+    ewma_cpu_ns: AtomicU64,
+    max_cpu_ns: AtomicU64,
+    pending_base_jump: AtomicU16,
+    pending_kb_jump: AtomicU16,
+    dylib_gen: AtomicU32,
+    warned_dev_gen: AtomicU32,
+    next_warn_overrun: AtomicU32,
+    fairness_warnings: AtomicU32,
+}
+
+const _: () = assert!(core::mem::size_of::<AdaptiveBifSlot>() == 64);
+
+impl AdaptiveBifSlot {
+    #[inline]
+    const fn new(initial_base: u16, is_rustler_nif: bool, dylib_gen: u32) -> Self {
+        let clamped = if initial_base == 0 {
+            1
+        } else if initial_base > MAX_ADAPTIVE_BIF_REDS as u16 {
+            MAX_ADAPTIVE_BIF_REDS as u16
+        } else {
+            initial_base
+        };
+        Self {
+            packed_cost: AtomicU32::new(clamped as u32),
+            warmup_stage: AtomicU8::new(0),
+            is_rustler_nif: AtomicBool::new(is_rustler_nif),
+            _pad0: [0; 2],
+            overrun_count: AtomicU32::new(0),
+            ewma_cpu_ns: AtomicU64::new(0),
+            max_cpu_ns: AtomicU64::new(0),
+            pending_base_jump: AtomicU16::new(0),
+            pending_kb_jump: AtomicU16::new(0),
+            dylib_gen: AtomicU32::new(dylib_gen),
+            warned_dev_gen: AtomicU32::new(0),
+            next_warn_overrun: AtomicU32::new(FAIRNESS_WARN_OVERRUNS),
+            fairness_warnings: AtomicU32::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn unpack_cost(packed: u32) -> (u16, u16) {
+        (((packed & 0xFFFF) as u16).max(1), (packed >> 16) as u16)
+    }
+
+    #[inline(always)]
+    const fn pack_cost(base_cost: u16, per_kb_cost: u16) -> u32 {
+        (base_cost as u32) | ((per_kb_cost as u32) << 16)
+    }
+
+    #[inline]
+    fn ewma_step(old: u16, sample: u16, min_floor: u16) -> u16 {
+        let next = if sample > old {
+            (((old as u32) * 3 + (sample as u32) + 3) >> 2) as u16
+        } else {
+            (((old as u32) * 3 + (sample as u32)) >> 2) as u16
+        };
+        next.clamp(min_floor, MAX_ADAPTIVE_BIF_REDS as u16)
+    }
+
+    fn reset_for_reload(&self, initial_base: u16, is_rustler_nif: bool, dylib_gen: u32) {
+        self.packed_cost.store(
+            Self::pack_cost(initial_base.clamp(1, MAX_ADAPTIVE_BIF_REDS as u16), 0),
+            Ordering::Relaxed,
+        );
+        self.warmup_stage.store(0, Ordering::Relaxed);
+        self.is_rustler_nif.store(is_rustler_nif, Ordering::Relaxed);
+        self.overrun_count.store(0, Ordering::Relaxed);
+        self.ewma_cpu_ns.store(0, Ordering::Relaxed);
+        self.max_cpu_ns.store(0, Ordering::Relaxed);
+        self.pending_base_jump.store(0, Ordering::Relaxed);
+        self.pending_kb_jump.store(0, Ordering::Relaxed);
+        self.dylib_gen.store(dylib_gen, Ordering::Relaxed);
+        self.next_warn_overrun
+            .store(FAIRNESS_WARN_OVERRUNS, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, slot: usize, mfa: (&'static str, &'static str, u8)) -> AdaptiveBifStats {
+        let (base_cost, per_kb_cost) = Self::unpack_cost(self.packed_cost.load(Ordering::Relaxed));
+        let ewma_ns = self.ewma_cpu_ns.load(Ordering::Relaxed);
+        let max_ns = self.max_cpu_ns.load(Ordering::Relaxed);
+        AdaptiveBifStats {
+            slot,
+            module: mfa.0,
+            function: mfa.1,
+            arity: mfa.2,
+            is_rustler_nif: self.is_rustler_nif.load(Ordering::Relaxed),
+            base_cost,
+            per_kb_cost,
+            warmup_stage: self.warmup_stage.load(Ordering::Relaxed),
+            overrun_count: self.overrun_count.load(Ordering::Relaxed),
+            ewma_cpu_us: (ewma_ns / 1_000).min(u64::from(u32::MAX)) as u32,
+            max_cpu_us: (max_ns / 1_000).min(u64::from(u32::MAX)) as u32,
+            fairness_warnings: self.fairness_warnings.load(Ordering::Relaxed),
+        }
+    }
+
+    fn maybe_latch_warning(
+        &self,
+        slot: usize,
+        stage: u8,
+        overruns: u32,
+        ewma_ns: u64,
+        max_ns: u64,
+        (base_cost, per_kb_cost): (u16, u16),
+    ) -> Option<FairnessWarningNotice> {
+        let ewma_cpu_us = (ewma_ns / 1_000).min(u64::from(u32::MAX)) as u32;
+        if stage < WARMUP_STAGE_WARMED
+            || overruns < FAIRNESS_WARN_OVERRUNS
+            || ewma_cpu_us < FAIRNESS_WARN_CPU_US
+        {
+            return None;
+        }
+        let dylib_gen = self.dylib_gen.load(Ordering::Relaxed);
+        if dylib_gen > 0 {
+            if self.warned_dev_gen.load(Ordering::Relaxed) == dylib_gen
+                || self.warned_dev_gen.swap(dylib_gen, Ordering::Relaxed) == dylib_gen
+            {
+                return None;
+            }
+        } else {
+            let next_warn = self.next_warn_overrun.load(Ordering::Relaxed);
+            if overruns < next_warn {
+                return None;
+            }
+            let doubled = next_warn.saturating_mul(2).max(next_warn.saturating_add(1));
+            if self
+                .next_warn_overrun
+                .compare_exchange(next_warn, doubled, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return None;
+            }
+        }
+        self.fairness_warnings.fetch_add(1, Ordering::Relaxed);
+        let mfa = CoreBifRegistry::slot_mfa(slot).unwrap_or(("<unknown>", "<unknown>", 0));
+        let max_cpu_us = (max_ns / 1_000).min(u64::from(u32::MAX)) as u32;
+        Some(FairnessWarningNotice {
+            slot,
+            module: mfa.0,
+            function: mfa.1,
+            arity: mfa.2,
+            is_rustler_nif: self.is_rustler_nif.load(Ordering::Relaxed),
+            dylib_gen,
+            base_cost,
+            per_kb_cost,
+            ewma_cpu_us,
+            max_cpu_us,
+            overrun_count: overruns,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_sample(
+        &self,
+        slot: usize,
+        w_bytes: u64,
+        elapsed_ns: u64,
+    ) -> (u16, u16, bool, Option<FairnessWarningNotice>) {
+        let prev_ewma = self.ewma_cpu_ns.load(Ordering::Relaxed);
+        let new_ewma = if prev_ewma == 0 {
+            elapsed_ns
+        } else {
+            ((prev_ewma.saturating_mul(3)).saturating_add(elapsed_ns)) >> 2
+        };
+        self.ewma_cpu_ns.store(new_ewma, Ordering::Relaxed);
+        let prev_max = self.max_cpu_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+        let max_ns = prev_max.max(elapsed_ns);
+
+        let raw_reds = elapsed_ns / TARGET_NS_PER_RED;
+        let packed = self.packed_cost.load(Ordering::Relaxed);
+        let (old_base, old_kb) = Self::unpack_cost(packed);
+
+        let (new_base, new_kb) = if w_bytes < 512 {
+            let sample_base = raw_reds.clamp(1, MAX_ADAPTIVE_BIF_REDS as u64) as u16;
+            let updated_base = if u32::from(sample_base) > u32::from(old_base) * 4 {
+                let prev_jump = self.pending_base_jump.load(Ordering::Relaxed);
+                if prev_jump == 0 {
+                    self.pending_base_jump.store(sample_base, Ordering::Relaxed);
+                    old_base
+                } else {
+                    self.pending_base_jump.store(0, Ordering::Relaxed);
+                    Self::ewma_step(old_base, sample_base, 1)
+                }
+            } else {
+                if self.pending_base_jump.load(Ordering::Relaxed) != 0 {
+                    self.pending_base_jump.store(0, Ordering::Relaxed);
+                }
+                Self::ewma_step(old_base, sample_base, 1)
+            };
+            (updated_base, old_kb)
+        } else {
+            let sample_kb = ((raw_reds.saturating_sub(u64::from(old_base))).saturating_mul(1024)
+                / w_bytes)
+                .min(MAX_ADAPTIVE_BIF_REDS as u64) as u16;
+            let jump_gate = u32::from(old_kb.max(1)) * 4;
+            let updated_kb = if u32::from(sample_kb) > jump_gate {
+                let prev_jump = self.pending_kb_jump.load(Ordering::Relaxed);
+                if prev_jump == 0 {
+                    self.pending_kb_jump.store(sample_kb, Ordering::Relaxed);
+                    old_kb
+                } else {
+                    self.pending_kb_jump.store(0, Ordering::Relaxed);
+                    Self::ewma_step(old_kb, sample_kb, 0)
+                }
+            } else {
+                if self.pending_kb_jump.load(Ordering::Relaxed) != 0 {
+                    self.pending_kb_jump.store(0, Ordering::Relaxed);
+                }
+                Self::ewma_step(old_kb, sample_kb, 0)
+            };
+            (old_base, updated_kb)
+        };
+
+        let cur_stage = self.warmup_stage.load(Ordering::Relaxed);
+        let next_stage = if cur_stage < WARMUP_STAGE_WARMED {
+            let ns = cur_stage + 1;
+            let _ = self.warmup_stage.compare_exchange(
+                cur_stage,
+                ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            ns
+        } else {
+            cur_stage
+        };
+
+        let new_packed = Self::pack_cost(new_base, new_kb);
+        if new_packed != packed {
+            let exceeds_deadband = cur_stage < WARMUP_STAGE_WARMED
+                || new_base.abs_diff(old_base) > (old_base >> 3)
+                || new_kb.abs_diff(old_kb) > (old_kb >> 3);
+            if exceeds_deadband {
+                self.packed_cost.store(new_packed, Ordering::Relaxed);
+            }
+        }
+
+        let counted_overrun = elapsed_ns >= 1_000_000;
+        let overruns = if counted_overrun {
+            self.overrun_count.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.overrun_count.load(Ordering::Relaxed)
+        };
+        let warn = self.maybe_latch_warning(
+            slot,
+            next_stage,
+            overruns,
+            new_ewma,
+            max_ns,
+            (new_base, new_kb),
+        );
+        (new_base, new_kb, counted_overrun, warn)
+    }
+}
+
+/// Computes `O(1)` shallow input byte-weight `W` from argument `RawWord` headers without
+/// deep heap traversal (`0` for immediates/cons; exact `byte_len` for binaries; `arity * 16`
+/// for `Tuple`, `FlatMap`, and `HAMT`).
+#[inline(always)]
+pub fn shallow_args_byte_weight(heap: &dreamvm_core_heap::HeapMut<'_>, args: &[BifVal<'_>]) -> u64 {
+    let mut total: u64 = 0;
+    for arg in args {
+        let w = arg.raw();
+        let tag = w.0 & TAG_MASK;
+        if tag != TAG_BOXED && tag != TAG_TUPLE && tag != TAG_OVERFLOW {
+            continue;
+        }
+        if w.0 == EMPTY_TUPLE_RAW {
+            continue;
+        }
+        if tag == TAG_TUPLE || w.as_overflow_ref().is_some_and(|(t, _)| t == TAG_TUPLE) {
+            if let Some(tail) = heap.object_tail(w, TAG_TUPLE)
+                && let Some(&hdr) = tail.first()
+                && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+            {
+                total = total
+                    .saturating_add((RawWord::header_payload(hdr.0) as u64).saturating_mul(16));
+            }
+            continue;
+        }
+        if let Some(tail) = heap.object_tail(w, TAG_BOXED)
+            && let Some(&hdr) = tail.first()
+        {
+            match hdr.0 & HDR_SUBTAG_MASK {
+                HDR_HEAP_BIN | HDR_REFC_BIN => {
+                    total = total.saturating_add(RawWord::header_payload(hdr.0) as u64);
+                }
+                HDR_SUB_BIN => {
+                    if let Some(&bytes_w) = tail.get(3) {
+                        total = total.saturating_add(bytes_w.0);
+                    }
+                }
+                HDR_FLATMAP => {
+                    total = total
+                        .saturating_add((RawWord::header_payload(hdr.0) as u64).saturating_mul(16));
+                }
+                HDR_HAMT_NODE => {
+                    total = total.saturating_add(
+                        (hamt_head_size(tail).unwrap_or(0) as u64).saturating_mul(16),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+/// Overflow-safe `u64` adaptive reduction formula with nearest-KiB rounding (`+ 512 >> 10`)
+/// clamped to `MAX_ADAPTIVE_BIF_REDS` (`4,000`).
+#[inline(always)]
+#[must_use]
+pub const fn compute_adaptive_reds(base_cost: u16, per_kb_cost: u16, w_bytes: u64) -> u32 {
+    let var_reds = (w_bytes
+        .saturating_mul(per_kb_cost as u64)
+        .saturating_add(512))
+        >> 10;
+    let reds = (base_cost as u64).saturating_add(var_reds);
+    if reds > MAX_ADAPTIVE_BIF_REDS as u64 {
+        MAX_ADAPTIVE_BIF_REDS
+    } else {
+        reds as u32
+    }
+}
+
+static STATIC_ADAPTIVE_SLOTS: LazyLock<Box<[AdaptiveBifSlot]>> = LazyLock::new(|| {
+    let base1 = CORE_BIF_TABLE.len();
+    let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
+    let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+    let total = base3 + INVENTORY_CORE_BIFS.len();
+    let mut vec = Vec::with_capacity(total);
+    for _ in 0..base3 {
+        vec.push(AdaptiveBifSlot::new(1, false, 0));
+    }
+    for inv in INVENTORY_CORE_BIFS.iter() {
+        let is_rustler =
+            !inv.is_public && inv.wants_process && !inv.native_impl.starts_with("dreamvm-");
+        let base = inv.base_cost.clamp(1, MAX_ADAPTIVE_BIF_REDS) as u16;
+        vec.push(AdaptiveBifSlot::new(base, is_rustler, 0));
+    }
+    vec.into_boxed_slice()
+});
+
+static EXT_ADAPTIVE_SLOTS: LazyLock<std::sync::RwLock<HashMap<u32, Arc<AdaptiveBifSlot>>>> =
+    LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 
 static HAS_DEV_BIF_OVERRIDES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -773,11 +1181,13 @@ impl CoreBifRegistry {
             function: reg.function,
             arity,
             is_public: reg.is_public,
-            base_cost: reg.base_cost,
             func: reg.func,
             crate_name,
             dylib_gen,
         };
+        let is_rustler =
+            !reg.is_public && reg.wants_process && !reg.native_impl.starts_with("dreamvm-");
+        let init_base = reg.base_cost.clamp(1, MAX_ADAPTIVE_BIF_REDS) as u16;
         let static_slot = ALL_CORE_BIF_INDEX
             .get(&(reg.module, reg.function, arity))
             .copied();
@@ -785,6 +1195,9 @@ impl CoreBifRegistry {
         table.crate_generations.insert(crate_name, dylib_gen);
         let slot = if let Some(slot) = static_slot {
             table.slot_overrides.insert(slot, entry);
+            if let Some(adaptive) = STATIC_ADAPTIVE_SLOTS.get(slot) {
+                adaptive.reset_for_reload(init_base, is_rustler, dylib_gen);
+            }
             if reg.is_public {
                 table
                     .public_index
@@ -800,6 +1213,9 @@ impl CoreBifRegistry {
             if let Some(dst) = table.dynamic_entries.get_mut(dyn_idx) {
                 *dst = entry;
             }
+            if let Some(adaptive) = table.dynamic_adaptive.get(dyn_idx) {
+                adaptive.reset_for_reload(init_base, is_rustler, dylib_gen);
+            }
             if reg.is_public {
                 table
                     .public_index
@@ -814,6 +1230,9 @@ impl CoreBifRegistry {
             let dyn_idx = table.dynamic_entries.len();
             let new_slot = DEV_DYNAMIC_BIF_BASE + dyn_idx;
             table.dynamic_entries.push(entry);
+            table.dynamic_adaptive.push(Arc::new(AdaptiveBifSlot::new(
+                init_base, is_rustler, dylib_gen,
+            )));
             table
                 .all_index
                 .insert((reg.module, reg.function, arity), new_slot);
@@ -998,18 +1417,277 @@ impl CoreBifRegistry {
                 .is_some_and(|ext| (ext.has_module)(module))
     }
 
+    /// Resolves `(module, function, arity)` metadata for `slot`.
+    #[must_use]
+    pub fn slot_mfa(slot: usize) -> Option<(&'static str, &'static str, u8)> {
+        if (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot) {
+            let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+            let e = table.dynamic_entries.get(slot - DEV_DYNAMIC_BIF_BASE)?;
+            return Some((e.module, e.function, e.arity));
+        }
+        if slot >= EXT_PROVIDER_BASE {
+            return Some(("<external>", "<bif>", 0));
+        }
+        if let Some(e) = CORE_BIF_TABLE.get(slot) {
+            return Some((e.module, e.name, e.arity));
+        }
+        let ext_idx = slot - CORE_BIF_TABLE.len();
+        if let Some(e) = EXT_STDLIB_BIF_TABLE.get(ext_idx) {
+            return Some((e.module, e.name, e.arity));
+        }
+        let ora_idx = ext_idx - EXT_STDLIB_BIF_TABLE.len();
+        if let Some(e) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) {
+            return Some((e.module, e.name, e.arity));
+        }
+        let inv_idx = ora_idx - crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+        let inv = INVENTORY_CORE_BIFS.get(inv_idx)?;
+        let arity = u8::try_from(inv.arity).unwrap_or(u8::MAX);
+        Some((inv.module, inv.function, arity))
+    }
+
+    fn with_adaptive_slot<R>(slot: usize, f: impl FnOnce(&AdaptiveBifSlot) -> R) -> Option<R> {
+        if let Some(s) = STATIC_ADAPTIVE_SLOTS.get(slot) {
+            return Some(f(s));
+        }
+        if (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot) {
+            let arc = {
+                let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                table
+                    .dynamic_adaptive
+                    .get(slot - DEV_DYNAMIC_BIF_BASE)?
+                    .clone()
+            };
+            return Some(f(&arc));
+        }
+        if slot >= EXT_PROVIDER_BASE {
+            let ext_idx = (slot - EXT_PROVIDER_BASE) as u32;
+            if let Some(arc) = EXT_ADAPTIVE_SLOTS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ext_idx)
+                .cloned()
+            {
+                return Some(f(&arc));
+            }
+            let arc = EXT_ADAPTIVE_SLOTS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(ext_idx)
+                .or_insert_with(|| Arc::new(AdaptiveBifSlot::new(1, false, 0)))
+                .clone();
+            return Some(f(&arc));
+        }
+        None
+    }
+
+    /// Returns a read-only snapshot of live adaptive reduction telemetry for `slot`.
+    #[must_use]
+    pub fn adaptive_stats(slot: usize) -> Option<AdaptiveBifStats> {
+        let mfa = Self::slot_mfa(slot)?;
+        Self::with_adaptive_slot(slot, |s| s.snapshot(slot, mfa))
+    }
+
+    /// Returns snapshots of adaptive reduction telemetry across all registered BIF slots.
+    #[must_use]
+    pub fn all_adaptive_stats() -> Vec<AdaptiveBifStats> {
+        let mut out = Vec::with_capacity(STATIC_ADAPTIVE_SLOTS.len());
+        for (slot, s) in STATIC_ADAPTIVE_SLOTS.iter().enumerate() {
+            if let Some(mfa) = Self::slot_mfa(slot) {
+                out.push(s.snapshot(slot, mfa));
+            }
+        }
+        if HAS_DEV_BIF_OVERRIDES.load(Ordering::Acquire) {
+            let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+            for (idx, (entry, adaptive)) in table
+                .dynamic_entries
+                .iter()
+                .zip(table.dynamic_adaptive.iter())
+                .enumerate()
+            {
+                out.push(adaptive.snapshot(
+                    DEV_DYNAMIC_BIF_BASE + idx,
+                    (entry.module, entry.function, entry.arity),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Overrides whether `slot` is reported as a `#[rustler::nif]` callback in fairness hints.
+    pub fn mark_slot_rustler_nif(slot: usize, is_rustler_nif: bool) {
+        let _ = Self::with_adaptive_slot(slot, |s| {
+            s.is_rustler_nif.store(is_rustler_nif, Ordering::Relaxed);
+        });
+    }
+
+    /// Resets `slot`'s adaptive state back to cold uncalibrated defaults (`base_cost = 1`).
+    pub fn reset_slot_adaptive_state(slot: usize) {
+        let _ = Self::with_adaptive_slot(slot, |s| {
+            let is_rustler = s.is_rustler_nif.load(Ordering::Relaxed);
+            let dylib_gen = s.dylib_gen.load(Ordering::Relaxed);
+            s.reset_for_reload(1, is_rustler, dylib_gen);
+        });
+    }
+
+    /// Records a turn-boundary `SliceOverrun` (`> 2 ms`) against `slot`, optionally resetting
+    /// `warmup_stage = 0` when the turn had unbilled reductions remaining (`actor.hot.reds > 0`),
+    /// and returning any newly latched fairness warning.
+    pub fn record_turn_slice_overrun(
+        slot: usize,
+        turn_elapsed_ns: u64,
+        reset_warmup: bool,
+        count_overrun: bool,
+    ) -> Option<FairnessWarningNotice> {
+        Self::with_adaptive_slot(slot, |s| {
+            let prev_max = s.max_cpu_ns.fetch_max(turn_elapsed_ns, Ordering::Relaxed);
+            let max_ns = prev_max.max(turn_elapsed_ns);
+            let ewma_ns = {
+                let prev = s.ewma_cpu_ns.load(Ordering::Relaxed);
+                if prev == 0 {
+                    s.ewma_cpu_ns.store(turn_elapsed_ns, Ordering::Relaxed);
+                    turn_elapsed_ns
+                } else {
+                    prev
+                }
+            };
+            let overruns = if count_overrun {
+                s.overrun_count.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                s.overrun_count.load(Ordering::Relaxed)
+            };
+            let stage = s.warmup_stage.load(Ordering::Relaxed);
+            let costs = AdaptiveBifSlot::unpack_cost(s.packed_cost.load(Ordering::Relaxed));
+            let warn = s.maybe_latch_warning(slot, stage, overruns, ewma_ns, max_ns, costs);
+            if reset_warmup {
+                s.warmup_stage.store(0, Ordering::Relaxed);
+            }
+            warn
+        })
+        .flatten()
+    }
+
+    /// Calls `slot` with two-tier adaptive `(base_cost, per_kb_cost)` reduction accounting when
+    /// `real_sample` is `Some((scheduler_tick, clock_fn))` (`RealDriver`), or deterministic
+    /// `1 + ctx.extra_reds` with zero host-clock reads when `real_sample` is `None` (`SimDriver`).
+    #[inline(always)]
+    pub fn call_adaptive<'ctx, 'call, 'vm>(
+        slot: usize,
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        args: &[BifVal<'call>],
+        real_sample: Option<(u32, fn() -> u64)>,
+    ) -> (BifRet<'call>, u32, bool, Option<FairnessWarningNotice>) {
+        env.ctx.extra_reds = 0;
+        let Some((tick, clock_fn)) = real_sample else {
+            let ret = Self::call(slot, env, args);
+            return (ret, 1u32.saturating_add(env.ctx.extra_reds), false, None);
+        };
+
+        if let Some(adaptive) = STATIC_ADAPTIVE_SLOTS.get(slot) {
+            let stage = adaptive.warmup_stage.load(Ordering::Relaxed);
+            let should_sample = if stage >= WARMUP_STAGE_WARMED {
+                (tick & 4095) == 0
+            } else {
+                (tick & WARMUP_MASKS[stage as usize]) == 0
+            };
+            if !should_sample {
+                let packed = adaptive.packed_cost.load(Ordering::Relaxed);
+                let (base_cost, per_kb_cost) = AdaptiveBifSlot::unpack_cost(packed);
+                let adaptive_reds = if per_kb_cost == 0 {
+                    u32::from(base_cost)
+                } else {
+                    let w = shallow_args_byte_weight(&env.ctx.heap, args);
+                    compute_adaptive_reds(base_cost, per_kb_cost, w)
+                };
+                let ret = Self::call(slot, env, args);
+                return (
+                    ret,
+                    adaptive_reds.saturating_add(env.ctx.extra_reds),
+                    false,
+                    None,
+                );
+            }
+            let w_bytes = shallow_args_byte_weight(&env.ctx.heap, args);
+            let t0 = clock_fn();
+            let ret = Self::call(slot, env, args);
+            let elapsed_ns = clock_fn().saturating_sub(t0);
+            let (new_base, new_kb, counted_overrun, warn) =
+                adaptive.record_sample(slot, w_bytes, elapsed_ns);
+            let adaptive_reds = compute_adaptive_reds(new_base, new_kb, w_bytes);
+            return (
+                ret,
+                adaptive_reds.saturating_add(env.ctx.extra_reds),
+                counted_overrun,
+                warn,
+            );
+        }
+
+        Self::call_adaptive_dynamic_slow(slot, env, args, tick, clock_fn)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_adaptive_dynamic_slow<'ctx, 'call, 'vm>(
+        slot: usize,
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        args: &[BifVal<'call>],
+        tick: u32,
+        clock_fn: fn() -> u64,
+    ) -> (BifRet<'call>, u32, bool, Option<FairnessWarningNotice>) {
+        let w_bytes = shallow_args_byte_weight(&env.ctx.heap, args);
+        let should_sample = Self::with_adaptive_slot(slot, |adaptive| {
+            let stage = adaptive.warmup_stage.load(Ordering::Relaxed);
+            if stage >= WARMUP_STAGE_WARMED {
+                (tick & 4095) == 0
+            } else {
+                (tick & WARMUP_MASKS[stage as usize]) == 0
+            }
+        })
+        .unwrap_or(false);
+
+        if !should_sample {
+            let adaptive_reds = Self::with_adaptive_slot(slot, |adaptive| {
+                let (base_cost, per_kb_cost) =
+                    AdaptiveBifSlot::unpack_cost(adaptive.packed_cost.load(Ordering::Relaxed));
+                compute_adaptive_reds(base_cost, per_kb_cost, w_bytes)
+            })
+            .unwrap_or(1);
+            let ret = Self::call(slot, env, args);
+            return (
+                ret,
+                adaptive_reds.saturating_add(env.ctx.extra_reds),
+                false,
+                None,
+            );
+        }
+
+        let t0 = clock_fn();
+        let ret = Self::call(slot, env, args);
+        let elapsed_ns = clock_fn().saturating_sub(t0);
+        let (adaptive_reds, counted_overrun, warn) = Self::with_adaptive_slot(slot, |adaptive| {
+            let (new_base, new_kb, counted, w) = adaptive.record_sample(slot, w_bytes, elapsed_ns);
+            (compute_adaptive_reds(new_base, new_kb, w_bytes), counted, w)
+        })
+        .unwrap_or((1, false, None));
+        (
+            ret,
+            adaptive_reds.saturating_add(env.ctx.extra_reds),
+            counted_overrun,
+            warn,
+        )
+    }
+
     /// Calls the BIF in `slot`.
     ///
     /// Linked `#[bif]` registrations and the external provider run behind a panic
     /// boundary: a panic raises `error:rust_panic` in the caller and the VM
-    /// survives. A registration's declared `base_cost` is the reductions it
-    /// charges, which the interpreter collects with [`take_extra_reductions`].
+    /// survives. Explicit per-call reductions live directly on `env.ctx.extra_reds`.
     #[inline(always)]
     pub fn call<'ctx, 'call, 'vm>(
         slot: usize,
         env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
+        clear_bif_call_meta();
         if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
             if (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot) {
                 let entry_opt = {
@@ -1020,10 +1698,8 @@ impl CoreBifRegistry {
                         .copied()
                 };
                 let Some(dev_entry) = entry_opt else {
-                    reset_bif_call_meta(0);
                     return BifRet::err(BifErr::BadArg);
                 };
-                reset_bif_call_meta(dev_entry.base_cost.saturating_sub(1));
                 return call_isolated(env, |env| (dev_entry.func)(env, args));
             }
             let override_opt = {
@@ -1031,12 +1707,10 @@ impl CoreBifRegistry {
                 table.slot_overrides.get(&slot).copied()
             };
             if let Some(dev_entry) = override_opt {
-                reset_bif_call_meta(dev_entry.base_cost.saturating_sub(1));
                 return call_isolated(env, |env| (dev_entry.func)(env, args));
             }
         }
         if slot >= EXT_PROVIDER_BASE {
-            reset_bif_call_meta(0);
             let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {
                 return BifRet::err(BifErr::BadArg);
             };
@@ -1044,47 +1718,38 @@ impl CoreBifRegistry {
             return call_isolated(env, |env| (ext.call)(ext_slot, env, args));
         }
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
-            reset_bif_call_meta(0);
             return (entry.func)(env, args);
         }
         let ext_idx = slot - CORE_BIF_TABLE.len();
         if let Some(ext_entry) = EXT_STDLIB_BIF_TABLE.get(ext_idx) {
-            reset_bif_call_meta(0);
             return (ext_entry.func)(env, args);
         }
         let ora_idx = ext_idx - EXT_STDLIB_BIF_TABLE.len();
         if let Some(ora_entry) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) {
-            reset_bif_call_meta(0);
             return (ora_entry.func)(env, args);
         }
         let inv_idx = ora_idx - crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
         let Some(inv_entry) = INVENTORY_CORE_BIFS.get(inv_idx) else {
-            reset_bif_call_meta(0);
             return BifRet::err(BifErr::BadArg);
         };
-        reset_bif_call_meta(inv_entry.base_cost.saturating_sub(1));
         call_isolated(env, |env| (inv_entry.func)(env, args))
     }
 }
 
 thread_local! {
-    /// Combined `(extra_reductions, error_cause)` metadata for the BIF call in flight.
-    /// Accessed via `.with(...)` inside `dreamvm-core-bif` to avoid `LocalKey::set`'s
-    /// non-inlined `initialize_with` wrapper on hot BIF loops.
-    static BIF_CALL_META: core::cell::Cell<(u32, Option<&'static str>)> =
-        const { core::cell::Cell::new((0, None)) };
+    /// Cold `error_info` cause for the BIF call in flight (`None` on 99.9999% of calls).
+    static BIF_ERROR_CAUSE: core::cell::Cell<Option<&'static str>> =
+        const { core::cell::Cell::new(None) };
 }
 
-#[inline]
-fn reset_bif_call_meta(extra_reductions: u32) {
-    BIF_CALL_META.with(|c| c.set((extra_reductions, None)));
-}
-
-/// Clears any in-flight extra reductions and `error_info` cause in thread-local metadata
-/// before non-registry BIF or inline JIT helper paths run.
-#[inline]
+/// Clears any stale `error_info` cause in thread-local metadata (`0` writes when `None`).
+#[inline(always)]
 pub fn clear_bif_call_meta() {
-    reset_bif_call_meta(0);
+    BIF_ERROR_CAUSE.with(|c| {
+        if c.get().is_some() {
+            c.set(None);
+        }
+    });
 }
 
 /// Sets the `cause` the BIF call in flight reports in its `error_info` when it
@@ -1092,94 +1757,19 @@ pub fn clear_bif_call_meta() {
 /// `EXI_ID` in `erl_db.c`).
 #[inline]
 pub fn set_error_cause(cause: &'static str) {
-    BIF_CALL_META.with(|c| {
-        let (reds, _) = c.get();
-        c.set((reds, Some(cause)));
-    });
+    BIF_ERROR_CAUSE.with(|c| c.set(Some(cause)));
 }
 
 /// Returns, and clears, the cause the failing BIF call just set.
 #[inline]
 pub fn take_error_cause() -> Option<&'static str> {
-    BIF_CALL_META.with(|c| {
-        let (reds, cause) = c.get();
+    BIF_ERROR_CAUSE.with(|c| {
+        let cause = c.get();
         if cause.is_some() {
-            c.set((reds, None));
+            c.set(None);
         }
         cause
     })
-}
-
-/// Sets the total reductions the BIF call in flight charges its caller, as OTP's
-/// `BUMP_REDS`. A call always costs at least one, so `0` and `1` are the same.
-#[inline]
-pub fn charge_reductions(total: u32) {
-    BIF_CALL_META.with(|c| {
-        let (_, cause) = c.get();
-        c.set((total.saturating_sub(1), cause));
-    });
-}
-
-/// Returns, and clears, the reductions beyond the first that the BIF call just
-/// made charges. The caller subtracts them together with the call's own one.
-#[inline]
-pub fn take_extra_reductions() -> u32 {
-    BIF_CALL_META.with(|c| {
-        let (reds, cause) = c.get();
-        if reds != 0 {
-            c.set((0, cause));
-        }
-        reds
-    })
-}
-
-/// The size `len(argN)` names in a `#[bif(cost = "...")]` expression: a list's cons
-/// cells, a binary's bytes, a tuple's arity, a map's pairs, and `1` for any other
-/// term, so an unexpected argument costs a base unit instead of failing the call.
-pub fn cost_len(heap: &dreamvm_core_heap::HeapMut<'_>, word: RawWord) -> u32 {
-    let clamp = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    if word.0 == EMPTY_TUPLE_RAW {
-        return 0;
-    }
-    if word.is_nil() {
-        return 0;
-    }
-    if (word.0 & TAG_MASK) == TAG_CONS {
-        let mut cells = 0usize;
-        let mut cur = word;
-        while (cur.0 & TAG_MASK) == TAG_CONS {
-            let Some(next) = heap
-                .object_tail(cur, TAG_CONS)
-                .and_then(|pair| pair.get(1).copied())
-            else {
-                break;
-            };
-            cells += 1;
-            cur = next;
-        }
-        return clamp(cells);
-    }
-    if let Some(tail) = heap.object_tail(word, TAG_TUPLE)
-        && let Some(hdr) = tail.first().map(|w| w.0)
-        && (hdr & HDR_SUBTAG_MASK) == HDR_TUPLE
-    {
-        return clamp(RawWord::header_payload(hdr));
-    }
-    let Some(tail) = heap.object_tail(word, TAG_BOXED) else {
-        return 1;
-    };
-    let Some(hdr) = tail.first().map(|w| w.0) else {
-        return 1;
-    };
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => binary_byte_size_raw(heap, word)
-            .ok()
-            .and_then(|size| size.as_small())
-            .map_or(1, |size| clamp(size.max(0) as usize)),
-        HDR_FLATMAP => clamp(RawWord::header_payload(hdr)),
-        HDR_HAMT_NODE => clamp(hamt_head_size(tail).unwrap_or(0)),
-        _ => 1,
-    }
 }
 
 /// Runs `body` so a panic in it raises `error:rust_panic` in the calling BEAM
@@ -1193,7 +1783,7 @@ fn call_isolated<'ctx, 'call, 'vm>(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env))) {
         Ok(ret) => ret,
         Err(payload) => {
-            reset_bif_call_meta(0);
+            clear_bif_call_meta();
             // A payload whose own drop panics must not unwind from here.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)));
             bif_panicked(env.atoms)
@@ -1441,7 +2031,7 @@ fn eval_phash2<'call>(
             };
             let extra = (outcome.nodes >> 6).saturating_add(bin_bytes >> 10);
             if extra > 0 {
-                charge_reductions(1u32.saturating_add(extra));
+                env.ctx.charge_work(extra);
             }
             BifRet::ok(BifVal::small(h as i64))
         }
@@ -2008,7 +2598,7 @@ fn billed_binary_copy<'call>(
         Ok((result, out_bytes)) => {
             let extra = u32::try_from(out_bytes >> 10).unwrap_or(u32::MAX);
             if extra > 0 {
-                charge_reductions(1u32.saturating_add(extra));
+                env.ctx.charge_work(extra);
             }
             BifRet::ok(result)
         }

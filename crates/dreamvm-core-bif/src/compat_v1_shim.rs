@@ -4065,6 +4065,7 @@ pub fn with_compat_call<'call, R>(
     let bin_vheap_slot = &mut ctx.heap.bin_vheap_young;
     let needs_gc_slot = &mut ctx.heap.needs_gc;
     let overflow_slot = &mut ctx.heap.overflow;
+    let extra_reds_slot = &mut ctx.extra_reds;
     let reborrowed = HeapMut {
         young: ctx.heap.young,
         young_top: *young_top_slot,
@@ -4088,13 +4089,15 @@ pub fn with_compat_call<'call, R>(
             bin_vheap_slot,
             needs_gc_slot,
             overflow_slot,
+            extra_reds_slot,
             &frame,
         ),
-        |(yt, bv, ng, ov, frame_ref)| {
+        |(yt, bv, ng, ov, er, frame_ref)| {
             let mut st = frame_ref.state.borrow_mut();
             *yt = st.heap.young_top;
             *bv = st.heap.bin_vheap_young;
             *ng = st.heap.needs_gc;
+            *er = er.saturating_add(st.extra_reductions);
             if let Some(spilled) = st.heap.overflow.take() {
                 store_spilled_overflow(ov, spilled);
             }

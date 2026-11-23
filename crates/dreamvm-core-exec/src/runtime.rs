@@ -246,6 +246,8 @@ pub struct WorkerScratch {
     pub fregs: [f64; NUM_F_REGS],
     pub outbox: Vec<OutboundMsg>,
     pub expired_pids: Vec<RawWord>,
+    /// Scheduler-local non-atomic BIF sampling tick (`tick = tick.wrapping_sub(1)`, `1-in-4096`).
+    pub bif_sample_tick: u32,
 }
 
 impl Default for WorkerScratch {
@@ -255,6 +257,7 @@ impl Default for WorkerScratch {
             fregs: [0.0; NUM_F_REGS],
             outbox: Vec::new(),
             expired_pids: Vec::new(),
+            bif_sample_tick: 0,
         }
     }
 }
@@ -364,14 +367,49 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                     continue;
                 }
                 self.scratch.outbox.clear();
-                poll_actor_turn_with_code(
+                let real_origin = self.driver.origin();
+                let turn_start_ns = real_origin.map(|o| o.elapsed().as_nanos() as u64);
+                let sample_guard = real_origin.map(|_| {
+                    crate::beam_ops::enter_real_turn_bif_sampling(self.scratch.bif_sample_tick)
+                });
+                let out = poll_actor_turn_with_code(
                     actor,
                     reduction_budget,
                     Some(&self.code_server),
                     Some(&self.atoms),
                     &mut self.scratch,
                     &mut self.timer_wheel,
-                )
+                );
+                let last_bif = if let Some(guard) = sample_guard {
+                    let (new_tick, last) = guard.finish();
+                    self.scratch.bif_sample_tick = new_tick;
+                    last
+                } else {
+                    None
+                };
+                if let (Some(origin), Some(start_ns)) = (real_origin, turn_start_ns) {
+                    let elapsed_ns = (origin.elapsed().as_nanos() as u64).saturating_sub(start_ns);
+                    if elapsed_ns > dreamvm_core_bif::registry::SLICE_OVERRUN_THRESHOLD_NS {
+                        let had_reds_left = actor.hot.reds > 0;
+                        if had_reds_left {
+                            let rem = actor.hot.reds;
+                            actor.hot.reds = 0;
+                            actor.hot.total_reds = actor.hot.total_reds.saturating_add(rem as u64);
+                        }
+                        if let Some((slot_id, already_counted)) = last_bif
+                            && let Some(warn) =
+                                dreamvm_core_bif::registry::CoreBifRegistry::record_turn_slice_overrun(
+                                    slot_id,
+                                    elapsed_ns,
+                                    had_reds_left,
+                                    !already_counted,
+                                )
+                        {
+                            crate::beam_ops::emit_fairness_warning(&warn);
+                        }
+                    }
+                }
+                out
             };
             turns += 1;
 

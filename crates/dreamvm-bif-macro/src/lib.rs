@@ -36,13 +36,7 @@ use syn::{
     parse_macro_input,
 };
 
-mod cost;
 mod module;
-
-use cost::CostExpr;
-
-/// The reduction cost a `#[bif]` charges when the site omits `cost = ...`.
-const DEFAULT_BIF_COST: u32 = 1;
 
 /// The crate-root const the statement form of `bif_module!` defines and a
 /// module-less `#[bif]` defaults to.
@@ -57,9 +51,9 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 ///
 /// `arity = N` is required. `module` is a BEAM module literal or constant path;
 /// when omitted it resolves to `crate::__BIF_MODULE` from `bif_module!`.
-/// `name` defaults to the Rust function name. `cost` defaults to one reduction
-/// and accepts a literal, a `u32` constant path, or a quoted expression using
-/// `len(argN)` and saturating arithmetic.
+/// `name` defaults to the Rust function name. Reduction accounting is calibrated
+/// automatically at runtime (`BifCtx::charge_bytes`, `charge_items`, and
+/// `charge_work` remain available for explicit per-call billing).
 ///
 /// `capability` gates stateless callbacks on a VM construction-time capability
 /// tag. `visibility = "private_nif"` restricts lookup to the declaring module's
@@ -218,7 +212,6 @@ struct BifArgs {
     module: ModuleName,
     name: Option<String>,
     arity: Option<u32>,
-    cost: CostExpr,
     wants_process: bool,
     capability: Option<String>,
     visibility: Visibility,
@@ -244,6 +237,10 @@ impl ModuleName {
     }
 }
 
+const COST_REMOVED_MSG: &str = "static `cost` attributes were replaced by automatic adaptive \
+    reduction accounting; omit `cost` (or use `ctx.charge_bytes` / `ctx.charge_items` / \
+    `ctx.charge_work`)";
+
 fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
     let metas = parser.parse2(attr)?;
@@ -251,7 +248,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut module: Option<ModuleName> = None;
     let mut name: Option<String> = None;
     let mut arity: Option<u32> = None;
-    let mut cost: Option<CostExpr> = None;
     let mut wants_process: bool = false;
     let mut seen_charge_owner = false;
     let mut capability: Option<String> = None;
@@ -259,6 +255,9 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 
     for meta in &metas {
         match meta {
+            Meta::NameValue(MetaNameValue { path, .. }) if path.is_ident("cost") => {
+                return Err(syn::Error::new_spanned(path, COST_REMOVED_MSG));
+            }
             Meta::NameValue(MetaNameValue {
                 path,
                 value: Expr::Lit(ExprLit { lit, .. }),
@@ -299,19 +298,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                                 "arity must be an integer literal",
                             ));
                         }
-                    }
-                    "cost" => {
-                        cost = Some(match lit {
-                            Lit::Int(n) => CostExpr::Literal(n.base10_parse::<u32>()?),
-                            Lit::Str(s) => CostExpr::parse_dsl(&s.value())
-                                .map_err(|e| syn::Error::new_spanned(lit, e))?,
-                            _ => {
-                                return Err(syn::Error::new_spanned(
-                                    lit,
-                                    "cost must be an integer literal or a DSL string",
-                                ));
-                            }
-                        });
                     }
                     "wants_process" => {
                         if let Lit::Bool(b) = lit {
@@ -401,15 +387,8 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                 path,
                 value: Expr::Path(expr_path),
                 ..
-            }) if path
-                .get_ident()
-                .is_some_and(|i| i == "cost" || i == "module") =>
-            {
-                if path.is_ident("cost") {
-                    cost = Some(CostExpr::Path(expr_path.path.clone()));
-                } else {
-                    module = Some(ModuleName::Path(expr_path.path.clone()));
-                }
+            }) if path.is_ident("module") => {
+                module = Some(ModuleName::Path(expr_path.path.clone()));
             }
             other => {
                 return Err(syn::Error::new_spanned(
@@ -425,13 +404,10 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         ModuleName::Path(syn::parse_quote!(crate::#const_ident))
     });
 
-    let cost = cost.unwrap_or(CostExpr::Literal(DEFAULT_BIF_COST));
-
     Ok(BifArgs {
         module,
         name,
         arity,
-        cost,
         wants_process,
         capability,
         visibility,
@@ -467,7 +443,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let arity = args.arity.ok_or_else(|| {
         syn::Error::new_spanned(&user_fn.sig, "#[bif] requires an explicit BEAM `arity = N`")
     })?;
-    args.cost.validate_arity_bounds(arity as usize)?;
 
     let resolved_name = args
         .name
@@ -477,24 +452,14 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let inner_name = format_ident!("{}_inner", orig_name);
     let shim_name = format_ident!("{}_shim", orig_name);
     let inner_fn = build_inner_fn(&user_fn, &inner_name);
-    // A constant cost is the registration's `base_cost`, which the registry
-    // charges before the call; an expression over the arguments is charged here.
-    let charge = if args.cost.is_dynamic() {
-        let cost = args.cost.to_runtime_tokens();
-        quote! { ::dreamvm_core_bif::registry::charge_reductions(#cost); }
-    } else {
-        quote! {}
-    };
     let shim_fn = match shape {
-        CallbackShape::V2Stateless => {
-            build_v2_stateless_shim_fn(&shim_name, &inner_name, arity, &charge)
-        }
-        CallbackShape::V2Env => build_v2_env_shim_fn(&shim_name, &inner_name, arity, &charge),
+        CallbackShape::V2Stateless => build_v2_stateless_shim_fn(&shim_name, &inner_name, arity),
+        CallbackShape::V2Env => build_v2_env_shim_fn(&shim_name, &inner_name, arity),
         CallbackShape::CompatV1Stateless => {
-            build_compat_v1_stateless_shim_fn(&shim_name, &inner_name, arity, &charge)
+            build_compat_v1_stateless_shim_fn(&shim_name, &inner_name, arity)
         }
         CallbackShape::CompatV1Process => {
-            build_compat_v1_process_shim_fn(&shim_name, &inner_name, arity, &charge)
+            build_compat_v1_process_shim_fn(&shim_name, &inner_name, arity)
         }
     };
 
@@ -540,11 +505,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     };
 
-    let base_cost_token = if args.cost.is_dynamic() {
-        quote! { 1u32 }
-    } else {
-        args.cost.to_static_cost_token()
-    };
     let capability_token = match &args.capability {
         Some(tag) => quote! { ::core::option::Option::Some(#tag) },
         None => quote! { ::core::option::Option::None },
@@ -557,7 +517,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                 module: #module_str,
                 function: #bif_name_str,
                 arity: #arity_val,
-                base_cost: #base_cost_token,
+                base_cost: 1u32,
                 capability: #capability_token,
                 is_public: #is_public_lit,
                 wants_process: #wants_process_lit,
@@ -603,12 +563,7 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
     }
 }
 
-fn build_v2_stateless_shim_fn(
-    shim_name: &Ident,
-    inner_name: &Ident,
-    arity: u32,
-    charge: &TokenStream2,
-) -> TokenStream2 {
+fn build_v2_stateless_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> TokenStream2 {
     quote! {
         /// Direct v2 stateless-BIF shim generated by `#[bif]`.
         #[doc(hidden)]
@@ -622,18 +577,12 @@ fn build_v2_stateless_shim_fn(
                 "v2 BIF {} called with wrong argument count",
                 stringify!(#shim_name),
             );
-            #charge
             #inner_name(env.ctx, args)
         }
     }
 }
 
-fn build_v2_env_shim_fn(
-    shim_name: &Ident,
-    inner_name: &Ident,
-    arity: u32,
-    charge: &TokenStream2,
-) -> TokenStream2 {
+fn build_v2_env_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> TokenStream2 {
     quote! {
         /// Direct v2 `CoreBifEnv` shim generated by `#[bif]`.
         #[doc(hidden)]
@@ -647,7 +596,6 @@ fn build_v2_env_shim_fn(
                 "v2 env BIF {} called with wrong argument count",
                 stringify!(#shim_name),
             );
-            #charge
             #inner_name(env, args)
         }
     }
@@ -657,7 +605,6 @@ fn build_compat_v1_stateless_shim_fn(
     shim_name: &Ident,
     inner_name: &Ident,
     arity: u32,
-    charge: &TokenStream2,
 ) -> TokenStream2 {
     quote! {
         /// Compat-v1 stateless-BIF shim generated by `#[bif]`.
@@ -672,7 +619,6 @@ fn build_compat_v1_stateless_shim_fn(
                 "compat-v1 BIF {} called with wrong argument count",
                 stringify!(#shim_name),
             );
-            #charge
             ::dreamvm_core_bif::compat_v1_shim::dispatch_v1_as_core_bif(
                 env,
                 args,
@@ -687,7 +633,6 @@ fn build_compat_v1_process_shim_fn(
     shim_name: &Ident,
     inner_name: &Ident,
     arity: u32,
-    charge: &TokenStream2,
 ) -> TokenStream2 {
     quote! {
         /// Compat-v1 process-BIF shim generated by `#[bif]`.
@@ -702,7 +647,6 @@ fn build_compat_v1_process_shim_fn(
                 "compat-v1 process BIF {} called with wrong argument count",
                 stringify!(#shim_name),
             );
-            #charge
             ::dreamvm_core_bif::compat_v1_shim::dispatch_v1_as_core_bif(
                 env,
                 args,
@@ -1037,8 +981,8 @@ mod tests {
         .expect_err("unknown key rejected");
         assert!(unknown_key.to_string().contains("unknown #[bif] key"));
 
-        let out_of_range = expand_bif(
-            quote! { module = "erlang", arity = 1, cost = "len(arg2)" },
+        let cost_rejected = expand_bif(
+            quote! { module = "erlang", arity = 1, cost = 10 },
             syn::parse_quote! {
                 fn v2_probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -1048,7 +992,11 @@ mod tests {
                 }
             },
         )
-        .expect_err("cost arg out of range rejected");
-        assert!(out_of_range.to_string().contains("out of range"));
+        .expect_err("static cost attribute rejected");
+        assert!(
+            cost_rejected
+                .to_string()
+                .contains("adaptive reduction accounting")
+        );
     }
 }

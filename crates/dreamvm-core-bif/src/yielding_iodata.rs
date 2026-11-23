@@ -471,7 +471,7 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
     });
     let extra = slice_reductions(copy_units);
     if extra > 0 {
-        crate::registry::charge_reductions(1u32.saturating_add(extra));
+        ctx.charge_work(extra);
     }
     if matches!(copied, Walked::NotIodata) {
         return BifRet::err(BifErr::BadArg);
@@ -565,7 +565,7 @@ pub fn checksum_bif<'call, C: Checksum>(
     });
     let extra = C::final_reductions(bytes);
     if extra > 0 {
-        crate::registry::charge_reductions(1u32.saturating_add(extra));
+        ctx.charge_work(extra);
     }
     match walked {
         Walked::Done => BifRet::ok(crate::BifVal::from_raw_unchecked_call(

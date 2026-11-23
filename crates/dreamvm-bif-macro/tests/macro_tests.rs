@@ -1,7 +1,6 @@
 //! Compile-time contract tests for the `#[bif]` and `bif_module!` macros.
 //!
-//! Compile-fail cases pin the diagnostics for invalid attributes, cost
-//! expressions and signatures.
+//! Compile-fail cases pin the diagnostics for invalid attributes and signatures.
 
 #[test]
 fn compile_fail_tests() {
@@ -13,8 +12,7 @@ fn compile_fail_tests() {
     t.compile_fail("tests/compile_fail/wants_env.rs");
     t.compile_fail("tests/compile_fail/duplicate_charge_owner.rs");
     t.compile_fail("tests/compile_fail/invalid_charge_owner.rs");
-    t.compile_fail("tests/compile_fail/cost_arg0.rs");
-    t.compile_fail("tests/compile_fail/cost_arg_out_of_range.rs");
+    t.compile_fail("tests/compile_fail/cost_rejected.rs");
 }
 
 #[test]

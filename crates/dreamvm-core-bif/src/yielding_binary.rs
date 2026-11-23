@@ -123,7 +123,7 @@ impl BinarySearch {
                     } => {
                         let extra = reductions.saturating_add(r);
                         if extra > 0 {
-                            crate::registry::charge_reductions(1u32.saturating_add(extra));
+                            ctx.charge_work(extra);
                         }
                         return BifRet::ok(crate::BifVal::from_raw_unchecked_call(result));
                     }

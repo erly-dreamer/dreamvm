@@ -30,8 +30,9 @@ pub mod yielding_lists;
 pub mod yielding_maps;
 pub use declaration::BifDeclaration;
 pub use registry::{
-    CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration, CoreBifRegistry,
-    term_to_binary_with_fun_resolver,
+    AdaptiveBifStats, CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration,
+    CoreBifRegistry, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS,
+    TARGET_NS_PER_RED, WARMUP_STAGE_WARMED, term_to_binary_with_fun_resolver,
 };
 pub use stdlib_ext::{
     EXT_STDLIB_BIF_TABLE, ExtStdlibBifRegistry, bif_binary_to_integer, bif_binary_to_integer_base,

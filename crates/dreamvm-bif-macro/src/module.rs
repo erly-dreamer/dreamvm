@@ -150,7 +150,7 @@ fn stamp_items(
 ///
 /// Prepends `module` (and `capability` when the header carries one) only when
 /// the attribute does not already spell that key, so an explicit per-fn value
-/// wins. A bare `#[bif]` becomes `#[bif(module = "...")]`; a `#[bif(cost = ...)]`
+/// wins. A bare `#[bif]` becomes `#[bif(module = "...")]`; a `#[bif(arity = 1)]`
 /// gains the module ahead of its own args. The result is an ordinary `#[bif]`
 /// attribute the compiler expands in the usual way.
 fn stamp_bif_attr(

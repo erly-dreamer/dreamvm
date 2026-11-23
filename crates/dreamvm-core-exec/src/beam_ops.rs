@@ -1239,6 +1239,220 @@ fn materialize_cold_exception_in_heap(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RealTurnBifState {
+    active: bool,
+    suspended_for_guard: bool,
+    tick: u32,
+    last_slot: u32,
+    has_last_slot: bool,
+    last_counted_overrun: bool,
+}
+
+impl RealTurnBifState {
+    const INACTIVE: Self = Self {
+        active: false,
+        suspended_for_guard: false,
+        tick: 0,
+        last_slot: 0,
+        has_last_slot: false,
+        last_counted_overrun: false,
+    };
+}
+
+thread_local! {
+    static REAL_TURN_BIF_STATE: core::cell::Cell<RealTurnBifState> =
+        const { core::cell::Cell::new(RealTurnBifState::INACTIVE) };
+    static PENDING_BIF_EXTRA_REDS: core::cell::Cell<u32> =
+        const { core::cell::Cell::new(0) };
+}
+
+/// Safe hardware/monotonic clock for sampled `RealDriver` BIF calibration (`#![forbid(unsafe_code)]`).
+///
+/// Uses per-thread CPU time (`ClockId::ThreadCPUTime`) on Unix so OS context-switch preemption
+/// never inflates BIF cost estimates, and monotonic elapsed nanoseconds off Unix.
+#[inline]
+#[must_use]
+pub fn sample_bif_cpu_clock_ns() -> u64 {
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        (ts.tv_sec.max(0) as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec.max(0) as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        dreamvm_core_heap::clock::core_monotonic_epoch()
+            .elapsed()
+            .as_nanos() as u64
+    }
+}
+
+/// RAII scope activating `RealDriver` adaptive BIF sampling for a single scheduler turn.
+pub struct RealTurnBifGuard {
+    prev: RealTurnBifState,
+    finished: bool,
+}
+
+impl RealTurnBifGuard {
+    /// Closes the turn sampling scope, returning `(updated_tick, Option<(last_bif_slot, counted_overrun)>)`.
+    #[inline]
+    pub fn finish(mut self) -> (u32, Option<(usize, bool)>) {
+        let cur = REAL_TURN_BIF_STATE.with(|c| {
+            let cur = c.get();
+            c.set(self.prev);
+            cur
+        });
+        self.finished = true;
+        let last = cur
+            .has_last_slot
+            .then_some((cur.last_slot as usize, cur.last_counted_overrun));
+        (cur.tick, last)
+    }
+}
+
+impl Drop for RealTurnBifGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            REAL_TURN_BIF_STATE.with(|c| c.set(self.prev));
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+pub fn enter_real_turn_bif_sampling(initial_tick: u32) -> RealTurnBifGuard {
+    let prev = REAL_TURN_BIF_STATE.with(|c| {
+        let prev = c.get();
+        c.set(RealTurnBifState {
+            active: true,
+            suspended_for_guard: false,
+            tick: initial_tick,
+            last_slot: 0,
+            has_last_slot: false,
+            last_counted_overrun: false,
+        });
+        prev
+    });
+    RealTurnBifGuard {
+        prev,
+        finished: false,
+    }
+}
+
+struct GuardBifScope {
+    prev_suspended: bool,
+}
+
+impl GuardBifScope {
+    #[inline(always)]
+    fn enter() -> Self {
+        let prev_suspended = REAL_TURN_BIF_STATE.with(|c| {
+            let mut st = c.get();
+            let prev = st.suspended_for_guard;
+            if st.active && !prev {
+                st.suspended_for_guard = true;
+                c.set(st);
+            }
+            prev
+        });
+        Self { prev_suspended }
+    }
+}
+
+impl Drop for GuardBifScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        REAL_TURN_BIF_STATE.with(|c| {
+            let mut st = c.get();
+            if st.active && st.suspended_for_guard != self.prev_suspended {
+                st.suspended_for_guard = self.prev_suspended;
+                c.set(st);
+            }
+        });
+    }
+}
+
+#[inline(always)]
+fn poll_real_turn_sample_args(slot: usize) -> Option<(u32, fn() -> u64)> {
+    REAL_TURN_BIF_STATE.with(|c| {
+        let mut st = c.get();
+        if !st.active || st.suspended_for_guard {
+            return None;
+        }
+        let tick = st.tick;
+        st.tick = tick.wrapping_sub(1);
+        st.last_slot = slot as u32;
+        st.has_last_slot = true;
+        st.last_counted_overrun = false;
+        c.set(st);
+        Some((tick, sample_bif_cpu_clock_ns as fn() -> u64))
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn note_real_turn_sampled_overrun() {
+    REAL_TURN_BIF_STATE.with(|c| {
+        let mut st = c.get();
+        if st.active {
+            st.last_counted_overrun = true;
+            c.set(st);
+        }
+    });
+}
+
+#[inline(always)]
+fn set_pending_bif_extra_reductions(extra: u32) {
+    PENDING_BIF_EXTRA_REDS.with(|c| c.set(extra));
+}
+
+/// Emits a structured `dreamvm::fairness` warning with tailored actionable offloading guidance.
+#[cold]
+#[inline(never)]
+pub fn emit_fairness_warning(w: &dreamvm_core_bif::registry::FairnessWarningNotice) {
+    if w.is_rustler_nif {
+        tracing::warn!(
+            target: "dreamvm::fairness",
+            module = w.module,
+            function = w.function,
+            arity = w.arity,
+            base_cost = w.base_cost,
+            per_kb_cost = w.per_kb_cost,
+            ewma_cpu_us = w.ewma_cpu_us,
+            max_cpu_us = w.max_cpu_us,
+            overruns = w.overrun_count,
+            "native NIF {}:{}/{} routinely exceeds 1 ms scheduler slice (ewma={} us, max={} us, overruns={}); annotate with #[rustler::nif(schedule = \"DirtyCpu\")] (or \"DirtyIo\" for blocking I/O)",
+            w.module,
+            w.function,
+            w.arity,
+            w.ewma_cpu_us,
+            w.max_cpu_us,
+            w.overrun_count,
+        );
+    } else {
+        tracing::warn!(
+            target: "dreamvm::fairness",
+            module = w.module,
+            function = w.function,
+            arity = w.arity,
+            base_cost = w.base_cost,
+            per_kb_cost = w.per_kb_cost,
+            ewma_cpu_us = w.ewma_cpu_us,
+            max_cpu_us = w.max_cpu_us,
+            overruns = w.overrun_count,
+            "native BIF {}:{}/{} routinely exceeds 1 ms scheduler slice (ewma={} us, max={} us, overruns={}); offload to a supervised Async/Thread Service or chunked CoreYieldingBif",
+            w.module,
+            w.function,
+            w.arity,
+            w.ewma_cpu_us,
+            w.max_cpu_us,
+            w.overrun_count,
+        );
+    }
+}
+
 fn eval_core_bif_slot(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
@@ -1253,7 +1467,7 @@ fn eval_core_bif_slot(
     };
 
     type CoreBifAttempt = Option<(
-        Option<Result<RawWord, CoreBifFailure>>,
+        (Option<Result<RawWord, CoreBifFailure>>, u32),
         Option<dreamvm_core_heap::OverflowScratch>,
     )>;
 
@@ -1271,7 +1485,7 @@ fn eval_core_bif_slot(
             cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
         });
         env.heap
-            .with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
+            .with_bif_ctx(|ctx| -> (Option<Result<RawWord, CoreBifFailure>>, u32) {
                 let n = call_args.len().min(MAX_ARG);
                 let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
                 let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
@@ -1296,15 +1510,26 @@ fn eval_core_bif_slot(
                 };
                 let _active_pid_guard =
                     dreamvm_resources::core_resource::enter_active_actor_pid(self_pid.0);
-                let ret = CoreBifRegistry::call(slot, &mut cenv, arg_slice);
+                let sample_args = poll_real_turn_sample_args(slot);
+                let (ret, total_reds, counted_overrun, warn_opt) =
+                    CoreBifRegistry::call_adaptive(slot, &mut cenv, arg_slice, sample_args);
+                if counted_overrun {
+                    note_real_turn_sampled_overrun();
+                }
+                if let Some(w) = warn_opt {
+                    emit_fairness_warning(&w);
+                }
                 if ret == CompatOutcome::cold_bif_ret() {
                     let Some(cold) = take_pending_cold_outcome() else {
-                        return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                        return (
+                            Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()))),
+                            total_reds,
+                        );
                     };
                     match *cold {
-                        BifColdOutcome::NotHandled => return None,
+                        BifColdOutcome::NotHandled => return (None, 1),
                         BifColdOutcome::AwaitDirty => {
-                            return Some(Err(CoreBifFailure::AwaitDirty));
+                            return (Some(Err(CoreBifFailure::AwaitDirty)), total_reds);
                         }
                         BifColdOutcome::Trap {
                             module,
@@ -1312,10 +1537,13 @@ fn eval_core_bif_slot(
                             args,
                         } => {
                             let arity = u8::try_from(args.len()).unwrap_or(u8::MAX);
-                            return Some(Err(CoreBifFailure::Trap(Box::new(BifTrap {
-                                mfa: (atoms.intern(module), atoms.intern(function), arity),
-                                args,
-                            }))));
+                            return (
+                                Some(Err(CoreBifFailure::Trap(Box::new(BifTrap {
+                                    mfa: (atoms.intern(module), atoms.intern(function), arity),
+                                    args,
+                                })))),
+                                total_reds,
+                            );
                         }
                         BifColdOutcome::Exception {
                             class,
@@ -1323,15 +1551,18 @@ fn eval_core_bif_slot(
                             culprit_idx,
                             spec,
                         } => {
-                            return Some(Err(materialize_cold_exception_in_heap(
-                                cenv.ctx,
-                                atoms,
-                                call_args,
-                                class,
-                                reason_detached_or_raw,
-                                culprit_idx,
-                                spec,
-                            )));
+                            return (
+                                Some(Err(materialize_cold_exception_in_heap(
+                                    cenv.ctx,
+                                    atoms,
+                                    call_args,
+                                    class,
+                                    reason_detached_or_raw,
+                                    culprit_idx,
+                                    spec,
+                                ))),
+                                total_reds,
+                            );
                         }
                         BifColdOutcome::Yield { work, roots } => {
                             let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
@@ -1339,26 +1570,30 @@ fn eval_core_bif_slot(
                                 dreamvm_core_heap::OriginAlloc::new(),
                             );
                             args.extend_from_slice(call_args);
-                            return Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
-                                work,
-                                args,
-                                roots,
-                            }))));
+                            return (
+                                Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
+                                    work,
+                                    args,
+                                    roots,
+                                })))),
+                                total_reds,
+                            );
                         }
                     }
                 }
-                match ret.into_result() {
+                let mapped = match ret.into_result() {
                     Ok(v) => Some(Ok(v.raw())),
                     Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
-                }
+                };
+                (mapped, total_reds)
             })
     };
 
     let mut heap_start = env.heap.young_top;
-    let (res, overflow) = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+    let ((res, total_reds), overflow) = if dreamvm_core_heap::quota::has_active_isolate_quota() {
         let (first, tripped, gc_helpful) =
             dreamvm_core_heap::quota::with_provisional_quota_check(|| run_once(env, args_raw));
-        let (res1, ov1) = first?;
+        let ((res1, reds1), ov1) = first?;
         if tripped && matches!(res1, Some(Err(_))) {
             if ov1.is_some() || gc_helpful {
                 let saved_base = env.saved_words.len();
@@ -1376,13 +1611,17 @@ fn eval_core_bif_slot(
             heap_start = env.heap.young_top;
             run_once(env, args_raw)?
         } else {
-            (res1, ov1)
+            ((res1, reds1), ov1)
         }
     } else {
         run_once(env, args_raw)?
     };
+    let outcome = res?;
+    if total_reds > 1 {
+        set_pending_bif_extra_reductions(total_reds - 1);
+    }
 
-    match res? {
+    match outcome {
         Ok(mut val) => {
             let gc_delayed = env
                 .cold_suspended
@@ -1538,21 +1777,27 @@ fn eval_core_bif_slot(
     }
 }
 
-/// Reductions beyond the first the BIF call just made charges (`#[bif(cost)]`).
+/// Reductions beyond the first billed by the BIF call that just completed (`0` TLS writes when `0`).
 #[inline(always)]
 pub fn take_bif_extra_reductions() -> u32 {
-    dreamvm_core_bif::registry::take_extra_reductions()
+    PENDING_BIF_EXTRA_REDS.with(|c| {
+        let extra = c.get();
+        if extra != 0 {
+            c.set(0);
+        }
+        extra
+    })
 }
 
-/// Charges the BIF call that just returned to the turn's `reds`: its own
-/// reduction and those its body billed. Past the end of the slice the rest is
+/// Charges the BIF call that just returned to the turn's `reds`: its base/adaptive
+/// reductions plus any `BifCtx.extra_reds`. Past the end of the slice the rest is
 /// overdraft on `cold`, as OTP's `BUMP_REDS` drives `fcalls` negative.
 #[inline(always)]
 pub fn charge_bif_call(
     reds: &mut u32,
     cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
 ) {
-    let total = 1 + take_bif_extra_reductions();
+    let total = 1u32.saturating_add(take_bif_extra_reductions());
     if total <= *reds {
         *reds -= total;
     } else {
@@ -1607,8 +1852,8 @@ pub fn try_eval_jit_core_bif_fast(
         ),
     };
     let heap_start = heap.young_top;
-    let Some((res, overflow)) =
-        heap.with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
+    let Some(((res, total_reds), overflow)) =
+        heap.with_bif_ctx(|ctx| -> (Option<Result<RawWord, CoreBifFailure>>, u32) {
             let n = args_raw.len();
             let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
             for i in 0..n {
@@ -1628,13 +1873,24 @@ pub fn try_eval_jit_core_bif_fast(
             };
             let _active_pid_guard =
                 dreamvm_resources::core_resource::enter_active_actor_pid(self_pid.0);
-            let ret = CoreBifRegistry::call(slot, &mut cenv, &small_args[..n]);
+            let sample_args = poll_real_turn_sample_args(slot);
+            let (ret, total_reds, counted_overrun, warn_opt) =
+                CoreBifRegistry::call_adaptive(slot, &mut cenv, &small_args[..n], sample_args);
+            if counted_overrun {
+                note_real_turn_sampled_overrun();
+            }
+            if let Some(w) = warn_opt {
+                emit_fairness_warning(&w);
+            }
             if ret == CompatOutcome::cold_bif_ret() {
                 let Some(cold) = take_pending_cold_outcome() else {
-                    return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                    return (
+                        Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()))),
+                        total_reds,
+                    );
                 };
                 match *cold {
-                    BifColdOutcome::NotHandled => return None,
+                    BifColdOutcome::NotHandled => return (None, 1),
                     BifColdOutcome::AwaitDirty => {
                         unreachable!("a dirty NIF is reached only through its NIF stub")
                     }
@@ -1644,33 +1900,42 @@ pub fn try_eval_jit_core_bif_fast(
                         culprit_idx,
                         spec,
                     } => {
-                        return Some(Err(materialize_cold_exception_in_heap(
-                            cenv.ctx,
-                            atoms,
-                            args_raw,
-                            class,
-                            reason_detached_or_raw,
-                            culprit_idx,
-                            spec,
-                        )));
+                        return (
+                            Some(Err(materialize_cold_exception_in_heap(
+                                cenv.ctx,
+                                atoms,
+                                args_raw,
+                                class,
+                                reason_detached_or_raw,
+                                culprit_idx,
+                                spec,
+                            ))),
+                            total_reds,
+                        );
                     }
                     // The general call path reruns it and can park or trap
                     // it; such a BIF starts its work without side effects.
-                    BifColdOutcome::Yield { .. } | BifColdOutcome::Trap { .. } => return None,
+                    BifColdOutcome::Yield { .. } | BifColdOutcome::Trap { .. } => {
+                        return (None, 1);
+                    }
                 }
             }
-            match ret.into_result() {
+            let mapped = match ret.into_result() {
                 Ok(v) => Some(Ok(v.raw())),
                 Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
-            }
+            };
+            (mapped, total_reds)
         })
     else {
         return FastJitBifOutcome::Skip;
     };
     let Some(outcome) = res else {
-        dreamvm_core_bif::registry::clear_bif_call_meta();
+        clear_bif_call_meta();
         return FastJitBifOutcome::Skip;
     };
+    if total_reds > 1 {
+        set_pending_bif_extra_reductions(total_reds - 1);
+    }
     match (outcome, overflow) {
         (Ok(val), Some(ov)) => FastJitBifOutcome::Collect(val, heap_start, Some(ov)),
         (Ok(val), None) if heap.needs_gc => FastJitBifOutcome::Collect(val, heap_start, None),
@@ -1708,7 +1973,7 @@ pub fn finish_jit_core_bif_failure(
             CoreBifFailure::AwaitDirty => {}
         }
     }
-    *env.reductions_left = env.reductions_left.saturating_sub(1);
+    charge_bif_call(env.reductions_left, env.cold_suspended);
     let arity_u = (arity as usize).min(6);
     let mut args_copy = [RawWord::nil(); 6];
     args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
@@ -1738,7 +2003,7 @@ pub fn try_eval_core_bif_ic(
     args_raw: &mut [RawWord],
     bif_ic: Option<&BifIC>,
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    dreamvm_core_bif::registry::clear_bif_call_meta();
+    clear_bif_call_meta();
     let atoms = env.atoms?;
     // OTP 29 `beam_ssa_bsm` passes live `HDR_MATCH_CTX` (`t_bs_matchable`) directly to
     // `byte_size/1`, `bit_size/1`, `is_binary/1`, and `is_bitstring/1` without `bs_get_tail`!
@@ -1873,7 +2138,18 @@ pub fn eval_bif_site(
     eval_bif_site_with_kernel(env, site, None)
 }
 
-pub use dreamvm_core_bif::registry::clear_bif_call_meta;
+/// Clears any in-flight extra reductions and `error_info` cause in thread-local metadata
+/// (`0` writes on the common non-error, `1`-reduction path).
+#[inline(always)]
+pub fn clear_bif_call_meta() {
+    dreamvm_core_bif::registry::clear_bif_call_meta();
+    PENDING_BIF_EXTRA_REDS.with(|c| {
+        if c.get() != 0 {
+            c.set(0);
+        }
+    });
+}
+
 pub use dreamvm_core_bif::turn_signals;
 
 /// Takes the native sends a BIF just made for the process
@@ -1913,14 +2189,17 @@ pub fn eval_bif_site_with_kernel(
         *slot = read_op16(env.regs, env.saved_words, env.module, site.args[i]);
     }
     let bif_ic = env.module.bif_ics.get(site.bif_ic_idx as usize);
-    let core_res = try_eval_core_bif_ic(
-        env,
-        site.mod_atom,
-        site.fun_atom,
-        site.arity,
-        &mut args_buf[..arity_u],
-        bif_ic,
-    );
+    let core_res = {
+        let _guard_scope = GuardBifScope::enter();
+        try_eval_core_bif_ic(
+            env,
+            site.mod_atom,
+            site.fun_atom,
+            site.arity,
+            &mut args_buf[..arity_u],
+            bif_ic,
+        )
+    };
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
     if let Some(core_res) = core_res {
         // A guard BIF cannot give up the turn; it finishes any yielding work here.
@@ -1947,7 +2226,7 @@ pub fn eval_bif_site_with_kernel(
             Err(CoreBifFailure::Fast(err, culprit)) => {
                 let _ = take_bif_extra_reductions();
                 if site.fail_pc != NO_FAIL_PC {
-                    dreamvm_core_bif::registry::clear_bif_call_meta();
+                    clear_bif_call_meta();
                     Err(RawWord::atom(ATOM_BADARG))
                 } else {
                     Err(bif_err_to_reason_word(env, err, culprit))
@@ -1956,7 +2235,7 @@ pub fn eval_bif_site_with_kernel(
             Err(CoreBifFailure::Cold { reason, .. }) => {
                 let _ = take_bif_extra_reductions();
                 if site.fail_pc != NO_FAIL_PC {
-                    dreamvm_core_bif::registry::clear_bif_call_meta();
+                    clear_bif_call_meta();
                     Err(RawWord::atom(ATOM_BADARG))
                 } else {
                     Err(reason)
@@ -9774,7 +10053,7 @@ fn eval_term_to_binary_or_iovec(
             let mut encoding = encoder.finish().map_err(map_err)?;
             let extra = u32::try_from(encoding.bytes.len() >> 8).unwrap_or(u32::MAX);
             if extra > 0 {
-                dreamvm_core_bif::registry::charge_reductions(1u32.saturating_add(extra));
+                set_pending_bif_extra_reductions(extra);
             }
             if dreamvm_core_heap::quota::has_active_isolate_quota() {
                 let needed_bin = if iovec {
@@ -9857,7 +10136,7 @@ fn eval_term_to_binary_or_iovec(
         CoreEncodeStep::Paused => {
             let extra = u32::try_from((bytes_delta >> 8).max(nodes_delta >> 6)).unwrap_or(u32::MAX);
             if extra > 0 {
-                dreamvm_core_bif::registry::charge_reductions(1u32.saturating_add(extra));
+                set_pending_bif_extra_reductions(extra);
             }
             let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
                 args_raw.len(),
@@ -10036,7 +10315,7 @@ fn eval_binary_to_term_core(
     if decoded_res.is_ok() {
         let extra = u32::try_from(prepared.v131.len() >> 8).unwrap_or(u32::MAX);
         if extra > 0 {
-            dreamvm_core_bif::registry::charge_reductions(1u32.saturating_add(extra));
+            set_pending_bif_extra_reductions(extra);
         }
     }
     match decoded_res {

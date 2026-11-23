@@ -8,8 +8,11 @@ use dreamvm_core_word::RawWord;
 
 bif_module!("default_mod");
 
-#[bif(name = "stmt_default", arity = 1, cost = "len(arg1)")]
-fn stmt_default<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+#[bif(name = "stmt_default", arity = 1)]
+fn stmt_default<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    ctx.charge_bytes(256);
+    ctx.charge_items(32);
+    ctx.charge_work(1);
     BifRet::ok(args[0])
 }
 
@@ -23,7 +26,7 @@ bif_module! {
     }
 }
 
-#[bif(module = "erlang", name = "v2_id", arity = 1, cost = 1)]
+#[bif(module = "erlang", name = "v2_id", arity = 1)]
 fn v2_id<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }

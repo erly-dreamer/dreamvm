@@ -1778,7 +1778,7 @@ fn cbif_erlang_binary_to_list_1<'call>(
     let len = binary_len(env, a0.raw());
     if let Some(len) = len {
         match crate::yielding_lists::binary_to_list_inline_reductions(len) {
-            Some(r) => crate::registry::charge_reductions(1 + r),
+            Some(r) => env.ctx.charge_work(r),
             None => return crate::yielding_lists::binary_to_list_in_slices(a0.raw(), 0, len),
         }
     }
@@ -1806,7 +1806,7 @@ fn cbif_erlang_binary_to_list_3<'call>(
     {
         let (lo, hi) = (start as usize - 1, stop as usize);
         match crate::yielding_lists::binary_to_list_inline_reductions(hi - lo) {
-            Some(r) => crate::registry::charge_reductions(1 + r),
+            Some(r) => env.ctx.charge_work(r),
             None => return crate::yielding_lists::binary_to_list_in_slices(a0.raw(), lo, hi),
         }
     }

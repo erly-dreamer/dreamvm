@@ -2,9 +2,7 @@
 //! `lists:keysearch/3`, `lists:subtract/2`, `lists:reverse/1`, and `lists:seq/2,3`.
 
 use dreamvm_core_bif::compat_v1_shim::decline_call;
-use dreamvm_core_bif::registry::{
-    CoreBifEnv, CoreBifRegistration, charge_reductions, lists_key_search,
-};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, lists_key_search};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::ets_full::hash_term_exact;
 use dreamvm_core_heap::term_cmp::term_eq_exact;
@@ -81,7 +79,7 @@ fn build_seq_inline<'call>(
     }
     let extra = u32::try_from(count >> 6).unwrap_or(u32::MAX);
     if extra > 0 {
-        charge_reductions(1u32.saturating_add(extra));
+        env.ctx.charge_work(extra);
     }
     let need = count * 2;
     let top = env.ctx.heap.young_top;
@@ -268,7 +266,7 @@ fn cbif_lists_reverse_1<'call>(
 
     let extra = u32::try_from(total_len >> 6).unwrap_or(u32::MAX);
     if extra > 0 {
-        charge_reductions(1u32.saturating_add(extra));
+        env.ctx.charge_work(extra);
     }
 
     if total_len <= BATCH {

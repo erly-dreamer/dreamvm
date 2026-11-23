@@ -1,0 +1,13 @@
+error: static `cost` attributes were replaced by automatic adaptive reduction accounting; omit `cost` (or use `ctx.charge_bytes` / `ctx.charge_items` / `ctx.charge_work`)
+ --> tests/compile_fail/cost_rejected.rs:5:51
+  |
+5 | #[bif(module = "erlang", name = "foo", arity = 1, cost = 10)]
+  |                                                   ^^^^
+
+warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
+ --> tests/compile_fail/cost_rejected.rs:3:24
+  |
+3 | use dreamvm_core_bif::{BifCtx, BifRet, BifVal};
+  |                        ^^^^^^  ^^^^^^  ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

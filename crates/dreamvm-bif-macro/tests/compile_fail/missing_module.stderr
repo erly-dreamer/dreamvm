@@ -1,7 +1,7 @@
 error[E0425]: cannot find value `__BIF_MODULE` in the crate root
  --> tests/compile_fail/missing_module.rs:6:1
   |
-6 | #[bif(name = "abs", arity = 1, cost = 1)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in the crate root
+6 | #[bif(name = "abs", arity = 1)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in the crate root
   |
   = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)

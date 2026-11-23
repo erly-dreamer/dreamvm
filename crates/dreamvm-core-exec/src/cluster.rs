@@ -7934,6 +7934,10 @@ pub struct SchedulerShard {
     flight_seq: u64,
     flight_turn_counter: u32,
     cached_now_ns: u64,
+    /// Scheduler-local non-atomic BIF sampling tick (`tick = tick.wrapping_sub(1)`, `1-in-4096`).
+    pub bif_sample_tick: u32,
+    /// Elapsed monotonic nanoseconds of the last completed turn on `RealDriver` (`0` on `SimDriver`).
+    pub last_turn_elapsed_ns: u64,
     pub default_gates: Arc<AtomicU32>,
     pub slots: dreamvm_core_actor::PagedActorSlots,
     slot_arcs: Vec<Option<Arc<dreamvm_core_actor::kernel::PidSlot>>>,
@@ -8030,6 +8034,8 @@ impl SchedulerShard {
             flight_seq: 1,
             flight_turn_counter: 0,
             cached_now_ns: now_ms.saturating_mul(1_000_000).max(1),
+            bif_sample_tick: 0,
+            last_turn_elapsed_ns: 0,
             default_gates,
             slots,
             slot_arcs,
@@ -9467,6 +9473,13 @@ impl SchedulerShard {
         // the code server's reply to a load: the turn must see that code.
         self.refresh_code_view();
 
+        let is_real_clock = self.dir.is_real_time_clock() || self.timer_wheel.has_origin();
+        let real_turn_start_ns = if is_real_clock {
+            (self.timer_wheel.now().as_nanos() as u64).max(1)
+        } else {
+            0
+        };
+        let initial_bif_tick = self.bif_sample_tick;
         let turn_in_ns = self.sample_now_ns();
         let (
             pid,
@@ -9478,6 +9491,9 @@ impl SchedulerShard {
             turn_recv_count,
             turn_gates_out,
             turn_home_out,
+            next_bif_tick,
+            turn_elapsed_ns,
+            slice_overrun_ns,
         ) = {
             let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
                 let _ = dreamvm_core_actor::kernel::msacc_turn::finish();
@@ -9623,6 +9639,8 @@ impl SchedulerShard {
                 }
                 _ => false,
             };
+            let bif_turn_guard = is_real_clock
+                .then(|| crate::beam_ops::enter_real_turn_bif_sampling(initial_bif_tick));
             let outcome = if active_beam_loaded
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
                 && !actor
@@ -9766,6 +9784,35 @@ impl SchedulerShard {
                     ),
                 }
             };
+            let (next_bif_tick, last_bif_info) = match bif_turn_guard {
+                Some(guard) => guard.finish(),
+                None => (initial_bif_tick, None),
+            };
+            let turn_elapsed_ns = if is_real_clock {
+                (self.timer_wheel.now().as_nanos() as u64).saturating_sub(real_turn_start_ns)
+            } else {
+                0
+            };
+            let slice_overrun_ns = (is_real_clock
+                && turn_elapsed_ns > dreamvm_core_bif::registry::SLICE_OVERRUN_THRESHOLD_NS)
+                .then_some(turn_elapsed_ns);
+            if let Some(overrun_ns) = slice_overrun_ns {
+                let had_reds_left = actor.hot.reds > 0;
+                if had_reds_left {
+                    actor.hot.reds = 0;
+                }
+                if let Some((last_slot, already_counted)) = last_bif_info
+                    && let Some(warn) =
+                        dreamvm_core_bif::registry::CoreBifRegistry::record_turn_slice_overrun(
+                            last_slot,
+                            overrun_ns,
+                            had_reds_left,
+                            !already_counted,
+                        )
+                {
+                    crate::beam_ops::emit_fairness_warning(&warn);
+                }
+            }
 
             let monitor_report = (monitored != 0).then(|| {
                 let mut report = end_monitored(monitored, &mut actor.exec.mailbox);
@@ -9827,8 +9874,38 @@ impl SchedulerShard {
                 turn_recv_count,
                 turn_gates_out,
                 turn_home_out,
+                next_bif_tick,
+                turn_elapsed_ns,
+                slice_overrun_ns,
             )
         };
+        self.bif_sample_tick = next_bif_tick;
+        self.last_turn_elapsed_ns = turn_elapsed_ns;
+        if let Some(overrun_ns) = slice_overrun_ns {
+            let overrun_us = overrun_ns / 1_000;
+            self.local_flight_ring.record_local(
+                &mut self.flight_seq,
+                self.sched_id,
+                pid,
+                turn_home_out,
+                dreamvm_core_actor::DescheduleReason::Preempt,
+                FlightKind::SliceOverrun,
+                consumed_reds,
+                overrun_us,
+                self.cached_now_ns,
+            );
+            if !Arc::ptr_eq(&self.local_flight_ring, &self.flight_ring) {
+                self.flight_ring.record_with_reason(
+                    self.sched_id,
+                    pid,
+                    turn_home_out,
+                    dreamvm_core_actor::DescheduleReason::Preempt,
+                    FlightKind::SliceOverrun,
+                    consumed_reds,
+                    overrun_us,
+                );
+            }
+        }
         if turn_recv_count > 0 {
             self.record_flight_event(
                 turn_gates_out,
@@ -12369,7 +12446,14 @@ impl SimCluster {
                 self.shards[sched_idx].step_one_turn_with(slice_budget, custom_beam.as_deref_mut());
             let delta = self.total_reductions().wrapping_sub(before_reds);
             if stepped {
-                consumed = consumed.saturating_add(delta.max(1));
+                let turn_fuel = if self.dir.is_real_time_clock() {
+                    let cpu_reds = self.shards[sched_idx].last_turn_elapsed_ns
+                        / dreamvm_core_bif::registry::TARGET_NS_PER_RED;
+                    delta.max(cpu_reds).max(1)
+                } else {
+                    delta.max(1)
+                };
+                consumed = consumed.saturating_add(turn_fuel);
                 if let Some(code) = self.shards[sched_idx].halt_status {
                     self.halt_status = Some(code);
                     return ClusterFuelStep::Halted {

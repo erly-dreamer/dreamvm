@@ -150,7 +150,7 @@ pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> 
     };
     let extra = u32::try_from(taken >> CELLS_PER_RED_SHIFT).unwrap_or(u32::MAX);
     if extra > 0 {
-        crate::registry::charge_reductions(1u32.saturating_add(extra));
+        ctx.charge_work(extra);
     }
     if rem.is_nil() {
         return BifRet::ok(BifVal::from_raw_unchecked_call(acc));

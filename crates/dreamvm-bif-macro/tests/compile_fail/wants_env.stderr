@@ -1,8 +1,8 @@
 error: unknown #[bif] key `wants_env`
- --> tests/compile_fail/wants_env.rs:6:61
+ --> tests/compile_fail/wants_env.rs:6:51
   |
-6 | #[bif(module = "erlang", name = "abs", arity = 1, cost = 1, wants_env = true)]
-  |                                                             ^^^^^^^^^
+6 | #[bif(module = "erlang", name = "abs", arity = 1, wants_env = true)]
+  |                                                   ^^^^^^^^^
 
 warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
  --> tests/compile_fail/wants_env.rs:4:24
