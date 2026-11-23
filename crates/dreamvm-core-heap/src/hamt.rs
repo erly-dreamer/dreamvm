@@ -2479,11 +2479,11 @@ impl HamtMerge {
                     self.top()?.mix = 3;
                     continue;
                 }
-                if left <= 1 {
+                if left == 0 {
                     self.phase = MergePhase::Resume;
                     return Ok((MergeSlice::Paused, iterations));
                 }
-                left -= 1;
+                left = left.saturating_sub(1);
             }
             resume = false;
             let mut size_delta = 0i64;
@@ -2495,6 +2495,7 @@ impl HamtMerge {
                 while top.rbm != 0 {
                     let bit = top.rbm & top.rbm.wrapping_neg();
                     top.rbm ^= bit;
+                    left = left.saturating_sub(1);
                     match ((abm & bit) != 0, (bbm & bit) != 0) {
                         (true, false) => {
                             match top.a.slot_at(heap, bit)? {

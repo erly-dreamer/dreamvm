@@ -297,6 +297,7 @@ fn shadow_stack_set(
             head_cap: SHADOW_HEAD_CAP,
             tail_cap: SHADOW_TAIL_CAP,
             backtrace_depth: Some(32),
+            include_in_beam_stacktrace: true,
         }
     } else if opts_w == RawWord::atom(ATOM_FALSE) {
         DebugControlOp::DisarmShadow
@@ -334,6 +335,7 @@ fn shadow_stack_set(
             head_cap: h,
             tail_cap: t,
             backtrace_depth: Some(32),
+            include_in_beam_stacktrace: true,
         }
     } else {
         return badarg(env, pc, reds, "shadow_stack", 2);
@@ -351,9 +353,14 @@ fn shadow_stack_set(
                 head_cap,
                 tail_cap,
                 backtrace_depth,
+                include_in_beam_stacktrace,
             } => {
                 *kctx.gates |= gate_bits::SHADOW_STACK | gate_bits::JIT_EXCLUDE;
-                cold.shadow_ring = Some(Box::new(ShadowRing::with_capacities(head_cap, tail_cap)));
+                cold.shadow_ring = Some(Box::new(ShadowRing::with_capacities_and_beam_trace(
+                    head_cap,
+                    tail_cap,
+                    include_in_beam_stacktrace,
+                )));
                 cold.shadow_backtrace_depth = backtrace_depth;
             }
             DebugControlOp::DisarmShadow => {

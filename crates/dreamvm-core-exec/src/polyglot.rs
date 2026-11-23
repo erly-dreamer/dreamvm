@@ -1010,6 +1010,12 @@ fn enter_same_pid_beam_apply(
         HomeTag::RustService => dreamvm_core_actor::BoundaryKind::Service,
         _ => dreamvm_core_actor::BoundaryKind::Import,
     };
+    // `proc_lib_exit` and `gen_server_exit` run `proc_lib:wake_up/3` / `__dreamvm_host`
+    // as the process's terminal OTP exit frame; suppress synthetic boundary markers from
+    // the BEAM stacktrace so `proc_lib:crash_report/4` ends in `proc_lib` as OTP expects.
+    let suppress_in_beam_trace = !catch_exceptions
+        && ((atoms.eq_str(mod_atom, "proc_lib") && atoms.eq_str(fun_atom, "wake_up"))
+            || atoms.eq_str(mod_atom, "__dreamvm_host"));
     let cold = actor.cold_mut();
     cold.boundary_stack
         .push(dreamvm_core_actor::BoundaryMarker {
@@ -1018,7 +1024,8 @@ fn enter_same_pid_beam_apply(
             arity,
             kind: bkind,
             home_tag: prev_tag as u8,
-            _pad: [0; 5],
+            suppress_in_beam_trace,
+            _pad: [0; 4],
         });
     cold.suspended_continuations.push(SuspendedContinuation {
         parked_home_tag: prev_tag,

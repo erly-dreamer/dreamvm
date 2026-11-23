@@ -2794,6 +2794,7 @@ fn eval_register(
                             head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
                             tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
                             backtrace_depth: Some(32),
+                            include_in_beam_stacktrace: false,
                         },
                     ),
                 );

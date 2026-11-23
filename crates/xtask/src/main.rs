@@ -574,6 +574,10 @@ pub(crate) fn usage() {
          over-pinned test assertions, and retired crate names; fast-fail gate"
     );
     eprintln!(
+        "  check-determinism-hygiene  guard against unapproved ambient clock/RNG sites in \
+         dreamvm-core-*; fast-fail gate"
+    );
+    eprintln!(
         "  surface-inventory     render/verify docs/reference/rust-sdk/surface-inventory.md; \
          fails if a first-party verb or SDK module is untiered, or the page drifted \
          (--write to regenerate)"

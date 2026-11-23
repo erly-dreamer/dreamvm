@@ -720,6 +720,12 @@ pub struct ShadowRing {
     pub tail_cap: usize,
     pub tail_cursor: usize,
     pub dropped: u64,
+    /// When `true` (explicit `dreamvm_debug:shadow_stack/2`), elided shadow frames are
+    /// stitched directly into BEAM `try ... catch` stacktraces; when `false` (automatic
+    /// post-crash background recording), frames are captured for `IncidentRecord`,
+    /// `dreamvm:snapshot/1`, and `dreamvm_debug:shadow_stack/1` without altering pure-BEAM
+    /// exception stacktrace terms.
+    pub include_in_beam_stacktrace: bool,
 }
 
 impl Default for ShadowRing {
@@ -731,11 +737,20 @@ impl Default for ShadowRing {
 impl ShadowRing {
     #[must_use]
     pub fn new() -> Self {
-        Self::with_capacities(SHADOW_HEAD_CAP, SHADOW_TAIL_CAP)
+        Self::with_capacities_and_beam_trace(SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, false)
     }
 
     #[must_use]
     pub fn with_capacities(head_cap: usize, tail_cap: usize) -> Self {
+        Self::with_capacities_and_beam_trace(head_cap, tail_cap, true)
+    }
+
+    #[must_use]
+    pub fn with_capacities_and_beam_trace(
+        head_cap: usize,
+        tail_cap: usize,
+        include_in_beam_stacktrace: bool,
+    ) -> Self {
         let hc = head_cap.clamp(1, 256);
         let tc = tail_cap.clamp(2, 512);
         Self {
@@ -745,6 +760,7 @@ impl ShadowRing {
             tail_cap: tc,
             tail_cursor: 0,
             dropped: 0,
+            include_in_beam_stacktrace,
         }
     }
 
@@ -943,7 +959,8 @@ pub struct BoundaryMarker {
     pub arity: u8,
     pub kind: BoundaryKind,
     pub home_tag: u8,
-    pub _pad: [u8; 5],
+    pub suppress_in_beam_trace: bool,
+    pub _pad: [u8; 4],
 }
 
 const _: () = assert!(core::mem::size_of::<BoundaryMarker>() == 16);

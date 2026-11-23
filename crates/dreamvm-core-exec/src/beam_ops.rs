@@ -3453,8 +3453,11 @@ fn has_stitched_trace_extras(env: &InterpTurnEnv<'_, '_>) -> bool {
     };
     cold.shadow_ring
         .as_deref()
-        .is_some_and(|r| !r.head.is_empty() || !r.tail.is_empty())
-        || !cold.boundary_stack.is_empty()
+        .is_some_and(|r| r.include_in_beam_stacktrace && (!r.head.is_empty() || !r.tail.is_empty()))
+        || cold
+            .boundary_stack
+            .iter()
+            .any(|bm| !bm.suppress_in_beam_trace)
 }
 
 /// The trace a raise at `pc` keeps: `{CATCH_VAL, Class, Frames}`, where
@@ -3710,11 +3713,16 @@ fn alloc_stitched_symbolic_frames(
         .cold_suspended
         .as_deref()
         .and_then(|c| c.shadow_ring.as_deref())
+        .filter(|r| r.include_in_beam_stacktrace)
         .map(dreamvm_core_actor::ShadowRing::ordered_frames);
-    let boundaries: Vec<dreamvm_core_actor::BoundaryMarker> = env
-        .cold_suspended
-        .as_deref()
-        .map_or_else(Vec::new, |c| c.boundary_stack.clone());
+    let boundaries: Vec<dreamvm_core_actor::BoundaryMarker> =
+        env.cold_suspended.as_deref().map_or_else(Vec::new, |c| {
+            c.boundary_stack
+                .iter()
+                .copied()
+                .filter(|bm| !bm.suppress_in_beam_trace)
+                .collect()
+        });
     // Also collect any outer BEAM continuations parked beneath Rust frames!
     let mut outer_beam_frames: Vec<FrameDesc> = Vec::new();
     if let (Some(cold), Some(cs)) = (env.cold_suspended.as_deref(), env.code_server) {

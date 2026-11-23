@@ -1069,6 +1069,7 @@ pub enum DebugControlOp {
         head_cap: usize,
         tail_cap: usize,
         backtrace_depth: Option<u32>,
+        include_in_beam_stacktrace: bool,
     },
     DisarmShadow,
     ArmBreak {
@@ -5710,12 +5711,16 @@ pub fn fold_signal_into_actor(
                     head_cap,
                     tail_cap,
                     backtrace_depth,
+                    include_in_beam_stacktrace,
                 } => {
                     actor.hot.gates |=
                         crate::gate_bits::SHADOW_STACK | crate::gate_bits::JIT_EXCLUDE;
-                    cold.shadow_ring = Some(Box::new(crate::ShadowRing::with_capacities(
-                        head_cap, tail_cap,
-                    )));
+                    cold.shadow_ring =
+                        Some(Box::new(crate::ShadowRing::with_capacities_and_beam_trace(
+                            head_cap,
+                            tail_cap,
+                            include_in_beam_stacktrace,
+                        )));
                     cold.shadow_backtrace_depth = backtrace_depth;
                 }
                 DebugControlOp::DisarmShadow => {

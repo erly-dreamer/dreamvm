@@ -106,6 +106,11 @@ impl From<DisasmError> for BeamLoadError {
 /// encoding, literals, line table, instruction structure, and optional `Recs` / `DbgB`
 /// chunks without constructing a [`CodeModule`].
 pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], BeamLoadError> {
+    // OTP's raw `erts_internal:beamfile_module_md5/1` inspects uncompressed IFF `FOR1...BEAM`
+    // bytes only (`code:module_md5/1` decompresses gzip streams before calling it).
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return Err(erly_beam_format::BeamError::InvalidMagic.into());
+    }
     let parsed = ParsedBeam::parse_executable(bytes)?;
     if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
         return Err(BeamLoadError::ObsoleteAtomTable);

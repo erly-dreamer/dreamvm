@@ -10154,7 +10154,8 @@ impl SchedulerShard {
                                 arity: start.arity,
                                 kind: dreamvm_core_actor::BoundaryKind::Callback,
                                 home_tag: prev_tag as u8,
-                                _pad: [0; 5],
+                                suppress_in_beam_trace: false,
+                                _pad: [0; 4],
                             });
                         cold.async_fun_beam_stack
                             .push(dreamvm_core_actor::AsyncFunBeamFrame {
