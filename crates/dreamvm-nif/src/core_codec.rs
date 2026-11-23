@@ -52,7 +52,7 @@ use dreamvm_core_heap::flatmap::{
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    BinBacking, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TurnRead,
+    BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TurnRead,
     alloc_tracked_bin_box, compute_flatmap_flags, decode_header_layout, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
@@ -63,10 +63,10 @@ use dreamvm_core_word::erly_bridge::{
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
-    CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
-    HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE, HDR_NATIVE_REC,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord,
-    NATIVE_FUN_WIRE_MAGIC, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
+    CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
+    EMPTY_TUPLE_RAW, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag,
+    HeaderWord, NATIVE_FUN_WIRE_MAGIC, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
     SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_OVERFLOW,
     TAG_TUPLE,
 };
@@ -4495,6 +4495,299 @@ fn remap_node_slot(
     Ok(to.intern(&name, creation))
 }
 
+#[inline]
+fn remap_atom_id(remap: &mut dyn TermRemap, atom_id: u32) -> Result<u32, CoreEncodeError> {
+    remap
+        .atom(atom_id)?
+        .as_atom()
+        .ok_or(CoreEncodeError::SystemLimit)
+}
+
+fn remap_boxed_metadata(
+    owner: &mut RegionOwner,
+    pos: usize,
+    remap: &mut dyn TermRemap,
+) -> Result<(), CoreEncodeError> {
+    let raw_hdr = owner.young[pos].0;
+    let hdr = HeaderWord(raw_hdr);
+    match raw_hdr & HDR_SUBTAG_MASK {
+        HDR_FLATMAP => {
+            let keys = owner.young[pos + 1];
+            let n = hdr.payload();
+            let flags = if keys == RawWord::EMPTY_TUPLE {
+                compute_flatmap_flags(&[])
+            } else {
+                let k = keys.ptr_index() + 1;
+                owner
+                    .young
+                    .get(k..k + n)
+                    .map_or(hdr.flags(), compute_flatmap_flags)
+            };
+            owner.young[pos] = RawWord::flatmap_header(n, flags);
+        }
+        HDR_EXTERNAL_ID => {
+            let slot = remap.node(NodeSlot(hdr.payload() as u32))?;
+            owner.young[pos] = RawWord(
+                HeaderWord::new(HeaderSubtag::ExternalId, hdr.flags(), u64::from(slot.0)).0,
+            );
+        }
+        HDR_NATIVE_REC => {
+            let packed = owner
+                .young
+                .get(pos + 1)
+                .ok_or(CoreEncodeError::SystemLimit)?
+                .0;
+            let module_atom = remap_atom_id(remap, (packed >> 32) as u32)?;
+            let name_atom = remap_atom_id(remap, packed as u32)?;
+            owner.young[pos + 1] = RawWord((u64::from(module_atom) << 32) | u64::from(name_atom));
+        }
+        HDR_CLOSURE => {
+            let flags = hdr.flags();
+            let packed = owner
+                .young
+                .get(pos + 1)
+                .ok_or(CoreEncodeError::SystemLimit)?
+                .0;
+            if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                let module_atom = remap_atom_id(remap, (packed >> 32) as u32)?;
+                let function_atom = remap_atom_id(remap, packed as u32)?;
+                owner.young[pos + 1] =
+                    RawWord((u64::from(module_atom) << 32) | u64::from(function_atom));
+            } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+                let module_atom = remap_atom_id(remap, (packed >> 32) as u32)?;
+                owner.young[pos + 1] =
+                    RawWord((u64::from(module_atom) << 32) | (packed & 0xFFFF_FFFF));
+            } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 || (flags & CLOSURE_FLAG_HAS_MOD_ID) == 0
+            {
+                let module_atom = remap_atom_id(remap, packed as u32)?;
+                owner.young[pos + 1] =
+                    RawWord((packed & 0xFFFF_FFFF_0000_0000) | u64::from(module_atom));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+enum RemapStep {
+    Copy(RawWord),
+    FinishCons {
+        space: u8,
+        idx: usize,
+    },
+    FinishBoxed {
+        raw_src: RawWord,
+        space: u8,
+        idx: usize,
+        tag: u64,
+        layout: HeaderLayout,
+    },
+    FinishHamt {
+        space: u8,
+        idx: usize,
+        pair_count: usize,
+    },
+}
+
+fn copy_turn_read_to_slab_remapped(
+    read: &TurnRead<'_, '_>,
+    root: RawWord,
+    cold_table: Option<&SharedColdResourceTable>,
+    remap: &mut dyn TermRemap,
+) -> Result<DetachedTermSlab, CoreEncodeError> {
+    let mut owner = RegionOwner::with_capacity(32, 8);
+    let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
+    let mut vals: Vec<RawWord> = Vec::with_capacity(32);
+    let mut work: Vec<RemapStep> = Vec::with_capacity(32);
+    work.push(RemapStep::Copy(root));
+
+    let copy_boxed_words = |raw_src: RawWord,
+                            idx: usize,
+                            tag: u64,
+                            layout: HeaderLayout,
+                            traced_override: Option<&[RawWord]>,
+                            owner: &mut RegionOwner,
+                            remap: &mut dyn TermRemap|
+     -> Result<RawWord, CoreEncodeError> {
+        let src_slice = read.space_slice(raw_src.0);
+        let obj = src_slice
+            .get(idx..idx + layout.total_words)
+            .ok_or(CoreEncodeError::SystemLimit)?;
+        let hdr = obj[0].0;
+        if let Some(table) = cold_table
+            && let Some(cold) = decode_cold_handle(obj).and_then(|id| table.custody(id))
+        {
+            owner.cold.insert(cold);
+        }
+        owner.reserve_young(layout.total_words);
+        let dst = owner.young_top;
+        owner.young[dst..dst + layout.total_words].copy_from_slice(obj);
+        owner.young_top = dst + layout.total_words;
+        if layout.marks_refc_bin {
+            let byte_len = RawWord::header_payload(hdr);
+            let src_bin_id = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0 as u32;
+            let bytes = read
+                .bins()
+                .get_slice(src_bin_id, byte_len)
+                .ok_or(CoreEncodeError::SystemLimit)?;
+            let new_bin_id = owner.bins.alloc_shared_bytes(bytes);
+            owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
+        }
+        if let Some(traced) = traced_override {
+            owner.young[dst + layout.traced_start..dst + layout.traced_end].copy_from_slice(traced);
+        }
+        remap_boxed_metadata(owner, dst, remap)?;
+        Ok(RawWord::direct(tag, SPACE_YOUNG, dst))
+    };
+
+    while let Some(step) = work.pop() {
+        match step {
+            RemapStep::Copy(w) => {
+                if !w.is_direct_ptr() {
+                    let out = if let Some(atom_id) = w.as_atom() {
+                        remap.atom(atom_id)?
+                    } else {
+                        w
+                    };
+                    vals.push(out);
+                    continue;
+                }
+                let tag = w.tag();
+                let space = ((w.0 >> 3) & 3) as u8;
+                let idx = w.ptr_index();
+                if let Some(&existing) = memo.get(&(space, idx)) {
+                    vals.push(existing);
+                    continue;
+                }
+                let src_slice = read.space_slice(w.0);
+                if tag == TAG_CONS {
+                    let pair = src_slice
+                        .get(idx..idx + 2)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    work.push(RemapStep::FinishCons { space, idx });
+                    work.push(RemapStep::Copy(pair[1]));
+                    work.push(RemapStep::Copy(pair[0]));
+                    continue;
+                }
+                let hdr = src_slice.get(idx).ok_or(CoreEncodeError::SystemLimit)?.0;
+                if (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
+                    let pairs = collect_map_pairs(read, w);
+                    work.push(RemapStep::FinishHamt {
+                        space,
+                        idx,
+                        pair_count: pairs.len(),
+                    });
+                    for &(k, v) in pairs.iter().rev() {
+                        work.push(RemapStep::Copy(v));
+                        work.push(RemapStep::Copy(k));
+                    }
+                    continue;
+                }
+                let layout = decode_header_layout(hdr).ok_or(CoreEncodeError::SystemLimit)?;
+                if layout.traced_end == layout.traced_start {
+                    let new_w = copy_boxed_words(w, idx, tag, layout, None, &mut owner, remap)?;
+                    memo.insert((space, idx), new_w);
+                    vals.push(new_w);
+                } else {
+                    let children = src_slice
+                        .get(idx + layout.traced_start..idx + layout.traced_end)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    work.push(RemapStep::FinishBoxed {
+                        raw_src: w,
+                        space,
+                        idx,
+                        tag,
+                        layout,
+                    });
+                    for &child in children.iter().rev() {
+                        work.push(RemapStep::Copy(child));
+                    }
+                }
+            }
+            RemapStep::FinishCons { space, idx } => {
+                let tl = vals.pop().ok_or(CoreEncodeError::SystemLimit)?;
+                let hd = vals.pop().ok_or(CoreEncodeError::SystemLimit)?;
+                owner.reserve_young(2);
+                let dst = owner.young_top;
+                owner.young[dst] = hd;
+                owner.young[dst + 1] = tl;
+                owner.young_top = dst + 2;
+                let new_w = RawWord::direct(TAG_CONS, SPACE_YOUNG, dst);
+                memo.insert((space, idx), new_w);
+                vals.push(new_w);
+            }
+            RemapStep::FinishBoxed {
+                raw_src,
+                space,
+                idx,
+                tag,
+                layout,
+            } => {
+                let count = layout.traced_end - layout.traced_start;
+                let base = vals
+                    .len()
+                    .checked_sub(count)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                let new_w = copy_boxed_words(
+                    raw_src,
+                    idx,
+                    tag,
+                    layout,
+                    Some(&vals[base..]),
+                    &mut owner,
+                    remap,
+                )?;
+                vals.truncate(base);
+                memo.insert((space, idx), new_w);
+                vals.push(new_w);
+            }
+            RemapStep::FinishHamt {
+                space,
+                idx,
+                pair_count,
+            } => {
+                let word_count = pair_count
+                    .checked_mul(2)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                let base = vals
+                    .len()
+                    .checked_sub(word_count)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                let mut remapped_pairs = Vec::with_capacity(pair_count);
+                for &[k, v] in vals[base..].as_chunks::<2>().0 {
+                    remapped_pairs.push((k, v));
+                }
+                vals.truncate(base);
+                let from = owner.young_top;
+                let (res, ov) = owner
+                    .with_heap_mut(|h| {
+                        if remapped_pairs.len() <= MAX_FLATMAP_ARITY {
+                            alloc_flatmap_pairs_raw(h, &remapped_pairs)
+                                .map_err(|_| CoreEncodeError::SystemLimit)
+                        } else {
+                            let mut map = alloc_empty_hamt_raw(h);
+                            for &(k, v) in &remapped_pairs {
+                                map = hamt_insert_raw(h, map, k, v)
+                                    .map_err(|_| CoreEncodeError::SystemLimit)?;
+                            }
+                            Ok(map)
+                        }
+                    })
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                let mut new_w = res?;
+                if let Some(overflow) = ov {
+                    owner.absorb_overflow(overflow, from, core::slice::from_mut(&mut new_w));
+                }
+                memo.insert((space, idx), new_w);
+                vals.push(new_w);
+            }
+        }
+    }
+
+    let dst_root = vals.pop().ok_or(CoreEncodeError::SystemLimit)?;
+    owner_into_detached_slab(owner, dst_root)
+}
+
 /// Copies `root` out of a read-only view into a self-contained slab. A `TurnRead` carries no
 /// custody, so the slab takes custody of each live cold handle from `cold_table`.
 fn copy_turn_read_to_slab(
@@ -4503,8 +4796,8 @@ fn copy_turn_read_to_slab(
     cold_table: Option<&SharedColdResourceTable>,
     mut remap: Option<&mut dyn TermRemap>,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
-    let mut owner = RegionOwner::with_capacity(32, 8);
     if !root.is_direct_ptr() {
+        let mut owner = RegionOwner::with_capacity(32, 8);
         let final_root = if let (Some(atom_id), Some(remap)) = (root.as_atom(), remap.as_mut()) {
             remap.atom(atom_id)?
         } else {
@@ -4515,18 +4808,18 @@ fn copy_turn_read_to_slab(
             .and_then(|(opt, _)| opt)
             .ok_or(CoreEncodeError::SystemLimit);
     }
+    if let Some(remap) = remap {
+        return copy_turn_read_to_slab_remapped(read, root, cold_table, remap);
+    }
 
+    let mut owner = RegionOwner::with_capacity(32, 8);
     let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
     let mut fixup_ranges: Vec<(usize, usize)> = Vec::new();
-    // Headers that depend on remapped identities, by position: copied external pids, ports
-    // and references, and flatmaps, whose flags describe their (atom) keys.
-    let mut remapped_headers: Vec<usize> = Vec::new();
 
     let alloc_shallow = |w: RawWord,
                          owner: &mut RegionOwner,
                          memo: &mut HashMap<(u8, usize), RawWord>,
-                         fixup_ranges: &mut Vec<(usize, usize)>,
-                         remapped_headers: &mut Vec<usize>|
+                         fixup_ranges: &mut Vec<(usize, usize)>|
      -> Result<RawWord, CoreEncodeError> {
         if !w.is_direct_ptr() {
             return Ok(w);
@@ -4576,9 +4869,6 @@ fn copy_turn_read_to_slab(
                 let new_bin_id = owner.bins.alloc_shared_bytes(bytes);
                 owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
             }
-            if matches!(hdr & HDR_SUBTAG_MASK, HDR_EXTERNAL_ID | HDR_FLATMAP) {
-                remapped_headers.push(dst);
-            }
             let new_w = RawWord::direct(tag, dreamvm_core_word::SPACE_YOUNG, dst);
             memo.insert((space, idx), new_w);
             if layout.traced_end > layout.traced_start {
@@ -4591,59 +4881,16 @@ fn copy_turn_read_to_slab(
         }
     };
 
-    let dst_root = alloc_shallow(
-        root,
-        &mut owner,
-        &mut memo,
-        &mut fixup_ranges,
-        &mut remapped_headers,
-    )?;
+    let dst_root = alloc_shallow(root, &mut owner, &mut memo, &mut fixup_ranges)?;
     let mut cursor = 0;
     while cursor < fixup_ranges.len() {
         let (start, count) = fixup_ranges[cursor];
         cursor += 1;
         for pos in start..start + count {
             let child = owner.young[pos];
-            let rewritten = if child.is_direct_ptr() {
-                alloc_shallow(
-                    child,
-                    &mut owner,
-                    &mut memo,
-                    &mut fixup_ranges,
-                    &mut remapped_headers,
-                )?
-            } else if let (Some(atom_id), Some(remap)) = (child.as_atom(), remap.as_mut()) {
-                remap.atom(atom_id)?
-            } else {
-                child
-            };
-            owner.young[pos] = rewritten;
-        }
-    }
-
-    if let Some(remap) = remap.as_mut() {
-        for pos in remapped_headers {
-            let hdr = HeaderWord(owner.young[pos].0);
-            if hdr.subtag_raw() == HDR_FLATMAP {
-                // Every keys tuple is copied by now, so the remapped keys set the flags.
-                let keys = owner.young[pos + 1];
-                let n = hdr.payload();
-                let flags = if keys == RawWord::EMPTY_TUPLE {
-                    compute_flatmap_flags(&[])
-                } else {
-                    let k = keys.ptr_index() + 1;
-                    owner
-                        .young
-                        .get(k..k + n)
-                        .map_or(hdr.flags(), compute_flatmap_flags)
-                };
-                owner.young[pos] = RawWord::flatmap_header(n, flags);
-                continue;
+            if child.is_direct_ptr() {
+                owner.young[pos] = alloc_shallow(child, &mut owner, &mut memo, &mut fixup_ranges)?;
             }
-            let slot = remap.node(NodeSlot(hdr.payload() as u32))?;
-            owner.young[pos] = RawWord(
-                HeaderWord::new(HeaderSubtag::ExternalId, hdr.flags(), u64::from(slot.0)).0,
-            );
         }
     }
 

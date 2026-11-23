@@ -209,3 +209,189 @@ fn import_arg_pack_inlines_immediates_and_packs_compounds_in_one_slab() {
         .expect("materialize onto owner");
     assert_eq!(roots.len(), 2);
 }
+
+#[test]
+fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_record_atoms() {
+    use dreamvm_core_heap::term_cmp::map_get_general;
+    use dreamvm_core_word::{NATIVE_FUN_WIRE_MAGIC, RawWord};
+
+    let local_node = Atom::known("alpha@127.0.0.1");
+    let remote_node = Atom::known("remote_peer@127.0.0.1");
+    let creation = 5;
+
+    // 40-atom-key root HAMT (`> 32` keys) + nested 36-key HAMT (including an ExternalId Pid key)
+    // inside a tuple/list alongside `Export`, `NewFun` (`WIRE_FUN` + `NATIVE_FUN`), and `NativeRecord`.
+    let outer_pairs: Vec<(Term, Term)> = (0..40_u32)
+        .map(|i| {
+            (
+                Term::Atom(Atom::from_utf8(format!("outer_hamt_key_{i}").as_bytes()).unwrap()),
+                Term::SmallInteger((i as u8).wrapping_add(10)),
+            )
+        })
+        .collect();
+
+    let ext_pid = Pid::new(remote_node.clone(), 42, 1, 9);
+    let mut nested_pairs: Vec<(Term, Term)> = (0..36_u32)
+        .map(|i| {
+            (
+                Term::Atom(Atom::from_utf8(format!("nested_hamt_key_{i}").as_bytes()).unwrap()),
+                Term::Integer((i as i32) * 100),
+            )
+        })
+        .collect();
+    nested_pairs.push((Term::Pid(ext_pid.clone()), Term::SmallInteger(222)));
+
+    let export_term = Term::Export(Export {
+        module: Atom::known("shifted_export_mod"),
+        function: Atom::known("shifted_export_fn"),
+        arity: 3,
+    });
+    let wire_fun_term = Term::new_fun(NewFun {
+        size: 0,
+        arity: 2,
+        uniq: [0x5A; 16],
+        index: 7,
+        module: Atom::known("shifted_wire_fun_mod"),
+        old_index: 7,
+        old_uniq: 0x0BAD_F00D,
+        pid: Pid::new(local_node.clone(), 1, 0, creation),
+        free_vars: vec![
+            Term::Atom(Atom::known("shifted_captured_atom")),
+            Term::SmallInteger(77),
+        ],
+    });
+    let native_fun_term = Term::new_fun(NewFun {
+        size: 0,
+        arity: 1,
+        uniq: NATIVE_FUN_WIRE_MAGIC,
+        index: 0,
+        module: Atom::known("shifted_native_fun_mod"),
+        old_index: 1,
+        old_uniq: 0,
+        pid: Pid::new(local_node.clone(), 1, 0, creation),
+        free_vars: vec![Term::SmallInteger(99)],
+    });
+    let native_rec_term = Term::native_record(NativeRecord {
+        module: Atom::known("shifted_rec_mod"),
+        name: Atom::known("shifted_rec_name"),
+        is_exported: true,
+        fields: vec![
+            (Atom::known("alpha_field"), Term::SmallInteger(11)),
+            (
+                Atom::known("beta_field"),
+                Term::Atom(Atom::known("shifted_field_val")),
+            ),
+        ],
+    });
+
+    let payload = Term::Tuple(vec![
+        Term::Map(outer_pairs),
+        Term::List {
+            elements: vec![Term::Map(nested_pairs)],
+            tail: Box::new(Term::Nil),
+        },
+        export_term.clone(),
+        wire_fun_term.clone(),
+        native_fun_term.clone(),
+        native_rec_term.clone(),
+    ]);
+
+    let owned = OwnedTerm::encode(&payload).expect("encode composite OwnedTerm");
+
+    // Fresh destination `AtomTable` and `NodeIdentityTable` pre-seeded with padding entries
+    // so every non-bootstrap atom ID and every `NodeSlot` shifts across tables!
+    let dst_atoms = Arc::new(AtomTable::with_bootstrap());
+    for i in 0..64 {
+        let _ = dst_atoms.intern(&format!("dst_padding_atom_{i}"));
+    }
+    let dst_nodes = Arc::new(NodeIdentityTable::new());
+    for i in 0..8 {
+        let _ = dst_nodes.intern(&format!("pad{i}@127.0.0.1"), i + 1);
+    }
+    let dst_resources = Arc::new(SharedColdResourceTable::new());
+
+    let mut dst_owner = RegionOwner::with_capacity(512, 16);
+    let from = dst_owner.young_top;
+    let (res, ov) = dst_owner
+        .with_heap_mut(|h| {
+            let mut sink = HeapMutSink::new(h, &dst_atoms)
+                .with_shared_cold_table(&dst_resources)
+                .with_node_table(&dst_nodes)
+                .with_local_node(local_node.as_str(), creation);
+            owned.encode_beam(&mut sink)
+        })
+        .expect("heap mut available");
+    let mut dst_root = res.expect("cross-table OwnedTerm encode succeeds");
+    if let Some(overflow) = ov {
+        dst_owner.absorb_overflow(overflow, from, core::slice::from_mut(&mut dst_root));
+    }
+
+    // Encode `ext_pid` onto `dst_owner` as well so we can probe `map_get_general` with it!
+    let from_pid = dst_owner.young_top;
+    let (pid_res, pid_ov) = dst_owner
+        .with_heap_mut(|h| {
+            let mut sink = HeapMutSink::new(h, &dst_atoms)
+                .with_node_table(&dst_nodes)
+                .with_local_node(local_node.as_str(), creation);
+            ext_pid.encode_beam(&mut sink)
+        })
+        .expect("heap mut available");
+    let mut dst_ext_pid_word = pid_res.expect("encode ext_pid");
+    if let Some(overflow) = pid_ov {
+        dst_owner.absorb_overflow(
+            overflow,
+            from_pid,
+            core::slice::from_mut(&mut dst_ext_pid_word),
+        );
+    }
+
+    dst_owner
+        .with_turn_read(dst_root, |read, bw| {
+            // 1. Verify `map_get_general` (`maps:get`) succeeds for all 40 outer HAMT keys!
+            let outer_map = read.tuple_element_1based(bw, 1).expect("outer map elem");
+            for i in 0..40_u32 {
+                let key_name = format!("outer_hamt_key_{i}");
+                let atom_id = dst_atoms.lookup(&key_name).expect("outer key interned");
+                let found = map_get_general(read, outer_map.raw(), RawWord::atom(atom_id), None)
+                    .expect("valid HAMT")
+                    .unwrap_or_else(|| panic!("missing remapped outer HAMT key {key_name}"));
+                assert_eq!(found, RawWord::small(i64::from((i as u8).wrapping_add(10))));
+            }
+
+            // 2. Verify `map_get_general` succeeds for all 36 atom keys + 1 ExternalId Pid key
+            // in the nested `[Map]` element!
+            let list_bw = read.tuple_element_1based(bw, 2).expect("nested list elem");
+            let (nested_map, _tail) = read.as_cons(list_bw).expect("non-empty list");
+            for i in 0..36_u32 {
+                let key_name = format!("nested_hamt_key_{i}");
+                let atom_id = dst_atoms.lookup(&key_name).expect("nested key interned");
+                let found = map_get_general(read, nested_map.raw(), RawWord::atom(atom_id), None)
+                    .expect("valid nested HAMT")
+                    .unwrap_or_else(|| panic!("missing remapped nested HAMT key {key_name}"));
+                assert_eq!(found, RawWord::small(i64::from(i) * 100));
+            }
+            let pid_found = map_get_general(read, nested_map.raw(), dst_ext_pid_word, None)
+                .expect("valid nested HAMT for pid")
+                .expect("remapped ExternalId Pid key must hash to canonical CHAMP bucket");
+            assert_eq!(pid_found, RawWord::small(222));
+
+            // 3. Verify `Export`, `NewFun` (`WIRE_FUN` & `NATIVE_FUN`), and `NativeRecord`
+            // decode back with exact remapped atoms!
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &dst_atoms, &scratch)
+                .with_shared_cold_table(&dst_resources)
+                .with_node_table(&dst_nodes)
+                .with_local_node(&local_node, creation)
+                .with_vm_arcs(&dst_atoms, Some(&dst_resources), Some(&dst_nodes));
+            let decoded = Term::decode_beam(&dec, bw).expect("decode remapped composite Term");
+            let Term::Tuple(ref elems) = decoded else {
+                panic!("expected 6-tuple, got {decoded:?}");
+            };
+            assert_eq!(elems.len(), 6);
+            assert_eq!(elems[2], export_term);
+            assert_eq!(elems[3], wire_fun_term);
+            assert_eq!(elems[4], native_fun_term);
+            assert_eq!(elems[5], native_rec_term);
+        })
+        .expect("turn read available");
+}
