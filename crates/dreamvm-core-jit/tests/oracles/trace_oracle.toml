@@ -49,19 +49,10 @@
 # ---------------------------------------------------------------------------
 
 [provenance]
-otp_version = "29.0.5"
-generated_at = "2026-06-20T00:00:00Z"
-xtask_command = "cargo xtask gen-trace-oracle"
+otp_version = "29.1.2"
+generated_at = "REGENERATED -- set the ISO-8601 date by hand"
+xtask_command = "cargo xtask gen-trace-oracle --write"
 
-# ---------------------------------------------------------------------------
-# call_guard_gate -- erlang:trace_pattern with a guard that gates the `call`
-# event. Match spec [{['$1'],[{'>','$1',0}],[]}] traces classify/1 only when
-# the argument N > 0, so of run_classify/0's three calls (5, 0, -3) only
-# classify(5) emits a `call` event.
-#
-# Fixture: trace_matchspec.beam   Flags: [call]
-# OTP source: erl_db_util.c (db_prog_match -- guard gates pam_result).
-# ---------------------------------------------------------------------------
 [[scenarios]]
 name = "call_guard_gate"
 fixture = "trace_matchspec"
@@ -69,14 +60,15 @@ events = [
     "{trace,$pid,call,{trace_matchspec,classify,[5]}}",
 ]
 
-# ---------------------------------------------------------------------------
-# call_return_trace -- the `{return_trace}` action emits a `return_from` event
-# carrying the return value after each traced call. Match spec
-# [{'_',[],[{return_trace}]}] -> 3 call + 3 return_from, interleaved.
-#
-# Fixture: trace_matchspec.beam   Flags: [call]
-# OTP source: erl_trace.c (erts_trace_return).
-# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "call_message"
+fixture = "trace_matchspec"
+events = [
+    "{trace,$pid,call,{trace_matchspec,classify,[5]},matched}",
+    "{trace,$pid,call,{trace_matchspec,classify,[0]},matched}",
+    "{trace,$pid,call,{trace_matchspec,classify,[-3]},matched}",
+]
+
 [[scenarios]]
 name = "call_return_trace"
 fixture = "trace_matchspec"
@@ -89,105 +81,6 @@ events = [
     "{trace,$pid,return_from,{trace_matchspec,classify,1},negative}",
 ]
 
-# ---------------------------------------------------------------------------
-# call_message -- the `{message, X}` action appends X to the `call` trace tuple
-# (a 5-tuple). Match spec [{'_',[],[{message,matched}]}] -> 3 call messages,
-# each ending in the atom `matched`.
-#
-# Fixture: trace_matchspec.beam   Flags: [call]
-# OTP source: erl_tracer_nif.c (match_spec_result appended when not am_true).
-# ---------------------------------------------------------------------------
-[[scenarios]]
-name = "call_message"
-fixture = "trace_matchspec"
-events = [
-    "{trace,$pid,call,{trace_matchspec,classify,[5]},matched}",
-    "{trace,$pid,call,{trace_matchspec,classify,[0]},matched}",
-    "{trace,$pid,call,{trace_matchspec,classify,[-3]},matched}",
-]
-
-# ---------------------------------------------------------------------------
-# procs -- the procs-event completeness sequence (O2). The tracee runs
-# trace_o2_events:run/1: register -> link -> unlink -> unregister -> exit.
-#
-# Fixture: trace_o2_events.beam   Flags: [procs]
-# OTP source: register.c (register/unregister), erl_proc_sig_queue.c
-# (link/unlink), erl_trace.c (trace_proc).
-# ---------------------------------------------------------------------------
-[[scenarios]]
-name = "procs"
-fixture = "trace_o2_events"
-events = [
-    "{trace,$pid,register,o2_worker}",
-    "{trace,$pid,link,$pid}",
-    "{trace,$pid,unlink,$pid}",
-    "{trace,$pid,unregister,o2_worker}",
-    "{trace,$pid,exit,normal}",
-]
-
-# ---------------------------------------------------------------------------
-# procs_timestamp -- the same procs sequence under the [timestamp] flag. Every
-# tuple becomes the `{trace_ts, Pid, Tag, Data, {MS,S,US}}` 5-tuple; the head
-# atom flips to `trace_ts` and the now-timestamp 3-tuple normalizes to $ts_now.
-#
-# Fixture: trace_o2_events.beam   Flags: [procs, timestamp]
-# OTP source: erl_tracer_nif.c:214-235 (trace_ts append), erl_trace.c:200-237.
-# ---------------------------------------------------------------------------
-[[scenarios]]
-name = "procs_timestamp"
-fixture = "trace_o2_events"
-events = [
-    "{trace_ts,$pid,register,o2_worker,$ts_now}",
-    "{trace_ts,$pid,link,$pid,$ts_now}",
-    "{trace_ts,$pid,unlink,$pid,$ts_now}",
-    "{trace_ts,$pid,unregister,o2_worker,$ts_now}",
-    "{trace_ts,$pid,exit,normal,$ts_now}",
-]
-
-# ---------------------------------------------------------------------------
-# procs_monotonic_ts -- the procs sequence under [monotonic_timestamp]. The
-# timestamp element is a BARE INTEGER (normalized to $ts_mono).
-#
-# Fixture: trace_o2_events.beam   Flags: [procs, monotonic_timestamp]
-# ---------------------------------------------------------------------------
-[[scenarios]]
-name = "procs_monotonic_ts"
-fixture = "trace_o2_events"
-events = [
-    "{trace_ts,$pid,register,o2_worker,$ts_mono}",
-    "{trace_ts,$pid,link,$pid,$ts_mono}",
-    "{trace_ts,$pid,unlink,$pid,$ts_mono}",
-    "{trace_ts,$pid,unregister,o2_worker,$ts_mono}",
-    "{trace_ts,$pid,exit,normal,$ts_mono}",
-]
-
-# ---------------------------------------------------------------------------
-# procs_strict_monotonic_ts -- the procs sequence under
-# [strict_monotonic_timestamp]. The timestamp element is a {Time, Unique}
-# 2-tuple (normalized to $ts_strict).
-#
-# Fixture: trace_o2_events.beam   Flags: [procs, strict_monotonic_timestamp]
-# ---------------------------------------------------------------------------
-[[scenarios]]
-name = "procs_strict_monotonic_ts"
-fixture = "trace_o2_events"
-events = [
-    "{trace_ts,$pid,register,o2_worker,$ts_strict}",
-    "{trace_ts,$pid,link,$pid,$ts_strict}",
-    "{trace_ts,$pid,unlink,$pid,$ts_strict}",
-    "{trace_ts,$pid,unregister,o2_worker,$ts_strict}",
-    "{trace_ts,$pid,exit,normal,$ts_strict}",
-]
-
-# ---------------------------------------------------------------------------
-# dbg_smoke -- the end-to-end :dbg / recon-style flow (O5). The fixture itself
-# spawns a tracer, installs [{'_',[],[{return_trace},{message,traced}]}] via
-# erlang:trace_pattern/3, enables call tracing routed at the tracer, and runs
-# step/1 three times. Proves O1 + O2 compose into a working :dbg surface.
-#
-# Fixture: dbg_trace_smoke.beam   (self-driving; flags set inside run/0)
-# OTP source: dbg.erl (tpl/4 -> trace_pattern, p/2 -> trace).
-# ---------------------------------------------------------------------------
 [[scenarios]]
 name = "dbg_smoke"
 fixture = "dbg_trace_smoke"
@@ -200,15 +93,50 @@ events = [
     "{trace,$pid,return_from,{dbg_trace_smoke,step,1},negative}",
 ]
 
-# ---------------------------------------------------------------------------
-# self_gc_delivery: the built-in erl_tracer process adapter accepts a process
-# as its own tracer but discards events whose tracer and tracee are identical.
-# A distinct tracer receives the same forced collection's ordered start/end
-# phases. The fixture retains trace/3's enable and disable counts in the result.
-#
-# Fixture: trace_self_gc.beam
-# OTP source: erl_tracer_nif.c::enabled/3 (tracer != tracee gate).
-# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "procs"
+fixture = "trace_o2_events"
+events = [
+    "{trace,$pid,register,o2_worker}",
+    "{trace,$pid,link,$pid}",
+    "{trace,$pid,unlink,$pid}",
+    "{trace,$pid,unregister,o2_worker}",
+    "{trace,$pid,exit,normal}",
+]
+
+[[scenarios]]
+name = "procs_monotonic_ts"
+fixture = "trace_o2_events"
+events = [
+    "{trace_ts,$pid,register,o2_worker,$ts_mono}",
+    "{trace_ts,$pid,link,$pid,$ts_mono}",
+    "{trace_ts,$pid,unlink,$pid,$ts_mono}",
+    "{trace_ts,$pid,unregister,o2_worker,$ts_mono}",
+    "{trace_ts,$pid,exit,normal,$ts_mono}",
+]
+
+[[scenarios]]
+name = "procs_strict_monotonic_ts"
+fixture = "trace_o2_events"
+events = [
+    "{trace_ts,$pid,register,o2_worker,$ts_strict}",
+    "{trace_ts,$pid,link,$pid,$ts_strict}",
+    "{trace_ts,$pid,unlink,$pid,$ts_strict}",
+    "{trace_ts,$pid,unregister,o2_worker,$ts_strict}",
+    "{trace_ts,$pid,exit,normal,$ts_strict}",
+]
+
+[[scenarios]]
+name = "procs_timestamp"
+fixture = "trace_o2_events"
+events = [
+    "{trace_ts,$pid,register,o2_worker,$ts_now}",
+    "{trace_ts,$pid,link,$pid,$ts_now}",
+    "{trace_ts,$pid,unlink,$pid,$ts_now}",
+    "{trace_ts,$pid,unregister,o2_worker,$ts_now}",
+    "{trace_ts,$pid,exit,normal,$ts_now}",
+]
+
 [[scenarios]]
 name = "self_gc_delivery"
 fixture = "trace_self_gc"
@@ -216,21 +144,6 @@ events = [
     "{1,suppressed,1,1,[start,end],1}",
 ]
 
-# ---------------------------------------------------------------------------
-# seq_trace_send_recv -- the seq_trace EVENT surface (distinct from the
-# erlang:trace machinery above). A process with an active token + the
-# send/receive/print flags self-sends `hello`, receives it, and calls
-# seq_trace_print(done). The node-global system seq tracer
-# (seq_trace:set_system_tracer/1) collects the three events. The {Lastcnt,
-# Serial} pairs are the lamport clock: send advances 0->1, the receive reads
-# the arrived token's {0,1}, print advances 1->2.
-#
-# Fixture: seq_trace_events.beam  (calls erlang:seq_trace/2 + seq_trace_print/1
-#   directly; clears the flags at the end so the token does not leak into
-#   post-workload sends).
-# OTP source: erl_trace.c::seq_trace_output_generic (event tuple shape);
-#   bif.c::seq_trace_2 / seq_trace_print_1; seq_trace.erl::set_system_tracer/1.
-# ---------------------------------------------------------------------------
 [[scenarios]]
 name = "seq_trace_send_recv"
 fixture = "seq_trace_events"
@@ -240,19 +153,6 @@ events = [
     "{seq_trace,17,{print,{1,2},$pid,[],done}}",
 ]
 
-# ---------------------------------------------------------------------------
-# seq_trace_serial_state -- process-local clock/LastCnt semantics beneath the
-# token snapshot. Three consecutive sends retain LastCnt=0; a receive moves it
-# before the next send; an explicit serial setter updates both counters; whole
-# token clear preserves them; global reset zeros them and scrubs queued tokens.
-# The inherited-token projection records only stable relationships because
-# OTP's private spawn protocol performs additional serial increments.
-#
-# Fixture: seq_trace_events.beam (run_serial_state/0).
-# OTP source: erl_process.h (seq_trace_clock / seq_trace_lastcnt),
-# erl_trace.c::seq_trace_update_serial, emu/msg_instrs.tab::remove_message,
-# erl_bif_trace.c::erts_seq_trace, bif.c::system_flag_2 reset_seq_trace arm.
-# ---------------------------------------------------------------------------
 [[scenarios]]
 name = "seq_trace_serial_state"
 fixture = "seq_trace_events"
@@ -260,34 +160,6 @@ events = [
     "{{0,3},{1,4},{1,4},{1,{inherited_label,[7,8]},true,true,true,true,true},{7,0},[],{0,0}}",
 ]
 
-# ---------------------------------------------------------------------------
-# seq_trace_term_label -- the same single-process send/receive/print sequence,
-# but with a NON-INTEGER seq_trace label (the tuple {tag,7}). OTP 21+ stores
-# the label verbatim (erts_seq_trace: SEQ_TRACE_TOKEN_LABEL(p) = arg2), so the
-# `Label` slot of every event is {tag,7}, not a coerced integer. The fixture
-# also calls seq_trace_print/2 with a NON-matching label ({tag,8}) first --
-# proving the EQ label match suppresses it -- then the matching {tag,7} print
-# fires. The {Lastcnt, Serial} pairs are the same lamport clock as
-# seq_trace_send_recv (send 0->1, receive reads {0,1}, print 1->2).
-#
-# Captured in isolation (one escript process, fresh tracee) so the serials are
-# deterministic: a multi-scenario escript run pollutes the parent's
-# seq_trace_clock via spawn-request token inheritance.
-#
-# Fixture: seq_trace_events.beam (run_term_label/0).
-# OTP source: erl_bif_trace.c::erts_seq_trace (label-as-any-term store);
-#   seq_trace_print_2 (EQ label match accepts any term).
-# ---------------------------------------------------------------------------
-[[scenarios]]
-name = "seq_trace_term_label"
-fixture = "seq_trace_events"
-events = [
-    "{seq_trace,{tag,7},{send,{0,1},$pid,$pid,hello}}",
-    "{seq_trace,{tag,7},{receive,{0,1},$pid,$pid,hello}}",
-    "{seq_trace,{tag,7},{print,{1,2},$pid,[],done}}",
-]
-
-# Synthetic local spawn request and reply preserve full graph and order.
 [[scenarios]]
 name = "seq_trace_spawn"
 fixture = "seq_trace_events"
@@ -296,4 +168,13 @@ events = [
     "{seq_trace,{spawn_label,[7,8]},{receive,{0,1},$pid,$pid,{spawn_request,$ref,$pid,$pid,{seq_trace_events,spawn_child,2},[],spawn_reply,[$pid,{spawn_label,[7,8]}]}}}",
     "{seq_trace,{spawn_label,[7,8]},{send,{1,2},$pid,$pid,{spawn_reply,$ref,ok,$pid}}}",
     "{seq_trace,{spawn_label,[7,8]},{receive,{1,2},$pid,$pid,{spawn_reply,$ref,ok,$pid}}}",
+]
+
+[[scenarios]]
+name = "seq_trace_term_label"
+fixture = "seq_trace_events"
+events = [
+    "{seq_trace,{tag,7},{send,{0,1},$pid,$pid,hello}}",
+    "{seq_trace,{tag,7},{receive,{0,1},$pid,$pid,hello}}",
+    "{seq_trace,{tag,7},{print,{1,2},$pid,[],done}}",
 ]

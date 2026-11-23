@@ -2,7 +2,7 @@
 #
 # GENERATED FILE -- do not hand-edit. Produced by
 #   cargo xtask gen-crypto-oracle
-# which drives OTP 29.0.5: each entry's digest / MAC is captured from the
+# which drives OTP 29.1.2: each entry's digest / MAC is captured from the
 # corresponding crypto:hash/2, crypto:hash_xof/3, or crypto:mac/4 call
 # (hex-encoded), so the committed value is OTP's actual output, not a
 # transcription.
@@ -17,7 +17,7 @@
 # now matching OTP's badarg atom (OTP raises error:{badarg,...} tuples).
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-crypto-oracle"
 

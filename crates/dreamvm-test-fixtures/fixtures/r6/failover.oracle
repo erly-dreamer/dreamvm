@@ -1,4 +1,4 @@
-%% OTP (mise-pinned canonical): 29.0.5
+%% OTP (mise-pinned canonical): 29.1.2
 {failover_oracle,[{placement,[{n1,running},{n2,loaded}]},
                   {failover,[{n1,down},{n2,running}]},
                   {takeover,[{n1,running},{n2,loaded}]}]}.

@@ -26,9 +26,9 @@
 corpus = "elixir"
 suite_path = "lib/mix/test/mix/tasks/help_test.exs"
 corpus_repo = "https://github.com/elixir-lang/elixir"
-corpus_tag = "v1.20.3"
-corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
-otp_version = "29.0.5"
+corpus_tag = "v1.20.5"
+corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
+otp_version = "29.1.2"
 budget_secs = 185
 
 [[suite]]

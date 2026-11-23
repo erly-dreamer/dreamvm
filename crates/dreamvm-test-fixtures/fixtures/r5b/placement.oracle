@@ -1,2 +1,2 @@
-%% OTP (mise-pinned canonical): 29.0.5
+%% OTP (mise-pinned canonical): 29.1.2
 {placement_oracle,[{n1,running},{n2,loaded}]}.

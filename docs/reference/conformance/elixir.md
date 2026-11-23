@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8490 cases. **8490 actually compared**, of which 8395 agree with C BEAM. 153 suites are fully compared and fully agreeing.
+191 suites, 8491 cases. **8491 actually compared**, of which 8396 agree with C BEAM. 153 suites are fully compared and fully agreeing.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -125,7 +125,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `protocol_test.exs` | `lib/elixir/test/elixir/protocol_test.exs` | 26 | 26 | 25 | 1 | 0 |
 | `range_test.exs` | `lib/elixir/test/elixir/range_test.exs` | 55 | 55 | 55 | 0 | 0 |
 | `record_test.exs` | `lib/elixir/test/elixir/record_test.exs` | 26 | 26 | 26 | 0 | 0 |
-| `regex_test.exs` | `lib/elixir/test/elixir/regex_test.exs` | 79 | 79 | 76 | 3 | 0 |
+| `regex_test.exs` | `lib/elixir/test/elixir/regex_test.exs` | 80 | 80 | 77 | 3 | 0 |
 | `duplicate_test.exs` | `lib/elixir/test/elixir/registry/duplicate_test.exs` | 36 | 36 | 35 | 1 | 0 |
 | `unique_test.exs` | `lib/elixir/test/elixir/registry/unique_test.exs` | 36 | 36 | 35 | 1 | 0 |
 | `registry_test.exs` | `lib/elixir/test/elixir/registry_test.exs` | 30 | 30 | 30 | 0 | 0 |
@@ -444,7 +444,13 @@ recognise it and user code rescuing `BadFunctionError` does not catch it.
 
 - **`doctest module Regex (2)`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 - **`test Unicode`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test scan/2 with :all_names as the value of the :capture option`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+- **`test raises when the match limit is reached`** — ADDRESS. Elixir 1.20.5 added `Regex.safe_run/3`, which passes `:report_errors` to
+`:re.run/3` and raises `SystemLimitError` when `:re.run/3` returns
+`{:error, :match_limit}` on `~r/(a+)+$/` against `String.duplicate("a", 30) <> "b"`.
+DREAM's default pure-Rust regex backend evaluates non-backreference patterns in
+linear time without PCRE2 backtracking and currently ignores `{match_limit, N}`
+and `report_errors` runtime match-limit reporting, returning `:nomatch` (`nil`).
+Tracked alongside `re_SUITE` `match_limit` and `re_infinite_loop`.
 
 ### `duplicate_test.exs`
 

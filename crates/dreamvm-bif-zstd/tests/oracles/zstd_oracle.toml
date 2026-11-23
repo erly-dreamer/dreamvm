@@ -34,7 +34,7 @@
 # See ADR 0008 for the oracle curation policy.
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 xtask_command = "cargo xtask gen-zstd-oracle"
 
 # ---------------------------------------------------------------------------

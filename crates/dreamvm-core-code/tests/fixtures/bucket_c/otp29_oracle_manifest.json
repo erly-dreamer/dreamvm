@@ -1,11 +1,11 @@
 {
   "otp_release": "29",
-  "erts_version": "17.0.5",
+  "erts_version": "17.1.1",
   "modules": [
     {
       "module": "bucket_c_map_collisions",
       "beam_file": "bucket_c_map_collisions.beam",
-      "beam_sha256": "3d5fe42a2175764d050955bd88356caa2c40ae6f49fe1f456750d42b514a18f6",
+      "beam_sha256": "c3845d9891f1b87bc285cc83befab1e171d434e71dc74a2debed353e9d58c1aa",
       "results": {
         "run_all/0": "#{bulk_vs_seq => {true,true,true,33,58,331,error},numeric_exact => {true,2,int_key,float_key,false,true,false,38,37,float_val,error},persistent_overwrite => {24,9999,9999,error,4900,48,48,49},promotion_demotion => {32,33,32,true,66,error}}",
         "test_bulk_vs_sequential/0": "{true,true,true,33,58,331,error}",
@@ -17,7 +17,7 @@
     {
       "module": "bucket_c_bitstring_bignum_cmp",
       "beam_file": "bucket_c_bitstring_bignum_cmp.beam",
-      "beam_sha256": "1ceffb4723e77f57c189889a9554eafed4d48f2c8af52f51b93242560ec14e36",
+      "beam_sha256": "f0e76274119ca4488d84a0289ae793c78cdc0dde932d97709650bb894da22b67",
       "results": {
         "run_all/0": "#{bignums => {true,false,true,true,true,3,-3,true,true},bitstrings => {true,false,139,127,120,64,3,true,true,true,false},signed_zero => {true,false,false,false,true,true,true,true,false,pos_zero,error,2}}",
         "test_unaligned_bitstrings/0": "{true,false,139,127,120,64,3,true,true,true,false}",
@@ -28,7 +28,7 @@
     {
       "module": "bucket_c_gc_vheap_hibernate",
       "beam_file": "bucket_c_gc_vheap_hibernate.beam",
-      "beam_sha256": "99af2f3ce17333bd50ea5cfa68897faa0aca472ec04c818b1b5472dceec261ca",
+      "beam_sha256": "11ee59345ac997fb406400fe11879ce07b00ed83dfb9fee70952c78588b27f27",
       "results": {
         "run_all/0": "#{hibernate => {{erlang,hibernate,3},true,kept_arg},bin_vheap => true,max_heap => {killed,210,normal}}",
         "test_max_heap_size/0": "{killed,210,normal}",
@@ -39,7 +39,7 @@
     {
       "module": "bucket_c_alias_reply_priority",
       "beam_file": "bucket_c_alias_reply_priority.beam",
-      "beam_sha256": "e2d0c2a69d881a0230332a6af876fa00bf02da07741ae738c0c32431131b6457",
+      "beam_sha256": "a377edd8785a621633b8f3af9824a294daa7ae662664885680b86981d4706e4b",
       "results": {
         "run_all/0": "#{unalias => {true,false,after_sentinel,timeout},monitor_reply_demonitor => {reply_one,[],noproc},priority_ordering => [prio_msg,normal_1,normal_2],reply_once => {first_reply,sentinel}}",
         "test_reply_alias_once/0": "{first_reply,sentinel}",
@@ -51,7 +51,7 @@
     {
       "module": "bucket_c_signal_noproc_relink",
       "beam_file": "bucket_c_signal_noproc_relink.beam",
-      "beam_sha256": "cc91d43497394a5aa5776c65e9ea3178a9e3501c96c39cbbd407bbdffe7bf91c",
+      "beam_sha256": "3dc50522e9c8212afa6724f5c67b9f4b3f1590ba0fc89e3dc1b56257580d0015",
       "results": {
         "run_all/0": "#{dead_link_notrap => noproc_with_stacktrace,dead_link_trap => noproc,dead_monitor => {noproc,true},relink => relink_boom}=ERROR REPORT==== 18-Nov-2026::11:45:57.727415 ===\nError in process <0.87.0> with exit value:\n{noproc,\n    [{erlang,link,[<0.86.0>],[{error_info,#{module => erl_erts_errors}}]},\n     {bucket_c_signal_noproc_relink,'-test_dead_pid_link_untrapped/0-fun-0-',\n         1,\n         [{file,\"bucket_c_signal_noproc_relink.erl\"},{line,55}]}]}",
         "test_dead_pid_monitor/0": "{noproc,true}",
@@ -63,7 +63,7 @@
     {
       "module": "bucket_c_catch_y_scrub_gc",
       "beam_file": "bucket_c_catch_y_scrub_gc.beam",
-      "beam_sha256": "cbaabb082eec2fe4894467d53819f55404d5e3ec8d6dcadb8d6491e97ba504c7",
+      "beam_sha256": "a0dea256c3ea8fe63eb92ee444eadf221f7c4f9a89a692e9a7d934bc71287f2f",
       "results": {
         "run_all/0": "{true,{caught_inner,caught_a,caught_b},legacy_caught,true,true}"
       }
@@ -71,7 +71,7 @@
     {
       "module": "bucket_c_bs_size_bounds",
       "beam_file": "bucket_c_bs_size_bounds.beam",
-      "beam_sha256": "ab97399c5a4effa57735862e0fdfda9934a8633c8a06491aebf3837e8b792f49",
+      "beam_sha256": "11e8ce6cc715aaed468a5529cb1381c44fe8de94cddc9f8fa6a67e007dc330da",
       "results": {
         "run_all/0": "#{huge_big_bits => {error,system_limit},huge_i60_bin => {error,system_limit},huge_i60_bits => {error,system_limit},neg_bin => {error,badarg},neg_bits => {error,badarg},non_int_bits => {error,badarg},zero_bin => <<>>,zero_bits => <<>>}"
       }
@@ -79,7 +79,7 @@
     {
       "module": "bucket_c_jit_i61_and_effects",
       "beam_file": "bucket_c_jit_i61_and_effects.beam",
-      "beam_sha256": "c593d4a9a94fdbb3b1ae737560f1516b2aff9766b4c39076e1c50a3bb4c632c6",
+      "beam_sha256": "9249643cb42f71f6b9699b85b4c10ec81401375023fed33c6c9623095ca7b03d",
       "results": {
         "run_all/0": "#{call_ext_once => {[42,21],[20,10],2},i61_promo => {true,true,true,true,true,true,true,true,true,true,true},pdict_send => {undefined,100,200,{pdict_val,200},second_msg,200,undefined}}",
         "test_i61_promotion/0": "{true,true,true,true,true,true,true,true,true,true,true}",

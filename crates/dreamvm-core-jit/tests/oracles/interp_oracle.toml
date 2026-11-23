@@ -30,7 +30,7 @@
 # support, which lands at v0.2.
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-interp-oracle"
 
@@ -1175,14 +1175,14 @@ name = "float_bignum_fconv_otp_limb_rounding_bits"
 fixture = "float_arith"
 function = "fconv_bits"
 args = ["83076749736557251279859978122297345"]
-expected_value = "5129599975574994944"
+expected_value = "5129599975574994945"
 
 [[entries]]
 name = "float_negative_bignum_fconv_otp_limb_rounding_bits"
 fixture = "float_arith"
 function = "fconv_bits"
 args = ["-83076749736557251279859978122297345"]
-expected_value = "14352972012429770752"
+expected_value = "14352972012429770753"
 
 [[entries]]
 name = "float_bignum_fconv_large_finite_bits"
@@ -3603,7 +3603,7 @@ name = "uri_parse_bad_port"
 fixture = "uri_string_differential"
 function = "parse_bad_port"
 args = []
-expected_value = "{error,invalid_uri,[58]}"
+expected_value = "{error,invalid_uri,[110]}"
 scheduled = true
 
 [[entries]]

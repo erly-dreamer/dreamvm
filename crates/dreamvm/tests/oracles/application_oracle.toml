@@ -47,7 +47,7 @@
 #   node's running / loaded set (state-dependent -- curated).
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_by = "partial-regenerator"
 note = "application: app-not-loaded / set_env round-trip subset authored from OTP 29.0.5; state-dependent entries curated"
 

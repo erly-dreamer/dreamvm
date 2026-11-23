@@ -5,10 +5,10 @@
 # [sources] records the SHA-256 of each .erl / .S source file so that
 # stale .beam files can be detected without re-running the OTP compiler.
 
-otp_version      = "29.0.5"
+otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-22T23:49:52Z"
-git_commit       = "2e128ecaada1fa5c135136c5d414402a9dcba5e8"
+generated_at     = "2026-11-23T02:33:39Z"
+git_commit       = "3f47daee7080f8a7bbab881e05544867eccaaa04"
 
 [sources]
 "Elixir.DreamVM.LiveView.Adapter" = "bf89ec1d9dd43827f658cc1ba53856088e3295f5900fdb9d9e41922d6225310c"

@@ -26,9 +26,9 @@
 corpus = "otp"
 suite_path = "lib/stdlib/test/beam_lib_SUITE.erl"
 corpus_repo = "https://github.com/erlang/otp"
-corpus_tag = "OTP-29.0.5"
-corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
-otp_version = "29.0.5"
+corpus_tag = "OTP-29.1.2"
+corpus_commit = "d199a49a01a2079afb6f2c5c9ae047cd4555e68d"
+otp_version = "29.1.2"
 budget_secs = 120
 
 [[suite]]
@@ -41,7 +41,7 @@ name = "beam_lib_SUITE.erl"
 "encrypted_abstr" = "ok"
 "encrypted_abstr_file" = "ok"
 "end_per_suite" = "ok"
-"error" = "failed"
+"error" = "ok"
 "init_per_suite" = "ok"
 "literals" = "ok"
 "md5" = "ok"
@@ -59,114 +59,13 @@ name = "beam_lib_SUITE.erl"
 "encrypted_abstr" = "ok"
 "encrypted_abstr_file" = "ok"
 "end_per_suite" = "ok"
-"error" = "failed"
+"error" = "ok"
 "init_per_suite" = "ok"
 "literals" = "ok"
 "md5" = "ok"
 "missing_debug_info_backend" = "ok"
 "normal" = "ok"
 "otp_6711" = "ok"
-"strip" = "failed"
-"strip_add_chunks" = "failed"
+"strip" = "ok"
+"strip_add_chunks" = "ok"
 "test_makedep_abstract_code" = "ok"
-
-# What DREAM SAID about each case it did not pass, normalised.
-#
-# `corpus run` re-runs DREAM alone and compares this table as well as the
-# verdicts above, because a case that keeps failing for a NEW reason is a
-# behaviour change wearing an unchanged verdict. Without this the whole
-# symmetric-failure population -- every case both engines fail, which is
-# where DREAM's remaining gaps live -- was outside `run`'s reach.
-#
-# Only cases whose verdict is not `ok`: `ok` is the whole answer, and
-# recording it for a passing case would be noise per passing case.
-#
-# Normalised exactly as the divergence reasons below are, so the key is
-# stable across re-records: pids, refs, ports, funs, paths and node names
-# are their class, everything else is the engine speaking. Recorded WHOLE
-# rather than excerpted, unlike the divergence rows: this text is compared
-# rather than read, so a cut would decide the comparison, and a Common
-# Test reason routinely runs past any excerpt worth reading.
-#
-# Absent for the ExUnit and package runners, which report no machine-
-# readable reason at all. An absent reason is never a difference.
-
-[suite.dream_reason]
-"error" = """
-failed:{system_limit,[{erlang,list_to_atom,[<path>],[{error_info,#{module => erl_erts_errors}}]},{beam_lib,filename,1,[{file,"beam_lib.erl"},{line,1333}]},{beam_lib,scan_beam,4,[{file,"beam_lib.erl"},{line,943}]},{beam_lib,read_chunk_data,3,[{file,"beam_lib.erl"},{line,909}]},{beam_lib,read_chunk_data,2,[{file,"beam_lib.erl"},{line,900}]},{beam_lib_SUITE,do_error,2,[{file,"beam_lib_SUITE.erl"},{line,261}]},{beam_lib_SUITE,error,1,[{file,"beam_lib_SUITE.erl"},{line,208}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]}]},[{erlang,list_to_atom},{beam_lib,filename,1333},{beam_lib,scan_beam,943},{beam_lib,read_chunk_data,909},{beam_lib,read_chunk_data,900},{beam_lib_SUITE,do_error,261},{beam_lib_SUITE,error,208},{test_server,ts_tc,1799}]
-"""
-"strip" = """
-failed:{{badmatch,{error,badfile}},[{beam_lib_SUITE,strip,1,[{file,"beam_lib_SUITE.erl"},{line,408}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{beam_lib_SUITE,strip,408},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"strip_add_chunks" = """
-failed:{{badmatch,{error,badfile}},[{beam_lib_SUITE,strip_add_chunks,1,[{file,"beam_lib_SUITE.erl"},{line,501}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{beam_lib_SUITE,strip_add_chunks,501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "strip"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{{badmatch,{error,badfile}},[{beam_lib_SUITE,strip,1,[{file,"beam_lib_SUITE.erl"},{line,408}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{beam_lib_SUITE,strip,408},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
-"""
-classification = "ADDRESS"
-note = """
-DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
-cases strip a set of modules and then reload each one with
-`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
-`{error, badfile}` here.
-
-ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
-already carries: that row is about the loader ACCEPTING a beam missing a chunk
-it should require, and this is the loader REFUSING a beam that is missing only
-chunks stripping is allowed to remove. Isolating it means diffing the chunk
-list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
-the suite already produces on disk. Loud rather than silent, so nothing wrong
-runs; the cost is that a stripped release does not load at all.
-"""
-
-[[suite.divergence]]
-case = "strip_add_chunks"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{{badmatch,{error,badfile}},[{beam_lib_SUITE,strip_add_chunks,1,[{file,"beam_lib_SUITE.erl"},{line,501}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{beam_lib_SUITE,strip_add_chunks,501},{test_server,ts_tc,1799},{test_serve ...
-"""
-classification = "ADDRESS"
-note = """
-DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
-cases strip a set of modules and then reload each one with
-`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
-`{error, badfile}` here.
-
-ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
-already carries: that row is about the loader ACCEPTING a beam missing a chunk
-it should require, and this is the loader REFUSING a beam that is missing only
-chunks stripping is allowed to remove. Isolating it means diffing the chunk
-list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
-the suite already produces on disk. Loud rather than silent, so nothing wrong
-runs; the cost is that a stripped release does not load at all.
-"""

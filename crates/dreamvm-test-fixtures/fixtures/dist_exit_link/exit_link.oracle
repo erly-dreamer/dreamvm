@@ -1,4 +1,4 @@
-%% OTP (mise-pinned canonical): 29.0.5
+%% OTP (mise-pinned canonical): 29.1.2
 {exit_link_oracle,[{exit2,target_died},
                    {link_die,boom},
                    {unlink,none},

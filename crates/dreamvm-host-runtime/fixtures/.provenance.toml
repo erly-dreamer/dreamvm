@@ -5,10 +5,10 @@
 # [sources] records the SHA-256 of each .erl / .S source file so that
 # stale .beam files can be detected without re-running the OTP compiler.
 
-otp_version      = "29.0.5"
+otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T10:34:28Z"
-git_commit       = "32042c93ae06d32b1bda606d9aa3a3e2585a876a"
+generated_at     = "2026-11-23T02:33:39Z"
+git_commit       = "3f47daee7080f8a7bbab881e05544867eccaaa04"
 
 [sources]
 __dreamvm_host = "02f21be473ce4517186c270e1cd3d95e3df31ce13521f2b825290a2096a4acd9"

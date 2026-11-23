@@ -37,7 +37,7 @@
 #                     (capture_type = "index"; global)
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_at = "2026-06-13"
 probe_command = "erl -noshell -eval 're_oracle_gen:main(), halt().'"
 

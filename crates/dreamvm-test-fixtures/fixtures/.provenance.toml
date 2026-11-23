@@ -5,10 +5,10 @@
 # [sources] records the SHA-256 of each .erl / .S source file so that
 # stale .beam files can be detected without re-running the OTP compiler.
 
-otp_version      = "29.0.5"
+otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-22T20:11:43Z"
-git_commit       = "36c18757866965eb30b96f13d4367444edbd0a56"
+generated_at     = "2026-11-23T02:33:38Z"
+git_commit       = "3f47daee7080f8a7bbab881e05544867eccaaa04"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -76,6 +76,7 @@ delete_reload_target = "938cb212b54dcf91dd622fe301ad68d43f6da5fb3e82ada6fca744fe
 delete_reload_target_v2 = "fce0ee5edcbb164888dccf576cd6fbf33542e52b15d99fea78f62f229a455341"
 dirty_cpu_schedulers_online = "ccac2df5bc839a84e0ecbc9df75b882d7b18979f89d91200ac762992234a3608"
 discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b7636ca"
+dist_closure_spawn_probe = "0c78345411131f40cb9cb4c13e9256d33e5c6c2ddda46b38e8055877e95b63c0"
 dist_exit_link_drv = "7b8588d84db28ec8c5b525c322ff20b9c596b229cb48881746de597f111f237e"
 dist_spawn_placement_probe = "56705ffdaeeff15fa5594628eca85a2f295d50b7222b95d27835e1053141ac90"
 dist_spawn_seq_probe = "9e29c7db4b4936290f5ccc5ea45b24a3c3995bf3ffabf27fc3c1bb948a9a4986"

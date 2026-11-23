@@ -30,7 +30,7 @@
 # `*_large_2000` entries can diagnose backend differences on larger data.
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_at = "2026-06-05T00:00:00Z"
 xtask_command = "cargo xtask gen-zlib-oracle"
 

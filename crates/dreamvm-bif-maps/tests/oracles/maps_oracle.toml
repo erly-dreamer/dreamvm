@@ -20,7 +20,7 @@
 # them; their values are spot-checked against OTP by the generator.
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-maps-oracle"
 

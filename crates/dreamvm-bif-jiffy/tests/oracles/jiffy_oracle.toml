@@ -41,7 +41,7 @@
 # that identifies the BIF under test ("encode" / "decode").
 
 [provenance]
-otp_version = "jiffy 2.0.1 (SHA b74c78357478237b6eae2c60df3938c71e0cee3e), driven under OTP 29.0.5"
+otp_version = "jiffy 2.0.1 (SHA b74c78357478237b6eae2c60df3938c71e0cee3e), driven under OTP 29.1.2"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-jiffy-oracle (full regenerator; drives the pinned jiffy 2.0.1 NIF)"
 

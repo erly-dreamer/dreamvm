@@ -26,10 +26,10 @@
 corpus = "elixir"
 suite_path = "lib/elixir/test/elixir/regex_test.exs"
 corpus_repo = "https://github.com/elixir-lang/elixir"
-corpus_tag = "v1.20.3"
-corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
-otp_version = "29.0.5"
-budget_secs = 362
+corpus_tag = "v1.20.5"
+corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
+otp_version = "29.1.2"
+budget_secs = 120
 
 [[suite]]
 name = "regex_test.exs"
@@ -101,6 +101,7 @@ name = "regex_test.exs"
 "test names/1" = "ok"
 "test opts/1" = "ok"
 "test precedence" = "ok"
+"test raises when the match limit is reached" = "ok"
 "test replace/3,4" = "ok"
 "test run/2" = "ok"
 "test run/3 with :all_names as the value of the :capture option" = "ok"
@@ -182,13 +183,14 @@ name = "regex_test.exs"
 "test names/1" = "ok"
 "test opts/1" = "ok"
 "test precedence" = "ok"
+"test raises when the match limit is reached" = "failed"
 "test replace/3,4" = "ok"
 "test run/2" = "ok"
 "test run/3 with :all_names as the value of the :capture option" = "ok"
 "test run/3 with :index as the value of the :return option" = "ok"
 "test run/3 with :offset" = "ok"
 "test scan/2" = "ok"
-"test scan/2 with :all_names as the value of the :capture option" = "failed"
+"test scan/2 with :all_names as the value of the :capture option" = "ok"
 "test scan/2 with :offset" = "ok"
 "test source" = "ok"
 "test split/2,3" = "ok"
@@ -198,6 +200,20 @@ name = "regex_test.exs"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
+#
+# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
+# engines failed, or both skipped, for two different reasons --
+# `otp_reason` and `dream_reason` are the two answers. Same verdict is
+# not agreement: `{undef,...}` where the reference says
+# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
+# verdict.
+#
+# Reasons are normalised before they are compared and recorded: pids,
+# refs, ports, funs, filesystem paths and node names are replaced by
+# their class, because the harness varies those between the two runs by
+# construction. Everything else is the engine speaking and is kept. A
+# reason ending in ` ...` is cut for length; the comparison used the
+# whole text.
 
 [[suite.divergence]]
 case = "doctest module Regex (2)"
@@ -218,10 +234,16 @@ Runs on both engines and disagrees. Not the absent-case cluster; needs its own i
 """
 
 [[suite.divergence]]
-case = "test scan/2 with :all_names as the value of the :capture option"
+case = "test raises when the match limit is reached"
 otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+Elixir 1.20.5 added `Regex.safe_run/3`, which passes `:report_errors` to
+`:re.run/3` and raises `SystemLimitError` when `:re.run/3` returns
+`{:error, :match_limit}` on `~r/(a+)+$/` against `String.duplicate("a", 30) <> "b"`.
+DREAM's default pure-Rust regex backend evaluates non-backreference patterns in
+linear time without PCRE2 backtracking and currently ignores `{match_limit, N}`
+and `report_errors` runtime match-limit reporting, returning `:nomatch` (`nil`).
+Tracked alongside `re_SUITE` `match_limit` and `re_infinite_loop`.
 """

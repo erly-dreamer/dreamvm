@@ -39,7 +39,7 @@
 #   377250
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_at = "2026-06-14T00:00:00Z"
 xtask_command = "cargo xtask gen-gc-oracle"
 

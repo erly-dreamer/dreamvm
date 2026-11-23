@@ -31,7 +31,7 @@
 #   emu_load.c:1474-1478); the compiler strips it from the Attr chunk
 
 [provenance]
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 generated_by = "partial-regenerator"
 note = "code: BIF subset authored from OTP 29.0.5; mechanism entries curated"
 

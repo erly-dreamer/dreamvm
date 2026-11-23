@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6836 cases. **5872 actually compared**, of which 4378 agree with C BEAM. 74 suites are fully compared and fully agreeing.
+268 suites, 6836 cases. **5872 actually compared**, of which 4380 agree with C BEAM. 75 suites are fully compared and fully agreeing.
 
 **964 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -211,7 +211,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `array_SUITE.erl` | `lib/stdlib/test/array_SUITE.erl` | 56 | 56 | 56 | 0 | 0 |
 | `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
 | `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 26 | 0 | 0 |
-| `beam_lib_SUITE.erl` | `lib/stdlib/test/beam_lib_SUITE.erl` | 16 | 16 | 14 | 2 | 0 |
+| `beam_lib_SUITE.erl` | `lib/stdlib/test/beam_lib_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 21 | 16 | 5 | 0 |
 | `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 59 | 59 | 58 | 1 | 0 |
 | `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
@@ -11957,35 +11957,6 @@ emulator internals with no counterpart in DREAM, and ADR 0016 puts that whole
 surface (lock counting, `runnable_ports`, DTrace/SystemTap) outside the
 project's ownership. Both the `kernel` and `stdlib` copies of `zzz_SUITE`
 carry the same case for the same reason.
-
-### `beam_lib_SUITE.erl`
-
-`lib/stdlib/test/beam_lib_SUITE.erl`
-
-- **`strip`** — ADDRESS. DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
-cases strip a set of modules and then reload each one with
-`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
-`{error, badfile}` here.
-
-ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
-already carries: that row is about the loader ACCEPTING a beam missing a chunk
-it should require, and this is the loader REFUSING a beam that is missing only
-chunks stripping is allowed to remove. Isolating it means diffing the chunk
-list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
-the suite already produces on disk. Loud rather than silent, so nothing wrong
-runs; the cost is that a stripped release does not load at all.
-- **`strip_add_chunks`** — ADDRESS. DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
-cases strip a set of modules and then reload each one with
-`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
-`{error, badfile}` here.
-
-ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
-already carries: that row is about the loader ACCEPTING a beam missing a chunk
-it should require, and this is the loader REFUSING a beam that is missing only
-chunks stripping is allowed to remove. Isolating it means diffing the chunk
-list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
-the suite already produces on disk. Loud rather than silent, so nothing wrong
-runs; the cost is that a stripped release does not load at all.
 
 ### `binary_module_SUITE.erl`
 

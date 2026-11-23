@@ -1,4 +1,4 @@
-%% OTP (mise-pinned canonical): 29.0.5
+%% OTP (mise-pinned canonical): 29.1.2
 {mnesia_dist_oracle,
     [{replicates,
          [{sr_default,down},

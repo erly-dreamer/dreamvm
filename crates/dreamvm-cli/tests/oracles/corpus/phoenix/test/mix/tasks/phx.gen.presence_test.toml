@@ -28,7 +28,7 @@ suite_path = "test/mix/tasks/phx.gen.presence_test.exs"
 corpus_repo = "https://github.com/phoenixframework/phoenix"
 corpus_tag = "v1.8.9"
 corpus_commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
-otp_version = "29.0.5"
+otp_version = "29.1.2"
 budget_secs = 120
 
 [[suite]]
