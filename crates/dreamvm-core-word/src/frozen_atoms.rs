@@ -237,7 +237,10 @@ impl FrozenAtomBase {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let ordered: Vec<String> = atoms_1based.into_iter().map(|s| s.as_ref().to_owned()).collect();
+        let ordered: Vec<String> = atoms_1based
+            .into_iter()
+            .map(|s| s.as_ref().to_owned())
+            .collect();
         if ordered.len() < BOOTSTRAP_ATOMS.len() {
             return Err(FrozenAtomError::InvalidCount(ordered.len() as u32));
         }

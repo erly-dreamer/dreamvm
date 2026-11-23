@@ -1029,36 +1029,19 @@ pub enum BootColdDescriptor {
         values: Vec<i64>,
     },
     /// `atomics:new/2` array (`signed`, current `u64` words).
-    Atomics {
-        signed: bool,
-        words: Vec<u64>,
-    },
+    Atomics { signed: bool, words: Vec<u64> },
     /// `MagicRefPayload::Counters` variant.
-    MagicCounters {
-        values: Vec<i64>,
-    },
+    MagicCounters { values: Vec<i64> },
     /// `MagicRefPayload::Atomics` variant.
-    MagicAtomics {
-        signed: bool,
-        words: Vec<u64>,
-    },
+    MagicAtomics { signed: bool, words: Vec<u64> },
     /// Compiled `re:mp()` regular expression (`pattern`, `caseless`/`multiline`/etc. serialized spec).
-    CompiledRegex {
-        spec_bytes: Vec<u8>,
-    },
+    CompiledRegex { spec_bytes: Vec<u8> },
     /// `prim_buffer` byte queue snapshot.
-    PrimBuffer {
-        bytes: Vec<u8>,
-    },
+    PrimBuffer { bytes: Vec<u8> },
     /// `prim_tty` terminal state (`unicode` mode, dimensions).
-    Tty {
-        spec_bytes: Vec<u8>,
-    },
+    Tty { spec_bytes: Vec<u8> },
     /// `binary:compile_pattern/1` (`bm` or `ac`) magic reference.
-    CompiledPattern {
-        is_bm: bool,
-        patterns: Vec<Vec<u8>>,
-    },
+    CompiledPattern { is_bm: bool, patterns: Vec<Vec<u8>> },
 }
 
 /// Reason a live [`ColdHandleId`] refused build-time snapshot serialization.
@@ -1078,6 +1061,14 @@ pub enum ColdSnapshotError {
     },
 }
 
+/// Rehydrated cold-resource tuple returned by [`BootColdSerializer::try_rehydrate`].
+pub type RehydratedBootCold = (
+    Arc<dyn Any + Send + Sync + 'static>,
+    Option<ResourceDtor>,
+    usize,
+    &'static str,
+);
+
 /// Pluggable serializer registered by BIF crates (such as `dreamvm-bif-erlang`) so Layer-5
 /// `dreamvm-core-heap` can snapshot and rehydrate known built-in cold resources (`Counters`,
 /// `Atomics`, `CompiledRegex`, `PrimBuffer`, `Tty`) without upward crate dependencies.
@@ -1086,15 +1077,7 @@ pub trait BootColdSerializer: Send + Sync + 'static {
     fn try_capture(&self, any: &(dyn Any + Send + Sync + 'static)) -> Option<BootColdDescriptor>;
 
     /// Reconstructs the concrete resource from `desc`, returning `(erased_arc, optional_dtor, backing_bytes, type_name)`.
-    fn try_rehydrate(
-        &self,
-        desc: &BootColdDescriptor,
-    ) -> Option<(
-        Arc<dyn Any + Send + Sync + 'static>,
-        Option<ResourceDtor>,
-        usize,
-        &'static str,
-    )>;
+    fn try_rehydrate(&self, desc: &BootColdDescriptor) -> Option<RehydratedBootCold>;
 }
 
 static BOOT_COLD_SERIALIZERS: std::sync::LazyLock<RwLock<Vec<Arc<dyn BootColdSerializer>>>> =
@@ -2391,10 +2374,12 @@ impl SharedColdResourceTable {
                 MagicRefPayload::Counters(arr) => Ok(BootColdDescriptor::MagicCounters {
                     values: arr.iter().map(|a| a.load(AtomicOrd::Acquire)).collect(),
                 }),
-                MagicRefPayload::Atomics { words, signed } => Ok(BootColdDescriptor::MagicAtomics {
-                    signed: *signed,
-                    words: words.iter().map(|w| w.load(AtomicOrd::Acquire)).collect(),
-                }),
+                MagicRefPayload::Atomics { words, signed } => {
+                    Ok(BootColdDescriptor::MagicAtomics {
+                        signed: *signed,
+                        words: words.iter().map(|w| w.load(AtomicOrd::Acquire)).collect(),
+                    })
+                }
                 MagicRefPayload::Custom { data, .. } => {
                     let serializers = BOOT_COLD_SERIALIZERS
                         .read()

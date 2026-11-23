@@ -1214,9 +1214,9 @@ impl CoreSocketRegistry {
                 }
                 let ip = sa.ip();
                 let blocked_range = is_default_blocked_egress_ip(ip);
-                let matched = cidrs.iter().any(|cidr| {
-                    cidr.contains(ip) && (!blocked_range || cidr.prefix_len() > 0)
-                });
+                let matched = cidrs
+                    .iter()
+                    .any(|cidr| cidr.contains(ip) && (!blocked_range || cidr.prefix_len() > 0));
                 if !matched {
                     if let Some(cb) = audit {
                         cb(op, &sa.to_string());

@@ -79,6 +79,10 @@ is gone (see [cold handle lifetime](../design/term/cold-handle-lifetime.md)).
   `ExplicitLocks`) and `effective_write_concurrency` preserve OTP creation-time
   `ets:info(T, write_concurrency)` semantics across subsequent `setopts/2`
   protection updates.
+- **Boot snapshots and isolate quotas**: `CoreEtsRegistry::export_boot_snapshot`
+  and `restore_boot_snapshot` serialize and rehydrate resident boot tables and
+  rows (`DetachedRow`), while `set_table_quota_check` enforces per-isolate ETS
+  table-count ceilings alongside `OriginAlloc<Ets>` byte quotas.
 
 ## Operations and Match Specifications
 

@@ -3,7 +3,7 @@
 //! Multi-tenant sandboxed [`CoreVm`] isolates, memory quotas, reduction fuel preemption,
 //! default-deny [`VirtualIoRealm`], Ed25519-signed code admission, append-only CBOR
 //! [`AuditSink`], explicit [`IsolateBridge`] channels, [`IsolateSchedulerPool`], and
-//! partitioned redacted isolate crashdumps (`ISO-1`).
+//! partitioned redacted isolate crashdumps.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -13,19 +13,19 @@ use std::time::Duration;
 
 pub use dreamvm_bif_file::core_file::BoundedMemFs;
 use dreamvm_bif_file::core_file::CoreVfsPolicy;
-pub use dreamvm_bif_inet::core_inet::IpCidr;
 use dreamvm_bif_inet::core_inet::CoreNetPolicy;
+pub use dreamvm_bif_inet::core_inet::IpCidr;
 use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
 use dreamvm_core_actor::{ActorStatus, ExecutionHome, SignalEnvelope};
 use dreamvm_core_exec::cluster::ClusterFuelStep;
 use dreamvm_core_heap::clock::{
     ClockEntropyRealm, ClockRealmMode, EntropyRealmMode, with_clock_entropy_realm,
 };
+use dreamvm_core_heap::quota::with_isolate_quota;
 pub use dreamvm_core_heap::quota::{
     ExhaustionPolicy, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateQuotaAccount,
     IsolateQuotaAuditEvent, IsolateQuotaKind,
 };
-use dreamvm_core_heap::quota::with_isolate_quota;
 use dreamvm_core_word::{
     ATOM_BADARG, AtomLimit, AtomTable, FrozenAtomBase, IsolateAtomDeltaPolicy, RawWord,
 };
@@ -36,20 +36,22 @@ use dreamvm_logging::crashdump::{
 use dreamvm_port::core_port_host::CorePortPolicy;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::core_vm::{CoreExecOutcome, CoreVm, CoreVmConfig, CoreVmError};
 use crate::snapshot::{PrevalidatedBootImage, SnapshotDecodeError, fresh_os_csprng_u64};
 
-/// Domain-separated prefix bound into Ed25519 `.beam` module signatures (`ISO-1`).
+/// Domain-separated prefix bound into Ed25519 `.beam` module signatures.
 pub const ED25519_BEAM_SIG_DOMAIN: &[u8] = b"DREAMVM_ISO_BEAM_ED25519_V1\0";
 /// Optional trailing trailer magic (`"DRMSIG01" || [u8; 64]`) permitting inline signed `.beam` blobs.
 pub const ED25519_BEAM_TRAILER_MAGIC: &[u8; 8] = b"DRMSIG01";
 
 /// Unique numeric tenant/isolate identifier stamped on audit events and partitioned crashdumps.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub struct IsolateId(pub u64);
 
 /// Execution trust profile for a [`CoreVm`] instance.
@@ -59,7 +61,7 @@ pub enum VmProfile {
     #[default]
     TrustedNode,
     /// Multi-tenant sandboxed isolate governed by memory quotas, fuel budgets, and a default-deny [`VirtualIoRealm`].
-    SandboxedIsolate(IsolateConfig),
+    SandboxedIsolate(Box<IsolateConfig>),
 }
 
 /// Preemptive CPU reduction fuel configuration for a sandboxed isolate.
@@ -125,7 +127,7 @@ pub enum IsolateOutcome {
 // Structured CBOR Audit Sink
 // ============================================================================
 
-/// Structured security and quota event emitted by a sandboxed isolate (`ISO-1`).
+/// Structured security and quota event emitted by a sandboxed isolate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditEvent {
     /// Dynamic atom delta table (`N_frozen..N_cap`) reached `N_cap`.
@@ -352,20 +354,21 @@ impl VirtualDuplexPipe {
         })
     }
 
-    /// Writes bytes from the Rust host to the isolate's readable side (`Err(())` if full or closed).
-    pub fn host_write(&self, data: &[u8]) -> Result<(), ()> {
+    /// Writes bytes from the Rust host to the isolate's readable side (`false` if full or closed).
+    #[must_use]
+    pub fn host_write(&self, data: &[u8]) -> bool {
         if self.closed.load(Ordering::Acquire) {
-            return Err(());
+            return false;
         }
         let mut q = self
             .host_to_guest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if q.len().saturating_add(data.len()) > self.max_buffer_bytes {
-            return Err(());
+            return false;
         }
         q.extend(data);
-        Ok(())
+        true
     }
 
     /// Drains up to `max_bytes` written by the isolate to the Rust host.
@@ -379,20 +382,21 @@ impl VirtualDuplexPipe {
         q.drain(..n).collect()
     }
 
-    /// Writes bytes from inside the isolate to the host (`Err(())` if full or closed).
-    pub fn guest_write(&self, data: &[u8]) -> Result<(), ()> {
+    /// Writes bytes from inside the isolate to the host (`false` if full or closed).
+    #[must_use]
+    pub fn guest_write(&self, data: &[u8]) -> bool {
         if self.closed.load(Ordering::Acquire) {
-            return Err(());
+            return false;
         }
         let mut q = self
             .guest_to_host
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if q.len().saturating_add(data.len()) > self.max_buffer_bytes {
-            return Err(());
+            return false;
         }
         q.extend(data);
-        Ok(())
+        true
     }
 
     /// Drains up to `max_bytes` sent by the host to the isolate.
@@ -483,9 +487,10 @@ impl PortDriver for VirtualRustPortDriver {
 
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
         if let Some(ref pipe) = self.pipe {
-            return match pipe.guest_write(data) {
-                Ok(()) => SyncWriteOutcome::Completed,
-                Err(()) => SyncWriteOutcome::Closed(0),
+            return if pipe.guest_write(data) {
+                SyncWriteOutcome::Completed
+            } else {
+                SyncWriteOutcome::Closed(0)
             };
         }
         SyncWriteOutcome::Completed
@@ -498,7 +503,13 @@ impl PortDriver for VirtualRustPortDriver {
         if let Some(ref pipe) = self.pipe {
             // Command 1 = write `data` to pipe, Command 2 = read up to 64 KiB from pipe.
             return match command {
-                1 => pipe.guest_write(data).map(|()| Vec::new()).map_err(|()| ATOM_BADARG),
+                1 => {
+                    if pipe.guest_write(data) {
+                        Ok(Vec::new())
+                    } else {
+                        Err(ATOM_BADARG)
+                    }
+                }
                 2 => Ok(pipe.guest_read(65_536)),
                 _ => Err(ATOM_BADARG),
             };
@@ -521,11 +532,13 @@ impl PortDriver for VirtualRustPortDriver {
     }
 }
 
+type VirtualPortHandler = Arc<dyn Fn() -> Box<dyn PortDriver> + Send + Sync>;
+
 /// Registry of safe in-process Rust port drivers permitted via `open_port({spawn, Name}, [binary])`
 /// inside a sandboxed isolate (`0` OS subprocesses).
 #[derive(Default)]
 pub struct VirtualPortRegistry {
-    handlers: RwLock<HashMap<String, Arc<dyn Fn() -> Box<dyn PortDriver> + Send + Sync>>>,
+    handlers: RwLock<HashMap<String, VirtualPortHandler>>,
 }
 
 impl core::fmt::Debug for VirtualPortRegistry {
@@ -642,11 +655,7 @@ impl Default for ClockEntropyProvider {
 
 /// Signs `(mod_name, beam_bytes)` with an Ed25519 keypair for [`CodeLoadPolicy::Ed25519Signed`].
 #[must_use]
-pub fn sign_beam_ed25519(
-    keypair: &Ed25519KeyPair,
-    mod_name: &str,
-    beam_bytes: &[u8],
-) -> [u8; 64] {
+pub fn sign_beam_ed25519(keypair: &Ed25519KeyPair, mod_name: &str, beam_bytes: &[u8]) -> [u8; 64] {
     let msg = ed25519_signing_message(mod_name, beam_bytes);
     let sig = keypair.sign(&msg);
     let mut out = [0u8; 64];
@@ -675,11 +684,13 @@ fn ed25519_signing_message(mod_name: &str, raw_beam: &[u8]) -> Vec<u8> {
     msg
 }
 
+type DetachedSigTable = HashMap<(String, [u8; 32]), [u8; 64]>;
+
 /// Registry of detached Ed25519 signatures + trusted public keys for [`CodeLoadPolicy::Ed25519Signed`].
 #[derive(Default)]
 pub struct SignedCodeVerifier {
     trusted_public_keys: Vec<[u8; 32]>,
-    detached_sigs: RwLock<HashMap<(String, [u8; 32]), [u8; 64]>>,
+    detached_sigs: RwLock<DetachedSigTable>,
 }
 
 impl core::fmt::Debug for SignedCodeVerifier {
@@ -929,7 +940,8 @@ impl ActiveIsolateState {
                     op: op.to_owned(),
                     path: path.to_string_lossy().into_owned(),
                 });
-            }) as dreamvm_bif_file::core_file::VfsAuditCallback)
+            })
+                as dreamvm_bif_file::core_file::VfsAuditCallback)
         };
         let vfs_policy = match &self.config.io_realm.vfs {
             VfsProvider::DenyAll => CoreVfsPolicy::DenyAll { audit: vfs_audit },
@@ -943,8 +955,7 @@ impl ActiveIsolateState {
                 audit: vfs_audit,
             },
             VfsProvider::PreopenDir { root, read_only } => {
-                let canonical_root =
-                    std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
                 CoreVfsPolicy::PreopenDir {
                     canonical_root,
                     read_only: *read_only,
@@ -962,7 +973,8 @@ impl ActiveIsolateState {
                     op: op.to_owned(),
                     target: target.to_owned(),
                 });
-            }) as dreamvm_bif_inet::core_inet::NetAuditCallback)
+            })
+                as dreamvm_bif_inet::core_inet::NetAuditCallback)
         };
         let net_policy = match &self.config.io_realm.net {
             SocketProvider::DenyAll | SocketProvider::VirtualPipes { .. } => {
@@ -992,7 +1004,8 @@ impl ActiveIsolateState {
                     kind: kind.to_owned(),
                     target: target.to_owned(),
                 });
-            }) as dreamvm_port::core_port_host::PortAuditCallback)
+            })
+                as dreamvm_port::core_port_host::PortAuditCallback)
         };
         let virtual_ports = match &self.config.io_realm.ports {
             PortCapability::DenySubprocess => None,
@@ -1063,7 +1076,7 @@ impl ActiveIsolateState {
 pub(crate) fn build_isolate_atoms_and_state(
     frozen_base: Arc<FrozenAtomBase>,
     config: IsolateConfig,
-) -> (Arc<AtomTable>, Option<Arc<ActiveIsolateState>>) {
+) -> (Arc<AtomTable>, Arc<ActiveIsolateState>) {
     let quota_account = IsolateQuotaAccount::new(config.memory_quota);
     let clock_realm = Arc::new(match config.io_realm.clock_entropy {
         ClockEntropyProvider::HostDefault => {
@@ -1081,7 +1094,7 @@ pub(crate) fn build_isolate_atoms_and_state(
             entropy_seed,
         } => ClockEntropyRealm::new(
             ClockRealmMode::DeterministicSim {
-                current_ns: Arc::new(std::sync::atomic::AtomicI64::new(initial_ns as i64)),
+                current_ns: Arc::new(std::sync::atomic::AtomicI64::new(initial_ns)),
                 epoch_offset_ns: 1_700_000_000_000_000_000,
                 step_ns: step_ns as i64,
             },
@@ -1137,7 +1150,9 @@ pub(crate) fn build_isolate_atoms_and_state(
     let max_delta = config.max_delta_atoms.min(u32::MAX as usize) as u32;
     let policy = IsolateAtomDeltaPolicy {
         max_delta_atoms: max_delta,
-        charge_bytes: Some(Arc::new(move |bytes| charge_acct.try_charge_atom_bytes(bytes))),
+        charge_bytes: Some(Arc::new(move |bytes| {
+            charge_acct.try_charge_atom_bytes(bytes)
+        })),
         on_exhausted: Some(Arc::new(move |cap_u32, _rejected_name| {
             exhaust_st.emit_audit(AuditEvent::AtomDeltaExhausted {
                 delta_len: cap_u32 as usize,
@@ -1146,7 +1161,7 @@ pub(crate) fn build_isolate_atoms_and_state(
         })),
     };
     let atoms = Arc::new(AtomTable::with_split_isolate(frozen_base, policy));
-    (atoms, Some(state))
+    (atoms, state)
 }
 
 // ============================================================================
@@ -1188,9 +1203,9 @@ impl CoreVm {
                 core::iter::empty::<(&str, &str)>(),
             )),
         };
-        let (atoms, isolate_state) = build_isolate_atoms_and_state(frozen_base, config);
-        let st = isolate_state.expect("isolate state created");
-        let mut vm = st.enter_scope(|| Self::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st))));
+        let (atoms, st) = build_isolate_atoms_and_state(frozen_base, config);
+        let mut vm =
+            st.enter_scope(|| Self::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st))));
         st.enter_scope(|| vm.preload_boot_support_modules())?;
         // Re-apply realm policies so preloaded support modules are recorded as non-shadowable boot modules!
         st.apply_realm_policies(&mut vm);
@@ -1377,7 +1392,7 @@ impl CoreVm {
     /// Captures a forensic [`CrashDump`] strictly partitioned to this VM/isolate's own processes,
     /// atoms (`FrozenAtomBase` + private `delta_atoms`), modules, and ETS tables, redacting
     /// stack, dictionary, and mailbox dumps to `"<redacted>"` for any process with
-    /// `process_flag(sensitive, true)` (`ISO-1`).
+    /// `process_flag(sensitive, true)`.
     #[must_use]
     pub fn capture_crashdump(&self, slogan: &str) -> CrashDump {
         let mut dump = CrashDump::new(slogan, "1970-01-01T00:00:00Z", "DREAM 0.1.0-dev [64-bit]");
@@ -1608,11 +1623,7 @@ impl CoreVm {
             });
         }
 
-        let delta_atoms: Vec<String> = atoms
-            .delta_atoms()
-            .into_iter()
-            .map(|(_, s)| s)
-            .collect();
+        let delta_atoms: Vec<String> = atoms.delta_atoms().into_iter().map(|(_, s)| s).collect();
         dump.isolate_forensics = Some(IsolateForensicsSection {
             isolate_id: self.isolate_id().map(|i| i.0),
             frozen_atom_count: atoms.frozen_len(),
@@ -1722,7 +1733,7 @@ impl core::fmt::Debug for IsolateEndpoint {
     }
 }
 
-/// Factory for explicit host-mediated point-to-point channels between two sandboxed isolates (`ISO-1`).
+/// Factory for explicit host-mediated point-to-point channels between two sandboxed isolates.
 pub struct IsolateBridge;
 
 impl IsolateBridge {
@@ -1931,7 +1942,7 @@ struct PoolSlot {
 }
 
 /// Multi-tenant turn-slicing scheduler multiplexing `N` sandboxed [`CoreVm`] isolates
-/// fairly without allowing a runaway loop in one tenant to starve siblings (`ISO-1`).
+/// fairly without allowing a runaway loop in one tenant to starve siblings.
 #[derive(Default)]
 pub struct IsolateSchedulerPool {
     slots: Vec<PoolSlot>,

@@ -121,3 +121,30 @@ latency. The historical synthetic sub-100-ms idea is not a shipping criterion.
 The [cold-start experiment](../perf/experiments/cold-start.md) preserves the
 measurement method and evidence. Source history retains completed archive
 adoption and automatic-image removal.
+
+## Opt-in build-time `.rodata` boot snapshots
+
+Applications that want sub-millisecond cold start for bounded function
+invocations or multi-tenant isolate cloning can opt into build-time `.rodata`
+heap snapshots (`dreamvm build --snapshot`, `[runtime] snapshot = true` in
+`dream.build.toml`, or `CoreVm::capture_snapshot_before_listen` /
+`dreamvm_build::capture_bundle_snapshot_rodata_source`).
+
+Unlike the retired automatic BootImage envelope, `.rodata` snapshots are an
+explicit build-time opt-in captured at the quiescent `before_listen` barrier:
+
+- **Quiescent capture contract.** Every resident actor is garbage-collected into
+  a contiguous `SPACE_OLD` slice verified free of `HDR_MATCH_CTX` words, boot
+  atoms (`0..N_frozen`) are sealed into a `FrozenAtomBase`, `SPACE_LITERAL` and
+  lowered `BytecodeStream` slices are emitted with `64 B` cache-line alignment,
+  and any live OS socket, file, port, or unserializable NIF resource fails
+  capture closed with a typed `SnapshotCaptureError` naming the holding PID or
+  resource type.
+- **Zero-copy restore and fresh identity.** `CoreVm::from_snapshot` and
+  `CoreVm::isolate_from_snapshot` borrow `.rodata` `OldSpace::StaticBorrowed`,
+  `LiteralSnapshot`, and `CodeSlice::Static` buffers directly with zero heap
+  word copies, rehydrate registered `BootColdDescriptor` entries at their exact
+  `(slot_idx, generation)` coordinates, advance `alloc_ref_id()` past
+  `min_next_ref_id`, and reseed OS CSPRNG entropy so cloned VMs never share
+  reference IDs or PRNG streams. The default `Stored` archive startup path
+  remains unchanged whenever `--snapshot` is not requested.

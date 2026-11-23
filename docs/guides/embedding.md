@@ -172,6 +172,50 @@ yield your executor rather than block a thread.
 `Node::eval` is the isolated alternative: each evaluation runs in its own
 short-lived process.
 
+## Snapshot and sandbox BEAM workloads
+
+When your host evaluates untrusted rules or spins up many short-lived BEAM
+tenants, `dreamvm_native::sandbox` lets you capture a pre-warmed
+`PrevalidatedBootImage` once and instantiate capability-gated isolates sharing
+its immutable bytecode, frozen atoms, and read-only boot heaps zero-copy:
+
+```rust
+use dreamvm_native::process::raw::EtfTerm;
+use dreamvm_native::sandbox::{
+    ExhaustionPolicy, IsolateConfig, IsolateId, IsolateMemoryQuota, IsolateOutcome, SnapshotVm,
+    VirtualIoRealm,
+};
+
+fn eval_in_sandbox() -> Result<(), Box<dyn std::error::Error>> {
+    let mut template = SnapshotVm::new();
+    let image = template.capture_snapshot_before_listen()?;
+
+    let cfg = IsolateConfig::new(IsolateId(1))
+        .with_memory_quota(IsolateMemoryQuota {
+            max_total_bytes: 16 * 1024 * 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::default()
+        })
+        .with_io_realm(VirtualIoRealm::strict_pure());
+
+    let mut isolate = SnapshotVm::isolate_from_snapshot(&image, cfg)?;
+    let outcome = isolate.call_with_fuel(
+        "erlang",
+        "abs",
+        &[EtfTerm::Integer(-42)],
+        10_000,
+    )?;
+    assert!(matches!(outcome, IsolateOutcome::Completed(_)));
+    Ok(())
+}
+# eval_in_sandbox().unwrap();
+```
+
+Each isolate gets private inline-cache tables, a bounded dynamic atom delta,
+reduction-fuel preemption (`IsolateOutcome::FuelExhausted`), and a default-deny
+`VirtualIoRealm` so pure BEAM tenants cannot touch the host filesystem, network,
+or subprocesses unless explicitly granted.
+
 ## Shutdown
 
 ```rust

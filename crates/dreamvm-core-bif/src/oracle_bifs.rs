@@ -576,7 +576,7 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
 #[inline]
 fn turn_read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
     let young_ro = &heap.young[..heap.young_top];
-    let old_ro = &*heap.old;
+    let old_ro = heap.old;
     let lit_ro = heap.lit;
     TurnRead::new([young_ro, old_ro, lit_ro, &[]], heap.bins)
 }
@@ -1909,8 +1909,7 @@ struct CompiledPattern {
 }
 
 /// `MagicRefPayload::Custom` kind of a [`CompiledPattern`].
-const COMPILED_PATTERN_KIND: u32 =
-    dreamvm_core_heap::cold_resources::COMPILED_PATTERN_MAGIC_KIND;
+const COMPILED_PATTERN_KIND: u32 = dreamvm_core_heap::cold_resources::COMPILED_PATTERN_MAGIC_KIND;
 
 /// Extracts non-empty whole-byte pattern(s) from `Pattern | [Pattern, ...] | {bm|ac, Ref}`.
 ///

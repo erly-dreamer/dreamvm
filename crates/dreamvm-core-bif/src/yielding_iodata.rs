@@ -46,7 +46,7 @@ pub enum Walked {
 
 fn read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
     TurnRead::new(
-        [&heap.young[..heap.young_top], &*heap.old, heap.lit, &[]],
+        [&heap.young[..heap.young_top], heap.old, heap.lit, &[]],
         heap.bins,
     )
 }

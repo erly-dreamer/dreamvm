@@ -1,4 +1,4 @@
-//! Build-time `.rodata` heap snapshot capture for assembled DREAM bundles (`SNAP-1`).
+//! Build-time `.rodata` heap snapshot capture for assembled DREAM bundles.
 
 #![forbid(unsafe_code)]
 

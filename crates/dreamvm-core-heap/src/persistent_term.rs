@@ -410,8 +410,11 @@ impl CorePersistentTermTable {
         let built: Vec<Arc<PersistentEntry>> = entries
             .iter()
             .map(|e| {
-                let cold_refs: Vec<ColdRef> =
-                    e.cold_ids.iter().filter_map(|&id| resolve_cold(id)).collect();
+                let cold_refs: Vec<ColdRef> = e
+                    .cold_ids
+                    .iter()
+                    .filter_map(|&id| resolve_cold(id))
+                    .collect();
                 Arc::new(PersistentEntry {
                     hash: e.hash,
                     key: e.key,

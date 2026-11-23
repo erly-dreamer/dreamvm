@@ -98,6 +98,11 @@ formats:
 (`SimCounterexampleArtifact` and `SimFaultEntry`) written and replayed by
 `dreamvm test --sim`.
 
+`CrashDump` also carries optional `isolate_forensics: Option<IsolateForensics>`
+(`IsolateMemoryForensics` and `IsolateRedactedCounts`) when captured from a
+sandboxed isolate, recording per-isolate memory quotas/peaks and sensitive
+process redaction counts without leaking sibling tenant state.
+
 Higher-layer composition roots populate `CrashDump` from actor, heap, code, ETS,
 port, distribution, and allocator snapshots; this crate owns the schema and
 encoders without depending upward on execution or node crates.

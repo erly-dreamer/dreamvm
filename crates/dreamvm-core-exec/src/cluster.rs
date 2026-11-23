@@ -12028,7 +12028,8 @@ pub struct ActorBootSnapshot {
     pub group_leader: RawWord,
     pub process_dict: Vec<(RawWord, RawWord)>,
     pub mailbox_entries: Vec<RawWord>,
-    pub mailbox_markers: [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
+    pub mailbox_markers:
+        [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
     pub mailbox_unread_count: u32,
     pub monitors: Vec<MonitorEntry>,
     pub links: Vec<RawWord>,
@@ -12067,7 +12068,8 @@ pub struct RestoredActorInput {
     pub group_leader: RawWord,
     pub process_dict: Vec<(RawWord, RawWord)>,
     pub mailbox_entries: Vec<RawWord>,
-    pub mailbox_markers: [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
+    pub mailbox_markers:
+        [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
     pub mailbox_unread_count: u32,
     pub monitors: Vec<MonitorEntry>,
     pub links: Vec<RawWord>,
@@ -12362,8 +12364,8 @@ impl SimCluster {
             let pick = (self.next_u64() as usize) % ready_scheds.len();
             let sched_idx = ready_scheds[pick];
             let before_reds = self.total_reductions();
-            let stepped = self.shards[sched_idx]
-                .step_one_turn_with(slice_budget, custom_beam.as_deref_mut());
+            let stepped =
+                self.shards[sched_idx].step_one_turn_with(slice_budget, custom_beam.as_deref_mut());
             let delta = self.total_reductions().wrapping_sub(before_reds);
             if stepped {
                 consumed = consumed.saturating_add(delta.max(1));
@@ -12442,14 +12444,13 @@ impl SimCluster {
                 if p_sched != sched_id || p_slot != slot_idx {
                     return Err(SnapshotActorError::MigratedSlotUnsupported { pid });
                 }
-                if let Some(cold) = actor.exec.cold_suspended.as_ref() {
-                    if cold.parked_bif.is_some()
+                if let Some(cold) = actor.exec.cold_suspended.as_ref()
+                    && (cold.parked_bif.is_some()
                         || !cold.suspended_continuations.is_empty()
                         || cold.pending_service_step.is_some()
-                        || cold.pending_fiber_outcome.is_some()
-                    {
-                        return Err(SnapshotActorError::TransientSuspensionActive { pid });
-                    }
+                        || cold.pending_fiber_outcome.is_some())
+                {
+                    return Err(SnapshotActorError::TransientSuspensionActive { pid });
                 }
                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                     return Err(SnapshotActorError::NonBeamHome { pid });
@@ -12510,8 +12511,8 @@ impl SimCluster {
                         bound_scheduler: c.bound_scheduler,
                         priority: c.priority,
                         system_process: c.system_process,
-                        outbound_monitors: c.outbound_monitors.iter().copied().collect(),
-                        active_aliases: c.active_aliases.iter().copied().collect(),
+                        outbound_monitors: c.outbound_monitors.to_vec(),
+                        active_aliases: c.active_aliases.to_vec(),
                         max_heap: c.max_heap,
                         off_heap_message_queue: c.off_heap_message_queue,
                         min_heap_size: c.min_heap_size,
@@ -12541,21 +12542,21 @@ impl SimCluster {
                     y_top: actor.hot.y_top,
                     x_live: actor.hot.x_live,
                     prio_save_cursor: actor.hot.prio_save_cursor,
-                    x_ext: actor.exec.x_ext.iter().copied().collect(),
+                    x_ext: actor.exec.x_ext.to_vec(),
                     old_words: actor.exec.heap.old.as_slice().to_vec(),
                     bins,
                     cold_handles,
                     group_leader: actor.exec.heap.group_leader,
                     process_dict: actor.exec.heap.process_dict_slice().to_vec(),
-                    mailbox_entries: actor.exec.mailbox.entries.iter().copied().collect(),
+                    mailbox_entries: actor.exec.mailbox.entries.to_vec(),
                     mailbox_markers: actor.exec.mailbox.markers,
                     mailbox_unread_count: actor.exec.mailbox.unread_count_raw(),
-                    monitors: actor.exec.monitors.iter().copied().collect(),
-                    links: actor.exec.links.iter().copied().collect(),
+                    monitors: actor.exec.monitors.to_vec(),
+                    links: actor.exec.links.to_vec(),
                     active_mod_id: beam.active_mod_id,
-                    call_frames: beam.call_frames.iter().copied().collect(),
-                    catch_frames: beam.catch_frames.iter().copied().collect(),
-                    saved_words: beam.saved_words.iter().copied().collect(),
+                    call_frames: beam.call_frames.to_vec(),
+                    catch_frames: beam.catch_frames.to_vec(),
+                    saved_words: beam.saved_words.to_vec(),
                     cold_meta,
                 });
             }
@@ -12570,7 +12571,8 @@ impl SimCluster {
         actors: Vec<RestoredActorInput>,
         reg_names: &[(u32, RawWord)],
     ) {
-        let live_slots: Vec<(u16, u32, u16, Option<(u32, u32, u8)>)> = actors
+        type SnapshotSlotCoord = (u16, u32, u16, Option<(u32, u32, u8)>);
+        let live_slots: Vec<SnapshotSlotCoord> = actors
             .iter()
             .map(|a| (a.sched_id, a.slot_idx, a.generation, a.initial_call))
             .collect();
@@ -12590,10 +12592,9 @@ impl SimCluster {
             let mut heap =
                 RegionOwner::from_snapshot_old_space(young_cap, item.old_space, lit_snap.clone());
             heap.bins = dreamvm_core_heap::region::OffHeapBinTable::from_snapshot_slots(item.bins);
-            heap.cold =
-                dreamvm_core_heap::cold_resources::ColdCustodyTable::from_snapshot_carriers(
-                    item.cold_carriers,
-                );
+            heap.cold = dreamvm_core_heap::cold_resources::ColdCustodyTable::from_snapshot_carriers(
+                item.cold_carriers,
+            );
             heap.group_leader = item.group_leader;
             if !item.process_dict.is_empty() {
                 let dict = heap.process_dict_vec_mut();
@@ -12634,14 +12635,12 @@ impl SimCluster {
                 cold
             });
 
-            let mut call_frames =
-                Vec::with_capacity_in(item.call_frames.len(), OriginAlloc::new());
+            let mut call_frames = Vec::with_capacity_in(item.call_frames.len(), OriginAlloc::new());
             call_frames.extend_from_slice(&item.call_frames);
             let mut catch_frames =
                 Vec::with_capacity_in(item.catch_frames.len(), OriginAlloc::new());
             catch_frames.extend_from_slice(&item.catch_frames);
-            let mut saved_words =
-                Vec::with_capacity_in(item.saved_words.len(), OriginAlloc::new());
+            let mut saved_words = Vec::with_capacity_in(item.saved_words.len(), OriginAlloc::new());
             saved_words.extend_from_slice(&item.saved_words);
             let watermark = saved_words.len();
 

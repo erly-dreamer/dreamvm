@@ -1058,9 +1058,7 @@ pub(crate) fn alloc_code_slice<T: Copy>(src: &[T]) -> Box<[T], OriginAlloc<Code>
     vec.into_boxed_slice()
 }
 
-pub(crate) fn clone_code_box<T: Clone>(
-    src: &[T],
-) -> Box<[T], OriginAlloc<Code>> {
+pub(crate) fn clone_code_box<T: Clone>(src: &[T]) -> Box<[T], OriginAlloc<Code>> {
     let mut vec: Vec<T, OriginAlloc<Code>> = Vec::with_capacity_in(src.len(), OriginAlloc::new());
     for item in src {
         vec.push(item.clone());
@@ -1068,9 +1066,7 @@ pub(crate) fn clone_code_box<T: Clone>(
     vec.into_boxed_slice()
 }
 
-pub(crate) fn clone_code_vec<T: Clone>(
-    src: &[T],
-) -> Vec<T, OriginAlloc<Code>> {
+pub(crate) fn clone_code_vec<T: Clone>(src: &[T]) -> Vec<T, OriginAlloc<Code>> {
     let mut vec: Vec<T, OriginAlloc<Code>> = Vec::with_capacity_in(src.len(), OriginAlloc::new());
     for item in src {
         vec.push(item.clone());
@@ -3901,7 +3897,9 @@ impl CodeServer {
     pub fn from_boot_snapshot(
         mut input: snapshot_codec::CodeServerRestoreInput<'_>,
         resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-        resolve_cold: impl Fn(dreamvm_core_heap::cold_resources::ColdHandleId) -> Option<dreamvm_core_heap::cold_resources::ColdRef>,
+        resolve_cold: impl Fn(
+            dreamvm_core_heap::cold_resources::ColdHandleId,
+        ) -> Option<dreamvm_core_heap::cold_resources::ColdRef>,
     ) -> Self {
         let nodes = Arc::new(dreamvm_core_word::NodeIdentityTable::new());
         nodes.set_local("nonode@nohost", 0);
@@ -3909,9 +3907,9 @@ impl CodeServer {
         let lit_snap = literals.snapshot();
         let global_lit_version = lit_snap.version();
         let persistent_terms =
-            dreamvm_core_heap::persistent_term::CorePersistentTermTable::with_literals(
-                Arc::clone(&literals),
-            );
+            dreamvm_core_heap::persistent_term::CorePersistentTermTable::with_literals(Arc::clone(
+                &literals,
+            ));
         persistent_terms.restore_boot_snapshot(
             input.persistent_terms,
             global_lit_version,
@@ -4019,9 +4017,7 @@ impl CodeServer {
                 real_application_controller: core::sync::atomic::AtomicBool::new(false),
                 export_redirect,
                 nif_on_load: std::sync::RwLock::new(None),
-                observed_nif_interceptions: std::sync::Mutex::new(
-                    std::collections::BTreeSet::new(),
-                ),
+                observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
                 on_load_requests: breakpoints::OnLoadRequests::default(),
                 line_breakpoints: line_breakpoints::LineBreakpoints::default(),

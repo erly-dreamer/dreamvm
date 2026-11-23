@@ -319,7 +319,11 @@ impl IsolateQuotaAccount {
         if self.quota.max_total_bytes == usize::MAX {
             return;
         }
-        let soft = self.quota.max_total_bytes.saturating_div(10).saturating_mul(9);
+        let soft = self
+            .quota
+            .max_total_bytes
+            .saturating_div(10)
+            .saturating_mul(9);
         if soft > 0
             && new_total >= soft
             && !self.soft_watermark_emitted.swap(true, Ordering::AcqRel)
@@ -577,10 +581,7 @@ pub fn has_active_isolate_quota() -> bool {
 }
 
 /// Runs `f` with `quota` bound as the current thread's active isolate quota account.
-pub fn with_isolate_quota<R>(
-    quota: Option<&Arc<IsolateQuotaAccount>>,
-    f: impl FnOnce() -> R,
-) -> R {
+pub fn with_isolate_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl FnOnce() -> R) -> R {
     struct RestoreGuard {
         prev_active: bool,
         prev_arc: Option<Arc<IsolateQuotaAccount>>,
@@ -624,9 +625,7 @@ impl<T> OptionReplaceExt<T> for Option<T> {
 
 /// Invokes `f` with a reference to the thread's active [`IsolateQuotaAccount`], if one is bound.
 #[inline]
-pub fn with_current_isolate_quota<R>(
-    f: impl FnOnce(&Arc<IsolateQuotaAccount>) -> R,
-) -> Option<R> {
+pub fn with_current_isolate_quota<R>(f: impl FnOnce(&Arc<IsolateQuotaAccount>) -> R) -> Option<R> {
     if !has_active_isolate_quota() {
         return None;
     }

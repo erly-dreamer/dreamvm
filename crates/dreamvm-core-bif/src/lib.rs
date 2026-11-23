@@ -355,7 +355,7 @@ impl<'call> BifCtx<'call> {
         let (young_ro, young_free) = self.heap.young.split_at_mut(top);
         let read = SplitBifRead {
             young_ro,
-            old: &*self.heap.old,
+            old: self.heap.old,
             lit: self.heap.lit,
             bins: self.heap.bins,
         };
@@ -409,7 +409,7 @@ pub fn bif_hd<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> 
         let idx = (w >> 5) as usize;
         let slice_opt: Option<&[RawWord]> = match ((w >> 3) as usize) & 0b11 {
             SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top),
-            SPACE_OLD => Some(&*ctx.heap.old),
+            SPACE_OLD => Some(ctx.heap.old),
             SPACE_LITERAL => Some(ctx.heap.lit),
             _ => None,
         };
@@ -445,7 +445,7 @@ pub fn bif_tl<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> 
         let idx = (w >> 5) as usize;
         let slice_opt: Option<&[RawWord]> = match ((w >> 3) as usize) & 0b11 {
             SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top),
-            SPACE_OLD => Some(&*ctx.heap.old),
+            SPACE_OLD => Some(ctx.heap.old),
             SPACE_LITERAL => Some(ctx.heap.lit),
             _ => None,
         };

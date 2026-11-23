@@ -39,7 +39,10 @@ query host resolver configuration via `resolver_identity()`
 ## Architecture and module layout
 
 - **`src/core_inet.rs` (`#![forbid(unsafe_code)]`)**: owns `CoreSocketRegistry`,
-  per-socket state, non-blocking poll/select readiness integration with
+  per-socket state, per-isolate network capability policies (`CoreNetPolicy`:
+  `Disabled`, `VirtualChannels`, and `EgressAllowlist` over `IpCidr` prefix and
+  port ranges denying `bind`/`listen`/raw descriptors unless permitted),
+  non-blocking poll/select readiness integration with
   `CoreBifEnv`, packet framing (`raw`, `1`, `2`, `4`, `line`, `asn1`, `cdr`,
   `sunrm`, `fcgi`, `tpkt`, `http`, `http_bin`, `httph`, `httph_bin`), active
   (`false`, `true`, `once`, `N`) and passive delivery, controlling-process

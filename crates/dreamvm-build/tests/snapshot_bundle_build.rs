@@ -54,7 +54,9 @@ fn pack_application_and_capture_bundle_snapshot_rodata_end_to_end() {
         .expect("capture_bundle_snapshot_rodata");
     assert!(rodata_rs.contains("#![forbid(unsafe_code)]"));
     assert!(rodata_rs.contains("use dreamvm_cli::__snapshot_rt::{"));
-    assert!(rodata_rs.contains("pub static BOOT_SNAPSHOT: std::sync::LazyLock<PrevalidatedBootImage>"));
+    assert!(
+        rodata_rs.contains("pub static BOOT_SNAPSHOT: std::sync::LazyLock<PrevalidatedBootImage>")
+    );
 
     // Restore a fresh CoreVm directly from `image` without loading any `.beam` files at runtime:
     // both `bundle_snap_app` and its `-on_load` `persistent_term` cache are already live!

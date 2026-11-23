@@ -540,7 +540,7 @@ impl<'call> Payload<'call> {
     pub(crate) fn from_env(env: &'call CoreBifEnv<'_, '_, '_>, root: RawWord) -> Self {
         let young_limit = env.ctx.heap.young_top.min(env.ctx.heap.young.len());
         let young_ro = env.ctx.heap.young.get(..young_limit).unwrap_or(&[]);
-        let old_ro = &*env.ctx.heap.old;
+        let old_ro = env.ctx.heap.old;
         let lit_ro = env.ctx.heap.lit;
         let ovf_ro = env
             .ctx

@@ -16,10 +16,12 @@ retain static BIF registrations via `dreamvm_bif_file::core_bif_link_anchor()`.
 
 ## Architecture and ownership boundaries
 
-- **`src/core_file.rs` (`CoreFileRegistry`)**: owns open raw file handles,
-  virtual archive readers for embedded `.beam`/application bundles, controlling
-  process checks (`error:not_on_controlling_process`), owner-exit handle
-  cleanup, and all registered `prim_file:*`, `erl_prim_loader:*`, and
+- **`src/core_file.rs` (`CoreFileRegistry`, `BoundedMemFs`, `CoreVfsPolicy`)**: owns open raw file handles,
+  virtual archive readers for embedded `.beam`/application bundles, sandboxed
+  per-isolate VFS policies (`Disabled`, quota-bounded in-memory `BoundedMemFs`,
+  and traversal-safe `PreopenDir` reporting virtual `"/"` working directories),
+  controlling process checks (`error:not_on_controlling_process`), owner-exit
+  handle cleanup, and all registered `prim_file:*`, `erl_prim_loader:*`, and
   `file:native_name_encoding/0` `CoreBifRegistration` leaves. Its
   `duplicate_sendfile_source` hands the modern `socket` and classic `tcp_inet`
   writers a [`SendfileSource`](dreamvm-resources.md) (either a duplicated OS

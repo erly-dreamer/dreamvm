@@ -179,7 +179,9 @@ heap, and one causal message/monitor/link/alias contract.
   collapse in `ColdSuspendedState`, `0 B` when disarmed), `RecentlyCrashedSet`
   post-crash auto-arming, polyglot `BoundaryMarker`s, `AsyncFunBeamFrame`
   same-pid native closure continuations, and `FreezeLease` scoped auto-thaw
-  leases.
+  leases. `PidSlotDirectory` also exposes optional per-isolate process-count
+  and mailbox-depth quota admission hooks so sandboxed isolates enforce
+  `max_processes` and `max_mailbox_len` without affecting default VMs.
 
 ## Out of scope
 

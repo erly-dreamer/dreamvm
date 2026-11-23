@@ -97,10 +97,16 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   resizing, and the `max_heap_size` check inside the collection (a kill
   refuses the collection; `gc_max_heap_size` traces the would-be block sizes).
   Heap checks count the stack, which OTP keeps in the heap block, and a received
-  message whose fragments outgrow the free block collects. `SimCluster` and
+  message whose fragments outgrow the free block collects. Under an active
+  `IsolateQuotaAccount`, allocation refusal triggers an emergency full garbage
+  collection (`shrink_to_live` preserving `min_free_after` nursery headroom)
+  before raising `system_limit` or terminating the isolate. `SimCluster` and
   `SchedulerRuntime<SimDriver>` provide single-seed deterministic virtual-clock
   execution that advances across `LocalTimerWheel` epochs in zero wall-clock
-  sleep time.
+  sleep time, plus `SimCluster::run_with_fuel_and_quota` for reduction-bounded
+  isolate preemption and `compact_and_export_snapshot_actors` /
+  `restore_snapshot_actors` for build-time `.rodata` actor heap compaction and
+  zero-copy `OldSpace` restoration.
 - **Same-PID polyglot Rust process homes (`polyglot`).** Polls and
   schedules `AsyncFutureHome` (including the external home behind
   `Node::with_process`), `ThreadTierPool` (`ThreadCtx`), `FiberCoroutine`, and

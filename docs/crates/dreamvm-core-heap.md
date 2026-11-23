@@ -17,13 +17,24 @@ Format (`etf_wire`) wire encoding and decoding.
 
 ## Scope
 
-- **Category-attributed allocation (`origin_alloc`).** `OriginAlloc<C>` is a
-  zero-sized `std::alloc::Allocator` tagging `Vec` and `Box` backing buffers to
-  `Processes`, `Ets`, `Code`, or `Binary` (`OriginStats`), recording live bytes,
-  peak bytes, and alloc/dealloc counts without global allocator hooks.
+- **Category-attributed allocation and isolate quotas (`origin_alloc`, `isolate_quota`, `clock_realm`).**
+  `OriginAlloc<C>` is a zero-sized `std::alloc::Allocator` tagging `Vec` and
+  `Box` backing buffers to `Processes`, `Ets`, `Code`, or `Binary`
+  (`OriginStats`), recording live bytes, peak bytes, and alloc/dealloc counts
+  without global allocator hooks. When a thread enters an
+  `IsolateQuotaAccount` scope (`enter_isolate_quota`), `OriginAlloc<C>` also
+  enforces per-isolate `IsolateMemoryQuota` ceilings across heap words,
+  off-heap binaries, ETS tables/bytes, live processes, and mailbox depth
+  (`ExhaustionPolicy::RaiseSystemLimit` or `TerminateIsolate`) without aborting
+  the host OS process. `ClockEntropyRealm` scopes virtual or quantized clocks
+  and deterministic `SplitMix64` entropy per isolate.
 - **Global literal pool (`literal_pool`).** `LiteralPool` is one VM's
   `SPACE_LITERAL` arena: every module's literals and every `persistent_term`
-  binding, each one self-contained block addressed by plain index. Readers hold
+  binding, each one self-contained block addressed by plain index. Snapshot
+  restores back the initial arena with zero-copy `.rodata` (`LiteralSnapshot::from_static_words`)
+  or shared `Arc<[RawWord]>` (`LiteralPool::from_boot_snapshot`), materializing
+  an owned copy-on-write `ArenaWords` buffer only if a runtime module load or
+  `persistent_term:put/2` mutates the pool after restore. Readers hold
   immutable `LiteralSnapshot`s, each carrying the pool version it was published
   at; a heap moves only to a newer one (`adopt_literals`, or `refresh_literals`,
   one atomic load per turn). Publication is lazy (`covering`), coalescing
@@ -51,11 +62,17 @@ Format (`etf_wire`) wire encoding and decoding.
   `put/2`. `app_env::AppEnvTable` provides the fallback `{App, Key}` table.
 - **Generational region ownership and zero-alloc Cheney GC (`region`).**
   `RegionOwner` holds contiguous `Young` (with lazy `spare_young`, `0 B` until
-  first collection), `Old`, and shared `Literal` (`LiteralSnapshot`) spaces,
+  first collection), `Old` (`OldSpace::StaticBorrowed(&'static [RawWord])` for
+  zero-copy `.rodata` boot snapshots, `OldSpace::SharedSlice(Arc<[RawWord]>)`
+  for in-memory snapshot images, or `OldSpace::Owned(ProcWordVec)` after a major
+  collection promotes into a writable heap), and shared `Literal` (`LiteralSnapshot`) spaces,
   inline `group_leader` and lazy `process_dict` (`0 B` until first `put/2`),
   `OffHeapBinTable`, `ColdCustodyTable`, and truthful physical byte/word
   accounting (`allocated_words`, `total_heap_words`, `bin_vheap_young`,
-  `bin_vheap_old`). `HeapMut` provides `std::mem::DropGuard` transactional
+  `bin_vheap_old`). `HeapMut` exposes `old` as a read-only slice (`&[RawWord]`)
+  so cursor-mutating bit-syntax `MatchLoc::Old` contexts promote onto `young` on
+  step, and `validate_no_match_ctx_in_old_slice` enforces zero `HDR_MATCH_CTX`
+  headers in compacted snapshot `SPACE_OLD` slices. `HeapMut` provides `std::mem::DropGuard` transactional
   young allocation with mid-turn `OverflowScratch` spill (`TAG_OVERFLOW`) and
   `TurnRead<'a, 'turn>` branded read views. Single-pass zero-alloc root-visitor
   collection (`collect_minor_visit`, `collect_full_visit`,
@@ -119,7 +136,12 @@ Format (`etf_wire`) wire encoding and decoding.
   to 16 entries, Fibonacci-hashed open-addressed index above 16 entries, zero
   SipHash and zero per-entry vectors), marked, promoted, and swept during GC.
   `clock` provides the monotonic and system time primitives together with
-  thread-local `enter_virtual_clock_ns` scopes for deterministic simulation.
+  `ClockEntropyRealm` and `enter_virtual_clock_ns` scopes for deterministic
+  simulation. `BootColdDescriptor` and the `BootColdSerializer` registry capture
+  and rehydrate stateless or initializable boot handles (`MagicCounters`,
+  `MagicAtomics`, `CompiledRegex`, `CompiledPattern`, `PrimBuffer`, and `Tty`)
+  at their exact `(slot_idx, generation)` coordinates while failing closed on
+  live OS descriptors, native callables, or arbitrary NIF resources.
 - **ETS engines and match specifications (`ets`, `ets_full`, `match_spec`).**
   `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full` implements all four
   BEAM table modes (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`) in

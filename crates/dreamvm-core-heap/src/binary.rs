@@ -282,7 +282,7 @@ pub fn sub_binary_slice_raw(
         let (young_init, young_free) = heap.young.split_at_mut(top);
         let src_slice: &[RawWord] = match ((w >> 3) as usize) & 0b11 {
             SPACE_YOUNG => young_init,
-            SPACE_OLD => &*heap.old,
+            SPACE_OLD => heap.old,
             SPACE_LITERAL => heap.lit,
             _ => return sub_binary_slice_slow(heap, bin, byte_offset, byte_len),
         };

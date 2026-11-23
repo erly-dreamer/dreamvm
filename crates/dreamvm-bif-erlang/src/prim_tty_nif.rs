@@ -69,11 +69,7 @@ pub(crate) fn try_capture_tty_resource(
 
 pub(crate) fn rehydrate_tty_resource(
     spec_bytes: &[u8],
-) -> Option<(
-    Arc<dyn core::any::Any + Send + Sync>,
-    usize,
-    &'static str,
-)> {
+) -> Option<(Arc<dyn core::any::Any + Send + Sync>, usize, &'static str)> {
     let out = match spec_bytes.first().copied()? {
         0 => StdStream::Out,
         1 => StdStream::Err,

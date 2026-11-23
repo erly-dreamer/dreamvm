@@ -52,6 +52,23 @@ dedicated BEAM interpreter stacks).
 - `Vm::park_daemon_until_halt_or_stop` drives long-lived daemon and distributed
   node execution across the configured scheduler worker threads until an explicit
   halt or stop signal arrives.
+- `Vm::capture_snapshot_before_listen`, `Vm::from_snapshot`, and
+  `Vm::from_snapshot_with_config` (`PrevalidatedBootImage`,
+  `SnapshotCaptureError`, `SnapshotDecodeError`) capture quiescent VM state at
+  the `before_listen` barrier into a SHA-256-verified binary or `64 B`-aligned
+  Rust `.rodata` source module (`emit_rust_rodata_module` / `from_static_spec`)
+  and instantiate fresh VMs sharing immutable `FrozenAtomBase`,
+  `BytecodeStream`, `LiteralPool`, and `OldSpace::StaticBorrowed` actor heaps
+  while advancing `alloc_ref_id()` and reseeding OS CSPRNG entropy.
+- `Vm::new_sandboxed_isolate`, `Vm::isolate_from_snapshot`, `Vm::call_with_fuel`,
+  `Vm::resume_with_fuel`, `Vm::run_with_fuel`, and `Vm::capture_crashdump`
+  (`IsolateConfig`, `IsolateMemoryQuota`, `IsolateFuelBudget`,
+  `VirtualIoRealm`, `SignedCodeVerifier`, `IsolateBridge`,
+  `IsolateSchedulerPool`, and `AuditSink` / `CborVecAuditSink`) run untrusted or
+  multi-tenant BEAM workloads with split atom deltas, private inline caches,
+  per-isolate memory and reduction quotas, default-deny I/O capabilities,
+  value-only cross-isolate bridges, and `process_flag(sensitive, true)`-redacted
+  forensic crashdumps.
 - `OS_MON_NATIVE_CHILD_TYPES` and `os_mon_native_child` provide the native
   `cpu_sup`, `memsup`, and `disksup` workers that `os_mon:init/1` names in its
   child specifications. `dreamvm:spawn_native/2,3` itself belongs to

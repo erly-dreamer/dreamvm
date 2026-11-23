@@ -518,7 +518,9 @@ impl LiteralPool {
 
     /// Exports the published literal arena and live block metadata `(base, len, cold_ids)`
     /// for build-time snapshot capture (`SNAP-1`).
-    pub fn export_boot_snapshot(&self) -> (LiteralSnapshot, Vec<(usize, usize, Vec<ColdHandleId>)>) {
+    pub fn export_boot_snapshot(
+        &self,
+    ) -> (LiteralSnapshot, Vec<(usize, usize, Vec<ColdHandleId>)>) {
         let snap = self.publish();
         let state = self.shared.lock();
         let blocks = state

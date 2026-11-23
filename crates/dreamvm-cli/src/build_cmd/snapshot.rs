@@ -1,4 +1,4 @@
-//! Build-time `.rodata` boot snapshot generation for `dreamvm build --snapshot` (`SNAP-1`).
+//! Build-time `.rodata` boot snapshot generation for `dreamvm build --snapshot`.
 
 #![forbid(unsafe_code)]
 

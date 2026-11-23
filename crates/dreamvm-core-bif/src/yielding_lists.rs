@@ -202,7 +202,7 @@ impl CoreYieldingBif for BinaryToList {
                 let r = dreamvm_core_heap::region::TurnRead::new(
                     [
                         &ctx.heap.young[..ctx.heap.young_top],
-                        &*ctx.heap.old,
+                        ctx.heap.old,
                         ctx.heap.lit,
                         &[],
                     ],

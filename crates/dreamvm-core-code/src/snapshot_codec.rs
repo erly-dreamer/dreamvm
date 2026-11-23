@@ -833,8 +833,10 @@ pub fn decode_module_meta(
     }
 
     let jt_len = r.len()?;
-    let mut jump_tables =
-        Vec::with_capacity_in(jt_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut jump_tables = Vec::with_capacity_in(
+        jt_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..jt_len {
         let tag = r.u8()?;
         let jt = match tag {
@@ -1009,8 +1011,10 @@ pub fn decode_module_meta(
     }
 
     let tb_len = r.len()?;
-    let mut tuple_builds =
-        Vec::with_capacity_in(tb_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut tuple_builds = Vec::with_capacity_in(
+        tb_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..tb_len {
         let n = r.len()?;
         let mut elems = Vec::with_capacity(n);
@@ -1023,8 +1027,10 @@ pub fn decode_module_meta(
     }
 
     let ur_len = r.len()?;
-    let mut update_records =
-        Vec::with_capacity_in(ur_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut update_records = Vec::with_capacity_in(
+        ur_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..ur_len {
         let size = r.u32()?;
         let src = Op16(r.u16()?);
@@ -1055,8 +1061,10 @@ pub fn decode_module_meta(
     }
 
     let mf_len = r.len()?;
-    let mut make_funs =
-        Vec::with_capacity_in(mf_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut make_funs = Vec::with_capacity_in(
+        mf_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..mf_len {
         let lambda_idx = r.u32()?;
         let n = r.len()?;
@@ -1071,8 +1079,10 @@ pub fn decode_module_meta(
     }
 
     let mo_len = r.len()?;
-    let mut map_ops =
-        Vec::with_capacity_in(mo_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut map_ops = Vec::with_capacity_in(
+        mo_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..mo_len {
         let fail_pc = r.u32()?;
         let src = Op16(r.u16()?);
@@ -1123,8 +1133,10 @@ pub fn decode_module_meta(
     }
 
     let bsg_len = r.len()?;
-    let mut bsg_vec =
-        Vec::with_capacity_in(bsg_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut bsg_vec = Vec::with_capacity_in(
+        bsg_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..bsg_len {
         let fail_pc = r.u32()?;
         let op = match r.u8()? {
@@ -1179,15 +1191,19 @@ pub fn decode_module_meta(
     }
 
     let bsc_len = r.len()?;
-    let mut bsc_vec =
-        Vec::with_capacity_in(bsc_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut bsc_vec = Vec::with_capacity_in(
+        bsc_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..bsc_len {
         let fail_pc = r.u32()?;
         let dst = Reg16(r.u16()?);
         let alloc_words = r.u32()?;
         let ns = r.len()?;
-        let mut segs =
-            Vec::with_capacity_in(ns, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+        let mut segs = Vec::with_capacity_in(
+            ns,
+            dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+        );
         for _ in 0..ns {
             let op = match r.u8()? {
                 0 => BsCreateSegOp::Integer {
@@ -1247,8 +1263,10 @@ pub fn decode_module_meta(
     }
 
     let rd_len = r.len()?;
-    let mut rd_vec =
-        Vec::with_capacity_in(rd_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut rd_vec = Vec::with_capacity_in(
+        rd_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..rd_len {
         let rname = r.u32()?;
         let is_exp = r.bool()?;
@@ -1267,8 +1285,10 @@ pub fn decode_module_meta(
     }
 
     let nro_len = r.len()?;
-    let mut nro_vec =
-        Vec::with_capacity_in(nro_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut nro_vec = Vec::with_capacity_in(
+        nro_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..nro_len {
         let op = match r.u8()? {
             0 => {
@@ -1403,8 +1423,10 @@ pub fn decode_module_meta(
     }
 
     let lf_len = r.len()?;
-    let mut line_files =
-        Vec::with_capacity_in(lf_len, dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new());
+    let mut line_files = Vec::with_capacity_in(
+        lf_len,
+        dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
+    );
     for _ in 0..lf_len {
         line_files.push(alloc_code_slice(r.bytes()?));
     }

@@ -139,8 +139,18 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `BDebugLineRestore`, as OTP's loader instruments `i_debug_line`; armed
   `(module, line)` breakpoints sit beside the function breakpoints and are
   forgotten with them when the module is reloaded or deleted.
-- **Category attribution.** Module instruction slices and metadata tables are
-  allocated via `OriginAlloc<Code>`.
+- **Category attribution, snapshot codecs, and isolate cloning (`snapshot_codec`).**
+  Module instruction streams use `CodeSlice<T>` (`Static(&'static [T])`,
+  `Shared(Arc<[T]>)`, or `Owned(Box<[T], OriginAlloc<Code>>)`) so `.rodata` boot
+  snapshots borrow instruction words directly without heap copies, while
+  `CodeServer::export_boot_snapshot` and `CodeServer::from_boot_snapshot`
+  serialize and rehydrate pre-lowered module metadata, `persistent_term`,
+  `app_env`, and fun-identity tables. `CodeModule::clone_with_fresh_ics` clones
+  a module sharing its immutable `BytecodeStream` and side-descriptors while
+  allocating private `ExportIC`, `MapKeyIC`, `BifIC`, and `FuncJitSlot` tables
+  per sandboxed isolate, and `CodeServer::set_code_load_policy` /
+  `set_deny_dynamic_nifs` enforce frozen-boot or signature-verified dynamic
+  module loading without boot-module shadowing.
 
 ## Out of scope
 

@@ -174,6 +174,12 @@ execution and in-VM linked-in drivers over
     `{eol | noeol, Line}` framed chunks from incremental OS reads.
 - **`errno_name` (`errno`)**:
   - Maps POSIX `errno` integers to OTP `erl_errno_id` lowercase atom names.
+- **Sandboxed port policies (`CorePortPolicy`, `VirtualPortFactory`)**:
+  - `CorePortHost::set_port_policy` restricts `open_port/2` inside sandboxed
+    isolates (`CorePortPolicy::Sandboxed`), denying `{spawn, _}`,
+    `{spawn_executable, _}`, `{fd, _, _}`, and host network/file drivers with
+    `CorePortErr::CapabilityDenied` while routing explicit allowlisted virtual
+    duplex port names through registered `VirtualPortFactory` handlers.
 
 ## Safety and Layering
 

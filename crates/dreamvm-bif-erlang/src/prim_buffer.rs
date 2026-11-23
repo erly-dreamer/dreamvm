@@ -130,9 +130,7 @@ impl PrimBuffer {
     }
 }
 
-pub(crate) fn try_capture_prim_buffer(
-    any: &(dyn core::any::Any + Send + Sync),
-) -> Option<Vec<u8>> {
+pub(crate) fn try_capture_prim_buffer(any: &(dyn core::any::Any + Send + Sync)) -> Option<Vec<u8>> {
     let pb = any.downcast_ref::<PrimBuffer>()?;
     let q = pb.queue();
     let mut out = Vec::with_capacity(q.size());
@@ -145,11 +143,7 @@ pub(crate) fn try_capture_prim_buffer(
 
 pub(crate) fn rehydrate_prim_buffer(
     bytes: &[u8],
-) -> (
-    Arc<dyn core::any::Any + Send + Sync>,
-    usize,
-    &'static str,
-) {
+) -> (Arc<dyn core::any::Any + Send + Sync>, usize, &'static str) {
     let mut q = Queue::default();
     if !bytes.is_empty() {
         let backing = Arc::new(alloc_tracked_bin_box(bytes));

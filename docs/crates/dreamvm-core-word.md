@@ -47,7 +47,12 @@ decoder.
   for extracting `.beam` `AtU8`/`Atom` chunks offline. `AtomTable::with_frozen_base`
   and `AtomTable::with_frozen_base_and_limit` share an `Arc<FrozenAtomBase>` in O(1)
   with zero startup `HashMap` insertions and intern dynamic runtime atoms strictly
-  above `N_frozen` in admission order. `AtomLimit` enforces the configured `+t`
+  above `N_frozen` in admission order. `AtomTable::seal_to_frozen_base` exports
+  an existing table's ordered atoms into an `Arc<FrozenAtomBase>` for snapshot
+  sealing, and `AtomTable::with_split_isolate` pairs a shared `FrozenAtomBase`
+  with a bounded per-isolate mutable delta governed by `IsolateAtomDeltaPolicy`
+  (`RaiseSystemLimit` or `TerminateIsolate`, plus optional per-isolate dynamic
+  interning byte accounting). `AtomLimit` enforces the configured `+t`
   atom limit with exact capacity (`AtomLimit::capacity() == requested`).
   `try_intern` interns atoms named by BEAM code or external input and fails with
   `AtomTableFull` at capacity; `intern` creates VM-defined names without the
@@ -57,7 +62,10 @@ decoder.
   host and NIF references all draw from it, so ids are unique within the OS
   process. Each thread takes 4096-id blocks from one process-wide counter so
   schedulers mint without contention. Ids stay below `2^54`; alias and
-  ETS-table flag bits sit above that range. `local_ref_numbers` and
+  ETS-table flag bits sit above that range. `current_ref_id_watermark` records
+  the process-wide monotonic counter at snapshot capture and
+  `advance_ref_id_past` advances it on snapshot restore so freshly minted
+  references never collide with restored `HDR_LOCAL_REF` terms. `local_ref_numbers` and
   `local_ref_from_numbers` map between a local reference's header payload and
   body word and the three wire reference numbers used by ETF, `ref_to_list/1`,
   term order, and the erly bridge. The first number stays below `2^18`

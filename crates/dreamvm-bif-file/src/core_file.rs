@@ -313,6 +313,10 @@ impl BoundedMemFs {
     }
 
     /// Seeds or overwrites `path` with `bytes`, enforcing `max_bytes` (`PosixError::Enospc`).
+    ///
+    /// # Errors
+    /// Returns [`PosixError`] if path normalization fails, `raw` names a directory, its parent
+    /// directory does not exist, or writing `bytes` exceeds `max_bytes`.
     pub fn write_all(&self, raw: &Path, bytes: &[u8]) -> Result<(), PosixError> {
         let p = self.normalize(raw)?;
         let mut guard = self
@@ -339,6 +343,10 @@ impl BoundedMemFs {
     }
 
     /// Reads the entire contents of `path`.
+    ///
+    /// # Errors
+    /// Returns [`PosixError`] if path normalization fails, `raw` names a directory, or no file
+    /// exists at `raw`.
     pub fn read_all(&self, raw: &Path) -> Result<Vec<u8>, PosixError> {
         let p = self.normalize(raw)?;
         let guard = self
@@ -426,6 +434,10 @@ impl BoundedMemFs {
     }
 
     /// Creates a directory at `raw`.
+    ///
+    /// # Errors
+    /// Returns [`PosixError`] if path normalization fails, `raw` already exists, or its parent
+    /// directory is missing.
     pub fn make_dir(&self, raw: &Path) -> Result<(), PosixError> {
         let p = self.normalize(raw)?;
         let mut guard = self
@@ -445,6 +457,10 @@ impl BoundedMemFs {
     }
 
     /// Deletes an empty directory at `raw`.
+    ///
+    /// # Errors
+    /// Returns [`PosixError`] if path normalization fails, `raw` is `"/"`, not a directory,
+    /// missing, or non-empty.
     pub fn del_dir(&self, raw: &Path) -> Result<(), PosixError> {
         let p = self.normalize(raw)?;
         if p == Path::new("/") {
@@ -460,10 +476,7 @@ impl BoundedMemFs {
         if !guard.dirs.contains(&p) {
             return Err(PosixError::Enoent);
         }
-        let non_empty = guard
-            .files
-            .keys()
-            .any(|k| k.parent() == Some(p.as_path()))
+        let non_empty = guard.files.keys().any(|k| k.parent() == Some(p.as_path()))
             || guard
                 .dirs
                 .iter()
@@ -476,6 +489,10 @@ impl BoundedMemFs {
     }
 
     /// Deletes a file at `raw`.
+    ///
+    /// # Errors
+    /// Returns [`PosixError`] if path normalization fails, `raw` names a directory, or no file
+    /// exists at `raw`.
     pub fn delete(&self, raw: &Path) -> Result<(), PosixError> {
         let p = self.normalize(raw)?;
         let mut guard = self
@@ -497,6 +514,10 @@ impl BoundedMemFs {
     }
 
     /// Renames `src` to `dst`.
+    ///
+    /// # Errors
+    /// Returns [`PosixError`] if path normalization fails, `src` is missing, or `dst`'s parent
+    /// directory does not exist.
     pub fn rename(&self, src_raw: &Path, dst_raw: &Path) -> Result<(), PosixError> {
         let src = self.normalize(src_raw)?;
         let dst = self.normalize(dst_raw)?;
@@ -2240,7 +2261,9 @@ fn do_read_handle(
         let r = match backing {
             CoreFileBacking::Host(file) => file.read(dst),
             CoreFileBacking::Immutable(cursor) => cursor.read(dst),
-            CoreFileBacking::MemFs { fs, path, cursor, .. } => {
+            CoreFileBacking::MemFs {
+                fs, path, cursor, ..
+            } => {
                 let bytes = fs.read_arc(path)?;
                 let start = usize::try_from(*cursor).unwrap_or(bytes.len());
                 let avail = bytes.get(start..).unwrap_or(&[]);
@@ -2668,7 +2691,9 @@ pub fn cbif_prim_file_read_line_1<'ctx, 'call, 'vm>(
         let r = match backing {
             CoreFileBacking::Host(file) => file.read(&mut byte),
             CoreFileBacking::Immutable(cursor) => cursor.read(&mut byte),
-            CoreFileBacking::MemFs { fs, path, cursor, .. } => match fs.read_arc(path) {
+            CoreFileBacking::MemFs {
+                fs, path, cursor, ..
+            } => match fs.read_arc(path) {
                 Ok(bytes) => {
                     let pos = usize::try_from(*cursor).unwrap_or(bytes.len());
                     if let Some(&b) = bytes.get(pos) {
@@ -2914,7 +2939,9 @@ fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
     let r = match backing {
         CoreFileBacking::Host(file) => file.seek(mark),
         CoreFileBacking::Immutable(cursor) => cursor.seek(mark),
-        CoreFileBacking::MemFs { fs, path, cursor, .. } => {
+        CoreFileBacking::MemFs {
+            fs, path, cursor, ..
+        } => {
             let len = fs.read_arc(path)?.len() as i64;
             let base = match mark {
                 SeekFrom::Start(pos) => {
@@ -3107,7 +3134,10 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
     let Some(backing) = guard.as_mut() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    if let CoreFileBacking::MemFs { fs, path, cursor, .. } = backing {
+    if let CoreFileBacking::MemFs {
+        fs, path, cursor, ..
+    } = backing
+    {
         if !res.write_access {
             return alloc_error_atom(env.ctx, env.atoms, "eacces");
         }

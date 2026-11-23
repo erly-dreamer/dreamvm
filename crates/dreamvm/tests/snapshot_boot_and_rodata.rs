@@ -293,7 +293,8 @@ fn promote_to_static_rodata_image(image: &PrevalidatedBootImage) -> &'static Pre
 
     // Parse the binary payload sections to feed `StaticBootImageSpec` with `'static` slices.
     let payload = &bytes[48..];
-    let spec = leak_static_spec_from_payload(payload, decoded.module_count(), decoded.actor_count());
+    let spec =
+        leak_static_spec_from_payload(payload, decoded.module_count(), decoded.actor_count());
     let static_img =
         PrevalidatedBootImage::from_static_rodata(spec).expect("from_static_rodata must succeed");
     assert!(static_img.is_static_rodata());
@@ -541,11 +542,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
             //    atomics, compiled regex, compiled binary pattern, and resident snap_server!
             for (vm_ref, n) in [(&mut vm1, 7_i64), (&mut vm2, 9_i64), (&mut vm_jit, 21_i64)] {
                 let out = vm_ref
-                    .run_scheduled_etf(
-                        "snap_resident_probe",
-                        "verify_after_restore",
-                        &[etf_int(n)],
-                    )
+                    .run_scheduled_etf("snap_resident_probe", "verify_after_restore", &[etf_int(n)])
                     .expect("verify_after_restore");
                 assert_eq!(
                     out,
@@ -556,11 +553,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                         etf_int(41),
                         etf_int(-777),
                         Term::Binary(b"PAYLOAD".to_vec()),
-                        Term::Tuple(vec![
-                            etf_int(1),
-                            etf_int(n * 2),
-                            etf_int(10),
-                        ]),
+                        Term::Tuple(vec![etf_int(1), etf_int(n * 2), etf_int(10),]),
                     ]))
                 );
             }
@@ -587,10 +580,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 .expect("mutate vm1");
             assert_eq!(
                 m_out,
-                CoreExecOutcome::Value(Term::Tuple(vec![
-                    etf_int(541),
-                    etf_int(9999),
-                ]))
+                CoreExecOutcome::Value(Term::Tuple(vec![etf_int(541), etf_int(9999),]))
             );
             let r_out = vm2
                 .run_scheduled_etf("snap_resident_probe", "read_isolated_state", &[])

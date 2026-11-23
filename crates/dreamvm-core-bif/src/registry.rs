@@ -99,7 +99,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     #[inline(always)]
     pub fn turn_read<'a>(&'a self) -> TurnRead<'a, 'call> {
         let young_ro = &self.ctx.heap.young[..self.ctx.heap.young_top];
-        let old_ro = &*self.ctx.heap.old;
+        let old_ro = self.ctx.heap.old;
         let lit_ro = self.ctx.heap.lit;
         TurnRead::new([young_ro, old_ro, lit_ro, &[]], self.ctx.heap.bins)
     }

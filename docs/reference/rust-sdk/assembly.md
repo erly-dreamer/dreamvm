@@ -282,6 +282,35 @@ For `minimal`, every application named in an embedded `.app` dependency list
 must also be present as a bundled application. The profile controls runtime
 contents, not Cargo features for your native crates.
 
+### Pre-warmed boot snapshots
+
+Add `snapshot = true` under `[runtime]` (or pass `--snapshot` to `dreamvm build`)
+when the assembled executable should pre-warm its bundled modules, frozen atoms,
+literal pool, ETS tables, and quiescent actor heaps into read-only `.rodata` at
+build time:
+
+```toml
+[runtime]
+profile = "otp"
+snapshot = true
+```
+
+```console
+dreamvm build --snapshot --output build/bin/my_app
+```
+
+During assembly, DREAM boots the bundled runtime up to the quiescent
+pre-network boundary, compacts live actor heaps into read-only old-generation
+slices, seals boot atoms, and compiles the resulting `PrevalidatedBootImage`
+into the generated Rust crate. Bounded `run` invocations without extra code-path
+overrides restore directly from `.rodata` without re-parsing `.beam` archives,
+advancing local reference IDs and reseeding fresh OS randomness on every start;
+`daemon`, `erl`, and interactive tool commands continue to use the embedded
+runtime bundle normally. Snapshot capture refuses open OS sockets, files, ports,
+and unserializable native resources at build time with a descriptive error.
+Rust-owned `build.rs` pipelines can generate the same `.rodata` module via
+`dreamvm_build::capture_bundle_snapshot_rodata_source`.
+
 Compiled-in OTP and Elixir archives are validated before the VM starts. The
 same check applies when an embedding application supplies runtime bytes:
 malformed archives, unsafe or duplicate paths, non-file entries, and archives

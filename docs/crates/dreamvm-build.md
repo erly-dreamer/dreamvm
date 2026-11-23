@@ -55,12 +55,18 @@ executable generation around this packer.
 - `inspect_core_archive`, `validate_core_archive`, and
   `validate_unique_core_manifests` verify archive integrity and cross-application
   module uniqueness.
+- `capture_bundle_snapshot` and `capture_bundle_snapshot_rodata_source`
+  (`src/snapshot.rs`, `SnapshotBuildError`) boot an assembled `RuntimeBundle`
+  on `dreamvm::Vm` up to the `before_listen` barrier, capture a
+  `PrevalidatedBootImage`, and emit a `64 B`-aligned Rust `.rodata` snapshot
+  source module ready for compilation into an assembled application binary.
 
 ## Dependencies
 
-- [`dreamvm-core-code`](dreamvm-core-code.md) (Layer 6) and
-  [`dreamvm-core-word`](dreamvm-core-word.md) (Layer 4) for `.beam` structural
-  and lowering validation plus application archive limits.
+- [`dreamvm`](dreamvm.md) (Layer 7), [`dreamvm-core-code`](dreamvm-core-code.md)
+  (Layer 6), and [`dreamvm-core-word`](dreamvm-core-word.md) (Layer 4) for
+  snapshot capture, `.beam` structural and lowering validation, and application
+  archive limits.
 - `erly-app-resource`, `sha2`, `thiserror`, and `zip`.
 
 ## Verification

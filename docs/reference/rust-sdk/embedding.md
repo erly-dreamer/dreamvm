@@ -748,6 +748,67 @@ a hard wall-clock bound against untrusted or potentially wedged code.
 Dropping `Vm` stops it without waiting for the drain. The final binary must use `panic = "unwind"`;
 `Vm::start` returns `BootError::PanicAbort` for an aborting panic strategy.
 
+## Pre-warmed snapshots and capability-gated isolates
+
+This section requires the default `beam` feature.
+
+When an application instantiates many short-lived or multi-tenant BEAM instances,
+`dreamvm_native::sandbox` provides `PrevalidatedBootImage` and `SnapshotVm`:
+
+- **Snapshot capture and sub-millisecond restore:** `capture_snapshot_before_listen`
+  compacts quiescent actor heaps into read-only old-generation slices, seals boot
+  atoms, and freezes module bytecode and literals into a reusable
+  `PrevalidatedBootImage`. `SnapshotVm::from_snapshot` and
+  `SnapshotVm::isolate_from_snapshot` share those immutable buffers zero-copy
+  while advancing local reference IDs and reseeding fresh OS randomness.
+- **Capability-gated isolates:** `IsolateConfig` bounds per-isolate heap, binary,
+  ETS, process, atom-delta, and mailbox usage (`IsolateMemoryQuota`, raising
+  `system_limit` or terminating only the isolate without aborting the host
+  process), preempts execution at reduction boundaries (`call_with_fuel`,
+  `resume_with_fuel`, and `IsolateSchedulerPool`), and enforces a default-deny
+  `VirtualIoRealm` across filesystem (`VfsProvider`), sockets
+  (`SocketProvider`), ports (`PortCapability`), clocks (`ClockEntropyProvider`),
+  and dynamic code loading (`CodeLoadPolicy`).
+- **Explicit cross-isolate bridges and redacted forensics:** `IsolateBridge`
+  copies value terms between `IsolateEndpoint` handles under a byte ceiling
+  while recording CBOR events to an `AuditSink`, and `capture_crashdump` omits
+  sibling isolates and redacts processes with `process_flag(sensitive, true)`.
+
+```rust
+use std::sync::Arc;
+use dreamvm_native::process::raw::EtfTerm;
+use dreamvm_native::sandbox::{
+    AuditSink, CborVecAuditSink, ExhaustionPolicy, IsolateBridge, IsolateConfig, IsolateId,
+    IsolateMemoryQuota, IsolateOutcome, SnapshotVm, VirtualIoRealm,
+};
+
+let mut base = SnapshotVm::new();
+let image = base.capture_snapshot_before_listen()?;
+
+let audit: Arc<dyn AuditSink> = CborVecAuditSink::new();
+let cfg = IsolateConfig::new(IsolateId(1))
+    .with_memory_quota(IsolateMemoryQuota {
+        max_total_bytes: 16 * 1024 * 1024,
+        on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+        ..IsolateMemoryQuota::default()
+    })
+    .with_io_realm(VirtualIoRealm::strict_pure())
+    .with_audit_sink(Arc::clone(&audit));
+
+let mut isolate = SnapshotVm::isolate_from_snapshot(&image, cfg)?;
+let outcome = isolate.call_with_fuel(
+    "erlang",
+    "abs",
+    &[EtfTerm::Integer(-42)],
+    10_000,
+)?;
+assert!(matches!(outcome, IsolateOutcome::Completed(_)));
+
+let (ep_a, _ep_b) = IsolateBridge::pair(IsolateId(1), IsolateId(2), 4096, Some(audit));
+ep_a.send(&EtfTerm::SmallInteger(7))?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Current limits
 
 - A plain `Vm` is not distributed; run it as a `NamedVm` to join other nodes.
@@ -757,8 +818,10 @@ Dropping `Vm` stops it without waiting for the drain. The final binary must use 
   `start_application` names one.
 - Embedded application startup runs ordered `ensure_all_started` requests, not
   arbitrary release boot scripts.
-- Multiple VMs in one process are not security sandboxes or independent crash
-  domains.
+- Plain `Vm` instances in one process are not security sandboxes or independent
+  crash domains; use `dreamvm_native::sandbox` for in-process memory, fuel, and
+  I/O capability isolation of pure BEAM workloads, and combine it with OS
+  process or container boundaries when isolating native code or kernel faults.
 - Graceful shutdown does not promise termination callbacks for arbitrary
   detached work.
 - Embedded idle memory, executable-size, and CPU costs do not yet have

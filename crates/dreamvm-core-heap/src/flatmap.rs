@@ -204,7 +204,7 @@ pub fn update_map_exact_raw(
         let (young_init, young_free) = heap.young.split_at_mut(top);
         let src_slice: &[RawWord] = match ((w >> 3) as usize) & 0b11 {
             SPACE_YOUNG => young_init,
-            SPACE_OLD => &*heap.old,
+            SPACE_OLD => heap.old,
             SPACE_LITERAL => heap.lit,
             _ => return update_map_exact_slow(heap, map, key_atom_idx, new_val, ic_slot),
         };
@@ -216,7 +216,7 @@ pub fn update_map_exact_raw(
             let hdr = hdr_pair[0].0;
             let arity = RawWord::header_payload(hdr);
             let ks_slice: &[RawWord] = match ((hdr_pair[1].0 >> 3) as usize) & 0b11 {
-                SPACE_OLD => &*heap.old,
+                SPACE_OLD => heap.old,
                 SPACE_LITERAL => heap.lit,
                 _ => &[],
             };

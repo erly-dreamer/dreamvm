@@ -440,14 +440,8 @@ fn per_isolate_inline_caches_prevent_cross_tenant_pollution() {
                 etf_int(10),
             )]);
             let map_2 = Term::Map(vec![
-                (
-                    Term::Atom(erly_symbols::Atom::known("extra")),
-                    etf_int(0),
-                ),
-                (
-                    Term::Atom(erly_symbols::Atom::known("k_beta")),
-                    etf_int(20),
-                ),
+                (Term::Atom(erly_symbols::Atom::known("extra")), etf_int(0)),
+                (Term::Atom(erly_symbols::Atom::known("k_beta")), etf_int(20)),
             ]);
             let r1 = iso_1
                 .call_with_fuel(
@@ -1403,9 +1397,7 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
             assert_eq!(
                 received,
                 IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
-                    Term::Atom(
-                        erly_symbols::Atom::from_utf8(b"tenant_a_private_tag_xyz").unwrap()
-                    ),
+                    Term::Atom(erly_symbols::Atom::from_utf8(b"tenant_a_private_tag_xyz").unwrap()),
                     Term::Binary(b"bridge-payload".to_vec()),
                     Term::Atom(erly_symbols::Atom::known("undefined")),
                 ]))),

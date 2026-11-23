@@ -1248,10 +1248,7 @@ impl CoreVm {
                 {
                     let _ = self.run_scheduled_etf("os", "internal_init_cmd_shell", &[]);
                 }
-                if self
-                    .check_module_export("prim_socket", "init", 0)
-                    .is_ok()
-                {
+                if self.check_module_export("prim_socket", "init", 0).is_ok() {
                     let _ = self.run_scheduled_etf("prim_socket", "init", &[]);
                 }
                 self.kernel_io_ready = true;
@@ -1996,9 +1993,9 @@ impl CoreVm {
                     run_step()
                 }
             }
-            CoreClusterBackend::Multi(_) => Ok(dreamvm_core_exec::cluster::ClusterFuelStep::Quiescent {
-                consumed_reds: 0,
-            }),
+            CoreClusterBackend::Multi(_) => {
+                Ok(dreamvm_core_exec::cluster::ClusterFuelStep::Quiescent { consumed_reds: 0 })
+            }
         };
         self.drain_resource_finalizers();
         res

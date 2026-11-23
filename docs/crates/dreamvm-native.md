@@ -95,7 +95,19 @@ home:
   child-command policy, and (with `beam`) the runtime and application bundle
   types.
 - `embed::core`: the lower `CoreVm` owner, its config and builder, and (with
-  `beam`) `CoreSimVm`.
+  `beam`) `CoreSimVm`, `SnapshotVm`, `PrevalidatedBootImage`,
+  `SnapshotCaptureError`, and `SnapshotDecodeError`.
+- `sandbox` (with `beam`): capability-gated multi-tenant isolates and `.rodata`
+  snapshot instantiation over `SnapshotVm`: `IsolateConfig`, `IsolateId`,
+  `VmProfile`, `IsolateMemoryQuota`, `IsolateMemorySnapshot`,
+  `ExhaustionPolicy`, `IsolateFuelBudget`, `IsolateOutcome`,
+  `IsolateExitReason`, `IsolateSchedulerPool`, `VirtualIoRealm`, `VfsProvider`,
+  `BoundedMemFs`, `SocketProvider`, `IpCidr`, `PortCapability`,
+  `VirtualPortRegistry`, `VirtualPipeRegistry`, `VirtualDuplexPipe`,
+  `CapabilityChannel`, `ClockEntropyProvider`, `CodeLoadPolicy`,
+  `SignedCodeVerifier`, `sign_beam_ed25519`, `attach_signed_beam_envelope`,
+  `IsolateBridge`, `IsolateEndpoint`, `IsolateBridgeError`, `AuditSink`,
+  `AuditEvent`, `AuditRecord`, and `CborVecAuditSink`.
 - `distribution` (with `beam`): named-node embedding from `dreamvm-node`:
   `NamedVm`, `NamedNodeConfig`, `NamedNodeError`, `VmNodeExt`, `VmCluster`,
   `VmClusterConfig`, `VmClusterError`, `EpmdStrategy`, `EpmdOwnership`,

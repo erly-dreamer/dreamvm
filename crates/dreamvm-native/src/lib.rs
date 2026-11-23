@@ -451,12 +451,11 @@ pub mod embed {
         //! out a [`CoreNode`](crate::process::CoreNode) instead of the typed
         //! [`Node`](crate::process::Node). Prefer [`Vm`](super::Vm) unless a test
         //! or runtime integration needs that lower layer directly.
+        pub use dreamvm_host_runtime::{CoreBootError, CoreVm, CoreVmBuilder, CoreVmConfig};
         #[cfg(feature = "beam")]
         pub use dreamvm_host_runtime::{
-            CoreSimVm, PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError,
-            SnapshotVm,
+            CoreSimVm, PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError, SnapshotVm,
         };
-        pub use dreamvm_host_runtime::{CoreBootError, CoreVm, CoreVmBuilder, CoreVmConfig};
     }
 }
 

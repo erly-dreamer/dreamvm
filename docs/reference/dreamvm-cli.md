@@ -491,8 +491,9 @@ not added as commands to the result. rebar3 and Gleam use the distribution
 executable's standard Erlang tools for compiler subprocesses. Project tasks
 which call Git, a native compiler, or another program still need that program
 on the build host. Use `--target TRIPLE` for a configured Rust target,
-`--output FILE` to choose the destination, or `--eject DIR` to keep the
-generated Rust binary crate for customization.
+`--output FILE` to choose the destination, `--snapshot` to embed a pre-warmed
+read-only boot heap snapshot for sub-millisecond `run` cold start, or `--eject DIR`
+to keep the generated Rust binary crate for customization.
 
 See [Assembling an application](../reference/rust-sdk/assembly.md) for the manifest
 format, runtime profiles, native Rust crates, BEAM applications, and deployment

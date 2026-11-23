@@ -7117,7 +7117,8 @@ pub fn write_mctx_bit_offset(heap: &mut RegionOwner, mctx: RawWord, new_bit_off:
             true
         }
         dreamvm_core_word::SPACE_OLD => {
-            heap.old.write_word(heap.old_top, idx + 2, RawWord(new_bit_off))
+            heap.old
+                .write_word(heap.old_top, idx + 2, RawWord(new_bit_off))
         }
         _ => false,
     }
@@ -9210,7 +9211,7 @@ impl dreamvm_core_bif::compat_v1_shim::CoreYieldingBif for YieldingTermToBinary 
             let read = dreamvm_core_heap::region::TurnRead::new(
                 [
                     &ctx.heap.young[..ctx.heap.young_top],
-                    &*ctx.heap.old,
+                    ctx.heap.old,
                     ctx.heap.lit,
                     &[],
                 ],

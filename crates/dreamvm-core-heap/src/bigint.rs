@@ -752,7 +752,7 @@ fn mul_bigint_by_u64_in_place(
         let (young_init, young_free) = heap.young.split_at_mut(top);
         let src_space: &[RawWord] = match a_raw.ptr_space() {
             dreamvm_core_word::SPACE_YOUNG => young_init,
-            dreamvm_core_word::SPACE_OLD => &*heap.old,
+            dreamvm_core_word::SPACE_OLD => heap.old,
             dreamvm_core_word::SPACE_LITERAL => heap.lit,
             _ => &[],
         };
@@ -839,7 +839,7 @@ fn try_mul_schoolbook_in_young(
     let space_of = |w: RawWord| -> &[RawWord] {
         match w.ptr_space() {
             dreamvm_core_word::SPACE_YOUNG => young_init,
-            dreamvm_core_word::SPACE_OLD => &*heap.old,
+            dreamvm_core_word::SPACE_OLD => heap.old,
             dreamvm_core_word::SPACE_LITERAL => heap.lit,
             _ => &[],
         }

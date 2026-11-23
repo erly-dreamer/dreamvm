@@ -1207,7 +1207,7 @@ impl<'a> HeapMut<'a> {
     pub fn space_slice(&self, word: u64) -> Option<&[RawWord]> {
         match ((word >> 3) as usize) & 0b11 {
             SPACE_YOUNG => self.young.get(..self.young_top),
-            SPACE_OLD => Some(&*self.old),
+            SPACE_OLD => Some(self.old),
             SPACE_LITERAL => Some(self.lit),
             _ => None,
         }

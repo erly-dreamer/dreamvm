@@ -315,7 +315,12 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   and the pool backend. `CoreNodeInner::shutdown` runs once: drain up to the
   timeout, join the pool, close BEAM subsystem resources, stop timers and the
   owner registry, join thread homes, drain finalizers, and release OS signals.
-- `CoreSimVm` wraps `SimCluster` for deterministic tests.
+- `CoreSimVm` wraps `SimCluster` for deterministic tests, and `SnapshotVm`
+  re-exports `dreamvm::CoreVm` together with `PrevalidatedBootImage` and the
+  sandboxed isolate types (`IsolateConfig`, `IsolateMemoryQuota`,
+  `VirtualIoRealm`, `IsolateBridge`, `IsolateSchedulerPool`, and `AuditSink`) so
+  `dreamvm-native` exposes `.rodata` snapshot boot and capability-gated isolates
+  under the `beam` feature without adding a direct `dreamvm` facade dependency.
 
 ### BEAM entry points (`src/native_children.rs`, `src/native_info.rs`, `src/blocking_pool_info.rs`, `src/code_info.rs`, `src/support_modules.rs`)
 
