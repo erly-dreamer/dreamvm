@@ -54,12 +54,12 @@ necessary-FFI discipline:
    registration and allocator forwarding cross the `cdylib` boundary exclusively
    through a versioned `#[repr(C)]` function-pointer table
    (`DreamDevHostVtable`), never through unstable Rust trait objects. Host
-   builds export `__dreamvm_dev_host_{alloc,dealloc,alloc_zeroed,realloc}`, and
-   `DevHostProxyAlloc` resolves those symbols lazily via `RTLD_DEFAULT` on the
-   very first allocation (including `.init_array` link-time constructors before
-   `__dreamvm_dev_register`) and locks in one backend for the lifetime of the
-   `cdylib` so heap blocks never split across allocators. Leaf `cdylib` calls
-   re-enter the host's thread-local VM and resource domains on every call.
+   builds export `__DREAMVM_DEV_HOST_ALLOC`, and `DevHostProxyAlloc` resolves
+   that symbol lazily via `RTLD_DEFAULT` on the very first allocation (including
+   `.init_array` link-time constructors before `__dreamvm_dev_register`) and
+   locks in one backend for the lifetime of the `cdylib` so heap blocks never
+   split across allocators. Leaf `cdylib` calls re-enter the host's thread-local
+   VM and resource domains on every call.
 5. **Compile-time `layout_hash: u64`, `dylib_gen: u32`, and verified cross-`cdylib`
    reborrowing.** `#[resource]`, `#[derive(Resource)]`,
    `#[rustler::resource_impl]`, and stateful `Service` declarations compute a

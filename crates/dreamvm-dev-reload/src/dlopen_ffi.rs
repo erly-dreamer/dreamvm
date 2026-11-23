@@ -17,17 +17,15 @@ use dreamvm_core_bif::CoreBifRegistration;
 fn last_dlerror() -> String {
     let p = unsafe { libc::dlerror() };
     if p.is_null() {
-        "unknown dlopen/dlsym error".to_owned()
-    } else {
-        unsafe { CStr::from_ptr(p as *const c_char) }
-            .to_string_lossy()
-            .into_owned()
+        return "unknown dlopen/dlsym error".to_owned();
     }
+    unsafe { CStr::from_ptr(p as *const c_char) }
+        .to_string_lossy()
+        .into_owned()
 }
-
 unsafe fn req_sym(
     h: *mut c_void,
-    csym: &'static CStr,
+    csym: &CStr,
     symbol: &'static str,
 ) -> Result<*mut c_void, PinnedDlopenError> {
     let p = unsafe { libc::dlsym(h, csym.as_ptr()) };
@@ -38,12 +36,13 @@ unsafe fn req_sym(
             detail: last_dlerror(),
         })
 }
-
 pub(crate) fn load_and_register_pinned_cdylib(
     cdylib_path: &Path,
     expected_stamp: &AbiStamp,
     vtable: &DreamDevHostVtable,
 ) -> Result<usize, PinnedDlopenError> {
+    #[cfg(not(feature = "leaf-cdylib"))]
+    let _ = core::hint::black_box(&__DREAMVM_DEV_HOST_ALLOC);
     let c_path = CString::new(cdylib_path.as_os_str().as_encoded_bytes())
         .map_err(|_| PinnedDlopenError::InvalidPath)?;
     let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
@@ -103,6 +102,7 @@ pub(crate) extern "C" fn host_realloc_cb(p: *mut u8, o: usize, a: usize, n: usiz
 }
 
 #[cfg(not(feature = "leaf-cdylib"))]
+#[used]
 #[unsafe(no_mangle)]
 pub static __DREAMVM_DEV_HOST_ALLOC: HostAllocFns = HostAllocFns {
     alloc: host_alloc_cb,
@@ -110,7 +110,6 @@ pub static __DREAMVM_DEV_HOST_ALLOC: HostAllocFns = HostAllocFns {
     alloc_zeroed: host_alloc_zeroed_cb,
     realloc: host_realloc_cb,
 };
-
 pub(crate) fn probe_rtld_default_host_alloc() -> Option<HostAllocFns> {
     unsafe {
         libc::dlsym(libc::RTLD_DEFAULT, c"__DREAMVM_DEV_HOST_ALLOC".as_ptr())
@@ -119,7 +118,6 @@ pub(crate) fn probe_rtld_default_host_alloc() -> Option<HostAllocFns> {
             .copied()
     }
 }
-
 unsafe impl GlobalAlloc for DevHostProxyAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         self.host_fns().map_or_else(

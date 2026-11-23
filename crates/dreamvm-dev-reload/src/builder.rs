@@ -511,8 +511,12 @@ pub extern "C" fn __dreamvm_dev_register(
         .arg("--manifest-path")
         .arg(wrapper_dir.join("Cargo.toml"))
         .arg("--message-format=json")
-        .env("CARGO_TARGET_DIR", cargo_target_dir)
-        .env("RUSTFLAGS", "--cfg dreamvm_dev_reload");
+        .env("CARGO_TARGET_DIR", cargo_target_dir);
+    configure_dev_reload_rustflags(
+        &mut cmd,
+        std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
+        std::env::var("RUSTFLAGS").ok().as_deref(),
+    );
     for (ident, hash) in &type_hashes {
         cmd.env(format!("DREAMVM_LAYOUT_{ident}"), format!("{hash:016x}"));
     }
@@ -632,6 +636,29 @@ pub extern "C" fn __dreamvm_dev_register(
     Err(diagnostics)
 }
 
+fn configure_dev_reload_rustflags(
+    cmd: &mut Command,
+    encoded_env: Option<&str>,
+    plain_env: Option<&str>,
+) {
+    let mut flags: Vec<&str> = match encoded_env {
+        Some(enc) => enc.split('\x1f').filter(|s| !s.is_empty()).collect(),
+        None => plain_env
+            .map(|plain| plain.split_whitespace().collect())
+            .unwrap_or_default(),
+    };
+    let already_set = flags.contains(&"--cfg=dreamvm_dev_reload")
+        || flags
+            .windows(2)
+            .any(|w| w == ["--cfg", "dreamvm_dev_reload"]);
+    if !already_set {
+        flags.push("--cfg");
+        flags.push("dreamvm_dev_reload");
+    }
+    cmd.env_remove("RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+}
+
 fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
     if let Ok(existing) = std::fs::read_to_string(path)
         && existing == content
@@ -639,4 +666,62 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::write(path, content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn collect_flag_envs(cmd: &Command) -> (Option<Option<String>>, Option<Option<String>>) {
+        let mut rustflags = None;
+        let mut encoded = None;
+        for (k, v) in cmd.get_envs() {
+            if k == OsStr::new("RUSTFLAGS") {
+                rustflags = Some(v.map(|s| s.to_string_lossy().into_owned()));
+            } else if k == OsStr::new("CARGO_ENCODED_RUSTFLAGS") {
+                encoded = Some(v.map(|s| s.to_string_lossy().into_owned()));
+            }
+        }
+        (rustflags, encoded)
+    }
+
+    #[test]
+    fn configure_dev_reload_rustflags_preserves_cargo_encoded_rustflags_and_removes_plain() {
+        let mut cmd = Command::new("cargo");
+        configure_dev_reload_rustflags(
+            &mut cmd,
+            Some("-D\x1fwarnings\x1f-C\x1ftarget-cpu=generic"),
+            Some("--ignored-plain-flag"),
+        );
+        let (plain, encoded) = collect_flag_envs(&cmd);
+        assert_eq!(plain, Some(None), "RUSTFLAGS must be explicitly removed");
+        assert_eq!(
+            encoded,
+            Some(Some(
+                "-D\x1fwarnings\x1f-C\x1ftarget-cpu=generic\x1f--cfg\x1fdreamvm_dev_reload"
+                    .to_owned()
+            ))
+        );
+
+        let mut cmd_plain = Command::new("cargo");
+        configure_dev_reload_rustflags(&mut cmd_plain, None, Some("-C debuginfo=1 -D warnings"));
+        let (plain2, encoded2) = collect_flag_envs(&cmd_plain);
+        assert_eq!(plain2, Some(None));
+        assert_eq!(
+            encoded2,
+            Some(Some(
+                "-C\x1fdebuginfo=1\x1f-D\x1fwarnings\x1f--cfg\x1fdreamvm_dev_reload".to_owned()
+            ))
+        );
+
+        let mut cmd_empty_enc = Command::new("cargo");
+        configure_dev_reload_rustflags(&mut cmd_empty_enc, Some(""), Some("-D warnings"));
+        let (_, encoded3) = collect_flag_envs(&cmd_empty_enc);
+        assert_eq!(
+            encoded3,
+            Some(Some("--cfg\x1fdreamvm_dev_reload".to_owned())),
+            "explicit empty CARGO_ENCODED_RUSTFLAGS must take precedence over RUSTFLAGS"
+        );
+    }
 }
