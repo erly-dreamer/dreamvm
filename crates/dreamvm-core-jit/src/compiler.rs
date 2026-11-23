@@ -2329,6 +2329,28 @@ fn discover_tier2_self_loop(
         {
             add_edge(insn.target_pc24() as usize);
             add_edge(pc + 1);
+        } else if op == Opcode::BFadd as u8
+            || op == Opcode::BFsub as u8
+            || op == Opcode::BFmul as u8
+            || op == Opcode::BFdiv as u8
+        {
+            let fpc = insn.imm_u32();
+            if fpc != NO_FAIL_PC {
+                add_edge(fpc as usize);
+            }
+            add_edge(pc + 1);
+        } else if op == Opcode::BIsTaggedTuple as u8 {
+            if let Some(d) = module.tagged_tuples.get(insn.imm_u32() as usize) {
+                add_edge(d.fail_pc as usize);
+            }
+            add_edge(pc + 1);
+        } else if op == Opcode::BBifCall as u8 {
+            if let Some(site) = module.bif_sites.get(insn.imm_u32() as usize)
+                && site.fail_pc != NO_FAIL_PC
+            {
+                add_edge(site.fail_pc as usize);
+            }
+            add_edge(pc + 1);
         } else if op != Opcode::BReturn as u8
             && op != Opcode::BCallOnly as u8
             && op != Opcode::BFuncInfo as u8
@@ -2452,66 +2474,72 @@ fn discover_tier2_self_loop(
         cur += 1;
     }
 
-    // Determine which `0..arity` integer parameters stay `SmallI61` across every `BCallOnly`!
-    let mut small_mask = unmodified_param_mask;
-    for s in 0..arity {
-        if (float_mask & (1u8 << s)) != 0 || (small_mask & (1u8 << s)) != 0 {
-            continue;
-        }
-        // Check if every write to `X[s]` in `ep..fe` is either a `range_bounded_pcs` op,
-        // `LoadSmall`, or `BMove(X[s], X[tmp])` where `X[tmp]`'s only write in `ep..fe` is `range_bounded_pcs`!
-        let mut all_writes_small = true;
-        let mut saw_bounded_write = false;
-        for pc in ep..fe {
-            if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
-                // Fused `erlang:float/1 + BFload` may transiently touch `X[s]` and then `BMove`
-                // overwrites `X[s]` with the pre-computed `range_bounded_pcs` temp!
+    // Fixed-point loop computing `small_mask` & pruning `range_bounded_pcs` so a parameter fed via
+    // a temporary from a provisional `range_bounded_pcs` op is rejected if that op's source is pruned!
+    let compute_small_mask = |bounded: &HashMap<usize, i64>| -> u8 {
+        let mut mask = unmodified_param_mask;
+        for s in 0..arity {
+            if (float_mask & (1u8 << s)) != 0 || (mask & (1u8 << s)) != 0 {
                 continue;
             }
-            let insn = module.insns[pc];
-            if !writes_x_reg(module, insn, s) {
-                continue;
-            }
-            let op = insn.op_byte();
-            if range_bounded_pcs.contains_key(&pc) || op == Opcode::LoadSmall as u8 {
-                saw_bounded_write = true;
-            } else if let Some((_, tmp)) = move_x_to_x(insn) {
-                let mut tmp_writes = 0usize;
-                let mut tmp_all_bounded = true;
-                for q in ep..fe {
-                    if writes_x_reg(module, module.insns[q], tmp) {
-                        tmp_writes += 1;
-                        if !range_bounded_pcs.contains_key(&q) {
-                            tmp_all_bounded = false;
+            let mut all_writes_small = true;
+            let mut saw_bounded_write = false;
+            for pc in ep..fe {
+                if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
+                    continue;
+                }
+                let insn = module.insns[pc];
+                if !writes_x_reg(module, insn, s) {
+                    continue;
+                }
+                let op = insn.op_byte();
+                if bounded.contains_key(&pc) || op == Opcode::LoadSmall as u8 {
+                    saw_bounded_write = true;
+                } else if let Some((_, tmp)) = move_x_to_x(insn) {
+                    let mut tmp_writes = 0usize;
+                    let mut tmp_all_bounded = true;
+                    for q in ep..fe {
+                        if writes_x_reg(module, module.insns[q], tmp) {
+                            tmp_writes += 1;
+                            if !bounded.contains_key(&q) {
+                                tmp_all_bounded = false;
+                            }
                         }
                     }
-                }
-                if tmp >= arity && tmp_writes >= 1 && tmp_all_bounded {
+                    if tmp >= arity && tmp_writes >= 1 && tmp_all_bounded {
+                        saw_bounded_write = true;
+                    } else {
+                        all_writes_small = false;
+                        break;
+                    }
+                } else if op == Opcode::BMove as u8 && insn.op_b16().kind() == Op16::KIND_SMALL14 {
                     saw_bounded_write = true;
                 } else {
                     all_writes_small = false;
                     break;
                 }
-            } else if op == Opcode::BMove as u8 && insn.op_b16().kind() == Op16::KIND_SMALL14 {
-                saw_bounded_write = true;
-            } else {
-                all_writes_small = false;
-                break;
+            }
+            if saw_bounded_write && all_writes_small {
+                mask |= 1u8 << s;
             }
         }
-        if saw_bounded_write && all_writes_small {
-            small_mask |= 1u8 << s;
-        }
-    }
+        mask
+    };
 
-    // Keep `range_bounded_pcs` only for parameters verified in `small_mask`!
-    range_bounded_pcs.retain(|&pc, _| {
-        let op_b = module.insns[pc].op_b16();
-        op_b.kind() == Op16::KIND_X && {
-            let s = (op_b.payload_u16() as usize) & (MAX_X_REGS - 1);
-            s < 6 && (small_mask & (1u8 << s)) != 0
+    let small_mask = loop {
+        let mask = compute_small_mask(&range_bounded_pcs);
+        let prev_len = range_bounded_pcs.len();
+        range_bounded_pcs.retain(|&pc, _| {
+            let op_b = module.insns[pc].op_b16();
+            op_b.kind() == Op16::KIND_X && {
+                let s = (op_b.payload_u16() as usize) & (MAX_X_REGS - 1);
+                s < 6 && (mask & (1u8 << s)) != 0
+            }
+        });
+        if range_bounded_pcs.len() == prev_len {
+            break compute_small_mask(&range_bounded_pcs);
         }
-    });
+    };
 
     if float_mask == 0 && range_bounded_pcs.is_empty() {
         return None;
@@ -4915,10 +4943,22 @@ impl<'m> LowerState<'m> {
                 }),
             Op16::KIND_X => {
                 let idx = (op.payload_u16() as usize) & (MAX_X_REGS - 1);
-                self.known_x
+                let mut ty = self
+                    .known_x
                     .get(idx)
                     .copied()
-                    .unwrap_or(KnownRegType::Unknown)
+                    .unwrap_or(KnownRegType::Unknown);
+                if idx < 6
+                    && let Some(t2) = &self.active_tier2
+                {
+                    if ((t2.plan.float_mask | t2.plan.temp_float_mask) & (1u8 << idx)) != 0 {
+                        return KnownRegType::FiniteFloat;
+                    }
+                    if (t2.plan.small_mask & (1u8 << idx)) != 0 {
+                        ty = ty.refine(KnownRegType::SmallI61);
+                    }
+                }
+                ty
             }
             Op16::KIND_Y => {
                 let idx = op.payload_u16() as usize;
@@ -11399,6 +11439,8 @@ impl<'m> LowerState<'m> {
                 }
                 bx.ins().jump(cont_blk, &[]);
 
+                let saved_x = self.known_x;
+                let saved_y = self.known_y;
                 bx.switch_to_block(err_blk);
                 let packed = bx
                     .ins()
@@ -11409,6 +11451,8 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(cont_blk, &[]);
 
                 bx.switch_to_block(cont_blk);
+                self.known_x = saved_x;
+                self.known_y = saved_y;
                 false
             }
             x if x == Opcode::BPutTuple2 as u8 => {
@@ -13150,6 +13194,8 @@ impl<'m> LowerState<'m> {
                 self.def_freg(bx, dst_fr, f_val);
                 bx.ins().jump(cont_blk, &[]);
 
+                let saved_x = self.known_x;
+                let saved_y = self.known_y;
                 bx.switch_to_block(err_blk);
                 let packed = bx
                     .ins()
@@ -13160,6 +13206,8 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(cont_blk, &[]);
 
                 bx.switch_to_block(cont_blk);
+                self.known_x = saved_x;
+                self.known_y = saved_y;
                 false
             }
             x if x == Opcode::BFstore as u8 => {
@@ -13241,6 +13289,8 @@ impl<'m> LowerState<'m> {
                 self.def_freg(bx, dst, res);
                 bx.ins().jump(cont_blk, &[]);
 
+                let saved_x = self.known_x;
+                let saved_y = self.known_y;
                 bx.switch_to_block(err_blk);
                 if fail_pc != NO_FAIL_PC {
                     self.emit_jump_with_backedge_check(bx, pc, fail_pc);
@@ -13255,6 +13305,8 @@ impl<'m> LowerState<'m> {
                 }
 
                 bx.switch_to_block(cont_blk);
+                self.known_x = saved_x;
+                self.known_y = saved_y;
                 false
             }
             x if x == Opcode::BFnegate as u8 => {
@@ -14159,6 +14211,14 @@ impl<'m> LowerState<'m> {
         self.def_freg(bx, dst_fr, f_box);
         bx.ins().jump(cont_blk, &[]);
 
+        let mut post_x = self.known_x;
+        let post_y = self.known_y;
+        if insn.op_byte() == Opcode::BBifCall as u8 {
+            let site = self.module.bif_sites[insn.imm_u32() as usize];
+            if !site.dst.is_y() && site.dst.index() < TRACKED_X_REGS {
+                post_x[site.dst.index()] = KnownRegType::Unknown;
+            }
+        }
         bx.switch_to_block(err_blk);
         let a = bx.ins().iconst(types::I64, pc as i64);
         let b = bx.ins().iconst(types::I64, insn.0 as i64);
@@ -14189,6 +14249,8 @@ impl<'m> LowerState<'m> {
         bx.ins().jump(cont_blk, &[]);
 
         bx.switch_to_block(cont_blk);
+        self.known_x = post_x;
+        self.known_y = post_y;
     }
 }
 

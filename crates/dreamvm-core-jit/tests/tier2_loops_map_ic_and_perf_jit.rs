@@ -506,6 +506,127 @@ fn tier2_zero_alloc_float_loops_and_three_way_otp29_parity() {
 }
 
 #[test]
+fn tier2_review_regressions_post_fop_types_guard_fail_pred_and_fixed_point_small_mask() {
+    let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let reg_erl = r#"-module(tier2_regressions).
+-export([
+    entry_post_fop_types/0,
+    post_fop_type_loop/3,
+    entry_guard_bif_skip_small_min/0,
+    guard_bif_skip_bound/3,
+    entry_coupled_counter_bigint/0,
+    coupled_counter_loop/3
+]).
+
+%% [P0-1] Immediately after `BFadd` (`NextAcc = Acc + 1.25`) in the SAME basic block,
+%% `is_list(Acc)` / `is_nil(Acc)` / `is_float(Acc)` must observe `FiniteFloat`, never
+%% the `NIL_RAW` placeholder stored in `var_x` while `Acc` lives unboxed in `var_loop_f64`!
+post_fop_type_loop(0, _Acc, TagSum) ->
+    TagSum;
+post_fop_type_loop(N, Acc, TagSum)
+  when is_integer(N), N > 0, is_float(Acc), is_integer(TagSum) ->
+    NextAcc = Acc + 1.25,
+    Tag = case {is_float(Acc), is_float(NextAcc), is_list(Acc), Acc =:= []} of
+        {true, true, false, false} -> 1;
+        _ -> -1000
+    end,
+    post_fop_type_loop(N - 1, NextAcc, TagSum + Tag).
+
+entry_post_fop_types() ->
+    post_fop_type_loop(25, 0.0, 0).
+
+%% [P0-2] Guard `BBifCall` (`hd(Probe) =:= go`) failing forward across `N >= 1` into `N - 1`
+%% with `N = -(1 bsl 60)` (`SMALL_MIN`): `pred_count` must count `BBifCall.fail_pc` so
+%% `N - 1` is NOT marked range-bounded and promotes cleanly to `BigInt` (`SMALL_MIN - 1`)!
+guard_bif_skip_bound(stop, N, _Acc) ->
+    N;
+guard_bif_skip_bound(Probe, N, Acc)
+  when (is_integer(N) andalso N >= 1 andalso hd(Probe) =:= go) orelse Probe =:= bypass,
+       is_float(Acc) ->
+    guard_bif_skip_bound(stop, N - 1, Acc + 1.0);
+guard_bif_skip_bound(Probe, N, Acc)
+  when hd(Probe) =:= go, is_integer(N), N >= 1, is_float(Acc) ->
+    guard_bif_skip_bound(Probe, N - 1, Acc + 1.0);
+guard_bif_skip_bound(_Probe, N, Acc) when is_float(Acc) ->
+    guard_bif_skip_bound(stop, N - 1, Acc + 1.0).
+
+entry_guard_bif_skip_small_min() ->
+    SmallMin = -(1 bsl 60),
+    R1 = guard_bif_skip_bound(bypass, SmallMin, 0.0),
+    R2 = guard_bif_skip_bound([], SmallMin, 0.0),
+    case {R1 =:= SmallMin - 1, R2 =:= SmallMin - 1, R1 < SmallMin} of
+        {true, true, true} -> 777;
+        _ -> -1
+    end.
+
+%% [P0-3] Fixed-point `small_mask` & `range_bounded_pcs` pruning:
+%% `NextN = M - 1` provisionally enters `range_bounded_pcs` under `M >= 1`, while `M` itself
+%% steps by `-(1 bsl 59)` and promotes to a negative `BigInt`! `N` (`X0`) must be pruned
+%% from `small_mask` once `M` (`X1`) is pruned.
+coupled_counter_loop(Done, N, Acc) when Done =:= 0 ->
+    {N, Acc};
+coupled_counter_loop(N, M, Acc)
+  when is_integer(N), N >= 1, is_integer(M), M >= 1, is_float(Acc) ->
+    NextN = M - 1,
+    NextM = M - (1 bsl 59),
+    coupled_counter_loop(NextN, NextM, Acc + 1.0);
+coupled_counter_loop(N, M, Acc) when is_integer(N), is_integer(M), is_float(Acc) ->
+    NextM = M - (1 bsl 59),
+    case NextM < -(1 bsl 60) of
+        true -> coupled_counter_loop(0, N + NextM, Acc + 1.0);
+        false -> coupled_counter_loop(N, NextM, Acc + 1.0)
+    end.
+
+entry_coupled_counter_bigint() ->
+    {FinalN, FinalAcc} = coupled_counter_loop(3, 2, 0.0),
+    case {FinalN < -(1 bsl 60), FinalAcc > 2.5} of
+        {true, true} -> 888;
+        _ -> -1
+    end.
+"#;
+
+    let beam_bytes = compile_erl_to_beam(tmp.path(), "tier2_regressions", reg_erl);
+    let atoms = AtomTable::new();
+    let mut server = CodeServer::new();
+    let mod_id = register_beam(&mut server, &atoms, &beam_bytes);
+
+    let mut jit = JitEngine::new(false).expect("host JitEngine");
+    jit.get_or_compile_with_atoms(&server, mod_id, Some(&atoms))
+        .expect("compile tier2_regressions");
+
+    for (fun, expected) in [
+        ("entry_post_fop_types", 25),
+        ("entry_guard_bif_skip_small_min", 777),
+        ("entry_coupled_counter_bigint", 888),
+    ] {
+        let (jit_res, stats) = jit
+            .execute_beam_mfa_with_stats(&server, &atoms, "tier2_regressions", fun, &[], 4096, 512)
+            .unwrap();
+        assert!(stats.native_turns >= 1 && stats.interp_turns == 0);
+        let (jit_v, young_top) = extract_small_and_young_top(jit_res.unwrap(), fun);
+        let (interp_v, _) = extract_small_and_young_top(
+            execute_beam_mfa(&server, &atoms, "tier2_regressions", fun, &[], 4096, 512).unwrap(),
+            fun,
+        );
+        assert_eq!(jit_v, expected, "{fun}: unexpected JIT value");
+        assert_eq!(jit_v, interp_v, "{fun}: JIT != interpreter");
+        assert_eq!(
+            eval_otp_oracle(&[tmp.path()], &format!("tier2_regressions:{fun}()")),
+            format!("{{ok,{expected}}}"),
+            "{fun}: JIT != OTP 29 oracle"
+        );
+        if fun == "entry_post_fop_types" {
+            assert_eq!(
+                young_top, 0,
+                "`post_fop_type_loop(25, 0.0, 0)` must run in zero-alloc Tier-2 (`0` young words)"
+            );
+        }
+    }
+}
+
+#[test]
 fn hoisted_flatmap_ic_and_safe_to_elide_bifs_match_interp_and_otp29() {
     let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().expect("tempdir");

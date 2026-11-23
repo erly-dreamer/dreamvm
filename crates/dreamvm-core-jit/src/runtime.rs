@@ -414,7 +414,10 @@ impl AotRuntimeEngine {
                 let Some(active_mod) = code_server.get_by_id(active_mod_id) else {
                     break TurnOutcome::fault(FAULT_BAD_PC);
                 };
-                let compiled_opt = if actor.parked_bif_mfa().is_none() {
+                let compiled_opt = if actor.parked_bif_mfa().is_none()
+                    && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
+                    && !code_server.has_every_process_breakpoints()
+                {
                     active_mod
                         .jit_keepalive_for_pc(actor.hot.pc)
                         .and_then(|any| any.downcast_ref::<CompiledModule>())
@@ -512,7 +515,12 @@ impl AotRuntimeEngine {
                             .artifact
                             .enter_jit_module(0, &mut actor.hot, &mut ctx)
                             .map_err(JitCompileError::LoaderError)?;
-                        if p.kind != RAW_KIND_MODULE_SWITCH || actor.hot.reds == 0 {
+                        if p.kind != RAW_KIND_MODULE_SWITCH
+                            || actor.hot.reds == 0
+                            || ctx.has_parked_bif()
+                            || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                            || code_server.has_every_process_breakpoints()
+                        {
                             break p;
                         }
                         let next_mod_id = ctx.active_mod_id;
@@ -542,7 +550,11 @@ impl AotRuntimeEngine {
                 }
 
                 if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
-                    if actor.hot.reds == 0 {
+                    if actor.hot.reds == 0
+                        || actor.parked_bif_mfa().is_some()
+                        || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                        || code_server.has_every_process_breakpoints()
+                    {
                         break TurnOutcome::YIELD;
                     }
                     continue;

@@ -388,8 +388,17 @@ pub fn parse_jitdump_bytes(bytes: &[u8]) -> Result<ParsedJitdump, String> {
                     return Err("truncated JIT_CODE_DEBUG_INFO".to_owned());
                 }
                 let code_addr = read_u64(pos + 16)?;
-                let nr_entry = read_u64(pos + 24)? as usize;
+                let nr_u64 = read_u64(pos + 24)?;
+                let nr_entry = usize::try_from(nr_u64)
+                    .map_err(|_| format!("JIT_CODE_DEBUG_INFO nr_entry overflow ({nr_u64})"))?;
                 let mut cur = pos + 32;
+                // Minimum debug_entry is 16 B (`addr` + `lineno` + `discrim`) + 1 NUL byte = 17 B.
+                if nr_entry > (rec_end - cur) / 17 {
+                    return Err(format!(
+                        "JIT_CODE_DEBUG_INFO nr_entry ({nr_entry}) exceeds remaining record bytes ({})",
+                        rec_end - cur
+                    ));
+                }
                 let mut entries = Vec::with_capacity(nr_entry);
                 for _ in 0..nr_entry {
                     if cur + 16 >= rec_end {
@@ -420,7 +429,9 @@ pub fn parse_jitdump_bytes(bytes: &[u8]) -> Result<ParsedJitdump, String> {
                 let l_tid = read_u32(pos + 20)?;
                 let vma = read_u64(pos + 24)?;
                 let code_addr = read_u64(pos + 32)?;
-                let code_size = read_u64(pos + 40)? as usize;
+                let code_size_u64 = read_u64(pos + 40)?;
+                let code_size = usize::try_from(code_size_u64)
+                    .map_err(|_| format!("JIT_CODE_LOAD code_size overflow ({code_size_u64})"))?;
                 let code_index = read_u64(pos + 48)?;
                 let sym_start = pos + 56;
                 let nul = bytes[sym_start..rec_end]
@@ -430,7 +441,7 @@ pub fn parse_jitdump_bytes(bytes: &[u8]) -> Result<ParsedJitdump, String> {
                 let symbol =
                     String::from_utf8_lossy(&bytes[sym_start..sym_start + nul]).into_owned();
                 let code_start = sym_start + nul + 1;
-                if code_start + code_size != rec_end {
+                if rec_end - code_start != code_size {
                     return Err(format!(
                         "JIT_CODE_LOAD code size mismatch: start={code_start} size={code_size} end={rec_end}"
                     ));
@@ -462,4 +473,53 @@ pub fn parse_jitdump_bytes(bytes: &[u8]) -> Result<ParsedJitdump, String> {
         pid,
         records,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_header() -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_jitdump_header(&mut buf, 42, 0).unwrap();
+        buf
+    }
+
+    #[test]
+    fn parse_jitdump_rejects_oversized_nr_entry_without_allocating() {
+        let mut buf = valid_header();
+        let rec_size: u32 = 32;
+        buf.extend_from_slice(&JIT_CODE_DEBUG_INFO.to_le_bytes());
+        buf.extend_from_slice(&rec_size.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // timestamp
+        buf.extend_from_slice(&0x1000u64.to_le_bytes()); // code_addr
+        buf.extend_from_slice(&u64::MAX.to_le_bytes()); // nr_entry
+        let err = parse_jitdump_bytes(&buf).unwrap_err();
+        assert!(
+            err.contains("nr_entry"),
+            "expected nr_entry bounds rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_jitdump_rejects_overflowing_code_size_safely() {
+        let mut buf = valid_header();
+        // 56-byte fixed header + "f\0" (2 B) = 58 B
+        let rec_size: u32 = 58;
+        buf.extend_from_slice(&JIT_CODE_LOAD.to_le_bytes());
+        buf.extend_from_slice(&rec_size.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // timestamp
+        buf.extend_from_slice(&42u32.to_le_bytes()); // pid
+        buf.extend_from_slice(&42u32.to_le_bytes()); // tid
+        buf.extend_from_slice(&0x2000u64.to_le_bytes()); // vma
+        buf.extend_from_slice(&0x2000u64.to_le_bytes()); // code_addr
+        buf.extend_from_slice(&(usize::MAX as u64).to_le_bytes()); // code_size (would overflow `code_start + code_size`!)
+        buf.extend_from_slice(&0u64.to_le_bytes()); // code_index
+        buf.extend_from_slice(b"f\0");
+        let err = parse_jitdump_bytes(&buf).unwrap_err();
+        assert!(
+            err.contains("size mismatch") || err.contains("overflow"),
+            "expected overflow-safe code_size rejection, got: {err}"
+        );
+    }
 }
