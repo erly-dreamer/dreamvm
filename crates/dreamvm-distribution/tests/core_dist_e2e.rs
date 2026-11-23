@@ -1334,9 +1334,11 @@ fn peer_fragment_aggregate_cap_and_nodedown_eviction() {
     );
 
     // `on_nodedown` must evict all abandoned in-flight fragment buffers cleanly (`0` bytes retained)!
-    assert_eq!(peer_b.reassembler.inflight_count(), 2);
-    let _ = peer_b.on_nodedown(&dir_b, &atoms_b, Some(NodeDownReason::ConnectionClosed));
+    assert_eq!(peer_b.stream_table.inflight_count(), 2);
     assert_eq!(peer_b.reassembler.inflight_count(), 0);
+    assert_eq!(peer_b.inflight_fragment_streams(), 2);
+    let _ = peer_b.on_nodedown(&dir_b, &atoms_b, Some(NodeDownReason::ConnectionClosed));
+    assert_eq!(peer_b.inflight_fragment_streams(), 0);
     assert_eq!(peer_b.inflight_fragment_bytes(), 0);
 }
 
@@ -1578,4 +1580,421 @@ fn an_exit_through_a_remote_alias_reaches_its_owner_from_the_sender() {
             .pop_front(&mut head, &mut cursor)
             .is_none()
     );
+}
+
+#[test]
+fn three_lane_fair_scheduler_interleaves_small_rpc_round_robins_frags_and_syncs_with_otp29() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        2,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let id_a = VmIdentity::new(&atoms_a, "fair_a@127.0.0.1", 1);
+    let id_b = VmIdentity::new(&atoms_b, "fair_b@127.0.0.1", 1);
+    let mut peer_a = CoreDistPeer::new(
+        id_a,
+        "fair_b@127.0.0.1",
+        1,
+        DFlags::default(),
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        id_b,
+        "fair_a@127.0.0.1",
+        1,
+        DFlags::default(),
+        &atoms_b,
+        &nodes_b,
+    );
+
+    let (_, pid_p1, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_p2, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_p3, _) = dir_a.reserve_pid_on(1);
+
+    let (_, pid_sink, _) = dir_b.reserve_pid_on(0);
+    let mut sink_actor = make_actor(pid_sink);
+    let mut wheel_b = LocalTimerWheel::new(1);
+    let sink_name_a = atoms_a.intern("fair_sink");
+    let sink_name_b = atoms_b.intern("fair_sink");
+    assert!(dir_b.register_name(sink_name_b, pid_sink));
+
+    // Build payloads on `owner_a`:
+    // - P1 msg 1: `{p1_bulk, <<1 MiB>>}` (~17 fragments)
+    // - P1 msg 2 (follow-up from same P1): `{p1_followup, after_bulk_atom}`
+    // - P2 small RPC: `{p2_small_rpc, fast_lane_atom}`
+    // - P3 msg 1: `{p3_bulk, <<512 KiB>>}` (~9 fragments)
+    let mut owner_a = RegionOwner::with_capacity(4096, 512);
+    let p1_bytes: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
+    let p3_bytes: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 7) % 253) as u8).collect();
+
+    let p1_bin = owner_a.try_alloc_refc_bin(&p1_bytes).unwrap();
+    let p1_bulk = owner_a
+        .try_alloc_tuple2(RawWord::atom(atoms_a.intern("p1_bulk")), p1_bin)
+        .unwrap();
+    let p1_follow = owner_a
+        .try_alloc_tuple2(
+            RawWord::atom(atoms_a.intern("p1_followup")),
+            RawWord::atom(atoms_a.intern("after_bulk_atom")),
+        )
+        .unwrap();
+    let p2_rpc = owner_a
+        .try_alloc_tuple2(
+            RawWord::atom(atoms_a.intern("p2_small_rpc")),
+            RawWord::atom(atoms_a.intern("fast_lane_atom")),
+        )
+        .unwrap();
+    let p3_bin = owner_a.try_alloc_refc_bin(&p3_bytes).unwrap();
+    let p3_bulk = owner_a
+        .try_alloc_tuple2(RawWord::atom(atoms_a.intern("p3_bulk")), p3_bin)
+        .unwrap();
+
+    // Enqueue P1 bulk, P1 follow-up, P2 small RPC, P3 bulk, and a Lane 0 tick!
+    owner_a.with_turn_read(p1_bulk, |read, w| {
+        peer_a
+            .send_dop_reg_send_turn_read(
+                read,
+                pid_p1,
+                sink_name_a,
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+    owner_a.with_turn_read(p1_follow, |read, w| {
+        peer_a
+            .send_dop_reg_send_turn_read(
+                read,
+                pid_p1,
+                sink_name_a,
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+    owner_a.with_turn_read(p2_rpc, |read, w| {
+        peer_a
+            .send_dop_reg_send_turn_read(
+                read,
+                pid_p2,
+                sink_name_a,
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+    owner_a.with_turn_read(p3_bulk, |read, w| {
+        peer_a
+            .send_dop_reg_send_turn_read(
+                read,
+                pid_p3,
+                sink_name_a,
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+    peer_a.queue_heartbeat_tick();
+    assert_eq!(peer_a.tx_queue.active_stream_count(), 2);
+
+    let mut frames = Vec::new();
+    while let Some(f) = peer_a.pop_next_wire_frame() {
+        frames.push(f);
+    }
+
+    // 1. Frame 0 is Lane 0 tick `[0, 0, 0, 0]`.
+    assert_eq!(frames[0], [0, 0, 0, 0]);
+    // 2. Next 3 frames are Lane 1: P1 `'E'`, P2 `'D'` small RPC (interleaved ahead of ALL `'F'`!), P3 `'E'`.
+    assert_eq!(frames[1][5], b'E', "P1 frag header first in Lane 1");
+    assert_eq!(
+        frames[2][5], b'D',
+        "P2 small RPC must interleave in Lane 1 ahead of P1's 16 continuation fragments"
+    );
+    assert_eq!(frames[3][5], b'E', "P3 frag header third in Lane 1");
+    // 3. Lane 2 round-robins 1 `'F'` fragment from P1 (`seq_id = 1`) and 1 `'F'` from P3 (`seq_id = 2`)!
+    assert_eq!(frames[4][5], b'F');
+    assert_eq!(frames[5][5], b'F');
+    let seq_f4 = u64::from_be_bytes(frames[4][6..14].try_into().unwrap());
+    let seq_f5 = u64::from_be_bytes(frames[5][6..14].try_into().unwrap());
+    assert_ne!(
+        seq_f4, seq_f5,
+        "Lane 2 must round-robin 1 x 64 KiB continuation fragment per stream"
+    );
+    // 4. The very last frame is P1's small follow-up `'D'` (held until P1's 1 MiB stream completed!).
+    assert_eq!(
+        frames.last().unwrap()[5],
+        b'D',
+        "P1 follow-up must not pass P1's earlier fragmented message"
+    );
+
+    let full_wire: Vec<u8> = frames.concat();
+    let poll = peer_b
+        .feed_wire_bytes(&full_wire, &atoms_b, &nodes_b, &dir_b)
+        .expect("interleaved 3-lane wire stream decodes with 0 UnknownCacheSlot errors");
+    assert_eq!(poll.ticks_received, 1);
+    assert_eq!(poll.frames_decoded, 4);
+
+    drain_actor_signals(&mut sink_actor, &dir_b, &mut wheel_b);
+    let mut mh = sink_actor.hot.msg_head;
+    let mut sc = sink_actor.hot.save_cursor;
+    let mut tags = Vec::new();
+    while let Some(msg) = sink_actor.exec.mailbox.pop_front(&mut mh, &mut sc) {
+        let tag = sink_actor
+            .exec
+            .heap
+            .with_turn_read(msg, |read, bw| {
+                let tw = read.tuple_element_1based(bw, 1).unwrap().raw();
+                atoms_b.resolve(tw.as_atom().unwrap()).unwrap()
+            })
+            .unwrap();
+        tags.push(tag);
+    }
+    assert_eq!(
+        tags,
+        vec!["p2_small_rpc", "p3_bulk", "p1_bulk", "p1_followup"],
+        "P2 small RPC arrives first, shorter P3 stream second, P1 bulk third, and P1 follow-up strictly after P1 bulk"
+    );
+
+    // Differential check against pinned OTP 29 `erl`: feed the exact interleaved wire bytes
+    // into an Erlang `DIST_HEADER` / `DIST_FRAG_HEADER` / `DIST_FRAG_CONT` validator (`< /dev/null`)!
+    if let Some(otp) = discover_otp() {
+        let erl = otp.executable("erl").expect("erl");
+        let wire_path = std::env::temp_dir().join(format!(
+            "dreamvm_fair_frag_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&wire_path, &full_wire).unwrap();
+        let eval_expr = format!(
+            r#"
+            {{ok, Bin}} = file:read_file("{}"),
+            Parse = fun Loop(<<>>, Ticks, Msgs, Frags) ->
+                            {{Ticks, lists:reverse(Msgs), maps:size(Frags)}};
+                        Loop(<<0:32/big, Rest/binary>>, Ticks, Msgs, Frags) ->
+                            Loop(Rest, Ticks + 1, Msgs, Frags);
+                        Loop(<<Len:32/big, Body:Len/binary, Rest/binary>>, Ticks, Msgs, Frags) ->
+                            case Body of
+                                <<131, $D, _/binary>> ->
+                                    Loop(Rest, Ticks, [d | Msgs], Frags);
+                                <<131, $E, Seq:64/big, FragId:64/big, Tail/binary>> ->
+                                    Loop(Rest, Ticks, Msgs, Frags#{{Seq => {{FragId - 1, [Tail]}}}});
+                                <<131, $F, Seq:64/big, 1:64/big, Tail/binary>> ->
+                                    {{1, Parts}} = maps:get(Seq, Frags),
+                                    _Joined = iolist_to_binary(lists:reverse([Tail | Parts])),
+                                    Loop(Rest, Ticks, [{{e_done, Seq}} | Msgs], maps:remove(Seq, Frags));
+                                <<131, $F, Seq:64/big, FragId:64/big, Tail/binary>> ->
+                                    {{FragId, Parts}} = maps:get(Seq, Frags),
+                                    Loop(Rest, Ticks, Msgs, Frags#{{Seq => {{FragId - 1, [Tail | Parts]}}}})
+                            end
+                    end,
+            {{1, [d, {{e_done, _}}, {{e_done, _}}, d], 0}} = Parse(Bin, 0, [], #{{}}),
+            io:format("OTP_FRAG_OK~n"),
+            halt(0).
+            "#,
+            wire_path.display()
+        );
+        let out = Command::new(erl)
+            .stdin(Stdio::null())
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .args(["-noshell", "-eval", &eval_expr])
+            .output()
+            .expect("run OTP erl frag check");
+        let _ = std::fs::remove_file(&wire_path);
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OTP_FRAG_OK"),
+            "OTP erl rejected interleaved frames: stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn etf_stream_decoder_prime_chunk_splits_champ_hamt_and_early_drop_reg_send() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let mut peer_a = CoreDistPeer::with_fragment_size(
+        VmIdentity::new(&atoms_a, "stream_a@127.0.0.1", 1),
+        "stream_b@127.0.0.1",
+        1,
+        DFlags::default(),
+        4096,
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::with_fragment_size(
+        VmIdentity::new(&atoms_b, "stream_b@127.0.0.1", 1),
+        "stream_a@127.0.0.1",
+        1,
+        DFlags::default(),
+        4096,
+        &atoms_b,
+        &nodes_b,
+    );
+
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let mut actor_b = make_actor(pid_b);
+    let mut wheel_b = LocalTimerWheel::new(1);
+    assert!(dir_b.register_name(atoms_b.intern("live_target"), pid_b));
+
+    // 1. Early-drop pre-filter: send a `64 KiB` multi-fragment `DOP_REG_SEND` to an unregistered
+    //    name `'unregistered_ghost'`, introducing new cached atoms in its `'E'` header, followed
+    //    by a live message that hits those cached atoms!
+    let mut owner_a = RegionOwner::with_capacity(8192, 1024);
+    let ghost_bin = owner_a.try_alloc_refc_bin(&vec![0xCCu8; 65_536]).unwrap();
+    let shared_atom_a = RawWord::atom(atoms_a.intern("cached_across_discarded_stream"));
+    let ghost_msg = owner_a.try_alloc_tuple2(shared_atom_a, ghost_bin).unwrap();
+    owner_a.with_turn_read(ghost_msg, |read, w| {
+        peer_a
+            .send_dop_reg_send_turn_read(
+                read,
+                pid_a,
+                atoms_a.intern("unregistered_ghost"),
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+
+    let first_ghost_frag = peer_a.pop_next_wire_frame().unwrap();
+    let rest_ghost_wire = peer_a.drain_wire_bytes();
+    peer_b
+        .feed_wire_bytes(&first_ghost_frag, &atoms_b, &nodes_b, &dir_b)
+        .expect("feed ghost frag header");
+    // Early-drop pre-filter entered `discard_only` mode immediately after control-tuple decode!
+    assert_eq!(
+        peer_b.inflight_fragment_bytes(),
+        0,
+        "discarded DOP_REG_SEND must retain 0 buffered payload bytes across continuation fragments"
+    );
+    let ghost_done = peer_b
+        .feed_wire_bytes(&rest_ghost_wire, &atoms_b, &nodes_b, &dir_b)
+        .expect("finish discarded ghost stream");
+    assert_eq!(ghost_done.frames_decoded, 1);
+    assert!(matches!(
+        ghost_done.events.as_slice(),
+        [CoreDistEvent::TargetNotFound { opcode }] if *opcode == DOP_REG_SEND
+    ));
+
+    // 2. Rich CHAMP `HAMT` (> 32 entries) + `RefcBin` + `FlatMap` + `Float` + `Pid` streamed
+    //    in 13-byte prime chunks across `4 KiB` fragments, reusing `shared_atom_a` from `InAtomCache`!
+    let mut champ_pairs = Vec::with_capacity(40);
+    for i in 0..40i64 {
+        let k = RawWord::atom(atoms_a.intern(&format!("champ_key_{i:02}")));
+        let v = RawWord::small(i * 100 + 7);
+        champ_pairs.push((k, v));
+    }
+    let (champ_map, flt) = owner_a
+        .with_heap_mut(|h| {
+            let m = dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &champ_pairs);
+            let f = h.alloc_float(3.125);
+            (m, f)
+        })
+        .unwrap()
+        .0;
+    let big_bin_data: Vec<u8> = (0..19_999).map(|i| (i % 251) as u8).collect();
+    let big_bin = owner_a.try_alloc_refc_bin(&big_bin_data).unwrap();
+    let rich_msg = owner_a
+        .try_alloc_tuple(&[shared_atom_a, champ_map, big_bin, flt, pid_a])
+        .unwrap();
+
+    owner_a.with_turn_read(rich_msg, |read, w| {
+        peer_a
+            .send_dop_reg_send_turn_read(
+                read,
+                pid_a,
+                atoms_a.intern("live_target"),
+                w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    });
+    let rich_wire = peer_a.drain_wire_bytes();
+    let mut decoded_count = 0usize;
+    for chunk in rich_wire.chunks(13) {
+        let poll = peer_b
+            .feed_wire_bytes(chunk, &atoms_b, &nodes_b, &dir_b)
+            .expect("13-byte prime chunk feed");
+        assert_eq!(
+            peer_b.reassembler.inflight_count(),
+            0,
+            "feed_wire_bytes must never double-buffer in FragmentReassembler"
+        );
+        decoded_count += poll.frames_decoded;
+    }
+    assert_eq!(decoded_count, 1);
+
+    drain_actor_signals(&mut actor_b, &dir_b, &mut wheel_b);
+    let mut mh = actor_b.hot.msg_head;
+    let mut sc = actor_b.hot.save_cursor;
+    let delivered = actor_b
+        .exec
+        .mailbox
+        .pop_front(&mut mh, &mut sc)
+        .expect("delivered rich message");
+    actor_b
+        .exec
+        .heap
+        .with_turn_read(delivered, |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(5));
+            let a0 = read.tuple_element_1based(bw, 1).unwrap().raw();
+            assert_eq!(
+                atoms_b.resolve(a0.as_atom().unwrap()).as_deref(),
+                Some("cached_across_discarded_stream")
+            );
+            let m_w = read.tuple_element_1based(bw, 2).unwrap().raw();
+            let pairs = dreamvm_core_heap::term_cmp::collect_map_pairs(read, m_w);
+            assert_eq!(pairs.len(), 40);
+            let bin_w = read.tuple_element_1based(bw, 3).unwrap().raw();
+            let tail = read.space_slice(bin_w.0);
+            let idx = bin_w.ptr_index();
+            let blen = RawWord::header_payload(tail[idx].0);
+            let bid = tail[idx + 1].0 as u32;
+            assert_eq!(read.bins().get_slice(bid, blen).unwrap(), &big_bin_data[..]);
+        })
+        .unwrap();
 }

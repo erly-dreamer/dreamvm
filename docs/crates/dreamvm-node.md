@@ -8,8 +8,8 @@ Layer: 9
 distributed node's identity, TCP or TLS listener, EPMD service ownership and
 registration, peer connection pool, simultaneous-connect arbitration,
 `net_ticktime` keepalive/timeout enforcement, `monitor_nodes` subscriptions,
-the subsystem hooks a distributed VM installs, and in-process full-mesh test
-clusters.
+optional `hub_tier` Core + Edge cluster routing, the subsystem hooks a
+distributed VM installs, and in-process test clusters.
 
 Application code normally accesses distribution through `dreamvm-native`.
 `dreamvm-node` is the Layer-9 runtime coordinator composed by `dreamvm-cli` and
@@ -24,7 +24,8 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
 [`dreamvm-core-heap`](dreamvm-core-heap.md),
 [`dreamvm-core-actor`](dreamvm-core-actor.md) (`PidSlotDirectory`,
 `SignalEnvelope`, and `DetachedTerm`), and
-[`dreamvm-distribution`](dreamvm-distribution.md) (`CoreDistPeer`):
+[`dreamvm-distribution`](dreamvm-distribution.md) (`CoreDistPeer`,
+`TopologyPolicy`):
 
 - **Identity and EPMD**: manages the local `NodeName`, incarnation `creation`
   (adopting EPMD's assigned creation on registration, or static creation `>= 4`
@@ -44,11 +45,30 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
   connection.
 - **Zero-AST routing and backpressure**: normalizes `'p'` pass-through and
   `DIST_HEADER` / `DIST_FRAG_*` frames directly into `CoreDistPeer`, encodes
-  detached `DOP_SEND` payloads directly without intermediate slab copies,
-  flushes length-prefixed wire frames in vectored `writev` batches, delivers
-  inbound `SignalEnvelope`s straight into `PidSlotDirectory`, enforces per-peer
-  `max_tx_queue_bytes` backpressure, and fans out `net_kernel:monitor_nodes/1,2`
-  and `erlang:monitor_node/2,3` notifications.
+  outbound `DetachedTerm` payloads and signals (`DOP_SEND*`, `DOP_REG_SEND*`,
+  `DOP_ALIAS_SEND*`, `DOP_PAYLOAD_EXIT*`, `DOP_SPAWN_REQUEST*`) via zero-copy
+  `TurnRead` views without intermediate slab copies, flushes length-prefixed wire
+  frames in vectored `writev` batches from `CoreDistPeer`'s 3-lane fair scheduler,
+  delivers inbound `SignalEnvelope`s straight into `PidSlotDirectory`, enforces
+  per-peer `max_tx_queue_bytes` backpressure, and fans out
+  `net_kernel:monitor_nodes/1,2` and `erlang:monitor_node/2,3` notifications.
+- **`TopologyPolicy` (`FullMesh` default vs `HubTier` Core + Edge overlay)**:
+  `TopologyPolicy::FullMesh` is the permanent default and preserves 100% stock
+  OTP `29.1.2` full-mesh connectivity. Opting into `TopologyPolicy::HubTier`
+  (`HubRole::Core` full-mesh arbiters + `HubRole::Worker` edge spokes maintaining
+  persistent sockets only to up to `worker_fanout_k` `Core` nodes) bounds cluster
+  sockets to `O(N)`:
+  - `Worker -> Core -> Worker` traffic (sends, registered sends, links,
+    `UNLINK_ID`, monitors, exits, alias sends, and `spawn_request`) routes over
+    `[131, 'R', ...]` envelopes hashed deterministically by `(sender_pid, dst_node)`
+    to preserve strict per-`(sender_pid, dst)` causal FIFO while transit `Core`
+    nodes forward frames with zero payload ETF decoding;
+  - `Core` arbiters synchronize live cluster membership over loop-free
+    `[131, 'H', ...]` snapshots so Worker disconnects tear down routed
+    relationships with `noconnection` and update `CoreDreamNode::cluster_members`;
+  - `erlang:nodes/0` continues to report direct connected socket peers, while
+    `CoreDreamNode::cluster_members`, `NamedVm::cluster_members`, and BEAM
+    `dreamvm_cluster:members/0` report the full live cluster membership.
 - **Sequential tracing**: remote sends, spawn requests and replies, and link
   exits carry the sender's `seq_trace` token as the `DOP_*_TT` operations, and
   the node traces the spawn and link-exit events ERTS emits outside a process
@@ -106,7 +126,8 @@ table, and a `NodeVmIdentity` for the name and creation it runs under), so the
   code.
 - **Non-blocking signals**: a remote send, link, monitor, exit, spawn or
   `net_kernel:connect_node/1` to a node that is not connected queues, in order,
-  behind one auto-connect; no scheduler waits on the dial.
+  behind one auto-connect (or `Core` uplink bring-up in `hub_tier` mode); no
+  scheduler waits on the dial.
 
 ### EPMD Ownership (`epmd`)
 
@@ -130,16 +151,17 @@ Under `Embedded` or `Private` the VM owns the daemon, so its port is free once
 stop returns or the `NamedVm` is dropped; under `Auto` the ownership field
 reports whether the VM hosted or borrowed the daemon.
 
-### Full-Mesh Clusters and Fault Injection (`cluster`, `link_fault`)
+### In-Process Clusters and Fault Injection (`cluster`, `link_fault`)
 
 `LocalCluster`, `LocalClusterConfig`, and `LocalClusterNodeConfig` compose an
-in-process full mesh of independent `CoreDreamNode` runtimes sharing one
-`EpmdLease` and Tokio runtime:
+in-process full-mesh (or `LocalClusterConfig::hub_tier` tiered Core + Worker)
+cluster of independent `CoreDreamNode` runtimes sharing one `EpmdLease` and
+Tokio runtime:
 
 - **Member lifecycle**: `kill` / `kill_blocking` gracefully stops one member so
   surviving peers observe `nodedown` and EPMD releases the name; `restart` /
   `restart_blocking` boots a fresh incarnation under the same `NodeName` and
-  reconverges the mesh.
+  reconverges the topology.
 - **Network partitions**: `sever`, `partition`, and `heal` disconnect and
   reconnect directed links between running members while leaving bridged third
   parties intact.
@@ -152,15 +174,15 @@ in-process full mesh of independent `CoreDreamNode` runtimes sharing one
 ### Embedded Named VMs (`embedded`)
 
 `NamedVm` runs a `dreamvm-host-runtime` `Vm` as a distributed node. It boots
-the VM under its node name, builds a `CoreDreamNode` over the VM's
-`CoreVm::distribution_parts` (directory, tables, identity cell, and the
-code-server fun and system-logger resolvers), listens and registers with EPMD,
-adopts the assigned creation, installs `NodeVmHooks` once, and starts
-accepting. `NamedVm::stop` runs the hooks' `finish_shutdown` before the VM
-drains. `VmCluster` starts several named VMs over one private embedded EPMD and
-returns only after every member sees every other. `dreamvm-native` re-exports
-these from its `distribution` module. `tests/embedded_vm_cluster.rs` runs a two-VM mesh and
-delivers a BEAM send to a name registered on the other VM.
+the VM under its node name (preloading `dreamvm_cluster:members/0`), builds a
+`CoreDreamNode` over the VM's `CoreVm::distribution_parts` (directory, tables,
+identity cell, and the code-server fun and system-logger resolvers), listens and
+registers with EPMD, adopts the assigned creation, installs `NodeVmHooks` once,
+and starts accepting. `NamedVm::stop` runs the hooks' `finish_shutdown` before
+the VM drains. `VmCluster` starts several named VMs over one private embedded
+EPMD (in either full-mesh default or `VmClusterConfig::hub_tier` mode) and
+returns once topology and membership converge. `dreamvm-native` re-exports these
+from its `distribution` module.
 
 ## Layering and Verification
 
@@ -176,6 +198,11 @@ Integration and unit suites verify:
   echo and remote monitor `DOWN` against the `mise.toml`-pinned OTP `erl` node,
   simultaneous connect + `monitor_nodes` + backpressure, and mutual TLS +
   four-tick silence timeout;
+- `tests/hub_tier_cluster.rs` and `tests/embedded_vm_cluster.rs`: two-VM full
+  mesh and multi-node `hub_tier` (`Core` + `Worker`) clusters verifying `O(N)`
+  edge socket bounds, `dreamvm_cluster:members/0` vs `erlang:nodes/0`, 2-hop
+  `Worker -> Core -> Worker` causal FIFO and fragmented binary relays, and
+  `noconnection` monitor teardown on Worker failure;
 - `tests/epmd_visible_node.rs`, `tests/owned_epmd_cluster.rs`,
   `tests/named_embed.rs`, `tests/idle_peer.rs`, and
   `tests/erl_dist_port_bypass.rs`: EPMD registration, `EpmdStrategy::Private`

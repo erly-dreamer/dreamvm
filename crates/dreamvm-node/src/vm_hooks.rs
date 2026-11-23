@@ -836,10 +836,16 @@ impl NodeVmHooks {
         }
     }
 
-    /// Whether signals to `peer` go out now: connected, with nothing queued
-    /// ahead of them behind an auto-connect.
+    /// Whether signals to `peer` go out now: connected (or routed via a live
+    /// `Core` uplink in `hub_tier` mode), with nothing queued ahead of them
+    /// behind an auto-connect.
     fn is_up(&self, node: &CoreDreamNode, peer: &NodeName) -> bool {
-        node.is_connected(peer) && !lock_any(&self.awaiting_connection).contains_key(peer)
+        let ready = if node.should_route_via_core(peer) {
+            node.has_connected_core_uplink()
+        } else {
+            node.is_connected(peer)
+        };
+        ready && !lock_any(&self.awaiting_connection).contains_key(peer)
     }
 
     /// Whether an auto-connect to `peer` is in flight. `noconnect` only stops a
@@ -849,11 +855,11 @@ impl NodeVmHooks {
         lock_any(&self.awaiting_connection).contains_key(peer)
     }
 
-    /// Runs `op` on the connection to `peer`, auto-connecting first as
-    /// `erts_dsig_prepare` does. It runs at once when the connection is up, and
-    /// otherwise after the connection attempt, in the order signals were sent,
-    /// so the calling scheduler never waits. `op` gets `None` when there is no
-    /// connection.
+    /// Runs `op` on the connection (or `hub_tier` Core relay) to `peer`,
+    /// auto-connecting first as `erts_dsig_prepare` does. It runs at once when
+    /// the connection is up, and otherwise after the connection attempt, in the
+    /// order signals were sent, so the calling scheduler never waits. `op` gets
+    /// `None` when there is no connection.
     fn on_connection(
         &self,
         peer: &NodeName,
@@ -867,7 +873,11 @@ impl NodeVmHooks {
             queued.push(Box::new(op));
             return;
         }
-        if node.is_connected(peer) || *peer == node.local_name() {
+        let route_via_core = node.should_route_via_core(peer);
+        if *peer == node.local_name()
+            || (!route_via_core && node.is_connected(peer))
+            || (route_via_core && node.has_connected_core_uplink())
+        {
             drop(awaiting);
             return op(Some(&node));
         }
@@ -880,7 +890,12 @@ impl NodeVmHooks {
         let awaiting = Arc::clone(&self.awaiting_connection);
         let peer = peer.clone();
         rt.spawn(async move {
-            let connected = node.connect_node(&peer).await.unwrap_or(false);
+            let connected = if route_via_core {
+                node.connect_topology_uplinks().await.unwrap_or(0) > 0
+                    || node.has_connected_core_uplink()
+            } else {
+                node.connect_node(&peer).await.unwrap_or(false)
+            };
             let mut awaiting = lock_any(&awaiting);
             for op in awaiting.remove(&peer).unwrap_or_default() {
                 op(connected.then_some(&*node));
@@ -1309,11 +1324,23 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 // auto-connect it waits on (`erts_dsig_prepare`'s PENDING arm);
                 // its failure is the watch's `nodedown`.
                 if flag && !node.is_connected(&peer) && peer != node.local_name() {
-                    rt.spawn(async move {
-                        if !node.connect_node(&peer).await.unwrap_or(false) {
-                            node.fail_node_watches(&peer);
+                    if node.should_route_via_core(&peer) {
+                        if !node.has_connected_core_uplink() {
+                            rt.spawn(async move {
+                                if node.connect_topology_uplinks().await.unwrap_or(0) == 0
+                                    && !node.has_connected_core_uplink()
+                                {
+                                    node.fail_node_watches(&peer);
+                                }
+                            });
                         }
-                    });
+                    } else {
+                        rt.spawn(async move {
+                            if !node.connect_node(&peer).await.unwrap_or(false) {
+                                node.fail_node_watches(&peer);
+                            }
+                        });
+                    }
                 }
             }
             Err(_) => {
@@ -1366,8 +1393,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let to = peer.clone();
             self.on_connection(&peer, move |node| {
                 if let Some(node) = node {
-                    let _ = node.send_detached_to_pid_with(
+                    let _ = node.send_detached_to_pid_from_with(
                         &to,
+                        Some(caller_pid),
                         to_slot,
                         remote_id_serial,
                         det,
@@ -1381,8 +1409,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
         if let Some(status) = self.busy_status(&node, &peer, caller_pid, nosuspend) {
             return status;
         }
-        match node.send_detached_to_pid_with(
+        match node.send_detached_to_pid_from_with(
             &peer,
+            Some(caller_pid),
             to_slot,
             remote_id_serial,
             det,
@@ -1575,7 +1604,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(peer) = self.resolve_slot_peer(to_slot) else {
             return Ok(());
         };
-        if node.is_connected(&peer) {
+        if node.is_connected(&peer)
+            || (node.should_route_via_core(&peer) && node.has_connected_core_uplink())
+        {
             let unlink_id = self.next_unlink_id.fetch_add(1, Ordering::Relaxed);
             let _ = node.unlink_id(&peer, unlink_id, caller_pid, to_slot, remote_id_serial);
         }

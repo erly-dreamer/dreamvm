@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::CoreSubsystemHooks;
 use dreamvm_core_heap::etf_wire::VmIdentity;
+use dreamvm_distribution::topology::{TopologyPolicy, select_worker_core_uplinks};
 use dreamvm_host_runtime::distribution::VmIdentityCell;
-use dreamvm_host_runtime::{BootError, Node, ShutdownError, ShutdownOutcome, Vm, VmConfig};
-use erly_symbols::NodeName;
+use dreamvm_host_runtime::{
+    BootError, Delivery, Node, ProcessSpec, ShutdownError, ShutdownOutcome, Vm, VmConfig,
+};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::core_node::{CoreDreamNode, CoreNodeError, CoreNodesKind, CoreTlsConfig};
 use crate::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
@@ -57,6 +60,38 @@ impl VmNodeExt for NamedVm {
 /// How long [`VmCluster::start`] waits for every member to see every other.
 const MESH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Deterministic OTP 29.1.2 `dreamvm_cluster.beam` (`-module(dreamvm_cluster). -export([members/0]).`).
+const DREAMVM_CLUSTER_BEAM: &[u8] = &[
+    70, 79, 82, 49, 0, 0, 2, 148, 66, 69, 65, 77, 65, 116, 85, 56, 0, 0, 0, 104, 255, 255, 255,
+    248, 240, 100, 114, 101, 97, 109, 118, 109, 95, 99, 108, 117, 115, 116, 101, 114, 112, 109,
+    101, 109, 98, 101, 114, 115, 96, 101, 114, 108, 97, 110, 103, 128, 109, 97, 107, 101, 95, 114,
+    101, 102, 64, 115, 101, 108, 102, 8, 25, 95, 95, 100, 114, 101, 97, 109, 118, 109, 95, 99, 108,
+    117, 115, 116, 101, 114, 95, 109, 101, 109, 98, 101, 114, 115, 176, 109, 111, 100, 117, 108,
+    101, 95, 105, 110, 102, 111, 240, 103, 101, 116, 95, 109, 111, 100, 117, 108, 101, 95, 105,
+    110, 102, 111, 67, 111, 100, 101, 0, 0, 0, 140, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 181, 0, 0, 0,
+    10, 0, 0, 0, 3, 1, 16, 153, 16, 2, 18, 34, 0, 1, 32, 12, 16, 0, 175, 4, 7, 0, 0, 16, 48, 16, 9,
+    16, 19, 164, 19, 23, 32, 3, 19, 173, 4, 3, 64, 3, 4, 64, 98, 3, 153, 32, 20, 176, 4, 1, 48, 23,
+    85, 3, 57, 69, 3, 58, 69, 3, 32, 66, 3, 0, 19, 43, 69, 19, 87, 4, 16, 174, 4, 66, 3, 16, 3, 21,
+    18, 16, 19, 1, 64, 24, 53, 1, 80, 25, 53, 1, 96, 153, 0, 2, 18, 114, 0, 1, 112, 64, 18, 3, 78,
+    16, 32, 1, 128, 153, 0, 2, 18, 114, 16, 1, 144, 64, 3, 19, 64, 18, 3, 78, 32, 48, 3, 83, 116,
+    114, 84, 0, 0, 0, 0, 73, 109, 112, 84, 0, 0, 0, 52, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0,
+    0, 8, 0, 0, 0, 2, 69, 120, 112, 84, 0, 0, 0, 40, 0, 0, 0, 3, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0,
+    9, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 77, 101, 116, 97, 0,
+    0, 0, 45, 131, 108, 0, 0, 0, 1, 104, 2, 119, 16, 101, 110, 97, 98, 108, 101, 100, 95, 102, 101,
+    97, 116, 117, 114, 101, 115, 108, 0, 0, 0, 1, 119, 10, 109, 97, 121, 98, 101, 95, 101, 120,
+    112, 114, 106, 106, 0, 0, 0, 76, 111, 99, 84, 0, 0, 0, 4, 0, 0, 0, 0, 65, 116, 116, 114, 0, 0,
+    0, 39, 131, 108, 0, 0, 0, 1, 104, 2, 119, 3, 118, 115, 110, 108, 0, 0, 0, 1, 110, 16, 0, 25,
+    180, 218, 198, 129, 182, 70, 220, 206, 196, 222, 204, 175, 79, 96, 108, 106, 106, 0, 67, 73,
+    110, 102, 0, 0, 0, 27, 131, 108, 0, 0, 0, 1, 104, 2, 119, 7, 118, 101, 114, 115, 105, 111, 110,
+    107, 0, 6, 49, 48, 46, 48, 46, 55, 106, 0, 68, 98, 103, 105, 0, 0, 0, 66, 131, 104, 3, 119, 13,
+    100, 101, 98, 117, 103, 95, 105, 110, 102, 111, 95, 118, 49, 119, 17, 101, 114, 108, 95, 97,
+    98, 115, 116, 114, 97, 99, 116, 95, 99, 111, 100, 101, 104, 2, 119, 4, 110, 111, 110, 101, 108,
+    0, 0, 0, 1, 119, 13, 100, 101, 116, 101, 114, 109, 105, 110, 105, 115, 116, 105, 99, 106, 0, 0,
+    76, 105, 110, 101, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 49,
+    81, 0, 0, 84, 121, 112, 101, 0, 0, 0, 12, 0, 0, 0, 4, 0, 0, 0, 2, 31, 255, 4, 0,
+];
+
 /// The node a [`NamedVm`] runs as.
 #[derive(Clone, Debug)]
 pub struct NamedNodeConfig {
@@ -68,6 +103,7 @@ pub struct NamedNodeConfig {
     hidden: bool,
     net_ticktime: Option<Duration>,
     tls: Option<CoreTlsConfig>,
+    topology: TopologyPolicy,
     peer_cookies: Vec<(NodeName, String)>,
 }
 
@@ -86,8 +122,16 @@ impl NamedNodeConfig {
             hidden: false,
             net_ticktime: None,
             tls: None,
+            topology: TopologyPolicy::FullMesh,
             peer_cookies: Vec::new(),
         }
+    }
+
+    /// Configures the cluster [`TopologyPolicy`] (`full_mesh` default or `hub_tier`).
+    #[must_use]
+    pub fn topology(mut self, topology: TopologyPolicy) -> Self {
+        self.topology = topology;
+        self
     }
 
     /// Which EPMD registers the name, and how this VM obtains it.
@@ -197,7 +241,11 @@ impl NamedVm {
     /// Returns [`NamedNodeError`] when the VM, EPMD, or the listener fails; a
     /// VM that booted is stopped first.
     pub async fn start(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
-        let vm = Vm::start(vm.named_node(node.name.as_str())).await?;
+        let vm = Vm::start(
+            vm.named_node(node.name.as_str())
+                .with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec()),
+        )
+        .await?;
         match attach(&vm, &node).await {
             Ok((hooks, core, listen_addr)) => Ok(Self {
                 vm,
@@ -222,7 +270,10 @@ impl NamedVm {
     ///
     /// Panics when called from inside a Tokio runtime; use [`Self::start`] there.
     pub fn start_blocking(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
-        let vm = Vm::start_blocking(vm.named_node(node.name.as_str()))?;
+        let vm = Vm::start_blocking(
+            vm.named_node(node.name.as_str())
+                .with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec()),
+        )?;
         let Some(tokio) = vm.core().distribution_parts().map(|parts| parts.tokio) else {
             let _ = vm.stop_blocking();
             return Err(NamedNodeError::Unavailable);
@@ -287,6 +338,19 @@ impl NamedVm {
         self.node.nodes_list(&[CoreNodesKind::Connected])
     }
 
+    /// Full cluster membership view (`dreamvm_cluster:members/0`), including `hub_tier`
+    /// edge workers reachable via `Core` relays without direct Worker-to-Worker sockets.
+    #[must_use]
+    pub fn cluster_members(&self) -> Vec<NodeName> {
+        self.node.cluster_members()
+    }
+
+    /// Borrows the underlying [`CoreDreamNode`].
+    #[must_use]
+    pub fn core_node(&self) -> &Arc<CoreDreamNode> {
+        &self.node
+    }
+
     /// Ends distribution (the listener, peer connections, and the EPMD
     /// registration), then drains and stops the VM.
     ///
@@ -340,6 +404,7 @@ async fn attach(
     if let Some(tls) = &config.tls {
         node = node.with_tls(tls.clone());
     }
+    node = node.with_topology(config.topology.clone());
     for (peer, cookie) in &config.peer_cookies {
         node.set_peer_cookie(peer, cookie.clone());
     }
@@ -373,6 +438,30 @@ async fn attach(
             CoreNodeError::InvalidConfig("the VM already has upper-layer hooks".to_owned())
         })?;
     hooks.ensure_boot_accepting()?;
+    let weak_node = Arc::downgrade(&node);
+    let _ = vm
+        .node()
+        .spawn_process(
+            ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.ready();
+                while let Some(Delivery::Info((req_ref, reply_to))) = ctx.recv::<(Ref, Pid)>().await
+                {
+                    let members: Vec<Atom> = weak_node
+                        .upgrade()
+                        .map(|n| {
+                            n.cluster_members()
+                                .into_iter()
+                                .map(|m| m.as_atom().clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = ctx.send(reply_to, (req_ref, members)).await;
+                }
+                Ok(())
+            })
+            .registered(Atom::known("__dreamvm_cluster_members")),
+        )
+        .await;
     vm.core().record_boot_report(NamedNodeEpmdReport {
         address: epmd_addr,
         ownership: epmd_ownership,
@@ -420,6 +509,7 @@ impl NodeVmIdentity for HostIdentity {
 /// The members and EPMD of a [`VmCluster`].
 pub struct VmClusterConfig {
     cookie: String,
+    hub_tier: Option<(Vec<NodeName>, usize)>,
     members: Vec<(NodeName, VmConfig)>,
 }
 
@@ -429,8 +519,24 @@ impl VmClusterConfig {
     pub fn new(cookie: impl Into<String>) -> Self {
         Self {
             cookie: cookie.into(),
+            hub_tier: None,
             members: Vec::new(),
         }
+    }
+
+    /// Configures a tiered `hub_tier` (`Core` full mesh + `Worker` edge spokes
+    /// dialing up to `worker_fanout_k` `Core` arbiters).
+    #[must_use]
+    pub fn hub_tier(
+        mut self,
+        core_nodes: impl IntoIterator<Item = NodeName>,
+        worker_fanout_k: usize,
+    ) -> Self {
+        let mut cores: Vec<NodeName> = core_nodes.into_iter().collect();
+        cores.sort();
+        cores.dedup();
+        self.hub_tier = Some((cores, worker_fanout_k.max(1)));
+        self
     }
 
     /// Adds a member named `name`, booted from `vm`.
@@ -475,13 +581,14 @@ pub enum VmClusterError {
 #[derive(Debug)]
 pub struct VmCluster {
     members: Vec<NamedVm>,
+    hub_tier: Option<(Vec<NodeName>, usize)>,
     epmd: EpmdLease,
 }
 
 impl VmCluster {
-    /// Starts every member, connects each pair, and returns once every member
-    /// sees every other. Must run inside a Tokio runtime, which hosts the
-    /// cluster's EPMD for the cluster's life.
+    /// Starts every member, connects each pair (or `hub_tier` Core/Worker edges),
+    /// and returns once topology and membership converge. Must run inside a Tokio
+    /// runtime, which hosts the cluster's EPMD for the cluster's life.
     ///
     /// # Errors
     ///
@@ -492,12 +599,21 @@ impl VmCluster {
             EpmdLease::start(EpmdStrategy::Private, SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let mut cluster = Self {
             members: Vec::new(),
+            hub_tier: config.hub_tier.clone(),
             epmd,
         };
         for (name, vm) in config.members {
-            let node = NamedNodeConfig::new(name.clone(), config.cookie.clone())
+            let mut node = NamedNodeConfig::new(name.clone(), config.cookie.clone())
                 .epmd(EpmdStrategy::External, cluster.epmd.address())
                 .listen(SocketAddr::from(([127, 0, 0, 1], 0)));
+            if let Some((ref cores, fanout_k)) = cluster.hub_tier {
+                let policy = if cores.iter().any(|c| c == &name) {
+                    TopologyPolicy::hub_core(cores.iter().cloned())
+                } else {
+                    TopologyPolicy::hub_worker(cores.iter().cloned(), fanout_k)
+                };
+                node = node.topology(policy);
+            }
             match NamedVm::start(vm, node).await {
                 Ok(member) => cluster.members.push(member),
                 Err(source) => {
@@ -514,8 +630,33 @@ impl VmCluster {
     }
 
     async fn connect_mesh(&self) -> Result<(), VmClusterError> {
+        let should_connect = |a: &NodeName, b: &NodeName| -> bool {
+            let Some((ref cores, fanout_k)) = self.hub_tier else {
+                return true;
+            };
+            let a_core = cores.iter().any(|c| c == a);
+            let b_core = cores.iter().any(|c| c == b);
+            if a_core && b_core {
+                return true;
+            }
+            if !a_core && b_core {
+                return select_worker_core_uplinks(a, cores, fanout_k)
+                    .iter()
+                    .any(|c| c == b);
+            }
+            if a_core && !b_core {
+                return select_worker_core_uplinks(b, cores, fanout_k)
+                    .iter()
+                    .any(|c| c == a);
+            }
+            false
+        };
+
         for (i, from) in self.members.iter().enumerate() {
             for to in &self.members[i + 1..] {
+                if !should_connect(&from.name(), &to.name()) {
+                    continue;
+                }
                 let mesh = || VmClusterError::Mesh {
                     from: from.name(),
                     to: to.name(),
@@ -526,9 +667,11 @@ impl VmCluster {
             }
         }
         let deadline = Instant::now() + MESH_TIMEOUT;
+        let mut all_names: Vec<NodeName> = self.members.iter().map(NamedVm::name).collect();
+        all_names.sort();
         for from in &self.members {
             for to in &self.members {
-                if from.name() == to.name() {
+                if from.name() == to.name() || !should_connect(&from.name(), &to.name()) {
                     continue;
                 }
                 while !from.connected_nodes().contains(&to.name()) {
@@ -536,6 +679,21 @@ impl VmCluster {
                         return Err(VmClusterError::Mesh {
                             from: from.name(),
                             to: to.name(),
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            if self.hub_tier.is_some() {
+                while {
+                    let mut m = from.cluster_members();
+                    m.sort();
+                    m != all_names
+                } {
+                    if Instant::now() >= deadline {
+                        return Err(VmClusterError::Mesh {
+                            from: from.name(),
+                            to: from.name(),
                         });
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;

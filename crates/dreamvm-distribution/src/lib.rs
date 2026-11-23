@@ -50,8 +50,19 @@
 pub mod cn_san_verifier;
 pub mod core_dist;
 pub mod error;
+pub mod stream_decode;
 pub mod tls_config;
+pub mod topology;
 
 pub use core_dist::*;
 pub use error::DistError;
+pub use stream_decode::{
+    EtfStreamDecoder, PreFilterDecision, StreamCompletedFrame, StreamFragTable, StreamTermStep,
+};
 pub use tls_config::{DistTlsConfig, PeerVerifyMode};
+pub use topology::{
+    DEFAULT_WORKER_FANOUT_K, DIST_HUB_META_TAG, DIST_HUB_ROUTE_TAG, HubMembershipSnapshot, HubRole,
+    HubRoutedEnvelope, MAX_HUB_ROUTE_TTL, TopologyPolicy, decode_hub_membership_body,
+    decode_hub_routed_body, decrement_hub_routed_body_ttl, encode_hub_membership_body,
+    encode_hub_routed_body, select_hub_relay, select_worker_core_uplinks,
+};

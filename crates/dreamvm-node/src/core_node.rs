@@ -41,7 +41,14 @@ use dreamvm_core_word::{
 };
 use dreamvm_distribution::core_dist::{
     CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, InboundSpawnSeqTrace,
-    OutboundSpawnReplyMode, RemoteWireRef, core_dist_ctrl_opcode_probe, detached_slab_to_term,
+    OutboundSpawnReplyMode, RemoteWireRef, SenderKey, core_dist_ctrl_opcode_probe,
+    detached_slab_to_term,
+};
+use dreamvm_distribution::topology::{
+    DIST_HUB_META_TAG, DIST_HUB_ROUTE_TAG, HubRole, MAX_HUB_ROUTE_TTL, TopologyPolicy,
+    decode_hub_membership_body, decode_hub_routed_body, decrement_hub_routed_body_ttl,
+    encode_hub_membership_body, encode_hub_routed_body, hub_node_hash, select_hub_relay,
+    select_worker_core_uplinks,
 };
 use erly_epmd_tokio::{
     EpmdClient, EpmdRegistration, EpmdTokioError, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW,
@@ -116,6 +123,8 @@ pub fn core_node_probe_wire_frame(frame_with_len: &[u8]) -> ScalarPair {
             Some(b'D') => 2,
             Some(b'E') => 3,
             Some(b'F') => 4,
+            Some(DIST_HUB_META_TAG) => 5,
+            Some(DIST_HUB_ROUTE_TAG) => 6,
             _ => 255,
         }
     } else {
@@ -945,11 +954,13 @@ fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
         | CorePeerCmd::DemonitorP { .. }
         | CorePeerCmd::SpawnReply { .. }
         | CorePeerCmd::UpdateTicktime { .. } => 32,
+        CorePeerCmd::RawRoutedFrame { body, .. } => body.len().saturating_add(16),
     }
 }
 
 enum CorePeerCmd {
     SendPid {
+        from_local_pid: Option<RawWord>,
         to_slot: NodeSlot,
         remote_id_serial: u64,
         payload: DetachedTerm,
@@ -1037,6 +1048,10 @@ enum CorePeerCmd {
         net_ticktime: Duration,
         tick_intensity: u32,
     },
+    RawRoutedFrame {
+        sender: SenderKey,
+        body: Vec<u8>,
+    },
 }
 
 enum CoreStream {
@@ -1107,10 +1122,25 @@ impl CoreWriteHalf {
     }
 }
 
+#[derive(Default)]
+struct HubMembershipState {
+    epoch: u64,
+    /// Authoritative `(epoch, direct_peers)` observed per `Core` node.
+    core_views: BTreeMap<NodeName, (u64, BTreeSet<NodeName>)>,
+    /// On a `Worker`: authoritative cluster member sets received per connected `Core` uplink.
+    uplink_views: BTreeMap<NodeName, BTreeSet<NodeName>>,
+}
+
 struct CoreSharedState {
     /// This node's name. A dynamic node (`DFLAG_NAME_ME`) holds `undefined@Host`
     /// until its first peer names it.
     local_name: RwLock<NodeName>,
+    /// Configured cluster connection topology (`FullMesh` default or `HubTier`).
+    topology: RwLock<TopologyPolicy>,
+    /// `hub_tier` membership synchronization state.
+    hub_state: Mutex<HubMembershipState>,
+    /// Virtual per-peer distribution state machines for 2-hop routed `Worker <-> Worker` peers.
+    routed_peers: Mutex<BTreeMap<NodeName, CoreDistPeer>>,
     /// Whether the node takes its name from its first peer.
     dynamic_name: AtomicBool,
     /// Whether the node still waits for a peer to assign its name.
@@ -1381,6 +1411,465 @@ impl CoreSharedState {
                 cause,
             });
         }
+        if removed_matching {
+            self.on_hub_direct_peer_removed(peer_name);
+        }
+    }
+
+    fn topology(&self) -> TopologyPolicy {
+        self.topology
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn should_route_via_core(&self, peer: &NodeName) -> bool {
+        self.topology()
+            .should_route_via_core(&self.local_name(), peer)
+    }
+
+    fn connected_core_peers(&self) -> Vec<NodeName> {
+        let policy = self.topology();
+        let TopologyPolicy::HubTier { ref core_nodes, .. } = policy else {
+            return Vec::new();
+        };
+        let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<NodeName> = guard
+            .iter()
+            .filter(|(name, entry)| {
+                !entry.handle.is_closed() && core_nodes.iter().any(|c| c == *name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn connected_peer_handles(&self) -> Vec<CorePeerHandle> {
+        let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter(|e| !e.handle.is_closed())
+            .map(|e| e.handle.clone())
+            .collect()
+    }
+
+    fn cluster_members(&self) -> Vec<NodeName> {
+        let local = self.local_name();
+        let policy = self.topology();
+        let direct_handles = self.connected_peer_handles();
+        let mut set = BTreeSet::new();
+        set.insert(local.clone());
+        for h in &direct_handles {
+            set.insert(h.peer_name.clone());
+        }
+        match policy {
+            TopologyPolicy::FullMesh => {}
+            TopologyPolicy::HubTier {
+                role: HubRole::Core,
+                ref core_nodes,
+                ..
+            } => {
+                let live_cores: BTreeSet<NodeName> = core::iter::once(local)
+                    .chain(
+                        direct_handles
+                            .iter()
+                            .map(|h| h.peer_name.clone())
+                            .filter(|n| core_nodes.iter().any(|c| c == n)),
+                    )
+                    .collect();
+                let hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+                for core_name in &live_cores {
+                    if let Some((_, peers)) = hub.core_views.get(core_name) {
+                        set.extend(peers.iter().cloned());
+                    }
+                }
+            }
+            TopologyPolicy::HubTier {
+                role: HubRole::Worker,
+                ref core_nodes,
+                ..
+            } => {
+                let hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+                for h in &direct_handles {
+                    if core_nodes.iter().any(|c| c == &h.peer_name)
+                        && let Some(view) = hub.uplink_views.get(&h.peer_name)
+                    {
+                        set.extend(view.iter().cloned());
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn build_core_hub_snapshot(&self, bump_epoch: bool) -> Option<Vec<u8>> {
+        let policy = self.topology();
+        let TopologyPolicy::HubTier {
+            role: HubRole::Core,
+            ref core_nodes,
+            ..
+        } = policy
+        else {
+            return None;
+        };
+        let local = self.local_name();
+        let direct_handles = self.connected_peer_handles();
+        let direct_names: BTreeSet<NodeName> =
+            direct_handles.iter().map(|h| h.peer_name.clone()).collect();
+
+        let mut hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+        if bump_epoch || hub.epoch == 0 {
+            hub.epoch = hub.epoch.saturating_add(1);
+        }
+        let epoch = hub.epoch;
+        hub.core_views
+            .insert(local.clone(), (epoch, direct_names.clone()));
+
+        let live_cores: BTreeSet<NodeName> = core::iter::once(local.clone())
+            .chain(
+                direct_names
+                    .iter()
+                    .filter(|n| core_nodes.iter().any(|c| c == *n))
+                    .cloned(),
+            )
+            .collect();
+        let mut members_set: BTreeSet<NodeName> = live_cores.clone();
+        let mut worker_owners: Vec<(NodeName, NodeName)> = Vec::new();
+        for p in &direct_names {
+            worker_owners.push((p.clone(), local.clone()));
+        }
+        for c in &live_cores {
+            if let Some((_, c_peers)) = hub.core_views.get(c) {
+                members_set.extend(c_peers.iter().cloned());
+                if c != &local {
+                    for p in c_peers {
+                        if !core_nodes.iter().any(|cn| cn == p) {
+                            worker_owners.push((p.clone(), c.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        drop(hub);
+
+        let members: Vec<NodeName> = members_set.into_iter().collect();
+        encode_hub_membership_body(epoch, &members, &worker_owners)
+    }
+
+    fn sync_hub_membership_after_peer_change(&self) {
+        let policy = self.topology();
+        if !policy.is_hub_tier() {
+            return;
+        }
+        if let Some(body) = self.build_core_hub_snapshot(true) {
+            for h in self.connected_peer_handles() {
+                let _ = h.enqueue_with(
+                    CorePeerCmd::RawRoutedFrame {
+                        sender: SenderKey::Anonymous,
+                        body: body.clone(),
+                    },
+                    TxAdmission::Uncounted,
+                );
+            }
+        }
+        self.evict_unreachable_routed_peers();
+    }
+
+    fn on_hub_direct_peer_removed(&self, peer_name: &NodeName) {
+        if !self.topology().is_hub_tier() {
+            return;
+        }
+        {
+            let mut hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+            hub.uplink_views.remove(peer_name);
+        }
+        self.sync_hub_membership_after_peer_change();
+    }
+
+    fn handle_inbound_hub_membership(&self, peer_name: &NodeName, body: &[u8]) -> bool {
+        let Some(snap) = decode_hub_membership_body(body) else {
+            return false;
+        };
+        let policy = self.topology();
+        match policy {
+            TopologyPolicy::FullMesh => true,
+            TopologyPolicy::HubTier {
+                role: HubRole::Core,
+                ref core_nodes,
+                ..
+            } => {
+                if !core_nodes.iter().any(|c| c == peer_name) {
+                    return true;
+                }
+                let peer_direct: BTreeSet<NodeName> = snap
+                    .worker_owners
+                    .iter()
+                    .filter(|(_, c)| c == peer_name)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                let updated = {
+                    let mut hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let newer = hub
+                        .core_views
+                        .get(peer_name)
+                        .is_none_or(|(old_ep, old_set)| {
+                            snap.epoch > *old_ep
+                                || (snap.epoch == *old_ep && *old_set != peer_direct)
+                        });
+                    if newer {
+                        hub.core_views
+                            .insert(peer_name.clone(), (snap.epoch, peer_direct));
+                    }
+                    newer
+                };
+                if updated && let Some(merged_body) = self.build_core_hub_snapshot(false) {
+                    // Push updated cluster membership down to attached Worker spokes only (loop-free!).
+                    for h in self.connected_peer_handles() {
+                        if !core_nodes.iter().any(|c| c == &h.peer_name) {
+                            let _ = h.enqueue_with(
+                                CorePeerCmd::RawRoutedFrame {
+                                    sender: SenderKey::Anonymous,
+                                    body: merged_body.clone(),
+                                },
+                                TxAdmission::Uncounted,
+                            );
+                        }
+                    }
+                }
+                self.evict_unreachable_routed_peers();
+                true
+            }
+            TopologyPolicy::HubTier {
+                role: HubRole::Worker,
+                ref core_nodes,
+                ..
+            } => {
+                if !core_nodes.iter().any(|c| c == peer_name) {
+                    return true;
+                }
+                {
+                    let mut hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+                    hub.uplink_views
+                        .insert(peer_name.clone(), snap.members.into_iter().collect());
+                }
+                self.evict_unreachable_routed_peers();
+                true
+            }
+        }
+    }
+
+    fn evict_unreachable_routed_peers(&self) {
+        let live: BTreeSet<NodeName> = self.cluster_members().into_iter().collect();
+        let has_uplink = !self.connected_core_peers().is_empty();
+        let evicted: Vec<(NodeName, CoreDistPeer)> = {
+            let mut routed = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
+            let dead_keys: Vec<NodeName> = routed
+                .keys()
+                .filter(|k| !has_uplink || !live.contains(*k))
+                .cloned()
+                .collect();
+            dead_keys
+                .into_iter()
+                .filter_map(|k| routed.remove(&k).map(|vp| (k, vp)))
+                .collect()
+        };
+        for (dead_node, mut vpeer) in evicted {
+            let _ = vpeer.on_nodedown(
+                &self.dir,
+                &self.atoms,
+                Some(NodeDownReason::ConnectionClosed),
+            );
+            self.fire_node_watches(&dead_node);
+        }
+    }
+
+    fn ensure_routed_peer_entry<'a>(
+        &self,
+        map: &'a mut BTreeMap<NodeName, CoreDistPeer>,
+        peer: &NodeName,
+        hint_slot: Option<NodeSlot>,
+    ) -> &'a mut CoreDistPeer {
+        map.entry(peer.clone()).or_insert_with(|| {
+            let creation = hint_slot
+                .and_then(|s| self.nodes.resolve(s))
+                .filter(|(n, _)| n == peer.as_str())
+                .map_or(DEFAULT_STATIC_CREATION, |(_, cr)| cr);
+            let mut vp = CoreDistPeer::new(
+                self.vm_identity(),
+                peer.as_str(),
+                creation,
+                core_default_dflags(true),
+                &self.atoms,
+                &self.nodes,
+            );
+            vp.disable_out_atom_cache = true;
+            vp.framer.local_funs = self
+                .local_funs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            vp.export_stubs = self
+                .export_stubs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            vp
+        })
+    }
+
+    fn route_inner_frames(
+        &self,
+        dst: &NodeName,
+        sender_key_u64: u64,
+        inner_frames: Vec<Vec<u8>>,
+        admission: TxAdmission,
+    ) -> Result<(), CoreNodeError> {
+        if inner_frames.is_empty() {
+            return Ok(());
+        }
+        let cores = self.connected_core_peers();
+        let Some(relay_core) = select_hub_relay(sender_key_u64, dst, &cores) else {
+            return Err(CoreNodeError::NotConnected { peer: dst.clone() });
+        };
+        let handle = self
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(relay_core)
+            .filter(|e| !e.handle.is_closed())
+            .map(|e| e.handle.clone())
+            .ok_or_else(|| CoreNodeError::NotConnected { peer: dst.clone() })?;
+        let local = self.local_name();
+        let src_hash = hub_node_hash(local.as_str().as_bytes());
+        let sender = SenderKey::Routed {
+            src_hash,
+            sender_key: sender_key_u64,
+        };
+        for inner in inner_frames {
+            let wrapped = encode_hub_routed_body(
+                MAX_HUB_ROUTE_TTL,
+                local.as_str(),
+                dst.as_str(),
+                sender_key_u64,
+                &inner,
+            )
+            .ok_or(CoreNodeError::CoreDist(CoreDistErr::Encode(
+                EtfEncodeErr::SystemLimit,
+            )))?;
+            handle.enqueue_with(
+                CorePeerCmd::RawRoutedFrame {
+                    sender,
+                    body: wrapped,
+                },
+                admission,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn with_routed_peer_tx<F>(
+        &self,
+        dst: &NodeName,
+        hint_slot: Option<NodeSlot>,
+        sender_key_u64: u64,
+        admission: TxAdmission,
+        f: F,
+    ) -> Result<(), CoreNodeError>
+    where
+        F: FnOnce(&mut CoreDistPeer) -> Result<(), CoreDistErr>,
+    {
+        if self.connected_core_peers().is_empty() {
+            return Err(CoreNodeError::NotConnected { peer: dst.clone() });
+        }
+        let frames = {
+            let mut map = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
+            let vp = self.ensure_routed_peer_entry(&mut map, dst, hint_slot);
+            f(vp)?;
+            let mut out = Vec::new();
+            while let Some((_, body)) = vp.pop_next_wire_parts() {
+                out.push(body);
+            }
+            out
+        };
+        self.route_inner_frames(dst, sender_key_u64, frames, admission)
+    }
+
+    fn forward_hub_routed_on_core(
+        &self,
+        from_peer: &NodeName,
+        raw_body: &[u8],
+    ) -> Result<(), CoreNodeDownCause> {
+        let Some(env) = decode_hub_routed_body(raw_body) else {
+            return Err(CoreNodeDownCause::BadFrame);
+        };
+        let policy = self.topology();
+        if !policy.is_core_node(from_peer) && env.src_node != from_peer.as_str() {
+            return Err(CoreNodeDownCause::BadFrame);
+        }
+        let Ok(dst_node) = NodeName::parse(env.dst_node) else {
+            return Err(CoreNodeDownCause::BadFrame);
+        };
+        let Some(forwarded) = decrement_hub_routed_body_ttl(raw_body) else {
+            return Ok(());
+        };
+        let src_hash = hub_node_hash(env.src_node.as_bytes());
+        let sender = SenderKey::Routed {
+            src_hash,
+            sender_key: env.sender_key,
+        };
+
+        // 1. Direct attached destination (`Core -> Worker` or `Core -> Core`).
+        let direct_dst = {
+            let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(&dst_node)
+                .filter(|e| !e.handle.is_closed())
+                .map(|e| e.handle.clone())
+        };
+        if let Some(handle) = direct_dst {
+            let _ = handle.enqueue_with(
+                CorePeerCmd::RawRoutedFrame {
+                    sender,
+                    body: forwarded,
+                },
+                TxAdmission::Uncounted,
+            );
+            return Ok(());
+        }
+
+        // 2. Multi-core hop (`Worker -> Core 1 -> Core 2 -> Worker`) when `worker_fanout_k < C`.
+        let owner_cores: Vec<NodeName> = {
+            let hub = self.hub_state.lock().unwrap_or_else(|e| e.into_inner());
+            let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            hub.core_views
+                .iter()
+                .filter(|(core_name, (_, attached))| {
+                    attached.contains(&dst_node)
+                        && peers.get(*core_name).is_some_and(|e| !e.handle.is_closed())
+                })
+                .map(|(core_name, _)| core_name.clone())
+                .collect()
+        };
+        if let Some(next_core) = select_hub_relay(env.sender_key, &dst_node, &owner_cores) {
+            let next_handle = {
+                let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(next_core)
+                    .filter(|e| !e.handle.is_closed())
+                    .map(|e| e.handle.clone())
+            };
+            if let Some(h) = next_handle {
+                let _ = h.enqueue_with(
+                    CorePeerCmd::RawRoutedFrame {
+                        sender,
+                        body: forwarded,
+                    },
+                    TxAdmission::Uncounted,
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1425,6 +1914,9 @@ impl CoreDreamNode {
         let dist_buf_busy_limit = dir.dist_buf_busy_limit();
         let shared = Arc::new(CoreSharedState {
             local_name: RwLock::new(local_name),
+            topology: RwLock::new(TopologyPolicy::FullMesh),
+            hub_state: Mutex::new(HubMembershipState::default()),
+            routed_peers: Mutex::new(BTreeMap::new()),
             dynamic_name: AtomicBool::new(false),
             awaiting_name: AtomicBool::new(false),
             name_assigned: std::sync::RwLock::new(None),
@@ -1539,6 +2031,96 @@ impl CoreDreamNode {
         self.connect_timeout = connect;
         self.handshake_timeout = handshake;
         self
+    }
+
+    /// Configures the cluster [`TopologyPolicy`] (`full_mesh` default or `hub_tier`).
+    #[must_use]
+    pub fn with_topology(self, topology: TopologyPolicy) -> Self {
+        self.set_topology(topology);
+        self
+    }
+
+    /// Updates the cluster [`TopologyPolicy`] (`full_mesh` or `hub_tier`).
+    pub fn set_topology(&self, topology: TopologyPolicy) {
+        *self
+            .shared
+            .topology
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = topology;
+        self.shared.sync_hub_membership_after_peer_change();
+    }
+
+    /// Returns the active [`TopologyPolicy`].
+    #[must_use]
+    pub fn topology(&self) -> TopologyPolicy {
+        self.shared.topology()
+    }
+
+    /// Returns `true` when traffic to `peer` routes via a `Core` relay under `hub_tier`.
+    #[must_use]
+    pub fn should_route_via_core(&self, peer: &NodeName) -> bool {
+        self.shared.should_route_via_core(peer)
+    }
+
+    /// Returns `true` when at least one declared `Core` uplink is currently connected.
+    #[must_use]
+    pub fn has_connected_core_uplink(&self) -> bool {
+        !self.shared.connected_core_peers().is_empty()
+    }
+
+    /// Returns the full cluster membership view (`dreamvm_cluster:members/0`), including
+    /// `hub_tier` edge `Worker`s reachable via `Core` relays without direct Worker sockets.
+    #[must_use]
+    pub fn cluster_members(&self) -> Vec<NodeName> {
+        self.shared.cluster_members()
+    }
+
+    /// Deterministically selects up to `worker_fanout_k` `Core` uplinks for this `Worker` node.
+    #[must_use]
+    pub fn selected_core_uplinks(&self) -> Vec<NodeName> {
+        match self.shared.topology() {
+            TopologyPolicy::HubTier {
+                role: HubRole::Worker,
+                core_nodes,
+                worker_fanout_k,
+            } => select_worker_core_uplinks(&self.local_name(), &core_nodes, worker_fanout_k),
+            TopologyPolicy::HubTier {
+                role: HubRole::Core,
+                core_nodes,
+                ..
+            } => core_nodes
+                .into_iter()
+                .filter(|c| c != &self.local_name())
+                .collect(),
+            TopologyPolicy::FullMesh => Vec::new(),
+        }
+    }
+
+    /// Dials configured `hub_tier` uplinks (`<= worker_fanout_k` `Core` nodes on a `Worker`,
+    /// or peer `Core` nodes on a `Core`), returning how many uplinks are connected.
+    ///
+    /// # Errors
+    /// Returns the last [`CoreNodeError`] if zero uplinks could be connected.
+    pub async fn connect_topology_uplinks(&self) -> Result<usize, CoreNodeError> {
+        let targets = self.selected_core_uplinks();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut connected = 0usize;
+        let mut last_err = None;
+        for core_peer in &targets {
+            match self.connect_node(core_peer).await {
+                Ok(true) => connected += 1,
+                Ok(false) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if connected == 0
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
+        Ok(connected)
     }
 
     /// Suspends `pid` on the connection to `peer` while it is busy (OTP's
@@ -2381,6 +2963,7 @@ impl Disconnect {
             peer: peer.clone(),
             cause: CoreNodeDownCause::Disconnect,
         });
+        node.shared.on_hub_direct_peer_removed(peer);
     }
 }
 
@@ -2411,6 +2994,17 @@ impl CoreDreamNode {
                 peer: peer_name,
                 cause: CoreNodeDownCause::NetKernelTerminated,
             });
+        }
+        let routed: Vec<(NodeName, CoreDistPeer)> = {
+            let mut guard = self
+                .shared
+                .routed_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            core::mem::take(&mut *guard).into_iter().collect()
+        };
+        for (_, mut vpeer) in routed {
+            let _ = vpeer.on_nodedown(&self.shared.dir, &self.shared.atoms, None);
         }
     }
 
@@ -2555,16 +3149,82 @@ impl CoreDreamNode {
         trace_token: Option<DetachedTerm>,
         admission: TxAdmission,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_with(
-            CorePeerCmd::SendPid {
-                to_slot,
-                remote_id_serial,
-                payload,
-                trace_token,
-            },
+        self.send_detached_to_pid_from_with(
+            peer,
+            None,
+            to_slot,
+            remote_id_serial,
+            payload,
+            trace_token,
             admission,
         )
+    }
+
+    /// Sender-attributed [`Self::send_detached_to_pid`] with an explicit [`TxAdmission`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_detached_to_pid_from_with(
+        &self,
+        peer: &NodeName,
+        from_local_pid: Option<RawWord>,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+        admission: TxAdmission,
+    ) -> Result<(), CoreNodeError> {
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_with(
+                CorePeerCmd::SendPid {
+                    from_local_pid,
+                    to_slot,
+                    remote_id_serial,
+                    payload,
+                    trace_token,
+                },
+                admission,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let sender_key_u64 = from_local_pid.map_or(0, |p| p.0);
+                let sender = from_local_pid.map_or(SenderKey::Anonymous, |p| SenderKey::Pid(p.0));
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(to_slot),
+                    sender_key_u64,
+                    admission,
+                    |vp| {
+                        with_detached_term_read(&payload, |pay_tr, pay_w| match trace_token {
+                            None => vp.send_dop_send_ext_pid_detached_from(
+                                sender,
+                                pay_tr,
+                                to_slot,
+                                remote_id_serial,
+                                pay_w,
+                                None,
+                                atoms,
+                                nodes,
+                            ),
+                            Some(ref tok_term) => {
+                                with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                                    vp.send_dop_send_ext_pid_detached_from(
+                                        sender,
+                                        pay_tr,
+                                        to_slot,
+                                        remote_id_serial,
+                                        pay_w,
+                                        Some((tok_tr, tok_w)),
+                                        atoms,
+                                        nodes,
+                                    )
+                                })
+                            }
+                        })
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to a remote PID (`DOP_SEND`).
@@ -2620,16 +3280,49 @@ impl CoreDreamNode {
         trace_token: Option<DetachedTerm>,
         admission: TxAdmission,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_with(
-            CorePeerCmd::RegSend {
-                from_local_pid,
-                to_name_atom,
-                payload,
-                trace_token,
-            },
-            admission,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_with(
+                CorePeerCmd::RegSend {
+                    from_local_pid,
+                    to_name_atom,
+                    payload,
+                    trace_token,
+                },
+                admission,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared
+                    .with_routed_peer_tx(peer, None, from_local_pid.0, admission, |vp| {
+                        with_detached_term_read(&payload, |pay_tr, pay_w| match trace_token {
+                            None => vp.send_dop_reg_send_turn_read(
+                                pay_tr,
+                                from_local_pid,
+                                to_name_atom,
+                                pay_w,
+                                None,
+                                atoms,
+                                nodes,
+                            ),
+                            Some(ref tok_term) => {
+                                with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                                    vp.send_dop_reg_send_turn_read(
+                                        pay_tr,
+                                        from_local_pid,
+                                        to_name_atom,
+                                        pay_w,
+                                        Some((tok_tr, tok_w)),
+                                        atoms,
+                                        nodes,
+                                    )
+                                })
+                            }
+                        })
+                    })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to `{RegName, Peer}` (`DOP_REG_SEND`).
@@ -2664,15 +3357,28 @@ impl CoreDreamNode {
         to_slot: NodeSlot,
         remote_id_serial: u64,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::Link {
-                from_local_pid,
-                to_slot,
-                remote_id_serial,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::Link {
+                    from_local_pid,
+                    to_slot,
+                    remote_id_serial,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(to_slot),
+                    from_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| vp.send_dop_link(from_local_pid, to_slot, remote_id_serial, atoms, nodes),
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_UNLINK_ID (35)`.
@@ -2687,16 +3393,41 @@ impl CoreDreamNode {
         to_slot: NodeSlot,
         remote_id_serial: u64,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::UnlinkId {
-                unlink_id,
-                from_local_pid,
-                to_slot,
-                remote_id_serial,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::UnlinkId {
+                    unlink_id,
+                    from_local_pid,
+                    to_slot,
+                    remote_id_serial,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(to_slot),
+                    from_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        let mut ext_slab = DetachedEtfSlab::new();
+                        let to_w =
+                            alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
+                        vp.send_dop_unlink_id(
+                            unlink_id,
+                            from_local_pid,
+                            &ext_slab.as_turn_read(),
+                            to_w,
+                            atoms,
+                            nodes,
+                        )
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_MONITOR_P (19)` targeting a remote PID or registered name; its
@@ -2712,16 +3443,42 @@ impl CoreDreamNode {
         mon_ref_id: u64,
         tag: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::MonitorP {
-                watcher_local_pid,
-                target,
-                mon_ref_id,
-                tag,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::MonitorP {
+                    watcher_local_pid,
+                    target,
+                    mon_ref_id,
+                    tag,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let hint_slot = match target {
+                    CoreMonitorTarget::Pid { node_slot, .. } => Some(node_slot),
+                    CoreMonitorTarget::RegisteredName { .. } => None,
+                };
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    hint_slot,
+                    watcher_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        vp.send_dop_monitor_p(
+                            watcher_local_pid,
+                            target,
+                            mon_ref_id,
+                            tag,
+                            atoms,
+                            nodes,
+                        )
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_DEMONITOR_P (20)`.
@@ -2735,15 +3492,30 @@ impl CoreDreamNode {
         target: CoreMonitorTarget,
         mon_ref_id: u64,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::DemonitorP {
-                watcher_local_pid,
-                target,
-                mon_ref_id,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::DemonitorP {
+                    watcher_local_pid,
+                    target,
+                    mon_ref_id,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    None,
+                    watcher_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        vp.send_dop_demonitor_p(watcher_local_pid, target, mon_ref_id, atoms, nodes)
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_EXIT` / `DOP_PAYLOAD_EXIT`.
@@ -2758,16 +3530,41 @@ impl CoreDreamNode {
         remote_id_serial: u64,
         reason: DetachedTerm,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::Exit {
-                from_local_pid,
-                to_slot,
-                remote_id_serial,
-                reason,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::Exit {
+                    from_local_pid,
+                    to_slot,
+                    remote_id_serial,
+                    reason,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(to_slot),
+                    from_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        with_detached_term_read(&reason, |reason_tr, reason_w| {
+                            vp.send_dop_exit_turn_read(
+                                from_local_pid,
+                                to_slot,
+                                remote_id_serial,
+                                reason_tr,
+                                reason_w,
+                                atoms,
+                                nodes,
+                            )
+                        })
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_EXIT2` / `DOP_PAYLOAD_EXIT2`.
@@ -2782,16 +3579,41 @@ impl CoreDreamNode {
         remote_id_serial: u64,
         reason: DetachedTerm,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::Exit2 {
-                from_local_pid,
-                to_slot,
-                remote_id_serial,
-                reason,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::Exit2 {
+                    from_local_pid,
+                    to_slot,
+                    remote_id_serial,
+                    reason,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(to_slot),
+                    from_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        with_detached_term_read(&reason, |reason_tr, reason_w| {
+                            vp.send_dop_exit2_turn_read(
+                                from_local_pid,
+                                to_slot,
+                                remote_id_serial,
+                                reason_tr,
+                                reason_w,
+                                atoms,
+                                nodes,
+                            )
+                        })
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `exit(Alias, Reason)` to a process alias on `peer`
@@ -2806,15 +3628,39 @@ impl CoreDreamNode {
         remote_alias_ref: RemoteWireRef,
         reason: DetachedTerm,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::AliasExit {
-                from_local_pid,
-                remote_alias_ref,
-                reason,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::AliasExit {
+                    from_local_pid,
+                    remote_alias_ref,
+                    reason,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(remote_alias_ref.node_slot),
+                    from_local_pid.0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        with_detached_term_read(&reason, |reason_tr, reason_w| {
+                            vp.send_dop_altact_alias_exit_turn_read(
+                                from_local_pid,
+                                remote_alias_ref,
+                                reason_tr,
+                                reason_w,
+                                atoms,
+                                nodes,
+                            )
+                        })
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_ALIAS_SEND (33)`.
@@ -2849,16 +3695,54 @@ impl CoreDreamNode {
         trace_token: Option<DetachedTerm>,
         admission: TxAdmission,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_with(
-            CorePeerCmd::AliasSend {
-                from_local_pid,
-                remote_alias_ref,
-                payload,
-                trace_token,
-            },
-            admission,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_with(
+                CorePeerCmd::AliasSend {
+                    from_local_pid,
+                    remote_alias_ref,
+                    payload,
+                    trace_token,
+                },
+                admission,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(remote_alias_ref.node_slot),
+                    from_local_pid.0,
+                    admission,
+                    |vp| {
+                        with_detached_term_read(&payload, |pay_tr, pay_w| match trace_token {
+                            None => vp.send_dop_alias_send_turn_read(
+                                pay_tr,
+                                from_local_pid,
+                                remote_alias_ref,
+                                pay_w,
+                                None,
+                                atoms,
+                                nodes,
+                            ),
+                            Some(ref tok_term) => {
+                                with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                                    vp.send_dop_alias_send_turn_read(
+                                        pay_tr,
+                                        from_local_pid,
+                                        remote_alias_ref,
+                                        pay_w,
+                                        Some((tok_tr, tok_w)),
+                                        atoms,
+                                        nodes,
+                                    )
+                                })
+                            }
+                        })
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_SPAWN_REQUEST (29)` while recording caller-local `{reply, ...}`,
@@ -2883,24 +3767,89 @@ impl CoreDreamNode {
         monitor_tag: Option<DetachedTerm>,
         trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::SpawnRequest {
-                req_ref_id,
-                from_local_pid,
-                group_leader,
-                mod_atom,
-                fun_atom,
-                arity,
-                opts_list,
-                arg_list,
-                reply_mode,
-                reply_tag,
-                monitor_tag,
-                trace_token,
-            },
-            true,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::SpawnRequest {
+                    req_ref_id,
+                    from_local_pid,
+                    group_leader,
+                    mod_atom,
+                    fun_atom,
+                    arity,
+                    opts_list,
+                    arg_list,
+                    reply_mode,
+                    reply_tag,
+                    monitor_tag,
+                    trace_token,
+                },
+                true,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    None,
+                    from_local_pid.0,
+                    TxAdmission::Refuse,
+                    |vp| {
+                        vp.register_outbound_spawn_policy(
+                            req_ref_id,
+                            from_local_pid,
+                            reply_mode,
+                            reply_tag,
+                            monitor_tag,
+                        );
+                        with_detached_term_read(&opts_list, |opts_tr, opts_w| {
+                            with_detached_term_read(&arg_list, |args_tr, args_w| {
+                                with_detached_term_read(&group_leader, |gl_tr, gl_w| {
+                                    match trace_token {
+                                        None => vp.send_dop_spawn_request_turn_read(
+                                            req_ref_id,
+                                            from_local_pid,
+                                            gl_tr,
+                                            gl_w,
+                                            mod_atom,
+                                            fun_atom,
+                                            arity,
+                                            opts_tr,
+                                            opts_w,
+                                            args_tr,
+                                            args_w,
+                                            None,
+                                            atoms,
+                                            nodes,
+                                        ),
+                                        Some(ref tok_term) => {
+                                            with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                                                vp.send_dop_spawn_request_turn_read(
+                                                    req_ref_id,
+                                                    from_local_pid,
+                                                    gl_tr,
+                                                    gl_w,
+                                                    mod_atom,
+                                                    fun_atom,
+                                                    arity,
+                                                    opts_tr,
+                                                    opts_w,
+                                                    args_tr,
+                                                    args_w,
+                                                    Some((tok_tr, tok_w)),
+                                                    atoms,
+                                                    nodes,
+                                                )
+                                            })
+                                        }
+                                    }
+                                })
+                            })
+                        })
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Sends `DOP_SPAWN_REPLY (31)`.
@@ -2916,21 +3865,45 @@ impl CoreDreamNode {
         flags: u64,
         result: Result<RawWord, u32>,
     ) -> Result<(), CoreNodeError> {
-        let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
-            CorePeerCmd::SpawnReply {
-                remote_req_ref,
-                to_slot,
-                to_id_serial,
-                flags,
-                result,
-            },
-            false,
-        )
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_cmd(
+                CorePeerCmd::SpawnReply {
+                    remote_req_ref,
+                    to_slot,
+                    to_id_serial,
+                    flags,
+                    result,
+                },
+                false,
+            ),
+            Err(_) if self.should_route_via_core(peer) => {
+                let atoms = &self.shared.atoms;
+                let nodes = &self.shared.nodes;
+                self.shared.with_routed_peer_tx(
+                    peer,
+                    Some(to_slot),
+                    0,
+                    TxAdmission::Uncounted,
+                    |vp| {
+                        vp.send_dop_spawn_reply(
+                            remote_req_ref,
+                            to_slot,
+                            to_id_serial,
+                            flags,
+                            result,
+                            None,
+                            atoms,
+                            nodes,
+                        )
+                    },
+                )
+            }
+            Err(err) => Err(err),
+        }
     }
 
-    /// Broadcasts local process termination across all connected peers so remote links and
-    /// inbound monitors receive `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_MONITOR_P_EXIT`.
+    /// Broadcasts local process termination across all connected AND `hub_tier`-routed peers
+    /// so remote links and inbound monitors receive `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_MONITOR_P_EXIT`.
     pub fn notify_local_process_exit(
         &self,
         local_pid: RawWord,
@@ -2949,6 +3922,44 @@ impl CoreDreamNode {
                     seq_token: seq_token.clone(),
                 },
                 false,
+            );
+        }
+        let routed_outbound: Vec<(NodeName, Vec<Vec<u8>>)> = {
+            let mut map = self
+                .shared
+                .routed_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut collected = Vec::new();
+            for (peer_name, vp) in map.iter_mut() {
+                let mut traced = Vec::new();
+                let _ = with_detached_term_read(&reason, |tr, reason_w| {
+                    vp.notify_local_process_exit(
+                        local_pid,
+                        tr,
+                        reason_w,
+                        seq_token.as_ref(),
+                        &mut traced,
+                        &self.shared.atoms,
+                        &self.shared.nodes,
+                    )
+                });
+                let mut frames = Vec::new();
+                while let Some((_, body)) = vp.pop_next_wire_parts() {
+                    frames.push(body);
+                }
+                if !frames.is_empty() {
+                    collected.push((peer_name.clone(), frames));
+                }
+            }
+            collected
+        };
+        for (dst_peer, frames) in routed_outbound {
+            let _ = self.shared.route_inner_frames(
+                &dst_peer,
+                local_pid.0,
+                frames,
+                TxAdmission::Uncounted,
             );
         }
     }
@@ -3782,6 +4793,7 @@ fn admit_connected_peer(
                     connection_id: conn_id,
                 });
             }
+            shared.sync_hub_membership_after_peer_change();
             shared.peer_admitted_notify.notify_waiters();
             true
         }
@@ -4222,6 +5234,23 @@ fn process_inbound_rx_buf(
         }
         let frame_slice = rx_buf.get(pos..pos + 4 + len).unwrap_or(&[]);
         let body = after_len.get(..len).unwrap_or(&[]);
+        if len >= 2 && body.first() == Some(&131) {
+            match body.get(1).copied() {
+                Some(DIST_HUB_META_TAG) => {
+                    if !shared.handle_inbound_hub_membership(peer_name, body) {
+                        return Err(CoreNodeDownCause::BadFrame);
+                    }
+                    pos += 4 + len;
+                    continue;
+                }
+                Some(DIST_HUB_ROUTE_TAG) => {
+                    process_inbound_hub_routed_frame(shared, peer_name, body)?;
+                    pos += 4 + len;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let wire_slice: &[u8] = if len > 0 && body.first() == Some(&b'p') {
             normalize_passthrough_to_dist_header(
                 body,
@@ -4779,6 +5808,123 @@ fn normalize_passthrough_to_dist_header(
     Ok(())
 }
 
+fn process_inbound_hub_routed_frame(
+    shared: &CoreSharedState,
+    from_peer: &NodeName,
+    body: &[u8],
+) -> Result<(), CoreNodeDownCause> {
+    let Some(env) = decode_hub_routed_body(body) else {
+        return Err(CoreNodeDownCause::BadFrame);
+    };
+    let policy = shared.topology();
+    if !policy.is_core_node(from_peer) && env.src_node != from_peer.as_str() {
+        return Err(CoreNodeDownCause::BadFrame);
+    }
+    let local = shared.local_name();
+    if env.dst_node != local.as_str() {
+        if matches!(
+            policy,
+            TopologyPolicy::HubTier {
+                role: HubRole::Core,
+                ..
+            }
+        ) {
+            return shared.forward_hub_routed_on_core(from_peer, body);
+        }
+        return Err(CoreNodeDownCause::BadFrame);
+    }
+
+    let Ok(src_name) = NodeName::parse(env.src_node) else {
+        return Err(CoreNodeDownCause::BadFrame);
+    };
+    let Ok(inner_len) = u32::try_from(env.inner_frame.len()) else {
+        return Err(CoreNodeDownCause::BadFrame);
+    };
+    let mut inner_wire = Vec::with_capacity(4 + env.inner_frame.len());
+    inner_wire.extend_from_slice(&inner_len.to_be_bytes());
+    inner_wire.extend_from_slice(env.inner_frame);
+
+    let reply_frames = {
+        let mut routed = shared
+            .routed_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vp = shared.ensure_routed_peer_entry(&mut routed, &src_name, None);
+        let events = vp
+            .feed_wire_bytes(&inner_wire, &shared.atoms, &shared.nodes, &shared.dir)
+            .map_err(|_| CoreNodeDownCause::BadFrame)?
+            .events;
+        for ev in events {
+            match ev {
+                CoreDistEvent::SpawnRequest {
+                    request_ref,
+                    from_slot,
+                    from_id_serial,
+                    module_atom,
+                    function_atom,
+                    arity,
+                    opts,
+                    arg_list,
+                    group_leader,
+                    seq_trace,
+                } => {
+                    if shared.auto_spawn_beam_actors.load(Ordering::Acquire) {
+                        handle_inbound_beam_spawn_request(
+                            shared,
+                            vp,
+                            request_ref,
+                            from_slot,
+                            from_id_serial,
+                            module_atom,
+                            function_atom,
+                            arity,
+                            opts,
+                            &arg_list,
+                            group_leader,
+                            seq_trace.as_deref(),
+                        );
+                    } else {
+                        shared.push_node_event(CoreNodeEvent::SpawnRequest {
+                            peer: src_name.clone(),
+                            request_ref,
+                            from_slot,
+                            from_id_serial,
+                            module_atom,
+                            function_atom,
+                            arity,
+                            opts,
+                            arg_list,
+                            group_leader,
+                        });
+                    }
+                }
+                CoreDistEvent::UnlinkAck {
+                    unlink_id,
+                    local_pid,
+                } => {
+                    shared.push_node_event(CoreNodeEvent::UnlinkAck {
+                        peer: src_name.clone(),
+                        unlink_id,
+                        local_pid,
+                    });
+                }
+                CoreDistEvent::Delivered { .. }
+                | CoreDistEvent::TargetNotFound { .. }
+                | CoreDistEvent::SpawnReply { .. } => {}
+            }
+        }
+        let mut replies = Vec::new();
+        while let Some((_, reply_body)) = vp.pop_next_wire_parts() {
+            replies.push(reply_body);
+        }
+        replies
+    };
+    if !reply_frames.is_empty() {
+        let _ = shared.route_inner_frames(&src_name, 0, reply_frames, TxAdmission::Uncounted);
+    }
+    Ok(())
+}
+
 fn apply_peer_cmd(
     shared: &CoreSharedState,
     core_peer: &mut CoreDistPeer,
@@ -4788,51 +5934,64 @@ fn apply_peer_cmd(
     let nodes = &shared.nodes;
     match cmd {
         CorePeerCmd::SendPid {
+            from_local_pid,
             to_slot,
             remote_id_serial,
             payload,
             trace_token,
         } => {
-            if trace_token.is_none() {
-                with_detached_term_read(&payload, |tr, pay_word| {
-                    core_peer.send_dop_send_ext_pid_detached(
+            let sender = from_local_pid.map_or(SenderKey::Anonymous, |p| SenderKey::Pid(p.0));
+            with_detached_term_read(&payload, |tr, pay_word| match trace_token {
+                None => core_peer.send_dop_send_ext_pid_detached_from(
+                    sender,
+                    tr,
+                    to_slot,
+                    remote_id_serial,
+                    pay_word,
+                    None,
+                    atoms,
+                    nodes,
+                ),
+                Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                    core_peer.send_dop_send_ext_pid_detached_from(
+                        sender,
                         tr,
                         to_slot,
                         remote_id_serial,
                         pay_word,
+                        Some((tok_tr, tok_w)),
                         atoms,
                         nodes,
                     )
-                })
-            } else {
-                let mut ext_slab = DetachedEtfSlab::new();
-                let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
-                with_merged_slab_and_detached(
-                    &ext_slab,
-                    to_w,
-                    &payload,
-                    trace_token.as_ref(),
-                    |tr, to_word, pay_word, tok_word| {
-                        core_peer.send_dop_send(tr, to_word, pay_word, tok_word, atoms, nodes)
-                    },
-                )
-            }
+                }),
+            })
         }
         CorePeerCmd::RegSend {
             from_local_pid,
             to_name_atom,
             payload,
             trace_token,
-        } => with_detached_and_opt(&payload, trace_token.as_ref(), |tr, pay_word, tok_word| {
-            core_peer.send_dop_reg_send(
+        } => with_detached_term_read(&payload, |tr, pay_word| match trace_token {
+            None => core_peer.send_dop_reg_send_turn_read(
                 tr,
                 from_local_pid,
                 to_name_atom,
                 pay_word,
-                tok_word,
+                None,
                 atoms,
                 nodes,
-            )
+            ),
+            Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                core_peer.send_dop_reg_send_turn_read(
+                    tr,
+                    from_local_pid,
+                    to_name_atom,
+                    pay_word,
+                    Some((tok_tr, tok_w)),
+                    atoms,
+                    nodes,
+                )
+            }),
         }),
         CorePeerCmd::Link {
             from_local_pid,
@@ -4872,48 +6031,39 @@ fn apply_peer_cmd(
             to_slot,
             remote_id_serial,
             reason,
-        } => {
-            let mut ext_slab = DetachedEtfSlab::new();
-            let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
-            with_detached_term_read(&reason, |reason_tr, reason_w| {
-                core_peer.send_dop_exit(
-                    from_local_pid,
-                    &ext_slab.as_turn_read(),
-                    to_w,
-                    reason_tr,
-                    reason_w,
-                    None,
-                    atoms,
-                    nodes,
-                )
-            })
-        }
+        } => with_detached_term_read(&reason, |reason_tr, reason_w| {
+            core_peer.send_dop_exit_turn_read(
+                from_local_pid,
+                to_slot,
+                remote_id_serial,
+                reason_tr,
+                reason_w,
+                atoms,
+                nodes,
+            )
+        }),
         CorePeerCmd::Exit2 {
             from_local_pid,
             to_slot,
             remote_id_serial,
             reason,
-        } => {
-            let mut ext_slab = DetachedEtfSlab::new();
-            let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
-            with_detached_term_read(&reason, |reason_tr, reason_w| {
-                core_peer.send_dop_exit2(
-                    from_local_pid,
-                    &ext_slab.as_turn_read(),
-                    to_w,
-                    reason_tr,
-                    reason_w,
-                    atoms,
-                    nodes,
-                )
-            })
-        }
+        } => with_detached_term_read(&reason, |reason_tr, reason_w| {
+            core_peer.send_dop_exit2_turn_read(
+                from_local_pid,
+                to_slot,
+                remote_id_serial,
+                reason_tr,
+                reason_w,
+                atoms,
+                nodes,
+            )
+        }),
         CorePeerCmd::AliasExit {
             from_local_pid,
             remote_alias_ref,
             reason,
         } => with_detached_term_read(&reason, |reason_tr, reason_w| {
-            core_peer.send_dop_altact_alias_exit(
+            core_peer.send_dop_altact_alias_exit_turn_read(
                 from_local_pid,
                 remote_alias_ref,
                 reason_tr,
@@ -4927,16 +6077,27 @@ fn apply_peer_cmd(
             remote_alias_ref,
             payload,
             trace_token,
-        } => with_detached_and_opt(&payload, trace_token.as_ref(), |tr, pay_w, tok_w| {
-            core_peer.send_dop_alias_send(
+        } => with_detached_term_read(&payload, |tr, pay_w| match trace_token {
+            None => core_peer.send_dop_alias_send_turn_read(
                 tr,
                 from_local_pid,
                 remote_alias_ref,
                 pay_w,
-                tok_w,
+                None,
                 atoms,
                 nodes,
-            )
+            ),
+            Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                core_peer.send_dop_alias_send_turn_read(
+                    tr,
+                    from_local_pid,
+                    remote_alias_ref,
+                    pay_w,
+                    Some((tok_tr, tok_w)),
+                    atoms,
+                    nodes,
+                )
+            }),
         }),
         CorePeerCmd::SpawnRequest {
             req_ref_id,
@@ -4959,13 +6120,27 @@ fn apply_peer_cmd(
                 reply_tag,
                 monitor_tag,
             );
-            with_detached_and_opt(
-                &opts_list,
-                trace_token.as_ref(),
-                |opts_tr, opts_w, tok_w| {
-                    with_detached_term_read(&arg_list, |args_tr, args_w| {
-                        with_detached_term_read(&group_leader, |gl_tr, gl_w| {
-                            core_peer.send_dop_spawn_request(
+            with_detached_term_read(&opts_list, |opts_tr, opts_w| {
+                with_detached_term_read(&arg_list, |args_tr, args_w| {
+                    with_detached_term_read(&group_leader, |gl_tr, gl_w| match trace_token {
+                        None => core_peer.send_dop_spawn_request_turn_read(
+                            req_ref_id,
+                            from_local_pid,
+                            gl_tr,
+                            gl_w,
+                            mod_atom,
+                            fun_atom,
+                            arity,
+                            opts_tr,
+                            opts_w,
+                            args_tr,
+                            args_w,
+                            None,
+                            atoms,
+                            nodes,
+                        ),
+                        Some(ref tok_term) => with_detached_term_read(tok_term, |tok_tr, tok_w| {
+                            core_peer.send_dop_spawn_request_turn_read(
                                 req_ref_id,
                                 from_local_pid,
                                 gl_tr,
@@ -4977,14 +6152,14 @@ fn apply_peer_cmd(
                                 opts_w,
                                 args_tr,
                                 args_w,
-                                tok_w,
+                                Some((tok_tr, tok_w)),
                                 atoms,
                                 nodes,
                             )
-                        })
+                        }),
                     })
-                },
-            )
+                })
+            })
         }
         CorePeerCmd::SpawnReply {
             remote_req_ref,
@@ -5057,6 +6232,9 @@ fn apply_peer_cmd(
             Ok(())
         }
         CorePeerCmd::UpdateTicktime { .. } => Ok(()),
+        CorePeerCmd::RawRoutedFrame { sender, body } => core_peer
+            .tx_queue
+            .push_raw_body_for_sender(body, false, sender),
     }
 }
 
@@ -5090,42 +6268,6 @@ fn with_detached_term_read<R>(
             f(&tr, slab.root)
         }
     }
-}
-
-fn with_detached_and_opt<R>(
-    payload: &DetachedTerm,
-    opt: Option<&DetachedTerm>,
-    f: impl FnOnce(&TurnRead<'_, '_>, RawWord, Option<RawWord>) -> R,
-) -> R {
-    let Some(opt_term) = opt else {
-        return with_detached_term_read(payload, |tr, pay_w| f(tr, pay_w, None));
-    };
-    if let DetachedTerm::Immediate(tok_w) = opt_term {
-        return with_detached_term_read(payload, |tr, pay_w| f(tr, pay_w, Some(*tok_w)));
-    }
-    let mut slab = DetachedEtfSlab::new();
-    let pay_w =
-        with_detached_term_read(payload, |src, w| copy_word_into_etf_slab(src, w, &mut slab));
-    let tok_w = with_detached_term_read(opt_term, |src, w| {
-        copy_word_into_etf_slab(src, w, &mut slab)
-    });
-    f(&slab.as_turn_read(), pay_w, Some(tok_w))
-}
-
-fn with_merged_slab_and_detached<R>(
-    prefix_slab: &DetachedEtfSlab,
-    prefix_word: RawWord,
-    payload: &DetachedTerm,
-    opt: Option<&DetachedTerm>,
-    f: impl FnOnce(&TurnRead<'_, '_>, RawWord, RawWord, Option<RawWord>) -> R,
-) -> R {
-    let mut slab = DetachedEtfSlab::new();
-    let prefix_copy = copy_word_into_etf_slab(&prefix_slab.as_turn_read(), prefix_word, &mut slab);
-    let pay_copy =
-        with_detached_term_read(payload, |src, w| copy_word_into_etf_slab(src, w, &mut slab));
-    let tok_copy = opt
-        .map(|t| with_detached_term_read(t, |src, w| copy_word_into_etf_slab(src, w, &mut slab)));
-    f(&slab.as_turn_read(), prefix_copy, pay_copy, tok_copy)
 }
 
 fn copy_from_source_to_detached(

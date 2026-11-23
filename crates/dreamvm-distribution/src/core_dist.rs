@@ -18,10 +18,11 @@ use dreamvm_core_actor::kernel::{
 };
 use dreamvm_core_heap::etf_wire::{
     CompletedDistFrame, DIST_FRAG_CONT_TAG, DIST_FRAG_HEADER_TAG, DIST_FRAGMENT_SIZE,
-    DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EtfContext, EtfDecodeErr, EtfDecodeOpts,
-    EtfEncodeErr, EtfEncodeOpts, ExportEntries, FragmentFramer, FragmentReassembler, MAX_ETF_BYTES,
-    RawWordSource, ScalarPair, SharedExportStubMaker, TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT,
-    TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, VmIdentity, decode_dist_body_to_detached,
+    DIST_HEADER_TAG, DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EtfContext, EtfDecodeErr,
+    EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts, ExportEntries, FragmentFramer, FragmentReassembler,
+    LocalFunEncoder, MAX_ETF_BYTES, RawWordSource, ScalarPair, SharedExportStubMaker,
+    TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, VmIdentity,
+    decode_dist_body_to_detached, encode_etf_v131_with_funs,
 };
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{BinBacking, TurnRead, alloc_tracked_bin_box};
@@ -31,6 +32,8 @@ use dreamvm_core_word::{
     TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 use erly_erldist::{DFlag, DFlags, NodeDownReason};
+
+use crate::stream_decode::{PreFilterDecision, StreamCompletedFrame, StreamFragTable};
 
 // ============================================================================
 // OTP Distribution Control Opcodes (`erts/emulator/beam/dist.h`)
@@ -507,8 +510,30 @@ pub fn core_dist_ctrl_opcode_probe(body: &[u8]) -> ScalarPair {
 }
 
 // ============================================================================
-// Outbound Frame Queue (`FairPeerTxQueue`)
+// Outbound 3-Lane Fair Frame Queue (`FairPeerTxQueue` / `PeerTxQueue`)
 // ============================================================================
+
+/// Logical sender identity preserving strict per-sender causal FIFO across
+/// [`FairPeerTxQueue`]'s 3 lanes while allowing unrelated senders' `<= 64 KiB`
+/// messages and signals to interleave between `'E'`/`'F'` fragments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SenderKey {
+    /// Unattributed outbound frame (serialized in FIFO order with other `Anonymous` frames).
+    #[default]
+    Anonymous,
+    /// Local process PID (`pid.0`).
+    Pid(u64),
+    /// Relayed `hub_tier` stream keyed by `(fnv1a64(src_node), sender_key)`.
+    Routed {
+        /// FNV-1a 64-bit hash of the originating node name.
+        src_hash: u64,
+        /// Originating sender key on the source node.
+        sender_key: u64,
+    },
+}
+
+/// Canonical alias for [`FairPeerTxQueue`].
+pub type PeerTxQueue = FairPeerTxQueue;
 
 /// One length-prefixed wire frame stored as its 4-byte BE header plus owned body
 /// so fragmented sends never copy 64 KiB chunks a second time just to prepend the length.
@@ -531,37 +556,60 @@ impl WireFrame {
     }
 }
 
-/// The outbound frames of one connection, in the order they are written.
-///
-/// Heartbeat ticks and `DOP_UNLINK_ID_ACK` go first. Every other frame keeps the
-/// order it was queued in, with a fragmented message's frames contiguous: OTP's
-/// dist queue is FIFO (`erts_dsig_send`), and a sender's signals must reach the
-/// peer in the order it sent them, so a later small message never passes an
-/// earlier large one.
+struct ActiveFragStream {
+    sender: SenderKey,
+    cont_frames: VecDeque<WireFrame>,
+    followups: VecDeque<Vec<WireFrame>>,
+}
+
+/// 3-lane fair outbound scheduler for one peer connection:
+/// - **Lane 0 (`lane0_urgent`)**: `0x00000000` keepalive ticks and `DOP_UNLINK_ID_ACK`.
+/// - **Lane 1 (`lane1_small`)**: `<= 64 KiB` control/RPC frames and the initial `'E'`
+///   (`DIST_FRAG_HEADER`) frame of newly admitted multi-fragment streams, emitted in exact
+///   `OutAtomCache` commit order so small frames from other senders interleave ahead of
+///   `'F'` continuation fragments (`<= 64 KiB` max head-of-line delay).
+/// - **Lane 2 (`lane2_streams`)**: `> 64 KiB` `'F'` (`DIST_FRAG_CONT`) streams scheduled
+///   round-robin (`1` fragment per quantum) while holding any follow-up messages from the
+///   same [`SenderKey`] in `followups` to preserve 100% per-sender causal FIFO.
 #[derive(Default)]
 pub struct FairPeerTxQueue {
     lane0_urgent: VecDeque<WireFrame>,
-    ordered: VecDeque<WireFrame>,
+    lane1_small: VecDeque<WireFrame>,
+    lane2_streams: VecDeque<ActiveFragStream>,
     total_queued_bytes: usize,
 }
 
 impl FairPeerTxQueue {
-    /// Creates an empty outbound queue.
+    /// Creates an empty 3-lane outbound queue.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Total queued length-prefixed wire bytes.
+    /// Total queued length-prefixed wire bytes across all 3 lanes.
     pub fn queued_bytes(&self) -> usize {
         self.total_queued_bytes
     }
 
-    /// Returns `true` when nothing is queued.
+    /// Returns `true` when all 3 lanes are empty.
     pub fn is_empty(&self) -> bool {
-        self.lane0_urgent.is_empty() && self.ordered.is_empty()
+        self.lane0_urgent.is_empty() && self.lane1_small.is_empty() && self.lane2_streams.is_empty()
     }
 
-    /// Enqueues an urgent frame body ahead of ordinary traffic.
+    /// Number of active multi-fragment continuation streams in Lane 2.
+    #[must_use]
+    pub fn active_stream_count(&self) -> usize {
+        self.lane2_streams.len()
+    }
+
+    /// Returns `true` when `sender` currently has an in-flight multi-fragment stream in Lane 2,
+    /// meaning any follow-up non-urgent message from `sender` must queue behind that stream
+    /// (and therefore be encoded without mutating `OutAtomCache`).
+    #[must_use]
+    pub fn has_active_sender_stream(&self, sender: SenderKey) -> bool {
+        self.lane2_streams.iter().any(|s| s.sender == sender)
+    }
+
+    /// Enqueues an urgent frame body into Lane 0 ahead of ordinary traffic.
     pub fn push_urgent_frame(&mut self, raw_frame_body: &[u8]) {
         let frame = WireFrame {
             hdr: (raw_frame_body.len() as u32).to_be_bytes(),
@@ -571,7 +619,7 @@ impl FairPeerTxQueue {
         self.lane0_urgent.push_back(frame);
     }
 
-    /// Enqueues a raw 4-byte heartbeat tick (`[0, 0, 0, 0]`) ahead of ordinary traffic.
+    /// Enqueues a raw 4-byte heartbeat tick (`[0, 0, 0, 0]`) into Lane 0 ahead of ordinary traffic.
     pub fn push_tick(&mut self) {
         self.total_queued_bytes = self.total_queued_bytes.saturating_add(4);
         self.lane0_urgent.push_back(WireFrame {
@@ -580,8 +628,20 @@ impl FairPeerTxQueue {
         });
     }
 
-    /// Enqueues `frames` (produced by `FragmentFramer::encode_dist_frames`), ahead of
-    /// ordinary traffic when `urgent` and the message is a single frame.
+    /// Enqueues a single pre-framed body (`[131, 'R'|'H', ...]`) attributed to `sender`.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if `raw_body.len() > u32::MAX`.
+    pub fn push_raw_body_for_sender(
+        &mut self,
+        raw_body: Vec<u8>,
+        urgent: bool,
+        sender: SenderKey,
+    ) -> Result<(), CoreDistErr> {
+        self.push_dist_frames_for_sender(vec![raw_body], urgent, sender)
+    }
+
+    /// Enqueues `frames` (unattributed `SenderKey::Anonymous`).
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if a frame length exceeds `u32::MAX`.
@@ -590,7 +650,30 @@ impl FairPeerTxQueue {
         frames: Vec<Vec<u8>>,
         urgent: bool,
     ) -> Result<(), CoreDistErr> {
-        let urgent = urgent && frames.len() <= 1;
+        self.push_dist_frames_for_sender(frames, urgent, SenderKey::Anonymous)
+    }
+
+    /// Enqueues `frames` attributed to `sender` into the 3-lane scheduler:
+    /// - `urgent && frames.len() == 1`: Lane 0 (`lane0_urgent`).
+    /// - `sender` already active in Lane 2: appended to that sender's FIFO `followups`.
+    /// - `frames.len() == 1`: Lane 1 (`lane1_small`).
+    /// - `frames.len() >= 2`: `frames[0]` (`'E'` header) enters `lane1_small` in exact
+    ///   `OutAtomCache` commit order, while `frames[1..]` (`'F'` continuations) enter
+    ///   `lane2_streams` for `1`-fragment-per-quantum round-robin scheduling.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if a frame length exceeds `u32::MAX`.
+    pub fn push_dist_frames_for_sender(
+        &mut self,
+        frames: Vec<Vec<u8>>,
+        urgent: bool,
+        sender: SenderKey,
+    ) -> Result<(), CoreDistErr> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut wire_frames = Vec::with_capacity(frames.len());
+        let mut added_bytes = 0usize;
         for body in frames {
             let len32 = u32::try_from(body.len())
                 .map_err(|_| CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
@@ -598,37 +681,97 @@ impl FairPeerTxQueue {
                 hdr: len32.to_be_bytes(),
                 body,
             };
-            self.total_queued_bytes = self.total_queued_bytes.saturating_add(wire.wire_len());
-            if urgent {
-                self.lane0_urgent.push_back(wire);
-            } else {
-                self.ordered.push_back(wire);
+            added_bytes = added_bytes.saturating_add(wire.wire_len());
+            wire_frames.push(wire);
+        }
+        self.total_queued_bytes = self.total_queued_bytes.saturating_add(added_bytes);
+
+        if urgent && wire_frames.len() == 1 {
+            if let Some(w) = wire_frames.pop() {
+                self.lane0_urgent.push_back(w);
+            }
+            return Ok(());
+        }
+
+        if let Some(active) = self.lane2_streams.iter_mut().find(|s| s.sender == sender) {
+            active.followups.push_back(wire_frames);
+            return Ok(());
+        }
+
+        self.admit_sender_frames(sender, wire_frames, VecDeque::new());
+        Ok(())
+    }
+
+    fn admit_sender_frames(
+        &mut self,
+        sender: SenderKey,
+        wire_frames: Vec<WireFrame>,
+        mut followups: VecDeque<Vec<WireFrame>>,
+    ) {
+        let mut iter = wire_frames.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        self.lane1_small.push_back(first);
+        let cont: VecDeque<WireFrame> = iter.collect();
+        if !cont.is_empty() {
+            self.lane2_streams.push_back(ActiveFragStream {
+                sender,
+                cont_frames: cont,
+                followups,
+            });
+            return;
+        }
+        while let Some(next_msg) = followups.pop_front() {
+            let mut next_iter = next_msg.into_iter();
+            let Some(head) = next_iter.next() else {
+                continue;
+            };
+            self.lane1_small.push_back(head);
+            let next_cont: VecDeque<WireFrame> = next_iter.collect();
+            if !next_cont.is_empty() {
+                self.lane2_streams.push_back(ActiveFragStream {
+                    sender,
+                    cont_frames: next_cont,
+                    followups,
+                });
+                return;
             }
         }
-        Ok(())
+    }
+
+    fn pop_next_internal(&mut self) -> Option<WireFrame> {
+        if let Some(urgent) = self.lane0_urgent.pop_front() {
+            return Some(urgent);
+        }
+        if let Some(small) = self.lane1_small.pop_front() {
+            return Some(small);
+        }
+        let mut stream = self.lane2_streams.pop_front()?;
+        let frame = stream.cont_frames.pop_front()?;
+        if !stream.cont_frames.is_empty() {
+            self.lane2_streams.push_back(stream);
+        } else if let Some(first_followup) = stream.followups.pop_front() {
+            self.admit_sender_frames(stream.sender, first_followup, stream.followups);
+        }
+        Some(frame)
     }
 
     /// Pops the next frame as `(be_len_header, body)` without copying the body.
     pub fn pop_next_wire_parts(&mut self) -> Option<([u8; 4], Vec<u8>)> {
-        let frame = self
-            .lane0_urgent
-            .pop_front()
-            .or_else(|| self.ordered.pop_front())?;
+        let frame = self.pop_next_internal()?;
         self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.wire_len());
         Some((frame.hdr, frame.body))
     }
 
-    /// Pops the next length-prefixed wire frame: urgent frames first, then in order.
+    /// Pops the next length-prefixed wire frame (`Lane 0 -> Lane 1 -> Lane 2 RR`).
     pub fn pop_next_wire_frame(&mut self) -> Option<Vec<u8>> {
-        let frame = self
-            .lane0_urgent
-            .pop_front()
-            .or_else(|| self.ordered.pop_front())?;
+        let frame = self.pop_next_internal()?;
         self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.wire_len());
         Some(frame.into_vec())
     }
 
-    /// Drains all currently queued wire frames in write order.
+    /// Drains all currently queued wire frames in fair 3-lane interleaved order.
     pub fn drain_all_wire_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.total_queued_bytes);
         while let Some((hdr, body)) = self.pop_next_wire_parts() {
@@ -700,12 +843,17 @@ pub struct CoreDistPeer {
     pub atoms_id: CoreDistAtoms,
     /// Single-pass `OutAtomCache` + `64 KiB` `DFLAG_FRAGMENTS` encoder.
     pub framer: FragmentFramer,
-    /// Incremental `InAtomCache` + `DFLAG_FRAGMENTS` reassembler.
+    /// Incremental `InAtomCache` + `DFLAG_FRAGMENTS` reassembler (used for `in_cache`, `ticks_received`, and link-fault raw frame extraction).
     pub reassembler: FragmentReassembler,
-    /// Outbound wire queue: ticks first, then send order.
+    /// Chunk-resumable zero-AST `'D'`/`'E'`/`'F'` decoder streaming straight into `SPACE_DETACHED` `DetachedEtfSlab`.
+    pub stream_table: StreamFragTable<CoreDistEvent>,
+    /// Outbound 3-lane fair wire queue (`Lane 0 -> Lane 1 -> Lane 2 RR`).
     pub tx_queue: FairPeerTxQueue,
     /// Reject unknown atoms on inbound `DIST_HEADER` / payload terms when `true`.
     pub safe_mode: bool,
+    /// Emit `NumberOfAtomCacheRefs = 0` on all outbound frames when `true` (used by `hub_tier`
+    /// virtual routed peers whose frames may traverse distinct `Core` relays per sender PID).
+    pub disable_out_atom_cache: bool,
     /// The VM's export table: a received external fun makes its export stub there, as
     /// OTP's distribution decode does (`erts_export_get_or_make_stub`).
     pub export_stubs: Option<SharedExportStubMaker>,
@@ -771,8 +919,10 @@ impl CoreDistPeer {
             atoms_id,
             framer: FragmentFramer::with_fragment_size(fragment_size),
             reassembler: FragmentReassembler::new(),
+            stream_table: StreamFragTable::new(DEFAULT_MAX_PEER_FRAG_BYTES),
             tx_queue: FairPeerTxQueue::new(),
             safe_mode: false,
+            disable_out_atom_cache: false,
             export_stubs: None,
             max_peer_frag_bytes: DEFAULT_MAX_PEER_FRAG_BYTES,
             rx_tail: Vec::new(),
@@ -788,7 +938,16 @@ impl CoreDistPeer {
 
     /// Returns total bytes currently buffered across in-flight `'E'`/`'F'` fragment sequences.
     pub fn inflight_fragment_bytes(&self) -> usize {
-        self.inflight_seq_bytes.values().sum()
+        self.stream_table
+            .inflight_bytes()
+            .saturating_add(self.inflight_seq_bytes.values().sum())
+    }
+
+    /// Returns total number of active in-flight `'E'`/`'F'` fragment sequences.
+    pub fn inflight_fragment_streams(&self) -> usize {
+        self.stream_table
+            .inflight_count()
+            .saturating_add(self.reassembler.inflight_count())
     }
 
     /// Returns the number of tracked active remote links.
@@ -869,7 +1028,14 @@ impl CoreDistPeer {
                 remote_w,
             ],
         );
-        self.encode_ctrl_only(&slab, ctrl, false, atoms, nodes)?;
+        self.encode_ctrl_only_for_sender(
+            &slab,
+            ctrl,
+            false,
+            SenderKey::Pid(from_local_pid.0),
+            atoms,
+            nodes,
+        )?;
         let key = (from_local_pid.0, remote_id_serial);
         if !self.dist_links.contains(&key) {
             self.dist_links.push(key);
@@ -904,7 +1070,14 @@ impl CoreDistPeer {
                 remote_w,
             ],
         );
-        self.encode_ctrl_only(&slab, ctrl, false, atoms, nodes)?;
+        self.encode_ctrl_only_for_sender(
+            &slab,
+            ctrl,
+            false,
+            SenderKey::Pid(from_local_pid.0),
+            atoms,
+            nodes,
+        )?;
         let key = (from_local_pid.0, remote_id_serial);
         if !self.dist_links.contains(&key) {
             self.dist_links.push(key);
@@ -945,7 +1118,14 @@ impl CoreDistPeer {
                 remote_w,
             ],
         );
-        self.encode_ctrl_only(&slab, ctrl, false, atoms, nodes)?;
+        self.encode_ctrl_only_for_sender(
+            &slab,
+            ctrl,
+            false,
+            SenderKey::Pid(from_local_pid.0),
+            atoms,
+            nodes,
+        )?;
         self.pending_unlinks
             .insert((from_local_pid.0, remote_id_serial), unlink_id);
         Ok(())
@@ -1056,7 +1236,67 @@ impl CoreDistPeer {
                 ],
             )
         };
-        self.encode_ctrl_and_payload(&ctrl_slab, ctrl, payload_src, payload, atoms, nodes)
+        self.encode_ctrl_and_payload_for_sender(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            payload_src,
+            payload,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Zero-copy [`TurnRead`] variant of [`Self::send_dop_reg_send`] that encodes
+    /// `payload_read` directly in place without allocating an intermediate payload slab.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_reg_send_turn_read(
+        &mut self,
+        payload_read: &TurnRead<'_, '_>,
+        from_local_pid: RawWord,
+        to_name_atom: u32,
+        payload: RawWord,
+        trace_token: Option<(&TurnRead<'_, '_>, RawWord)>,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let empty_cookie = RawWord::atom(self.atoms_id.empty);
+        let ctrl = if let Some((tok_src, tok)) = trace_token {
+            let tok_w = copy_word_into_slab(tok_src, tok, &mut ctrl_slab)?;
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_REG_SEND_TT)),
+                    from_local_pid,
+                    empty_cookie,
+                    RawWord::atom(to_name_atom),
+                    tok_w,
+                ],
+            )
+        } else {
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_REG_SEND)),
+                    from_local_pid,
+                    empty_cookie,
+                    RawWord::atom(to_name_atom),
+                ],
+            )
+        };
+        self.encode_ctrl_and_turn_read(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            payload_read,
+            payload,
+            atoms,
+            nodes,
+        )
     }
 
     /// Queues `DOP_GROUP_LEADER (7)`: `{7, LeaderPid, MemberPid}`.
@@ -1100,6 +1340,9 @@ impl CoreDistPeer {
         let mut ctrl_slab = DetachedEtfSlab::new();
         let from_local_pid = copy_word_into_slab(remote_src, from_local_pid, &mut ctrl_slab)?;
         let to_w = copy_word_into_slab(remote_src, to_remote_pid, &mut ctrl_slab)?;
+        let sender = from_local_pid
+            .as_pid()
+            .map_or(SenderKey::Anonymous, |_| SenderKey::Pid(from_local_pid.0));
         if self.negotiated_dflags.contains(DFlag::ExitPayload) {
             let ctrl = if let Some((tok_src, tok)) = trace_token {
                 let tok_w = copy_word_into_slab(tok_src, tok, &mut ctrl_slab)?;
@@ -1122,7 +1365,9 @@ impl CoreDistPeer {
                     ],
                 )
             };
-            self.encode_ctrl_and_payload(&ctrl_slab, ctrl, reason_src, reason, atoms, nodes)
+            self.encode_ctrl_and_payload_for_sender(
+                &ctrl_slab, ctrl, sender, reason_src, reason, atoms, nodes,
+            )
         } else {
             let reason_w = copy_word_into_slab(reason_src, reason, &mut ctrl_slab)?;
             let ctrl = if let Some((tok_src, tok)) = trace_token {
@@ -1148,7 +1393,7 @@ impl CoreDistPeer {
                     ],
                 )
             };
-            self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)
+            self.encode_ctrl_only_for_sender(&ctrl_slab, ctrl, false, sender, atoms, nodes)
         }
     }
 
@@ -1197,6 +1442,7 @@ impl CoreDistPeer {
     ) -> Result<(), CoreDistErr> {
         let mut ctrl_slab = DetachedEtfSlab::new();
         let to_w = copy_word_into_slab(remote_src, to_remote_pid, &mut ctrl_slab)?;
+        let sender = SenderKey::Pid(from_local_pid.0);
         if self.negotiated_dflags.contains(DFlag::ExitPayload) {
             let ctrl = if let Some(tok) = trace_token {
                 let tok_w = copy_word_into_slab(reason_src, tok, &mut ctrl_slab)?;
@@ -1219,7 +1465,9 @@ impl CoreDistPeer {
                     ],
                 )
             };
-            self.encode_ctrl_and_payload(&ctrl_slab, ctrl, reason_src, reason, atoms, nodes)
+            self.encode_ctrl_and_payload_for_sender(
+                &ctrl_slab, ctrl, sender, reason_src, reason, atoms, nodes,
+            )
         } else {
             let reason_w = copy_word_into_slab(reason_src, reason, &mut ctrl_slab)?;
             let ctrl = if let Some(tok) = trace_token {
@@ -1245,7 +1493,7 @@ impl CoreDistPeer {
                     ],
                 )
             };
-            self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)
+            self.encode_ctrl_only_for_sender(&ctrl_slab, ctrl, false, sender, atoms, nodes)
         }
     }
 
@@ -1276,7 +1524,14 @@ impl CoreDistPeer {
                 ref_w,
             ],
         );
-        self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)?;
+        self.encode_ctrl_only_for_sender(
+            &ctrl_slab,
+            ctrl,
+            false,
+            SenderKey::Pid(watcher_local_pid.0),
+            atoms,
+            nodes,
+        )?;
         self.local_monitors.insert(
             mon_ref_id,
             LocalRemoteMonitor {
@@ -1313,7 +1568,14 @@ impl CoreDistPeer {
                 ref_w,
             ],
         );
-        self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)?;
+        self.encode_ctrl_only_for_sender(
+            &ctrl_slab,
+            ctrl,
+            false,
+            SenderKey::Pid(watcher_local_pid.0),
+            atoms,
+            nodes,
+        )?;
         self.local_monitors.remove(&mon_ref_id);
         Ok(())
     }
@@ -1430,7 +1692,90 @@ impl CoreDistPeer {
                 ],
             )
         };
-        self.encode_ctrl_and_payload(&ctrl_slab, ctrl, args_src, arg_list, atoms, nodes)
+        self.encode_ctrl_and_payload_for_sender(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            args_src,
+            arg_list,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Zero-copy [`TurnRead`] variant of [`Self::send_dop_spawn_request`].
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if `DFlag::Spawn` is missing or ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_spawn_request_turn_read(
+        &mut self,
+        req_ref_id: u64,
+        from_local_pid: RawWord,
+        gl_src: &impl RawWordSource,
+        group_leader: RawWord,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        opts_src: &impl RawWordSource,
+        opts_list: RawWord,
+        args_read: &TurnRead<'_, '_>,
+        arg_list: RawWord,
+        trace_token: Option<(&TurnRead<'_, '_>, RawWord)>,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        if !self.negotiated_dflags.contains(DFlag::Spawn) {
+            return Err(CoreDistErr::MissingCapability(DFlag::Spawn));
+        }
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let ref_w = alloc_local_ref_into_slab(&mut ctrl_slab, req_ref_id);
+        let gl_w = copy_word_into_slab(gl_src, group_leader, &mut ctrl_slab)?;
+        let mfa_w = alloc_slab_tuple(
+            &mut ctrl_slab,
+            &[
+                RawWord::atom(mod_atom),
+                RawWord::atom(fun_atom),
+                RawWord::small(i64::from(arity)),
+            ],
+        );
+        let opts_w = copy_word_into_slab(opts_src, opts_list, &mut ctrl_slab)?;
+        let ctrl = if let Some((tok_src, tok)) = trace_token {
+            let tok_w = copy_word_into_slab(tok_src, tok, &mut ctrl_slab)?;
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_SPAWN_REQUEST_TT)),
+                    ref_w,
+                    from_local_pid,
+                    gl_w,
+                    mfa_w,
+                    opts_w,
+                    tok_w,
+                ],
+            )
+        } else {
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_SPAWN_REQUEST)),
+                    ref_w,
+                    from_local_pid,
+                    gl_w,
+                    mfa_w,
+                    opts_w,
+                ],
+            )
+        };
+        self.encode_ctrl_and_turn_read(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            args_read,
+            arg_list,
+            atoms,
+            nodes,
+        )
     }
 
     /// Registers caller-local `{reply, ...}`, `{reply_tag, ...}`, and `{monitor, [{tag, ...}]}`
@@ -1570,7 +1915,156 @@ impl CoreDistPeer {
                 alias_w,
             ],
         );
-        self.encode_ctrl_and_payload(&ctrl_slab, ctrl, reason_src, reason, atoms, nodes)
+        self.encode_ctrl_and_payload_for_sender(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            reason_src,
+            reason,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Zero-copy [`TurnRead`] variant of [`Self::send_dop_altact_alias_exit`].
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    pub fn send_dop_altact_alias_exit_turn_read(
+        &mut self,
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        reason_read: &TurnRead<'_, '_>,
+        reason: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        if !self.negotiated_dflags.contains(DFlag::AltactSig) {
+            return Ok(());
+        }
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let alias_w = alloc_external_ref_into_slab(&mut ctrl_slab, remote_alias_ref)?;
+        let flags = ALTACT_FLG_ALIAS | ALTACT_FLG_EXIT;
+        let ctrl = alloc_slab_tuple(
+            &mut ctrl_slab,
+            &[
+                RawWord::small(i64::from(DOP_ALTACT_SIG_SEND)),
+                RawWord::small(flags as i64),
+                from_local_pid,
+                alias_w,
+            ],
+        );
+        self.encode_ctrl_and_turn_read(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            reason_read,
+            reason,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Zero-copy [`TurnRead`] variant of [`Self::send_dop_exit`].
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_exit_turn_read(
+        &mut self,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        reason_read: &TurnRead<'_, '_>,
+        reason: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let sender = SenderKey::Pid(from_local_pid.0);
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let to_w = alloc_external_pid_into_slab(&mut ctrl_slab, to_slot, remote_id_serial);
+        if self.negotiated_dflags.contains(DFlag::ExitPayload) {
+            let ctrl = alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_PAYLOAD_EXIT)),
+                    from_local_pid,
+                    to_w,
+                ],
+            );
+            self.encode_ctrl_and_turn_read(
+                &ctrl_slab,
+                ctrl,
+                sender,
+                reason_read,
+                reason,
+                atoms,
+                nodes,
+            )
+        } else {
+            let reason_w = copy_word_into_slab(reason_read, reason, &mut ctrl_slab)?;
+            let ctrl = alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_EXIT)),
+                    from_local_pid,
+                    to_w,
+                    reason_w,
+                ],
+            );
+            self.encode_ctrl_only_for_sender(&ctrl_slab, ctrl, false, sender, atoms, nodes)
+        }
+    }
+
+    /// Zero-copy [`TurnRead`] variant of [`Self::send_dop_exit2`].
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_exit2_turn_read(
+        &mut self,
+        from_local_pid: RawWord,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        reason_read: &TurnRead<'_, '_>,
+        reason: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let sender = SenderKey::Pid(from_local_pid.0);
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let to_w = alloc_external_pid_into_slab(&mut ctrl_slab, to_slot, remote_id_serial);
+        if self.negotiated_dflags.contains(DFlag::ExitPayload) {
+            let ctrl = alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_PAYLOAD_EXIT2)),
+                    from_local_pid,
+                    to_w,
+                ],
+            );
+            self.encode_ctrl_and_turn_read(
+                &ctrl_slab,
+                ctrl,
+                sender,
+                reason_read,
+                reason,
+                atoms,
+                nodes,
+            )
+        } else {
+            let reason_w = copy_word_into_slab(reason_read, reason, &mut ctrl_slab)?;
+            let ctrl = alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_EXIT2)),
+                    from_local_pid,
+                    to_w,
+                    reason_w,
+                ],
+            );
+            self.encode_ctrl_only_for_sender(&ctrl_slab, ctrl, false, sender, atoms, nodes)
+        }
     }
 
     /// Queues `DOP_ALIAS_SEND (33)` or `DOP_ALIAS_SEND_TT (34)` (`DFLAG_ALIAS`).
@@ -1614,7 +2108,194 @@ impl CoreDistPeer {
                 ],
             )
         };
-        self.encode_ctrl_and_payload(&ctrl_slab, ctrl, payload_src, payload, atoms, nodes)
+        self.encode_ctrl_and_payload_for_sender(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            payload_src,
+            payload,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Zero-copy [`TurnRead`] variant of [`Self::send_dop_alias_send`].
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if `DFlag::Alias` is missing or ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_alias_send_turn_read(
+        &mut self,
+        payload_read: &TurnRead<'_, '_>,
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        payload: RawWord,
+        trace_token: Option<(&TurnRead<'_, '_>, RawWord)>,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        if !self.negotiated_dflags.contains(DFlag::Alias) {
+            return Err(CoreDistErr::MissingCapability(DFlag::Alias));
+        }
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let alias_w = alloc_external_ref_into_slab(&mut ctrl_slab, remote_alias_ref)?;
+        let ctrl = if let Some((tok_src, tok)) = trace_token {
+            let tok_w = copy_word_into_slab(tok_src, tok, &mut ctrl_slab)?;
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_ALIAS_SEND_TT)),
+                    from_local_pid,
+                    alias_w,
+                    tok_w,
+                ],
+            )
+        } else {
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_ALIAS_SEND)),
+                    from_local_pid,
+                    alias_w,
+                ],
+            )
+        };
+        self.encode_ctrl_and_turn_read(
+            &ctrl_slab,
+            ctrl,
+            SenderKey::Pid(from_local_pid.0),
+            payload_read,
+            payload,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Encodes `ctrl` (+ optional `payload`) as `'D'` or `'E'`/`'F'` frames with
+    /// `NumberOfAtomCacheRefs = 0`, leaving `self.framer.out_cache` untouched.
+    ///
+    /// Used for Lane 0 urgent frames (`DOP_UNLINK_ID_ACK`), same-sender follow-ups queued
+    /// behind an active Lane 2 stream, and `hub_tier` routed `Worker -> Core -> Worker` frames.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    pub fn encode_uncached_dist_frames(
+        &mut self,
+        src: &impl RawWordSource,
+        ctrl: RawWord,
+        payload: Option<RawWord>,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<Vec<Vec<u8>>, CoreDistErr> {
+        let local_funs = self.framer.local_funs.clone();
+        let resolve_fun = local_funs.as_deref().map(|f| f as &dyn LocalFunEncoder);
+        let ctrl_v131 = encode_etf_v131_with_funs(
+            src,
+            ctrl,
+            atoms,
+            nodes,
+            &self.local_id,
+            EtfEncodeOpts::default(),
+            resolve_fun,
+        )?;
+        let ctrl_body = ctrl_v131
+            .get(1..)
+            .ok_or(CoreDistErr::Encode(EtfEncodeErr::BadTerm))?;
+        let ctrl_len = ctrl_body.len();
+        let mut body = Vec::with_capacity(ctrl_len + 64);
+        body.extend_from_slice(ctrl_body);
+        if let Some(pay) = payload {
+            let pay_v131 = encode_etf_v131_with_funs(
+                src,
+                pay,
+                atoms,
+                nodes,
+                &self.local_id,
+                EtfEncodeOpts::default(),
+                resolve_fun,
+            )?;
+            let pay_body = pay_v131
+                .get(1..)
+                .ok_or(CoreDistErr::Encode(EtfEncodeErr::BadTerm))?;
+            body.extend_from_slice(pay_body);
+        }
+
+        let frag_size = self.framer.fragment_size;
+        if 3usize.saturating_add(body.len()) <= frag_size {
+            let mut frame = Vec::with_capacity(3 + body.len());
+            frame.push(ETF_VERSION_MAGIC);
+            frame.push(DIST_HEADER_TAG);
+            frame.push(0); // NumberOfAtomCacheRefs = 0
+            frame.extend_from_slice(&body);
+            return Ok(vec![frame]);
+        }
+
+        let seq_id = self.framer.next_seq_id;
+        self.framer.next_seq_id = self.framer.next_seq_id.wrapping_add(1).max(1);
+        const FRAG_HDR_OVERHEAD: usize = 18;
+        let first_cap = frag_size
+            .saturating_sub(FRAG_HDR_OVERHEAD + 1)
+            .max(ctrl_len)
+            .max(1);
+        let cont_cap = frag_size.saturating_sub(FRAG_HDR_OVERHEAD).max(1);
+        let first_split = body.len().min(first_cap);
+        let (first_body, rest_body) = body
+            .split_at_checked(first_split)
+            .ok_or(CoreDistErr::Encode(EtfEncodeErr::BadTerm))?;
+        let cont_count = rest_body.chunks(cont_cap).len();
+        let total_frags = 1u64.saturating_add(cont_count as u64);
+
+        let mut frames = Vec::with_capacity(1 + cont_count);
+        let mut first_frame = Vec::with_capacity(FRAG_HDR_OVERHEAD + 1 + first_body.len());
+        first_frame.push(ETF_VERSION_MAGIC);
+        first_frame.push(DIST_FRAG_HEADER_TAG);
+        first_frame.extend_from_slice(&seq_id.to_be_bytes());
+        first_frame.extend_from_slice(&total_frags.to_be_bytes());
+        first_frame.push(0); // NumberOfAtomCacheRefs = 0
+        first_frame.extend_from_slice(first_body);
+        frames.push(first_frame);
+
+        let mut frag_id = total_frags.saturating_sub(1);
+        for chunk in rest_body.chunks(cont_cap) {
+            let mut cont = Vec::with_capacity(FRAG_HDR_OVERHEAD + chunk.len());
+            cont.push(ETF_VERSION_MAGIC);
+            cont.push(DIST_FRAG_CONT_TAG);
+            cont.extend_from_slice(&seq_id.to_be_bytes());
+            cont.extend_from_slice(&frag_id.to_be_bytes());
+            cont.extend_from_slice(chunk);
+            frames.push(cont);
+            frag_id = frag_id.saturating_sub(1);
+        }
+        Ok(frames)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frames_for_queue(
+        &mut self,
+        src: &impl RawWordSource,
+        ctrl: RawWord,
+        payload: Option<RawWord>,
+        urgent: bool,
+        sender: SenderKey,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let bypass_cache =
+            urgent || self.disable_out_atom_cache || self.tx_queue.has_active_sender_stream(sender);
+        let frames = if bypass_cache {
+            self.encode_uncached_dist_frames(src, ctrl, payload, atoms, nodes)?
+        } else {
+            let ctx = EtfContext {
+                atoms,
+                nodes,
+                local_id: &self.local_id,
+                cold_table: None,
+            };
+            self.framer
+                .encode_dist_frames(src, ctrl, payload, ctx, EtfEncodeOpts::default())?
+        };
+        self.tx_queue
+            .push_dist_frames_for_sender(frames, urgent, sender)
     }
 
     fn encode_ctrl_only(
@@ -1625,20 +2306,34 @@ impl CoreDistPeer {
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
-        let ctx = EtfContext {
+        self.encode_ctrl_only_for_sender(
+            ctrl_slab,
+            ctrl,
+            urgent,
+            SenderKey::Anonymous,
             atoms,
             nodes,
-            local_id: &self.local_id,
-            cold_table: None,
-        };
-        let frames = self.framer.encode_dist_frames(
+        )
+    }
+
+    fn encode_ctrl_only_for_sender(
+        &mut self,
+        ctrl_slab: &DetachedEtfSlab,
+        ctrl: RawWord,
+        urgent: bool,
+        sender: SenderKey,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        self.encode_frames_for_queue(
             &ctrl_slab.as_turn_read(),
             ctrl,
             None,
-            ctx,
-            EtfEncodeOpts::default(),
-        )?;
-        self.tx_queue.push_dist_frames(frames, urgent)
+            urgent,
+            sender,
+            atoms,
+            nodes,
+        )
     }
 
     fn encode_ctrl_and_payload(
@@ -1650,38 +2345,118 @@ impl CoreDistPeer {
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
-        let ctx = EtfContext {
+        self.encode_ctrl_and_payload_for_sender(
+            ctrl_slab,
+            ctrl,
+            SenderKey::Anonymous,
+            payload_src,
+            payload,
             atoms,
             nodes,
-            local_id: &self.local_id,
-            cold_table: None,
-        };
-        // Since `ctrl_slab` starts with reserved word 0 and holds only `SPACE_DETACHED` words
-        // with indices >= 1, if `payload` is immediate we can encode directly against `ctrl_slab`!
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ctrl_and_payload_for_sender(
+        &mut self,
+        ctrl_slab: &DetachedEtfSlab,
+        ctrl: RawWord,
+        sender: SenderKey,
+        payload_src: &impl RawWordSource,
+        payload: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
         if !payload.is_direct_ptr() && payload.tag() != TAG_OVERFLOW {
-            let frames = self.framer.encode_dist_frames(
+            return self.encode_frames_for_queue(
                 &ctrl_slab.as_turn_read(),
                 ctrl,
                 Some(payload),
-                ctx,
-                EtfEncodeOpts::default(),
-            )?;
-            return self.tx_queue.push_dist_frames(frames, false);
+                false,
+                sender,
+                atoms,
+                nodes,
+            );
         }
 
-        // Copy `ctrl` words first, then `payload` into `slab` (`RefcBin`s are shared zero-copy
-        // via `Arc::clone` / `read_bin_slice`!).
         let mut slab = DetachedEtfSlab::new();
         let ctrl_copy = copy_word_into_slab(&ctrl_slab.as_turn_read(), ctrl, &mut slab)?;
         let pay_copy = copy_word_into_slab(payload_src, payload, &mut slab)?;
-        let frames = self.framer.encode_dist_frames(
+        self.encode_frames_for_queue(
             &slab.as_turn_read(),
             ctrl_copy,
             Some(pay_copy),
-            ctx,
-            EtfEncodeOpts::default(),
-        )?;
-        self.tx_queue.push_dist_frames(frames, false)
+            false,
+            sender,
+            atoms,
+            nodes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ctrl_and_turn_read(
+        &mut self,
+        ctrl_slab: &DetachedEtfSlab,
+        ctrl: RawWord,
+        sender: SenderKey,
+        payload_read: &TurnRead<'_, '_>,
+        payload: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        if !payload.is_direct_ptr() && payload.tag() != TAG_OVERFLOW {
+            return self.encode_frames_for_queue(
+                &ctrl_slab.as_turn_read(),
+                ctrl,
+                Some(payload),
+                false,
+                sender,
+                atoms,
+                nodes,
+            );
+        }
+        if ctrl_slab.bins.slots.is_empty() {
+            let young = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0).0);
+            let old = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b01, 0).0);
+            let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b10, 0).0);
+            let det = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0);
+            if det.is_empty() {
+                let merged =
+                    TurnRead::new([young, old, lit, &ctrl_slab.words], payload_read.bins());
+                return self.encode_frames_for_queue(
+                    &merged,
+                    ctrl,
+                    Some(payload),
+                    false,
+                    sender,
+                    atoms,
+                    nodes,
+                );
+            }
+            if young.is_empty()
+                && let Some((ctrl_young, ctrl_reloc)) = relocate_ctrl_slab_to_young(ctrl_slab, ctrl)
+            {
+                let merged = TurnRead::new([&ctrl_young, old, lit, det], payload_read.bins());
+                return self.encode_frames_for_queue(
+                    &merged,
+                    ctrl_reloc,
+                    Some(payload),
+                    false,
+                    sender,
+                    atoms,
+                    nodes,
+                );
+            }
+        }
+        self.encode_ctrl_and_payload_for_sender(
+            ctrl_slab,
+            ctrl,
+            sender,
+            payload_read,
+            payload,
+            atoms,
+            nodes,
+        )
     }
 
     /// Encodes `DOP_SEND` directly from a `SPACE_DETACHED` payload `TurnRead`
@@ -1699,8 +2474,37 @@ impl CoreDistPeer {
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
+        self.send_dop_send_ext_pid_detached_from(
+            SenderKey::Anonymous,
+            payload_read,
+            to_slot,
+            remote_id_serial,
+            payload,
+            None,
+            atoms,
+            nodes,
+        )
+    }
+
+    /// Sender-attributed zero-copy `DOP_SEND` / `DOP_SEND_TT` encoder directly over a
+    /// [`TurnRead`] (`DetachedTerm` or `RegionOwner`).
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_send_ext_pid_detached_from(
+        &mut self,
+        sender: SenderKey,
+        payload_read: &TurnRead<'_, '_>,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        payload: RawWord,
+        trace_token: Option<(&TurnRead<'_, '_>, RawWord)>,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
         let young = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0).0);
-        if young.is_empty() {
+        if trace_token.is_none() && young.is_empty() {
             let ext_hdr = RawWord(
                 HeaderWord::new(HeaderSubtag::ExternalId, EXT_KIND_PID, u64::from(to_slot.0)).0,
             );
@@ -1719,37 +2523,49 @@ impl CoreDistPeer {
             let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b10, 0).0);
             let det = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0);
             let merged = TurnRead::new([&ctrl_young, old, lit, det], payload_read.bins());
-            let ctx = EtfContext {
-                atoms,
-                nodes,
-                local_id: &self.local_id,
-                cold_table: None,
-            };
-            let frames = self.framer.encode_dist_frames(
+            return self.encode_frames_for_queue(
                 &merged,
                 ctrl,
                 Some(payload),
-                ctx,
-                EtfEncodeOpts::default(),
-            )?;
-            return self.tx_queue.push_dist_frames(frames, false);
+                false,
+                sender,
+                atoms,
+                nodes,
+            );
         }
         let mut ctrl_slab = DetachedEtfSlab::new();
         let to_w = alloc_external_pid_into_slab(&mut ctrl_slab, to_slot, remote_id_serial);
-        let ctrl = alloc_slab_tuple(
-            &mut ctrl_slab,
-            &[
-                RawWord::small(i64::from(DOP_SEND)),
-                RawWord::atom(self.atoms_id.empty),
-                to_w,
-            ],
-        );
-        self.encode_ctrl_and_payload(&ctrl_slab, ctrl, payload_read, payload, atoms, nodes)
+        let empty_cookie = RawWord::atom(self.atoms_id.empty);
+        let ctrl = if let Some((tok_src, tok)) = trace_token {
+            let tok_w = copy_word_into_slab(tok_src, tok, &mut ctrl_slab)?;
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_SEND_TT)),
+                    empty_cookie,
+                    to_w,
+                    tok_w,
+                ],
+            )
+        } else {
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[RawWord::small(i64::from(DOP_SEND)), empty_cookie, to_w],
+            )
+        };
+        self.encode_ctrl_and_turn_read(
+            &ctrl_slab,
+            ctrl,
+            sender,
+            payload_read,
+            payload,
+            atoms,
+            nodes,
+        )
     }
 
-    /// Encodes `DOP_SEND` / `DOP_REG_SEND` with **zero payload copy** when `payload_src` is a
-    /// `TurnRead` whose `SPACE_DETACHED` (or `SPACE_YOUNG`) slice is unused (e.g., an actor heap
-    /// or a `DetachedEtfSlab`).
+    /// Encodes `DOP_SEND` / `DOP_SEND_TT` with **zero payload copy** when `payload_read` is a
+    /// `TurnRead` whose `SPACE_DETACHED` or `SPACE_YOUNG` slice is unused.
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if ETF encoding fails.
@@ -1762,50 +2578,8 @@ impl CoreDistPeer {
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
-        if payload_read
-            .space_slice(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0)
-            .is_empty()
-        {
-            let mut ctrl_slab = DetachedEtfSlab::new();
-            let to_w = copy_word_into_slab(payload_read, to_remote_pid, &mut ctrl_slab)?;
-            let empty_cookie = RawWord::atom(self.atoms_id.empty);
-            let ctrl = if let Some(tok) = trace_token {
-                let tok_w = copy_word_into_slab(payload_read, tok, &mut ctrl_slab)?;
-                alloc_slab_tuple(
-                    &mut ctrl_slab,
-                    &[
-                        RawWord::small(i64::from(DOP_SEND_TT)),
-                        empty_cookie,
-                        to_w,
-                        tok_w,
-                    ],
-                )
-            } else {
-                alloc_slab_tuple(
-                    &mut ctrl_slab,
-                    &[RawWord::small(i64::from(DOP_SEND)), empty_cookie, to_w],
-                )
-            };
-            let young = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0).0);
-            let old = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b01, 0).0);
-            let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b10, 0).0);
-            let merged = TurnRead::new([young, old, lit, &ctrl_slab.words], payload_read.bins());
-            let ctx = EtfContext {
-                atoms,
-                nodes,
-                local_id: &self.local_id,
-                cold_table: None,
-            };
-            let frames = self.framer.encode_dist_frames(
-                &merged,
-                ctrl,
-                Some(payload),
-                ctx,
-                EtfEncodeOpts::default(),
-            )?;
-            return self.tx_queue.push_dist_frames(frames, false);
-        }
-        self.send_dop_send(
+        self.send_dop_send_from_turn_read(
+            SenderKey::Anonymous,
             payload_read,
             to_remote_pid,
             payload,
@@ -1815,13 +2589,61 @@ impl CoreDistPeer {
         )
     }
 
+    /// Sender-attributed [`Self::send_dop_send_turn_read`].
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dop_send_from_turn_read(
+        &mut self,
+        sender: SenderKey,
+        payload_read: &TurnRead<'_, '_>,
+        to_remote_pid: RawWord,
+        payload: RawWord,
+        trace_token: Option<RawWord>,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let to_w = copy_word_into_slab(payload_read, to_remote_pid, &mut ctrl_slab)?;
+        let empty_cookie = RawWord::atom(self.atoms_id.empty);
+        let ctrl = if let Some(tok) = trace_token {
+            let tok_w = copy_word_into_slab(payload_read, tok, &mut ctrl_slab)?;
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[
+                    RawWord::small(i64::from(DOP_SEND_TT)),
+                    empty_cookie,
+                    to_w,
+                    tok_w,
+                ],
+            )
+        } else {
+            alloc_slab_tuple(
+                &mut ctrl_slab,
+                &[RawWord::small(i64::from(DOP_SEND)), empty_cookie, to_w],
+            )
+        };
+        self.encode_ctrl_and_turn_read(
+            &ctrl_slab,
+            ctrl,
+            sender,
+            payload_read,
+            payload,
+            atoms,
+            nodes,
+        )
+    }
+
     // ========================================================================
-    // Inbound Wire Pipeline (`FragmentReassembler` -> `DetachedEtfSlab` -> `PidSlotDirectory`)
+    // Inbound Wire Pipeline (`StreamFragTable` -> `DetachedEtfSlab` -> `PidSlotDirectory`)
     // ========================================================================
 
-    /// Feeds raw length-prefixed wire bytes, reassembles `64 KiB` `'E'`/`'F'` fragments,
-    /// decodes control + payload directly into `DetachedEtfSlab` (**zero `erly_etf::Term` AST**),
-    /// and delivers [`SignalEnvelope`]s straight into `dir` (`PidSlotDirectory`).
+    /// Feeds raw length-prefixed wire bytes, streams `'D'` and `64 KiB` `'E'`/`'F'` fragments
+    /// incrementally into `SPACE_DETACHED` `DetachedEtfSlab` (`0` `erly_etf::Term` AST, `0`
+    /// `FragmentReassembler` `Vec<u8>` double-buffering, early-drop pre-filtering on unknown
+    /// `DOP_REG_SEND` targets and stale-incarnation local PIDs), and delivers [`SignalEnvelope`]s
+    /// straight into `dir` (`PidSlotDirectory`).
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if framing, ETF decoding, or control tuple dispatch fails.
@@ -1832,20 +2654,251 @@ impl CoreDistPeer {
         nodes: &NodeIdentityTable,
         dir: &PidSlotDirectory,
     ) -> Result<CoreDistPollSummary, CoreDistErr> {
-        let (frames, bytes_consumed, ticks_received) = self.extract_wire_frames(bytes, atoms)?;
-        let mut summary = CoreDistPollSummary {
-            bytes_consumed,
-            ticks_received,
-            frames_decoded: frames.len(),
-            events: Vec::new(),
-        };
+        let prev_ticks = self.reassembler.ticks_received;
+        let max_tail = self
+            .max_peer_frag_bytes
+            .min(self.reassembler.max_message_bytes)
+            .saturating_add(4);
+        let mut summary = CoreDistPollSummary::default();
 
-        for frame in frames {
-            if let Some(ev) = self.dispatch_wire_frame(frame, atoms, nodes, dir)? {
-                summary.events.push(ev);
+        if self.rx_tail.is_empty() {
+            let consumed = self.stream_wire_slice(bytes, atoms, nodes, dir, &mut summary)?;
+            if let Some(rem) = bytes.get(consumed..)
+                && !rem.is_empty()
+            {
+                if rem.len() > max_tail {
+                    return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
+                }
+                self.rx_tail.extend_from_slice(rem);
             }
+            summary.bytes_consumed = consumed;
+        } else {
+            if self.rx_tail.len().saturating_add(bytes.len()) > max_tail {
+                self.rx_tail = Vec::new();
+                return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
+            }
+            self.rx_tail.extend_from_slice(bytes);
+            let combined = core::mem::take(&mut self.rx_tail);
+            let consumed = self.stream_wire_slice(&combined, atoms, nodes, dir, &mut summary)?;
+            if let Some(rem) = combined.get(consumed..)
+                && !rem.is_empty()
+            {
+                self.rx_tail.extend_from_slice(rem);
+            }
+            summary.bytes_consumed = bytes.len();
         }
+
+        summary.ticks_received = self.reassembler.ticks_received.saturating_sub(prev_ticks);
         Ok(summary)
+    }
+
+    fn stream_wire_slice(
+        &mut self,
+        stream: &[u8],
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+        dir: &PidSlotDirectory,
+        summary: &mut CoreDistPollSummary,
+    ) -> Result<usize, CoreDistErr> {
+        let max_msg = self
+            .max_peer_frag_bytes
+            .min(self.reassembler.max_message_bytes);
+        self.stream_table.max_peer_frag_bytes = max_msg;
+        self.stream_table.max_inflight_streams = self.reassembler.max_inflight_streams;
+
+        let mut pos = 0usize;
+        while let Some(rest) = stream.get(pos..) {
+            let Some((len_bytes, after_len)) = rest.split_first_chunk::<4>() else {
+                break;
+            };
+            let len = u32::from_be_bytes(*len_bytes) as usize;
+            if len > max_msg {
+                return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
+            }
+            if len == 0 {
+                self.reassembler.ticks_received += 1;
+                pos += 4;
+                continue;
+            }
+            let Some((frame_body, _)) = after_len.split_at_checked(len) else {
+                break;
+            };
+            if let Some(outcome) =
+                self.push_single_frame_streaming(frame_body, atoms, nodes, dir)?
+            {
+                summary.frames_decoded += 1;
+                match outcome {
+                    StreamCompletedFrame::Decoded {
+                        opcode,
+                        slab,
+                        ctrl_word,
+                        payload_word,
+                    } => {
+                        if let Some(ev) = self.dispatch_decoded_parts(
+                            opcode,
+                            slab,
+                            ctrl_word,
+                            payload_word,
+                            atoms,
+                            nodes,
+                            dir,
+                        )? {
+                            summary.events.push(ev);
+                        }
+                    }
+                    StreamCompletedFrame::Discarded { event } => {
+                        if let Some(ev) = event {
+                            summary.events.push(ev);
+                        }
+                    }
+                }
+            }
+            pos += 4 + len;
+        }
+        Ok(pos)
+    }
+
+    fn push_single_frame_streaming(
+        &mut self,
+        frame_body: &[u8],
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+        dir: &PidSlotDirectory,
+    ) -> Result<Option<StreamCompletedFrame<CoreDistEvent>>, CoreDistErr> {
+        let ctx = EtfContext {
+            atoms,
+            nodes,
+            local_id: &self.local_id,
+            cold_table: None,
+        };
+        let safe = self.safe_mode;
+        let export_stubs = self.export_stubs.clone();
+        let exports = export_stubs
+            .as_deref()
+            .map(|make_stub| ExportEntries::MakeStub(make_stub));
+        let empty_cookie = RawWord::atom(self.atoms_id.empty);
+        let peer_slot = self.peer_slot;
+        let peer_node = self.peer_node.as_str();
+        let local_node_name = self.local_id.node_name.as_str();
+        let pending_unlinks = &self.pending_unlinks;
+
+        self.stream_table.push_dist_frame(
+            frame_body,
+            &mut self.reassembler.in_cache,
+            ctx,
+            safe,
+            exports,
+            opcode_has_payload_checked,
+            |slab, opcode, ctrl_word, _has_payload| {
+                let elems = read_slab_tuple_elems(slab, ctrl_word)
+                    .ok_or(CoreDistErr::InvalidControlTuple("expected control tuple"))?;
+                match opcode {
+                    DOP_SEND | DOP_SEND_TT | DOP_SEND_SENDER | DOP_SEND_SENDER_TT => {
+                        let to_pid = match (opcode, elems) {
+                            (DOP_SEND, [_, cookie, to_pid])
+                            | (DOP_SEND_TT, [_, cookie, to_pid, _]) => {
+                                if *cookie != empty_cookie && *cookie != RawWord::nil() {
+                                    return Err(CoreDistErr::InvalidControlTuple(
+                                        "DOP_SEND unused cookie must be empty atom",
+                                    ));
+                                }
+                                *to_pid
+                            }
+                            (DOP_SEND_SENDER, [_, _, to_pid])
+                            | (DOP_SEND_SENDER_TT, [_, _, to_pid, _]) => *to_pid,
+                            _ => return Err(CoreDistErr::InvalidControlTuple("DOP_SEND arity")),
+                        };
+                        if is_prev_incarnation_pid_raw(slab, to_pid, nodes, local_node_name) {
+                            return Ok(PreFilterDecision::DiscardPayload {
+                                event: Some(CoreDistEvent::TargetNotFound { opcode }),
+                            });
+                        }
+                        Ok(PreFilterDecision::DecodePayload)
+                    }
+                    DOP_REG_SEND | DOP_REG_SEND_TT => {
+                        let (name_w, has_tok) = match (opcode, elems) {
+                            (DOP_REG_SEND, [_, _, cookie, name_w]) => {
+                                if *cookie != empty_cookie && *cookie != RawWord::nil() {
+                                    return Err(CoreDistErr::InvalidControlTuple(
+                                        "DOP_REG_SEND unused cookie must be empty atom",
+                                    ));
+                                }
+                                (*name_w, false)
+                            }
+                            (DOP_REG_SEND_TT, [_, _, cookie, name_w, _]) => {
+                                if *cookie != empty_cookie && *cookie != RawWord::nil() {
+                                    return Err(CoreDistErr::InvalidControlTuple(
+                                        "DOP_REG_SEND_TT unused cookie must be empty atom",
+                                    ));
+                                }
+                                (*name_w, true)
+                            }
+                            _ => {
+                                return Err(CoreDistErr::InvalidControlTuple("DOP_REG_SEND arity"));
+                            }
+                        };
+                        let name_atom = name_w
+                            .as_atom()
+                            .ok_or(CoreDistErr::InvalidControlTuple("DOP_REG_SEND target atom"))?;
+                        if !has_tok && dir.whereis_name(name_atom).is_none() {
+                            return Ok(PreFilterDecision::DiscardPayload {
+                                event: Some(CoreDistEvent::TargetNotFound { opcode }),
+                            });
+                        }
+                        Ok(PreFilterDecision::DecodePayload)
+                    }
+                    DOP_PAYLOAD_EXIT | DOP_PAYLOAD_EXIT_TT => {
+                        let (from_w, to_pid) = match (opcode, elems) {
+                            (DOP_PAYLOAD_EXIT, [_, from_w, to_pid])
+                            | (DOP_PAYLOAD_EXIT_TT, [_, from_w, to_pid, _]) => (*from_w, *to_pid),
+                            _ => return Err(CoreDistErr::InvalidControlTuple("DOP_EXIT arity")),
+                        };
+                        let (_, from_id_serial) =
+                            validate_peer_bound_pid_raw(slab, from_w, peer_slot, peer_node, nodes)?;
+                        if pending_unlinks.contains_key(&(to_pid.0, from_id_serial))
+                            || is_prev_incarnation_pid_raw(slab, to_pid, nodes, local_node_name)
+                        {
+                            return Ok(PreFilterDecision::DiscardPayload {
+                                event: Some(CoreDistEvent::TargetNotFound { opcode }),
+                            });
+                        }
+                        Ok(PreFilterDecision::DecodePayload)
+                    }
+                    DOP_PAYLOAD_EXIT2 | DOP_PAYLOAD_EXIT2_TT => {
+                        let (from_w, to_pid) = match (opcode, elems) {
+                            (DOP_PAYLOAD_EXIT2, [_, from_w, to_pid])
+                            | (DOP_PAYLOAD_EXIT2_TT, [_, from_w, to_pid, _]) => (*from_w, *to_pid),
+                            _ => return Err(CoreDistErr::InvalidControlTuple("DOP_EXIT2 arity")),
+                        };
+                        validate_peer_bound_pid_raw(slab, from_w, peer_slot, peer_node, nodes)?;
+                        if is_prev_incarnation_pid_raw(slab, to_pid, nodes, local_node_name) {
+                            return Ok(PreFilterDecision::DiscardPayload {
+                                event: Some(CoreDistEvent::TargetNotFound { opcode }),
+                            });
+                        }
+                        Ok(PreFilterDecision::DecodePayload)
+                    }
+                    DOP_ALIAS_SEND | DOP_ALIAS_SEND_TT => {
+                        let alias_w = match (opcode, elems) {
+                            (DOP_ALIAS_SEND, [_, _, a]) | (DOP_ALIAS_SEND_TT, [_, _, a, _]) => *a,
+                            _ => {
+                                return Err(CoreDistErr::InvalidControlTuple(
+                                    "DOP_ALIAS_SEND arity",
+                                ));
+                            }
+                        };
+                        if read_slab_local_ref_id(slab, alias_w).is_none() {
+                            read_external_ref(slab, alias_w)?;
+                            return Ok(PreFilterDecision::DiscardPayload {
+                                event: Some(CoreDistEvent::TargetNotFound { opcode }),
+                            });
+                        }
+                        Ok(PreFilterDecision::DecodePayload)
+                    }
+                    _ => Ok(PreFilterDecision::DecodePayload),
+                }
+            },
+        )
     }
 
     /// Reassemble length-prefixed distribution wire bytes into [`CompletedDistFrame`]s,
@@ -2033,6 +3086,20 @@ impl CoreDistPeer {
                 .map(|make_stub| ExportEntries::MakeStub(make_stub)),
         )?;
 
+        self.dispatch_decoded_parts(opcode, slab, ctrl_word, payload_word, atoms, nodes, dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_decoded_parts(
+        &mut self,
+        opcode: u8,
+        slab: DetachedEtfSlab,
+        ctrl_word: RawWord,
+        payload_word: Option<RawWord>,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+        dir: &PidSlotDirectory,
+    ) -> Result<Option<CoreDistEvent>, CoreDistErr> {
         let elems = read_slab_tuple_elems(&slab, ctrl_word)
             .ok_or(CoreDistErr::InvalidControlTuple("expected control tuple"))?
             .to_vec();
@@ -3103,6 +4170,9 @@ impl CoreDistPeer {
         fresh_reasm.max_message_bytes = max_msg;
         fresh_reasm.max_inflight_streams = max_streams;
         self.reassembler = fresh_reasm;
+        let mut fresh_stream = StreamFragTable::new(self.max_peer_frag_bytes.min(max_msg));
+        fresh_stream.max_inflight_streams = max_streams;
+        self.stream_table = fresh_stream;
         self.tx_queue = FairPeerTxQueue::new();
         self.rx_tail = Vec::new();
         self.inflight_seq_bytes = HashMap::new();
@@ -3245,6 +4315,151 @@ impl CoreDistPeer {
 // ============================================================================
 // Zero-AST Slab & Identity Helpers
 // ============================================================================
+
+fn opcode_has_payload_checked(opcode: u8) -> Result<bool, CoreDistErr> {
+    match opcode {
+        DOP_SEND
+        | DOP_REG_SEND
+        | DOP_SEND_TT
+        | DOP_REG_SEND_TT
+        | DOP_SEND_SENDER
+        | DOP_SEND_SENDER_TT
+        | DOP_PAYLOAD_EXIT
+        | DOP_PAYLOAD_EXIT_TT
+        | DOP_PAYLOAD_EXIT2
+        | DOP_PAYLOAD_EXIT2_TT
+        | DOP_PAYLOAD_MONITOR_P_EXIT
+        | DOP_SPAWN_REQUEST
+        | DOP_SPAWN_REQUEST_TT
+        | DOP_ALIAS_SEND
+        | DOP_ALIAS_SEND_TT
+        | DOP_ALTACT_SIG_SEND => Ok(true),
+        DOP_LINK | DOP_EXIT | DOP_GROUP_LEADER | DOP_EXIT2 | DOP_EXIT_TT | DOP_EXIT2_TT
+        | DOP_MONITOR_P | DOP_DEMONITOR_P | DOP_MONITOR_P_EXIT | DOP_SPAWN_REPLY
+        | DOP_SPAWN_REPLY_TT | DOP_UNLINK_ID | DOP_UNLINK_ID_ACK => Ok(false),
+        other => Err(CoreDistErr::UnsupportedOpcode(other)),
+    }
+}
+
+fn is_prev_incarnation_pid_raw(
+    slab: &DetachedEtfSlab,
+    word: RawWord,
+    nodes: &NodeIdentityTable,
+    local_node_name: &str,
+) -> bool {
+    read_external_pid_parts(&slab.as_turn_read(), word)
+        .ok()
+        .and_then(|(slot, _)| nodes.resolve(slot))
+        .is_some_and(|(name, _)| name == local_node_name)
+}
+
+fn validate_peer_bound_pid_raw(
+    slab: &DetachedEtfSlab,
+    pid_word: RawWord,
+    peer_slot: NodeSlot,
+    peer_node: &str,
+    nodes: &NodeIdentityTable,
+) -> Result<(NodeSlot, u64), CoreDistErr> {
+    let (slot, id_serial) = read_external_pid_parts(&slab.as_turn_read(), pid_word)?;
+    if slot == peer_slot {
+        return Ok((slot, id_serial));
+    }
+    let (node_name, _) = nodes
+        .resolve(slot)
+        .ok_or(CoreDistErr::UnknownNodeSlot(slot.0))?;
+    if node_name != peer_node {
+        return Err(CoreDistErr::PeerSourceMismatch {
+            expected: peer_node.to_owned(),
+            actual: node_name,
+        });
+    }
+    Ok((slot, id_serial))
+}
+
+/// Relocates a small `ctrl_slab` (`SPACE_DETACHED`, no off-heap bins) into a fresh
+/// `SPACE_YOUNG` buffer so `TurnRead` can pair it zero-copy alongside a `DetachedTerm`
+/// whose `SPACE_DETACHED` slice is occupied and `SPACE_YOUNG` slice is empty.
+fn relocate_ctrl_slab_to_young(
+    ctrl_slab: &DetachedEtfSlab,
+    ctrl: RawWord,
+) -> Option<(Vec<RawWord>, RawWord)> {
+    if !ctrl_slab.bins.slots.is_empty() {
+        return None;
+    }
+    if !ctrl.is_direct_ptr() && ctrl.tag() != TAG_OVERFLOW {
+        return Some((Vec::new(), ctrl));
+    }
+    enum Step {
+        Copy { word: RawWord, dst_idx: usize },
+    }
+    let src = ctrl_slab.as_turn_read();
+    let mut young = Vec::with_capacity(ctrl_slab.words.len() + 2);
+    young.push(RawWord::NIL); // reserve slot 0
+    young.push(RawWord::NIL); // temporary root holder at slot 1
+    let mut stack = vec![Step::Copy {
+        word: ctrl,
+        dst_idx: 1,
+    }];
+    while let Some(Step::Copy { word, dst_idx }) = stack.pop() {
+        if !word.is_direct_ptr() && word.tag() != TAG_OVERFLOW {
+            *young.get_mut(dst_idx)? = word;
+            continue;
+        }
+        if word.tag() == TAG_CONS || matches!(word.as_overflow_ref(), Some((TAG_CONS, _))) {
+            let pair = src.read_tail(word, TAG_CONS)?.get(..2)?;
+            let base = young.len();
+            young.push(RawWord::NIL);
+            young.push(RawWord::NIL);
+            *young.get_mut(dst_idx)? = RawWord::direct(TAG_CONS, SPACE_YOUNG, base);
+            stack.push(Step::Copy {
+                word: pair[1],
+                dst_idx: base + 1,
+            });
+            stack.push(Step::Copy {
+                word: pair[0],
+                dst_idx: base,
+            });
+            continue;
+        }
+        if word.tag() == TAG_TUPLE || matches!(word.as_overflow_ref(), Some((TAG_TUPLE, _))) {
+            let tail = src.read_tail(word, TAG_TUPLE)?;
+            let hdr = tail.first()?.0;
+            let arity = RawWord::header_payload(hdr);
+            let elems = tail.get(1..1 + arity)?;
+            let base = young.len();
+            young.push(RawWord(hdr));
+            young.resize(base + 1 + arity, RawWord::NIL);
+            *young.get_mut(dst_idx)? = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, base);
+            for (i, &el) in elems.iter().enumerate().rev() {
+                stack.push(Step::Copy {
+                    word: el,
+                    dst_idx: base + 1 + i,
+                });
+            }
+            continue;
+        }
+        let tail = src.read_tail(word, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        let layout = dreamvm_core_heap::region::decode_header_layout(hdr)?;
+        if layout.marks_refc_bin {
+            return None;
+        }
+        let slice = tail.get(..layout.total_words)?;
+        let base = young.len();
+        young.extend_from_slice(slice);
+        *young.get_mut(dst_idx)? = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
+        for off in (layout.traced_start..layout.traced_end).rev() {
+            if let Some(&child) = slice.get(off) {
+                stack.push(Step::Copy {
+                    word: child,
+                    dst_idx: base + off,
+                });
+            }
+        }
+    }
+    let root = *young.get(1)?;
+    Some((young, root))
+}
 
 /// Converts a `DetachedEtfSlab` into a [`DetachedTerm`] with zero `RefcBin` payload copy.
 pub fn detached_slab_to_term(slab: DetachedEtfSlab, root: RawWord) -> DetachedTerm {

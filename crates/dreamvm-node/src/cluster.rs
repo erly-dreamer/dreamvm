@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use dreamvm_distribution::topology::{TopologyPolicy, select_worker_core_uplinks};
 use erly_symbols::NodeName;
 
 use crate::core_node::{
@@ -39,6 +40,7 @@ pub struct LocalClusterNodeConfig {
     visible: bool,
     net_ticktime: Duration,
     tls: Option<CoreTlsConfig>,
+    topology: Option<TopologyPolicy>,
     atoms: Option<Arc<AtomTable>>,
     nodes: Option<Arc<NodeIdentityTable>>,
     dir: Option<Arc<PidSlotDirectory>>,
@@ -68,10 +70,18 @@ impl LocalClusterNodeConfig {
             visible: true,
             net_ticktime: DEFAULT_NET_TICKTIME,
             tls: None,
+            topology: None,
             atoms: None,
             nodes: None,
             dir: None,
         }
+    }
+
+    /// Override the [`TopologyPolicy`] for this member.
+    #[must_use]
+    pub fn topology(mut self, topology: TopologyPolicy) -> Self {
+        self.topology = Some(topology);
+        self
     }
 
     /// Configure visible (`true`) or hidden (`false`) distribution mode.
@@ -153,6 +163,7 @@ pub struct LocalClusterConfig {
     epmd_strategy: EpmdStrategy,
     epmd_address: SocketAddr,
     tokio_handle: Option<tokio::runtime::Handle>,
+    hub_tier: Option<(Vec<NodeName>, usize)>,
     members: Vec<MemberSpec>,
 }
 
@@ -188,8 +199,24 @@ impl LocalClusterConfig {
             epmd_strategy: EpmdStrategy::Embedded,
             epmd_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             tokio_handle: None,
+            hub_tier: None,
             members: Vec::new(),
         }
+    }
+
+    /// Configure a tiered [`TopologyPolicy::HubTier`] cluster (`Core` full mesh + `Worker`
+    /// edge spokes dialing up to `worker_fanout_k` `Core` arbiters).
+    #[must_use]
+    pub fn hub_tier(
+        mut self,
+        core_nodes: impl IntoIterator<Item = NodeName>,
+        worker_fanout_k: usize,
+    ) -> Self {
+        let mut cores: Vec<NodeName> = core_nodes.into_iter().collect();
+        cores.sort();
+        cores.dedup();
+        self.hub_tier = Some((cores, worker_fanout_k.max(1)));
+        self
     }
 
     /// Select how the cluster acquires its shared EPMD service.
@@ -355,6 +382,7 @@ pub enum LocalClusterMemberError {
 /// Running in-process full mesh of independent [`CoreDreamNode`] coordinators.
 pub struct LocalCluster {
     cookie: String,
+    hub_tier: Option<(Vec<NodeName>, usize)>,
     members: Vec<Member>,
     severed: HashSet<(NodeName, NodeName)>,
     epmd: Option<EpmdLease>,
@@ -416,6 +444,7 @@ impl LocalCluster {
 
         let mut cluster = Self {
             cookie: config.cookie,
+            hub_tier: config.hub_tier.clone(),
             members: Vec::with_capacity(config.members.len()),
             severed: HashSet::new(),
             epmd: Some(epmd),
@@ -423,7 +452,16 @@ impl LocalCluster {
             owned_runtime,
         };
 
-        for spec in config.members {
+        for mut spec in config.members {
+            if spec.config.topology.is_none()
+                && let Some((ref cores, fanout_k)) = cluster.hub_tier
+            {
+                spec.config.topology = Some(if cores.iter().any(|c| c == &spec.name) {
+                    TopologyPolicy::hub_core(cores.iter().cloned())
+                } else {
+                    TopologyPolicy::hub_worker(cores.iter().cloned(), fanout_k)
+                });
+            }
             match boot_member(&spec.name, &spec.config, &cluster.cookie, epmd_address).await {
                 Ok(runtime) => cluster.members.push(Member {
                     name: spec.name,
@@ -438,11 +476,13 @@ impl LocalCluster {
         }
 
         let snapshot = cluster.running_nodes();
-        if let Err(err) = connect_full_mesh(&snapshot).await {
+        if let Err(err) = connect_cluster_topology(&snapshot, cluster.hub_tier.as_ref()).await {
             cluster.rollback_async().await;
             return Err(err);
         }
-        if let Err(err) = await_full_mesh(&snapshot).await {
+        if let Err(err) =
+            await_cluster_topology(&snapshot, &HashSet::new(), cluster.hub_tier.as_ref()).await
+        {
             cluster.rollback_async().await;
             return Err(err);
         }
@@ -514,6 +554,13 @@ impl LocalCluster {
         self.members
             .iter()
             .any(|m| &m.name == name && m.is_running())
+    }
+
+    /// Returns the full cluster membership view observed by running member `name`
+    /// (`CoreDreamNode::cluster_members`).
+    #[must_use]
+    pub fn cluster_members(&self, name: &NodeName) -> Option<Vec<NodeName>> {
+        self.node(name).map(CoreDreamNode::cluster_members)
     }
 
     /// Shared EPMD address used by every cluster member.
@@ -589,7 +636,8 @@ impl LocalCluster {
         let restarted_pair = (boot_name.clone(), runtime.node_arc(), base_config.visible);
 
         for (peer_name, _, _) in &peers {
-            if !self.severed.contains(&link_key(&boot_name, peer_name))
+            if should_connect_pair(&boot_name, peer_name, self.hub_tier.as_ref())
+                && !self.severed.contains(&link_key(&boot_name, peer_name))
                 && let Err(source) =
                     connect_edge(&restarted_pair.0, &restarted_pair.1, peer_name).await
             {
@@ -601,7 +649,9 @@ impl LocalCluster {
 
         let mut mesh = peers;
         mesh.push(restarted_pair);
-        if let Err(source) = await_mesh_respecting_severed(&mesh, &self.severed).await {
+        if let Err(source) =
+            await_cluster_topology(&mesh, &self.severed, self.hub_tier.as_ref()).await
+        {
             runtime.begin_shutdown().await;
             runtime.finish_shutdown().await;
             return Err(LocalClusterMemberError::Restart { source });
@@ -664,14 +714,16 @@ impl LocalCluster {
     pub async fn heal(&mut self) -> Result<(), LocalClusterMemberError> {
         let pairs: Vec<(NodeName, NodeName)> = self.severed.iter().cloned().collect();
         for (a, b) in &pairs {
-            if let (Some(node_a), true) = (self.node_arc(a), self.is_member_running(b)) {
+            if should_connect_pair(a, b, self.hub_tier.as_ref())
+                && let (Some(node_a), true) = (self.node_arc(a), self.is_member_running(b))
+            {
                 connect_edge(a, &node_a, b)
                     .await
                     .map_err(|source| LocalClusterMemberError::Heal { source })?;
             }
         }
         let snapshot = self.running_nodes();
-        await_full_mesh(&snapshot)
+        await_cluster_topology(&snapshot, &HashSet::new(), self.hub_tier.as_ref())
             .await
             .map_err(|source| LocalClusterMemberError::Heal { source })?;
         self.severed.clear();
@@ -885,6 +937,9 @@ async fn boot_member(
     if let Some(tls) = cfg.tls.clone() {
         node = node.with_tls(tls);
     }
+    if let Some(topology) = cfg.topology.clone() {
+        node = node.with_topology(topology);
+    }
 
     node.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
@@ -899,12 +954,44 @@ async fn boot_member(
     })
 }
 
-async fn connect_full_mesh(
+fn should_connect_pair(
+    a: &NodeName,
+    b: &NodeName,
+    hub_tier: Option<&(Vec<NodeName>, usize)>,
+) -> bool {
+    if a == b {
+        return false;
+    }
+    let Some((cores, fanout_k)) = hub_tier else {
+        return true;
+    };
+    let a_core = cores.iter().any(|c| c == a);
+    let b_core = cores.iter().any(|c| c == b);
+    if a_core && b_core {
+        return true;
+    }
+    if !a_core && b_core {
+        return select_worker_core_uplinks(a, cores, *fanout_k)
+            .iter()
+            .any(|c| c == b);
+    }
+    if a_core && !b_core {
+        return select_worker_core_uplinks(b, cores, *fanout_k)
+            .iter()
+            .any(|c| c == a);
+    }
+    false
+}
+
+async fn connect_cluster_topology(
     members: &[(NodeName, Arc<CoreDreamNode>, bool)],
+    hub_tier: Option<&(Vec<NodeName>, usize)>,
 ) -> Result<(), LocalClusterStartError> {
     for (idx, (from_name, from_node, _)) in members.iter().enumerate() {
         for (to_name, _, _) in &members[(idx + 1)..] {
-            connect_edge(from_name, from_node, to_name).await?;
+            if should_connect_pair(from_name, to_name, hub_tier) {
+                connect_edge(from_name, from_node, to_name).await?;
+            }
         }
     }
     Ok(())
@@ -934,23 +1021,25 @@ async fn connect_edge(
     Ok(())
 }
 
-async fn await_full_mesh(
-    members: &[(NodeName, Arc<CoreDreamNode>, bool)],
-) -> Result<(), LocalClusterStartError> {
-    await_mesh_respecting_severed(members, &HashSet::new()).await
-}
-
-async fn await_mesh_respecting_severed(
+async fn await_cluster_topology(
     members: &[(NodeName, Arc<CoreDreamNode>, bool)],
     severed: &HashSet<(NodeName, NodeName)>,
+    hub_tier: Option<&(Vec<NodeName>, usize)>,
 ) -> Result<(), LocalClusterStartError> {
     let deadline = Instant::now() + TOPOLOGY_OPERATION_TIMEOUT;
+    let mut all_running: Vec<NodeName> = members.iter().map(|(n, _, _)| n.clone()).collect();
+    all_running.sort();
+
     loop {
         let mut incomplete = None;
         for (name, node, _) in members {
             let mut expected: Vec<NodeName> = members
                 .iter()
-                .filter(|(peer, _, _)| peer != name && !severed.contains(&link_key(name, peer)))
+                .filter(|(peer, _, _)| {
+                    peer != name
+                        && should_connect_pair(name, peer, hub_tier)
+                        && !severed.contains(&link_key(name, peer))
+                })
                 .map(|(peer, _, _)| peer.clone())
                 .collect();
             expected.sort();
@@ -962,6 +1051,16 @@ async fn await_mesh_respecting_severed(
             if observed != expected {
                 incomplete = Some((name.clone(), expected, observed));
                 break;
+            }
+
+            if hub_tier.is_some() && severed.is_empty() {
+                let mut observed_cluster = node.cluster_members();
+                observed_cluster.retain(|peer| members.iter().any(|(m, _, _)| m == peer));
+                observed_cluster.sort();
+                if observed_cluster != all_running {
+                    incomplete = Some((name.clone(), all_running.clone(), observed_cluster));
+                    break;
+                }
             }
         }
         if incomplete.is_none() {
