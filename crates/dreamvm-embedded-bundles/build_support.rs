@@ -596,3 +596,72 @@ fn sorted_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 fn invalid_data(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
+
+/// Deterministic `.stamp` identity for `$OUT_DIR/frozen_atoms.bin`, keyed on the build
+/// script hash and the SHA-256 digests of the packed OTP and optional Elixir archives.
+pub(crate) fn frozen_atoms_stamp(
+    script_hash: u64,
+    otp_sha256: &[u8],
+    elixir_sha256: &[u8],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("frozen-atoms-v1\nh{script_hash:016x}\notp=");
+    for b in otp_sha256 {
+        let _ = write!(out, "{b:02x}");
+    }
+    out.push_str("\nelixir=");
+    for b in elixir_sha256 {
+        let _ = write!(out, "{b:02x}");
+    }
+    out.push('\n');
+    out
+}
+
+/// Deterministically scans every `.beam` `AtU8`/`Atom` chunk across `archives` in sorted
+/// archive-entry order, deduplicating after `BOOTSTRAP_ATOMS` (`1..=48`) and serializing
+/// a canonical `FrozenAtomBase` (`frozen_atoms.bin`).
+pub(crate) fn build_frozen_atoms_from_archives(archives: &[&[u8]]) -> Result<Vec<u8>, String> {
+    let mut atoms = BTreeSet::<String>::new();
+    let mut raw_buf = Vec::new();
+    let mut gz_buf = Vec::new();
+
+    for (archive_idx, zip_bytes) in archives.iter().enumerate() {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+            .map_err(|err| format!("cannot open archive #{archive_idx} for atom scan: {err}"))?;
+        let mut beam_entries: Vec<(String, usize)> = Vec::new();
+        for idx in 0..archive.len() {
+            let file = archive.by_index_raw(idx).map_err(|err| {
+                format!("cannot inspect archive #{archive_idx} entry {idx}: {err}")
+            })?;
+            let name = file.name();
+            if Path::new(name).extension().and_then(OsStr::to_str) == Some("beam") {
+                beam_entries.push((name.to_owned(), idx));
+            }
+        }
+        beam_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (entry_name, idx) in beam_entries {
+            raw_buf.clear();
+            archive
+                .by_index(idx)
+                .map_err(|err| format!("cannot read BEAM entry {entry_name:?}: {err}"))?
+                .read_to_end(&mut raw_buf)
+                .map_err(|err| format!("cannot decompress ZIP entry {entry_name:?}: {err}"))?;
+            let iff_bytes: &[u8] = if raw_buf.starts_with(b"\x1f\x8b") {
+                gz_buf.clear();
+                flate2::read::MultiGzDecoder::new(raw_buf.as_slice())
+                    .read_to_end(&mut gz_buf)
+                    .map_err(|err| format!("cannot gunzip BEAM entry {entry_name:?}: {err}"))?;
+                gz_buf.as_slice()
+            } else {
+                raw_buf.as_slice()
+            };
+            dreamvm_core_word::scan_beam_iff_atoms(iff_bytes, &mut atoms)
+                .map_err(|err| format!("failed to scan atom chunk in {entry_name:?}: {err}"))?;
+        }
+    }
+
+    let frozen = dreamvm_core_word::FrozenAtomBase::from_atoms(atoms)
+        .map_err(|err| format!("failed to build FrozenAtomBase: {err}"))?;
+    Ok(frozen.to_bytes())
+}

@@ -14,10 +14,15 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 pub mod float_fmt;
+pub mod frozen_atoms;
 pub mod fun_identity;
 pub mod local_ref;
 
 pub use float_fmt::{format_float, format_float_scientific};
+pub use frozen_atoms::{
+    FROZEN_ATOMS_MAGIC, FrozenAtomBase, FrozenAtomError, FrozenAtomScanError, hash_atom_bytes,
+    scan_beam_iff_atoms,
+};
 pub use fun_identity::{FunIdentity, FunIdentityTable, LocalFunEntry, local_fun_entry};
 pub use local_ref::{
     MAX_REFERENCE, REF_ID_LIMIT, alloc_ref_id, local_ref_from_numbers, local_ref_numbers,
@@ -102,7 +107,7 @@ pub const SMALL_MIN: i64 = -(1_i64 << 60);
 pub const SMALL_MAX: i64 = (1_i64 << 60) - 1;
 
 /// Compact VM-internal bootstrap atoms pre-seeded in every `AtomTable` (`1..=48`).
-const BOOTSTRAP_ATOMS: [&str; 48] = [
+pub const BOOTSTRAP_ATOMS: [&str; 48] = [
     "ok",
     "error",
     "true",
@@ -929,16 +934,20 @@ pub struct AtomTableFull {
     pub limit: u32,
 }
 
-/// Append-only VM-global atom interner seeded with DREAM's compact `BOOTSTRAP_ATOMS`
-/// (`1..=BOOTSTRAP_ATOMS.len()`).
+/// Append-only VM-global atom interner seeded in `O(1)` with an immutable [`FrozenAtomBase`]
+/// (`1..=BOOTSTRAP_ATOMS.len()` on minimal VMs, or `1..=N_frozen` when backed by an embedded
+/// OTP/Elixir or AOT frozen atom table).
 ///
 /// [`Self::try_intern`] creates atoms named by BEAM code or external input and enforces
 /// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines and admits them
-/// past the limit.
+/// past the limit. Dynamic runtime atoms are assigned strictly at `>= base.len() + 1` in
+/// exact admission order.
 static NEXT_ATOM_TABLE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 pub struct AtomTable {
     table_id: u64,
+    base: std::sync::Arc<FrozenAtomBase>,
+    dynamic_count: core::sync::atomic::AtomicUsize,
     inner: RwLock<AtomTableInner>,
     limit: AtomLimit,
     /// The same VM's node table, so term order can compare the node names of pids,
@@ -947,22 +956,20 @@ pub struct AtomTable {
     funs: std::sync::OnceLock<std::sync::Arc<FunIdentityTable>>,
 }
 
+#[derive(Default)]
 struct AtomTableInner {
-    by_id: Vec<String>,
-    by_str: HashMap<String, u32>,
+    dynamic_by_id: Vec<String>,
+    dynamic_by_str: HashMap<String, u32>,
+    materialized_slice: Vec<String>,
 }
 
 impl AtomTableInner {
-    /// Atoms excluding the reserved index `0`.
-    fn count(&self) -> usize {
-        self.by_id.len() - 1
-    }
-
-    fn insert(&mut self, name: &str) -> u32 {
-        let id = self.by_id.len() as u32;
+    fn insert(&mut self, base_len: usize, name: &str) -> u32 {
+        let id = u32::try_from(base_len + self.dynamic_by_id.len() + 1)
+            .expect("atom table capacity fits in u32");
         let owned = name.to_owned();
-        self.by_id.push(owned.clone());
-        self.by_str.insert(owned, id);
+        self.dynamic_by_id.push(owned.clone());
+        self.dynamic_by_str.insert(owned, id);
         id
     }
 }
@@ -973,28 +980,41 @@ impl Default for AtomTable {
     }
 }
 
-/// The name of a bootstrap atom id (see `BOOTSTRAP_ATOMS`), without taking the table lock.
-#[inline(always)]
-fn static_name(id: u32) -> Option<&'static str> {
-    BOOTSTRAP_ATOMS.get((id as usize).wrapping_sub(1)).copied()
-}
-
 impl AtomTable {
+    /// Creates a minimal VM atom table pre-seeded in `O(1)` with `BOOTSTRAP_ATOMS` (`1..=48`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_bootstrap()
+    }
+
+    #[must_use]
     pub fn with_bootstrap() -> Self {
         Self::with_limit(AtomLimit::DEFAULT)
     }
 
+    #[must_use]
     pub fn with_limit(limit: AtomLimit) -> Self {
-        let mut by_id = Vec::with_capacity(BOOTSTRAP_ATOMS.len() + 256);
-        let mut by_str = HashMap::with_capacity(BOOTSTRAP_ATOMS.len() + 256);
-        by_id.push(String::new()); // id 0: the reserved nil-atom sentinel
-        for &name in &BOOTSTRAP_ATOMS {
-            by_str.insert(name.to_owned(), by_id.len() as u32);
-            by_id.push(name.to_owned());
-        }
+        Self::with_frozen_base_and_limit(std::sync::Arc::clone(FrozenAtomBase::bootstrap()), limit)
+    }
+
+    /// Creates an atom table sharing `base` (`1..=N_frozen`) in `O(1)` with `0` startup
+    /// `HashMap` insertions, interning dynamic runtime atoms strictly at `>= N_frozen + 1`.
+    #[must_use]
+    pub fn with_frozen_base(base: std::sync::Arc<FrozenAtomBase>) -> Self {
+        Self::with_frozen_base_and_limit(base, AtomLimit::DEFAULT)
+    }
+
+    /// [`Self::with_frozen_base`] with an explicit `+t` [`AtomLimit`].
+    #[must_use]
+    pub fn with_frozen_base_and_limit(
+        base: std::sync::Arc<FrozenAtomBase>,
+        limit: AtomLimit,
+    ) -> Self {
         Self {
             table_id: NEXT_ATOM_TABLE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            inner: RwLock::new(AtomTableInner { by_id, by_str }),
+            base,
+            dynamic_count: core::sync::atomic::AtomicUsize::new(0),
+            inner: RwLock::new(AtomTableInner::default()),
             limit,
             nodes: std::sync::OnceLock::new(),
             funs: std::sync::OnceLock::new(),
@@ -1007,6 +1027,13 @@ impl AtomTable {
     #[must_use]
     pub const fn table_id(&self) -> u64 {
         self.table_id
+    }
+
+    /// The immutable [`FrozenAtomBase`] (`1..=N_frozen`) seeding this table.
+    #[inline(always)]
+    #[must_use]
+    pub fn frozen_base(&self) -> &std::sync::Arc<FrozenAtomBase> {
+        &self.base
     }
 
     /// Attaches this VM's node table; the first attachment wins.
@@ -1032,27 +1059,65 @@ impl AtomTable {
     }
 
     /// Interns a VM-defined name without consulting the [`AtomLimit`].
+    #[inline]
     pub fn intern(&self, name: &str) -> u32 {
-        if let Some(&id) = self.inner.read().unwrap().by_str.get(name) {
+        if let Some(id) = self.base.lookup(name) {
             return id;
         }
+        if self
+            .dynamic_count
+            .load(core::sync::atomic::Ordering::Acquire)
+            != 0
+            && let Some(&id) = self.inner.read().unwrap().dynamic_by_str.get(name)
+        {
+            return id;
+        }
+        self.intern_dynamic_slow(name)
+    }
+
+    #[cold]
+    fn intern_dynamic_slow(&self, name: &str) -> u32 {
         let mut guard = self.inner.write().unwrap();
-        if let Some(&id) = guard.by_str.get(name) {
+        if let Some(&id) = guard.dynamic_by_str.get(name) {
             return id;
         }
-        guard.insert(name)
+        let id = guard.insert(self.base.len(), name);
+        self.dynamic_count.store(
+            guard.dynamic_by_id.len(),
+            core::sync::atomic::Ordering::Release,
+        );
+        id
     }
 
     /// The id of the atom named `name`, if it exists, without creating it.
+    #[inline]
     pub fn lookup(&self, name: &str) -> Option<u32> {
-        self.inner.read().unwrap().by_str.get(name).copied()
+        if let Some(id) = self.base.lookup(name) {
+            return Some(id);
+        }
+        if self
+            .dynamic_count
+            .load(core::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return None;
+        }
+        self.inner.read().unwrap().dynamic_by_str.get(name).copied()
     }
 
     /// Interns a name chosen by BEAM code or external input, failing when a new atom
     /// would exceed the table's capacity.
     #[inline]
     pub fn try_intern(&self, name: &str) -> Result<u32, AtomTableFull> {
-        if let Some(&id) = self.inner.read().unwrap().by_str.get(name) {
+        if let Some(id) = self.base.lookup(name) {
+            return Ok(id);
+        }
+        if self
+            .dynamic_count
+            .load(core::sync::atomic::Ordering::Acquire)
+            != 0
+            && let Some(&id) = self.inner.read().unwrap().dynamic_by_str.get(name)
+        {
             return Ok(id);
         }
         self.try_insert(name)
@@ -1061,15 +1126,21 @@ impl AtomTable {
     #[cold]
     fn try_insert(&self, name: &str) -> Result<u32, AtomTableFull> {
         let mut guard = self.inner.write().unwrap();
-        if let Some(&id) = guard.by_str.get(name) {
+        if let Some(&id) = guard.dynamic_by_str.get(name) {
             return Ok(id);
         }
-        if guard.count() as u64 >= self.limit.capacity() {
+        let cur_total = self.base.len() + guard.dynamic_by_id.len();
+        if cur_total as u64 >= self.limit.capacity() {
             return Err(AtomTableFull {
                 limit: self.limit.reported(),
             });
         }
-        Ok(guard.insert(name))
+        let id = guard.insert(self.base.len(), name);
+        self.dynamic_count.store(
+            guard.dynamic_by_id.len(),
+            core::sync::atomic::Ordering::Release,
+        );
+        Ok(id)
     }
 
     #[must_use]
@@ -1078,40 +1149,65 @@ impl AtomTable {
     }
 
     /// `erlang:system_info(atom_count)`.
+    #[inline]
     #[must_use]
     pub fn count(&self) -> usize {
-        self.inner.read().unwrap().count()
+        self.base.len()
+            + self
+                .dynamic_count
+                .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Alias for [`Self::count`].
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.count()
+    }
+
+    /// Always `false` (`BOOTSTRAP_ATOMS` `1..=48` are always present).
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
     }
 
     /// Bytes behind `erlang:memory(atom)` and `erlang:memory(atom_used)`.
     ///
-    /// As `erts_memory` (`erl_alloc.c`) counts them, both include the table's
-    /// index structures: the id vector and the name index, at their capacity.
-    /// `allocated` adds the space reserved for names and `used` the name bytes
-    /// in use. Each name is held twice, once per index.
+    /// Includes the immutable `FrozenAtomBase` backing plus any dynamic `by_id` /
+    /// `by_str` index capacity and string allocations.
     #[must_use]
     pub fn memory(&self) -> AtomMemory {
+        let base_alloc = self.base.as_bytes().len();
+        let base_used =
+            (self.base.len() + 1) * 4 + self.base.len() * 8 + self.base.utf8_byte_len() + 24;
         let inner = self.inner.read().unwrap();
-        let tables = inner.by_id.capacity() * core::mem::size_of::<String>()
-            + inner.by_str.capacity() * core::mem::size_of::<(String, u32)>();
-        let names = inner.by_id.iter().chain(inner.by_str.keys());
+        let tables = inner.dynamic_by_id.capacity() * core::mem::size_of::<String>()
+            + inner.dynamic_by_str.capacity() * core::mem::size_of::<(String, u32)>()
+            + inner.materialized_slice.capacity() * core::mem::size_of::<String>();
+        let names = inner
+            .dynamic_by_id
+            .iter()
+            .chain(inner.dynamic_by_str.keys())
+            .chain(inner.materialized_slice.iter());
         let (reserved, used) = names.fold((0, 0), |(reserved, used), name| {
             (reserved + name.capacity(), used + name.len())
         });
         AtomMemory {
-            allocated: tables + reserved,
-            used: tables + used,
+            allocated: base_alloc + tables + reserved,
+            used: base_used.min(base_alloc) + tables + used,
         }
     }
 
+    #[inline]
     pub fn resolve(&self, id: u32) -> Option<String> {
-        if id == 0 {
-            return None;
-        }
-        if let Some(s) = static_name(id) {
-            return Some(s.to_owned());
-        }
-        self.inner.read().unwrap().by_id.get(id as usize).cloned()
+        self.with_str(id, str::to_owned)
+    }
+
+    /// Resolves `id` (`1..=self.count()`) and invokes `f` on its borrowed `&str`.
+    #[inline]
+    pub fn get_str<R>(&self, id: u32, f: impl FnOnce(&str) -> R) -> Option<R> {
+        self.with_str(id, f)
     }
 
     #[inline]
@@ -1119,11 +1215,19 @@ impl AtomTable {
         if id == 0 {
             return None;
         }
-        if let Some(s) = static_name(id) {
+        if let Some(s) = self.base.get_str(id) {
             return Some(f(s));
         }
+        let dyn_idx = (id as usize).checked_sub(self.base.len() + 1)?;
+        if dyn_idx
+            >= self
+                .dynamic_count
+                .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
         let guard = self.inner.read().unwrap();
-        guard.by_id.get(id as usize).map(|s| f(s.as_str()))
+        guard.dynamic_by_id.get(dyn_idx).map(|s| f(s.as_str()))
     }
 
     #[inline]
@@ -1136,12 +1240,25 @@ impl AtomTable {
         if id1 == 0 || id2 == 0 {
             return None;
         }
-        if let (Some(s1), Some(s2)) = (static_name(id1), static_name(id2)) {
+        if let (Some(s1), Some(s2)) = (self.base.get_str(id1), self.base.get_str(id2)) {
             return Some(f(s1, s2));
         }
+        let base_len = self.base.len();
         let guard = self.inner.read().unwrap();
-        let s1 = guard.by_id.get(id1 as usize)?.as_str();
-        let s2 = guard.by_id.get(id2 as usize)?.as_str();
+        let s1 = match self.base.get_str(id1) {
+            Some(s) => s,
+            None => guard
+                .dynamic_by_id
+                .get((id1 as usize).checked_sub(base_len + 1)?)?
+                .as_str(),
+        };
+        let s2 = match self.base.get_str(id2) {
+            Some(s) => s,
+            None => guard
+                .dynamic_by_id
+                .get((id2 as usize).checked_sub(base_len + 1)?)?
+                .as_str(),
+        };
         Some(f(s1, s2))
     }
 
@@ -1150,10 +1267,64 @@ impl AtomTable {
         self.with_str(id, |s| s == target).unwrap_or(false)
     }
 
+    /// Returns a dense snapshot `Vec<String>` indexed by atom ID (`[0] == ""`, `[1..=count()]`).
+    #[must_use]
+    pub fn snapshot_names(&self) -> Vec<String> {
+        let dyn_len = self
+            .dynamic_count
+            .load(core::sync::atomic::Ordering::Acquire);
+        if dyn_len == 0 {
+            let mut out = Vec::with_capacity(self.base.len() + 1);
+            out.push(String::new());
+            for (_, s) in self.base.iter() {
+                out.push(s.to_owned());
+            }
+            return out;
+        }
+        let guard = self.inner.read().unwrap();
+        let mut out = Vec::with_capacity(self.base.len() + 1 + guard.dynamic_by_id.len());
+        out.push(String::new());
+        for (_, s) in self.base.iter() {
+            out.push(s.to_owned());
+        }
+        out.extend(guard.dynamic_by_id.iter().cloned());
+        out
+    }
+
     #[inline]
     pub fn with_read_slice<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
-        let guard = self.inner.read().unwrap();
-        f(&guard.by_id)
+        if self
+            .dynamic_count
+            .load(core::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return f(self.base.as_string_slice());
+        }
+        loop {
+            {
+                let guard = self.inner.read().unwrap();
+                let expected = self.base.len() + 1 + guard.dynamic_by_id.len();
+                if guard.materialized_slice.len() == expected {
+                    return f(&guard.materialized_slice);
+                }
+            }
+            let mut guard = self.inner.write().unwrap();
+            let base_slice = self.base.as_string_slice();
+            let dyn_len = guard.dynamic_by_id.len();
+            if guard.materialized_slice.is_empty() {
+                guard
+                    .materialized_slice
+                    .reserve(base_slice.len() + dyn_len.max(64));
+                guard.materialized_slice.extend_from_slice(base_slice);
+            }
+            let synced_dyn = guard.materialized_slice.len() - base_slice.len();
+            if synced_dyn < dyn_len {
+                let extra: Vec<String> = guard.dynamic_by_id[synced_dyn..].to_vec();
+                guard.materialized_slice.extend(extra);
+            }
+            // Drop write lock and re-acquire read lock so re-entrant `AtomTable` reads inside
+            // `f` cannot deadlock on the current thread.
+        }
     }
 }
 

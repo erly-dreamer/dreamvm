@@ -329,6 +329,74 @@ fn configured_archive_rejects_duplicate_entry_names() {
     assert!(error.contains("duplicate ZIP entry name"));
 }
 
+#[test]
+fn frozen_atoms_builder_is_order_invariant_over_zip_entry_layout() {
+    fn minimal_beam_with_atoms(names: &[&str]) -> Vec<u8> {
+        let mut atu8 = Vec::new();
+        atu8.extend_from_slice(&(names.len() as u32).to_be_bytes());
+        for name in names {
+            atu8.push(name.len() as u8);
+            atu8.extend_from_slice(name.as_bytes());
+        }
+        let pad = (4 - (atu8.len() % 4)) % 4;
+        let form_size = (4 + 8 + atu8.len() + pad) as u32;
+        let mut beam = Vec::new();
+        beam.extend_from_slice(b"FOR1");
+        beam.extend_from_slice(&form_size.to_be_bytes());
+        beam.extend_from_slice(b"BEAM");
+        beam.extend_from_slice(b"AtU8");
+        beam.extend_from_slice(&(atu8.len() as u32).to_be_bytes());
+        beam.extend_from_slice(&atu8);
+        beam.resize(beam.len() + pad, 0);
+        beam
+    }
+
+    let make_zip = |entries: &[(&str, Vec<u8>)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+            for (name, data) in entries {
+                zip.start_file(
+                    *name,
+                    zip::write::FileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .unwrap();
+                std::io::Write::write_all(&mut zip, data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        out
+    };
+
+    let beam_a = minimal_beam_with_atoms(&["mod_a", "ok", "shared_fn", "zebra"]);
+    let beam_b = minimal_beam_with_atoms(&["mod_b", "apple", "shared_fn", "true"]);
+    let zip_forward = make_zip(&[
+        ("lib/a/ebin/mod_a.beam", beam_a.clone()),
+        ("lib/b/ebin/mod_b.beam", beam_b.clone()),
+    ]);
+    let zip_reverse = make_zip(&[
+        ("lib/b/ebin/mod_b.beam", beam_b),
+        ("lib/a/ebin/mod_a.beam", beam_a),
+    ]);
+
+    let bin_fwd = build_support::build_frozen_atoms_from_archives(&[&zip_forward]).unwrap();
+    let bin_rev = build_support::build_frozen_atoms_from_archives(&[&zip_reverse]).unwrap();
+    assert_eq!(
+        bin_fwd, bin_rev,
+        "frozen_atoms.bin must be byte-for-byte deterministic"
+    );
+
+    let frozen = dreamvm_core_word::FrozenAtomBase::from_bytes(&bin_fwd).unwrap();
+    assert_eq!(frozen.len(), 48 + 5);
+    assert_eq!(frozen.lookup("ok"), Some(1));
+    assert_eq!(frozen.lookup("apple"), Some(49));
+    assert_eq!(frozen.lookup("mod_a"), Some(50));
+    assert_eq!(frozen.lookup("mod_b"), Some(51));
+    assert_eq!(frozen.lookup("shared_fn"), Some(52));
+    assert_eq!(frozen.lookup("zebra"), Some(53));
+}
+
 #[cfg(feature = "embedded-otp")]
 #[test]
 fn real_build_script_artifacts_are_exact_and_reproducible() {

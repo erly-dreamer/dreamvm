@@ -75,6 +75,7 @@ fn main() {
 
     embed_otp();
     embed_elixir();
+    embed_frozen_atoms();
 }
 
 /// Static description of one embedded archive (the bits that differ between the
@@ -397,6 +398,69 @@ fn write_placeholder(cfg: &EmbedConfig) {
     write_if_changed(&out_dir.join(format!("{}.sha256", cfg.zip_name)), &[]);
     let _ = std::fs::remove_file(out_dir.join(cfg.stamp_name));
     let _ = std::fs::remove_file(out_dir.join(cfg.meta_name));
+}
+
+/// Emit `$OUT_DIR/frozen_atoms.bin` (with `.stamp` caching) by deterministically
+/// scanning all `.beam` `AtU8`/`Atom` chunks in `embedded_otp.zip` (and
+/// `embedded_elixir.zip` when enabled) in sorted archive-entry order.
+fn embed_frozen_atoms() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let frozen_out = out_dir.join("frozen_atoms.bin");
+    let stamp_out = out_dir.join("frozen_atoms.stamp");
+
+    if std::env::var_os("CARGO_FEATURE_EMBEDDED_OTP").is_none() {
+        write_if_changed(&frozen_out, &[]);
+        let _ = std::fs::remove_file(&stamp_out);
+        return;
+    }
+
+    let otp_sha = std::fs::read(out_dir.join(format!("{}.sha256", OTP.zip_name)))
+        .expect("embedded_otp.zip.sha256 written by embed_otp");
+    assert_eq!(
+        otp_sha.len(),
+        32,
+        "embedded_otp.zip.sha256 must be 32 bytes when embedded-otp is enabled"
+    );
+    let has_elixir = std::env::var_os("CARGO_FEATURE_EMBEDDED_ELIXIR").is_some();
+    let elixir_sha = if has_elixir {
+        let sha = std::fs::read(out_dir.join(format!("{}.sha256", ELIXIR.zip_name)))
+            .expect("embedded_elixir.zip.sha256 written by embed_elixir");
+        assert_eq!(
+            sha.len(),
+            32,
+            "embedded_elixir.zip.sha256 must be 32 bytes when embedded-elixir is enabled"
+        );
+        sha
+    } else {
+        Vec::new()
+    };
+
+    let want_stamp = build_support::frozen_atoms_stamp(build_script_hash(), &otp_sha, &elixir_sha);
+    let bin_ready = std::fs::metadata(&frozen_out).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if bin_ready && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
+    {
+        return;
+    }
+
+    let otp_zip =
+        std::fs::read(out_dir.join(OTP.zip_name)).expect("embedded_otp.zip written by embed_otp");
+    let elixir_zip = if has_elixir {
+        Some(
+            std::fs::read(out_dir.join(ELIXIR.zip_name))
+                .expect("embedded_elixir.zip written by embed_elixir"),
+        )
+    } else {
+        None
+    };
+
+    let mut archives: Vec<&[u8]> = vec![otp_zip.as_slice()];
+    if let Some(ref ex) = elixir_zip {
+        archives.push(ex.as_slice());
+    }
+    let frozen_bytes = build_support::build_frozen_atoms_from_archives(&archives)
+        .unwrap_or_else(|err| panic!("dreamvm-embedded-bundles: {err}"));
+    write_if_changed(&frozen_out, &frozen_bytes);
+    write_if_changed(&stamp_out, want_stamp.as_bytes());
 }
 
 fn emit_size_note(kind: &str, zip: &Path) {

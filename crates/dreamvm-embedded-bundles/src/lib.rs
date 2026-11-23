@@ -18,6 +18,7 @@
 #![warn(missing_docs)]
 
 pub use dreamvm_core_code::EmbeddedArchive;
+pub use dreamvm_core_word::FrozenAtomBase;
 
 /// The OTP release version pinned in the workspace `mise.toml`.
 pub const SUPPORTED_OTP_RELEASE: &str = env!("DREAM_SUPPORTED_OTP_RELEASE");
@@ -79,6 +80,10 @@ static EMBEDDED_ELIXIR_ZIP: &[u8] =
 #[cfg(feature = "embedded-elixir")]
 static EMBEDDED_ELIXIR_SHA256: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_elixir.zip.sha256"));
+
+#[cfg(feature = "embedded-otp")]
+static EMBEDDED_FROZEN_ATOMS_BIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/frozen_atoms.bin"));
 
 /// Returns the raw embedded OTP ZIP archive bytes carried by this build, or
 /// `None` when the `embedded-otp` feature is disabled.
@@ -178,6 +183,62 @@ pub fn embedded_elixir() -> Option<EmbeddedArchive> {
     }
 }
 
+/// Returns the raw serialized `frozen_atoms.bin` bytes built from the embedded
+/// OTP (and optional Elixir) `.beam` archives, or `None` when `embedded-otp`
+/// is disabled.
+#[must_use]
+pub fn embedded_frozen_atoms_bytes() -> Option<&'static [u8]> {
+    #[cfg(feature = "embedded-otp")]
+    {
+        (!EMBEDDED_FROZEN_ATOMS_BIN.is_empty()).then_some(EMBEDDED_FROZEN_ATOMS_BIN)
+    }
+    #[cfg(not(feature = "embedded-otp"))]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "embedded-otp")]
+fn cached_frozen_atoms_arc() -> &'static Option<std::sync::Arc<FrozenAtomBase>> {
+    static CACHE: std::sync::OnceLock<Option<std::sync::Arc<FrozenAtomBase>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let bytes = embedded_frozen_atoms_bytes()?;
+        let base = FrozenAtomBase::from_static_bytes(bytes)
+            .expect("build.rs emits a valid canonical frozen_atoms.bin");
+        Some(std::sync::Arc::new(base))
+    })
+}
+
+/// Returns a process-wide cached `Arc<FrozenAtomBase>` containing `BOOTSTRAP_ATOMS`
+/// (`1..=48`) plus every deduplicated `AtU8`/`Atom` name across the embedded OTP
+/// (and optional Elixir) `.beam` archives, or `None` when `embedded-otp` is disabled.
+#[must_use]
+pub fn embedded_frozen_atoms_arc() -> Option<std::sync::Arc<FrozenAtomBase>> {
+    #[cfg(feature = "embedded-otp")]
+    {
+        cached_frozen_atoms_arc().clone()
+    }
+    #[cfg(not(feature = "embedded-otp"))]
+    {
+        None
+    }
+}
+
+/// Returns the process-wide cached [`FrozenAtomBase`] built from the embedded OTP
+/// (and optional Elixir) `.beam` archives, or `None` when `embedded-otp` is disabled.
+#[must_use]
+pub fn embedded_frozen_atoms() -> Option<&'static FrozenAtomBase> {
+    #[cfg(feature = "embedded-otp")]
+    {
+        cached_frozen_atoms_arc().as_deref()
+    }
+    #[cfg(not(feature = "embedded-otp"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -192,7 +253,54 @@ mod tests {
         assert!(super::embedded_otp().is_none());
         assert!(super::embedded_elixir_zip().is_none());
         assert!(super::embedded_elixir().is_none());
+        assert!(super::embedded_frozen_atoms().is_none());
+        assert!(super::embedded_frozen_atoms_arc().is_none());
         assert!(super::OTP_ZIP_POLICY.is_none());
+    }
+
+    #[cfg(feature = "embedded-otp")]
+    #[test]
+    fn embedded_frozen_atoms_preserve_bootstrap_and_cover_otp_modules() {
+        let first = super::embedded_frozen_atoms().expect("frozen atoms present with embedded-otp");
+        let second =
+            super::embedded_frozen_atoms().expect("frozen atoms cached in process OnceLock");
+        assert!(
+            core::ptr::eq(first, second),
+            "OnceLock must return the exact same &'static FrozenAtomBase"
+        );
+        assert!(
+            first.len() > 5_000,
+            "embedded OTP frozen atoms should cover thousands of stdlib/kernel atoms, got {}",
+            first.len()
+        );
+        for (idx0, &boot) in dreamvm_core_word::BOOTSTRAP_ATOMS.iter().enumerate() {
+            let expected_id = (idx0 + 1) as u32;
+            assert_eq!(first.get_str(expected_id), Some(boot));
+            assert_eq!(first.lookup(boot), Some(expected_id));
+            assert_eq!(dreamvm_core_word::static_atom(boot), expected_id);
+        }
+        // Standard OTP module and function names must be pre-indexed at 49..=N_frozen.
+        for name in [
+            "lists",
+            "maps",
+            "ets",
+            "gen_server",
+            "code_server",
+            "reverse",
+        ] {
+            let id = first
+                .lookup(name)
+                .unwrap_or_else(|| panic!("expected OTP atom {name:?} in FrozenAtomBase"));
+            assert!(id > 48 && (id as usize) <= first.len());
+            assert_eq!(first.get_str(id), Some(name));
+        }
+
+        let table = dreamvm_core_word::AtomTable::with_frozen_base(
+            super::embedded_frozen_atoms_arc().unwrap(),
+        );
+        assert_eq!(table.count(), first.len());
+        let dyn_id = table.intern("__dream_runtime_dynamic_probe__");
+        assert_eq!(dyn_id, first.len() as u32 + 1);
     }
 
     #[cfg(feature = "embedded-otp")]

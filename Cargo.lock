@@ -1603,6 +1603,9 @@ name = "dreamvm-embedded-bundles"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-core-code",
+ "dreamvm-core-word",
+ "erly-beam-format",
+ "flate2",
  "sha2",
  "tempfile",
  "zip",
