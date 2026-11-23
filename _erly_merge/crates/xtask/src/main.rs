@@ -2773,6 +2773,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-epmd-host-tokio", 5),
         ("erly-erldist-tokio", 5),
         ("erly-erldist-tls-tokio", 5),
+        ("erly-erldist-quic", 5),
         ("erly-erldist-blocking", 5),
         ("erly-erldist-tls-blocking", 5),
         // Blocking RPC drive loop + shared BlockingClient<A, E> base over

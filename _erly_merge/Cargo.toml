@@ -29,6 +29,7 @@ members = [
     "crates/erly-epmd-host-tokio",
     "crates/erly-erldist-tokio",
     "crates/erly-erldist-tls-tokio",
+    "crates/erly-erldist-quic",
     "crates/erly-erldist-blocking",
     "crates/erly-rpc-blocking",
     "crates/erly-rpc-tokio",
@@ -264,8 +265,11 @@ if-addrs = "0.15"
 # loading. Replaces the unmaintained rustls-pemfile 2.x (RUSTSEC-2025-0134).
 rustls-pki-types = { version = "1.9", features = ["std"] }
 # x509-parser decodes DER leaf certificates for post-chain CN/SAN node-name
-# pinning in erly-erldist-tls-tokio.
+# pinning in erly-erldist-tls-tokio and erly-erldist-quic.
 x509-parser = "0.18"
+# quinn provides pure-Rust QUIC over tokio + rustls (ring provider, zero
+# aws-lc-sys CMake dependencies) for erly-erldist-quic.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # trait-variant provides #[trait_variant::make(AsyncAdapter: Send)] for deriving
 # Send-bounded async trait variants from a LocalAsyncAdapter source. Type-only
 # macro machinery; no runtime pull-in. Required by erly-erldist (ADR 0028).
