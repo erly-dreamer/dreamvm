@@ -4,7 +4,7 @@
 //! Covers all 15 OTP packet grammars (`raw` / `0`, `1`, `2`, `4`, `asn1`,
 //! `sunrm`, `cdr`, `fcgi`, `tpkt`, `ssl_tls`, `line`, `http`, `http_bin`,
 //! `httph`, and `httph_bin`) over borrowed byte slices with zero-copy
-//! [`PacketValue::InputRange`] sub-binary views.
+//! [`erly_packet::PacketValue::InputRange`] sub-binary views.
 
 #![forbid(unsafe_code)]
 

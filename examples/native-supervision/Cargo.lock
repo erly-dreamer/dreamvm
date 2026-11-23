@@ -137,8 +137,6 @@ dependencies = [
  "inventory",
  "libm",
  "memchr",
- "num-bigint",
- "num-traits",
 ]
 
 [[package]]
@@ -206,7 +204,6 @@ dependencies = [
  "erly-supervisor-host-core",
  "erly-symbols",
  "futures-util",
- "rustix",
  "tempfile",
  "thiserror",
  "tokio",
@@ -246,10 +243,10 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-nif-derive",
  "dreamvm-resources",
+ "erly-etf",
  "erly-symbols",
  "inventory",
  "num-bigint",
- "num-traits",
 ]
 
 [[package]]

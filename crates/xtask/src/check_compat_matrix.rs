@@ -258,7 +258,7 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
         }
     }
     if workspace_root
-        .join("crates/dreamvm-cli/src/heart_cmd.rs")
+        .join("crates/dreamvm-runner/src/heart_cmd.rs")
         .is_file()
     {
         modules.insert("heart".to_string());

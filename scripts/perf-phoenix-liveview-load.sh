@@ -212,7 +212,7 @@ else
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli "${CLI_FEATURE_ARGS[@]}" ) >&2 \
     || fail "release build of dreamvm-cli failed"
   "$TARGET_DIR/release/dreamvm" build \
-    --manifest "$ROOT/acceptance/phoenix-dev.dream.build.toml" \
+    --manifest "$ROOT/acceptance/phoenix-dev.dream.toml" \
     --locked --output "$TARGET_DIR/release/dreamvm-phoenix-dev" >&2 \
     || fail "assembled Phoenix build failed"
   DREAM_BIN="$TARGET_DIR/release/dreamvm-phoenix-dev"

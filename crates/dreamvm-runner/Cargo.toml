@@ -74,8 +74,8 @@ distribution = [
     "dep:erly-ei-term",
     "dep:erly-ei-print",
 ]
-dist-tls = ["distribution", "tls", "dreamvm/dist-tls"]
-dist-quic = ["distribution", "tls", "dreamvm/dist-quic"]
+dist-tls = ["distribution", "tls", "dreamvm/dist-tls", "dreamvm-node?/dist-tls"]
+dist-quic = ["distribution", "tls", "dreamvm/dist-quic", "dreamvm-node?/dist-quic"]
 beam-std = [
     "beam-core",
     "dreamvm/beam-std",

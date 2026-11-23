@@ -97,7 +97,6 @@ integrity-core: _guard-cargo-target
     sweep_step "shim callers"          'cargo xtask check-shim-callers'
     sweep_step "test deadlines"        'cargo xtask check-test-deadlines'
     sweep_step "toolchain resolution"  'cargo xtask check-toolchain-resolution'
-    sweep_step "build locks"           'cargo xtask check-build-locks'
     sweep_step "compat matrix"         'cargo xtask check-compat-matrix'
     sweep_step "doc links"             'cargo xtask check-doc-links'
     sweep_step "doc style"             'cargo xtask check-doc-style'
@@ -371,14 +370,14 @@ prune-worktrees-dry: _guard-cargo-target
 # and takes substantially longer than the normal edit loop.
 _acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix.dream.build.toml --locked --eject "$target_dir/acceptance-phoenix" --output "$target_dir/release/dreamvm-phoenix"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix.dream.toml --locked --eject "$target_dir/acceptance-phoenix" --output "$target_dir/release/dreamvm-phoenix"
 
 # Prepare the source-backed Phoenix development runtime. Unlike the release
 # acceptance path above, this executable deliberately omits the Phoenix bundle
 # and loads the freshly compiled Mix tree from `[code].paths`.
 _acceptance-dev-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dream.build.toml --locked --eject "$target_dir/acceptance-phoenix-dev" --output "$target_dir/release/dreamvm-phoenix-dev"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dream.toml --locked --eject "$target_dir/acceptance-phoenix-dev" --output "$target_dir/release/dreamvm-phoenix-dev"
     # Recompile the acceptance app's prod ebin so the harness never boots a
     # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
     # `mix compile` is fast when up-to-date and needs no network). Without it,

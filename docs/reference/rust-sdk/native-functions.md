@@ -39,7 +39,7 @@ Build it through the ordinary application workflow, then compare its value,
 resource-lifecycle, and custom-tracer probes with stock OTP:
 
 ```bash
-cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.build.toml
+cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.toml
 cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
 ```
 
@@ -182,8 +182,8 @@ return `ResourceError::Poisoned` rather than panicking callers.
 
 ## Door B: keep supported Rustler source
 
-Rustler calls a native function a NIF. A Rustler 0.37.4 crate marked
-`rustler_shim = true` in `dream.build.toml` builds against DREAM's Rustler
+Rustler calls a native function a NIF. A Rustler 0.37.4 crate discovered by
+`dream.toml` (`[rust]`) builds against DREAM's Rustler
 shim with its source and BEAM wrapper unchanged. Its declarations, load rules,
 codecs, resources, and limits are covered in
 [Keep supported Rustler source](rustler-functions.md),

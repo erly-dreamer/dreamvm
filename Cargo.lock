@@ -1238,6 +1238,7 @@ dependencies = [
  "dreamvm-os-signal",
  "dreamvm-resources",
  "erly-beam-format",
+ "erly-packet",
  "erly-symbols",
  "fancy-regex",
  "flate2",

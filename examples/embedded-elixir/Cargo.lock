@@ -644,36 +644,23 @@ name = "dreamvm"
 version = "0.1.0-dev"
 dependencies = [
  "ciborium",
- "dreamvm-bif-asn1",
- "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
- "dreamvm-bif-file",
- "dreamvm-bif-inet",
- "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
- "dreamvm-bif-os-mon",
- "dreamvm-bif-password",
- "dreamvm-bif-zstd",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-exec",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-ets",
- "dreamvm-logging",
  "dreamvm-os-signal",
- "dreamvm-port",
  "dreamvm-resources",
  "erly-etf",
  "erly-symbols",
- "inventory",
  "ring",
  "serde",
  "sha2",
  "thiserror",
- "tokio",
  "tracing",
 ]
 
@@ -760,6 +747,7 @@ dependencies = [
  "dreamvm-os-signal",
  "dreamvm-resources",
  "erly-beam-format",
+ "erly-packet",
  "erly-symbols",
  "fancy-regex",
  "flate2",
@@ -845,22 +833,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-bif-os-mon"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
- "erly-etf",
- "erly-symbols",
- "inventory",
- "num-bigint",
- "num-traits",
- "rustix",
-]
-
-[[package]]
 name = "dreamvm-bif-password"
 version = "0.1.0-dev"
 dependencies = [
@@ -909,8 +881,6 @@ dependencies = [
  "inventory",
  "libm",
  "memchr",
- "num-bigint",
- "num-traits",
 ]
 
 [[package]]
@@ -928,7 +898,7 @@ dependencies = [
  "erly-config",
  "erly-etf",
  "erly-symbols",
- "flate2",
+ "erly-system-info",
  "inventory",
  "sha2",
  "tempfile",
@@ -995,11 +965,7 @@ dependencies = [
  "erly-erldist-tls-tokio",
  "erly-erldist-tokio",
  "erly-symbols",
- "rustls",
- "rustls-pemfile",
  "thiserror",
- "tracing",
- "x509-parser",
 ]
 
 [[package]]
@@ -1017,6 +983,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "erly-etf",
+ "erly-term-hash",
  "flate2",
 ]
 
@@ -1085,7 +1052,6 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "inventory",
- "rustix",
  "rustler",
  "tempfile",
  "thiserror",
@@ -1147,10 +1113,10 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-nif-derive",
  "dreamvm-resources",
+ "erly-etf",
  "erly-symbols",
  "inventory",
  "num-bigint",
- "num-traits",
 ]
 
 [[package]]
@@ -1176,9 +1142,9 @@ dependencies = [
  "erly-epmd-host-tokio",
  "erly-epmd-tokio",
  "erly-erldist",
+ "erly-erldist-tls-tokio",
  "erly-symbols",
  "rustls",
- "rustls-pemfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -1197,7 +1163,6 @@ name = "dreamvm-port"
 version = "0.1.0-dev"
 dependencies = [
  "command-fds",
- "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
  "dreamvm-core-actor",
  "dreamvm-core-code",
@@ -1205,6 +1170,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-etf",
  "dreamvm-resources",
+ "erly-packet",
  "libc",
  "rustix",
 ]
@@ -1542,6 +1508,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-packet"
+version = "0.1.0"
+dependencies = [
+ "erly-symbols",
+]
+
+[[package]]
 name = "erly-rpc"
 version = "0.1.0"
 dependencies = [
@@ -1563,6 +1536,16 @@ dependencies = [
 [[package]]
 name = "erly-symbols"
 version = "0.1.0"
+
+[[package]]
+name = "erly-system-info"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
 
 [[package]]
 name = "erly-term-hash"
@@ -2729,7 +2712,6 @@ dependencies = [
  "dreamvm-rustler-macros",
  "erly-symbols",
  "inventory",
- "num-traits",
 ]
 
 [[package]]
@@ -2746,15 +2728,6 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]

@@ -40,7 +40,7 @@ use sdk::process::{
 };
 use sdk::process::{OsSignal, TrapSignalError};
 use sdk::resources::{
-    CorePid, NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
+    NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
     ResourceState, resource,
 };
 
@@ -864,7 +864,7 @@ pub async fn application_pool_size(
 pub struct Cache;
 
 impl OnOwnerDown for Cache {
-    fn on_owner_down(&self, _owner: CorePid) {}
+    fn on_owner_down(&self, _owner: Pid) {}
 }
 
 /// Allocate a cache resource owned by the supplied capability.

@@ -34,7 +34,7 @@ const AMBIENT_RESOLUTION_ALLOWED: &[(&str, &str)] = &[
         "the resolver itself: this is the one sanctioned PATH query",
     ),
     (
-        "crates/dreamvm-cli/src/doctor_cmd.rs",
+        "crates/dreamvm-runner/src/doctor_cmd.rs",
         "doctor reports what the ambient environment offers, which is its purpose",
     ),
     (

@@ -487,7 +487,31 @@ impl BuildManifest {
         let runtime_features_explicit =
             resolved.provenance_of("build.runtime_features") != Some(&ConfigRung::Default);
         let profile = ManifestRuntimeProfile::from_project_runtime(eff.runtime);
-        let snapshot = eff.snapshot && profile != ManifestRuntimeProfile::None;
+        if profile == ManifestRuntimeProfile::None
+            && (!applications.is_empty() || !beam_projects.is_empty())
+        {
+            return Err(BuildError::BadEntry(
+                "project.runtime = \"none\" cannot bundle BEAM applications or beam_projects; set project.runtime = \"minimal\", \"otp\", or \"elixir\"".to_owned(),
+            ));
+        }
+        let has_beam_std = if profile == ManifestRuntimeProfile::None && !runtime_features_explicit
+        {
+            false
+        } else {
+            runner_includes_beam_std(&eff.runtime_features)
+        };
+        if profile != ManifestRuntimeProfile::None && !has_beam_std {
+            return Err(BuildError::BadEntry(format!(
+                "project.runtime = {:?} requires `beam-std` (or preset `mobile-aot` / `server`) in build.runtime_features",
+                profile.as_str()
+            )));
+        }
+        if snapshot_explicit && eff.snapshot && !has_beam_std {
+            return Err(BuildError::BadEntry(
+                "build.snapshot = true requires a BEAM runtime (`beam-std`, `mobile-aot`, or `server` with project.runtime != \"none\")".to_owned(),
+            ));
+        }
+        let snapshot = eff.snapshot && has_beam_std && profile != ManifestRuntimeProfile::None;
 
         Ok(Self {
             runtime: RuntimeSection {
@@ -925,6 +949,13 @@ fn toml_string(value: &str) -> String {
 /// The `dreamvm-runner` version the generated crate pins (`=X.Y.Z` lockstep).
 fn runner_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Returns `true` when `features` enables `dreamvm-runner`'s `beam-std` entrypoint surface.
+fn runner_includes_beam_std(features: &[String]) -> bool {
+    features
+        .iter()
+        .any(|f| matches!(f.as_str(), "beam-std" | "mobile-aot" | "server"))
 }
 
 /// The Cargo features enabled on `dreamvm-runner` for the generated executable.
@@ -1643,36 +1674,41 @@ pub(crate) fn generate_main_rs(
         ));
     }
 
-    let applications = if manifest.applications.is_empty() {
-        "    let applications = dreamvm_runner::ApplicationBundle::empty()".to_string()
+    let has_beam_std = runner_includes_beam_std(&generated_runner_features(manifest));
+    let run_call = if !has_beam_std {
+        "    dreamvm_runner::run_assembled()".to_string()
     } else {
-        let mut source =
-            "    let applications = dreamvm_runner::ApplicationBundle::new([\n".to_string();
-        for application in &manifest.applications {
-            let archive = format!("{}-{}.zip", application.name, application.version);
-            source.push_str(&format!(
-                "        dreamvm_runner::EmbeddedApplication::from_zip_bytes({:?}, {:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?}))).expect(\"generated application payload must be valid\"),\n",
-                application.name,
-                application.version,
-                format!("/.dreamvm/applications/{archive}")
-            ));
-        }
-        source.push_str("    ]).expect(\"generated application identities must be unique\")");
-        source
+        let applications = if manifest.applications.is_empty() {
+            "    let applications = dreamvm_runner::ApplicationBundle::empty()".to_string()
+        } else {
+            let mut source =
+                "    let applications = dreamvm_runner::ApplicationBundle::new([\n".to_string();
+            for application in &manifest.applications {
+                let archive = format!("{}-{}.zip", application.name, application.version);
+                source.push_str(&format!(
+                    "        dreamvm_runner::EmbeddedApplication::from_zip_bytes({:?}, {:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?}))).expect(\"generated application payload must be valid\"),\n",
+                    application.name,
+                    application.version,
+                    format!("/.dreamvm/applications/{archive}")
+                ));
+            }
+            source.push_str("    ]).expect(\"generated application identities must be unique\")");
+            source
+        };
+        let profile = match manifest.runtime.profile {
+            ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => "Minimal",
+            ManifestRuntimeProfile::Otp => "Otp",
+            ManifestRuntimeProfile::Elixir => "Elixir",
+        };
+        let entry_fn = if manifest.runtime.snapshot {
+            "dreamvm_runner::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)"
+        } else {
+            "dreamvm_runner::run_with_bundle(bundle)"
+        };
+        format!(
+            "{applications};\n    let bundle = dreamvm_runner::compiled_runtime_bundle(\n        dreamvm_runner::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    {entry_fn}"
+        )
     };
-    let profile = match manifest.runtime.profile {
-        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => "Minimal",
-        ManifestRuntimeProfile::Otp => "Otp",
-        ManifestRuntimeProfile::Elixir => "Elixir",
-    };
-    let entry_fn = if manifest.runtime.snapshot {
-        "dreamvm_runner::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)"
-    } else {
-        "dreamvm_runner::run_with_bundle(bundle)"
-    };
-    let run_call = format!(
-        "{applications};\n    let bundle = dreamvm_runner::compiled_runtime_bundle(\n        dreamvm_runner::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    {entry_fn}"
-    );
     let application_bundle_sha256 = match application_bundle_sha256 {
         Some(digest) => format!("Some({digest:?}.to_string())"),
         None => "None".to_string(),
@@ -5278,5 +5314,41 @@ mod tests {
 
         snapshot::remove_stale_boot_snapshot_module(&generated).unwrap();
         assert!(!generated.join("src/boot_snapshot.rs").exists());
+    }
+
+    #[test]
+    fn runtime_none_and_non_beam_std_features_emit_run_assembled_and_reject_beam_payloads() {
+        let manifest = BuildManifest::parse("[project]\nruntime = \"none\"\n").unwrap();
+        assert!(!manifest.runtime.snapshot);
+        let feats = generated_runner_features(&manifest);
+        assert!(feats.iter().any(|f| f == "native-processes"));
+        assert!(!runner_includes_beam_std(&feats));
+
+        let main = generate_main_rs(
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "aa11",
+            "bb22",
+            &MaterializedRuntimeArchives::default(),
+            &[],
+            None,
+        );
+        assert!(main.contains("dreamvm_runner::run_assembled()"));
+        assert!(!main.contains("ApplicationBundle"));
+        assert!(!main.contains("compiled_runtime_bundle"));
+        assert!(!main.contains("run_with_bundle"));
+
+        assert!(
+            BuildManifest::parse(
+                "[project]\nruntime = \"none\"\n[[project.applications]]\nname = \"app\"\npath = \"ebin\"\n"
+            )
+            .is_err()
+        );
+        assert!(
+            BuildManifest::parse(
+                "[project]\nruntime = \"minimal\"\n[build]\nruntime_features = [\"native-processes\"]\n"
+            )
+            .is_err()
+        );
     }
 }
