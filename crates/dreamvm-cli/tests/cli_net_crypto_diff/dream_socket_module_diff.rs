@@ -6,7 +6,7 @@
 //!
 //! OTP 29 ships `esock` (the modern `socket`/`net` NIF surface) enabled by
 //! default, so `socket:open/bind/connect/listen/accept/send/recv/...` must work
-//! in DREAM to meet the v0.7 no-surprises bar. DREAM does NOT implement the C
+//! faithfully in DREAM. DREAM does NOT implement the C
 //! `erl_nif` ABI (ADR 0025); instead it provides a native Rust host for the
 //! `prim_socket` public API in `dreamvm-bif-inet::socket_nif`.
 //!

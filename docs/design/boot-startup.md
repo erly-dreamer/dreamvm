@@ -1,7 +1,7 @@
 # Boot archives and startup
 
 Status: Current. Dormant image-carriage cleanup remains in the
-[backlog](../process/backlog.md#v09-and-pre-10-work); further startup
+[backlog](../process/backlog.md#pre-10-follow-on-work); further startup
 optimization needs a current attributed cost.
 
 ## Current decision

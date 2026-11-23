@@ -6,8 +6,8 @@
 //! OTP 29 ships `esock` (the modern `socket`/`net` NIF surface) enabled by
 //! default, so `net:getaddrinfo/1,2`, `net:gethostname/0`, `net:getifaddrs/0`,
 //! `net:if_names/0`, `net:if_name2index/1`, `net:if_index2name/1`, and
-//! `net:getservbyname/1,2` / `net:getservbyport/1,2` must work in DREAM to meet
-//! the v0.7 no-surprises bar. DREAM does NOT implement the C `erl_nif` ABI (ADR
+//! `net:getservbyname/1,2` / `net:getservbyport/1,2` must work faithfully in
+//! DREAM. DREAM does NOT implement the C `erl_nif` ABI (ADR
 //! 0025); instead it provides a native Rust host for the `prim_net` public API
 //! in `dreamvm-bif-inet::net_nif`, driving the corresponding POSIX syscalls
 //! (`getaddrinfo(3)`, `getifaddrs(3)`, `getservby*(3)`, `if_name*(3)`,

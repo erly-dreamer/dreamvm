@@ -1,5 +1,5 @@
 //! Boot a real Elixir `mix release` (mode `:embedded`, the release default)
-//! end-to-end on DREAM -- the core v0.6 "run anything" deployment capability.
+//! end-to-end on DREAM.
 //!
 //! ## What this lane pins
 //!

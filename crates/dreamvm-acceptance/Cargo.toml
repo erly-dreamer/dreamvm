@@ -32,7 +32,7 @@ path = "src/lib.rs"
 # In-harness PKI: a CA + per-node dist certs + a client-facing HTTPS cert.
 rcgen = { workspace = true }
 # The Phoenix-LiveView load driver (`src/ws_load.rs` + `src/bin/ws-load-client.rs`):
-# a real TLS WebSocket Phoenix-Channel ping/pong load client used by the v0.6
+# a real TLS WebSocket Phoenix-Channel ping/pong load client used by the
 # Workload class 1 perf rig (`scripts/perf-phoenix-liveview-load.sh`).
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 rustls = { workspace = true }

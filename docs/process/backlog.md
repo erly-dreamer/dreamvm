@@ -24,9 +24,9 @@ keep the standard-OTP-success versus DREAM-failure count at zero. Coverage
 includes runtime behavior and the per-surface keys listed in
 [the OTP bump procedure](otp-bump-procedure.md), not only exported BIF names.
 
-## Current v0.8 priorities
+## Current `0.1.0-dev` priorities
 
-v0.8 finishes Rust and BEAM interoperability, correctness at runtime
+Current work finishes Rust and BEAM interoperability, correctness at runtime
 boundaries, performance parity on the Next-Gen Micro-Core (`dreamvm-core-*`),
 and the test infrastructure needed to maintain them. Public API contracts,
 correctness, and performance take priority over broad packaging matrices. The
@@ -306,7 +306,7 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   `DOP_EXIT2` and arrives as an ordinary exit. Closing it means passing the
   option through `dist_exit_remote` to an ALTACT exit encoder beside
   `send_dop_altact_alias_exit`, and delivering an inbound `PRIO` pid exit with
-  its priority. Accepted for the v0.8 push.
+  its priority. Accepted for the current pre-0.1 queue.
 
 ### Acceptance and test infrastructure
 
@@ -336,7 +336,7 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   `badopt` defense against non-conforming peers stays unit-tested unless a
   malformed-frame wire harness is built.
 
-## v0.9 and pre-1.0 work
+## Pre-1.0 follow-on work
 
 - **Executable wrappers.** Add a small wrapper fallback to `dreamvm link` on
   filesystems without symlink support.

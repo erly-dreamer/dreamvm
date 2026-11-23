@@ -20,6 +20,7 @@
          code_info/0, code_info/1,
          resource_info/0, resource_info/1,
          blocking_pool_info/0,
+         compat_report/0,
          native_info/0, native_info/1,
          snapshot/1,
          incident_info/1]).
@@ -79,6 +80,9 @@ resource_info(_Label) ->
     erlang:nif_error(undefined).
 
 blocking_pool_info() ->
+    erlang:nif_error(undefined).
+
+compat_report() ->
     erlang:nif_error(undefined).
 
 native_info() ->

@@ -2,9 +2,8 @@
 //! through their PUBLIC APIs under DREAM, differential against the same driver
 //! under system Elixir (which runs the packages' real C NIFs).
 //!
-//! This is the "does the actual package RUN on DREAM" proof the v0.7 NO-SURPRISES
-//! bar demands -- not a re-implementation of the packages' crypto, but the
-//! shipped `.beam` (and, on the oracle side, the shipped C NIF) executing:
+//! This verifies that each package's shipped `.beam` bytecode runs unchanged on
+//! DREAM against stock Elixir's C NIF oracle:
 //!
 //! - `:bcrypt_elixir` 3.3.2 -- `Bcrypt.hash_pwd_salt` / `Bcrypt.verify_pass`.
 //!   DREAM shadows `Elixir.Bcrypt.Base`'s `bcrypt_nif` with its native kernel.

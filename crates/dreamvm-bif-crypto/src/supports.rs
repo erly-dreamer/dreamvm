@@ -60,8 +60,8 @@ fn cached_atom(slot: &'static OnceLock<Atom>, s: &'static str) -> Atom {
 }
 
 pub(crate) fn hash_atoms() -> Vec<Atom> {
-    // Mirrors the algorithms wired in the selected hash NIFs.
-    // v0.6: blake2b, blake2s, md4, shake128, shake256 added.
+    // Mirrors the algorithms wired in the selected hash NIFs
+    // (including blake2b, blake2s, md4, shake128, and shake256).
     //
     // shake128/shake256: OTP 29.0.5 includes both in crypto:supports(hashs).
     // They are also accepted by crypto:hash/2 (returning 16 / 32-byte defaults)
@@ -190,7 +190,7 @@ pub(crate) fn cipher_atoms() -> Vec<Atom> {
 }
 
 pub(crate) fn mac_atoms() -> Vec<Atom> {
-    // v0.6: cmac and poly1305 added.
+    // Supported MAC algorithms: hmac, cmac, and poly1305.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();

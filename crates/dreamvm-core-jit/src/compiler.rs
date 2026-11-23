@@ -12110,8 +12110,8 @@ impl JitEngine {
         self.get_or_compile_func_module(mod_id, module, func_idx)
     }
 
-    /// Compiles the appropriate unit covering `pc` (whole-module for `<= 512` insns, or the
-    /// enclosing BEAM function for larger modules).
+    /// Compiles the appropriate unit covering `pc` (whole-module for `<= 512` insns or any module
+    /// already published whole-module, or the enclosing BEAM function for larger modules).
     pub fn get_or_compile_for_pc(
         &mut self,
         code_server: &CodeServer,
@@ -12121,7 +12121,12 @@ impl JitEngine {
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
-        if module.uses_whole_module_jit() {
+        if module.uses_whole_module_jit()
+            || module
+                .module_rx_entry_ptr
+                .load(core::sync::atomic::Ordering::Acquire)
+                != 0
+        {
             self.get_or_compile_module(mod_id, module)
         } else {
             let func_idx = module
@@ -12131,27 +12136,18 @@ impl JitEngine {
         }
     }
 
-    /// Compiles `module` (registered as `mod_id`) as a whole-module unit unless already compiled,
-    /// and publishes its native entry so interpreter turns switch to it.
+    /// Compiles `module` (registered as `mod_id`) as a whole-module unit unless already compiled
+    /// for this exact `CodeModule`, and publishes its native entry so interpreter turns switch to it.
     fn get_or_compile_module(
         &mut self,
         mod_id: u32,
         module: &CodeModule,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
-        if let Some(existing) = self.compiled_by_id.get(&mod_id) {
-            if module
-                .module_rx_entry_ptr
-                .load(core::sync::atomic::Ordering::Acquire)
-                == 0
-            {
-                let rx_addr = existing
-                    .artifact
-                    .entry_rx_addr(0)
-                    .map_err(JitCompileError::LoaderError)?;
-                let fast_ptrs = existing.fast_rx_addrs()?;
-                module.publish_jit_rx_with_fast(rx_addr, &fast_ptrs, Arc::clone(existing) as _);
-            }
-            return Ok(Arc::clone(existing));
+        if let Some(any_arc) = module.jit_keepalive.get()
+            && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
+        {
+            self.compiled_by_id.insert(mod_id, Arc::clone(&existing));
+            return Ok(existing);
         }
         if module.insns.len() > JIT_FUNC_INSN_LIMIT || !module.debug_line_sites.is_empty() {
             return Err(JitCompileError::NotAdmitted {
@@ -12175,25 +12171,19 @@ impl JitEngine {
         module: &CodeModule,
         func_idx: usize,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
-        if let Some(existing) = self.compiled_funcs.get(&(mod_id, func_idx)) {
-            if module
-                .func_jit_slots
-                .get(func_idx)
-                .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) == 0)
-            {
-                let rx_addr = existing
-                    .artifact
-                    .entry_rx_addr(0)
-                    .map_err(JitCompileError::LoaderError)?;
-                let fast_rx = existing.fast_func_rx_addr(func_idx)?.unwrap_or(0);
-                module.publish_func_jit_rx_with_fast(
-                    func_idx,
-                    rx_addr,
-                    fast_rx,
-                    Arc::clone(existing) as _,
-                );
-            }
-            return Ok(Arc::clone(existing));
+        if let Some(any_arc) = module.jit_keepalive.get()
+            && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
+        {
+            self.compiled_by_id.insert(mod_id, Arc::clone(&existing));
+            return Ok(existing);
+        }
+        if let Some(ka) = module.func_jit_keepalives.get(func_idx)
+            && let Some(any_arc) = ka.get()
+            && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
+        {
+            self.compiled_funcs
+                .insert((mod_id, func_idx), Arc::clone(&existing));
+            return Ok(existing);
         }
         if !admits_function(module, func_idx) {
             module.mark_func_jit_refused(func_idx);
@@ -13141,12 +13131,13 @@ fn execute_background_compile_job(
 ) {
     match job.claim {
         JitTierClaim::WholeModule => {
+            if job
+                .module
+                .module_rx_entry_ptr
+                .load(core::sync::atomic::Ordering::Acquire)
+                != 0
             {
-                let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-                if eng.compiled_by_id.contains_key(&job.mod_id) {
-                    let _ = eng.get_or_compile_module(job.mod_id, &job.module);
-                    return;
-                }
+                return;
             }
             if job.module.insns.len() > JIT_FUNC_INSN_LIMIT
                 || !job.module.debug_line_sites.is_empty()
@@ -13164,24 +13155,29 @@ fn execute_background_compile_job(
                 return;
             };
             let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                eng.compiled_by_id.entry(job.mod_id)
+            if job
+                .module
+                .module_rx_entry_ptr
+                .load(core::sync::atomic::Ordering::Acquire)
+                == 0
             {
                 job.module.publish_jit_rx_with_fast(
                     rx_addr,
                     &fast_ptrs,
                     Arc::clone(&compiled) as _,
                 );
-                e.insert(compiled);
+                eng.compiled_funcs.retain(|&(m, _), _| m != job.mod_id);
+                eng.compiled_by_id.insert(job.mod_id, compiled);
             }
         }
         JitTierClaim::Function(func_idx) => {
+            if job
+                .module
+                .func_jit_slots
+                .get(func_idx)
+                .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) != 0)
             {
-                let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-                if eng.compiled_funcs.contains_key(&(job.mod_id, func_idx)) {
-                    let _ = eng.get_or_compile_func_module(job.mod_id, &job.module, func_idx);
-                    return;
-                }
+                return;
             }
             if !admits_function(&job.module, func_idx) {
                 job.module.mark_func_jit_refused(func_idx);
@@ -13204,8 +13200,11 @@ fn execute_background_compile_job(
             };
             let fast_rx = fast_rx_opt.unwrap_or(0);
             let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                eng.compiled_funcs.entry((job.mod_id, func_idx))
+            if job
+                .module
+                .func_jit_slots
+                .get(func_idx)
+                .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) == 0)
             {
                 job.module.publish_func_jit_rx_with_fast(
                     func_idx,
@@ -13213,7 +13212,8 @@ fn execute_background_compile_job(
                     fast_rx,
                     Arc::clone(&compiled) as _,
                 );
-                e.insert(compiled);
+                eng.compiled_by_id.remove(&job.mod_id);
+                eng.compiled_funcs.insert((job.mod_id, func_idx), compiled);
             }
         }
     }

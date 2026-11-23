@@ -445,8 +445,8 @@ impl Rc4State {
 // Legacy block ciphers (single-DES, 3DES-CFB, Blowfish, RC2, SM4)
 // ---------------------------------------------------------------------------
 //
-// OTP 29 exposes these in `crypto:supports(ciphers)`, so they are a genuine
-// v0.7-parity residual (a standard OpenSSL-linked build succeeds at them). Each
+// OTP 29 exposes these in `crypto:supports(ciphers)`, so standard OpenSSL-linked
+// builds support them and DREAM implements them in safe Rust. Each
 // mode is hand-rolled over the raw cipher-0.4 block function, the same posture
 // as the `des_ede3_cbc` / AES-CFB/OFB paths above: the `cbc`/`cfb`/`ofb`/`ctr`
 // mode crates jumped to cipher 0.5, incompatible with this crate's pinned

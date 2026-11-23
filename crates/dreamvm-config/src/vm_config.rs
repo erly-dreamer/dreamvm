@@ -2956,7 +2956,7 @@ mod tests {
         assert!(matches!(err, ConfigError::BadPortRange));
     }
 
-    // -- dist TLS (v0.5 C5 seam, wired by Z1) ---------------------------------
+    // -- dist TLS configuration -----------------------------------------------
 
     #[test]
     fn full_dist_tls_section_resolves_to_params() {

@@ -54,17 +54,17 @@ members = [
     "crates/dreamvm-native",
     "crates/dreamvm-liveview",
     "crates/dreamvm-liveview-macro",
-    # v0.5 G1: whole-system acceptance harness (test-infra; spawns the dreamvm-cli
+    # Whole-system acceptance harness (test-infra; spawns the dreamvm-cli
     # binary as OS processes, links no runtime crate -- excluded from the layer map).
     "crates/dreamvm-acceptance",
-    # v0.5 Phase 1: prim_file:* / erl_prim_loader:read_file/1 BIFs (file I/O,
+    # prim_file:* / erl_prim_loader:read_file/1 BIFs (file I/O,
     # erly-first; consumes erly-file-host-core's fs_ops + posix directly).
     "crates/dreamvm-bif-file",
-    # v0.6 native password-hashing surface (no-C-NIF-ABI strategy for Phoenix auth).
+    # Native password-hashing surface (no-C-NIF-ABI strategy for Phoenix auth).
     # Argon2id + bcrypt + scrypt with standard PHC/$2b$ output formats.
     # This crate (layer 6) provides the primitives.
     "crates/dreamvm-bif-password",
-    # v0.6 observability: native-Rust /proc backend for OTP os_mon
+    # Native-Rust /proc backend for OTP os_mon
     # (cpu_sup/memsup load + memory metrics). Layer 6: BIF surface over
     # std::fs /proc reads. LiveDashboard + Prometheus VM-metrics unblock.
     "crates/dreamvm-bif-os-mon",
@@ -138,13 +138,13 @@ erly-ei-print = { path = "../erly/crates/erly-ei-print" }
 # and creates one on first use via ensure_default. Consumed by dreamvm-cli
 # daemon to fall back when no cookie is configured explicitly.
 erly-cookie = { path = "../erly/crates/erly-cookie" }
-# v0.5 Phase 1: io_lib:format/2 / fwrite/2 / write/1,2 renderer (boot-path I/O
+# io_lib:format/2 / fwrite/2 / write/1,2 renderer (boot-path I/O
 # primitive; supersedes the io_format.rs subset in dreamvm-bif-erlang).
 erly-io-lib = { path = "../erly/crates/erly-io-lib" }
-# v0.5 Phase 1: erly-file's PosixError taxonomy + #file_info{} typed shapes
+# erly-file's PosixError taxonomy + #file_info{} typed shapes
 # (consumed by dreamvm-bif-file for the prim_file:* reply construction).
 erly-file = { path = "../erly/crates/erly-file" }
-# v0.5 Phase 1: erly-file-host-core's std::fs handler set + std::io::Error ->
+# erly-file-host-core's std::fs handler set + std::io::Error ->
 # PosixError mapping (consumed via the pub `fs_ops` / `posix` modules).
 erly-file-host-core = { path = "../erly/crates/erly-file-host-core" }
 # ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
@@ -195,7 +195,7 @@ inventory = "0.3"
 log = "0.4"
 trybuild = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
-# v0.3 new crate dependencies.
+# Crypto, compression, numeric, regex, and time crate dependencies.
 ring = "0.17"
 # C-backed libzstd bindings for dreamvm-bif-zstd (NIF-5). FFI isolated to that
 # crate's backend.rs per ADR 0021; no mature pure-Rust encoder exists. The
@@ -219,7 +219,7 @@ fancy-regex = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
-# v0.5 C4: the base dist crate, for the public `NodeDownReason` carried by
+# Base dist crate, for the public `NodeDownReason` carried by
 # `DistEvent::Closed` (the tokio facade re-exports DistEvent but not its reason
 # type, so the wire crate names it from the base crate to map a disconnect to a
 # nodedown cause). erly PR `nodedown-reason-reexport` adds the facade re-export.
@@ -231,7 +231,7 @@ erly-crashdump = { path = "../erly/crates/erly-crashdump" }
 # emits crash dumps via this instead of its hand-rolled emit_text.
 erly-crashdump-encode = { path = "../erly/crates/erly-crashdump-encode" }
 erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
-# v0.5 C5: TLS distribution transport (-proto_dist inet_tls equivalent). The TLS
+# TLS distribution transport (-proto_dist inet_tls equivalent). The TLS
 # sibling of erly-erldist-tokio: same dist handshake + codec, run over a
 # tokio-rustls socket with mTLS + check_ip peer authentication.
 erly-erldist-tls-tokio = { path = "../erly/crates/erly-erldist-tls-tokio" }
@@ -241,30 +241,30 @@ erly-epmd-host-tokio = { path = "../erly/crates/erly-epmd-host-tokio" }
 erly-rpc = { path = "../erly/crates/erly-rpc" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-substrate = { path = "../erly/crates/erly-node-substrate" }
-# v0.8 C1: the substrate-generic gen_server core. DREAM is a bring-your-own-
+# Substrate-generic gen_server core. DREAM is a bring-your-own-
 # runtime consumer -- it links the core directly (NOT the erly-genserver-
 # {blocking,tokio} bridges) and drives it over DreamSubstrateTx as the default
 # service home.
 erly-genserver-core = { path = "../erly/crates/erly-genserver-core" }
-# v0.8 C1 (supervisor half): the substrate-generic OTP supervisor core. DREAM
+# Substrate-generic OTP supervisor core. DREAM
 # links it directly and drives it over DreamSubstrateTx (BYO-runtime).
 erly-supervisor-host-core = { path = "../erly/crates/erly-supervisor-host-core" }
 # ADR 0015 C5: erly's NodeSubstrate conformance battery (test-only). DREAM's
 # dreamvm-core-actor runs its substrate against it as a dev-dependency.
-# v0.5 C6: host-side pg scope registry (dreamvm-host-runtime). The sans-io core,
+# Host-side pg scope registry (dreamvm-host-runtime). The sans-io core,
 # driven over DreamSubstrateTx -- DREAM brings its own substrate, so it does not
 # consume the tokio bridge.
 # ADR 0015 C9: erpc spawn-request host (dreamvm-host-runtime). Drives erly's
 # ErpcHost over DreamSubstrateTx; replies route through HostOp::SpawnReply.
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs", "signal"] }
-# v0.5 C4: concurrent multi-peer drive loop. `join_all` awaits a dynamic set of
+# Concurrent multi-peer drive loop. `join_all` awaits a dynamic set of
 # borrowed per-peer poll futures concurrently without spawning (no 'static/Send
 # requirement), so a quiet peer's tick-interval read does not stall an active
 # peer. Already vendored transitively; this only promotes it to a direct dep.
 futures-util = "0.3"
 md-5 = "0.10"
-# v0.4 A2 crypto sweep: RustCrypto digest ecosystem (sha2, sha3, ripemd, sm3, hmac).
+# RustCrypto digest ecosystem (sha2, sha3, ripemd, sm3, hmac).
 # All crates are from the RustCrypto project and use the shared digest 0.10 trait.
 # OTP citation: lib/crypto/c_src/hash.c (EVP_sha224/384/512_224/512_256 paths),
 #               lib/crypto/c_src/mac.c (HMAC via EVP_MAC_CTX).
@@ -280,7 +280,7 @@ digest = "0.10"
 # `scrypt`; promoted so `dreamvm-bif-crypto` can use the audited RustCrypto
 # implementation directly instead of allocating one digest Vec per round.
 pbkdf2 = "0.12"
-# v0.6 crypto sweep: blake2, aes-gcm, chacha20poly1305, poly1305, aes (CTR mode),
+# Symmetric AEAD, stream/block ciphers, MACs, RSA, ECDSA, and checksums: blake2, aes-gcm, chacha20poly1305, poly1305, aes (CTR mode),
 # num-bigint bignum (already present), rsa (RSA), p256/p384 (ECDSA), crc32fast,
 # adler (adler32), cmac (AES-CMAC).
 #
@@ -380,7 +380,7 @@ rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "p
 # exposes that setup only through an unsafe pre-exec hook; command-fds keeps
 # that syscall boundary in a small, purpose-built crate with a safe API.
 command-fds = { version = "0.3", features = ["tokio"] }
-# v0.4 C1: Cranelift JIT backend.
+# Cranelift JIT and object-emission backend.
 # cranelift-jit requires rust-version 1.94 as of 0.133, satisfied by the
 # workspace 1.100 MSRV and rust-toolchain.toml's 1.100.0 pin.
 cranelift-codegen = { version = "0.133", features = ["x86"] }
@@ -390,8 +390,8 @@ cranelift-native = "0.133"
 cranelift-object = { version = "0.133", default-features = false }
 target-lexicon = "0.13"
 memmap2 = "=0.2.3"
-# v0.5 new crate dependencies (dreamvm-logging structured logging + CBOR
-# crashdump). `toml` (dream.toml parse) is already declared above.
+# Structured logging + CBOR crashdump dependencies (`dreamvm-logging`).
+# `toml` (`dream.toml` parse) is already declared above.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ciborium = "0.2"
@@ -434,7 +434,7 @@ x509-parser = "0.18"
 # SocketDeliveryRegistry concurrent slot installs, PortTable, etc.).
 # See docs/stewardship/resilience.md for the model-checking discipline.
 loom = "0.7"
-# v0.6 password-hashing surface (dreamvm-bif-password).
+# Password-hashing surface (`dreamvm-bif-password`).
 # argon2 0.5 + scrypt 0.11 use the RustCrypto password-hash 0.5 PHC trait family.
 # bcrypt 0.16 is standalone ($2b$/$2a$ format; no password-hash dep).
 # password-hash 0.5: PHC string type + rand_core random-salt generation.

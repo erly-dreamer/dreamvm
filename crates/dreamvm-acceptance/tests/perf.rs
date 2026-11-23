@@ -1,4 +1,4 @@
-//! v0.5 Z4 performance target measurements (#57).
+//! Cold-start and endpoint readiness measurements.
 //!
 //! Gated by `#![cfg(acceptance)]` -- compiled only under the `just acceptance`
 //! recipe, which builds the release `dreamvm-cli` first. The default `cargo
@@ -6,7 +6,7 @@
 //!
 //! ## What is measured
 //!
-//! The v0.5 targets were:
+//! The benchmark targets are:
 //!
 //! 1. **Cold start <100ms.** Time from `Command::spawn` of a release-build
 //!    `dreamvm-cli daemon` to the first successful TCP connect on the Phoenix
@@ -14,9 +14,9 @@
 //!    (the simplest representative shape; no EPMD register, no TLS dist
 //!    listener) so the number isolates the boot path itself.
 //!
-//! 2. **Throughput <=1.5x C BEAM.** Phoenix-stack workload, measured against
+//! 2. **Application throughput vs C BEAM.** Phoenix-stack workload, measured against
 //!    the same `.beam` artefacts running under C BEAM. See the *Throughput
-//!    bar (Phase 7 deferred to companion harness)* note below -- the
+//!    companion harness* note below -- the
 //!    throughput half lives in a sibling harness because the C BEAM oracle
 //!    needs an entirely separate spawn / measurement / aggregation shape
 //!    that does not fit cleanly inside one Rust test binary.
@@ -33,21 +33,20 @@
 //!    timeout, 1ms sleep between attempts) until success or the wall-clock
 //!    deadline (`DEADLINE_MS`).
 //! 4. Records the cold-start elapsed time in milliseconds.
-//! 5. Asserts the elapsed <= `BAR_MS` (the v0.5 bar) under
+//! 5. Asserts the elapsed <= `BAR_MS` under
 //!    `RUSTFLAGS=--cfg acceptance_strict_perf`; under the default
 //!    `--cfg acceptance` the test PRINTS the number and asserts only the
 //!    soft `DEADLINE_MS` so a regression below the bar does not break
 //!    `just acceptance` (the strict gate is opt-in).
 //!
-//! The target was the *eventual* v0.5 commitment;
-//! current numbers are higher because the boot path interprets real OTP
-//! `application:ensure_all_started/1` against a fresh DREAM (~9000 BEAM
+//! Current numbers reflect real OTP
+//! `application:ensure_all_started/1` execution on a fresh DREAM daemon (~9000 BEAM
 //! instructions per slot before the endpoint binds). The number is
 //! recorded over time so the trajectory toward the bar is visible.
 //!
-//! ## Throughput bar (Phase 7 deferred to companion harness)
+//! ## Throughput companion harness
 //!
-//! The throughput half of Z4 (`<=1.5x C BEAM`) needs:
+//! The throughput harness needs:
 //!
 //! - The same `dream_acceptance` app running under C BEAM (`mix
 //!   phx.server` with the OS-installed Erlang) as the oracle.
@@ -59,11 +58,7 @@
 //! That harness lives at `scripts/perf-throughput.sh` (sibling to this
 //! Rust test) so it can spawn `mix` and `dreamvm-cli` side by side, drive
 //! `wrk` / `hey` / a custom WebSocket client, and emit a single
-//! comparison line. The Rust test file would either drive the script via
-//! `std::process::Command` and parse its output, or remain cold-start-only
-//! and leave the throughput measurement to the script + a docs-side
-//! invocation in the readiness walk. v0.5 readiness picks one of the two;
-//! both shapes are valid.
+//! comparison line.
 
 #![cfg(acceptance)]
 
@@ -74,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use harness::{SINGLE_NODE_NAME, start_single_daemon_no_dist_with_acceptance_app};
 
-/// The v0.5 cold-start bar: 100ms from daemon spawn to endpoint accepting
+/// Cold-start bar: 100ms from daemon spawn to endpoint accepting
 /// a TCP connection.
 const BAR_MS: u128 = 100;
 
@@ -89,7 +84,7 @@ const DEADLINE_MS: u128 = 10_000;
 ///
 /// Spawns a release-build daemon and times the endpoint port's
 /// connectability.  Emits the elapsed wall-clock time so the trajectory
-/// toward the v0.5 bar is visible in CI logs even when the assertion is
+/// toward the target bar is visible in CI logs even when the assertion is
 /// soft.
 #[test]
 fn g3a_cold_start_under_threshold() {
@@ -143,6 +138,6 @@ fn g3a_cold_start_under_threshold() {
     #[cfg(acceptance_strict_perf)]
     assert!(
         elapsed_ms <= BAR_MS,
-        "cold-start {elapsed_ms}ms exceeded v0.5 bar of {BAR_MS}ms"
+        "cold-start {elapsed_ms}ms exceeded target bar of {BAR_MS}ms"
     );
 }

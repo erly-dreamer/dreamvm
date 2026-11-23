@@ -1,9 +1,8 @@
-//! End-to-end regression guard for the v0.6 Phoenix/Elixir CLUSTERING headline:
+//! End-to-end regression guard for Phoenix/Elixir clustering:
 //! two `dreamvm elixir --name` nodes must form a distribution cluster and exchange
 //! a cross-node call.
 //!
-//! This is the capstone over the whole v0.6 distribution surface -- it exercises
-//! the full stack in one shot:
+//! This exercises the full Elixir distribution surface in one shot:
 //!   - the `elixir` launcher's `--name`/`--cookie` -> erl dist-flag translation
 //!     (`dream_elixir_dist_flags_diff` covers the single-node half);
 //!   - OUTBOUND connect from a BEAM/Elixir process (`net_kernel:connect_node` via

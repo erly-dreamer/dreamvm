@@ -24,10 +24,10 @@ and alternative execution homes are additive.
 
 ## Current stage
 
-DREAM is pre-1.0. `v0.7.0` is the latest tagged internal milestone, and v0.8 is
-finishing the Rust and BEAM interoperability program. The
-[roadmap](../design/roadmap.md) describes shipped milestones and the current
-release outcome. ADR 0007 defines the later 1.0 stability commitment.
+DREAM is in pre-0.1 (`0.1.0-dev`) development toward its first public release
+series; earlier internal milestones are archived in `CHANGELOG.md` and annotated
+tags. The [roadmap](../design/roadmap.md) describes the current release outcome,
+and ADR 0007 defines the later 1.0 stability commitment.
 
 Before 1.0, the better API design wins and obsolete variants are removed.
 BEAM-observable behavior does not receive the same freedom: compatibility is a

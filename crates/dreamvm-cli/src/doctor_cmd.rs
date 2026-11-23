@@ -39,13 +39,81 @@ pub struct DoctorArgs {
     /// executables do not need `mise.toml` or an external `erl` at runtime.
     #[arg(long = "mise-toml", value_name = "FILE")]
     pub mise_toml: Option<PathBuf>,
+    /// Print the build-embedded OTP/Elixir/Gleam compatibility report,
+    /// BIF/module matrix counts, active runtime capabilities, and
+    /// architectural boundaries (`dreamvm:compat_report/0`).
+    #[arg(long = "compat")]
+    pub compat: bool,
+    /// Emit machine-readable JSON instead of human-readable text.
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 /// One health check result.
+#[derive(serde::Serialize)]
 struct Check {
     name: &'static str,
     pass: bool,
     reason: String,
+}
+
+#[derive(serde::Serialize)]
+struct JsonDoctorHealthReport<'a> {
+    ok: bool,
+    checks: &'a [Check],
+}
+
+#[derive(serde::Serialize)]
+struct JsonCompatReport<'a> {
+    toolchain: JsonToolchainPins<'a>,
+    matrix: JsonMatrixCounts,
+    capabilities: JsonRuntimeCapabilities<'a>,
+    boundaries: JsonArchitecturalBoundaries<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonToolchainPins<'a> {
+    dreamvm_version: &'a str,
+    otp_release: &'a str,
+    erts_version: &'a str,
+    elixir_version: &'a str,
+    gleam_version: &'a str,
+    rebar3_version: &'a str,
+    rust_toolchain: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct JsonMatrixCounts {
+    documented_modules: usize,
+    faithful_or_partial_modules: usize,
+    auto_loaded_modules: usize,
+    internal_or_unimplemented_modules: usize,
+    registered_native_bifs: usize,
+    native_bif_modules: usize,
+    dreamvm_extension_bifs: usize,
+}
+
+#[derive(serde::Serialize)]
+struct JsonRuntimeCapabilities<'a> {
+    jit: bool,
+    aot: bool,
+    distribution: bool,
+    rustler: bool,
+    native_processes: bool,
+    c_openssl: bool,
+    c_pcre2: bool,
+    runtime_profile: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct JsonArchitecturalBoundaries<'a> {
+    c_nif_dlopen: bool,
+    erl_ddll_dlopen: bool,
+    hostile_tenant_in_process_sandbox: bool,
+    small_integer_bits: u8,
+    bucket2_unspecified_orderings: &'a [&'a str],
+    compat_matrix_doc: &'a str,
+    parity_gaps_doc: &'a str,
 }
 
 impl Check {
@@ -65,8 +133,258 @@ impl Check {
     }
 }
 
-/// Run all doctor checks. Returns exit code (0 = all pass, 1 = some fail).
+fn runtime_profile_label(profile: dreamvm_core_code::RuntimeProfile) -> &'static str {
+    match profile {
+        dreamvm_core_code::RuntimeProfile::Minimal => "minimal",
+        dreamvm_core_code::RuntimeProfile::Otp => "otp",
+        dreamvm_core_code::RuntimeProfile::Elixir => "elixir",
+    }
+}
+
+fn build_cli_compat_report(
+    bundle: &dreamvm_core_code::RuntimeBundle,
+) -> dreamvm_host_runtime::compat_report::CompatReport {
+    let _ = dreamvm::retain_core_bif_registrations()
+        + dreamvm_host_runtime::compat_report::retain_host_bif_registrations();
+    let native_target = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+    dreamvm_host_runtime::compat_report::CompatReport::with_capabilities(
+        dreamvm_host_runtime::compat_report::RuntimeCapabilities {
+            jit: native_target,
+            aot: native_target,
+            distribution: true,
+            rustler: true,
+            native_processes: true,
+            c_openssl: cfg!(feature = "c-openssl"),
+            c_pcre2: cfg!(feature = "c-pcre2"),
+            runtime_profile: runtime_profile_label(bundle.profile()).to_owned(),
+        },
+    )
+}
+
+fn format_compat_report_human(
+    report: &dreamvm_host_runtime::compat_report::CompatReport,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(1024);
+    let _ = writeln!(
+        s,
+        "DREAM compatibility report (dreamvm {})",
+        report.toolchain.dreamvm_version
+    );
+    let _ = writeln!(s, "Toolchain pins:");
+    let _ = writeln!(
+        s,
+        "  OTP release:                     {} (erts-{})",
+        report.toolchain.otp_release, report.toolchain.erts_version
+    );
+    let _ = writeln!(
+        s,
+        "  Elixir:                          {}",
+        report.toolchain.elixir_version
+    );
+    let _ = writeln!(
+        s,
+        "  Gleam:                           {}",
+        report.toolchain.gleam_version
+    );
+    let _ = writeln!(
+        s,
+        "  rebar3:                          {}",
+        report.toolchain.rebar3_version
+    );
+    let _ = writeln!(
+        s,
+        "  Rust toolchain:                  {}",
+        report.toolchain.rust_toolchain
+    );
+    let _ = writeln!(s, "Runtime capabilities:");
+    let _ = writeln!(
+        s,
+        "  runtime_profile:                 {}",
+        report.capabilities.runtime_profile
+    );
+    let _ = writeln!(
+        s,
+        "  jit:                             {}",
+        report.capabilities.jit
+    );
+    let _ = writeln!(
+        s,
+        "  aot:                             {}",
+        report.capabilities.aot
+    );
+    let _ = writeln!(
+        s,
+        "  distribution:                    {}",
+        report.capabilities.distribution
+    );
+    let _ = writeln!(
+        s,
+        "  rustler:                         {}",
+        report.capabilities.rustler
+    );
+    let _ = writeln!(
+        s,
+        "  native_processes:                {}",
+        report.capabilities.native_processes
+    );
+    let _ = writeln!(
+        s,
+        "  c_openssl:                       {}",
+        report.capabilities.c_openssl
+    );
+    let _ = writeln!(
+        s,
+        "  c_pcre2:                         {}",
+        report.capabilities.c_pcre2
+    );
+    let _ = writeln!(s, "Compatibility matrix & BIF surface:");
+    let _ = writeln!(
+        s,
+        "  documented_modules:              {}",
+        report.matrix.documented_modules
+    );
+    let _ = writeln!(
+        s,
+        "  faithful_or_partial_modules:     {}",
+        report.matrix.faithful_or_partial_modules
+    );
+    let _ = writeln!(
+        s,
+        "  auto_loaded_modules:             {}",
+        report.matrix.auto_loaded_modules
+    );
+    let _ = writeln!(
+        s,
+        "  internal_or_unimplemented:       {}",
+        report.matrix.internal_or_unimplemented_modules
+    );
+    let _ = writeln!(
+        s,
+        "  registered_native_bifs:          {}",
+        report.matrix.registered_native_bifs
+    );
+    let _ = writeln!(
+        s,
+        "  native_bif_modules:              {}",
+        report.matrix.native_bif_modules
+    );
+    let _ = writeln!(
+        s,
+        "  dreamvm_extension_bifs:          {}",
+        report.matrix.dreamvm_extension_bifs
+    );
+    let _ = writeln!(s, "Architectural boundaries:");
+    let _ = writeln!(
+        s,
+        "  c_nif_dlopen:                    {} (no C ErlNifEnv .so loading; link Rust via dreamvm-native or rustler)",
+        report.boundaries.c_nif_dlopen
+    );
+    let _ = writeln!(
+        s,
+        "  erl_ddll_dlopen:                 {}",
+        report.boundaries.erl_ddll_dlopen
+    );
+    let _ = writeln!(
+        s,
+        "  hostile_tenant_in_process:       {}",
+        report.boundaries.hostile_tenant_in_process_sandbox
+    );
+    let _ = writeln!(
+        s,
+        "  small_integer_bits:              {}",
+        report.boundaries.small_integer_bits
+    );
+    let _ = writeln!(
+        s,
+        "  bucket2_unspecified_orderings:   {}",
+        report.boundaries.bucket2_unspecified_orderings.join(", ")
+    );
+    let _ = writeln!(
+        s,
+        "  compat_matrix_doc:               {}",
+        report.boundaries.compat_matrix_doc
+    );
+    let _ = writeln!(
+        s,
+        "  parity_gaps_doc:                 {}",
+        report.boundaries.parity_gaps_doc
+    );
+    s
+}
+
+fn format_compat_report_json(report: &dreamvm_host_runtime::compat_report::CompatReport) -> String {
+    let payload = JsonCompatReport {
+        toolchain: JsonToolchainPins {
+            dreamvm_version: report.toolchain.dreamvm_version,
+            otp_release: report.toolchain.otp_release,
+            erts_version: report.toolchain.erts_version,
+            elixir_version: report.toolchain.elixir_version,
+            gleam_version: report.toolchain.gleam_version,
+            rebar3_version: report.toolchain.rebar3_version,
+            rust_toolchain: report.toolchain.rust_toolchain,
+        },
+        matrix: JsonMatrixCounts {
+            documented_modules: report.matrix.documented_modules,
+            faithful_or_partial_modules: report.matrix.faithful_or_partial_modules,
+            auto_loaded_modules: report.matrix.auto_loaded_modules,
+            internal_or_unimplemented_modules: report.matrix.internal_or_unimplemented_modules,
+            registered_native_bifs: report.matrix.registered_native_bifs,
+            native_bif_modules: report.matrix.native_bif_modules,
+            dreamvm_extension_bifs: report.matrix.dreamvm_extension_bifs,
+        },
+        capabilities: JsonRuntimeCapabilities {
+            jit: report.capabilities.jit,
+            aot: report.capabilities.aot,
+            distribution: report.capabilities.distribution,
+            rustler: report.capabilities.rustler,
+            native_processes: report.capabilities.native_processes,
+            c_openssl: report.capabilities.c_openssl,
+            c_pcre2: report.capabilities.c_pcre2,
+            runtime_profile: &report.capabilities.runtime_profile,
+        },
+        boundaries: JsonArchitecturalBoundaries {
+            c_nif_dlopen: report.boundaries.c_nif_dlopen,
+            erl_ddll_dlopen: report.boundaries.erl_ddll_dlopen,
+            hostile_tenant_in_process_sandbox: report.boundaries.hostile_tenant_in_process_sandbox,
+            small_integer_bits: report.boundaries.small_integer_bits,
+            bucket2_unspecified_orderings: report.boundaries.bucket2_unspecified_orderings,
+            compat_matrix_doc: report.boundaries.compat_matrix_doc,
+            parity_gaps_doc: report.boundaries.parity_gaps_doc,
+        },
+    };
+    let mut s = serde_json::to_string_pretty(&payload).expect("serialize compat report JSON");
+    s.push('\n');
+    s
+}
+
+fn write_report_bytes(bytes: &[u8]) -> Result<(), std::io::Error> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    match out.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Run all doctor checks (or `--compat` compatibility reporting).
+/// Returns exit code (0 = all pass, 1 = some fail).
 pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::process::ExitCode {
+    if args.compat {
+        let report = build_cli_compat_report(bundle);
+        let rendered = if args.json {
+            format_compat_report_json(&report)
+        } else {
+            format_compat_report_human(&report)
+        };
+        if let Err(error) = write_report_bytes(rendered.as_bytes()) {
+            eprintln!("error: cannot write doctor compat report to stdout: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+
     let checks = vec![
         check_runtime_profile(bundle),
         check_runtime_overrides(),
@@ -77,10 +395,29 @@ pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::
         check_development_toolchain(args.mise_toml.as_deref()),
     ];
 
+    let any_fail = checks.iter().any(|c| !c.pass);
+    if args.json {
+        let payload = JsonDoctorHealthReport {
+            ok: !any_fail,
+            checks: &checks,
+        };
+        let mut rendered =
+            serde_json::to_string_pretty(&payload).expect("serialize doctor health JSON");
+        rendered.push('\n');
+        if let Err(error) = write_report_bytes(rendered.as_bytes()) {
+            eprintln!("error: cannot write doctor report to stdout: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+        return if any_fail {
+            std::process::ExitCode::FAILURE
+        } else {
+            std::process::ExitCode::SUCCESS
+        };
+    }
+
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
-    let mut any_fail = false;
     // A closed stdout (`dreamvm doctor | head -1`) surfaces as `EPIPE` from
     // `writeln!`, because Rust installs `SIG_IGN` for `SIGPIPE`. Record the
     // first write failure and keep tallying so the exit code still reflects
@@ -92,9 +429,6 @@ pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::
             && let Err(error) = writeln!(out, "{status:4}  {}: {}", c.name, c.reason)
         {
             write_error = Some(error);
-        }
-        if !c.pass {
-            any_fail = true;
         }
     }
 

@@ -2067,14 +2067,7 @@ fn eval_erlang_op_bif(
                 "trunc" => f.trunc(),
                 "floor" => f.floor(),
                 "ceil" => f.ceil(),
-                _ => {
-                    // OTP `round/1`: half away from zero!
-                    if f >= 0.0 {
-                        (f + 0.5).floor()
-                    } else {
-                        (f - 0.5).ceil()
-                    }
-                }
+                _ => f.round(),
             };
             // `SMALL_MIN` is -2^60, so its negation is the first value past `SMALL_MAX`.
             if v >= (SMALL_MIN as f64) && v < -(SMALL_MIN as f64) {

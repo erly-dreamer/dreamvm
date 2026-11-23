@@ -27,7 +27,7 @@ ring = { workspace = true }
 # md-5 is the RustCrypto crate used by the wider ecosystem.
 # OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_md5.
 md-5 = { workspace = true }
-# v0.4 A2 algorithm sweep: RustCrypto ecosystem crates sharing digest 0.10.
+# RustCrypto ecosystem crates sharing digest 0.10.
 # sha2: SHA-224, SHA-384, SHA-512/224, SHA-512/256 (ring exposes 256/512 only).
 # sha3: the SHA-3 family (SHA3-224/256/384/512) and SHAKE128/256. ring 0.17
 #       does not expose SHA-3. OTP: lib/crypto/c_src/hash.c EVP_sha3_* path.
@@ -42,7 +42,7 @@ sm3 = { workspace = true }
 hmac = { workspace = true }
 digest = { workspace = true }
 pbkdf2 = { workspace = true }
-# v0.6 crypto sweep additions.
+# Additional AEAD, stream, and block cipher backends.
 blake2 = { workspace = true }
 # ghash: GHASH universal hash for AES-GCM non-96-bit-IV J0 derivation.
 # The RustCrypto AES-GCM AEAD interface is structurally fixed at U12 nonces;

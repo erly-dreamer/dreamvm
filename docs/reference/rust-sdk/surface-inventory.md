@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (22 verbs)
+## The BEAM-visible surface (23 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -29,6 +29,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:code_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:code_info/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:compat_report/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:incident_info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:native_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:native_info/1` | `experimental` | `dreamvm-host-runtime` |

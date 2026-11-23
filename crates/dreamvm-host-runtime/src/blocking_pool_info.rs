@@ -46,8 +46,9 @@ fn blocking_pool_info<'call>(
     })
 }
 
-/// Keeps the `dreamvm:blocking_pool_info/0` registration linked into every VM
-/// that uses this crate.
+/// Keeps the `dreamvm:blocking_pool_info/0` and `dreamvm:compat_report/0`
+/// registrations linked into every VM that uses this crate.
 pub(crate) fn link_anchor() -> usize {
     core::hint::black_box([blocking_pool_info_shim as *const ()]).len()
+        + crate::compat_report::link_anchor()
 }
