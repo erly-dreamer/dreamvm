@@ -998,6 +998,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    #[cfg(all(feature = "embedded-otp", feature = "embedded-elixir"))]
     fn embedded_profile_reports_the_validated_runtime_archives() {
         let bundle = crate::compiled_runtime_bundle(
             dreamvm_core_code::RuntimeProfile::Elixir,
@@ -1074,6 +1075,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "embedded-otp", feature = "embedded-elixir"))]
     fn assembled_provenance_verifies_the_exact_compiled_archives() {
         let bundle = crate::compiled_runtime_bundle(
             dreamvm_core_code::RuntimeProfile::Elixir,
