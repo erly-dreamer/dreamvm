@@ -140,16 +140,22 @@ See the [installation guide](install.md) before putting these on `PATH`.
 
 ## `dreamvm doctor`
 
-Check an installation and its environment:
+Check an installation, its environment, and its embedded compatibility report:
 
 ```console
 dreamvm doctor
+dreamvm doctor --compat
+dreamvm doctor --compat --json
 ```
 
-It inspects the runtime embedded in the executable and the local node
-prerequisites, and reports what it finds. Contributors testing against an
-external OTP installation can pass `--mise-toml mise.toml` to validate against
-the pinned toolchain.
+`dreamvm doctor` inspects the runtime embedded in the executable and the local
+node prerequisites, and reports what it finds (`--json` formats those checks as
+JSON). `dreamvm doctor --compat` prints the pinned OTP, ERTS, Elixir, Gleam, and
+Rust toolchain versions, active runtime capabilities, BIF and compatibility
+matrix counts, and architectural boundaries (`--compat --json` emits the same
+schema as `dreamvm:compat_report/0`). Contributors testing against an external
+OTP installation can pass `--mise-toml mise.toml` to validate against the pinned
+toolchain.
 
 ## `dreamvm lint`
 

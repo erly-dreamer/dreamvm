@@ -43,3 +43,6 @@ pub use canonical_bifs::CANONICAL_BIFS;
 #[doc(hidden)]
 pub use canonical_bifs::is_canonical_bif;
 pub use core_bifs::*;
+
+/// Whether the optional bundled PCRE2 C backend (`c-pcre2`) is enabled in this build.
+pub const C_PCRE2_ENABLED: bool = cfg!(feature = "c-pcre2");

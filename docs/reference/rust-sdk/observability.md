@@ -265,6 +265,57 @@ with the Rustler modules, NIFs, and resources linked into the executable. See
 [Building mixed-language
 applications](assembly.md) for the manifest and bundle formats.
 
+`dreamvm:compat_report/0` returns the embedded toolchain pins, compatibility
+matrix counts, active runtime capabilities, and architectural boundaries for the
+linked VM:
+
+```erlang
+#{
+    toolchain := #{
+        dreamvm_version := DreamVsn,
+        otp_release := OtpRelease,
+        erts_version := ErtsVersion,
+        elixir_version := ElixirVersion,
+        gleam_version := GleamVersion,
+        rebar3_version := Rebar3Version,
+        rust_toolchain := RustToolchain
+    },
+    matrix := #{
+        documented_modules := DocModules,
+        faithful_or_partial_modules := NativeOrHybridModules,
+        auto_loaded_modules := AutoLoadedModules,
+        internal_or_unimplemented_modules := InternalModules,
+        registered_native_bifs := NativeBifs,
+        native_bif_modules := NativeBifModules,
+        dreamvm_extension_bifs := ExtensionBifs
+    },
+    capabilities := #{
+        jit := Jit,
+        aot := Aot,
+        distribution := Distribution,
+        rustler := Rustler,
+        native_processes := NativeProcesses,
+        c_openssl := COpenssl,
+        c_pcre2 := CPcre2,
+        runtime_profile := Profile
+    },
+    boundaries := #{
+        c_nif_dlopen := false,
+        erl_ddll_dlopen := false,
+        hostile_tenant_in_process_sandbox := false,
+        small_integer_bits := 61,
+        bucket2_unspecified_orderings := UnspecifiedOrderings,
+        compat_matrix_doc := MatrixDoc,
+        parity_gaps_doc := GapsDoc
+    }
+} = dreamvm:compat_report().
+```
+
+Version strings and documentation paths are UTF-8 binaries, booleans and
+`bucket2_unspecified_orderings` entries are atoms, and counts are non-negative
+integers. On the command line, `dreamvm doctor --compat` and
+`dreamvm doctor --compat --json` render the same `CompatReport` structure.
+
 ## Pause and inspect a raw gen_server service
 
 A service started with `ServiceSpec::gen_server` follows OTP's `sys` protocol,

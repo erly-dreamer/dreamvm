@@ -544,14 +544,27 @@ for the JSON schema and how to read the limits.
 
 ```console
 $ dreamvm doctor
+$ dreamvm doctor --json
+$ dreamvm doctor --compat
+$ dreamvm doctor --compat --json
 ```
 
 `doctor` checks the embedded runtime, build provenance, EPMD, the distribution
-cookie, and host services used by the VM. Add `--mise-toml mise.toml` when you
+cookie, and host services used by the VM. Pass `--json` to emit the health
+check results as structured JSON. Add `--mise-toml mise.toml` when you
 also want to check the source-development toolchain. An assembled executable
 does not need `mise` or a separate `erl` at runtime. For assembled builds,
 `doctor` verifies the exact OTP and Elixir archive digests recorded at build
 time; a `minimal` build reports that it carries no runtime archives.
+
+`doctor --compat` prints the build-embedded compatibility report: pinned OTP,
+ERTS, Elixir, Gleam, `rebar3`, and Rust versions; active runtime capabilities
+(`jit`, `aot`, `distribution`, `rustler`, `native_processes`, `c_openssl`,
+`c_pcre2`, and `runtime_profile`); documented module and linked native BIF
+counts; and explicit architectural boundaries (such as disabling C NIF and
+`erl_ddll` shared-library `dlopen`, 61-bit small integers, and
+implementation-defined map and ETS hash traversal order). Combine `--compat`
+with `--json` for the machine-readable schema matching `dreamvm:compat_report/0`.
 
 ### Read or query a crashdump
 

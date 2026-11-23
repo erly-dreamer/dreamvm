@@ -434,6 +434,12 @@ start and stop and process exits to it and returns it from `dist_delegate`.
 - `src/boot_error.rs`: `BootError` has the same shape in every feature mode;
   BEAM failures are `BootError::Beam(BeamBootError)` with a `BeamBootStage`
   and typed source accessors.
+- `src/compat_report.rs`: `CompatReport` and `dreamvm:compat_report/0` expose
+  build-embedded toolchain pins (`otp-matrix.toml`, `mise.toml`, and
+  `rust-toolchain.toml`), live linked native BIF and `beam-compat-matrix.md`
+  counts, active runtime capabilities (including `c-openssl` and `c-pcre2`
+  backend flags), and explicit architectural boundaries, shared with
+  `dreamvm doctor --compat`.
 
 ## State scope
 

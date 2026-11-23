@@ -99,3 +99,6 @@ mod supports;
 
 pub use core_bifs::*;
 pub use pki_selected::decode_otp_certificate_deep_etf;
+
+/// Whether the optional OpenSSL 3.x C backend (`c-openssl`) is enabled in this build.
+pub const C_OPENSSL_ENABLED: bool = cfg!(feature = "c-openssl");

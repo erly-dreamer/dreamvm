@@ -10,7 +10,9 @@ const TOP_LEVEL_FILES: &[&str] = &[
     "Cargo.lock",
     "LICENSE",
     "NOTICE",
+    "otp-matrix.toml",
     "rust-toolchain.toml",
+    "docs/reference/beam-compat-matrix.md",
 ];
 
 const TOP_LEVEL_TREES_OR_FILES: &[&str] = &["mise.toml", "licenses", "crates"];

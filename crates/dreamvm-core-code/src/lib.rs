@@ -2441,7 +2441,9 @@ impl CodeModule {
         fast_ptrs: &[u64],
         keepalive: Arc<dyn core::any::Any + Send + Sync>,
     ) {
-        let _ = self.jit_keepalive.set(keepalive);
+        if self.jit_keepalive.set(keepalive).is_err() {
+            return;
+        }
         for (i, slot) in self.func_fast_rx_ptrs.iter().enumerate() {
             let fptr = fast_ptrs.get(i).copied().unwrap_or(0);
             slot.store(fptr, Ordering::Release);
@@ -2471,8 +2473,14 @@ impl CodeModule {
         fast_rx_ptr: u64,
         keepalive: Arc<dyn core::any::Any + Send + Sync>,
     ) {
-        if let Some(ka) = self.func_jit_keepalives.get(func_idx) {
-            let _ = ka.set(keepalive);
+        if self.jit_keepalive.get().is_some() {
+            return;
+        }
+        let Some(ka) = self.func_jit_keepalives.get(func_idx) else {
+            return;
+        };
+        if ka.set(keepalive).is_err() {
+            return;
         }
         if let Some(fslot) = self.func_fast_rx_ptrs.get(func_idx) {
             fslot.store(fast_rx_ptr, Ordering::Release);

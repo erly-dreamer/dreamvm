@@ -26,8 +26,9 @@ const EMBEDDED_COMPAT_MATRIX_MD: &str =
 /// ERTS release shipped by the `mise.toml`-pinned OTP (`OTP 29.1.2` -> `erts-17.1.1`).
 pub const PINNED_ERTS_VERSION: &str = "17.1.1";
 
-/// Unspecified ERTS-internal orderings and counters where DREAM owns its own
-/// physical representation (`AGENTS.md` Bucket 2).
+/// OTP-unspecified traversal orders, table identifiers, and internal sizing
+/// counters where DREAM uses its own safe-Rust representation rather than
+/// reproducing ERTS layout details.
 pub const BUCKET2_UNSPECIFIED_ORDERINGS: &[&str] = &[
     "atom_table_ids",
     "ets_hash_iteration",
@@ -107,7 +108,7 @@ pub struct ArchitecturalBoundaries {
     pub hostile_tenant_in_process_sandbox: bool,
     /// Signed immediate integer width in `RawWord` (`61` bits vs ERTS's `60` bits).
     pub small_integer_bits: u8,
-    /// Bucket-2 ERTS-unspecified quantities owned by DREAM's safe-Rust internals.
+    /// OTP-unspecified traversal orders, table identifiers, and internal sizing counters.
     pub bucket2_unspecified_orderings: &'static [&'static str],
     /// Authoritative per-module compatibility matrix path.
     pub compat_matrix_doc: &'static str,
@@ -124,7 +125,7 @@ pub struct CompatReport {
     pub matrix: MatrixCounts,
     /// Active runtime and feature capabilities.
     pub capabilities: RuntimeCapabilities,
-    /// Documented architectural boundaries and Bucket-2 unspecified orderings.
+    /// Documented architectural boundaries and implementation-defined traversal orders.
     pub boundaries: ArchitecturalBoundaries,
 }
 
@@ -138,14 +139,21 @@ impl CompatReport {
             .unwrap_or_else(|| "host".to_owned());
         let native_target =
             cfg!(feature = "beam") && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+        #[cfg(feature = "beam")]
+        let (c_openssl, c_pcre2) = (
+            dreamvm_bif_crypto::C_OPENSSL_ENABLED,
+            dreamvm_bif_erlang::C_PCRE2_ENABLED,
+        );
+        #[cfg(not(feature = "beam"))]
+        let (c_openssl, c_pcre2) = (false, false);
         Self::with_capabilities(RuntimeCapabilities {
             jit: native_target,
             aot: native_target,
             distribution: cfg!(feature = "beam"),
             rustler: cfg!(feature = "beam"),
             native_processes: cfg!(feature = "native-processes"),
-            c_openssl: false,
-            c_pcre2: false,
+            c_openssl,
+            c_pcre2,
             runtime_profile,
         })
     }
@@ -575,6 +583,14 @@ mod tests {
             assert!(report.matrix.registered_native_bifs >= 300);
             assert!(report.matrix.native_bif_modules >= 20);
             assert!(report.matrix.dreamvm_extension_bifs >= 6);
+            assert_eq!(
+                report.capabilities.c_openssl,
+                dreamvm_bif_crypto::C_OPENSSL_ENABLED
+            );
+            assert_eq!(
+                report.capabilities.c_pcre2,
+                dreamvm_bif_erlang::C_PCRE2_ENABLED
+            );
         }
         assert!(!report.boundaries.c_nif_dlopen);
         assert!(!report.boundaries.erl_ddll_dlopen);

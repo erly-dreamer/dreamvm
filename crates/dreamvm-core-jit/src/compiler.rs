@@ -12161,6 +12161,7 @@ impl JitEngine {
             .map_err(JitCompileError::LoaderError)?;
         let fast_ptrs = compiled.fast_rx_addrs()?;
         module.publish_jit_rx_with_fast(rx_addr, &fast_ptrs, Arc::clone(&compiled) as _);
+        self.compiled_funcs.retain(|&(m, _), _| m != mod_id);
         self.compiled_by_id.insert(mod_id, Arc::clone(&compiled));
         Ok(compiled)
     }
@@ -12174,6 +12175,7 @@ impl JitEngine {
         if let Some(any_arc) = module.jit_keepalive.get()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
         {
+            self.compiled_funcs.retain(|&(m, _), _| m != mod_id);
             self.compiled_by_id.insert(mod_id, Arc::clone(&existing));
             return Ok(existing);
         }
@@ -12181,6 +12183,7 @@ impl JitEngine {
             && let Some(any_arc) = ka.get()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
         {
+            self.compiled_by_id.remove(&mod_id);
             self.compiled_funcs
                 .insert((mod_id, func_idx), Arc::clone(&existing));
             return Ok(existing);
@@ -12210,6 +12213,7 @@ impl JitEngine {
             fast_rx,
             Arc::clone(&compiled) as _,
         );
+        self.compiled_by_id.remove(&mod_id);
         self.compiled_funcs
             .insert((mod_id, func_idx), Arc::clone(&compiled));
         Ok(compiled)

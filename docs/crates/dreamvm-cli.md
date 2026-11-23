@@ -56,7 +56,7 @@ codes change.
 | `mcp` | Serve the 4-surface Model Context Protocol triage and operability server (`read_only` by default unless `--allow-mutating`). |
 | `test` | Run single-OS-thread deterministic multi-node simulation suites (`test --sim`), `ddmin` fault/schedule shrinking to `.sim.cbor`, and bit-identical `--replay`. |
 | `cluster ping`, `nodes`, `status`, `app-status`, `global-converge`, `rpc` | Probe live BEAM nodes over Erlang distribution via `CoreDreamNode` and `erly-rpc-tokio`. |
-| `doctor` | Verify embedded runtime archive digests, build provenance, and local node prerequisites. |
+| `doctor` | Verify embedded runtime archive digests, build provenance, and local node prerequisites (`--json` for JSON health output; `--compat [--json]` for the build-embedded compatibility report matching `dreamvm:compat_report/0`). |
 | `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Execute the corresponding OTP tools directly on DREAM. |
 | `elixir`, `elixirc`, `iex`, `mix` | Execute the corresponding Elixir tools directly on `CoreVm`. |
 | `link` | Manage multi-call compatibility symlinks or launchers (`erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, `run_erl`, `to_erl`, `heart`, and `erl_call`). |
