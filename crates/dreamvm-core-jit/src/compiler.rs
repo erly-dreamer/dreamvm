@@ -44,6 +44,7 @@ use dreamvm_core_actor::{
     Actor, ExecutionHome, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
 };
 use dreamvm_core_actor::{ActorHot, INLINE_X_REGS};
+use dreamvm_core_code::type_table::{NO_STRUCT_SHAPE, ParamTypeSummary, TypeTagBits};
 use dreamvm_core_code::{
     BS_START_PC24_RESUME, BsGeneralOp, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame,
     CatchFrame, CatchKind, CodeModule, ExportIC, ExtCallInlineKind, FAULT_BAD_INSN,
@@ -63,9 +64,9 @@ use dreamvm_core_word::AtomTable;
 use dreamvm_core_word::{
     ATOM_ERLANG, ATOM_FALSE, ATOM_TRUE, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, IMM_ATOM_TAG, IMM_BYTE_MASK,
-    IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW, RawWord, SPACE_DETACHED, SPACE_LITERAL,
-    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG,
+    IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW, RawWord, SMALL_MAX,
+    SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 const HAMT_HEAD_BIT: u64 = RawWord::hamt_head_header(0).0 ^ HDR_HAMT_NODE;
@@ -1589,9 +1590,30 @@ struct Tier2LoopPlan {
     float_mask: u8,
     temp_float_mask: u8,
     small_mask: u8,
+    param_min_guards: [Option<i64>; 6],
+    param_max_guards: [Option<i64>; 6],
     range_bounded_pcs: HashMap<usize, i64>,
     elide_inner_test_heap: bool,
     max_test_heap: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EntryParamGuard {
+    SmallI61 { min: Option<i64>, max: Option<i64> },
+    FiniteFloat,
+    EmptyTuple,
+    TupleArity { min: u16, exact: bool },
+    FlatMap,
+    Cons,
+    Binary,
+}
+
+#[derive(Clone, Debug)]
+struct Tier2EntryTypePlan {
+    func_start: usize,
+    entry_pc: usize,
+    func_end: usize,
+    param_guards: [Option<(EntryParamGuard, KnownRegType)>; 6],
 }
 
 #[derive(Clone)]
@@ -1773,6 +1795,10 @@ fn discover_block_lit_shapes(
         }
 
         let b_rel = b_start - range_start;
+        let encl_fd = module.function_containing_pc(b_start as u32);
+        let fn_params = encl_fd
+            .and_then(|fd| module.type_table.find_function(fd.fun_atom, fd.arity))
+            .map(|fs| module.type_table.params_of(fs));
         for (mreg, req_keys) in needed_keys.iter().enumerate() {
             if req_keys.is_empty() {
                 continue;
@@ -1783,7 +1809,31 @@ fn discover_block_lit_shapes(
                 .filter(|(_, s)| req_keys.iter().all(|k| s.keys.contains(k)))
                 .map(|(i, _)| i)
                 .collect();
-            let chosen = if matching.len() == 1 {
+            let struct_hint_si = encl_fd.and_then(|fd| {
+                let params = fn_params?;
+                let p = params.get(mreg)?;
+                if p.struct_shape_idx == NO_STRUCT_SHAPE {
+                    return None;
+                }
+                let ep = fd.entry_pc as usize;
+                if b_start < ep || (ep..b_start).any(|q| writes_x_reg(module, module.insns[q], mreg))
+                {
+                    return None;
+                }
+                let sh = module.type_table.struct_shapes.get(p.struct_shape_idx as usize)?;
+                matching.iter().copied().find(|&si| {
+                    matches!(shapes[si].source, LitFlatMapKeySource::TupleRoot(r) if r == sh.root_lit_idx as usize)
+                        || (shapes[si].keys.len() == sh.sorted_key_atoms.len()
+                            && shapes[si]
+                                .keys
+                                .iter()
+                                .zip(sh.sorted_key_atoms.iter())
+                                .all(|(&kw, &ka)| kw == RawWord::atom(ka)))
+                })
+            });
+            let chosen = if let Some(si) = struct_hint_si {
+                Some(si)
+            } else if matching.len() == 1 {
                 Some(matching[0])
             } else {
                 let exact: Vec<usize> = matching
@@ -2269,12 +2319,27 @@ fn discover_tier2_self_loop(
     let elide_inner_test_heap = !has_non_float_alloc && !any_inner_boxed_fstore;
 
     // Discover loop-invariant `SmallI61` parameters & range-bounded `i61` induction updates!
+    let is_exit_x0_move = |pc: usize, insn: Insn| -> bool {
+        move_x_to_x(insn).is_some_and(|(dst_x, _)| {
+            dst_x == 0 && pc + 1 < fe && module.insns[pc + 1].op_byte() == Opcode::BReturn as u8
+        }) || (insn.op_byte() == Opcode::BMove as u8 && {
+            let d = insn.reg_a16();
+            !d.is_y()
+                && d.index() == 0
+                && pc + 1 < fe
+                && module.insns[pc + 1].op_byte() == Opcode::BReturn as u8
+        })
+    };
+
     let mut unmodified_param_mask: u8 = 0;
     for s in 0..arity {
         if (float_mask & (1u8 << s)) != 0 {
             continue;
         }
-        let written = (ep..fe).any(|pc| writes_x_reg(module, module.insns[pc], s));
+        let written = (ep..fe).any(|pc| {
+            let insn = module.insns[pc];
+            !(s == 0 && is_exit_x0_move(pc, insn)) && writes_x_reg(module, insn, s)
+        });
         if !written {
             // Only guard an unmodified parameter as `SmallI61` if an arithmetic or relational
             // instruction in `ep..fe` actually uses it as an integer/number!
@@ -2363,13 +2428,110 @@ fn discover_tier2_self_loop(
         }
     }
 
+    let op_small_const = |o: Op16| -> Option<i64> {
+        match o.kind() {
+            Op16::KIND_SMALL14 => Some(o.as_signed_i14()),
+            Op16::KIND_LIT14 => module
+                .root_literals
+                .get(o.payload_u16() as usize)
+                .and_then(|w| w.as_small()),
+            _ => None,
+        }
+    };
+
+    // Checks whether every non-exit write to `X[s]` in `ep..fe` is a unit-step `X[s] + unit_step`
+    // occurring strictly at or after `body_start_pc` (either directly or via `X[tmp]` with `tmp >= arity`).
+    let is_pure_unit_step_induction = |s: usize, body_start_pc: usize, unit_step: i64| -> bool {
+        let is_unit_op_on_s = |q: usize| -> bool {
+            if q < body_start_pc {
+                return false;
+            }
+            let qi = module.insns[q];
+            let qop = qi.op_byte();
+            if qop != Opcode::BSub as u8 && qop != Opcode::BAdd as u8 {
+                return false;
+            }
+            let b = qi.op_b16();
+            if b.kind() != Op16::KIND_X || ((b.payload_u16() as usize) & (MAX_X_REGS - 1)) != s {
+                return false;
+            }
+            let Some(c) = op_small_const(qi.op_c16()) else {
+                return false;
+            };
+            let actual_step = if qop == Opcode::BSub as u8 { -c } else { c };
+            actual_step == unit_step
+        };
+        let mut saw_step = false;
+        for q in ep..fe {
+            let qi = module.insns[q];
+            if s == 0 && is_exit_x0_move(q, qi) {
+                continue;
+            }
+            if !writes_x_reg(module, qi, s) {
+                continue;
+            }
+            if is_unit_op_on_s(q) {
+                saw_step = true;
+            } else if let Some((_, tmp)) = move_x_to_x(qi)
+                && tmp >= arity
+                && q >= body_start_pc
+            {
+                let mut tmp_cnt = 0usize;
+                let mut tmp_ok = true;
+                for tq in ep..fe {
+                    if writes_x_reg(module, module.insns[tq], tmp) {
+                        tmp_cnt += 1;
+                        if !is_unit_op_on_s(tq) {
+                            tmp_ok = false;
+                        }
+                    }
+                }
+                if tmp_cnt >= 1 && tmp_ok {
+                    saw_step = true;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        saw_step
+    };
+
     // Walk from `ep` tracking for each parameter `s < arity`:
     // - `unmodified_so_far[s]`
     // - `min_bound[s]: Option<i64>` (proven `X[s] >= min`)
     // - `has_strict_small_upper[s]: bool` (proven `X[s] < ConstSmall` or `X[s] < X[lim]` in `unmodified_param_mask`)
+    let fn_params = module
+        .type_table
+        .find_function(fd.fun_atom, fd.arity)
+        .map(|fs_sum| module.type_table.params_of(fs_sum));
+    let mut param_min_guards: [Option<i64>; 6] = [None; 6];
+    let mut param_max_guards: [Option<i64>; 6] = [None; 6];
     let mut unmodified_so_far = [true; 6];
     let mut min_bound: [Option<i64>; 6] = [None; 6];
     let mut strict_upper = [false; 6];
+    if let Some(params) = fn_params {
+        for s in 0..arity {
+            if (unmodified_param_mask & (1u8 << s)) == 0 {
+                continue;
+            }
+            if let Some(p) = params.get(s) {
+                if let Some(lo) = p.bounds.lower()
+                    && (SMALL_MIN..=SMALL_MAX).contains(&lo)
+                {
+                    param_min_guards[s] = Some(lo);
+                    min_bound[s] = Some(lo);
+                }
+                if let Some(hi) = p.bounds.upper()
+                    && (SMALL_MIN..SMALL_MAX).contains(&hi)
+                {
+                    param_max_guards[s] = Some(hi);
+                    strict_upper[s] = true;
+                }
+            }
+        }
+    }
     let mut range_bounded_pcs: HashMap<usize, i64> = HashMap::new();
     let mut cur = ep;
     while cur < fe {
@@ -2379,16 +2541,6 @@ fn discover_tier2_self_loop(
         }
         let insn = module.insns[cur];
         let op = insn.op_byte();
-        let op_small_const = |o: Op16| -> Option<i64> {
-            match o.kind() {
-                Op16::KIND_SMALL14 => Some(o.as_signed_i14()),
-                Op16::KIND_LIT14 => module
-                    .root_literals
-                    .get(o.payload_u16() as usize)
-                    .and_then(|w| w.as_small()),
-                _ => None,
-            }
-        };
         let op_unmod_param = |o: Op16, unmod: &[bool; 6]| -> Option<usize> {
             if o.kind() == Op16::KIND_X {
                 let idx = (o.payload_u16() as usize) & (MAX_X_REGS - 1);
@@ -2400,7 +2552,7 @@ fn discover_tier2_self_loop(
         };
 
         if op == Opcode::BIsEqExact as u8 {
-            // Base clause `{test, is_eq_exact, {f, LoopBody}, [{x, s}, {integer, 0}]}`:
+            // Base clause `{test, is_eq_exact, {f, LoopBody}, [{x, s}, {integer, base_k}]}`:
             // if `cur + 1..fail_pc` unconditionally exits (`BReturn`), follow `fail_pc`!
             let fpc = insn.target_pc24() as usize;
             if fpc > cur
@@ -2414,6 +2566,34 @@ fn discover_tier2_self_loop(
                 })
                 && module.insns[fpc - 1].op_byte() == Opcode::BReturn as u8
             {
+                let eq_param_const = op_unmod_param(insn.op_a16(), &unmodified_so_far)
+                    .and_then(|s| op_small_const(insn.op_b16()).map(|k| (s, k)))
+                    .or_else(|| {
+                        op_unmod_param(insn.op_b16(), &unmodified_so_far)
+                            .and_then(|s| op_small_const(insn.op_a16()).map(|k| (s, k)))
+                    });
+                if let Some((s, base_k)) = eq_param_const {
+                    if min_bound[s].is_none()
+                        && (SMALL_MIN..SMALL_MAX).contains(&base_k)
+                        && is_pure_unit_step_induction(s, fpc, -1)
+                    {
+                        param_min_guards[s] = Some(base_k);
+                        min_bound[s] = Some(base_k + 1);
+                    } else if let Some(lb) = min_bound[s]
+                        && lb == base_k
+                        && let Some(lb1) = lb.checked_add(1)
+                    {
+                        min_bound[s] = Some(lb1);
+                    }
+                    if !strict_upper[s]
+                        && base_k > SMALL_MIN
+                        && base_k <= SMALL_MAX
+                        && is_pure_unit_step_induction(s, fpc, 1)
+                    {
+                        param_max_guards[s] = Some(base_k);
+                        strict_upper[s] = true;
+                    }
+                }
                 cur = fpc;
                 continue;
             }
@@ -2489,6 +2669,9 @@ fn discover_tier2_self_loop(
                     continue;
                 }
                 let insn = module.insns[pc];
+                if s == 0 && is_exit_x0_move(pc, insn) {
+                    continue;
+                }
                 if !writes_x_reg(module, insn, s) {
                     continue;
                 }
@@ -2541,6 +2724,21 @@ fn discover_tier2_self_loop(
         }
     };
 
+    for s in 0..6 {
+        if (small_mask & (1u8 << s)) == 0 {
+            param_min_guards[s] = None;
+            param_max_guards[s] = None;
+        }
+    }
+    if range_bounded_pcs.is_empty() {
+        for s in 0..6 {
+            if (unmodified_param_mask & (1u8 << s)) != 0 {
+                param_min_guards[s] = None;
+                param_max_guards[s] = None;
+            }
+        }
+    }
+
     if float_mask == 0 && range_bounded_pcs.is_empty() {
         return None;
     }
@@ -2552,9 +2750,248 @@ fn discover_tier2_self_loop(
         float_mask,
         temp_float_mask,
         small_mask,
+        param_min_guards,
+        param_max_guards,
         range_bounded_pcs,
         elide_inner_test_heap,
         max_test_heap,
+    })
+}
+
+fn classify_entry_param_guard(param: &ParamTypeSummary) -> Option<(EntryParamGuard, KnownRegType)> {
+    let t = param.tags;
+    if !t.is_known() {
+        return None;
+    }
+    if t == TypeTagBits::SMALL_I61 || t == TypeTagBits::INTEGER {
+        let min = param
+            .bounds
+            .lower()
+            .filter(|&v| (SMALL_MIN..=SMALL_MAX).contains(&v));
+        let max = param
+            .bounds
+            .upper()
+            .filter(|&v| (SMALL_MIN..=SMALL_MAX).contains(&v));
+        return Some((
+            EntryParamGuard::SmallI61 { min, max },
+            KnownRegType::SmallI61,
+        ));
+    }
+    if t == TypeTagBits::FINITE_FLOAT {
+        return Some((EntryParamGuard::FiniteFloat, KnownRegType::FiniteFloat));
+    }
+    if t == TypeTagBits::EMPTY_TUPLE {
+        return Some((EntryParamGuard::EmptyTuple, KnownRegType::EmptyTuple));
+    }
+    if t == TypeTagBits::TUPLE {
+        let min = param.min_tuple_arity.max(1);
+        let exact = param.exact_tuple_arity && param.min_tuple_arity >= 1;
+        return Some((
+            EntryParamGuard::TupleArity { min, exact },
+            KnownRegType::TupleMinArity { min, exact },
+        ));
+    }
+    if t == TypeTagBits::FLAT_MAP {
+        return Some((EntryParamGuard::FlatMap, KnownRegType::FlatMap));
+    }
+    if t == TypeTagBits::CONS {
+        return Some((EntryParamGuard::Cons, KnownRegType::Cons));
+    }
+    if t == TypeTagBits::BINARY {
+        return Some((EntryParamGuard::Binary, KnownRegType::Binary));
+    }
+    None
+}
+
+fn discover_tier2_entry_type_plan(
+    module: &CodeModule,
+    fd: &dreamvm_core_code::FunctionDesc,
+    fs: usize,
+    fe: usize,
+    pinned_x_count: usize,
+) -> Option<Tier2EntryTypePlan> {
+    let arity = fd.arity as usize;
+    let ep = fd.entry_pc as usize;
+    if arity == 0 || arity > pinned_x_count || arity > 6 || ep < fs || ep >= fe || (fe - ep) > 64 {
+        return None;
+    }
+    for &pre_i in &module.insns[fs..ep] {
+        if pre_i.op_byte() != Opcode::BFuncInfo as u8 {
+            return None;
+        }
+    }
+    let fn_sum = module.type_table.find_function(fd.fun_atom, fd.arity)?;
+    let params = module.type_table.params_of(fn_sum);
+    let mut param_guards: [Option<(EntryParamGuard, KnownRegType)>; 6] = [None; 6];
+    let mut guard_mask: u8 = 0;
+    for (idx, p) in params.iter().enumerate().take(arity.min(6)) {
+        if let Some(g) = classify_entry_param_guard(p) {
+            param_guards[idx] = Some(g);
+            guard_mask |= 1u8 << idx;
+        }
+    }
+    if guard_mask == 0 {
+        return None;
+    }
+
+    let check_target = |src_pc: usize, t_pc: u32| -> bool {
+        let t = t_pc as usize;
+        t >= fs && t < fe && t != ep && t > src_pc
+    };
+    let mut has_beneficial_consumer = false;
+    for pc in ep..fe {
+        let insn = module.insns[pc];
+        let op = insn.op_byte();
+        match op {
+            x if x == Opcode::BCallOnly as u8 => {
+                if insn.imm_u32() == fd.entry_pc {
+                    return None;
+                }
+            }
+            x if x == Opcode::BReturn as u8
+                || x == Opcode::BCallExtOnly as u8
+                || x == Opcode::BFuncInfo as u8
+                || x == Opcode::BBadmatch as u8
+                || x == Opcode::BCaseEnd as u8
+                || x == Opcode::BIfEnd as u8
+                || x == Opcode::BBadrecord as u8
+                || x == Opcode::BMove as u8
+                || x == Opcode::Move as u8
+                || x == Opcode::LoadSmall as u8
+                || x == Opcode::LoadAtom as u8
+                || x == Opcode::LoadLiteral as u8
+                || x == Opcode::BNop as u8
+                || x == Opcode::BTestHeap as u8
+                || x == Opcode::BPutList as u8
+                || x == Opcode::Cons as u8
+                || x == Opcode::Tuple2 as u8
+                || x == Opcode::BPutTuple2 as u8
+                || x == Opcode::BPutTuple as u8
+                || x == Opcode::BGetHd as u8
+                || x == Opcode::BGetTl as u8
+                || x == Opcode::BGetList as u8
+                || x == Opcode::BDiv as u8
+                || x == Opcode::BRem as u8
+                || x == Opcode::BBsl as u8
+                || x == Opcode::BBsr as u8
+                || x == Opcode::BNeg as u8
+                || x == Opcode::BBnot as u8
+                || x == Opcode::BFnegate as u8
+                || x == Opcode::BFstore as u8 => {}
+            x if x == Opcode::BGetTupleElem as u8
+                || x == Opcode::GetTupleElem as u8
+                || x == Opcode::MapGetAtomIc as u8
+                || x == Opcode::BAdd as u8
+                || x == Opcode::BSub as u8
+                || x == Opcode::BMul as u8
+                || x == Opcode::BBand as u8
+                || x == Opcode::BBor as u8
+                || x == Opcode::BBxor as u8
+                || x == Opcode::BFconv as u8
+                || x == Opcode::BFload as u8 =>
+            {
+                has_beneficial_consumer = true;
+            }
+            x if x == Opcode::BGetMapElements as u8 || x == Opcode::BHasMapFields as u8 => {
+                let d = module.map_ops.get(insn.imm_u32() as usize)?;
+                if d.fail_pc != NO_FAIL_PC
+                    && (d.fail_pc as usize) != fs
+                    && !check_target(pc, d.fail_pc)
+                {
+                    return None;
+                }
+                has_beneficial_consumer = true;
+            }
+            x if x == Opcode::BFadd as u8
+                || x == Opcode::BFsub as u8
+                || x == Opcode::BFmul as u8
+                || x == Opcode::BFdiv as u8 =>
+            {
+                let fpc = insn.imm_u32();
+                if fpc != NO_FAIL_PC && (fpc as usize) != fs && !check_target(pc, fpc) {
+                    return None;
+                }
+            }
+            x if x == Opcode::Jump as u8
+                || x == Opcode::JumpIfSmallLt as u8
+                || x == Opcode::JumpIfEq as u8 =>
+            {
+                let t = insn.imm_u32();
+                if (t as usize) != fs && !check_target(pc, t) {
+                    return None;
+                }
+            }
+            x if x == Opcode::BIsType as u8 => {
+                let t = insn.imm_u32();
+                if (t as usize) != fs && !check_target(pc, t) {
+                    return None;
+                }
+                has_beneficial_consumer = true;
+            }
+            x if x == Opcode::BIsLt as u8
+                || x == Opcode::BIsGe as u8
+                || x == Opcode::BIsEqExact as u8
+                || x == Opcode::BIsNeExact as u8
+                || x == Opcode::BIsEq as u8
+                || x == Opcode::BIsNe as u8
+                || x == Opcode::BTestArity as u8 =>
+            {
+                let t = insn.target_pc24();
+                if (t as usize) != fs && !check_target(pc, t) {
+                    return None;
+                }
+                if x == Opcode::BTestArity as u8 {
+                    has_beneficial_consumer = true;
+                }
+            }
+            x if x == Opcode::BIsTaggedTuple as u8 => {
+                let d = module.tagged_tuples.get(insn.imm_u32() as usize)?;
+                if (d.fail_pc as usize) != fs && !check_target(pc, d.fail_pc) {
+                    return None;
+                }
+                has_beneficial_consumer = true;
+            }
+            x if x == Opcode::BBifCall as u8 => {
+                let idx = insn.imm_u32() as usize;
+                let site = module.bif_sites.get(idx)?;
+                if site.fail_pc != NO_FAIL_PC
+                    && (site.fail_pc as usize) != fs
+                    && !check_target(pc, site.fail_pc)
+                {
+                    return None;
+                }
+                let ik = module
+                    .bif_inline_kinds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(InlineBifKind::None);
+                if ik == InlineBifKind::None {
+                    return None;
+                }
+                if matches!(
+                    ik,
+                    InlineBifKind::Hd1
+                        | InlineBifKind::Tl1
+                        | InlineBifKind::TupleSize1
+                        | InlineBifKind::MapSize1
+                        | InlineBifKind::ByteSize1
+                        | InlineBifKind::BitSize1
+                        | InlineBifKind::Element2
+                ) {
+                    has_beneficial_consumer = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !has_beneficial_consumer {
+        return None;
+    }
+    Some(Tier2EntryTypePlan {
+        func_start: fs,
+        entry_pc: ep,
+        func_end: fe,
+        param_guards,
     })
 }
 
@@ -4243,6 +4680,7 @@ pub(crate) fn lower_pc_range(
     );
 
     let mut tier2_plans: HashMap<usize, Tier2LoopPlan> = HashMap::new();
+    let mut tier2_entry_plans: HashMap<usize, Tier2EntryTypePlan> = HashMap::new();
     for (func_idx, fd) in module.functions.iter().enumerate() {
         let Some((fs, fe)) = module.function_pc_range(func_idx) else {
             continue;
@@ -4267,6 +4705,10 @@ pub(crate) fn lower_pc_range(
             range_end,
         ) {
             tier2_plans.insert(plan.entry_pc, plan);
+        } else if let Some(entry_plan) =
+            discover_tier2_entry_type_plan(module, fd, fs, fe, pinned_x_count)
+        {
+            tier2_entry_plans.insert(entry_plan.entry_pc, entry_plan);
         }
     }
 
@@ -4724,6 +5166,9 @@ pub(crate) fn lower_pc_range(
             if let Some(plan) = tier2_plans.get(&pc).cloned() {
                 bx.set_srcloc(SourceLoc::new(pc as u32));
                 st.emit_tier2_self_loop_clone(bx, plan);
+            } else if let Some(entry_plan) = tier2_entry_plans.get(&pc).cloned() {
+                bx.set_srcloc(SourceLoc::new(pc as u32));
+                st.emit_tier2_entry_type_clone(bx, entry_plan);
             }
         } else if block_terminated {
             // Unreachable non-leader instruction after an unconditional terminator.
@@ -5361,7 +5806,23 @@ impl<'m> LowerState<'m> {
             }
             let xv = bx.use_var(vx);
             let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
-            let ok = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+            let mut ok = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+            if let Some(min_v) = plan.param_min_guards[s] {
+                let ge = bx.ins().icmp_imm(
+                    IntCC::SignedGreaterThanOrEqual,
+                    xv,
+                    RawWord::small(min_v).0 as i64,
+                );
+                ok = bx.ins().band(ok, ge);
+            }
+            if let Some(max_v) = plan.param_max_guards[s] {
+                let le = bx.ins().icmp_imm(
+                    IntCC::SignedLessThanOrEqual,
+                    xv,
+                    RawWord::small(max_v).0 as i64,
+                );
+                ok = bx.ins().band(ok, le);
+            }
             let next_g = bx.create_block();
             bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
             bx.switch_to_block(next_g);
@@ -5519,6 +5980,234 @@ impl<'m> LowerState<'m> {
         self.block_types_in[fs_rel..fe_rel].copy_from_slice(&saved_types_in);
         self.no_type_inherit[fs_rel..fe_rel].copy_from_slice(&saved_no_inherit);
         if plan.float_mask != 0 {
+            self.reentry_preheader_blks
+                .insert(plan.entry_pc as u32, orig_ep_blk);
+        }
+
+        bx.switch_to_block(fallback_ep_blk);
+        self.cur_block_rel = orig_ep_rel;
+        self.block_verified_slack = 0;
+        self.hoisted_flat_maps = [None; TRACKED_X_REGS];
+        self.known_x = [KnownRegType::Unknown; TRACKED_X_REGS];
+        self.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
+        self.x_unboxed_fr = [None; 6];
+    }
+
+    /// Emits an open-world entry-guarded Tier-2 clone seeded from `CodeModule::type_table`
+    /// (`-spec`, `@spec`, Gleam `.cache`, ancillary `DrmT`, or `.beam` `"Type"` chunk),
+    /// branching cleanly to `fallback_ep_blk` (Tier-1) if any runtime caller violates the spec.
+    fn emit_tier2_entry_type_clone(
+        &mut self,
+        bx: &mut FunctionBuilder<'_>,
+        plan: Tier2EntryTypePlan,
+    ) {
+        let orig_ep_rel = plan.entry_pc - self.range_start;
+        let spec_ep_blk = bx.create_block();
+        let fallback_ep_blk = bx.create_block();
+
+        let mut init_types = [KnownRegType::Unknown; TRACKED_X_REGS];
+        for (idx, guard_opt) in plan.param_guards.iter().enumerate() {
+            let Some((guard, kty)) = *guard_opt else {
+                continue;
+            };
+            init_types[idx] = kty;
+            let xv = bx.use_var(self.var_x[idx]);
+            match guard {
+                EntryParamGuard::SmallI61 { min, max } => {
+                    let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
+                    let mut ok = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+                    if let Some(lo) = min {
+                        let ge = bx.ins().icmp_imm(
+                            IntCC::SignedGreaterThanOrEqual,
+                            xv,
+                            RawWord::small(lo).0 as i64,
+                        );
+                        ok = bx.ins().band(ok, ge);
+                    }
+                    if let Some(hi) = max {
+                        let le = bx.ins().icmp_imm(
+                            IntCC::SignedLessThanOrEqual,
+                            xv,
+                            RawWord::small(hi).0 as i64,
+                        );
+                        ok = bx.ins().band(ok, le);
+                    }
+                    let next_g = bx.create_block();
+                    bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(next_g);
+                }
+                EntryParamGuard::EmptyTuple => {
+                    let ok = bx.ins().icmp_imm(IntCC::Equal, xv, EMPTY_TUPLE_RAW as i64);
+                    let next_g = bx.create_block();
+                    bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(next_g);
+                }
+                EntryParamGuard::Cons => {
+                    let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
+                    let is_cons = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_CONS as i64);
+                    let sp = bx.ins().band_imm(xv, 0x18);
+                    let not_det =
+                        bx.ins()
+                            .icmp_imm(IntCC::NotEqual, sp, (SPACE_DETACHED as i64) << 3);
+                    let ok = bx.ins().band(is_cons, not_det);
+                    let next_g = bx.create_block();
+                    bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(next_g);
+                }
+                EntryParamGuard::TupleArity { min, exact } => {
+                    let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
+                    let is_tup = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_TUPLE as i64);
+                    let sp = bx.ins().band_imm(xv, 0x18);
+                    let not_det =
+                        bx.ins()
+                            .icmp_imm(IntCC::NotEqual, sp, (SPACE_DETACHED as i64) << 3);
+                    let ptr_ok = bx.ins().band(is_tup, not_det);
+                    let hdr_g = bx.create_block();
+                    bx.ins().brif(ptr_ok, hdr_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(hdr_g);
+
+                    let ptr = self.resolve_direct_ptr(bx, xv);
+                    let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                    let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                    let is_th = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_TUPLE as i64);
+                    let ar = bx.ins().ushr_imm(hdr, 15);
+                    let ar_ok = if exact {
+                        bx.ins().icmp_imm(IntCC::Equal, ar, i64::from(min))
+                    } else {
+                        bx.ins()
+                            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, ar, i64::from(min))
+                    };
+                    let ok = bx.ins().band(is_th, ar_ok);
+                    let next_g = bx.create_block();
+                    bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(next_g);
+                }
+                EntryParamGuard::FiniteFloat | EntryParamGuard::FlatMap => {
+                    let expected_sub = if matches!(guard, EntryParamGuard::FiniteFloat) {
+                        HDR_FLOAT
+                    } else {
+                        HDR_FLATMAP
+                    };
+                    let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
+                    let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                    let sp = bx.ins().band_imm(xv, 0x18);
+                    let not_det =
+                        bx.ins()
+                            .icmp_imm(IntCC::NotEqual, sp, (SPACE_DETACHED as i64) << 3);
+                    let ptr_ok = bx.ins().band(is_box, not_det);
+                    let hdr_g = bx.create_block();
+                    bx.ins().brif(ptr_ok, hdr_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(hdr_g);
+
+                    let ptr = self.resolve_direct_ptr(bx, xv);
+                    let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                    let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                    let ok = bx.ins().icmp_imm(IntCC::Equal, sub, expected_sub as i64);
+                    let next_g = bx.create_block();
+                    bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(next_g);
+                }
+                EntryParamGuard::Binary => {
+                    let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
+                    let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                    let sp = bx.ins().band_imm(xv, 0x18);
+                    let not_det =
+                        bx.ins()
+                            .icmp_imm(IntCC::NotEqual, sp, (SPACE_DETACHED as i64) << 3);
+                    let ptr_ok = bx.ins().band(is_box, not_det);
+                    let hdr_g = bx.create_block();
+                    bx.ins().brif(ptr_ok, hdr_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(hdr_g);
+
+                    let ptr = self.resolve_direct_ptr(bx, xv);
+                    let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                    let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                    let is_hb = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_HEAP_BIN as i64);
+                    let is_rb = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_REFC_BIN as i64);
+                    let is_root = bx.ins().bor(is_hb, is_rb);
+                    let sub_aligned_mask = bx.ins().band_imm(hdr, 0x3FF);
+                    let is_aligned_sub =
+                        bx.ins()
+                            .icmp_imm(IntCC::Equal, sub_aligned_mask, HDR_SUB_BIN as i64);
+                    let ok = bx.ins().bor(is_root, is_aligned_sub);
+                    let next_g = bx.create_block();
+                    bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
+                    bx.switch_to_block(next_g);
+                }
+            }
+        }
+        bx.ins().jump(spec_ep_blk, &[]);
+
+        let fs_rel = plan.func_start - self.range_start;
+        let fe_rel = plan.func_end - self.range_start;
+        let saved_blocks: Vec<Option<Block>> = self.block_at[fs_rel..fe_rel].to_vec();
+        let saved_types_in: Vec<Option<[KnownRegType; TRACKED_X_REGS]>> =
+            self.block_types_in[fs_rel..fe_rel].to_vec();
+        let saved_no_inherit: Vec<bool> = self.no_type_inherit[fs_rel..fe_rel].to_vec();
+
+        for r in fs_rel..fe_rel {
+            let sub_pc = self.range_start + r;
+            if sub_pc == plan.entry_pc {
+                self.block_at[r] = Some(spec_ep_blk);
+            } else if self.is_leader[r] || r == fs_rel {
+                self.block_at[r] = Some(bx.create_block());
+            } else {
+                self.block_at[r] = None;
+            }
+            self.block_types_in[r] = None;
+            self.no_type_inherit[r] = false;
+        }
+        self.block_types_in[orig_ep_rel] = Some(init_types);
+        if fs_rel < orig_ep_rel {
+            self.block_types_in[fs_rel] = Some(init_types);
+        }
+
+        let mut t2_terminated = true;
+        let mut sub_pc = plan.func_start;
+        while sub_pc < plan.func_end {
+            if self.skip_next_pc {
+                self.skip_next_pc = false;
+                sub_pc += 1;
+                continue;
+            }
+            let r = sub_pc - self.range_start;
+            if let Some(tb) = self.block_at[r] {
+                if !t2_terminated {
+                    let cur_t = self.known_x;
+                    self.propagate_types_to(sub_pc as u32, &cur_t);
+                    bx.ins().jump(tb, &[]);
+                }
+                bx.switch_to_block(tb);
+                self.cur_block_rel = r;
+                self.block_verified_slack = 0;
+                self.hoisted_flat_maps = [None; TRACKED_X_REGS];
+                self.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
+                self.x_unboxed_fr = [None; 6];
+                self.known_x =
+                    self.block_types_in[r].unwrap_or([KnownRegType::Unknown; TRACKED_X_REGS]);
+            } else if t2_terminated {
+                let dead_b = bx.create_block();
+                bx.switch_to_block(dead_b);
+                self.block_verified_slack = 0;
+                self.hoisted_flat_maps = [None; TRACKED_X_REGS];
+                self.known_x = [KnownRegType::Unknown; TRACKED_X_REGS];
+                self.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
+                self.x_unboxed_fr = [None; 6];
+            }
+            bx.set_srcloc(SourceLoc::new(sub_pc as u32));
+            let insn = self.module.insns[sub_pc];
+            t2_terminated = self.lower_insn(bx, sub_pc, insn);
+            sub_pc += 1;
+        }
+        if !t2_terminated {
+            bx.ins().jump(self.fault_bad_pc_blk, &[]);
+        }
+
+        self.skip_next_pc = false;
+        self.block_at[fs_rel..fe_rel].copy_from_slice(&saved_blocks);
+        self.block_types_in[fs_rel..fe_rel].copy_from_slice(&saved_types_in);
+        self.no_type_inherit[fs_rel..fe_rel].copy_from_slice(&saved_no_inherit);
+        if let Some(orig_ep_blk) = saved_blocks[orig_ep_rel - fs_rel] {
             self.reentry_preheader_blks
                 .insert(plan.entry_pc as u32, orig_ep_blk);
         }
