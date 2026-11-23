@@ -103,21 +103,21 @@ exclude = [
 dreamvm-native = { path = "crates/dreamvm-native" }
 
 [workspace.package]
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
-dreamvm-core-word = { path = "crates/dreamvm-core-word", version = "0.8.0-dev" }
-dreamvm-core-heap = { path = "crates/dreamvm-core-heap", version = "0.8.0-dev" }
-dreamvm-core-bif = { path = "crates/dreamvm-core-bif", version = "0.8.0-dev" }
-dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.8.0-dev" }
-dreamvm-embedded-bundles = { path = "crates/dreamvm-embedded-bundles", version = "0.8.0-dev" }
-dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.8.0-dev" }
-dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.8.0-dev" }
-dreamvm-os-signal = { path = "crates/dreamvm-os-signal", version = "0.8.0-dev" }
+dreamvm-core-word = { path = "crates/dreamvm-core-word", version = "0.1.0-dev" }
+dreamvm-core-heap = { path = "crates/dreamvm-core-heap", version = "0.1.0-dev" }
+dreamvm-core-bif = { path = "crates/dreamvm-core-bif", version = "0.1.0-dev" }
+dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.1.0-dev" }
+dreamvm-embedded-bundles = { path = "crates/dreamvm-embedded-bundles", version = "0.1.0-dev" }
+dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.1.0-dev" }
+dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.1.0-dev" }
+dreamvm-os-signal = { path = "crates/dreamvm-os-signal", version = "0.1.0-dev" }
 # erly foundation crates consumed via path dependency. DREAM v0.1
 # consumes the pre-concurrency foundation tier only; later milestones
 # add the runtime-tier crates per `~/projects/dreamvm-docs/erly-consumption-map/`.

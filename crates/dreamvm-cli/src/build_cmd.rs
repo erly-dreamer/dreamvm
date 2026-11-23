@@ -3470,7 +3470,7 @@ mod tests {
         );
         assert!(toml.contains("[patch.crates-io]"));
         assert!(toml.contains(
-            "dreamvm-native = { version = \"=0.8.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
+            "dreamvm-native = { version = \"=0.1.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
         ));
     }
 

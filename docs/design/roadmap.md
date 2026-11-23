@@ -10,9 +10,9 @@ work lives in the [focused maintainer plans](../plans/) and
 
 ## Current position
 
-`v0.7.0` is the latest tagged internal milestone. v0.8 is the current target,
-and development builds report `0.8.0-dev`. The release cut removes the `-dev`
-suffix and tags the same version.
+Development builds report `0.1.0-dev` on the pre-0.1 public release track (prior
+internal construction milestones are archived below and in `CHANGELOG.md`). The
+release cut removes the `-dev` suffix when tagged.
 
 DREAM remains pre-1.0. BEAM compatibility is a standing requirement rather
 than a milestone that can later be relaxed: code compiled for the pinned OTP
@@ -20,27 +20,28 @@ release should observe OTP behavior unless a DREAM extension is explicitly
 additive. Differential tests and the recurring compatibility sweeps enforce
 that contract.
 
-## Shipped milestones
+## Historical internal milestones
 
-| Milestone | Outcome |
+| Internal milestone | Outcome |
 | --- | --- |
-| v0.1 | Loader, IR, interpreter, and enough BIFs to run factorial end to end. |
-| v0.2 | BEAM processes, mailboxes, links, monitors, generational GC, and the `#[bif]` macro. |
-| v0.3 | OTP behaviors, ETS, persistent terms, code loading, distribution foundations, and the first native fast paths. |
-| v0.4 | Cranelift JIT, TLS distribution, expanded ETS and hot-code support, and clustered `pg`. |
-| v0.5 | Multi-node Phoenix LiveView acceptance with PubSub and Presence. |
-| v0.6 | OTP-fidelity milestone, compatibility command tree, broader observability and distribution, and an empty known BEAM-shaped parity queue. Performance was reported, not used as a release gate. |
-| v0.7 | Performance and native-code milestone: the type-specializing JIT, multi-scheduler scaling, the curated Rust-native NIF boundary, and the standing OTP 29 compatibility sweep. Some performance work continues in later milestones. |
+| Internal m1 | Loader, IR, interpreter, and enough BIFs to run factorial end to end. |
+| Internal m2 | BEAM processes, mailboxes, links, monitors, generational GC, and the `#[bif]` macro. |
+| Internal m3 | OTP behaviors, ETS, persistent terms, code loading, distribution foundations, and the first native fast paths. |
+| Internal m4 | Cranelift JIT, TLS distribution, expanded ETS and hot-code support, and clustered `pg`. |
+| Internal m5 | Multi-node Phoenix LiveView acceptance with PubSub and Presence. |
+| Internal m6 | OTP-fidelity milestone, compatibility command tree, broader observability and distribution, and an empty known BEAM-shaped parity queue. Performance was reported, not used as a release gate. |
+| Internal m7 | Performance and native-code milestone: the type-specializing JIT, multi-scheduler scaling, the curated Rust-native NIF boundary, and the standing OTP 29 compatibility sweep. |
 
-Annotated tags and [CHANGELOG.md](../../CHANGELOG.md) own release history. The
+Annotated tags and [CHANGELOG.md](../../CHANGELOG.md) own historical records. The
 current user-visible limits are listed in
 [known limitations](../reference/known-limitations.md); a milestone summary does not
 override those limits.
 
-## v0.8: Rust and BEAM interoperability
+## Pre-0.1 (`0.1.0-dev`): Rust and BEAM interoperability & sub-1.0x OTP runtime
 
-v0.8 makes Rust a supported application-development peer to Erlang and Elixir.
-ADR 0029 owns the architecture, and the
+The active pre-0.1 program makes Rust a supported application-development peer
+to Erlang, Elixir, and Gleam over the unified `dreamvm-core-*` micro-core.
+ADR 0029 and ADR 0058 own the architecture, and the
 [Rust interoperability guides](../reference/rust-sdk/README.md) own the public
 contract.
 
@@ -53,11 +54,11 @@ The current program includes:
   reproducible build inputs;
 - embedded operation with runtime ownership, shutdown, and local-VM
   isolation boundaries;
-- executable examples and task-oriented documentation for Rust, Erlang, and
-  Elixir developers;
+- executable examples and task-oriented documentation for Rust, Erlang, Elixir,
+  and Gleam developers;
 - expanded test support, differential and property coverage, fuzzing, and
   reliable parallel test execution; and
-- continued work on performance items remaining after v0.7.
+- inside-out performance closure across `Ring 0` through `Ring 5`.
 
 The milestone is ready when the advertised SDK and workflows compile from
 external-shaped projects, mixed Rust/BEAM behavior is covered at real runtime
@@ -66,21 +67,23 @@ limitations are narrow and documented. The active priorities are in
 [plan.md](../process/plan.md); the complete mutable queue is in
 [backlog.md](../process/backlog.md).
 
-## v0.9: extensions and pre-1.0 polish
+## Subsequent pre-1.0 extensions and modularization
 
-v0.9 is reserved for high-value DREAM extensions that remain additive to BEAM
-compatibility, plus structural work worth completing before the public API is
-stabilized. Current candidates include:
+Follow-on pre-1.0 waves focus on high-value DREAM capabilities that remain
+additive to BEAM compatibility, plus modularization worth completing before the
+public API is stabilized. Current candidates include:
 
-- build-time AOT and faster startup paths;
-- deployment experiments such as WASM, embedded, or unikernel targets;
-- scheduler, environment, and controller crate decomposition;
-- consolidation of overlapping DREAM and erly ETF surfaces; and
-- completion of performance work that remains after v0.8.
+- build-time Tier-1/Tier-2 AOT, `.rodata` heap snapshots, and tree-shaking;
+- deployment targets such as sandboxed isolates, Wasm plugins, mobile AOT, and
+  unikernel appliances;
+- modular feature flags, `dream.toml` profiles/targets, and zero-config
+  adaptive reduction accounting;
+- consolidation of overlapping DREAM and erly ETF and symbol surfaces; and
+- deterministic multi-node simulation, inside-the-VM debugging, and hot-reload
+  ergonomics.
 
-These are directions, not promises that every candidate ships in v0.9. An item
-enters active work through the plan and backlog with evidence, ownership, and a
-testable outcome.
+These enter active work through the plan and backlog with evidence, ownership,
+and a testable outcome.
 
 ## 1.0: stability commitment
 
@@ -100,7 +103,7 @@ The post-1.0 north star is convergence between DREAM's VM substrate and erly's
 OTP service hosts through `dreamvm-node-substrate`. The durable boundary is
 described in [the erly stewardship guide](../stewardship/erly-boundary.md) and
 the [actor substrate scope](../crates/dreamvm-core-actor.md). That work is separate
-from the v0.8 native-process SDK: Rust services can participate in today's VM
+from the native-process SDK: Rust services can participate in today's VM
 without replacing OTP's BEAM implementations.
 
 Trigger-gated ideas and permanent non-goals are classified in the backlog and

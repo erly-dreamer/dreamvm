@@ -5,10 +5,11 @@ follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 
 ## [Unreleased]
 
-v0.8 work accumulates here: the Rust and BEAM interoperability SDK, native
-process lifecycle, mixed-language assembly, embedding, examples,
-documentation, test-suite improvements, and the attributed performance
-residuals carried by the v0.7 tag. See `docs/process/plan.md`,
+Pre-0.1 (`0.1.0-dev`) work accumulates here following reset from internal
+`0.1`–`0.7` construction tags: the unified `dreamvm-core-*` micro-core, the
+Rust and BEAM interoperability SDK, native process lifecycle, mixed-language
+assembly, embedding, examples, documentation, test-suite acceleration, and
+inside-out performance closure. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
 `persistent_term` values are now literals, as on OTP: `put/2` copies the key and

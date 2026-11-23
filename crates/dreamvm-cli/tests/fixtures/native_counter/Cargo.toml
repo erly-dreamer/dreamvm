@@ -7,4 +7,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-dreamvm-native = "=0.8.0-dev"
+dreamvm-native = "=0.1.0-dev"

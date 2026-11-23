@@ -12830,7 +12830,7 @@ is specific to the `gen_statem` status path rather than to `format_status/1`.
 - **`bad_printable_range`** — ADDRESS. An invalid `+pc` value is accepted instead of refused. The case runs
 `erl +pcunnnnnicode -run erlang halt` and requires the node to print
 `bad range of printable characters`; DREAM prints its startup banner
-(`DREAM 0.8.0-dev, BEAM-compatible VM (OTP-29.0.5 compatible)`) and carries on,
+(`DREAM 0.1.0-dev, BEAM-compatible VM (OTP-29.0.5 compatible)`) and carries on,
 so a typo in `+pc` silently leaves the printable range at its default.
 
 ADDRESS. Same family as the launcher rows behind `escript_SUITE` and

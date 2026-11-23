@@ -179,7 +179,7 @@ name = "io_SUITE.erl"
 
 [suite.dream_reason]
 "bad_printable_range" = """
-failed:{{badmatch,{#Port<>,{data,{eol,"DREAM 0.8.0-dev -- BEAM-compatible VM(OTP-29.0.5 compatible)"}}}},[{io_SUITE,bad_printable_range,1,[{file,"io_SUITE.erl"},{line,2192}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{io_SUITE,bad_printable_range,2192},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{{badmatch,{#Port<>,{data,{eol,"DREAM 0.1.0-dev -- BEAM-compatible VM(OTP-29.0.5 compatible)"}}}},[{io_SUITE,bad_printable_range,1,[{file,"io_SUITE.erl"},{line,2192}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{io_SUITE,bad_printable_range,2192},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "chars_limit" = """
 failed: timeout,[{io_SUITE,chars_limit}]
@@ -222,14 +222,14 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{{badmatch,{#Port<>,{data,{eol,"DREAM 0.8.0-dev -- BEAM-compatible VM(OTP-29.0.5 compatible)"}}}},[{io_SUITE,bad_printable_range,1,[{file,"io_SUITE.erl"},{line,2192}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{io_SUITE,ba ...
+failed:{{badmatch,{#Port<>,{data,{eol,"DREAM 0.1.0-dev -- BEAM-compatible VM(OTP-29.0.5 compatible)"}}}},[{io_SUITE,bad_printable_range,1,[{file,"io_SUITE.erl"},{line,2192}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{io_SUITE,ba ...
 """
 classification = "ADDRESS"
 note = """
 An invalid `+pc` value is accepted instead of refused. The case runs
 `erl +pcunnnnnicode -run erlang halt` and requires the node to print
 `bad range of printable characters`; DREAM prints its startup banner
-(`DREAM 0.8.0-dev, BEAM-compatible VM (OTP-29.0.5 compatible)`) and carries on,
+(`DREAM 0.1.0-dev, BEAM-compatible VM (OTP-29.0.5 compatible)`) and carries on,
 so a typo in `+pc` silently leaves the printable range at its default.
 
 ADDRESS. Same family as the launcher rows behind `escript_SUITE` and

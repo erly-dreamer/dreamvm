@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-actor"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-bif"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-heap"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
  "num-bigint",
@@ -137,14 +137,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-word"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "erly-symbols",
 ]
 
 [[package]]
 name = "dreamvm-fiber"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "corosensei",
  "dreamvm-core-actor",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-host-runtime"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-bif",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-native"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-nif"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-nif-derive"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -226,14 +226,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-os-signal"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "signal-hook",
 ]
 
 [[package]]
 name = "dreamvm-resources"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",

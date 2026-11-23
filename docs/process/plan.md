@@ -29,7 +29,7 @@ are integrated and qualified in [status.md](../perf/status.md).
 Active performance continuation (`N1` through `N6` in
 [inside-out-optimization-map.md](../perf/inside-out-optimization-map.md))
 proceeds strictly inside-out to close the remaining `Pass 3` (`<= 1.5x` OTP)
-rows alongside v0.8 Rust/BEAM interop:
+and sub-1.0x OTP rows alongside pre-0.1 (`0.1.0-dev`) Rust/BEAM interop:
 
 1. **`Ring 2` native-to-native call ABI (`N1`):** emit direct native calls
    across intra-module functions and `ExportIC`-cached cross-module targets so

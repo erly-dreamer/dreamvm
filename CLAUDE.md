@@ -9,12 +9,14 @@ Erlang distribution and can also run standalone, giving pure Rust applications
 the BEAM process model without needing Erlang at all. It is a ground-up
 implementation, not a port of the C BEAM.
 
-v0.7.0 is the latest tagged internal milestone. The current v0.8 work focuses
-on Rust and BEAM interoperability: a coherent public Rust SDK, runtime
-ownership, mixed-language application assembly, executable examples, and
-developer documentation. Read `docs/process/plan.md` for the current direction
-and `docs/process/backlog.md` for durable unfinished work. Release history
-belongs in `CHANGELOG.md` and the annotated tags.
+DREAM is in pre-0.1 (`0.1.0-dev`) development toward its first public release
+series (prior internal milestones are archived in `CHANGELOG.md` and annotated
+tags). Current work focuses on Rust and BEAM interoperability alongside
+sub-1.0x OTP performance: a coherent public Rust SDK, runtime ownership,
+mixed-language application assembly, executable examples, and developer
+documentation. Read `docs/process/plan.md` for the current direction and
+`docs/process/backlog.md` for durable unfinished work. Release history belongs
+in `CHANGELOG.md` and the annotated tags.
 
 This workspace is the implementation home and the authoritative
 source for all design and scope decisions. Workspace docs are self-

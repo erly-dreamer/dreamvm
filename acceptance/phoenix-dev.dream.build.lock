@@ -669,6 +669,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8315b21ff018226a42a60a4702c2dd75f6447cac26e9bca622e14c22088c2ff5"
 
 [[package]]
+name = "cranelift-module"
+version = "0.133.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dcbbdbe0c3c6cd97359ac2f6744187e89a48e202674e24200afc653f6aa9b7c2"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+]
+
+[[package]]
 name = "cranelift-native"
 version = "0.133.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -676,6 +687,21 @@ checksum = "d506ef23a60715bde451b06620b14402166ded3b648454fccbf04f3e46a4aa70"
 dependencies = [
  "cranelift-codegen",
  "libc",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-object"
+version = "0.133.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "016cb9ab44af02e47766ec214338e21f682660e4f643a8ef8b032bc7c7211f0a"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+ "cranelift-module",
+ "log",
+ "object",
  "target-lexicon",
 ]
 
@@ -888,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
@@ -922,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-alloc"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "allocator-api2",
  "hashbrown 0.17.1",
@@ -940,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-asn1"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -950,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-crypto"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "aes",
  "blake2",
@@ -1000,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-erlang"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "adler",
  "chrono",
@@ -1027,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-file"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1042,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-inet"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1058,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-jiffy"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1069,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-lists"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1079,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-macro"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1089,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-maps"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1099,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-os-mon"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1115,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-password"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "argon2",
  "base64",
@@ -1130,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-zstd"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1142,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-build"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-word",
@@ -1154,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-cli"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "clap",
  "dreamvm",
@@ -1217,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-config"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "erly-app-resource",
  "erly-config",
@@ -1232,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-actor"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
@@ -1242,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-bif"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -1257,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-code"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1281,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-exec"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-bif",
@@ -1296,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-heap"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
  "num-bigint",
@@ -1305,29 +1331,32 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-jit"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
+ "cranelift-module",
  "cranelift-native",
+ "cranelift-object",
  "dreamvm-core-actor",
  "dreamvm-core-code",
  "dreamvm-core-exec",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "memmap2",
+ "target-lexicon",
 ]
 
 [[package]]
 name = "dreamvm-core-word"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "erly-symbols",
 ]
 
 [[package]]
 name = "dreamvm-distribution"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-heap",
@@ -1346,16 +1375,18 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-embedded-bundles"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-code",
+ "dreamvm-core-word",
+ "flate2",
  "sha2",
  "zip",
 ]
 
 [[package]]
 name = "dreamvm-etf"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -1365,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-ets"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-core-bif",
@@ -1376,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-fiber"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "corosensei",
  "dreamvm-core-actor",
@@ -1392,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-host-runtime"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
@@ -1433,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-logging"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "arc-swap",
  "ciborium",
@@ -1458,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-nif"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -1473,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-nif-derive"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -1484,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-node"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-heap",
@@ -1505,14 +1536,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-os-signal"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "signal-hook",
 ]
 
 [[package]]
 name = "dreamvm-port"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "command-fds",
  "dreamvm-bif-erlang",
@@ -1529,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-resources"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -1541,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-rustler-macros"
-version = "0.8.0-dev"
+version = "0.1.0-dev"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -2756,6 +2787,18 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
  "libm",
+]
+
+[[package]]
+name = "object"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
+dependencies = [
+ "crc32fast",
+ "hashbrown 0.17.1",
+ "indexmap",
+ "memchr",
 ]
 
 [[package]]
