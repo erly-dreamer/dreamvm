@@ -479,6 +479,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                     Some(w) => w,
                     None => {
                         gc_turn_roots_billed(env, None, 2, &mut reds);
+                        if has_isolate_quota_refusal(env) {
+                            match handle_isolate_quota_refusal(env, pc, reds) {
+                                Ok(next_pc) => {
+                                    pc = next_pc;
+                                    continue;
+                                }
+                                Err(out) => return out,
+                            }
+                        }
                         let h2 = env.regs[insn.b()];
                         let t2 = env.regs[insn.c()];
                         alloc_cons_post_gc(env.heap, h2, t2)
@@ -494,6 +503,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                     Some(w) => w,
                     None => {
                         gc_turn_roots_billed(env, None, 3, &mut reds);
+                        if has_isolate_quota_refusal(env) {
+                            match handle_isolate_quota_refusal(env, pc, reds) {
+                                Ok(next_pc) => {
+                                    pc = next_pc;
+                                    continue;
+                                }
+                                Err(out) => return out,
+                            }
+                        }
                         let a2 = env.regs[insn.b()];
                         let b2 = env.regs[insn.c()];
                         alloc_tuple2_post_gc(env.heap, a2, b2)
@@ -895,6 +913,30 @@ pub fn run_turn_with_kernel_osr_tracked(
                     env.clear_x_regs_from(live);
                     gc_turn_roots_billed(env, None, heap_need, &mut reds);
                 }
+                if stack_need > 0
+                    && !has_isolate_quota_refusal(env)
+                    && dreamvm_core_heap::quota::has_active_isolate_quota()
+                    && env.saved_words.len() + stack_need > env.saved_words.capacity()
+                {
+                    let extra_bytes = stack_need.saturating_mul(8);
+                    let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.check_total_bytes(extra_bytes)
+                    })
+                    .unwrap_or(true);
+                    if !ok {
+                        crate::beam_ops::ensure_cold_state(env.cold_suspended)
+                            .isolate_quota_refused = true;
+                    }
+                }
+                if has_isolate_quota_refusal(env) {
+                    match handle_isolate_quota_refusal(env, pc, reds) {
+                        Ok(next_pc) => {
+                            pc = next_pc;
+                            continue;
+                        }
+                        Err(out) => return out,
+                    }
+                }
                 if stack_need > 0 {
                     let new_len = env.saved_words.len() + stack_need;
                     env.saved_words.resize(new_len, RawWord::nil());
@@ -919,6 +961,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                 if env.heap_lacks(heap_need) {
                     env.clear_x_regs_from(live);
                     gc_turn_roots_billed(env, None, heap_need, &mut reds);
+                }
+                if has_isolate_quota_refusal(env) {
+                    match handle_isolate_quota_refusal(env, pc, reds) {
+                        Ok(next_pc) => {
+                            pc = next_pc;
+                            continue;
+                        }
+                        Err(out) => return out,
+                    }
                 }
                 if exceeds_max_heap_kill(env) {
                     *env.pc = pc as u32;
@@ -1407,6 +1458,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                     Some(w) => w,
                     None => {
                         gc_turn_roots_billed(env, None, 2, &mut reds);
+                        if has_isolate_quota_refusal(env) {
+                            match handle_isolate_quota_refusal(env, pc, reds) {
+                                Ok(next_pc) => {
+                                    pc = next_pc;
+                                    continue;
+                                }
+                                Err(out) => return out,
+                            }
+                        }
                         let h2 = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                         let t2 = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
                         alloc_cons_post_gc(env.heap, h2, t2)
@@ -1474,6 +1534,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                     Some(w) => w,
                     None => {
                         gc_turn_roots_billed(env, None, 3, &mut reds);
+                        if has_isolate_quota_refusal(env) {
+                            match handle_isolate_quota_refusal(env, pc, reds) {
+                                Ok(next_pc) => {
+                                    pc = next_pc;
+                                    continue;
+                                }
+                                Err(out) => return out,
+                            }
+                        }
                         let a2 = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                         let b2 = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
                         alloc_tuple2_post_gc(env.heap, a2, b2)
@@ -1492,6 +1561,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                     elems.push(read_op16(env.regs, env.saved_words, env.module, op));
                 }
                 let tup = alloc_tuple_gc(env, &elems);
+                if has_isolate_quota_refusal(env) {
+                    match handle_isolate_quota_refusal(env, pc, reds) {
+                        Ok(next_pc) => {
+                            pc = next_pc;
+                            continue;
+                        }
+                        Err(out) => return out,
+                    }
+                }
                 write_reg16(env.regs, env.saved_words, dst, tup);
                 pc += 1;
             }
@@ -1545,6 +1623,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                     }
                 }
                 let updated = alloc_tuple_gc(env, &elems);
+                if has_isolate_quota_refusal(env) {
+                    match handle_isolate_quota_refusal(env, pc, reds) {
+                        Ok(next_pc) => {
+                            pc = next_pc;
+                            continue;
+                        }
+                        Err(out) => return out,
+                    }
+                }
                 write_reg16(env.regs, env.saved_words, dst, updated);
                 pc += 1;
             }
@@ -1607,6 +1694,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         if *env.gc_reductions != 0 {
                             bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
                         }
+                        if has_isolate_quota_refusal(env) {
+                            match handle_isolate_quota_refusal(env, pc, reds) {
+                                Ok(next_pc) => {
+                                    pc = next_pc;
+                                    continue;
+                                }
+                                Err(out) => return out,
+                            }
+                        }
                         if exceeds_max_heap_kill(env) {
                             *env.pc = pc as u32;
                             *env.reductions_left = reds;
@@ -1616,6 +1712,11 @@ pub fn run_turn_with_kernel_osr_tracked(
                         pc += 1;
                     }
                     Err(reason_word) => {
+                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            return TurnOutcome::YIELD;
+                        }
                         if site.fail_pc != NO_FAIL_PC {
                             pc = site.fail_pc as usize;
                         } else {
@@ -1662,6 +1763,15 @@ pub fn run_turn_with_kernel_osr_tracked(
             x if x == Opcode::BMakeFun3 as u8 => {
                 if !exec_make_fun3(env, insn.reg_a16(), insn.imm_u32() as usize) {
                     return TurnOutcome::fault(FAULT_BAD_INSN);
+                }
+                if has_isolate_quota_refusal(env) {
+                    match handle_isolate_quota_refusal(env, pc, reds) {
+                        Ok(next_pc) => {
+                            pc = next_pc;
+                            continue;
+                        }
+                        Err(out) => return out,
+                    }
                 }
                 pc += 1;
             }
@@ -1872,6 +1982,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let dst = insn.reg_a16();
                 let src_fr = (insn.b16() as usize) & (NUM_F_REGS - 1);
                 let boxed = alloc_float_gc(env, env.fregs[src_fr]);
+                if has_isolate_quota_refusal(env) {
+                    match handle_isolate_quota_refusal(env, pc, reds) {
+                        Ok(next_pc) => {
+                            pc = next_pc;
+                            continue;
+                        }
+                        Err(out) => return out,
+                    }
+                }
                 write_reg16(env.regs, env.saved_words, dst, boxed);
                 pc += 1;
             }
@@ -2247,6 +2366,51 @@ pub fn exceeds_max_heap_kill(env: &InterpTurnEnv<'_, '_>) -> bool {
         .is_some_and(|cold| cold.max_heap_reached.is_some())
 }
 
+/// Whether the most recent GC or stack expansion exceeded the active isolate's
+/// `IsolateMemoryQuota` after a shrinking full sweep.
+#[inline]
+pub fn has_isolate_quota_refusal(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.isolate_quota_refused)
+}
+
+#[cold]
+pub fn take_isolate_quota_refusal(env: &mut InterpTurnEnv<'_, '_>) -> bool {
+    if let Some(cold) = env.cold_suspended.as_deref_mut()
+        && cold.isolate_quota_refused
+    {
+        cold.isolate_quota_refused = false;
+        return true;
+    }
+    false
+}
+
+#[cold]
+pub fn handle_isolate_quota_refusal(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+) -> Result<usize, TurnOutcome> {
+    let _ = take_isolate_quota_refusal(env);
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(TurnOutcome::YIELD);
+    }
+    let sys_lim = crate::beam_ops::system_limit_atom(env);
+    let (res, _, _) = dreamvm_core_heap::quota::with_provisional_quota_check(|| {
+        crate::beam_ops::raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(sys_lim))
+    });
+    if let Ok(handler_pc) = res {
+        gc_turn_roots_full(env, 0, true);
+        let _ = take_isolate_quota_refusal(env);
+        Ok(handler_pc)
+    } else {
+        res
+    }
+}
+
 /// Who asked for a collection, which decides the stack it sees.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GcCaller {
@@ -2421,6 +2585,17 @@ fn gc_turn_roots_impl(
             .as_ref()
             .is_some_and(|cold| cold.gc_delayed)
     {
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let need_bytes = min_free_after.saturating_mul(8);
+            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.check_total_bytes(need_bytes)
+            })
+            .unwrap_or(true);
+            if !ok {
+                crate::beam_ops::ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
+                return 0;
+            }
+        }
         env.heap.grow_young(min_free_after);
         return 0;
     }
@@ -2621,6 +2796,45 @@ fn gc_turn_roots_impl(
         env.heap.young_top + (env.heap.old_top - old_top_before)
     };
     let cost = if shrink_to_live {
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let ov_cap_bytes = overflow.map_or(0, |ov| ov.words.capacity().saturating_mul(8));
+            let extra_needed_words = env
+                .heap
+                .young_top
+                .saturating_add(min_free_after)
+                .saturating_sub(env.heap.young.len());
+            let extra_needed_bytes = extra_needed_words.saturating_mul(8);
+            let mut headroom_words = min_free_after;
+            let refused = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                let post_drop_live = acct.total_live_bytes().saturating_sub(ov_cap_bytes);
+                let max_tot = acct.quota().max_total_bytes;
+                if post_drop_live.saturating_add(extra_needed_bytes) > max_tot {
+                    acct.record_total_bytes_refusal(extra_needed_bytes, post_drop_live);
+                    true
+                } else {
+                    headroom_words = max_tot.saturating_sub(post_drop_live) / 8;
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if refused {
+                crate::beam_ops::ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
+                return dreamvm_core_heap::gc_cost(live_after, 0);
+            }
+            if quota_pressure {
+                let min_needed = env.heap.young_top.saturating_add(min_free_after);
+                let desired = env
+                    .heap
+                    .young_top
+                    .saturating_add(min_free_after.max(env.heap.young_top / 2).max(min_heap));
+                let max_len = env.heap.young.len().saturating_add(headroom_words);
+                let target = desired.min(max_len).max(min_needed);
+                if target > env.heap.young.len() {
+                    env.heap.young.resize(target, RawWord(0));
+                }
+                return dreamvm_core_heap::gc_cost(live_after, 0);
+            }
+        }
         if min_free_after > 0 && env.heap.young_top + min_free_after > env.heap.young.len() {
             let needed = env.heap.young_top.saturating_add(min_free_after);
             env.heap.young.resize(needed, RawWord(0));
@@ -2668,7 +2882,18 @@ fn gc_turn_roots_impl(
                 env.heap.resize_young(target, target < cur_len);
             }
         } else if desired > cur_len {
-            let grown = desired.next_power_of_two().max(desired);
+            let mut grown = desired.next_power_of_two().max(desired);
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let max_words = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    let headroom_bytes = acct
+                        .quota()
+                        .max_total_bytes
+                        .saturating_sub(acct.total_live_bytes());
+                    cur_len.saturating_add(headroom_bytes / 8)
+                })
+                .unwrap_or(grown);
+                grown = grown.min(max_words).max(required);
+            }
             env.heap.resize_young(grown, false);
         } else if env.heap.young_top < cur_len / 8
             && cur_len > desired.saturating_mul(2)

@@ -747,7 +747,7 @@ fn is_int_word(heap: &RegionOwner, w: RawWord) -> bool {
 }
 
 #[inline]
-fn system_limit_atom(env: &InterpTurnEnv<'_, '_>) -> u32 {
+pub(crate) fn system_limit_atom(env: &InterpTurnEnv<'_, '_>) -> u32 {
     env.atoms
         .map(|a| a.intern("system_limit"))
         .unwrap_or(ATOM_BADARG)
@@ -1235,7 +1235,7 @@ fn eval_core_bif_slot(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     slot: usize,
-    args_raw: &[RawWord],
+    args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     use dreamvm_core_bif::compat_v1_shim::{
         BifColdOutcome, CompatOutcome, take_pending_cold_outcome,
@@ -1244,29 +1244,36 @@ fn eval_core_bif_slot(
         fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
     };
 
-    let (ets_ref, res_ref, pt_ref) = match env.code_server {
-        Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
-        None => (
-            fallback_ets_registry(),
-            fallback_resource_table(),
-            fallback_persistent_term_table(),
-        ),
-    };
-    let self_pid = env.self_pid;
-    let heap_start = env.heap.young_top;
-    let (res, overflow) =
+    type CoreBifAttempt = Option<(
+        Option<Result<RawWord, CoreBifFailure>>,
+        Option<dreamvm_core_heap::OverflowScratch>,
+    )>;
+
+    let run_once = |env: &mut InterpTurnEnv<'_, '_>, call_args: &[RawWord]| -> CoreBifAttempt {
+        let (ets_ref, res_ref, pt_ref) = match env.code_server {
+            Some(cs) => (&cs.ets, &cs.resources, &cs.persistent_terms),
+            None => (
+                fallback_ets_registry(),
+                fallback_resource_table(),
+                fallback_persistent_term_table(),
+            ),
+        };
+        let self_pid = env.self_pid;
+        let schedulers = env.code_server.map_or(1, |cs| {
+            cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
+        });
         env.heap
             .with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
-                let n = args_raw.len().min(MAX_ARG);
+                let n = call_args.len().min(MAX_ARG);
                 let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
                 let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
                 let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
                     for i in 0..n {
-                        small_args[i] = ctx.brand_raw(args_raw[i]);
+                        small_args[i] = ctx.brand_raw(call_args[i]);
                     }
                     &small_args[..n]
                 } else {
-                    wide_args = args_raw[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
+                    wide_args = call_args[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
                     &wide_args
                 };
                 let mut cenv = CoreBifEnv {
@@ -1276,9 +1283,7 @@ fn eval_core_bif_slot(
                     ets: ets_ref,
                     resources: res_ref,
                     persistent_terms: pt_ref,
-                    schedulers: env.code_server.map_or(1, |cs| {
-                        cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
-                    }),
+                    schedulers,
                     bad_culprit: RawWord::nil(),
                 };
                 let _active_pid_guard =
@@ -1290,7 +1295,9 @@ fn eval_core_bif_slot(
                     };
                     match *cold {
                         BifColdOutcome::NotHandled => return None,
-                        BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
+                        BifColdOutcome::AwaitDirty => {
+                            return Some(Err(CoreBifFailure::AwaitDirty));
+                        }
                         BifColdOutcome::Trap {
                             module,
                             function,
@@ -1311,7 +1318,7 @@ fn eval_core_bif_slot(
                             return Some(Err(materialize_cold_exception_in_heap(
                                 cenv.ctx,
                                 atoms,
-                                args_raw,
+                                call_args,
                                 class,
                                 reason_detached_or_raw,
                                 culprit_idx,
@@ -1320,10 +1327,10 @@ fn eval_core_bif_slot(
                         }
                         BifColdOutcome::Yield { work, roots } => {
                             let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
-                                args_raw.len(),
+                                call_args.len(),
                                 dreamvm_core_heap::OriginAlloc::new(),
                             );
-                            args.extend_from_slice(args_raw);
+                            args.extend_from_slice(call_args);
                             return Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
                                 work,
                                 args,
@@ -1336,7 +1343,36 @@ fn eval_core_bif_slot(
                     Ok(v) => Some(Ok(v.raw())),
                     Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
                 }
-            })?;
+            })
+    };
+
+    let mut heap_start = env.heap.young_top;
+    let (res, overflow) = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let (first, tripped, gc_helpful) =
+            dreamvm_core_heap::quota::with_provisional_quota_check(|| run_once(env, args_raw));
+        let (res1, ov1) = first?;
+        if tripped && matches!(res1, Some(Err(_))) {
+            if ov1.is_some() || gc_helpful {
+                let saved_base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
+                if let Some(ov) = ov1 {
+                    gc_turn_roots(env, Some(&ov), 0);
+                }
+                if gc_helpful {
+                    gc_turn_roots_full(env, 0, true);
+                }
+                let _ = crate::interp::take_isolate_quota_refusal(env);
+                args_raw.copy_from_slice(&env.saved_words[saved_base..]);
+                env.saved_words.truncate(saved_base);
+            }
+            heap_start = env.heap.young_top;
+            run_once(env, args_raw)?
+        } else {
+            (res1, ov1)
+        }
+    } else {
+        run_once(env, args_raw)?
+    };
 
     match res? {
         Ok(mut val) => {
@@ -1349,20 +1385,99 @@ fn eval_core_bif_slot(
                     env.heap
                         .absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
                 } else {
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(args_raw);
                     env.saved_words.push(val);
                     gc_turn_roots(env, Some(&ov), 0);
                     val = env.saved_words.pop().unwrap_or(val);
+                    args_raw.copy_from_slice(&env.saved_words[base..]);
+                    env.saved_words.truncate(base);
                 }
             } else if env.heap.needs_gc && !gc_delayed {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
                 env.saved_words.push(val);
                 gc_turn_roots(env, None, 0);
                 val = env.saved_words.pop().unwrap_or(val);
+                args_raw.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+            }
+            if crate::interp::take_isolate_quota_refusal(env) {
+                let _ = val;
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
+                gc_turn_roots_full(env, 0, true);
+                args_raw.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
+                return Some(Err(CoreBifFailure::Fast(
+                    BifErr::SystemLimit,
+                    RawWord::nil(),
+                )));
+            }
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.binary_live_bytes() > acct.quota().max_binary_bytes
+                        || acct.total_live_bytes() > acct.quota().max_total_bytes
+                })
+                .unwrap_or(false);
+                if over {
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(args_raw);
+                    env.saved_words.push(val);
+                    gc_turn_roots_full(env, 0, true);
+                    val = env.saved_words.pop().unwrap_or(val);
+                    args_raw.copy_from_slice(&env.saved_words[base..]);
+                    env.saved_words.truncate(base);
+                    let _ = crate::interp::take_isolate_quota_refusal(env);
+                    let still_over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        if acct.binary_live_bytes() > acct.quota().max_binary_bytes {
+                            let _ = acct.enforce_binary_bytes(1);
+                            true
+                        } else if acct.total_live_bytes() > acct.quota().max_total_bytes {
+                            let _ = acct.check_total_bytes(1);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                    if still_over {
+                        let _ = val;
+                        let base = env.saved_words.len();
+                        env.saved_words.extend_from_slice(args_raw);
+                        gc_turn_roots_full(env, 0, true);
+                        args_raw.copy_from_slice(&env.saved_words[base..]);
+                        env.saved_words.truncate(base);
+                        let _ = crate::interp::take_isolate_quota_refusal(env);
+                        return Some(Err(CoreBifFailure::Fast(
+                            BifErr::SystemLimit,
+                            RawWord::nil(),
+                        )));
+                    }
+                }
             }
             Some(Ok(val))
         }
         Err(CoreBifFailure::Yield(mut bif)) => {
             if let Some(ov) = overflow {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
                 bif.collect_overflow(env, &ov, None);
+                args_raw.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+                if crate::interp::take_isolate_quota_refusal(env) {
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(args_raw);
+                    gc_turn_roots_full(env, 0, true);
+                    args_raw.copy_from_slice(&env.saved_words[base..]);
+                    env.saved_words.truncate(base);
+                    let _ = crate::interp::take_isolate_quota_refusal(env);
+                    return Some(Err(CoreBifFailure::Fast(
+                        BifErr::SystemLimit,
+                        RawWord::nil(),
+                    )));
+                }
             }
             Some(Err(CoreBifFailure::Yield(bif)))
         }
@@ -1373,14 +1488,20 @@ fn eval_core_bif_slot(
                 gc_turn_roots(env, Some(&ov), 0);
                 trap.args.copy_from_slice(&env.saved_words[base..]);
                 env.saved_words.truncate(base);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
             }
             Some(Err(CoreBifFailure::Trap(trap)))
         }
         Err(CoreBifFailure::Fast(err, mut culprit)) => {
             if let Some(ov) = overflow {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
                 env.saved_words.push(culprit);
                 gc_turn_roots(env, Some(&ov), 0);
                 culprit = env.saved_words.pop().unwrap_or(culprit);
+                args_raw.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
             }
             Some(Err(CoreBifFailure::Fast(err, culprit)))
         }
@@ -1390,9 +1511,14 @@ fn eval_core_bif_slot(
             is_nif_error,
         }) => {
             if let Some(ov) = overflow {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
                 env.saved_words.push(reason);
                 gc_turn_roots(env, Some(&ov), 0);
                 reason = env.saved_words.pop().unwrap_or(reason);
+                args_raw.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
             }
             Some(Err(CoreBifFailure::Cold {
                 class_atom,
@@ -1455,6 +1581,9 @@ pub fn try_eval_jit_core_bif_fast(
         fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
     };
 
+    if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        return FastJitBifOutcome::Skip;
+    }
     if args_raw.len() > 6 {
         return FastJitBifOutcome::Skip;
     }
@@ -1598,7 +1727,7 @@ pub fn try_eval_core_bif_ic(
     mod_atom: u32,
     fun_atom: u32,
     arity: u8,
-    args_raw: &[RawWord],
+    args_raw: &mut [RawWord],
     bif_ic: Option<&BifIC>,
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     dreamvm_core_bif::registry::clear_bif_call_meta();
@@ -1781,7 +1910,7 @@ pub fn eval_bif_site_with_kernel(
         site.mod_atom,
         site.fun_atom,
         site.arity,
-        &args_buf[..arity_u],
+        &mut args_buf[..arity_u],
         bif_ic,
     );
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
@@ -4623,7 +4752,57 @@ fn park_or_finish_yielding_bif(
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     match run_yielding_slices(env, &mut bif, reds) {
-        YieldedSlices::Done(Ok(val)) => {
+        YieldedSlices::Done(Ok(mut val)) => {
+            if crate::interp::has_isolate_quota_refusal(env) {
+                return crate::interp::handle_isolate_quota_refusal(env, pc, *reds).map(Some);
+            }
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.binary_live_bytes() > acct.quota().max_binary_bytes
+                        || acct.total_live_bytes() > acct.quota().max_total_bytes
+                })
+                .unwrap_or(false);
+                if over {
+                    env.saved_words.push(val);
+                    gc_turn_roots_full(env, 0, true);
+                    val = env.saved_words.pop().unwrap_or(val);
+                    let _ = crate::interp::take_isolate_quota_refusal(env);
+                    let still_over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        if acct.binary_live_bytes() > acct.quota().max_binary_bytes {
+                            let _ = acct.enforce_binary_bytes(1);
+                            true
+                        } else if acct.total_live_bytes() > acct.quota().max_total_bytes {
+                            let _ = acct.check_total_bytes(1);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                    if still_over {
+                        let _ = val;
+                        gc_turn_roots_full(env, 0, true);
+                        let _ = crate::interp::take_isolate_quota_refusal(env);
+                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            return Err(TurnOutcome::YIELD);
+                        }
+                        let mut args = ArgRegs::copy_of(&bif.args);
+                        let arity = bif.args.len();
+                        return raise_core_bif_failure(
+                            env,
+                            pc,
+                            *reds,
+                            CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil()),
+                            mfa.0,
+                            mfa.1,
+                            args.as_mut_slice(),
+                            arity,
+                        );
+                    }
+                }
+            }
             if exceeds_max_heap_kill(env) {
                 *env.pc = pc as u32;
                 *env.reductions_left = *reds;
@@ -4632,6 +4811,11 @@ fn park_or_finish_yielding_bif(
             finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
         }
         YieldedSlices::Done(Err(failure)) => {
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
+            }
             let mut args = ArgRegs::copy_of(&bif.args);
             let arity = bif.args.len();
             raise_core_bif_failure(
@@ -5120,8 +5304,8 @@ pub fn eval_nif_start_with_kernel(
     };
 
     let arity_u = arity as usize;
-    let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
-    let args_copy = args_copy.as_slice();
+    let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+    let args_copy = args_copy.as_mut_slice();
 
     let core_res = eval_core_bif_slot(env, atoms, slot, args_copy);
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
@@ -5130,6 +5314,11 @@ pub fn eval_nif_start_with_kernel(
     };
 
     charge_bif_call(reds, env.cold_suspended);
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(TurnOutcome::YIELD);
+    }
     match core_res {
         Err(CoreBifFailure::Yield(bif)) => {
             park_or_finish_yielding_bif(env, pc, reds, (mod_atom, fun_atom, arity), true, bif, kctx)
@@ -5250,6 +5439,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
         if let Some(core_res) = core_res {
             charge_bif_call(reds, env.cold_suspended);
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
+            }
             return match core_res {
                 Ok(val) => {
                     if exceeds_max_heap_kill(env) {
@@ -6371,12 +6565,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             mod_atom,
             fun_atom,
             arity,
-            args_copy.as_slice(),
+            args_copy.as_mut_slice(),
             effective_ic,
         );
         take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
         if let Some(core_res) = core_res {
             charge_bif_call(reds, env.cold_suspended);
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
+            }
             return match core_res {
                 Ok(val) => {
                     if exceeds_max_heap_kill(env) {
@@ -6435,6 +6634,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return finish_bif_call_return(env, pc, reds, val, is_tail, kctx);
             }
             Err(reason_word) if reason_word != RawWord::atom(ATOM_UNDEF) => {
+                if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    return Err(TurnOutcome::YIELD);
+                }
                 *reds = reds.saturating_sub(1);
                 let em = error_info_module_for(env.atoms, mod_atom, reason_word);
                 return raise_bif_error_with_frame(
@@ -7854,6 +8058,9 @@ pub fn exec_beam_bs_create_bin(
         && env.heap.young_top + (desc.alloc_words as usize) > env.heap.young.len()
     {
         gc_turn_roots(env, None, desc.alloc_words as usize);
+        if crate::interp::has_isolate_quota_refusal(env) {
+            return crate::interp::handle_isolate_quota_refusal(env, pc, *reds);
+        }
         let Some(re_desc) = env.module.bs_creates.get(desc_idx) else {
             return Err(TurnOutcome::fault(FAULT_BAD_INSN));
         };
@@ -7862,15 +8069,11 @@ pub fn exec_beam_bs_create_bin(
     finish_bs_create_bin(env, pc, reds, fail_pc, dst, &desc.segs)
 }
 
-fn finish_bs_create_bin(
-    env: &mut InterpTurnEnv<'_, '_>,
-    pc: usize,
-    reds: &mut u32,
-    fail_pc: u32,
-    dst: Reg16,
-    seg_ops: &[BsCreateSegOp],
-) -> Result<usize, TurnOutcome> {
-    let mut segs: Vec<BsCreateSeg<'_>> = Vec::with_capacity(seg_ops.len());
+fn resolve_bs_create_segs<'a>(
+    env: &InterpTurnEnv<'_, '_>,
+    seg_ops: &'a [BsCreateSegOp],
+) -> Vec<BsCreateSeg<'a>> {
+    let mut segs: Vec<BsCreateSeg<'a>> = Vec::with_capacity(seg_ops.len());
     for op in seg_ops {
         let resolved = match op {
             BsCreateSegOp::Integer {
@@ -7942,15 +8145,57 @@ fn finish_bs_create_bin(
         };
         segs.push(resolved);
     }
+    segs
+}
 
+fn finish_bs_create_bin(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    fail_pc: u32,
+    dst: Reg16,
+    seg_ops: &[BsCreateSegOp],
+) -> Result<usize, TurnOutcome> {
+    let segs = resolve_bs_create_segs(env, seg_ops);
     let mut copy_reductions = 0u64;
-    let Some((ret, ov)) = env
-        .heap
-        .with_heap_mut(|h| bs_create_bin_raw(h, &segs, &mut copy_reductions))
-    else {
-        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    let (ret, ov) = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let (first, tripped, _) = dreamvm_core_heap::quota::with_provisional_quota_check(|| {
+            env.heap
+                .with_heap_mut(|h| bs_create_bin_raw(h, &segs, &mut copy_reductions))
+        });
+        drop(segs);
+        let Some((ret1, ov1)) = first else {
+            return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+        };
+        if tripped && matches!(ret1, Err(e) if e.kind == BsCreateErrKind::SystemLimit) {
+            if let Some(ov_ref) = ov1 {
+                gc_turn_roots(env, Some(&ov_ref), 0);
+            }
+            gc_turn_roots_full(env, 0, true);
+            let _ = crate::interp::take_isolate_quota_refusal(env);
+            copy_reductions = 0;
+            let retry_segs = resolve_bs_create_segs(env, seg_ops);
+            let Some((ret2, ov2)) = env
+                .heap
+                .with_heap_mut(|h| bs_create_bin_raw(h, &retry_segs, &mut copy_reductions))
+            else {
+                return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+            };
+            drop(retry_segs);
+            (ret2, ov2)
+        } else {
+            (ret1, ov1)
+        }
+    } else {
+        let Some(pair) = env
+            .heap
+            .with_heap_mut(|h| bs_create_bin_raw(h, &segs, &mut copy_reductions))
+        else {
+            return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+        };
+        drop(segs);
+        pair
     };
-    drop(segs);
     charge_reductions(env, reds, copy_reductions);
     match ret {
         Ok(mut out_bin) => {
@@ -7958,6 +8203,9 @@ fn finish_bs_create_bin(
                 env.saved_words.push(out_bin);
                 gc_turn_roots(env, Some(&ov_ref), 0);
                 out_bin = env.saved_words.pop().unwrap_or(out_bin);
+                if crate::interp::has_isolate_quota_refusal(env) {
+                    return crate::interp::handle_isolate_quota_refusal(env, pc, *reds);
+                }
             }
             write_reg16(env.regs, env.saved_words, dst, out_bin);
             Ok(pc + 1)
@@ -7965,6 +8213,12 @@ fn finish_bs_create_bin(
         Err(bs_err) => {
             if let Some(ov_ref) = ov {
                 gc_turn_roots(env, Some(&ov_ref), 0);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
+            }
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
             }
             if fail_pc != NO_FAIL_PC {
                 Ok(fail_pc as usize)
@@ -9091,10 +9345,8 @@ const T2B_INLINE_NODES: usize = 32_768;
 fn materialize_iovec_in_heap(
     heap: &mut dreamvm_core_heap::region::HeapMut<'_>,
     encoding: &dreamvm_etf::core_wire::CoreIovecEncoding,
-) -> RawWord {
-    use dreamvm_core_heap::binary::{
-        alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
-    };
+) -> Result<RawWord, dreamvm_core_heap::region::HeapErr> {
+    use dreamvm_core_heap::binary::{alloc_shared_refc_bin_raw, alloc_sub_bin_raw};
 
     let bytes = &encoding.bytes;
     enum Piece {
@@ -9128,6 +9380,9 @@ fn materialize_iovec_in_heap(
         .copied()
         .collect();
 
+    if !copied.is_empty() {
+        dreamvm_core_heap::binary::check_offheap_binary_quota(copied.len())?;
+    }
     let backing = (!copied.is_empty()).then(|| {
         alloc_shared_refc_bin_raw(
             heap,
@@ -9145,7 +9400,9 @@ fn materialize_iovec_in_heap(
                     Some(backing) => {
                         alloc_sub_bin_raw(heap, 0, 0, backing, offset, len).unwrap_or(backing)
                     }
-                    None => alloc_binary_raw(heap, &bytes[*start..*end]),
+                    None => {
+                        dreamvm_core_heap::binary::try_alloc_binary_raw(heap, &bytes[*start..*end])?
+                    }
                 };
                 offset += len;
                 word
@@ -9156,7 +9413,7 @@ fn materialize_iovec_in_heap(
     for element in elements.into_iter().rev() {
         list = heap.alloc_cons(element, list);
     }
-    list
+    Ok(list)
 }
 
 /// Genuine mid-stream resumable continuation for large (`> 128 KiB` / `> 32K` nodes)
@@ -9250,17 +9507,24 @@ impl dreamvm_core_bif::compat_v1_shim::CoreYieldingBif for YieldingTermToBinary 
                 };
                 match enc.finish() {
                     Ok(encoding) => {
-                        let result = if self.iovec {
+                        let built = if self.iovec {
                             materialize_iovec_in_heap(&mut ctx.heap, &encoding)
                         } else {
-                            dreamvm_core_heap::binary::alloc_binary_raw(
+                            dreamvm_core_heap::binary::try_alloc_binary_raw(
                                 &mut ctx.heap,
                                 &encoding.bytes,
                             )
                         };
-                        CoreYieldStep::Complete {
-                            result,
-                            reductions: reds,
+                        match built {
+                            Ok(result) => CoreYieldStep::Complete {
+                                result,
+                                reductions: reds,
+                            },
+                            Err(_) => CoreYieldStep::Failed {
+                                err: BifErr::SystemLimit,
+                                culprit: RawWord::nil(),
+                                reductions: reds.max(1),
+                            },
                         }
                     }
                     Err(CoreEtfErr::SystemLimit) => CoreYieldStep::Failed {
@@ -9299,7 +9563,7 @@ fn eval_term_to_binary_or_iovec(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
-    args_raw: &[RawWord],
+    args_raw: &mut [RawWord],
     iovec: bool,
 ) -> Result<RawWord, CoreBifFailure> {
     use dreamvm_etf::core_wire::{CoreEncodeStep, CoreEtfErr, CoreTermEncoder};
@@ -9378,27 +9642,88 @@ fn eval_term_to_binary_or_iovec(
 
     match step {
         CoreEncodeStep::Done => {
-            let encoding = encoder.finish().map_err(map_err)?;
+            let mut encoding = encoder.finish().map_err(map_err)?;
             let extra = u32::try_from(encoding.bytes.len() >> 8).unwrap_or(u32::MAX);
             if extra > 0 {
                 dreamvm_core_bif::registry::charge_reductions(1u32.saturating_add(extra));
+            }
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let needed_bin = if iovec {
+                    let ref_sum: usize = encoding.referenced.iter().map(|m| m.len).sum();
+                    encoding.bytes.len().saturating_sub(ref_sum)
+                } else if encoding.bytes.len() > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT {
+                    encoding.bytes.len()
+                } else {
+                    0
+                };
+                if needed_bin > 0 {
+                    let fits = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.would_fit_binary_bytes(needed_bin)
+                    })
+                    .unwrap_or(true);
+                    if !fits {
+                        let base = env.saved_words.len();
+                        env.saved_words.extend_from_slice(args_raw);
+                        let refs_base = env.saved_words.len();
+                        for mark in &encoding.referenced {
+                            env.saved_words.push(mark.source);
+                        }
+                        gc_turn_roots_full(env, 0, true);
+                        let _ = crate::interp::take_isolate_quota_refusal(env);
+                        for (i, mark) in encoding.referenced.iter_mut().enumerate() {
+                            mark.source = env.saved_words[refs_base + i];
+                        }
+                        args_raw.copy_from_slice(&env.saved_words[base..refs_base]);
+                        env.saved_words.truncate(base);
+                    }
+                }
             }
             let built = env.heap.with_heap_mut(|h| {
                 if iovec {
                     materialize_iovec_in_heap(h, &encoding)
                 } else {
-                    dreamvm_core_heap::binary::alloc_binary_raw(h, &encoding.bytes)
+                    dreamvm_core_heap::binary::try_alloc_binary_raw(h, &encoding.bytes)
                 }
             });
-            let Some((mut val, overflow)) = built else {
+            let Some((res_val, overflow)) = built else {
                 return Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()));
             };
-            if let Some(ov) = overflow {
-                env.saved_words.push(val);
-                gc_turn_roots(env, Some(&ov), 0);
-                val = env.saved_words.pop().unwrap_or(val);
+            match res_val {
+                Ok(mut val) => {
+                    if let Some(ov) = overflow {
+                        let base = env.saved_words.len();
+                        env.saved_words.extend_from_slice(args_raw);
+                        env.saved_words.push(val);
+                        gc_turn_roots(env, Some(&ov), 0);
+                        val = env.saved_words.pop().unwrap_or(val);
+                        args_raw.copy_from_slice(&env.saved_words[base..]);
+                        env.saved_words.truncate(base);
+                        if crate::interp::take_isolate_quota_refusal(env) {
+                            let _ = val;
+                            let base = env.saved_words.len();
+                            env.saved_words.extend_from_slice(args_raw);
+                            gc_turn_roots_full(env, 0, true);
+                            args_raw.copy_from_slice(&env.saved_words[base..]);
+                            env.saved_words.truncate(base);
+                            let _ = crate::interp::take_isolate_quota_refusal(env);
+                            return Err(CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil()));
+                        }
+                    }
+                    let _ = val;
+                    Ok(val)
+                }
+                Err(_) => {
+                    if let Some(ov) = overflow {
+                        let base = env.saved_words.len();
+                        env.saved_words.extend_from_slice(args_raw);
+                        gc_turn_roots(env, Some(&ov), 0);
+                        args_raw.copy_from_slice(&env.saved_words[base..]);
+                        env.saved_words.truncate(base);
+                        let _ = crate::interp::take_isolate_quota_refusal(env);
+                    }
+                    Err(CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil()))
+                }
             }
-            Ok(val)
         }
         CoreEncodeStep::Paused => {
             let extra = u32::try_from((bytes_delta >> 8).max(nodes_delta >> 6)).unwrap_or(u32::MAX);
@@ -9485,7 +9810,7 @@ fn eval_binary_to_term_core(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
-    args_raw: &[RawWord],
+    args_raw: &mut [RawWord],
 ) -> Result<RawWord, CoreBifFailure> {
     use crate::yielding_b2t;
     let bad_arg = || CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil());
@@ -9589,15 +9914,34 @@ fn eval_binary_to_term_core(
         Ok((dec, _)) => {
             let mut root = dec.root;
             if let Some(ov) = overflow {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
                 env.saved_words.push(root);
                 gc_turn_roots(env, Some(&ov), 0);
                 root = env.saved_words.pop().unwrap_or(root);
+                args_raw.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+                if crate::interp::take_isolate_quota_refusal(env) {
+                    let _ = root;
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(args_raw);
+                    gc_turn_roots_full(env, 0, true);
+                    args_raw.copy_from_slice(&env.saved_words[base..]);
+                    env.saved_words.truncate(base);
+                    let _ = crate::interp::take_isolate_quota_refusal(env);
+                    return Err(CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil()));
+                }
             }
             Ok(root)
         }
         Err(err) => {
             if let Some(ov) = overflow {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(args_raw);
                 gc_turn_roots(env, Some(&ov), 0);
+                args_raw.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
             }
             Err(fail(&err))
         }

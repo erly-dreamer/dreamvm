@@ -81,8 +81,9 @@ is gone (see [cold handle lifetime](../design/term/cold-handle-lifetime.md)).
   protection updates.
 - **Boot snapshots and isolate quotas**: `CoreEtsRegistry::export_boot_snapshot`
   and `restore_boot_snapshot` serialize and rehydrate resident boot tables and
-  rows (`DetachedRow`), while `set_table_quota_check` enforces per-isolate ETS
-  table-count ceilings alongside `OriginAlloc<Ets>` byte quotas.
+  rows (`DetachedRow`), while `IsolateQuotaAccount::try_acquire_ets_table` and
+  `IsolateQuotaAccount::enforce_ets_bytes` enforce per-isolate ETS table-count
+  and row/binary byte ceilings alongside `OriginAlloc<Ets>` byte accounting.
 
 ## Operations and Match Specifications
 

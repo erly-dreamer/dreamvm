@@ -211,6 +211,7 @@ impl CatCounter {
 pub struct IsolateQuotaAccount {
     quota: IsolateMemoryQuota,
     cats: [CatCounter; NUM_CATS],
+    ets_bin_retained: CatCounter,
     total_live: AtomicUsize,
     total_peak: AtomicUsize,
     ets_tables: AtomicUsize,
@@ -240,6 +241,7 @@ impl IsolateQuotaAccount {
         Arc::new(Self {
             quota,
             cats: Default::default(),
+            ets_bin_retained: CatCounter::default(),
             total_live: AtomicUsize::new(0),
             total_peak: AtomicUsize::new(0),
             ets_tables: AtomicUsize::new(0),
@@ -343,6 +345,16 @@ impl IsolateQuotaAccount {
         current: usize,
         limit: usize,
     ) {
+        if PROVISIONAL_QUOTA_MODE.with(Cell::get) {
+            PROVISIONAL_QUOTA_TRIPPED.with(|c| c.set(true));
+            if matches!(
+                kind,
+                IsolateQuotaKind::TotalBytes | IsolateQuotaKind::BinaryBytes
+            ) {
+                PROVISIONAL_QUOTA_GC_HELPFUL.with(|c| c.set(true));
+            }
+            return;
+        }
         *self
             .last_refusal
             .write()
@@ -373,7 +385,37 @@ impl IsolateQuotaAccount {
     #[inline(always)]
     #[must_use]
     pub fn ets_live_bytes(&self) -> usize {
-        self.cats[CAT_ETS].live()
+        self.cats[CAT_ETS]
+            .live()
+            .saturating_add(self.ets_bin_retained.live())
+    }
+
+    #[inline]
+    pub fn record_ets_bin_retain(&self, bytes: usize) {
+        self.ets_bin_retained.add(bytes);
+    }
+
+    #[inline]
+    pub fn record_ets_bin_release(&self, bytes: usize) {
+        self.ets_bin_retained.sub_saturating(bytes);
+    }
+
+    /// Checks whether `extra_bytes` would fit within `max_total_bytes` without recording a refusal.
+    #[inline]
+    #[must_use]
+    pub fn would_fit_total_bytes(&self, extra_bytes: usize) -> bool {
+        self.total_live_bytes().saturating_add(extra_bytes) <= self.quota.max_total_bytes
+    }
+
+    /// Records a `TotalBytes` hard refusal for `requested` bytes at `current` live bytes.
+    #[cold]
+    pub fn record_total_bytes_refusal(&self, requested: usize, current: usize) {
+        self.note_hard_refusal(
+            IsolateQuotaKind::TotalBytes,
+            requested,
+            current,
+            self.quota.max_total_bytes,
+        );
     }
 
     /// Checks whether adding `extra_bytes` of general process/heap memory fits within `max_total_bytes`.
@@ -555,8 +597,10 @@ impl IsolateQuotaAccount {
             processes_peak_bytes: self.cats[CAT_PROCESSES].peak(),
             binary_bytes: self.cats[CAT_BINARY].live(),
             binary_peak_bytes: self.cats[CAT_BINARY].peak(),
-            ets_bytes: self.cats[CAT_ETS].live(),
-            ets_peak_bytes: self.cats[CAT_ETS].peak(),
+            ets_bytes: self.ets_live_bytes(),
+            ets_peak_bytes: self.cats[CAT_ETS]
+                .peak()
+                .saturating_add(self.ets_bin_retained.peak()),
             code_bytes: self.cats[CAT_CODE].live(),
             code_peak_bytes: self.cats[CAT_CODE].peak(),
             atom_bytes: self.cats[CAT_ATOM].live(),
@@ -571,6 +615,9 @@ thread_local! {
     static ACTIVE_ISOLATE_QUOTA_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_ISOLATE_QUOTA: std::cell::RefCell<Option<Arc<IsolateQuotaAccount>>> =
         const { std::cell::RefCell::new(None) };
+    static PROVISIONAL_QUOTA_MODE: Cell<bool> = const { Cell::new(false) };
+    static PROVISIONAL_QUOTA_TRIPPED: Cell<bool> = const { Cell::new(false) };
+    static PROVISIONAL_QUOTA_GC_HELPFUL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Fast 1-instruction TLS flag check (`false` on host VMs and outside isolate turns).
@@ -578,6 +625,60 @@ thread_local! {
 #[must_use]
 pub fn has_active_isolate_quota() -> bool {
     ACTIVE_ISOLATE_QUOTA_ACTIVE.with(Cell::get)
+}
+
+/// Returns `true` if the current thread has an active isolate quota that has already tripped
+/// [`ExhaustionPolicy::TerminateIsolate`].
+#[inline]
+#[must_use]
+pub fn is_current_isolate_terminated() -> bool {
+    if !has_active_isolate_quota() {
+        return false;
+    }
+    with_current_isolate_quota(|acct| acct.is_terminated_by_quota()).unwrap_or(false)
+}
+
+/// Runs `f` in provisional quota-check mode: any quota ceiling failure inside `f` returns
+/// `false` (`SystemLimit`) and sets `(tripped, gc_helpful)` **without** emitting a hard-refusal
+/// audit event or tripping `TerminateIsolate`, allowing the caller to run a shrinking full GC
+/// once (when a GC-reclaimable byte pool tripped) and retry cleanly.
+pub fn with_provisional_quota_check<R>(f: impl FnOnce() -> R) -> (R, bool, bool) {
+    struct ProvisionalGuard {
+        prev_mode: bool,
+        prev_tripped: bool,
+        prev_gc_helpful: bool,
+    }
+    impl Drop for ProvisionalGuard {
+        fn drop(&mut self) {
+            PROVISIONAL_QUOTA_MODE.with(|c| c.set(self.prev_mode));
+            PROVISIONAL_QUOTA_TRIPPED.with(|c| c.set(self.prev_tripped));
+            PROVISIONAL_QUOTA_GC_HELPFUL.with(|c| c.set(self.prev_gc_helpful));
+        }
+    }
+    let prev_mode = PROVISIONAL_QUOTA_MODE.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let prev_tripped = PROVISIONAL_QUOTA_TRIPPED.with(|c| {
+        let old = c.get();
+        c.set(false);
+        old
+    });
+    let prev_gc_helpful = PROVISIONAL_QUOTA_GC_HELPFUL.with(|c| {
+        let old = c.get();
+        c.set(false);
+        old
+    });
+    let _guard = ProvisionalGuard {
+        prev_mode,
+        prev_tripped,
+        prev_gc_helpful,
+    };
+    let out = f();
+    let tripped = PROVISIONAL_QUOTA_TRIPPED.with(Cell::get);
+    let gc_helpful = PROVISIONAL_QUOTA_GC_HELPFUL.with(Cell::get);
+    (out, tripped, gc_helpful)
 }
 
 /// Runs `f` with `quota` bound as the current thread's active isolate quota account.

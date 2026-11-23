@@ -500,12 +500,12 @@ impl Program {
         Self {
             clauses,
             slots,
-            consts: DetachedRow {
+            consts: DetachedRow::from_parts(
                 words,
-                shared_bins: Vec::new_in(OriginAlloc::new()),
-                cold_refs: Vec::new_in(OriginAlloc::new()),
-                root: RawWord::nil(),
-            },
+                Vec::new_in(OriginAlloc::new()),
+                Vec::new_in(OriginAlloc::new()),
+                RawWord::nil(),
+            ),
         }
     }
 }
@@ -570,12 +570,7 @@ pub(crate) fn compile(
     Ok(Program {
         clauses,
         slots: slots.len(),
-        consts: DetachedRow {
-            words,
-            shared_bins: bins,
-            cold_refs: cold,
-            root: RawWord::nil(),
-        },
+        consts: DetachedRow::from_parts(words, bins, cold, RawWord::nil()),
     })
 }
 
@@ -615,12 +610,7 @@ pub(crate) fn compile_match_object(
             Dialect::Table,
         )],
         slots: slots.len(),
-        consts: DetachedRow {
-            words,
-            shared_bins: bins,
-            cold_refs: cold,
-            root: RawWord::nil(),
-        },
+        consts: DetachedRow::from_parts(words, bins, cold, RawWord::nil()),
     })
 }
 

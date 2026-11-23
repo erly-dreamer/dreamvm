@@ -181,7 +181,7 @@ heap, and one causal message/monitor/link/alias contract.
   same-pid native closure continuations, and `FreezeLease` scoped auto-thaw
   leases. `PidSlotDirectory` also exposes optional per-isolate process-count
   and mailbox-depth quota admission hooks so sandboxed isolates enforce
-  `max_processes` and `max_mailbox_len` without affecting default VMs.
+  `max_processes` and `max_mailbox_messages` without affecting default VMs.
 
 ## Out of scope
 

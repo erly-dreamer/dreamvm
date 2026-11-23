@@ -12421,6 +12421,7 @@ impl SimCluster {
                 break;
             }
         }
+        let rand_seed_key = self.atoms.lookup("rand_seed").map(RawWord::atom);
         let lit_snap = self.code_server.literal_pool().snapshot();
         let mut out = Vec::new();
         for shard in &mut self.shards {
@@ -12443,7 +12444,7 @@ impl SimCluster {
                 };
                 if p_sched != sched_id || p_slot != slot_idx {
                     return Err(SnapshotActorError::MigratedSlotUnsupported { pid });
-                }
+                };
                 if let Some(cold) = actor.exec.cold_suspended.as_ref()
                     && (cold.parked_bif.is_some()
                         || !cold.suspended_continuations.is_empty()
@@ -12455,6 +12456,19 @@ impl SimCluster {
                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                     return Err(SnapshotActorError::NonBeamHome { pid });
                 };
+                if let Some(seed_key) = rand_seed_key {
+                    let mut idx = 0usize;
+                    while idx < actor.exec.heap.process_dict_slice().len() {
+                        if actor.exec.heap.process_dict_slice()[idx].0 == seed_key {
+                            let _ = actor.exec.heap.remove_process_dict_at(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
+                        cold.pdict_used_slots = actor.exec.heap.process_dict_slice().len() as u32;
+                    }
+                }
                 actor.exec.heap.lit = lit_snap.clone();
                 let hot_x = &mut actor.hot.x;
                 let x_ext = &mut actor.exec.x_ext;

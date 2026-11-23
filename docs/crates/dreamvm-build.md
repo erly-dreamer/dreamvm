@@ -55,7 +55,7 @@ executable generation around this packer.
 - `inspect_core_archive`, `validate_core_archive`, and
   `validate_unique_core_manifests` verify archive integrity and cross-application
   module uniqueness.
-- `capture_bundle_snapshot` and `capture_bundle_snapshot_rodata_source`
+- `capture_bundle_snapshot` and `capture_bundle_snapshot_rodata`
   (`src/snapshot.rs`, `SnapshotBuildError`) boot an assembled `RuntimeBundle`
   on `dreamvm::Vm` up to the `before_listen` barrier, capture a
   `PrevalidatedBootImage`, and emit a `64 B`-aligned Rust `.rodata` snapshot

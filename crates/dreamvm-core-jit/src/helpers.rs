@@ -856,7 +856,8 @@ pub extern "C" fn rt_gc_alloc(
     need_words: u64,
     live_plus_one: u64,
 ) -> u64 {
-    let killed = with_synced_env(actor, ctx, |env, _| {
+    let pc = actor.pc as usize;
+    let outcome = with_synced_env(actor, ctx, |env, _| {
         if live_plus_one > 0 {
             env.clear_x_regs_from((live_plus_one - 1) as usize);
         }
@@ -864,12 +865,25 @@ pub extern "C" fn rt_gc_alloc(
         if env.heap_lacks(hn) {
             gc_turn_roots(env, None, hn);
         }
-        exceeds_max_heap_kill(env)
+        if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+            let reds = *env.reductions_left;
+            return Some(Err(
+                dreamvm_core_exec::interp::handle_isolate_quota_refusal(env, pc, reds),
+            ));
+        }
+        if exceeds_max_heap_kill(env) {
+            return Some(Ok(()));
+        }
+        None
     });
-    if killed {
-        ctx.set_exit_outcome(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED))
-    } else {
-        0
+    match outcome {
+        Some(Ok(())) => ctx.set_exit_outcome(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)),
+        Some(Err(Ok(handler_pc))) => {
+            actor.pc = handler_pc as u32;
+            ctx.set_exit(RAW_KIND_MODULE_SWITCH, handler_pc as u64)
+        }
+        Some(Err(Err(out))) => ctx.set_exit_outcome(out),
+        None => 0,
     }
 }
 
@@ -880,7 +894,8 @@ pub extern "C" fn rt_allocate_stack_heap(
     stack_need: u64,
     packed_live_and_heap: u64,
 ) -> u64 {
-    let killed = with_synced_env(actor, ctx, |env, _| {
+    let pc = actor.pc as usize;
+    let outcome = with_synced_env(actor, ctx, |env, _| {
         let sn = stack_need as usize;
         let hn = (packed_live_and_heap & 0xFFFF_FFFF) as usize;
         let live_plus_one = packed_live_and_heap >> 32;
@@ -896,16 +911,44 @@ pub extern "C" fn rt_allocate_stack_heap(
             }
             gc_turn_roots(env, None, hn);
         }
+        if sn > 0
+            && !dreamvm_core_exec::interp::has_isolate_quota_refusal(env)
+            && dreamvm_core_heap::quota::has_active_isolate_quota()
+            && env.saved_words.len() + sn > env.saved_words.capacity()
+        {
+            let extra_bytes = sn.saturating_mul(8);
+            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.check_total_bytes(extra_bytes)
+            })
+            .unwrap_or(true);
+            if !ok {
+                dreamvm_core_exec::beam_ops::ensure_cold_state(env.cold_suspended)
+                    .isolate_quota_refused = true;
+            }
+        }
+        if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+            let reds = *env.reductions_left;
+            return Some(Err(
+                dreamvm_core_exec::interp::handle_isolate_quota_refusal(env, pc, reds),
+            ));
+        }
         if sn > 0 {
             env.saved_words
                 .resize(env.saved_words.len() + sn, RawWord::nil());
         }
-        exceeds_max_heap_kill(env)
+        if exceeds_max_heap_kill(env) {
+            return Some(Ok(()));
+        }
+        None
     });
-    if killed {
-        ctx.set_exit_outcome(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED))
-    } else {
-        0
+    match outcome {
+        Some(Ok(())) => ctx.set_exit_outcome(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)),
+        Some(Err(Ok(handler_pc))) => {
+            actor.pc = handler_pc as u32;
+            ctx.set_exit(RAW_KIND_MODULE_SWITCH, handler_pc as u64)
+        }
+        Some(Err(Err(out))) => ctx.set_exit_outcome(out),
+        None => 0,
     }
 }
 

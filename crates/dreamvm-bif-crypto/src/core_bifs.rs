@@ -972,6 +972,11 @@ fn impl_strong_rand_bytes_nif<'call>(
         return call.raise(CompatExceptionSpec::Badarg);
     }
     let count = count as usize;
+    if count > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT
+        && dreamvm_core_heap::binary::check_offheap_binary_quota(count).is_err()
+    {
+        return call.raise(CompatExceptionSpec::SystemLimit);
+    }
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(count).is_err() {
         return call.return_atom_str("false");

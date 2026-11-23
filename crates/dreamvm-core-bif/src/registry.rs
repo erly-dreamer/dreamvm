@@ -2071,6 +2071,8 @@ fn binary_copy_impl<'call>(
                 }
                 CopyOut::Inline(buf, total_len)
             } else {
+                dreamvm_core_heap::binary::check_offheap_binary_quota(total_len)
+                    .map_err(|_| BifErr::SystemLimit)?;
                 let mut out: TrackedBinVec = Vec::new_in(OriginAlloc::new());
                 if out.try_reserve_exact(total_len).is_err() {
                     return Err(BifErr::SystemLimit);
@@ -2215,7 +2217,10 @@ pub fn term_to_binary_with_fun_resolver<'call>(
         _ => encoded,
     };
 
-    let bin = alloc_binary_raw(&mut env.ctx.heap, &final_bytes);
+    let Ok(bin) = dreamvm_core_heap::binary::try_alloc_binary_raw(&mut env.ctx.heap, &final_bytes)
+    else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
     BifRet::ok(BifVal::from_raw_unchecked_call(bin))
 }
 

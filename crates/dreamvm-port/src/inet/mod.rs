@@ -913,7 +913,12 @@ impl Desc {
     /// Runs `f` in the `netns` option's network namespace, if one is set.
     fn in_netns<T>(&self, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         match &self.opts.netns {
-            Some(path) => in_network_namespace(path, f),
+            Some(path) => {
+                if !dreamvm_bif_inet::is_current_net_unrestricted() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                }
+                in_network_namespace(path, f)
+            }
             None => f(),
         }
     }
@@ -928,6 +933,10 @@ impl Desc {
         let Some(family) = Family::from_code(data[0]) else {
             return error("eafnosupport");
         };
+        let is_ip = matches!(family, Family::Inet | Family::Inet6);
+        if !dreamvm_bif_inet::check_current_net_open(is_ip, true) {
+            return error("eacces");
+        }
         let want_kind = match self.proto {
             InetProto::Tcp => 1,
             InetProto::Udp => 2,

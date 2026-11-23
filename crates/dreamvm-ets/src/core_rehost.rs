@@ -609,16 +609,18 @@ impl CoreEtsTable {
         if !self.can_write(caller) {
             return Err(HeapErr::BadArg);
         }
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
-            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.enforce_ets_bytes(64)
-            })
-            .unwrap_or(true);
-            if !ok {
-                return Err(HeapErr::SystemLimit);
-            }
-        }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
+            validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.enforce_ets_bytes(est)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return Err(HeapErr::SystemLimit);
+                }
+            }
             return self.table.insert_in_heap(heap, obj_or_list);
         }
         if obj_or_list.is_nil() {
@@ -627,7 +629,11 @@ impl CoreEtsTable {
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
             if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let est = rows.len().saturating_mul(32);
+                let est = rows.iter().fold(0usize, |acc, &r| {
+                    acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
+                        heap, r,
+                    ))
+                });
                 let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
                     acct.enforce_ets_bytes(est)
                 })
@@ -662,21 +668,36 @@ impl CoreEtsTable {
         if obj_or_list.is_nil() {
             return Ok(true);
         }
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
-            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.enforce_ets_bytes(64)
-            })
-            .unwrap_or(true);
-            if !ok {
-                return Err(HeapErr::SystemLimit);
-            }
-        }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
             validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.enforce_ets_bytes(est)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return Err(HeapErr::SystemLimit);
+                }
+            }
             return self.table.insert_new_in_heap(heap, obj_or_list);
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
             let rows = collect_validated_tuple_list(heap, obj_or_list, self.keypos_1based)?;
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let est = rows.iter().fold(0usize, |acc, &r| {
+                    acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
+                        heap, r,
+                    ))
+                });
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.enforce_ets_bytes(est)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return Err(HeapErr::SystemLimit);
+                }
+            }
             let _lock = self
                 .mutation_lock
                 .lock()
@@ -866,7 +887,30 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.table.member_in_heap(heap, key) {
+            let exists = self.table.member_in_heap(heap, key);
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let mut est = updates.iter().fold(0usize, |acc, &(_, v)| {
+                    acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
+                        heap, v,
+                    ))
+                });
+                if !exists {
+                    est = est.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
+                        heap, def_row,
+                    ));
+                    est = est.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
+                        heap, key,
+                    ));
+                }
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.enforce_ets_bytes(est)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return Err(HeapErr::SystemLimit);
+                }
+            }
+            if !exists {
                 let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
                 let arity = tuple_arity_in_heap(heap, patched)?;
                 for &(pos, _) in &updates {
@@ -884,6 +928,18 @@ impl CoreEtsTable {
             && pair.0 != 0
             && pair.0 != self.keypos_1based
         {
+            if dreamvm_core_heap::quota::has_active_isolate_quota()
+                && self.table.member_in_heap(heap, key)
+            {
+                let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, pair.1);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.enforce_ets_bytes(est)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return Err(HeapErr::SystemLimit);
+                }
+            }
             return self.table.update_element_in_heap(heap, key, &[pair]);
         }
 
@@ -895,6 +951,20 @@ impl CoreEtsTable {
         for &(pos, _) in &updates {
             if pos == 0 || pos == self.keypos_1based {
                 return Err(HeapErr::BadArg);
+            }
+        }
+        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let est = updates.iter().fold(0usize, |acc, &(_, v)| {
+                acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
+                    heap, v,
+                ))
+            });
+            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.enforce_ets_bytes(est)
+            })
+            .unwrap_or(true);
+            if !ok {
+                return Err(HeapErr::SystemLimit);
             }
         }
         self.table.update_element_in_heap(heap, key, &updates)
@@ -6103,7 +6173,7 @@ fn dispatch_via_core_bif_env<'call, const NEEDS_HOOKS: bool>(
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
-    if ret.is_err() {
+    if ret.is_err() && ret != BifRet::err(BifErr::SystemLimit) {
         attach_ets_error_cause(&mut ets_env, mfa, args);
     }
     env.bad_culprit = ets_env.bad_culprit;
@@ -6155,7 +6225,7 @@ fn dispatch_via_core_bif_env_with_hooks<'call>(
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
-    if ret.is_err() {
+    if ret.is_err() && ret != BifRet::err(BifErr::SystemLimit) {
         attach_ets_error_cause(&mut ets_env, mfa, args);
     }
     env.bad_culprit = ets_env.bad_culprit;

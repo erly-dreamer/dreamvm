@@ -128,7 +128,7 @@ Applications that want sub-millisecond cold start for bounded function
 invocations or multi-tenant isolate cloning can opt into build-time `.rodata`
 heap snapshots (`dreamvm build --snapshot`, `[runtime] snapshot = true` in
 `dream.build.toml`, or `CoreVm::capture_snapshot_before_listen` /
-`dreamvm_build::capture_bundle_snapshot_rodata_source`).
+`dreamvm_build::capture_bundle_snapshot_rodata`).
 
 Unlike the retired automatic BootImage envelope, `.rodata` snapshots are an
 explicit build-time opt-in captured at the quiescent `before_listen` barrier:

@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use dreamvm::{
     AuditEvent, BoundedMemFs, CborVecAuditSink, ClockEntropyProvider, CodeLoadPolicy, CodePath,
-    CoreExecOutcome, CoreVm, ExhaustionPolicy, IpCidr, IsolateBridge, IsolateBridgeError,
-    IsolateConfig, IsolateExitReason, IsolateFuelBudget, IsolateId, IsolateMemoryQuota,
-    IsolateOutcome, IsolateSchedulerPool, PortCapability, PrevalidatedBootImage,
-    SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe, VirtualIoRealm,
-    VirtualPortRegistry, attach_signed_beam_envelope, sign_beam_ed25519,
+    CoreExecOutcome, CoreJitBackend, CoreVm, ExhaustionPolicy, IpCidr, IsolateBridge,
+    IsolateBridgeError, IsolateConfig, IsolateExitReason, IsolateFuelBudget, IsolateId,
+    IsolateMemoryQuota, IsolateOutcome, IsolateQuotaKind, IsolateSchedulerPool, PortCapability,
+    PrevalidatedBootImage, SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe,
+    VirtualIoRealm, VirtualPortRegistry, attach_signed_beam_envelope, sign_beam_ed25519,
 };
 use dreamvm_logging::crashdump::{crashdump_to_json, write_crashdump};
 use dreamvm_test_toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
@@ -63,7 +63,28 @@ const ISO_PROBE_ERL: &str = r#"
     sample_clock_and_entropy/0,
     start_bridge_inbox/0,
     read_bridge_inbox/0,
-    start_forensics_actors/0
+    start_forensics_actors/0,
+    bomb_list_forever/2,
+    catch_bomb_list/0,
+    seq_overflow/1,
+    catch_seq_overflow/1,
+    churn_dead_bins/2,
+    live_binary_copy/2,
+    live_iolist_to_binary/2,
+    live_term_to_binary/1,
+    live_strong_rand_bytes/1,
+    ets_insert_huge_tuple/1,
+    ets_insert_huge_bin/1,
+    ets_insert_new_batch_bins/2,
+    ets_update_element_huge_bin/1,
+    try_socket_sendmsg_ctrl_ipv4/5,
+    try_socket_sendmmsg_ipv4/5,
+    try_gen_tcp_fdopen/1,
+    try_gen_tcp_netns_listen/1,
+    try_socket_bind_unspecified_zero/0,
+    try_socket_unbound_listen/0,
+    try_prim_inet_unbound_listen/0,
+    try_loopback_bind_and_listen/0
 ]).
 
 flood_atoms(Prefix, Count) ->
@@ -237,6 +258,154 @@ start_forensics_actors() ->
     receive {sec_ready, Sec} -> ok after 2000 -> error(timeout) end,
     erlang:yield(),
     ok.
+
+bomb_list_forever(N, Acc) ->
+    bomb_list_forever(N + 1, [{N, N + 1, N + 2, N + 3} | Acc]).
+
+catch_bomb_list() ->
+    try bomb_list_forever(1, []) of
+        _ -> unexpected_ok
+    catch
+        error:system_limit -> caught_system_limit
+    end.
+
+seq_overflow(N) ->
+    length(lists:seq(1, N)).
+
+catch_seq_overflow(N) ->
+    try lists:seq(1, N) of
+        L -> {ok, length(L)}
+    catch
+        error:system_limit -> caught_seq_limit
+    end.
+
+churn_dead_bins(_ChunkBytes, 0) ->
+    ok;
+churn_dead_bins(ChunkBytes, I) ->
+    B1 = binary:copy(<<16#5A>>, ChunkBytes),
+    B2 = <<B1/binary, I:64>>,
+    Expected = ChunkBytes + 8,
+    Expected = byte_size(B2),
+    churn_dead_bins(ChunkBytes, I - 1).
+
+live_binary_copy(ChunkBytes, Count) ->
+    live_binary_copy_loop(ChunkBytes, Count, []).
+
+live_binary_copy_loop(_ChunkBytes, 0, Acc) ->
+    length(Acc);
+live_binary_copy_loop(ChunkBytes, N, Acc) ->
+    B = binary:copy(<<N:8>>, ChunkBytes),
+    live_binary_copy_loop(ChunkBytes, N - 1, [B | Acc]).
+
+live_iolist_to_binary(ChunkBytes, Repeats) ->
+    Unit = binary:copy(<<16#77>>, ChunkBytes),
+    IoList = lists:duplicate(Repeats, Unit),
+    byte_size(iolist_to_binary(IoList)).
+
+live_term_to_binary(ListLen) ->
+    L = lists:seq(1, ListLen),
+    byte_size(term_to_binary(L)).
+
+live_strong_rand_bytes(Bytes) ->
+    byte_size(crypto:strong_rand_bytes(Bytes)).
+
+ets_insert_huge_tuple(Arity) ->
+    T = ets:new(iso_huge_tup, [set, public]),
+    BigTup = erlang:make_tuple(Arity, 42),
+    ets:insert(T, {1, BigTup}).
+
+ets_insert_huge_bin(ByteLen) ->
+    T = ets:new(iso_huge_bin, [set, public]),
+    BigBin = binary:copy(<<16#33>>, ByteLen),
+    ets:insert(T, {1, BigBin}).
+
+ets_insert_new_batch_bins(ByteLen, Count) ->
+    T = ets:new(iso_batch_bins, [set, public]),
+    BigBin = binary:copy(<<16#44>>, ByteLen),
+    Rows = [{I, BigBin} || I <- lists:seq(1, Count)],
+    ets:insert_new(T, Rows).
+
+ets_update_element_huge_bin(ByteLen) ->
+    T = ets:new(iso_upd_bin, [set, public]),
+    true = ets:insert(T, {1, small}),
+    BigBin = binary:copy(<<16#55>>, ByteLen),
+    ets:update_element(T, 1, {2, BigBin}).
+
+try_socket_sendmsg_ctrl_ipv4(A, B, C, D, Port) ->
+    case socket:open(inet, dgram, udp) of
+        {ok, Sock} ->
+            Msg = #{
+                iov => [<<"probe">>],
+                addr => #{family => inet, addr => {A, B, C, D}, port => Port},
+                ctrl => []
+            },
+            Res = socket:sendmsg(Sock, Msg),
+            _ = socket:close(Sock),
+            Res;
+        Err ->
+            Err
+    end.
+
+try_socket_sendmmsg_ipv4(A, B, C, D, Port) ->
+    case socket:open(inet, dgram, udp) of
+        {ok, Sock} ->
+            Msgs = [
+                #{
+                    iov => [<<"probe1">>],
+                    addr => #{family => inet, addr => {A, B, C, D}, port => Port}
+                }
+            ],
+            Res = socket:sendmmsg(Sock, Msgs, [], nowait),
+            _ = socket:close(Sock),
+            Res;
+        Err ->
+            Err
+    end.
+
+try_gen_tcp_fdopen(Fd) ->
+    gen_tcp:fdopen(Fd, [binary, {active, false}]).
+
+try_gen_tcp_netns_listen(NetNsPath) ->
+    gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {netns, binary_to_list(NetNsPath)}, {active, false}]).
+
+try_socket_bind_unspecified_zero() ->
+    case socket:open(inet, stream, tcp) of
+        {ok, Sock} ->
+            Res = socket:bind(Sock, #{family => inet, addr => {0, 0, 0, 0}, port => 0}),
+            _ = socket:close(Sock),
+            Res;
+        Err ->
+            Err
+    end.
+
+try_socket_unbound_listen() ->
+    case socket:open(inet, stream, tcp) of
+        {ok, Sock} ->
+            Res = socket:listen(Sock),
+            _ = socket:close(Sock),
+            Res;
+        Err ->
+            Err
+    end.
+
+try_prim_inet_unbound_listen() ->
+    case prim_inet:open(tcp, inet, stream) of
+        {ok, S} ->
+            Res = prim_inet:listen(S, 5),
+            _ = prim_inet:close(S),
+            Res;
+        Err ->
+            Err
+    end.
+
+try_loopback_bind_and_listen() ->
+    {ok, Sock} = socket:open(inet, stream, tcp),
+    ok = socket:bind(Sock, #{family => inet, addr => {127, 0, 0, 1}, port => 0}),
+    ok = socket:listen(Sock),
+    _ = socket:close(Sock),
+    {ok, LSock} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {active, false}]),
+    _ = gen_tcp:close(LSock),
+    ok.
 "#;
 
 const SIGNED_PLUGIN_ERL: &str = r#"
@@ -279,6 +448,7 @@ fn shared_boot_snapshot() -> &'static PrevalidatedBootImage {
             "inet_parse",
             "inet_udp",
             "inet_tcp",
+            "prim_inet",
             "gen_tcp",
             "socket",
             "socket_registry",
@@ -1452,6 +1622,468 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
             assert_eq!(sensitive_proc.stack_dump, "<<\"<redacted>\">>");
             assert_eq!(sensitive_proc.dictionary_dump, "<<\"<redacted>\">>");
             assert_eq!(sensitive_proc.messages_dump, "<<\"<redacted>\">>");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+struct IsoTestJitBackend {
+    engine: dreamvm_core_jit::SharedJitEngine,
+}
+
+impl IsoTestJitBackend {
+    fn new() -> Self {
+        Self {
+            engine: dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine::new"),
+        }
+    }
+}
+
+impl CoreJitBackend for IsoTestJitBackend {
+    fn run_cluster_until_quiescent(
+        &mut self,
+        cluster: &mut dreamvm_core_exec::SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<usize, String> {
+        self.engine
+            .run_sim_cluster_tiered_until_quiescent(cluster, reduction_budget, max_turns)
+            .map_err(|e| e.to_string())
+    }
+
+    fn park_cluster_until_halt_or_stop(
+        &mut self,
+        cluster: &mut dreamvm_core_exec::SimCluster,
+        reduction_budget: u32,
+        stop_flag: &core::sync::atomic::AtomicBool,
+    ) -> Result<Option<i32>, String> {
+        Ok(self
+            .engine
+            .park_sim_cluster_until_halt_or_stop(cluster, reduction_budget, stop_flag))
+    }
+
+    fn multi_pool_beam_factory(
+        &self,
+        reduction_budget: u32,
+    ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
+        Some(self.engine.custom_beam_factory(reduction_budget))
+    }
+}
+
+#[test]
+fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let snap = shared_boot_snapshot();
+
+            // 1. `[P0-1a]` Infinite `[N | Acc]` list/tuple bomb & `lists:seq(1, 5_000_000)` under
+            //    BOTH `RaiseSystemLimit` and `TerminateIsolate` (and with JIT enabled)!
+            for enable_jit in [false, true] {
+                let quota_raise = IsolateMemoryQuota {
+                    max_total_bytes: 2 * 1024 * 1024,
+                    on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+                    ..IsolateMemoryQuota::default()
+                };
+                let mut iso = CoreVm::isolate_from_snapshot(
+                    snap,
+                    IsolateConfig::new(IsolateId(701)).with_memory_quota(quota_raise),
+                )
+                .unwrap();
+                if enable_jit {
+                    iso.set_jit_backend(Some(Box::new(IsoTestJitBackend::new())));
+                }
+
+                // Caught `[N | Acc]` infinite bomb recovers cleanly and frees unwound heap!
+                let caught = iso
+                    .call_with_fuel("iso_probe", "catch_bomb_list", &[], 2_000_000)
+                    .unwrap();
+                assert_eq!(
+                    caught,
+                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                        erly_symbols::Atom::from_utf8(b"caught_system_limit").unwrap()
+                    ))),
+                    "caught [N | Acc] bomb (jit={enable_jit}) must raise catchable error:system_limit"
+                );
+
+                // Caught `lists:seq(1, 50_000)` (inline `OverflowScratch` path) & `lists:seq(1, 5_000_000)` (`lists.beam` loop)!
+                for seq_len in [50_000_i64, 5_000_000_i64] {
+                    let caught_seq = iso
+                        .call_with_fuel(
+                            "iso_probe",
+                            "catch_seq_overflow",
+                            &[etf_int(seq_len)],
+                            5_000_000,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        caught_seq,
+                        IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                            erly_symbols::Atom::from_utf8(b"caught_seq_limit").unwrap()
+                        ))),
+                        "lists:seq(1, {seq_len}) (jit={enable_jit}) must raise catchable error:system_limit"
+                    );
+                }
+
+                // Isolate remains healthy after catching both bombs!
+                let healthy_sum = iso
+                    .call_with_fuel("iso_probe", "sum_seq", &[etf_int(100)], 50_000)
+                    .unwrap();
+                assert_eq!(
+                    healthy_sum,
+                    IsolateOutcome::Completed(CoreExecOutcome::Value(etf_int(5_050)))
+                );
+
+                // Under `TerminateIsolate`: both infinite `[N | Acc]` bomb and `lists:seq(1, 5_000_000)` halt isolate!
+                let quota_term = IsolateMemoryQuota {
+                    max_total_bytes: 2 * 1024 * 1024,
+                    on_exhaustion: ExhaustionPolicy::TerminateIsolate,
+                    ..IsolateMemoryQuota::default()
+                };
+                let mut iso_term_bomb = CoreVm::isolate_from_snapshot(
+                    snap,
+                    IsolateConfig::new(IsolateId(702)).with_memory_quota(quota_term),
+                )
+                .unwrap();
+                if enable_jit {
+                    iso_term_bomb.set_jit_backend(Some(Box::new(IsoTestJitBackend::new())));
+                }
+                let term_bomb_out = iso_term_bomb
+                    .call_with_fuel(
+                        "iso_probe",
+                        "bomb_list_forever",
+                        &[etf_int(1), Term::Nil],
+                        2_000_000,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    term_bomb_out,
+                    IsolateOutcome::Terminated(IsolateExitReason::MemoryQuotaExceeded(Some(
+                        IsolateQuotaKind::TotalBytes
+                    ))),
+                    "bomb_list_forever (jit={enable_jit}) under TerminateIsolate must halt with TotalBytes"
+                );
+
+                let mut iso_term_seq = CoreVm::isolate_from_snapshot(
+                    snap,
+                    IsolateConfig::new(IsolateId(703)).with_memory_quota(quota_term),
+                )
+                .unwrap();
+                if enable_jit {
+                    iso_term_seq.set_jit_backend(Some(Box::new(IsoTestJitBackend::new())));
+                }
+                let term_seq_out = iso_term_seq
+                    .call_with_fuel(
+                        "iso_probe",
+                        "seq_overflow",
+                        &[etf_int(5_000_000)],
+                        5_000_000,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    term_seq_out,
+                    IsolateOutcome::Terminated(IsolateExitReason::MemoryQuotaExceeded(Some(
+                        IsolateQuotaKind::TotalBytes
+                    ))),
+                    "lists:seq(1, 5_000_000) (jit={enable_jit}) under TerminateIsolate must halt with TotalBytes"
+                );
+            }
+
+            // 2. `[P0-1b]` Dead `RefcBin` churn (`> 1.6 MiB` total allocated across 25 turns under
+            //    `max_binary_bytes = 160 KiB`) stays below quota via pre-refusal shrinking full GC,
+            //    while live `binary:copy`, `iolist_to_binary`, `term_to_binary`, and
+            //    `crypto:strong_rand_bytes` are stopped cold at `max_binary_bytes`!
+            {
+                let audit = CborVecAuditSink::new();
+                let quota = IsolateMemoryQuota {
+                    max_total_bytes: 16 * 1024 * 1024,
+                    max_binary_bytes: 160 * 1024,
+                    on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+                    ..IsolateMemoryQuota::default()
+                };
+                let mut iso = CoreVm::isolate_from_snapshot(
+                    snap,
+                    IsolateConfig::new(IsolateId(704))
+                        .with_memory_quota(quota)
+                        .with_io_realm(VirtualIoRealm::strict_pure())
+                        .with_audit_sink(audit.clone()),
+                )
+                .unwrap();
+
+                let churn_ok = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "churn_dead_bins",
+                        &[etf_int(32_768), etf_int(25)],
+                        500_000,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    churn_ok,
+                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                        erly_symbols::Atom::known("ok")
+                    ))),
+                    "dead RefcBin churn must succeed via pre-refusal shrinking full GC, got {churn_ok:?}"
+                );
+                assert!(
+                    audit
+                        .decode_records()
+                        .unwrap()
+                        .iter()
+                        .all(|r| !matches!(r.event, AuditEvent::MemoryHardRefusal { .. })),
+                    "provisional pre-GC check must NOT emit false MemoryHardRefusal when dead binaries are reclaimed"
+                );
+
+                // Live `binary:copy` accumulation (`10 * 32 KiB > 160 KiB`) -> `system_limit`!
+                let bcopy_out = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "live_binary_copy",
+                        &[etf_int(32_768), etf_int(10)],
+                        500_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&bcopy_out),
+                    "live binary:copy past max_binary_bytes must raise system_limit, got {bcopy_out:?}"
+                );
+
+                // Live `iolist_to_binary` (`20 * 16 KiB = 320 KiB > 160 KiB`) -> `system_limit`!
+                let iolist_out = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "live_iolist_to_binary",
+                        &[etf_int(16_384), etf_int(20)],
+                        500_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&iolist_out),
+                    "iolist_to_binary past max_binary_bytes must raise system_limit, got {iolist_out:?}"
+                );
+
+                // Live `term_to_binary` (`50_000` ints -> `~250 KiB > 160 KiB`) -> `system_limit`!
+                let t2b_out = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "live_term_to_binary",
+                        &[etf_int(50_000)],
+                        1_000_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&t2b_out),
+                    "term_to_binary past max_binary_bytes must raise system_limit, got {t2b_out:?}"
+                );
+
+                // Live `crypto:strong_rand_bytes(256 KiB > 160 KiB)` -> `system_limit`!
+                let rand_out = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "live_strong_rand_bytes",
+                        &[etf_int(256 * 1024)],
+                        200_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&rand_out),
+                    "crypto:strong_rand_bytes past max_binary_bytes must raise system_limit, got {rand_out:?}"
+                );
+            }
+
+            // 3. `[P0-1c]` Exact ETS row word + off-heap binary accounting across single `insert`,
+            //    batch `insert_new`, and `update_element`!
+            {
+                let base_tabs = snap.ets_table_count() as u32;
+                let quota = IsolateMemoryQuota {
+                    max_total_bytes: 16 * 1024 * 1024,
+                    max_binary_bytes: 8 * 1024 * 1024,
+                    max_ets_tables: base_tabs + 16,
+                    max_ets_bytes: 64 * 1024,
+                    on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+                    ..IsolateMemoryQuota::default()
+                };
+                let mut iso = CoreVm::isolate_from_snapshot(
+                    snap,
+                    IsolateConfig::new(IsolateId(705)).with_memory_quota(quota),
+                )
+                .unwrap();
+
+                let tup_ets = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "ets_insert_huge_tuple",
+                        &[etf_int(12_000)],
+                        500_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&tup_ets),
+                    "single huge tuple ets:insert (> 64 KiB) must be refused at max_ets_bytes, got {tup_ets:?}"
+                );
+
+                let bin_ets = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "ets_insert_huge_bin",
+                        &[etf_int(80_000)],
+                        500_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&bin_ets),
+                    "single off-heap binary ets:insert (> 64 KiB) must be refused at max_ets_bytes, got {bin_ets:?}"
+                );
+
+                let batch_ets = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "ets_insert_new_batch_bins",
+                        &[etf_int(24_000), etf_int(4)],
+                        500_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&batch_ets),
+                    "batch ets:insert_new with shared off-heap binaries must enforce exact row bytes, got {batch_ets:?}"
+                );
+
+                let upd_ets = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "ets_update_element_huge_bin",
+                        &[etf_int(80_000)],
+                        500_000,
+                    )
+                    .unwrap();
+                assert!(
+                    is_system_limit(&upd_ets),
+                    "ets:update_element with huge off-heap binary must enforce max_ets_bytes, got {upd_ets:?}"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn egress_allowlist_blocks_sendmsg_ctrl_sendmmsg_fdopen_netns_unspecified_bind_and_unbound_listen()
+{
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let snap = shared_boot_snapshot();
+            let audit = CborVecAuditSink::new();
+            let mut realm = VirtualIoRealm::strict_pure();
+            realm.net = SocketProvider::EgressAllowlist {
+                cidrs: vec![IpCidr::parse("93.184.216.34/32").unwrap()],
+                allow_ports: vec![443],
+                allow_loopback_bind: true,
+                max_connects: 16,
+            };
+            let mut iso = CoreVm::isolate_from_snapshot(
+                snap,
+                IsolateConfig::new(IsolateId(801))
+                    .with_io_realm(realm)
+                    .with_audit_sink(audit.clone()),
+            )
+            .unwrap();
+
+            let err_eacces = IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("error")),
+                Term::Atom(erly_symbols::Atom::known("eacces")),
+            ])));
+
+            // 1. `socket:sendmsg` with `ctrl => []` (`send_message_with_control_now`) to disallowed IP -> `{error, eacces}`!
+            let sendmsg_res = iso
+                .call_with_fuel(
+                    "iso_probe",
+                    "try_socket_sendmsg_ctrl_ipv4",
+                    &[
+                        Term::SmallInteger(10),
+                        Term::SmallInteger(0),
+                        Term::SmallInteger(0),
+                        Term::SmallInteger(1),
+                        etf_int(443),
+                    ],
+                    100_000,
+                )
+                .unwrap();
+            assert_eq!(sendmsg_res, err_eacces);
+
+            // 2. `prim_socket:nif_sendmmsg` to disallowed IP -> `{error, eacces}`!
+            let sendmmsg_res = iso
+                .call_with_fuel(
+                    "iso_probe",
+                    "try_socket_sendmmsg_ipv4",
+                    &[
+                        Term::SmallInteger(10),
+                        Term::SmallInteger(0),
+                        Term::SmallInteger(0),
+                        Term::SmallInteger(1),
+                        etf_int(443),
+                    ],
+                    100_000,
+                )
+                .unwrap();
+            assert_eq!(sendmmsg_res, err_eacces);
+
+            // 3. `gen_tcp:fdopen` inside isolate -> `{error, eacces}`!
+            let fdopen_res = iso
+                .call_with_fuel(
+                    "iso_probe",
+                    "try_gen_tcp_fdopen",
+                    &[Term::SmallInteger(0)],
+                    100_000,
+                )
+                .unwrap();
+            assert_eq!(fdopen_res, err_eacces);
+
+            // 4. `{netns, Path}` inside isolate -> `{error, eacces}`!
+            let netns_res = iso
+                .call_with_fuel(
+                    "iso_probe",
+                    "try_gen_tcp_netns_listen",
+                    &[Term::Binary(b"/proc/self/ns/net".to_vec())],
+                    100_000,
+                )
+                .unwrap();
+            assert_eq!(netns_res, err_eacces);
+
+            // 5. `0.0.0.0:0` unspecified bind under `allow_loopback_bind: true` -> `{error, eacces}`!
+            let unspec_bind = iso
+                .call_with_fuel(
+                    "iso_probe",
+                    "try_socket_bind_unspecified_zero",
+                    &[],
+                    100_000,
+                )
+                .unwrap();
+            assert_eq!(unspec_bind, err_eacces);
+
+            // 6. Unbound `socket:listen` & unbound classic `prim_inet:listen` -> `{error, eacces}`!
+            let unbound_sock_listen = iso
+                .call_with_fuel("iso_probe", "try_socket_unbound_listen", &[], 100_000)
+                .unwrap();
+            assert_eq!(unbound_sock_listen, err_eacces);
+
+            let unbound_inet_listen = iso
+                .call_with_fuel("iso_probe", "try_prim_inet_unbound_listen", &[], 100_000)
+                .unwrap();
+            assert_eq!(unbound_inet_listen, err_eacces);
+
+            // 7. Explicit `127.0.0.1:0` loopback bind + listen STILL succeeds under `allow_loopback_bind: true`!
+            let loopback_ok = iso
+                .call_with_fuel("iso_probe", "try_loopback_bind_and_listen", &[], 100_000)
+                .unwrap();
+            assert_eq!(
+                loopback_ok,
+                IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                    erly_symbols::Atom::known("ok")
+                )))
+            );
         })
         .unwrap()
         .join()

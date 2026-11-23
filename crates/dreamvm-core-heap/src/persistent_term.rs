@@ -449,12 +449,7 @@ fn copy_literal_to_heap(
     let root = copy_terms_into(heap, &[literal], &mut words, SPACE_DETACHED, &mut |_| {})?[0];
     let mut row_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
     row_cold.extend(cold_refs.iter().cloned());
-    let row = DetachedRow {
-        words,
-        shared_bins: Vec::new_in(OriginAlloc::new()),
-        cold_refs: row_cold,
-        root,
-    };
+    let row = DetachedRow::from_parts(words, Vec::new_in(OriginAlloc::new()), row_cold, root);
     Ok(row.copy_to_heap(heap, root))
 }
 

@@ -17,12 +17,12 @@ Format (`etf_wire`) wire encoding and decoding.
 
 ## Scope
 
-- **Category-attributed allocation and isolate quotas (`origin_alloc`, `isolate_quota`, `clock_realm`).**
+- **Category-attributed allocation and isolate quotas (`origin_alloc`, `quota`, `clock`).**
   `OriginAlloc<C>` is a zero-sized `std::alloc::Allocator` tagging `Vec` and
   `Box` backing buffers to `Processes`, `Ets`, `Code`, or `Binary`
   (`OriginStats`), recording live bytes, peak bytes, and alloc/dealloc counts
   without global allocator hooks. When a thread enters an
-  `IsolateQuotaAccount` scope (`enter_isolate_quota`), `OriginAlloc<C>` also
+  `IsolateQuotaAccount` scope (`with_isolate_quota`), `OriginAlloc<C>` also
   enforces per-isolate `IsolateMemoryQuota` ceilings across heap words,
   off-heap binaries, ETS tables/bytes, live processes, and mailbox depth
   (`ExhaustionPolicy::RaiseSystemLimit` or `TerminateIsolate`) without aborting

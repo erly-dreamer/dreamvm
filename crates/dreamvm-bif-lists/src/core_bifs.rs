@@ -106,6 +106,17 @@ fn build_seq_inline<'call>(
         )));
     }
 
+    if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let need_bytes = need.saturating_mul(core::mem::size_of::<RawWord>());
+        let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            acct.check_total_bytes(need_bytes)
+        })
+        .unwrap_or(true);
+        if !ok {
+            return BifRet::err(BifErr::SystemLimit);
+        }
+    }
+
     let ov = env.ctx.heap.overflow_mut();
     let start = ov.words.len();
     ov.words.reserve(need);

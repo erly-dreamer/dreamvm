@@ -40,6 +40,7 @@ const SNAP_PROBE_ERL: &str = r#"
     trigger_minor_and_full_gc/0,
     mint_ref_pair/0,
     sample_entropy/0,
+    sample_resident_rand/0,
     fast_entry/1
 ]).
 
@@ -76,6 +77,7 @@ setup() ->
         ets:insert(snap_ord_tab, {10, <<"ten">>}),
         ets:insert(snap_ord_tab, {20, BigBin}),
         put(srv_tag, {resident_dict, BigBin}),
+        _WarmRand = rand:uniform(1000000000),
         Parent ! {srv_ready, self()},
         server_loop(#{calls => 0, bin => BigBin, cnt => Cnt, re => ReMp, pat => Pattern})
     end),
@@ -106,6 +108,15 @@ server_loop(State) ->
         {From, force_full_gc} ->
             true = erlang:garbage_collect(),
             From ! {full_gc_done, self()},
+            server_loop(State);
+        {From, sample_rand} ->
+            R = {
+                rand:uniform(1000000000),
+                rand:uniform(1000000000),
+                rand:uniform(1000000000),
+                rand:uniform(1000000000)
+            },
+            From ! {rand_sample, R},
             server_loop(State)
     end.
 
@@ -204,6 +215,14 @@ mint_ref_pair() ->
 
 sample_entropy() ->
     {crypto:strong_rand_bytes(32), rand:uniform(1000000000)}.
+
+sample_resident_rand() ->
+    snap_server ! {self(), sample_rand},
+    receive
+        {rand_sample, Tuple} -> Tuple
+    after 2000 ->
+        error(timeout)
+    end.
 
 fast_entry(X) ->
     Cfg = persistent_term:get({snap_probe, config}),
@@ -654,6 +673,20 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 ent1, ent2,
                 "cloned VMs restored from the same snapshot must reseed independent CSPRNG entropy"
             );
+
+            // 7. `[P1-3]` Verify resident `snap_server` (which called `rand:uniform/1` pre-snapshot!)
+            //    had its cached `'rand_seed'` stripped at snapshot capture so two restored VMs
+            //    reseed independent PRNG state inside the resident process!
+            let res_rand1 = vm1
+                .run_scheduled_etf("snap_resident_probe", "sample_resident_rand", &[])
+                .expect("resident rand 1");
+            let res_rand2 = vm2
+                .run_scheduled_etf("snap_resident_probe", "sample_resident_rand", &[])
+                .expect("resident rand 2");
+            assert_ne!(
+                res_rand1, res_rand2,
+                "resident process that called rand:uniform/1 pre-snapshot must NOT replay identical rand sequence across clones"
+            );
         })
         .unwrap()
         .join()
@@ -849,6 +882,86 @@ park_loop(State) ->
                 ),
                 "expected InvalidOldSpaceSlice, got {err:?}"
             );
+
+            // 4. `[P2-4]` Oversized collection counts (`atom_len = u32::MAX`, `max_mod_id = u32::MAX`,
+            //    `export_ics_len = u32::MAX`, `fjs_len = u32::MAX`) with recomputed valid SHA-256
+            //    must fail immediately with `SnapshotDecodeError::CorruptPayload` without OOM!
+            let reseal_sha256 = |mut buf: Vec<u8>| -> Vec<u8> {
+                use sha2::{Digest as _, Sha256};
+                let digest = Sha256::digest(&buf[48..]);
+                buf[16..48].copy_from_slice(&digest);
+                buf
+            };
+
+            // Payload layout at `48..`:
+            // `[min_next_ref_id: 8][kernel_io_ready: 1][unicode_stdio: 1][epoch: 8][max_mod_id: 4][atom_len: 4]`
+            {
+                let mut bad_max_mod = good_bytes.clone();
+                bad_max_mod[48 + 18..48 + 22].copy_from_slice(&u32::MAX.to_le_bytes());
+                let bad_max_mod = reseal_sha256(bad_max_mod);
+                assert!(
+                    matches!(
+                        PrevalidatedBootImage::from_bytes(&bad_max_mod),
+                        Err(SnapshotDecodeError::CorruptPayload(_))
+                    ),
+                    "max_mod_id = u32::MAX must fail immediately with CorruptPayload"
+                );
+            }
+            {
+                let mut bad_atom_len = good_bytes.clone();
+                bad_atom_len[48 + 22..48 + 26].copy_from_slice(&u32::MAX.to_le_bytes());
+                let bad_atom_len = reseal_sha256(bad_atom_len);
+                assert!(
+                    matches!(
+                        PrevalidatedBootImage::from_bytes(&bad_atom_len),
+                        Err(SnapshotDecodeError::CorruptPayload(_))
+                    ),
+                    "atom_len = u32::MAX must fail immediately with CorruptPayload"
+                );
+            }
+            {
+                // Locate the first `SNAP_MOD_MAGIC` (`b"DRMCMOD1"`) inside `good_bytes` and corrupt
+                // `root_lits_len` (`u32::MAX`) AND `fjs_len` (`u32::MAX` near module meta end)!
+                let magic = b"DRMCMOD1";
+                let mod_pos = good_bytes
+                    .windows(magic.len())
+                    .position(|w| w == magic)
+                    .expect("locate DRMSMOD1 module meta header");
+                // `[magic: 8][name_atom: 4][flags: 1][on_load: 1 or 5][lit_block: 1 or 5][root_lits_len: 4]`
+                let mut p = mod_pos + 8 + 4 + 1;
+                p += if good_bytes[p] != 0 { 5 } else { 1 };
+                p += if good_bytes[p] != 0 { 5 } else { 1 };
+                let mut bad_mod_meta = good_bytes.clone();
+                bad_mod_meta[p..p + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                let bad_mod_meta = reseal_sha256(bad_mod_meta);
+                assert!(
+                    matches!(
+                        PrevalidatedBootImage::from_bytes(&bad_mod_meta),
+                        Err(SnapshotDecodeError::CorruptPayload(_))
+                    ),
+                    "oversized module meta root_lits_len must fail with CorruptPayload"
+                );
+
+                // Also corrupt `fjs_len` (located 8 bytes before the end of the first module's `meta_bytes`!
+                // Note `meta_bytes` is preceded by its 4-byte length right before `mod_pos`!).
+                let meta_len = u32::from_le_bytes([
+                    good_bytes[mod_pos - 4],
+                    good_bytes[mod_pos - 3],
+                    good_bytes[mod_pos - 2],
+                    good_bytes[mod_pos - 1],
+                ]) as usize;
+                let fjs_pos = mod_pos + meta_len - 12; // `[fjs_len: 4][ic_count: 4][x_regs_needed: 4]`
+                let mut bad_fjs = good_bytes.clone();
+                bad_fjs[fjs_pos..fjs_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                let bad_fjs = reseal_sha256(bad_fjs);
+                assert!(
+                    matches!(
+                        PrevalidatedBootImage::from_bytes(&bad_fjs),
+                        Err(SnapshotDecodeError::CorruptPayload(_))
+                    ),
+                    "fjs_len > funcs_len must fail with CorruptPayload"
+                );
+            }
         })
         .unwrap()
         .join()

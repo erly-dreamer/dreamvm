@@ -235,6 +235,18 @@ impl Desc {
         let Some(fd) = &self.socket else {
             return error("exbadport");
         };
+        if !dreamvm_bif_inet::is_current_net_unrestricted() {
+            let bound_sa = super::socket_name(fd.as_ref())
+                .ok()
+                .and_then(|name| addr::from_sockaddr(&name))
+                .and_then(|a| match a {
+                    addr::Addr::Ip(sa) => Some(sa),
+                    addr::Addr::Local(_) => None,
+                });
+            if !dreamvm_bif_inet::check_current_net_listen(bound_sa) {
+                return error("eacces");
+            }
+        }
         match rustix::net::listen(fd.as_ref(), i32::from(u16::from_be_bytes([hi, lo]))) {
             Ok(()) => {
                 self.state = STATE_LISTENING;

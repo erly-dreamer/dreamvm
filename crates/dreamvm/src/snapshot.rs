@@ -529,6 +529,13 @@ impl PrevalidatedBootImage {
                     ))
                 }
             };
+            if self.max_mod_id > self.modules.len().saturating_add(1024) {
+                return Err(format!(
+                    "max_mod_id ({}) exceeds module_count + 1024 ({})",
+                    self.max_mod_id,
+                    self.modules.len().saturating_add(1024)
+                ));
+            }
             let mut modules_by_id: Vec<Option<Arc<CodeModule>>> = vec![None; self.max_mod_id];
             for rec in &self.modules {
                 let code_mod = decode_module_meta(
@@ -566,7 +573,7 @@ impl PrevalidatedBootImage {
             })
         });
         res.as_ref()
-            .map_err(|e| SnapshotDecodeError::RehydrateFailed(e.clone()))
+            .map_err(|e| SnapshotDecodeError::CorruptPayload(e.clone()))
     }
 
     /// Constructs a zero-copy `.rodata`-backed [`PrevalidatedBootImage`] from a generated [`StaticBootImageSpec`].
@@ -707,7 +714,7 @@ impl PrevalidatedBootImage {
             actor.old_words = WordsBacking::Shared(Arc::from(words));
         }
 
-        let bin_count = cur.read_u32()? as usize;
+        let bin_count = cur.read_len(4)?;
         let mut bins = Vec::with_capacity(bin_count);
         for _ in 0..bin_count {
             let b = cur.read_bytes()?;
@@ -980,13 +987,19 @@ impl PrevalidatedBootImage {
         let epoch = cur.read_u64()?;
         let max_mod_id = cur.read_u32()? as usize;
 
-        let atom_len = cur.read_u32()? as usize;
+        let atom_len = cur.read_len(4)?;
         let mut atoms = Vec::with_capacity(atom_len);
         for _ in 0..atom_len {
             atoms.push(cur.read_str()?);
         }
 
-        let mod_len = cur.read_u32()? as usize;
+        let mod_len = cur.read_len(8)?;
+        if max_mod_id > mod_len.saturating_add(1024) {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "max_mod_id ({max_mod_id}) exceeds module_count + 1024 ({})",
+                mod_len.saturating_add(1024)
+            )));
+        }
         let mut modules = Vec::with_capacity(mod_len);
         for _ in 0..mod_len {
             let mod_id = cur.read_u32()?;
@@ -998,13 +1011,13 @@ impl PrevalidatedBootImage {
             });
         }
 
-        let ma_len = cur.read_u32()? as usize;
+        let ma_len = cur.read_len(4)?;
         let mut module_atoms_by_id = Vec::with_capacity(ma_len);
         for _ in 0..ma_len {
             module_atoms_by_id.push(cur.read_u32()?);
         }
 
-        let slot_len = cur.read_u32()? as usize;
+        let slot_len = cur.read_len(14)?;
         let mut slots = Vec::with_capacity(slot_len);
         for _ in 0..slot_len {
             slots.push(BootSlotEntry {
@@ -1015,7 +1028,7 @@ impl PrevalidatedBootImage {
             });
         }
 
-        let stub_len = cur.read_u32()? as usize;
+        let stub_len = cur.read_len(9)?;
         let mut active_export_stubs = HashSet::with_capacity(stub_len);
         for _ in 0..stub_len {
             let m = cur.read_u32()?;
@@ -1024,7 +1037,7 @@ impl PrevalidatedBootImage {
             active_export_stubs.insert((m, f, a));
         }
 
-        let fe_len = cur.read_u32()? as usize;
+        let fe_len = cur.read_len(24)?;
         let mut fun_entries = Vec::with_capacity(fe_len);
         for _ in 0..fe_len {
             let m = cur.read_u32()?;
@@ -1033,12 +1046,12 @@ impl PrevalidatedBootImage {
             fun_entries.push(((m, uniq), id));
         }
 
-        let fi_len = cur.read_u32()? as usize;
+        let fi_len = cur.read_len(12)?;
         let mut fun_identities = Vec::with_capacity(fi_len);
         for _ in 0..fi_len {
             let mod_id = cur.read_u32()?;
             let module_atom = cur.read_u32()?;
-            let l_len = cur.read_u32()? as usize;
+            let l_len = cur.read_len(8)?;
             let mut lambdas = Vec::with_capacity(l_len);
             for _ in 0..l_len {
                 lambdas.push((cur.read_i32()?, cur.read_i32()?));
@@ -1052,7 +1065,7 @@ impl PrevalidatedBootImage {
             ));
         }
 
-        let lb_len = cur.read_u32()? as usize;
+        let lb_len = cur.read_len(12)?;
         let mut literal_blocks = Vec::with_capacity(lb_len);
         for _ in 0..lb_len {
             let base = cur.read_u32()? as usize;
@@ -1061,7 +1074,7 @@ impl PrevalidatedBootImage {
             literal_blocks.push((base, len, cids));
         }
 
-        let pt_len = cur.read_u32()? as usize;
+        let pt_len = cur.read_len(36)?;
         let mut persistent_terms = Vec::with_capacity(pt_len);
         for _ in 0..pt_len {
             persistent_terms.push(PersistentSnapshotEntry {
@@ -1074,7 +1087,7 @@ impl PrevalidatedBootImage {
             });
         }
 
-        let ae_len = cur.read_u32()? as usize;
+        let ae_len = cur.read_len(24)?;
         let mut app_env = Vec::with_capacity(ae_len);
         for _ in 0..ae_len {
             let k = cur.read_u64()?;
@@ -1083,13 +1096,13 @@ impl PrevalidatedBootImage {
             app_env.push((k, kr, vr));
         }
 
-        let sa_len = cur.read_u32()? as usize;
+        let sa_len = cur.read_len(4)?;
         let mut started_apps = Vec::with_capacity(sa_len);
         for _ in 0..sa_len {
             started_apps.push(cur.read_u32()?);
         }
 
-        let ap_len = cur.read_u32()? as usize;
+        let ap_len = cur.read_len(8)?;
         let mut autoload_paths = Vec::with_capacity(ap_len);
         for _ in 0..ap_len {
             autoload_paths.push((cur.read_u32()?, cur.read_str()?));
@@ -1103,7 +1116,7 @@ impl PrevalidatedBootImage {
         let export_redirect = if cur.read_bool()? {
             let module = cur.read_u32()?;
             let target_module = cur.read_u32()?;
-            let f_len = cur.read_u32()? as usize;
+            let f_len = cur.read_len(5)?;
             let mut functions = Vec::with_capacity(f_len);
             for _ in 0..f_len {
                 functions.push((cur.read_u32()?, cur.read_u8()?));
@@ -1119,14 +1132,14 @@ impl PrevalidatedBootImage {
         let boot_init = cur.read_opt_u64()?.map(RawWord);
         let literal_area_collector = cur.read_opt_u64()?.map(RawWord);
 
-        let ia_len = cur.read_u32()? as usize;
+        let ia_len = cur.read_len(8)?;
         let mut init_args = Vec::with_capacity(ia_len);
         for _ in 0..ia_len {
             let flag = cur.read_str()?;
-            let g_len = cur.read_u32()? as usize;
+            let g_len = cur.read_len(4)?;
             let mut groups = Vec::with_capacity(g_len);
             for _ in 0..g_len {
-                let s_len = cur.read_u32()? as usize;
+                let s_len = cur.read_len(4)?;
                 let mut g = Vec::with_capacity(s_len);
                 for _ in 0..s_len {
                     g.push(cur.read_str()?);
@@ -1135,13 +1148,13 @@ impl PrevalidatedBootImage {
             }
             init_args.push((flag, groups));
         }
-        let pa_len = cur.read_u32()? as usize;
+        let pa_len = cur.read_len(4)?;
         let mut plain_args = Vec::with_capacity(pa_len);
         for _ in 0..pa_len {
             plain_args.push(cur.read_str()?);
         }
 
-        let cd_len = cur.read_u32()? as usize;
+        let cd_len = cur.read_len(10)?;
         let mut cold_descriptors = Vec::with_capacity(cd_len);
         for _ in 0..cd_len {
             let slot_idx = cur.read_u32()?;
@@ -1160,19 +1173,19 @@ impl PrevalidatedBootImage {
         }
 
         let ets_next_id = cur.read_u64()?;
-        let et_len = cur.read_u32()? as usize;
+        let et_len = cur.read_len(30)?;
         let mut ets_tables = Vec::with_capacity(et_len);
         for _ in 0..et_len {
             ets_tables.push(decode_ets_table_rec(cur)?);
         }
 
-        let rn_len = cur.read_u32()? as usize;
+        let rn_len = cur.read_len(12)?;
         let mut registered_names = Vec::with_capacity(rn_len);
         for _ in 0..rn_len {
             registered_names.push((cur.read_u32()?, RawWord(cur.read_u64()?)));
         }
 
-        let ac_len = cur.read_u32()? as usize;
+        let ac_len = cur.read_len(64)?;
         let mut actors = Vec::with_capacity(ac_len);
         for _ in 0..ac_len {
             actors.push(decode_actor_meta(cur)?);
@@ -1613,12 +1626,7 @@ impl CoreVm {
                         cold_refs.push(c.clone());
                     }
                 }
-                DetachedRow {
-                    words,
-                    shared_bins,
-                    cold_refs,
-                    root: rec.root,
-                }
+                DetachedRow::from_parts(words, shared_bins, cold_refs, rec.root)
             };
 
             let literal_blocks = image
@@ -1899,7 +1907,7 @@ fn read_detached_row_rec(
     cur: &mut SnapReader<'_>,
 ) -> Result<DetachedRowRecord, SnapshotDecodeError> {
     let words = cur.read_words()?;
-    let b_len = cur.read_u32()? as usize;
+    let b_len = cur.read_len(4)?;
     let mut bin_indices = Vec::with_capacity(b_len);
     for _ in 0..b_len {
         bin_indices.push(cur.read_u32()?);
@@ -1982,7 +1990,7 @@ fn decode_cold_descriptor(
         1 => {
             let size = cur.read_u32()? as usize;
             let stripes = cur.read_u32()? as usize;
-            let n = cur.read_u32()? as usize;
+            let n = cur.read_len(8)?;
             let mut values = Vec::with_capacity(n);
             for _ in 0..n {
                 values.push(cur.read_u64()? as i64);
@@ -1995,7 +2003,7 @@ fn decode_cold_descriptor(
         }
         2 => {
             let signed = cur.read_bool()?;
-            let n = cur.read_u32()? as usize;
+            let n = cur.read_len(8)?;
             let mut words = Vec::with_capacity(n);
             for _ in 0..n {
                 words.push(cur.read_u64()?);
@@ -2013,7 +2021,7 @@ fn decode_cold_descriptor(
         }),
         6 => {
             let is_bm = cur.read_bool()?;
-            let n = cur.read_u32()? as usize;
+            let n = cur.read_len(4)?;
             let mut patterns = Vec::with_capacity(n);
             for _ in 0..n {
                 patterns.push(cur.read_bytes()?);
@@ -2021,7 +2029,7 @@ fn decode_cold_descriptor(
             Ok(BootColdDescriptor::CompiledPattern { is_bm, patterns })
         }
         7 => {
-            let n = cur.read_u32()? as usize;
+            let n = cur.read_len(8)?;
             let mut values = Vec::with_capacity(n);
             for _ in 0..n {
                 values.push(cur.read_u64()? as i64);
@@ -2030,7 +2038,7 @@ fn decode_cold_descriptor(
         }
         8 => {
             let signed = cur.read_bool()?;
-            let n = cur.read_u32()? as usize;
+            let n = cur.read_len(8)?;
             let mut words = Vec::with_capacity(n);
             for _ in 0..n {
                 words.push(cur.read_u64()?);
@@ -2146,7 +2154,7 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
     } else {
         None
     };
-    let r_len = cur.read_u32()? as usize;
+    let r_len = cur.read_len(16)?;
     let mut rows = Vec::with_capacity(r_len);
     for _ in 0..r_len {
         rows.push(read_detached_row_rec(cur)?);
@@ -2335,14 +2343,14 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
     let prio_save_cursor = cur.read_u16()?;
     let x_ext = cur.read_words()?;
 
-    let bs_len = cur.read_u32()? as usize;
+    let bs_len = cur.read_len(1)?;
     let mut bin_slots = Vec::with_capacity(bs_len);
     for _ in 0..bs_len {
         bin_slots.push(cur.read_opt_u32()?);
     }
     let cold_handles = cur.read_cold_ids()?;
     let group_leader = RawWord(cur.read_u64()?);
-    let pd_len = cur.read_u32()? as usize;
+    let pd_len = cur.read_len(16)?;
     let mut process_dict = Vec::with_capacity(pd_len);
     for _ in 0..pd_len {
         process_dict.push((RawWord(cur.read_u64()?), RawWord(cur.read_u64()?)));
@@ -2356,7 +2364,7 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
     }
     let mailbox_unread_count = cur.read_u32()?;
 
-    let mon_len = cur.read_u32()? as usize;
+    let mon_len = cur.read_len(20)?;
     let mut monitors = Vec::with_capacity(mon_len);
     for _ in 0..mon_len {
         monitors.push(MonitorEntry {
@@ -2368,7 +2376,7 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
     let links = cur.read_words()?;
     let active_mod_id = cur.read_u32()?;
 
-    let cf_len = cur.read_u32()? as usize;
+    let cf_len = cur.read_len(14)?;
     let mut call_frames = Vec::with_capacity(cf_len);
     for _ in 0..cf_len {
         call_frames.push(CallFrame {
@@ -2379,7 +2387,7 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
             saved_count: cur.read_u8()?,
         });
     }
-    let kf_len = cur.read_u32()? as usize;
+    let kf_len = cur.read_len(17)?;
     let mut catch_frames = Vec::with_capacity(kf_len);
     for _ in 0..kf_len {
         catch_frames.push(CatchFrame {
@@ -2404,7 +2412,7 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
             _ => dreamvm_core_actor::ProcessPriority::Low,
         };
         let system_process = cur.read_bool()?;
-        let om_len = cur.read_u32()? as usize;
+        let om_len = cur.read_len(20)?;
         let mut outbound_monitors = Vec::with_capacity(om_len);
         for _ in 0..om_len {
             outbound_monitors.push(OriginMonitor {
@@ -2413,7 +2421,7 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
                 name: cur.read_u32()?,
             });
         }
-        let al_len = cur.read_u32()? as usize;
+        let al_len = cur.read_len(8)?;
         let mut active_aliases = Vec::with_capacity(al_len);
         for _ in 0..al_len {
             active_aliases.push(cur.read_u64()?);
@@ -2600,8 +2608,28 @@ impl<'a> SnapReader<'a> {
         Ok(out)
     }
 
+    #[inline]
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn read_len(&mut self, min_elem_bytes: usize) -> Result<usize, SnapshotDecodeError> {
+        let n = self.read_u32()? as usize;
+        let needed = n.checked_mul(min_elem_bytes.max(1)).ok_or_else(|| {
+            SnapshotDecodeError::CorruptPayload("collection length overflow".to_owned())
+        })?;
+        if needed > self.remaining() {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "collection length {n} (min {needed} bytes) exceeds remaining {} bytes",
+                self.remaining()
+            )));
+        }
+        Ok(n)
+    }
+
     fn read_cold_ids(&mut self) -> Result<Vec<ColdHandleId>, SnapshotDecodeError> {
-        let len = self.read_u32()? as usize;
+        let len = self.read_len(9)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             let slot_idx = self.read_u32()?;

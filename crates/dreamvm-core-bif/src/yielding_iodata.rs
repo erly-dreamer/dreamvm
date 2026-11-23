@@ -336,25 +336,79 @@ impl CoreYieldingBif for IolistToBinary {
         reductions_budget: u32,
     ) -> CoreYieldStep {
         let units = u64::from(reductions_budget.max(1)) << IOLIST_UNITS_PER_RED_SHIFT;
+        let quota_cap = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.quota()
+                    .max_binary_bytes
+                    .min(acct.quota().max_total_bytes)
+            })
+            .unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let mut quota_overflow_len = None;
         let buffer = &mut self.buffer;
-        let (walked, spent) = self.walk.walk(&ctx.heap, roots, units, |item| match item {
-            Item::Byte(b) => buffer.push(b),
-            Item::Bytes(bs) => buffer.extend_from_slice(bs),
+        let (walked, spent) = self.walk.walk(&ctx.heap, roots, units, |item| {
+            if quota_overflow_len.is_some() {
+                return;
+            }
+            let add_len = match item {
+                Item::Byte(_) => 1,
+                Item::Bytes(bs) => bs.len(),
+            };
+            let next_len = buffer.len().saturating_add(add_len);
+            if next_len > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT && next_len > quota_cap {
+                quota_overflow_len = Some(next_len);
+                return;
+            }
+            match item {
+                Item::Byte(b) => buffer.push(b),
+                Item::Bytes(bs) => buffer.extend_from_slice(bs),
+            }
         });
         let reductions = slice_reductions(spent);
-        match walked {
-            Walked::NotIodata => CoreYieldStep::Failed {
+        if matches!(walked, Walked::NotIodata) {
+            return CoreYieldStep::Failed {
                 err: BifErr::BadArg,
                 culprit: RawWord::nil(),
                 reductions: reductions.max(1),
-            },
-            Walked::Paused => CoreYieldStep::BudgetExhausted {
-                reductions: reductions_budget,
-            },
-            Walked::Done => CoreYieldStep::Complete {
-                result: alloc_binary_raw(&mut ctx.heap, &self.buffer),
-                reductions,
-            },
+            };
+        }
+        if let Some(attempted) = quota_overflow_len {
+            let _ = dreamvm_core_heap::binary::check_offheap_binary_quota(attempted);
+            return CoreYieldStep::Failed {
+                err: BifErr::SystemLimit,
+                culprit: RawWord::nil(),
+                reductions: reductions.max(1),
+            };
+        }
+        match walked {
+            Walked::NotIodata => unreachable!(),
+            Walked::Paused => {
+                if self.buffer.len() > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT
+                    && dreamvm_core_heap::binary::check_offheap_binary_quota(self.buffer.len())
+                        .is_err()
+                {
+                    return CoreYieldStep::Failed {
+                        err: BifErr::SystemLimit,
+                        culprit: RawWord::nil(),
+                        reductions: reductions.max(1),
+                    };
+                }
+                CoreYieldStep::BudgetExhausted {
+                    reductions: reductions_budget,
+                }
+            }
+            Walked::Done => {
+                match dreamvm_core_heap::binary::try_alloc_binary_raw(&mut ctx.heap, &self.buffer) {
+                    Ok(result) => CoreYieldStep::Complete { result, reductions },
+                    Err(_) => CoreYieldStep::Failed {
+                        err: BifErr::SystemLimit,
+                        culprit: RawWord::nil(),
+                        reductions: reductions.max(1),
+                    },
+                }
+            }
         }
     }
 }
@@ -381,26 +435,67 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
             return BifRet::ok(crate::BifVal::from_raw_unchecked_call(head));
         }
     }
+    let quota_cap = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            acct.quota()
+                .max_binary_bytes
+                .min(acct.quota().max_total_bytes)
+        })
+        .unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
+    let mut quota_overflow_len = None;
     let mut roots = ProcWordVec::with_capacity_in(4, OriginAlloc::new());
     roots.push(list);
     let mut buffer = Vec::new();
     let mut walk = IoWalk::new(WALK, true);
     let inline_units = INLINE_IOLIST_UNITS.min((INLINE_IOLIST_BYTES / COPY_BYTES_PER_UNIT) as u64);
-    let (copied, copy_units) = walk.walk(&ctx.heap, &mut roots, inline_units, |item| match item {
-        Item::Byte(b) => buffer.push(b),
-        Item::Bytes(bs) => buffer.extend_from_slice(bs),
+    let (copied, copy_units) = walk.walk(&ctx.heap, &mut roots, inline_units, |item| {
+        if quota_overflow_len.is_some() {
+            return;
+        }
+        let add_len = match item {
+            Item::Byte(_) => 1,
+            Item::Bytes(bs) => bs.len(),
+        };
+        let next_len = buffer.len().saturating_add(add_len);
+        if next_len > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT && next_len > quota_cap {
+            quota_overflow_len = Some(next_len);
+            return;
+        }
+        match item {
+            Item::Byte(b) => buffer.push(b),
+            Item::Bytes(bs) => buffer.extend_from_slice(bs),
+        }
     });
     let extra = slice_reductions(copy_units);
     if extra > 0 {
         crate::registry::charge_reductions(1u32.saturating_add(extra));
     }
+    if matches!(copied, Walked::NotIodata) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if let Some(attempted) = quota_overflow_len {
+        let _ = dreamvm_core_heap::binary::check_offheap_binary_quota(attempted);
+        return BifRet::err(BifErr::SystemLimit);
+    }
     match copied {
-        Walked::NotIodata => BifRet::err(BifErr::BadArg),
-        Walked::Paused => IolistToBinary::resume(walk, buffer, roots),
-        Walked::Done => BifRet::ok(crate::BifVal::from_raw_unchecked_call(alloc_binary_raw(
-            &mut ctx.heap,
-            &buffer,
-        ))),
+        Walked::NotIodata => unreachable!(),
+        Walked::Paused => {
+            if buffer.len() > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT
+                && dreamvm_core_heap::binary::check_offheap_binary_quota(buffer.len()).is_err()
+            {
+                return BifRet::err(BifErr::SystemLimit);
+            }
+            IolistToBinary::resume(walk, buffer, roots)
+        }
+        Walked::Done => {
+            match dreamvm_core_heap::binary::try_alloc_binary_raw(&mut ctx.heap, &buffer) {
+                Ok(raw) => BifRet::ok(crate::BifVal::from_raw_unchecked_call(raw)),
+                Err(_) => BifRet::err(BifErr::SystemLimit),
+            }
+        }
     }
 }
 

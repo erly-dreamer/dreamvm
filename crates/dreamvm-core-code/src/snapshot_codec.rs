@@ -175,8 +175,28 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn len_elems(&mut self, min_elem_bytes: usize) -> Result<usize, String> {
+        let n = self.u32()? as usize;
+        let needed = n
+            .checked_mul(min_elem_bytes.max(1))
+            .ok_or_else(|| "module snapshot table length overflow".to_owned())?;
+        if needed > self.remaining() {
+            return Err(format!(
+                "module snapshot table length {n} (min {needed} bytes) exceeds remaining {} bytes",
+                self.remaining()
+            ));
+        }
+        Ok(n)
+    }
+
+    #[inline]
     fn len(&mut self) -> Result<usize, String> {
-        Ok(self.u32()? as usize)
+        self.len_elems(1)
     }
 
     #[inline]
@@ -826,13 +846,13 @@ pub fn decode_module_meta(
     let on_load_entry_pc = r.opt_u32()?;
     let literal_block = r.opt_u32()?.map(|b| b as usize);
 
-    let root_lits_len = r.len()?;
+    let root_lits_len = r.len_elems(8)?;
     let mut root_lits = Vec::with_capacity(root_lits_len);
     for _ in 0..root_lits_len {
         root_lits.push(RawWord(r.u64()?));
     }
 
-    let jt_len = r.len()?;
+    let jt_len = r.len_elems(9)?;
     let mut jump_tables = Vec::with_capacity_in(
         jt_len,
         dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
@@ -843,7 +863,7 @@ pub fn decode_module_meta(
             0 => {
                 let min_val = r.i64()?;
                 let fail_pc = r.u32()?;
-                let n = r.len()?;
+                let n = r.len_elems(4)?;
                 let mut targets = Vec::with_capacity(n);
                 for _ in 0..n {
                     targets.push(r.u32()?);
@@ -856,12 +876,12 @@ pub fn decode_module_meta(
             }
             1 => {
                 let fail_pc = r.u32()?;
-                let nk = r.len()?;
+                let nk = r.len_elems(8)?;
                 let mut keys = Vec::with_capacity(nk);
                 for _ in 0..nk {
                     keys.push(RawWord(r.u64()?));
                 }
-                let nt = r.len()?;
+                let nt = r.len_elems(4)?;
                 let mut targets = Vec::with_capacity(nt);
                 for _ in 0..nt {
                     targets.push(r.u32()?);
@@ -874,12 +894,12 @@ pub fn decode_module_meta(
             }
             2 => {
                 let fail_pc = r.u32()?;
-                let na = r.len()?;
+                let na = r.len_elems(4)?;
                 let mut arities = Vec::with_capacity(na);
                 for _ in 0..na {
                     arities.push(r.u32()?);
                 }
-                let nt = r.len()?;
+                let nt = r.len_elems(4)?;
                 let mut targets = Vec::with_capacity(nt);
                 for _ in 0..nt {
                     targets.push(r.u32()?);
@@ -892,12 +912,12 @@ pub fn decode_module_meta(
             }
             3 => {
                 let fail_pc = r.u32()?;
-                let nk = r.len()?;
+                let nk = r.len_elems(2)?;
                 let mut keys = Vec::with_capacity(nk);
                 for _ in 0..nk {
                     keys.push(Op16(r.u16()?));
                 }
-                let nt = r.len()?;
+                let nt = r.len_elems(4)?;
                 let mut targets = Vec::with_capacity(nt);
                 for _ in 0..nt {
                     targets.push(r.u32()?);
@@ -913,25 +933,31 @@ pub fn decode_module_meta(
         jump_tables.push(jt);
     }
 
-    let rm_len = r.len()?;
+    let rm_len = r.len_elems(4)?;
     let mut rm_slots = Vec::with_capacity(rm_len);
     for _ in 0..rm_len {
         rm_slots.push(r.u32()?);
     }
 
-    let export_ics_len = r.len()?;
-    let map_key_ics_len = r.len()?;
+    let export_ics_len = r.u32()? as usize;
+    if export_ics_len > insns.len() {
+        return Err(format!(
+            "export_ics_len ({export_ics_len}) exceeds insns_len ({})",
+            insns.len()
+        ));
+    }
+    let map_key_ics_len = r.len_elems(4)?;
     let mut map_key_atoms = Vec::with_capacity(map_key_ics_len);
     for _ in 0..map_key_ics_len {
         map_key_atoms.push(r.u32()?);
     }
-    let bif_ics_len = r.len()?;
+    let bif_ics_len = r.len_elems(8)?;
     let mut bif_ic_names = Vec::with_capacity(bif_ics_len);
     for _ in 0..bif_ics_len {
         bif_ic_names.push(r.u64()?);
     }
 
-    let fn_len = r.len()?;
+    let fn_len = r.len_elems(14)?;
     let mut functions = Vec::with_capacity(fn_len);
     for _ in 0..fn_len {
         functions.push(FunctionDesc {
@@ -943,7 +969,7 @@ pub fn decode_module_meta(
         });
     }
 
-    let exp_len = r.len()?;
+    let exp_len = r.len_elems(9)?;
     let mut exports = HashMap::with_capacity(exp_len);
     for _ in 0..exp_len {
         let fa = r.u32()?;
@@ -1431,7 +1457,7 @@ pub fn decode_module_meta(
         line_files.push(alloc_code_slice(r.bytes()?));
     }
 
-    let ls_len = r.len()?;
+    let ls_len = r.len_elems(10)?;
     let mut line_spans = Vec::with_capacity(ls_len);
     for _ in 0..ls_len {
         line_spans.push(LineSpanEntry {
@@ -1441,7 +1467,14 @@ pub fn decode_module_meta(
         });
     }
 
-    let fjs_len = r.len()?.max(1);
+    let raw_fjs_len = r.u32()? as usize;
+    let max_fjs_len = functions.len().max(1);
+    if raw_fjs_len > max_fjs_len {
+        return Err(format!(
+            "fjs_len ({raw_fjs_len}) exceeds funcs_len ({max_fjs_len})"
+        ));
+    }
+    let fjs_len = raw_fjs_len.max(1);
     let ic_count = r.u32()? as usize;
     let x_regs_needed = r.u32()?;
 

@@ -2351,7 +2351,8 @@ impl<'call> CompatNativeBuild<'_, 'call> {
             return Err(CompatBuildErr::SystemLimit);
         }
         let mut st = self.frame.state.borrow_mut();
-        let raw = alloc_binary_raw(&mut st.heap, data);
+        let raw = dreamvm_core_heap::binary::try_alloc_binary_raw(&mut st.heap, data)
+            .map_err(|_| CompatBuildErr::SystemLimit)?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 

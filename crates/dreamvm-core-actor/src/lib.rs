@@ -2176,6 +2176,8 @@ pub struct ColdSuspendedState {
     /// A collection found the heap past `max_heap_size` with `kill` set and did not
     /// run; the process dies `killed` (`reached_max_heap_size`, erl_gc.c).
     pub max_heap_reached: Option<MaxHeapReached>,
+    /// Post-GC live + requested bytes exceeded the isolate's `IsolateMemoryQuota`.
+    pub isolate_quota_refused: bool,
     /// The process whose `process_info` reply this process is parked on.
     pub process_info_wait: Option<RawWord>,
     /// That reply, once it arrives, for the re-run call to take.
@@ -2283,6 +2285,7 @@ impl ColdSuspendedState {
                 pending_receive_traces: Vec::new_in(OriginAlloc::new()),
                 gc_delayed: false,
                 max_heap_reached: None,
+                isolate_quota_refused: false,
                 process_info_wait: None,
                 process_info_reply: None,
                 trace_change_wait: None,

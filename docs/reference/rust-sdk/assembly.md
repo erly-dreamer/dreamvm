@@ -309,7 +309,7 @@ advancing local reference IDs and reseeding fresh OS randomness on every start;
 runtime bundle normally. Snapshot capture refuses open OS sockets, files, ports,
 and unserializable native resources at build time with a descriptive error.
 Rust-owned `build.rs` pipelines can generate the same `.rodata` module via
-`dreamvm_build::capture_bundle_snapshot_rodata_source`.
+`dreamvm_build::capture_bundle_snapshot_rodata`.
 
 Compiled-in OTP and Elixir archives are validated before the VM starts. The
 same check applies when an embedding application supplies runtime bytes:

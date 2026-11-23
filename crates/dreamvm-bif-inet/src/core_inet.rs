@@ -1164,13 +1164,56 @@ impl CoreSocketRegistry {
                 audit,
                 ..
             } => {
-                let ok = *allow_loopback_bind
-                    && addr.is_some_and(|sa| {
-                        sa.ip().is_loopback() || (sa.ip().is_unspecified() && sa.port() == 0)
-                    });
+                let ok =
+                    *allow_loopback_bind && addr.is_some_and(|sa| is_strict_loopback_ip(sa.ip()));
                 if !ok && let Some(cb) = audit {
                     let desc = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
                     cb("bind", &desc);
+                }
+                ok
+            }
+        }
+    }
+
+    /// Returns `true` when the active network policy is `HostUnrestricted`.
+    #[must_use]
+    pub fn is_net_unrestricted(&self) -> bool {
+        matches!(
+            &*self
+                .net_policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            CoreNetPolicy::HostUnrestricted
+        )
+    }
+
+    /// Checks whether `listen(2)` on a socket currently bound to `bound_addr` is permitted.
+    /// Under `EgressAllowlist`, `allow_loopback_bind` must be true AND the socket must already
+    /// be bound to a strict loopback IP (rejecting unbound `0.0.0.0:<ephemeral>` / `[::]:<ephemeral>`).
+    pub fn check_net_listen(&self, bound_addr: Option<SocketAddr>) -> bool {
+        match &*self
+            .net_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            CoreNetPolicy::HostUnrestricted => true,
+            CoreNetPolicy::DenyAll { audit } => {
+                if let Some(cb) = audit {
+                    let desc = bound_addr.map_or_else(|| "unbound".to_owned(), |a| a.to_string());
+                    cb("listen", &desc);
+                }
+                false
+            }
+            CoreNetPolicy::EgressAllowlist {
+                allow_loopback_bind,
+                audit,
+                ..
+            } => {
+                let ok = *allow_loopback_bind
+                    && bound_addr.is_some_and(|sa| is_strict_loopback_ip(sa.ip()));
+                if !ok && let Some(cb) = audit {
+                    let desc = bound_addr.map_or_else(|| "unbound".to_owned(), |a| a.to_string());
+                    cb("listen", &desc);
                 }
                 ok
             }
@@ -2648,6 +2691,23 @@ fn parse_protocol(atoms: &AtomTable, w: RawWord) -> Option<(Option<Protocol>, i3
     }
 }
 
+/// Returns `true` if `ip` is strictly loopback (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`).
+#[inline]
+fn is_strict_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Returns `true` if the current thread's active socket registry uses `CoreNetPolicy::HostUnrestricted`.
+#[must_use]
+pub fn is_current_net_unrestricted() -> bool {
+    current_core_socket_registry().is_net_unrestricted()
+}
+
 /// Checks `current_core_socket_registry().check_net_open(...)` for classic `inet` port drivers.
 #[must_use]
 pub fn check_current_net_open(domain_is_ip: bool, is_raw_or_fd: bool) -> bool {
@@ -2658,6 +2718,12 @@ pub fn check_current_net_open(domain_is_ip: bool, is_raw_or_fd: bool) -> bool {
 #[must_use]
 pub fn check_current_net_bind(addr: Option<SocketAddr>) -> bool {
     current_core_socket_registry().check_net_bind(addr)
+}
+
+/// Checks `current_core_socket_registry().check_net_listen(...)` for classic `inet` port drivers.
+#[must_use]
+pub fn check_current_net_listen(bound_addr: Option<SocketAddr>) -> bool {
+    current_core_socket_registry().check_net_listen(bound_addr)
 }
 
 /// Checks `current_core_socket_registry().check_net_egress(...)` for classic `inet` port drivers.
@@ -2924,6 +2990,13 @@ pub fn cbif_prim_socket_nif_listen_2<'ctx, 'call, 'vm>(
     let Some(sock) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "closed");
     };
+    let reg = current_core_socket_registry();
+    if !reg.is_net_unrestricted() {
+        let bound_sa = sock.local_addr().ok().and_then(|a| a.as_socket());
+        if !reg.check_net_listen(bound_sa) {
+            return alloc_error_atom(env.ctx, env.atoms, "eacces");
+        }
+    }
     match sock.listen(backlog) {
         Ok(()) => {
             res.set_read_state(ESOCK_STATE_LISTENING);
@@ -3758,6 +3831,16 @@ fn send_message_with_control_now<'call>(
         let Some(sock) = guard.as_ref() else {
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         };
+        let reg = current_core_socket_registry();
+        if !reg.is_net_unrestricted() {
+            let target_sa = match &address {
+                Some(sa) => sa.as_socket(),
+                None => sock.peer_addr().ok().and_then(|a| a.as_socket()),
+            };
+            if !reg.check_net_egress("sendmsg", target_sa) {
+                return alloc_error_atom(env.ctx, env.atoms, "eacces");
+            }
+        }
         crate::raw_sockopt::sendmsg_ordinal(
             sock.as_raw_fd(),
             std::slice::from_ref(&data),
@@ -3887,6 +3970,19 @@ fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
         let Some(sock) = guard.as_ref() else {
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         };
+        let reg = current_core_socket_registry();
+        if !reg.is_net_unrestricted() {
+            let peer_sa = sock.peer_addr().ok().and_then(|a| a.as_socket());
+            for (_, address, _) in &messages {
+                let target_sa = match address {
+                    Some(sa) => sa.as_socket(),
+                    None => peer_sa,
+                };
+                if !reg.check_net_egress("sendmmsg", target_sa) {
+                    return alloc_error_atom(env.ctx, env.atoms, "eacces");
+                }
+            }
+        }
         crate::raw_sockopt::sendmmsg_ordinal(sock.as_raw_fd(), &batch, flags | libc::MSG_NOSIGNAL)
     };
     match sent {

@@ -214,6 +214,57 @@ fn row_binary_refs(row: &DetachedRow, out: &mut Vec<(u64, usize, usize)>) {
     }
 }
 
+/// RAII guard charging retained `DetachedRow::shared_bins` byte payloads to the
+/// owning isolate's `IsolateQuotaAccount::ets_bin_retained` counter (`0` cost on host VMs).
+struct EtsBinQuotaGuard(Option<(std::sync::Weak<crate::quota::IsolateQuotaAccount>, usize)>);
+
+impl EtsBinQuotaGuard {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    fn for_bins(shared_bins: &EtsBinVec) -> Self {
+        if shared_bins.is_empty() || !crate::quota::has_active_isolate_quota() {
+            return Self(None);
+        }
+        let bytes = shared_bins
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        if bytes == 0 {
+            return Self(None);
+        }
+        let weak = crate::quota::with_current_isolate_quota(|acct| {
+            acct.record_ets_bin_retain(bytes);
+            Arc::downgrade(acct)
+        });
+        Self(weak.map(|w| (w, bytes)))
+    }
+}
+
+impl Clone for EtsBinQuotaGuard {
+    fn clone(&self) -> Self {
+        if let Some((ref weak, bytes)) = self.0
+            && let Some(acct) = weak.upgrade()
+        {
+            acct.record_ets_bin_retain(bytes);
+            return Self(Some((weak.clone(), bytes)));
+        }
+        Self(None)
+    }
+}
+
+impl Drop for EtsBinQuotaGuard {
+    fn drop(&mut self) {
+        if let Some((weak, bytes)) = self.0.take()
+            && let Some(acct) = weak.upgrade()
+        {
+            acct.record_ets_bin_release(bytes);
+        }
+    }
+}
+
 /// Self-contained compact `SPACE_DETACHED` (`0b11`) row slab accounted under `OriginAlloc<Ets>`.
 pub struct DetachedRow {
     pub words: EtsWordVec,
@@ -221,6 +272,7 @@ pub struct DetachedRow {
     /// One carrier per distinct cold handle in `words`, so a stored resource stays alive.
     pub cold_refs: EtsColdVec,
     pub root: RawWord,
+    ets_bin_guard: EtsBinQuotaGuard,
 }
 
 impl Clone for DetachedRow {
@@ -240,6 +292,7 @@ impl Clone for DetachedRow {
             shared_bins,
             cold_refs,
             root: self.root,
+            ets_bin_guard: self.ets_bin_guard.clone(),
         }
     }
 }
@@ -281,6 +334,26 @@ const fn is_immediate_word(w: RawWord) -> bool {
 }
 
 impl DetachedRow {
+    /// Constructs a `DetachedRow` from pre-built components, recording retained off-heap
+    /// binary bytes on the active isolate's quota account when applicable.
+    #[inline]
+    #[must_use]
+    pub fn from_parts(
+        words: EtsWordVec,
+        shared_bins: EtsBinVec,
+        cold_refs: EtsColdVec,
+        root: RawWord,
+    ) -> Self {
+        let ets_bin_guard = EtsBinQuotaGuard::for_bins(&shared_bins);
+        Self {
+            words,
+            shared_bins,
+            cold_refs,
+            root,
+            ets_bin_guard,
+        }
+    }
+
     /// Builds a compact `DetachedRow` for a tuple whose elements are all immediates
     /// (`0` `HashMap`, `0` worklist `Vec`, `1` exact-size `EtsWordVec`).
     #[inline]
@@ -292,6 +365,7 @@ impl DetachedRow {
             shared_bins: Vec::new_in(OriginAlloc::new()),
             cold_refs: Vec::new_in(OriginAlloc::new()),
             root: RawWord::direct(TAG_TUPLE, target_space, 0),
+            ets_bin_guard: EtsBinQuotaGuard::empty(),
         }
     }
 
@@ -300,6 +374,7 @@ impl DetachedRow {
     /// oversized buffers left behind by a large compound row.
     #[inline]
     fn overwrite_with_flat_immediate_tuple(&mut self, obj: &[RawWord]) {
+        self.ets_bin_guard = EtsBinQuotaGuard::empty();
         self.shared_bins.clear();
         if self.shared_bins.capacity() > 0 {
             self.shared_bins.shrink_to_fit();
@@ -327,6 +402,7 @@ impl DetachedRow {
                     shared_bins: Vec::new_in(OriginAlloc::new()),
                     cold_refs: Vec::new_in(OriginAlloc::new()),
                     root: key_word,
+                    ets_bin_guard: EtsBinQuotaGuard::empty(),
                 },
                 key_word,
             );
@@ -405,6 +481,7 @@ impl DetachedRow {
                 shared_bins: Vec::new_in(OriginAlloc::new()),
                 cold_refs: Vec::new_in(OriginAlloc::new()),
                 root: root_slot,
+                ets_bin_guard: EtsBinQuotaGuard::empty(),
             },
             root_slot,
         )
@@ -562,6 +639,80 @@ pub(crate) enum LiteralCopy {
     Keep,
 }
 
+/// Computes the exact byte footprint (`copied_words * 8 + referenced_offheap_bin_bytes`,
+/// deduplicated across shared subterms and shared `RefcBin`s) that copying `root` into an
+/// ETS [`DetachedRow`] requires.
+#[must_use]
+pub fn estimate_ets_term_bytes(heap: &HeapMut<'_>, root: RawWord) -> usize {
+    if is_immediate_word(root) {
+        return 0;
+    }
+    if let Some(tail) = heap.object_tail(root, TAG_TUPLE)
+        && let Some(&hdr) = tail.first()
+        && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+    {
+        let arity = RawWord::header_payload(hdr.0);
+        if let Some(obj) = tail.get(..1 + arity)
+            && obj[1..].iter().all(|&w| is_immediate_word(w))
+        {
+            return obj.len().saturating_mul(core::mem::size_of::<RawWord>());
+        }
+    }
+    let mut words = 0usize;
+    let mut bin_bytes = 0usize;
+    let mut seen_ptrs: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut seen_bins: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(w) = stack.pop() {
+        if is_immediate_word(w) || !seen_ptrs.insert(w.0) {
+            continue;
+        }
+        let ptr_tag = w.0 & TAG_MASK;
+        let norm_tag = if let Some((orig_tag, _)) = w.as_overflow_ref() {
+            orig_tag
+        } else {
+            ptr_tag
+        };
+        if norm_tag == TAG_CONS {
+            if let Some(s) = copy_read_tail(heap, w, TAG_CONS)
+                && let Some(pair) = s.get(..2)
+            {
+                words = words.saturating_add(2);
+                stack.push(pair[1]);
+                stack.push(pair[0]);
+            }
+            continue;
+        }
+        let Some(tail) = copy_read_tail(heap, w, norm_tag) else {
+            continue;
+        };
+        let Some(&hdr) = tail.first() else {
+            continue;
+        };
+        let Some(layout) = decode_layout_ext(hdr.0) else {
+            continue;
+        };
+        words = words.saturating_add(layout.total_words);
+        if layout.marks_refc_bin {
+            let byte_len = RawWord::header_payload(hdr.0);
+            let bin_id = tail.get(1).map_or(u32::MAX, |bw| bw.0 as u32);
+            if ptr_tag != TAG_OVERFLOW && w.ptr_space() == SPACE_LITERAL {
+                bin_bytes = bin_bytes.saturating_add(byte_len);
+            } else if seen_bins.insert(bin_id) {
+                bin_bytes = bin_bytes.saturating_add(heap.bins.referenced_bytes(bin_id, byte_len));
+            }
+        }
+        for off in (layout.traced_start..layout.traced_end).rev() {
+            if let Some(&child) = tail.get(off) {
+                stack.push(child);
+            }
+        }
+    }
+    words
+        .saturating_mul(core::mem::size_of::<RawWord>())
+        .saturating_add(bin_bytes)
+}
+
 fn build_detached_with(
     src: HeapMutCopySrc<'_, '_>,
     root: RawWord,
@@ -569,12 +720,12 @@ fn build_detached_with(
     literals: LiteralCopy,
 ) -> Result<DetachedRow, HeapErr> {
     if is_immediate_word(root) {
-        return Ok(DetachedRow {
-            words: Vec::new_in(OriginAlloc::new()),
-            shared_bins: Vec::new_in(OriginAlloc::new()),
-            cold_refs: Vec::new_in(OriginAlloc::new()),
+        return Ok(DetachedRow::from_parts(
+            Vec::new_in(OriginAlloc::new()),
+            Vec::new_in(OriginAlloc::new()),
+            Vec::new_in(OriginAlloc::new()),
             root,
-        });
+        ));
     }
     let keep_literal =
         literals == LiteralCopy::Keep && root.is_direct_ptr() && root.ptr_space() == SPACE_LITERAL;
@@ -609,12 +760,12 @@ fn build_detached_with(
     )?;
     words.shrink_to_fit();
     shared_bins.shrink_to_fit();
-    Ok(DetachedRow {
+    Ok(DetachedRow::from_parts(
         words,
         shared_bins,
         cold_refs,
-        root: detached_root,
-    })
+        detached_root,
+    ))
 }
 
 pub(crate) fn copy_heap_to_slab_iter(
@@ -7184,12 +7335,12 @@ fn rebuild_row_with_updates(
     words.extend_from_slice(&elems);
     words.shrink_to_fit();
     shared_bins.shrink_to_fit();
-    Ok(DetachedRow {
+    Ok(DetachedRow::from_parts(
         words,
         shared_bins,
         cold_refs,
-        root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, tuple_idx),
-    })
+        RawWord::direct(TAG_TUPLE, SPACE_DETACHED, tuple_idx),
+    ))
 }
 
 fn copy_detached_subdag(
@@ -7358,12 +7509,12 @@ fn apply_counter_ops_on_row(
         words.extend_from_slice(&new_elems);
         words.shrink_to_fit();
         shared_bins.shrink_to_fit();
-        *row = DetachedRow {
+        *row = DetachedRow::from_parts(
             words,
             shared_bins,
             cold_refs,
-            root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, tuple_idx),
-        };
+            RawWord::direct(TAG_TUPLE, SPACE_DETACHED, tuple_idx),
+        );
         *key_word = row
             .root_tuple_element_1based(keypos_1based)
             .ok_or(HeapErr::BadArg)?;
