@@ -405,6 +405,7 @@ pub fn capture_live_crashdump(
                 stitched_stack: rec.stitched_stack,
                 shadow_frames: shadow_strs,
                 shadow_dropped: rec.shadow_dropped,
+                annotations: Vec::new(),
             });
         }
     }

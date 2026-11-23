@@ -124,6 +124,14 @@ pub fn local_fun_entry(
             env_start: 6,
             env_len: len.checked_sub(4)?,
         }
+    } else if flags & crate::CLOSURE_FLAG_NATIVE_FUN != 0 {
+        LocalFunEntry {
+            module_atom: (packed >> 32) as u32,
+            index: (packed & 0xFF) as i32,
+            old_uniq: None,
+            env_start: 2,
+            env_len: len,
+        }
     } else if flags & crate::CLOSURE_FLAG_HAS_MOD_ID != 0 {
         let (module_atom, index, old_uniq) = funs?.lambda(packed as u32, lambda)?;
         LocalFunEntry {

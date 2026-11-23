@@ -666,19 +666,20 @@ pub mod process {
     pub use crate::register_service;
     pub use dreamvm_fiber::FiberDest;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AtomInternError, AutoShutdown, BoundedEvalError, CallCons, CallError, Child,
-        ChildType, CompileError, CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx,
-        CoreFiberStep, CoreNode, DEFAULT_STACK_BYTES, DispatchTypedCalls, EntryBudget, EvalError,
-        Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall,
-        HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome,
-        NoMessage, Node, NodeDest, NodeDestError, PidScopeError, ProcessEffectError, ProcessHandle,
-        ProcessHome, ProcessMonitor, ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout,
-        ReferenceMintError, RegisteredNameOwner, ResolveError, RestartType, SendError,
-        ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError,
-        SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedGenServer,
-        TypedHibernate, TypedImport, WaitError, calls,
+        AsyncCtx, AtomInternError, AutoShutdown, BoundedEvalError, CallCons, CallError,
+        CallbackCtx, CallbackError, CallbackResult, CallbackScope, Child, ChildType, CompileError,
+        CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode,
+        DEFAULT_STACK_BYTES, DispatchTypedCalls, EntryBudget, EvalError, Fiber, FiberApplyError,
+        FiberCallError, FiberExit, FiberSendError, Fun, FunArgs, FunControl, HandleCall,
+        HibernateAfter, IntoCallbackReturn, IntoNodeDest, IntoServiceInit, IntoStopReason, Modules,
+        MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError, PidScopeError,
+        ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor, ProcessScopeError,
+        ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError, RegisteredNameOwner,
+        ResolveError, RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec,
+        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx, TryRecvError,
+        TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, WaitError, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
     pub use dreamvm_nif_derive::NativeService as Service;
@@ -954,8 +955,8 @@ pub mod prelude {
     pub use crate::introspection::{DynInspect, Inspect};
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
-        Atom, FiberExit, HandleCall, NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec,
-        ServiceContext, ServiceInitContext, ServiceSpec, TypedAction, TypedCallReply,
-        TypedGenServer, atom, calls,
+        Atom, CallbackCtx, CallbackError, CallbackResult, FiberExit, Fun, FunControl, HandleCall,
+        NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec, ServiceContext,
+        ServiceInitContext, ServiceSpec, TypedAction, TypedCallReply, TypedGenServer, atom, calls,
     };
 }

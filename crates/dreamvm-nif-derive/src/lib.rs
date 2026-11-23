@@ -1102,7 +1102,9 @@ fn expand_resource(
 
     let (has_owner_down_const, auto_hook_fn, owner_down_impl) = match on_owner_down {
         Some(hook_path) => (
-            quote!(const HAS_OWNER_DOWN: bool = true;),
+            quote!(
+                const HAS_OWNER_DOWN: bool = true;
+            ),
             quote! {
                 fn invoke_auto_owner_down(
                     &self,

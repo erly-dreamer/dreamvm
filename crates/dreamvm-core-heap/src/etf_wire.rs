@@ -12,13 +12,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
-    FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
-    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag,
-    HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable,
-    NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
+    EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
+    NATIVE_FUN_WIRE_MAGIC, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
@@ -2051,6 +2051,29 @@ fn encode_term_body_with_cache(
                                         out.extend_from_slice(&arity.to_be_bytes());
                                     }
                                 }
+                            } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+                                if payload != 1 {
+                                    return Err(EtfEncodeErr::BadTerm);
+                                }
+                                let m_atom = (packed >> 32) as u32;
+                                let arity = (packed & 0xFF) as u8;
+                                let fv = *tail.get(2).ok_or(EtfEncodeErr::BadTerm)?;
+                                let creator_w = resolve_fun
+                                    .and_then(LocalFunEncoder::creator)
+                                    .unwrap_or_else(|| RawWord::local_pid(0, 1, 0));
+                                out.push(TAG_NEW_FUN_EXT);
+                                let size_offset = out.len();
+                                out.extend_from_slice(&[0u8; 4]);
+                                out.push(arity);
+                                out.extend_from_slice(&NATIVE_FUN_WIRE_MAGIC);
+                                out.extend_from_slice(&0u32.to_be_bytes());
+                                out.extend_from_slice(&1u32.to_be_bytes());
+                                encode_atom_id(m_atom, atoms, dist_cache.as_deref_mut(), out)?;
+                                encode_small_i64(i64::from(arity), out);
+                                encode_small_i64(0, out);
+                                stack.push(EncodeWork::PatchNewFunSize { size_offset });
+                                stack.push(EncodeWork::Term(fv));
+                                stack.push(EncodeWork::Term(creator_w));
                             } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
                                 if payload < 4 {
                                     return Err(EtfEncodeErr::BadTerm);
@@ -3135,6 +3158,12 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         creator_pid: RawWord,
         free_vars: &[RawWord],
     ) -> RawWord {
+        if uniq == &NATIVE_FUN_WIRE_MAGIC && free_vars.len() == 1 {
+            let packed = (u64::from(m_atom) << 32) | u64::from(arity);
+            return self
+                .heap
+                .alloc_closure(CLOSURE_FLAG_NATIVE_FUN, packed, free_vars);
+        }
         if let Some(local) = self
             .local_funs
             .and_then(|funs| funs.local_fun(m_atom, index, arity, uniq, old_uniq, free_vars.len()))
@@ -3365,6 +3394,16 @@ impl DecodeArena for DetachedSlabArena<'_> {
         creator_pid: RawWord,
         free_vars: &[RawWord],
     ) -> RawWord {
+        if uniq == &NATIVE_FUN_WIRE_MAGIC && free_vars.len() == 1 {
+            let packed = (u64::from(m_atom) << 32) | u64::from(arity);
+            let idx = self.slab.words.len();
+            self.slab
+                .words
+                .push(RawWord::closure_header(1, CLOSURE_FLAG_NATIVE_FUN));
+            self.slab.words.push(RawWord(packed));
+            self.slab.words.push(free_vars[0]);
+            return RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx);
+        }
         if let Some((flags, packed)) = self
             .local_funs
             .and_then(|funs| funs.local_fun(m_atom, index, arity, uniq, old_uniq, free_vars.len()))

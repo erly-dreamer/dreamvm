@@ -221,6 +221,12 @@ pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
 /// raising `{badfun, Fun}` once `old` is purged).
 pub const CLOSURE_FLAG_HAS_MOD_ID: u8 = 1 << 1;
 pub const CLOSURE_FLAG_WIRE_FUN: u8 = 1 << 2;
+/// Set in `HDR_CLOSURE` `flags` for first-class Captured Rust Funs (`ColdKind::NativeCallable`).
+pub const CLOSURE_FLAG_NATIVE_FUN: u8 = 1 << 3;
+/// Canonical synthetic module atom name reported by `erlang:fun_info/1,2` for native closures.
+pub const NATIVE_FUN_MODULE_NAME: &str = "dreamvm_native_fun";
+/// 16-byte `NEW_FUN_EXT` wire magic identifying a `CLOSURE_FLAG_NATIVE_FUN` handle wrapper.
+pub const NATIVE_FUN_WIRE_MAGIC: [u8; 16] = *b"DREAMVM_NAT_FUN1";
 pub const BIG_INT_FLAG_NEGATIVE: u8 = 1 << 0;
 pub const NATIVE_REC_FLAG_EXPORTED: u8 = 1 << 0;
 

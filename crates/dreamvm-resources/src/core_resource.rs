@@ -906,9 +906,7 @@ impl<T: NifResource> ErasedCoreOwnerDownHook for AutoNifOwnerHook<T> {
     }
 
     fn is_live_open(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|inner| !inner.is_closed())
+        self.0.upgrade().is_some_and(|inner| !inner.is_closed())
     }
 
     fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>) {
@@ -944,9 +942,7 @@ impl<T: CoreOnOwnerDown> ErasedCoreOwnerDownHook for ExplicitOwnerHook<T> {
     }
 
     fn is_live_open(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|inner| !inner.is_closed())
+        self.0.upgrade().is_some_and(|inner| !inner.is_closed())
     }
 
     fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>) {

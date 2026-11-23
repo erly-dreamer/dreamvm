@@ -8783,6 +8783,14 @@ impl SchedulerShard {
         if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
             return None;
         }
+        if (flags & dreamvm_core_word::CLOSURE_FLAG_NATIVE_FUN) != 0 {
+            let arity = (packed & 0xFF) as u8;
+            if arity == 0 {
+                return None;
+            }
+            let list = alloc_list(&mut heap, &[fun_w, RawWord::nil()]);
+            return Some(DetachedTerm::from_owner(&mut heap, list));
+        }
         let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
             packed as u32
         } else {
@@ -8880,7 +8888,10 @@ impl SchedulerShard {
             .then(|| self.code_server.fun_generation(packed as u32))
             .flatten()
             .map(|(id, _)| id);
-        if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 || (has_mod_id && generation.is_none()) {
+        if (flags & CLOSURE_FLAG_WIRE_FUN) != 0
+            || (flags & dreamvm_core_word::CLOSURE_FLAG_NATIVE_FUN) != 0
+            || (has_mod_id && generation.is_none())
+        {
             let apply = Arc::new(CodeModule::new_ext_call_trampoline(
                 dreamvm_core_word::ATOM_ERLANG,
                 self.atoms.intern("apply"),
@@ -9615,6 +9626,11 @@ impl SchedulerShard {
             };
             let outcome = if active_beam_loaded
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
+                && !actor
+                    .exec
+                    .cold_suspended
+                    .as_deref()
+                    .is_some_and(|c| c.pending_async_fun_resume.is_some())
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
                 && !self.code_server.has_every_process_breakpoints()
@@ -10112,6 +10128,55 @@ impl SchedulerShard {
                 {
                     self.park_on_code_op(slot_idx);
                     self.load_binary_waiters.push((lbin_mod, slot_idx));
+                } else if outcome.payload == dreamvm_core_actor::ASYNC_NATIVE_FUN_TRAP_PAYLOAD {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
+                        && let Some(start) = actor
+                            .exec
+                            .cold_suspended
+                            .as_mut()
+                            .and_then(|c| c.pending_async_fun_start.take())
+                    {
+                        let outcome_slot = Arc::new(Mutex::new(None));
+                        let fh = (start.factory)(
+                            actor.hot.pid,
+                            Arc::clone(&self.dir),
+                            Arc::clone(&outcome_slot),
+                        );
+                        let prev_tag = actor.hot.home_tag;
+                        actor.hot.home_tag = HomeTag::RustAsync;
+                        actor.hot.gates |= gate_bits::SUSPENDED_CONT;
+                        let prev_home =
+                            core::mem::replace(&mut actor.exec.home, ExecutionHome::RustFuture(fh));
+                        let cold = actor.cold_mut();
+                        cold.boundary_stack
+                            .push(dreamvm_core_actor::BoundaryMarker {
+                                mod_atom: start.mod_atom,
+                                fun_atom: start.fun_atom,
+                                arity: start.arity,
+                                kind: dreamvm_core_actor::BoundaryKind::Callback,
+                                home_tag: prev_tag as u8,
+                                _pad: [0; 5],
+                            });
+                        cold.async_fun_beam_stack
+                            .push(dreamvm_core_actor::AsyncFunBeamFrame {
+                                outcome_slot,
+                                is_tail: start.is_tail,
+                                tail_dealloc: start.tail_dealloc,
+                                call_pc: start.call_pc,
+                            });
+                        cold.suspended_continuations.push(
+                            dreamvm_core_actor::SuspendedContinuation {
+                                parked_home_tag: prev_tag,
+                                parked_home: prev_home,
+                                catch_exceptions: true,
+                            },
+                        );
+                        actor.hot.status = ActorStatus::Runnable;
+                        self.run_queue.push_back(slot_idx);
+                    }
+                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                        self.sync_pid_slot_telemetry(actor, slot_idx);
+                    }
                 } else if outcome.payload == crate::beam_ops::DIRTY_NIF_WAIT_TRAP {
                     // `DirtyNifDone` wakes a parked caller; a job that finished during
                     // the parking turn left its completion for this check.

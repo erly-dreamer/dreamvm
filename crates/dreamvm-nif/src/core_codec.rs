@@ -3827,8 +3827,11 @@ impl<T: dreamvm_resources::NifResource> Inspect for CoreResource<T> {
         let k_res = sink.intern_cached_atom(&K_RES)?;
         let v_res = sink.intern_atom_str(T::RESOURCE_NAME)?;
         let k_closed = sink.intern_cached_atom(&K_CLOSED)?;
-        let v_closed =
-            sink.write_immediate(RawWord::atom(if self.is_closed() { ATOM_TRUE } else { ATOM_FALSE }))?;
+        let v_closed = sink.write_immediate(RawWord::atom(if self.is_closed() {
+            ATOM_TRUE
+        } else {
+            ATOM_FALSE
+        }))?;
         sink.write_map_pairs(&[(k_closed, v_closed), (k_res, v_res)])
     }
 }

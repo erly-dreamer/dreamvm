@@ -1257,6 +1257,7 @@ impl CoreNodeInner {
                 drop(lease);
             }
         }
+        self.resources.fence_all_native_callables();
         let _ = self.resources.drain_finalizers();
         // Dropping the claim restores the default action of every signal.
         self.signal_traps
@@ -1502,6 +1503,45 @@ impl CoreAsyncCtx {
 
     pub(crate) const fn node_inner(&self) -> &Arc<CoreNodeInner> {
         &self.inner
+    }
+
+    pub(crate) fn build_callback_future_home<F, Fut>(
+        inner: Arc<CoreNodeInner>,
+        raw_pid: RawWord,
+        dir: Arc<PidSlotDirectory>,
+        outcome_slot: Arc<Mutex<Option<dreamvm_core_actor::AsyncFunOutcome>>>,
+        factory: F,
+    ) -> Box<AsyncFutureHome>
+    where
+        F: FnOnce(CoreAsyncCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = dreamvm_core_actor::AsyncFunOutcome> + Send + 'static,
+    {
+        let origin_slot = dir
+            .slot_for_pid(raw_pid)
+            .map_or(0, |s| s.native_origin_slot());
+        let home = AsyncFutureHome::new(raw_pid, dir, move |handle| {
+            let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+            let cpid = CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
+            let owner = inner.owners.owner_for(cpid);
+            let poll_owner = owner.clone();
+            let tokio = inner.tokio.clone();
+            let ctx = CoreAsyncCtx {
+                handle,
+                inner,
+                owner,
+            };
+            EnterTokio {
+                handle: tokio,
+                origin_slot,
+                owner: Some(poll_owner),
+                future: Box::pin(async move {
+                    let res = factory(ctx).await;
+                    *outcome_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    RawWord::atom(dreamvm_core_word::ATOM_OK)
+                }),
+            }
+        });
+        Box::new(home)
     }
 
     /// Returns this actor's immediate `RawWord` PID.

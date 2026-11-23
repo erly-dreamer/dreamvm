@@ -14,10 +14,10 @@
 //! a term a match specification built.
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
-    HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
-    HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
+    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP,
+    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use crate::bigint::OwnedBigInt;
@@ -441,6 +441,19 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
             text.extend_from_slice(&quoted_atom(&function));
             text.extend_from_slice(format!("/{arity}").as_bytes());
             self.out.extend_from_slice(&text);
+            return Ok(());
+        }
+        if flags & CLOSURE_FLAG_NATIVE_FUN != 0 {
+            let module = self.atom_name((packed >> 32) as u32)?;
+            let arity = (packed & 0xFF) as u32;
+            let handle_w = self.word_at(fun, 2)?;
+            let uniq = if let Some(tail) = self.src.object_tail(handle_w, TAG_BOXED) {
+                (tail.get(1).map_or(0, |w| w.0) as u32) & 0x07FF_FFFF
+            } else {
+                0
+            };
+            let text = format!("#Fun<{module}.{arity}.{uniq}>");
+            self.out.extend_from_slice(text.as_bytes());
             return Ok(());
         }
         let identity = if flags & CLOSURE_FLAG_WIRE_FUN != 0 {

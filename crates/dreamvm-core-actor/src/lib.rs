@@ -140,14 +140,15 @@ pub mod system_monitor;
 pub mod trace_registry;
 
 pub use homes::{
-    ActivePendingCall, ApplyBeam, ApplyOutcome, AsyncDriverCommand, AsyncFutureHome, AsyncHandle,
-    BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction,
-    FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
-    MigrationError, PendingRequest, ProcessEffect, RequestCancelCell, RetiredRequest, SentTo,
-    ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep, SpawnRefusal,
-    SuspendedContinuation, TerminateReport, ThreadBridge, ThreadCtx, ThreadHomeHandle,
-    ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
-    rust_panic_exit_reason,
+    ASYNC_NATIVE_FUN_TRAP_PAYLOAD, ActivePendingCall, ApplyBeam, ApplyOutcome, AsyncDriverCommand,
+    AsyncFunBeamFrame, AsyncFunOutcome, AsyncFunResume, AsyncFutureHome, AsyncHandle,
+    BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, BoxedAsyncFunFactory, CallAction,
+    CastAction, FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
+    MigrationError, PendingAsyncFunStart, PendingRequest, ProcessEffect, RequestCancelCell,
+    RetiredRequest, SentTo, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep,
+    SpawnRefusal, SuspendedContinuation, TerminateReport, ThreadBridge, ThreadCtx,
+    ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer,
+    decode_from_owner, rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CopyLiteralsPhase,
@@ -2189,6 +2190,12 @@ pub struct ColdSuspendedState {
     pub boundary_stack: Vec<observability::BoundaryMarker>,
     /// Single-step skip `(mod_id, pc)` after resuming from a CoW line breakpoint.
     pub cow_step_skip: Option<(u32, u32)>,
+    /// Staged same-pid async `NativeCallable` start (`node.fun_async`).
+    pub pending_async_fun_start: Option<homes::PendingAsyncFunStart>,
+    /// Active stack of `BeamHome` callers waiting on same-pid async `NativeCallable`s.
+    pub async_fun_beam_stack: Vec<homes::AsyncFunBeamFrame>,
+    /// Pending resumption action delivered back into `BeamHome` when `node.fun_async` finishes.
+    pub pending_async_fun_resume: Option<homes::AsyncFunResume>,
 }
 
 /// A link to a process on another node: the remote pid's node slot and packed
@@ -2270,6 +2277,9 @@ impl ColdSuspendedState {
                 shadow_backtrace_depth: None,
                 boundary_stack: Vec::new(),
                 cow_step_skip: None,
+                pending_async_fun_start: None,
+                async_fun_beam_stack: Vec::new(),
+                pending_async_fun_resume: None,
             },
             OriginAlloc::new(),
         )

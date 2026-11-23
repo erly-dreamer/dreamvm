@@ -386,6 +386,64 @@ pub struct SuspendedContinuation {
     pub catch_exceptions: bool,
 }
 
+/// Trap payload signaling `SchedulerShard` to park the active `BeamHome` and enter a
+/// same-pid async Captured Rust Fun (`node.fun_async`).
+pub const ASYNC_NATIVE_FUN_TRAP_PAYLOAD: u64 = 0xD3EA_AF00_0000_0001;
+
+/// Outcome written by an async Captured Rust Fun before its `AsyncFutureHome` completes.
+#[derive(Clone, Debug)]
+pub enum AsyncFunOutcome {
+    Returned(crate::DetachedTerm),
+    Raised {
+        class_atom: u32,
+        reason: crate::DetachedTerm,
+    },
+}
+
+/// Type-erased starter constructing an `AsyncFutureHome` bound to the invoking `Actor`'s `Pid`.
+pub type BoxedAsyncFunFactory = Box<
+    dyn FnOnce(
+            RawWord,
+            Arc<crate::PidSlotDirectory>,
+            Arc<Mutex<Option<AsyncFunOutcome>>>,
+        ) -> Box<AsyncFutureHome>
+        + Send,
+>;
+
+/// Staged async `NativeCallable` invocation waiting for `SchedulerShard` to swap `BeamHome` -> `RustFuture`.
+pub struct PendingAsyncFunStart {
+    pub factory: BoxedAsyncFunFactory,
+    pub mod_atom: u32,
+    pub fun_atom: u32,
+    pub arity: u8,
+    pub is_tail: bool,
+    pub tail_dealloc: Option<usize>,
+    pub call_pc: u32,
+}
+
+/// Return metadata saved when a `BeamHome` suspends into a same-pid async `NativeCallable`.
+pub struct AsyncFunBeamFrame {
+    pub outcome_slot: Arc<Mutex<Option<AsyncFunOutcome>>>,
+    pub is_tail: bool,
+    pub tail_dealloc: Option<usize>,
+    pub call_pc: u32,
+}
+
+/// Resumption action executed on `BeamHome` when its same-pid async `NativeCallable` finishes.
+pub enum AsyncFunResume {
+    Returned {
+        val: crate::DetachedTerm,
+        is_tail: bool,
+        tail_dealloc: Option<usize>,
+        call_pc: u32,
+    },
+    Raised {
+        class_atom: u32,
+        reason: crate::DetachedTerm,
+        call_pc: u32,
+    },
+}
+
 // ============================================================================
 // 3. Home 1 — `AsyncFutureHome` + Drop-Safe `PendingRequest` (`RequestCancelCell`)
 // ============================================================================

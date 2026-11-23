@@ -22,6 +22,7 @@ mod dream_escript_flat_body_memory;
 mod dream_escript_run;
 mod dream_escript_stdout_drain;
 mod dream_lint;
+mod dream_mcp_triage_cli;
 mod dream_observer_backend_osmon_diff;
 mod dream_otp_version_discovery_diff;
 mod dream_ram_file_tar_diff;

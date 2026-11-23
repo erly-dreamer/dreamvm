@@ -1257,6 +1257,7 @@ fn is_emulator_self_exec(args: &[String]) -> bool {
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
 pub(crate) mod debug_cmd;
+pub(crate) mod mcp_cmd;
 // The `link` subcommand creates compatibility command entries for each
 // argv[0] basename the dispatcher handles. See `link_cmd.rs`.
 pub(crate) mod link_cmd;
@@ -1387,6 +1388,8 @@ enum Command {
     Crashdump(crashdump_cmd::CrashdumpArgs),
     /// Debug BEAM and polyglot Rust processes over DAP or scoped interrogation verbs.
     Debug(debug_cmd::DebugArgs),
+    /// Serve the 4-surface Model Context Protocol (MCP) triage and operability server.
+    Mcp(mcp_cmd::McpArgs),
     /// Run DREAM as a long-lived node.
     Daemon(daemon_cmd::DaemonArgs),
     /// Inspect or probe a DREAM cluster.
@@ -1798,6 +1801,7 @@ fn run_with_bundle_provider_inner(mut provider: RuntimeBundleProvider) -> ExitCo
         Command::Inspect { what } => cmd_inspect(what),
         Command::Crashdump(args) => crashdump_cmd::dispatch(args),
         Command::Debug(args) => debug_cmd::dispatch(args),
+        Command::Mcp(args) => mcp_cmd::dispatch(args),
         Command::Daemon(args) => {
             let bundle = provider.resolve();
             daemon_cmd::run_with_bundle(args, bundle)

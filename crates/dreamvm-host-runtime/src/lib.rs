@@ -8,6 +8,7 @@ pub mod blocking;
 #[cfg(feature = "beam")]
 mod blocking_pool_info;
 pub mod boot_error;
+pub mod captured_funs;
 pub mod child_commands;
 #[cfg(feature = "beam")]
 mod code_info;
@@ -40,6 +41,10 @@ pub mod scheduler_topology;
 pub mod sdk;
 
 pub use boot_error::{BeamBootError, BeamBootStage, BootError, BootExecError};
+pub use captured_funs::{
+    CallbackCtx, CallbackError, CallbackResult, CallbackScope, Fun, FunArgs, FunControl,
+    IntoCallbackReturn,
+};
 pub use child_commands::{
     ChildCommandGuard, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
     DREAM_COMPAT_COMMANDS, install_child_commands,

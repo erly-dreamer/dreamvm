@@ -793,6 +793,32 @@ impl CoreTermEncoder {
                         encode_atom_core_id(packed as u32, ctx.atoms, minor_version, out)?;
                         out.push(TAG_SMALL_INTEGER_EXT);
                         out.push(arity);
+                    } else if (flags & dreamvm_core_word::CLOSURE_FLAG_NATIVE_FUN) != 0 {
+                        if payload != 1 {
+                            return Err(CoreEtfErr::BadArg);
+                        }
+                        let m_atom = (packed >> 32) as u32;
+                        let arity = (packed & 0xFF) as u8;
+                        let fv = *tail.get(2).ok_or(CoreEtfErr::BadArg)?;
+                        let creator_w = resolve_fun
+                            .and_then(LocalFunEncoder::creator)
+                            .unwrap_or_else(|| RawWord::local_pid(0, 1, 0));
+                        out.push(TAG_NEW_FUN_EXT);
+                        let size_offset = out.len();
+                        out.extend_from_slice(&[0u8; 4]);
+                        out.push(arity);
+                        out.extend_from_slice(&dreamvm_core_word::NATIVE_FUN_WIRE_MAGIC);
+                        out.extend_from_slice(&0u32.to_be_bytes());
+                        out.extend_from_slice(&1u32.to_be_bytes());
+                        encode_atom_core_id(m_atom, ctx.atoms, minor_version, out)?;
+                        encode_small_i64_v1(i64::from(arity), out);
+                        encode_small_i64_v1(0, out);
+                        self.frames
+                            .push(EncodeFrame::PatchNewFunSize { size_offset });
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(fv);
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(creator_w);
                     } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
                         if payload < 4 {
                             return Err(CoreEtfErr::BadArg);

@@ -1,0 +1,296 @@
+//! Integration tests for the 4-surface `dreamvm mcp` server and the **`<= 7`-call**
+//! (`<= 32 KiB` cumulative payload, `0` prod mutations) incident triage bar.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use dreamvm_logging::crashdump::{
+    CrashDump, FlightEventEntry, IncidentAnnotationEntry, IncidentEntry, WaitProfileEntry,
+    write_crashdump,
+};
+use serde_json::{Value, json};
+
+#[test]
+fn dream_mcp_4_surfaces_and_7_call_triage_bar_within_32kib() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Compile a real `.beam` module reproducing a bad-payload crash on `-1` and clean recovery on `42`:
+    let erl_src = tmp.path().join("checkout_worker.erl");
+    std::fs::write(
+        &erl_src,
+        r#"-module(checkout_worker).
+-export([process_discount/1]).
+
+process_discount(Pct) when Pct >= 0, Pct =< 100 ->
+    100 - Pct;
+process_discount(_Bad) ->
+    erlang:error(negative_discount_bps).
+"#,
+    )
+    .expect("write erl");
+    let st = Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("-o")
+        .arg(tmp.path())
+        .arg(&erl_src)
+        .stdin(Stdio::null())
+        .status()
+        .expect("erlc");
+    assert!(st.success(), "erlc failed");
+
+    // 2. Write a realistic unified CBOR incident snapshot (`IncidentId = 7`):
+    let mut dump = CrashDump::new(
+        "negative_discount_bps",
+        "2026-11-23T00:00:00Z",
+        "DREAM 0.1.0-dev",
+    );
+    dump.incidents.push(IncidentEntry {
+        incident_id: 7,
+        timestamp_ns: 1_700_000_000,
+        crashed_pid: "<0.84.0>".to_owned(),
+        sched_id: 0,
+        exit_reason: "{negative_discount_bps,[{checkout_worker,process_discount,1}]}".to_owned(),
+        fingerprint: 0xABCD_1234_5678_90EF,
+        occurrence: 2,
+        recent_senders: vec!["<0.41.0>".to_owned()],
+        events: vec![FlightEventEntry {
+            seq: 12,
+            sched_id: 0,
+            kind: "recv".to_owned(),
+            deschedule_reason: "none".to_owned(),
+            actor_pid: "<0.84.0>".to_owned(),
+            peer_or_aux: 0,
+            reductions: 4,
+            home_tag: 0,
+        }],
+        wait_profile: Some(WaitProfileEntry {
+            pid: "<0.84.0>".to_owned(),
+            executing_ns: 15_000,
+            run_queue_wait_ns: 2_000,
+            receive_wait_ns: 80_000,
+            trap_offload_wait_ns: 0,
+        }),
+        native_backtrace: None,
+        inspected_state: Some("#{cart_id => 991, raw_discount => -1}".to_owned()),
+        stitched_stack: vec![
+            "checkout_worker:process_discount/1 (checkout_worker.erl:7)".to_owned(),
+            "[boundary:service] rust_gateway:dispatch/2".to_owned(),
+        ],
+        shadow_frames: vec![
+            "checkout_worker:validate_loop/2 x12 (checkout_worker.erl:4)".to_owned(),
+        ],
+        shadow_dropped: 0,
+        annotations: Vec::<IncidentAnnotationEntry>::new(),
+    });
+    let dump_path = tmp.path().join("incident_7.dump");
+    let mut dump_bytes = Vec::new();
+    write_crashdump(&dump, &mut dump_bytes).expect("encode cbor");
+    std::fs::write(&dump_path, dump_bytes).expect("write dump");
+
+    // 3. Drive the complete end-to-end triage workflow in **7 MCP tool/resource calls** (`0` mutations):
+    let requests = [
+        // Protocol handshake (not a triage tool call):
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "triage-agent-v1" } }
+        }),
+        // Call 1 (Surface 1): Verb manifest (`capability`, `runtime_cost`, `payload_class`)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "dreamvm_verb_manifest", "arguments": {} }
+        }),
+        // Call 2 (Surface 4): Incident #7 summary card
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "dreamvm_incident_info", "arguments": { "incident_id": 7, "section": "summary" } }
+        }),
+        // Call 3 (Surface 4): Causal sender & FlightRing excerpt
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "dreamvm_incident_info", "arguments": { "incident_id": 7, "section": "recent_senders" } }
+        }),
+        // Call 4 (Surface 4): ShadowRing & stitched stack frames
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "dreamvm_incident_info", "arguments": { "incident_id": 7, "section": "shadow_ring" } }
+        }),
+        // Call 5 (Surface 2): Counterfactual deterministic `SimCluster` reproduction (`Pct = -1` -> crash, `Pct = 25` -> 75)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "dreamvm_sim_check",
+                "arguments": {
+                    "module": "checkout_worker",
+                    "function": "process_discount",
+                    "args": [-1],
+                    "seed": 20261123
+                }
+            }
+        }),
+        // Call 6 (Surface 2): Stamp attributed finding `{agent, SessionId, ClientId}` onto Incident #7
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "dreamvm_incident_annotate",
+                "arguments": {
+                    "incident_id": 7,
+                    "summary": "Upstream <0.41.0> sent negative Pct=-1; reproduced deterministically under seed 20261123",
+                    "proposed_next_steps": ["clamp negative bps at rust_gateway ingress"]
+                }
+            }
+        }),
+        // Call 7 (Surface 3): Read compaction-resilient `dreamvm://session/summary` (`<= 2 KiB`)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/read",
+            "params": { "uri": "dreamvm://session/summary" }
+        }),
+    ];
+
+    let triage_call_count = requests.len() - 1; // exclude `initialize` handshake
+    assert!(
+        triage_call_count <= 7,
+        "triage workflow exceeded 7-call bar: {triage_call_count}"
+    );
+
+    let mut wire_in = Vec::new();
+    for r in &requests {
+        writeln!(&mut wire_in, "{}", serde_json::to_string(r).unwrap()).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_dreamvm");
+    let mut child = Command::new(bin)
+        .arg("mcp")
+        .arg("--stdio")
+        .arg("--session-id")
+        .arg("sess-wave-c")
+        .arg("--dump")
+        .arg(&dump_path)
+        .arg("--pa")
+        .arg(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dreamvm mcp");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&wire_in)
+        .expect("write rpc");
+    let out = child.wait_with_output().expect("wait mcp");
+    assert!(
+        out.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Cumulative response payload across all 7 calls MUST stay <= 32 KiB:
+    assert!(
+        out.stdout.len() <= 32 * 1024,
+        "cumulative MCP payload {} B exceeded 32 KiB budget",
+        out.stdout.len()
+    );
+
+    let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid jsonrpc line"))
+        .collect();
+    assert_eq!(responses.len(), 8);
+
+    // Verify Surface 1 metadata:
+    let m_body = &responses[1]["result"]["structuredContent"];
+    assert_eq!(m_body["mode"], "read_only");
+    assert!(m_body["verbs"].as_array().unwrap().iter().any(|v| {
+        v["name"] == "dreamvm_incident_info"
+            && v["capability"] == "read_only"
+            && v["runtime_cost"] == "o1"
+    }));
+
+    // Verify Surface 2 `SimCluster` deterministic crash reproduction:
+    let sim_body = &responses[5]["result"]["structuredContent"];
+    let sim_outcome = sim_body["outcome"].as_str().unwrap_or("");
+    assert!(
+        sim_outcome.contains("crashed"),
+        "expected deterministic crash reproduction, got {sim_body}"
+    );
+
+    // Verify Surface 2 attributed principal `{agent, "sess-wave-c", "triage-agent-v1"}`:
+    let ann_body = &responses[6]["result"]["structuredContent"];
+    let principal = ann_body["principal"].as_str().unwrap_or("");
+    assert!(
+        principal.contains("sess-wave-c") && principal.contains("triage-agent-v1"),
+        "unexpected principal: {principal}"
+    );
+
+    // Verify Surface 3 compaction-resilient `dreamvm://session/summary` <= 2 KiB + `sections_already_read`:
+    let sess_text = responses[7]["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("session summary text");
+    assert!(
+        sess_text.len() <= 2048,
+        "session summary {} B exceeded 2 KiB cap",
+        sess_text.len()
+    );
+    let sess_json: Value = serde_json::from_str(sess_text).expect("parse session summary");
+    let already_read = sess_json["sections_already_read"]
+        .as_array()
+        .expect("sections_already_read");
+    assert!(
+        already_read
+            .iter()
+            .any(|v| v.as_str() == Some("incident:7:shadow_ring")),
+        "missing incident:7:shadow_ring in {already_read:?}"
+    );
+    assert_eq!(sess_json["pinned_findings"].as_array().unwrap().len(), 1);
+
+    // 4. Verify read-only default refuses mutating verbs (`dreamvm_debug_freeze`) with `next_verbs`:
+    let mut child_ro = Command::new(bin)
+        .args(["mcp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ro mcp");
+    let mutating_call = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": { "name": "dreamvm_debug_freeze", "arguments": { "target": "<0.1.0>" } }
+    });
+    writeln!(
+        child_ro.stdin.take().unwrap(),
+        "{}",
+        serde_json::to_string(&mutating_call).unwrap()
+    )
+    .unwrap();
+    let out_ro = child_ro.wait_with_output().unwrap();
+    let ro_resp: Value = serde_json::from_slice(&out_ro.stdout).expect("ro json");
+    assert_eq!(ro_resp["result"]["isError"], true);
+    assert_eq!(
+        ro_resp["result"]["structuredContent"]["error"],
+        "capability_refused"
+    );
+    assert!(
+        ro_resp["result"]["structuredContent"]["next_verbs"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+}

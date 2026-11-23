@@ -41,10 +41,10 @@ use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
     ATOM_BADRECORD, ATOM_ERLANG, ATOM_ERROR, ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW,
     ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable, BrandWord, CLOSURE_FLAG_EXT_FUN,
-    CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif, try_eval_kernel_bif_by_atom};
@@ -557,6 +557,9 @@ pub fn eval_is_function2(
         let flags = ((hdr.0 >> 7) & 0xFF) as u8;
         if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
             s.get(idx + 2).and_then(|w| w.as_small()) == Some(expected_arity)
+        } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+            let ar = (s.get(idx + 1).map(|w| w.0).unwrap_or(0) & 0xFF) as i64;
+            ar == expected_arity
         } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
             s.get(idx + 2)
                 .and_then(|w| w.as_small())
@@ -3978,6 +3981,175 @@ fn exec_call_fun_impl<'code>(
         return raise_call_fun_error(env, pc, *reds, returns, reason);
     };
 
+    if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+        let native_arity = (packed & 0xFF) as u8;
+        if native_arity != call_arity {
+            env.saved_words.push(fun_word);
+            let args_list = build_args_list(env, call_arity as usize);
+            let fw = env.saved_words.pop().unwrap_or(fun_word);
+            let inner = alloc_tuple_gc(env, &[fw, args_list]);
+            let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner]);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
+        }
+        let Some(atoms) = env.atoms else {
+            return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN));
+        };
+        let handle_word = env_words.first().copied().unwrap_or(RawWord::nil());
+        let handle_kind = env
+            .heap
+            .with_turn_read(handle_word, |read, _| {
+                if handle_word.tag() != TAG_BOXED {
+                    return None;
+                }
+                let s = read.space_slice(handle_word.0);
+                let idx = handle_word.ptr_index();
+                let hdr = s.get(idx)?.0;
+                let sub = hdr & HDR_SUBTAG_MASK;
+                if sub == HDR_COLD_HANDLE {
+                    let id = dreamvm_core_heap::cold_resources::read_cold_handle(
+                        read,
+                        BrandWord::from_raw_unchecked_brand(handle_word),
+                    )?;
+                    Some(Ok(id))
+                } else if sub == HDR_EXTERNAL_ID {
+                    Some(Err("callback_unavailable"))
+                } else if sub == HDR_LOCAL_REF {
+                    Some(Err("callback_closed"))
+                } else {
+                    None
+                }
+            })
+            .flatten();
+
+        let id = match handle_kind {
+            Some(Ok(id))
+                if id.kind == dreamvm_core_heap::cold_resources::ColdKind::NativeCallable =>
+            {
+                id
+            }
+            Some(Ok(_)) => {
+                let reason = RawWord::atom(atoms.intern("callback_closed"));
+                return raise_call_fun_error(env, pc, *reds, returns, reason);
+            }
+            Some(Err(err_atom)) => {
+                let reason = RawWord::atom(atoms.intern(err_atom));
+                return raise_call_fun_error(env, pc, *reds, returns, reason);
+            }
+            None => {
+                let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
+                return raise_call_fun_error(env, pc, *reds, returns, reason);
+            }
+        };
+
+        let Some(cs) = env.code_server else {
+            let reason = RawWord::atom(atoms.intern("callback_closed"));
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
+        };
+        let Some(callable) = cs.resources.get_native_callable(id.slot_idx, id.generation) else {
+            let reason = RawWord::atom(atoms.intern("callback_closed"));
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
+        };
+
+        let arity_u = call_arity as usize;
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        let origin_slot = kctx
+            .as_deref()
+            .and_then(|kc| kc.dir.slot_for_pid(env.self_pid))
+            .map_or(0, |s| s.native_origin_slot());
+        let call_res = {
+            let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+            callable.invoke(
+                env.self_pid,
+                &args_copy.as_slice()[..arity_u],
+                env.heap,
+                atoms,
+                &cs.resources,
+            )
+        };
+        *reds = reds.saturating_sub(1);
+        return match call_res {
+            dreamvm_core_heap::cold_resources::NativeCallableResult::Returned(val) => {
+                if let Some(drop_w) = tail_dealloc {
+                    let keep = env.saved_words.len().saturating_sub(drop_w);
+                    env.saved_words.truncate(keep);
+                    is_tail = true;
+                }
+                if exceeds_max_heap_kill(env) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = *reds;
+                    return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                }
+                finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
+            }
+            dreamvm_core_heap::cold_resources::NativeCallableResult::Raised {
+                class_atom,
+                reason,
+            } => {
+                if class_atom == ATOM_ERROR {
+                    raise_call_fun_error(env, pc, *reds, returns, reason)
+                } else {
+                    if returns {
+                        env.call_frames.push(CallFrame {
+                            caller_mod_id: *env.active_mod_id,
+                            ret_pc: (pc + 1) as u32,
+                            saved_base: env.saved_words.len() as u32,
+                            ret_dst: CALL_FRAME_BEAM_MARKER,
+                            saved_count: 0,
+                        });
+                    }
+                    raise_beam_error(env, pc, *reds, class_atom, reason).map(Some)
+                }
+            }
+            dreamvm_core_heap::cold_resources::NativeCallableResult::Closed => {
+                let reason = RawWord::atom(atoms.intern("callback_closed"));
+                raise_call_fun_error(env, pc, *reds, returns, reason)
+            }
+            dreamvm_core_heap::cold_resources::NativeCallableResult::Consumed => {
+                let reason = RawWord::atom(atoms.intern("callback_consumed"));
+                raise_call_fun_error(env, pc, *reds, returns, reason)
+            }
+            dreamvm_core_heap::cold_resources::NativeCallableResult::Busy => {
+                let reason = RawWord::atom(atoms.intern("callback_busy"));
+                raise_call_fun_error(env, pc, *reds, returns, reason)
+            }
+            dreamvm_core_heap::cold_resources::NativeCallableResult::Poisoned => {
+                let reason = RawWord::atom(atoms.intern("callback_poisoned"));
+                raise_call_fun_error(env, pc, *reds, returns, reason)
+            }
+            dreamvm_core_heap::cold_resources::NativeCallableResult::Unavailable => {
+                let reason = RawWord::atom(atoms.intern("callback_unavailable"));
+                raise_call_fun_error(env, pc, *reds, returns, reason)
+            }
+            dreamvm_core_heap::cold_resources::NativeCallableResult::ParkAsync(boxed_any) => {
+                let Ok(factory) = boxed_any.downcast::<dreamvm_core_actor::BoxedAsyncFunFactory>()
+                else {
+                    let reason = RawWord::atom(atoms.intern("callback_closed"));
+                    return raise_call_fun_error(env, pc, *reds, returns, reason);
+                };
+                let mod_atom = (packed >> 32) as u32;
+                let fun_atom = atoms.intern(callable.name());
+                let cold = env
+                    .cold_suspended
+                    .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+                cold.pending_async_fun_start = Some(dreamvm_core_actor::PendingAsyncFunStart {
+                    factory: *factory,
+                    mod_atom,
+                    fun_atom,
+                    arity: call_arity,
+                    is_tail,
+                    tail_dealloc,
+                    call_pc: pc as u32,
+                });
+                *env.pc = pc as u32;
+                *env.reductions_left = *reds;
+                Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_actor::ASYNC_NATIVE_FUN_TRAP_PAYLOAD,
+                })
+            }
+        };
+    }
+
     if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
         let ext_arity = env_words.first().and_then(|w| w.as_small()).unwrap_or(-1);
         if ext_arity != (call_arity as i64) {
@@ -4497,6 +4669,49 @@ fn park_or_finish_yielding_bif(
             Err(TurnOutcome::YIELD)
         }
     }
+}
+
+/// Resumes a `BeamHome` caller after its same-pid async `NativeCallable` (`node.fun_async`)
+/// finishes (`ColdSuspendedState.pending_async_fun_resume`).
+pub(crate) fn resume_async_native_fun(
+    env: &mut InterpTurnEnv<'_, '_>,
+    reds: &mut u32,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Option<Result<Option<usize>, TurnOutcome>> {
+    let resume = env
+        .cold_suspended
+        .as_mut()?
+        .pending_async_fun_resume
+        .take()?;
+    Some(match resume {
+        dreamvm_core_actor::AsyncFunResume::Returned {
+            val,
+            mut is_tail,
+            tail_dealloc,
+            call_pc,
+        } => {
+            if let Some(drop_w) = tail_dealloc {
+                let keep = env.saved_words.len().saturating_sub(drop_w);
+                env.saved_words.truncate(keep);
+                is_tail = true;
+            }
+            let val_w = val.materialize_into(env.heap);
+            if exceeds_max_heap_kill(env) {
+                *env.pc = call_pc;
+                *env.reductions_left = *reds;
+                return Some(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)));
+            }
+            finish_bif_call_return(env, call_pc as usize, reds, val_w, is_tail, kctx)
+        }
+        dreamvm_core_actor::AsyncFunResume::Raised {
+            class_atom,
+            reason,
+            call_pc,
+        } => {
+            let reason_w = reason.materialize_into(env.heap);
+            raise_beam_error(env, call_pc as usize, *reds, class_atom, reason_w).map(Some)
+        }
+    })
 }
 
 /// Resumes the BIF call the process is parked in, before its next
@@ -10930,6 +11145,27 @@ fn fun_info_init_pid(env: &InterpTurnEnv<'_, '_>) -> RawWord {
         .unwrap_or(env.self_pid)
 }
 
+fn resolve_native_callable_from_word(
+    env: &InterpTurnEnv<'_, '_>,
+    handle_opt: Option<RawWord>,
+) -> Option<std::sync::Arc<dyn dreamvm_core_heap::cold_resources::NativeCallableObj>> {
+    let hw = handle_opt?;
+    let cs = env.code_server?;
+    let id = env
+        .heap
+        .with_turn_read(hw, |read, _| {
+            dreamvm_core_heap::cold_resources::read_cold_handle(
+                read,
+                BrandWord::from_raw_unchecked_brand(hw),
+            )
+        })
+        .flatten()?;
+    if id.kind != dreamvm_core_heap::cold_resources::ColdKind::NativeCallable {
+        return None;
+    }
+    cs.resources.get_native_callable(id.slot_idx, id.generation)
+}
+
 fn eval_fun_info_or_to_list(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -10998,6 +11234,17 @@ fn eval_fun_info_or_to_list(
             (
                 RawWord::atom(m_atom),
                 RawWord::atom(f_atom),
+                RawWord::small(ar),
+            )
+        } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+            let m_atom = (packed >> 32) as u32;
+            let ar = (packed & 0xFF) as i64;
+            let name_atom = resolve_native_callable_from_word(env, words.first().copied())
+                .map(|c| atoms.intern(c.name()))
+                .unwrap_or_else(|| atoms.intern("-native_fun-"));
+            (
+                RawWord::atom(m_atom),
+                RawWord::atom(name_atom),
                 RawWord::small(ar),
             )
         } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
@@ -11109,6 +11356,76 @@ fn eval_fun_info_or_to_list(
                 "type" => RawWord::atom(atoms.intern("external")),
                 "pid" | "index" | "new_index" | "new_uniq" | "uniq" => {
                     RawWord::atom(ATOM_UNDEFINED)
+                }
+                _ => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+        } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+            let m_atom = (packed >> 32) as u32;
+            let ar = (packed & 0xFF) as i64;
+            let callable = resolve_native_callable_from_word(env, words.first().copied());
+            let uniq128 = callable.as_ref().map_or(0u128, |c| c.uniq());
+            let creator_pid = callable
+                .as_ref()
+                .map(|c| c.creator_pid())
+                .filter(|w| w.as_pid().is_some())
+                .unwrap_or_else(|| fun_info_init_pid(env));
+            let name_atom = callable
+                .as_ref()
+                .map(|c| atoms.intern(c.name()))
+                .unwrap_or_else(|| atoms.intern("-native_fun-"));
+            match ks.as_str() {
+                "pid" => creator_pid,
+                "module" => RawWord::atom(m_atom),
+                "new_index" => RawWord::small(0),
+                "new_uniq" => {
+                    let bytes16 = uniq128.to_be_bytes();
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(&pairs_built);
+                    let Some((bw, ov)) = env.heap.with_heap_mut(|h| {
+                        dreamvm_core_heap::binary::alloc_binary_raw(h, &bytes16)
+                    }) else {
+                        env.saved_words.truncate(base);
+                        return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
+                    };
+                    let mut bin_w = bw;
+                    if let Some(ov_ref) = ov {
+                        env.saved_words.push(bin_w);
+                        gc_turn_roots(env, Some(&ov_ref), 0);
+                        bin_w = env.saved_words.pop().unwrap_or(bin_w);
+                    }
+                    pairs_built.copy_from_slice(&env.saved_words[base..]);
+                    env.saved_words.truncate(base);
+                    bin_w
+                }
+                "index" => RawWord::small(0),
+                "uniq" => RawWord::small((uniq128 as u32 & 0x07FF_FFFF) as i64),
+                "name" => RawWord::atom(name_atom),
+                "arity" => RawWord::small(ar),
+                "type" => RawWord::atom(atoms.intern("local")),
+                "env" => {
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(&pairs_built);
+                    let fv_base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(&words);
+                    let mut l = RawWord::nil();
+                    for i in (0..words.len()).rev() {
+                        env.saved_words.push(l);
+                        let item = env.saved_words[fv_base + i];
+                        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        l = alloc_cons_gc(env, item, prev);
+                    }
+                    env.saved_words.truncate(fv_base);
+                    pairs_built.copy_from_slice(&env.saved_words[base..fv_base]);
+                    env.saved_words.truncate(base);
+                    l
                 }
                 _ => {
                     return Err(raise_beam_error(

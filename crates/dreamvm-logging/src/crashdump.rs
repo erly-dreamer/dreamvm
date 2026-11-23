@@ -1141,6 +1141,24 @@ pub struct IncidentEntry {
     /// Count of middle `ShadowRing` frames rolled off between `head` and `tail`.
     #[serde(default)]
     pub shadow_dropped: u64,
+    /// Attributed agent/operator triage annotations (`{agent, SessionId, ClientId}`).
+    #[serde(default)]
+    pub annotations: Vec<IncidentAnnotationEntry>,
+}
+
+/// Attributed triage annotation attached to an [`IncidentEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentAnnotationEntry {
+    /// Principal identity (`{agent, SessionId, ClientId}` or operator handle).
+    pub principal: String,
+    /// Concise root-cause summary.
+    pub summary: String,
+    /// Proposed remediation or follow-up steps.
+    #[serde(default)]
+    pub proposed_next_steps: Vec<String>,
+    /// Monotonic or wall-clock annotation timestamp (`ns`).
+    #[serde(default)]
+    pub timestamp_ns: u64,
 }
 
 /// Serializable native Rust actor entry (`=proc_native_state` / `dreamvm_native:info`).

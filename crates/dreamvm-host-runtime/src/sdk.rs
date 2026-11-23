@@ -729,6 +729,13 @@ impl AsyncCtx {
         self.inner.self_pid()
     }
 
+    /// Owning [`Node`] handle.
+    #[inline]
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        &self.node
+    }
+
     /// Process-bound `CoreResourceOwner` capability.
     #[inline]
     #[must_use]
@@ -7913,7 +7920,7 @@ impl Drop for Vm {
 // Internal Helpers
 // ============================================================================
 
-fn detached_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
+pub(crate) fn detached_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
     let mut temp = RegionOwner::with_capacity(32, 8);
     let w = det.materialize_into(&mut temp);
     temp.with_heap_mut(|h| DetachedTermSlab::from_heap(h, w).ok())

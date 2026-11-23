@@ -42,6 +42,7 @@ const DEFAULT_PIN_PAGE_SIZE: usize = 4096;
 pub enum ColdKind {
     Resource = 1,
     MagicRef = 2,
+    NativeCallable = 3,
 }
 
 impl ColdKind {
@@ -50,6 +51,7 @@ impl ColdKind {
         match v {
             1 => Some(Self::Resource),
             2 => Some(Self::MagicRef),
+            3 => Some(Self::NativeCallable),
             _ => None,
         }
     }
@@ -911,6 +913,55 @@ pub enum ColdResourceLookupError {
     },
 }
 
+/// Outcome of invoking a first-class Captured Rust Fun (`ColdKind::NativeCallable`).
+pub enum NativeCallableResult {
+    /// Synchronous return value already allocated on `heap`.
+    Returned(RawWord),
+    /// Synchronous BEAM exception `(class_atom, reason_word)` allocated on `heap`.
+    Raised { class_atom: u32, reason: RawWord },
+    /// Explicitly closed (`FunControl::close`) or callback scope exited -> `error:callback_closed`.
+    Closed,
+    /// Single-shot `fun_once` already consumed -> `error:callback_consumed`.
+    Consumed,
+    /// Stateful `fun_mut` recursively re-entered or currently busy -> `error:callback_busy`.
+    Busy,
+    /// Stateful `fun_mut` previously panicked -> `error:callback_poisoned`.
+    Poisoned,
+    /// Remote native fun received across distribution -> `error:callback_unavailable`.
+    Unavailable,
+    /// Same-pid async callback (`node.fun_async` / scoped async) returning a boxed starter
+    /// (`Box<dyn Any + Send>`) downcast by `dreamvm-core-exec` to suspend onto the invoking `Actor`.
+    ParkAsync(Box<dyn Any + Send>),
+}
+
+/// Trait implemented by first-class Captured Rust Funs stored in `ColdResourceTable`
+/// (`ColdKind::NativeCallable`).
+pub trait NativeCallableObj: Send + Sync + 'static {
+    /// Expected BEAM argument count (`0..=255`).
+    fn arity(&self) -> u8;
+    /// Monotonic 128-bit unique identifier reported in `fun_info(F, new_uniq)`.
+    fn uniq(&self) -> u128;
+    /// Creator local PID word reported in `fun_info(F, pid)`.
+    fn creator_pid(&self) -> RawWord;
+    /// Descriptive function label reported in `fun_info(F, name)`.
+    fn name(&self) -> &str {
+        "-native_fun-"
+    }
+    /// Atomically fences new admissions and releases idle captured state.
+    fn close(&self);
+    /// Whether this callable has been closed.
+    fn is_closed(&self) -> bool;
+    /// Invokes the native callable with `args` (`args.len() == self.arity() as usize`).
+    fn invoke(
+        &self,
+        caller_pid: RawWord,
+        args: &[RawWord],
+        heap: &mut crate::region::RegionOwner,
+        atoms: &dreamvm_core_word::AtomTable,
+        resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult;
+}
+
 struct ResourceEntry {
     arc: Arc<dyn Any + Send + Sync + 'static>,
     dtor: Option<Mutex<ResourceDtor>>,
@@ -922,6 +973,7 @@ struct ResourceEntry {
 enum ColdEntry {
     Resource(ResourceEntry),
     MagicRef(MagicRefPayload),
+    NativeCallable(Arc<dyn NativeCallableObj>),
 }
 
 struct ColdSlot {
@@ -945,7 +997,7 @@ impl PendingFinalizer {
     fn take_monitors(&mut self) -> Vec<ResourceMonitor> {
         match &mut self.kind {
             ColdEntry::Resource(res) => core::mem::take(&mut res.monitors),
-            ColdEntry::MagicRef(_) => Vec::new(),
+            ColdEntry::MagicRef(_) | ColdEntry::NativeCallable(_) => Vec::new(),
         }
     }
 
@@ -959,6 +1011,10 @@ impl PendingFinalizer {
                 drop(res.arc);
             }
             ColdEntry::MagicRef(payload) => drop(payload),
+            ColdEntry::NativeCallable(callable) => {
+                callable.close();
+                drop(callable);
+            }
         }
     }
 }
@@ -1253,6 +1309,31 @@ impl ColdResourceTable {
         self.alloc_entry(ColdKind::MagicRef, ColdEntry::MagicRef(payload))
     }
 
+    /// Inserts a first-class Captured Rust Fun (`ColdKind::NativeCallable`).
+    pub fn alloc_native_callable(&mut self, callable: Arc<dyn NativeCallableObj>) -> ColdHandleId {
+        self.alloc_entry(
+            ColdKind::NativeCallable,
+            ColdEntry::NativeCallable(callable),
+        )
+    }
+
+    /// Looks up a `NativeCallableObj` by generational `(slot_idx, generation)`.
+    #[inline]
+    pub fn get_native_callable(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+    ) -> Option<Arc<dyn NativeCallableObj>> {
+        let slot = self.slots.get(slot_idx as usize)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let Some(ColdEntry::NativeCallable(callable)) = slot.entry.as_ref() else {
+            return None;
+        };
+        Some(Arc::clone(callable))
+    }
+
     /// Type-checked `O(1)` lookup by generational `(slot_idx, generation)` with zero `panic_bounds_check`
     /// and zero `sret` spills.
     #[inline(always)]
@@ -1531,6 +1612,7 @@ impl ColdResourceTable {
         let live_kind = match slot.entry.as_ref()? {
             ColdEntry::Resource(_) => ColdKind::Resource,
             ColdEntry::MagicRef(_) => ColdKind::MagicRef,
+            ColdEntry::NativeCallable(_) => ColdKind::NativeCallable,
         };
         (slot.generation == generation && live_kind == kind).then(|| slot.custody.clone())
     }
@@ -1563,6 +1645,14 @@ impl ColdResourceTable {
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back(PendingFinalizer {
                         kind: ColdEntry::MagicRef(payload),
+                    });
+            }
+            ColdEntry::NativeCallable(callable) => {
+                self.pending_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(PendingFinalizer {
+                        kind: ColdEntry::NativeCallable(callable),
                     });
             }
         }
@@ -1599,6 +1689,7 @@ impl ColdResourceTable {
         let expected_match = match slot.entry.as_ref() {
             Some(ColdEntry::Resource(_)) => id.kind == ColdKind::Resource,
             Some(ColdEntry::MagicRef(_)) => id.kind == ColdKind::MagicRef,
+            Some(ColdEntry::NativeCallable(_)) => id.kind == ColdKind::NativeCallable,
             None => false,
         };
         if !expected_match {
@@ -1659,6 +1750,7 @@ struct ColdShard(RwLock<ColdResourceTable>);
 struct SharedColdInner {
     next_shard: AtomicUsize,
     pending_sink: Arc<Mutex<VecDeque<PendingFinalizer>>>,
+    live_callables: Mutex<Vec<Weak<dyn NativeCallableObj>>>,
     shards: [ColdShard; SHARED_COLD_SHARDS],
 }
 
@@ -1673,6 +1765,7 @@ impl Default for SharedColdInner {
         Self {
             next_shard: AtomicUsize::new(0),
             pending_sink,
+            live_callables: Mutex::new(Vec::new()),
             shards,
         }
     }
@@ -1869,6 +1962,54 @@ impl SharedColdResourceTable {
 
     pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdRef {
         self.alloc_with(0, |shard| shard.alloc_magic_ref(payload))
+    }
+
+    /// Allocates a `ColdKind::NativeCallable` slot and registers a weak reference so VM teardown
+    /// can fence any remaining closures (`Fun -> OwnedTerm -> Fun` cycle breaker).
+    pub fn alloc_native_callable(&self, callable: Arc<dyn NativeCallableObj>) -> ColdRef {
+        let weak = Arc::downgrade(&callable);
+        {
+            let mut list = self
+                .inner
+                .live_callables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if list.len() >= 256 && list.len() == list.capacity() {
+                list.retain(|w| w.strong_count() > 0);
+            }
+            list.push(weak);
+        }
+        self.alloc_with(0, |shard| shard.alloc_native_callable(callable))
+    }
+
+    /// Clones the `Arc<dyn NativeCallableObj>` out of `(slot_idx, generation)` without holding a shard lock across invocation.
+    #[inline]
+    pub fn get_native_callable(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+    ) -> Option<Arc<dyn NativeCallableObj>> {
+        let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
+        let guard = self.inner.shards[shard_idx]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get_native_callable(local_slot, generation)
+    }
+
+    /// Fences all live `NativeCallableObj` entries on VM shutdown so cyclic captures drop cleanly.
+    pub fn fence_all_native_callables(&self) {
+        let upgraded: Vec<Arc<dyn NativeCallableObj>> = {
+            let mut list = self
+                .inner
+                .live_callables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            list.drain(..).filter_map(|w| w.upgrade()).collect()
+        };
+        for c in upgraded {
+            c.close();
+        }
     }
 
     /// Whether some custody still keeps the handle `id` alive: a term, a detached carrier, or a

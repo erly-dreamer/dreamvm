@@ -1,0 +1,1869 @@
+//! First-class Captured Rust Funs (`HDR_CLOSURE` `CLOSURE_FLAG_NATIVE_FUN = 1 << 3`,
+//! `ColdKind::NativeCallable`, `0` `.beam` wrapper modules, `0..=255` arity).
+//!
+//! Provides five explicit closure constructors with honest Rust bounds:
+//! 1. [`Node::fun`] / [`AsyncCtx::fun`] / [`ServiceContext::fun`]: `Fn + Send + Sync + 'static`
+//! 2. [`Node::fun_async`]: same-pid async `SuspendedContinuation` reentry preserving caller
+//!    `Pid`, process dictionary, and Cranelift JIT eligibility on child `.beam` calls
+//! 3. [`Node::fun_mut`]: `FnMut + Send + 'static` (`!Sync` state safe; short custody take without
+//!    holding a `Mutex` across user code, `error:callback_busy` on recursion,
+//!    `error:callback_poisoned` on panic)
+//! 4. [`Node::fun_once`]: `FnOnce + Send + 'static` (arity and argument decode checked *before*
+//!    claiming the body; `error:callback_consumed` thereafter)
+//! 5. [`Node::with_callback_scope`]: borrowed `'scope` captures with zero `unsafe`, fencing
+//!    admission and draining active borrows before scope exit (`error:callback_closed` thereafter)
+
+use core::cell::RefCell;
+use core::fmt;
+use core::future::Future;
+use core::marker::PhantomData;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
+
+use dreamvm_core_actor::{
+    AsyncFunOutcome, BoxedAsyncFunFactory, DetachedTerm, rust_panic_exit_reason,
+};
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+use dreamvm_core_heap::cold_resources::{
+    ColdHandleId, ColdRef, NativeCallableObj, NativeCallableResult, SharedColdResourceTable,
+    read_cold_handle,
+};
+use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_word::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_EXIT, ATOM_THROW, AtomTable, BrandWord, CLOSURE_FLAG_NATIVE_FUN,
+    HDR_CLOSURE, HDR_SUBTAG_MASK, NATIVE_FUN_MODULE_NAME, RawWord, TAG_BOXED,
+};
+use dreamvm_nif::ExceptionClass;
+use dreamvm_nif::core_codec::{
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, HeapMutSink, TermSink,
+    TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
+};
+use erly_symbols::{Atom, Pid};
+
+use crate::core_host::{CoreAsyncCtx, CoreDest, CoreNodeInner};
+use crate::sdk::{AsyncCtx, CallError, EvalError, Node, SendError, ServiceContext};
+
+static NEXT_NATIVE_FUN_UNIQ: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_uniq128(table_id: usize) -> u128 {
+    let seq = NEXT_NATIVE_FUN_UNIQ.fetch_add(1, Ordering::Relaxed);
+    ((table_id as u128) << 64) | u128::from(seq)
+}
+
+std::thread_local! {
+    static ACTIVE_MUT_UNIQS: RefCell<Vec<u128>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveMutGuard(u128);
+
+impl ActiveMutGuard {
+    fn enter(uniq: u128) -> Result<Self, ()> {
+        let already = ACTIVE_MUT_UNIQS.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            if stack.contains(&uniq) {
+                true
+            } else {
+                stack.push(uniq);
+                false
+            }
+        });
+        if already { Err(()) } else { Ok(Self(uniq)) }
+    }
+}
+
+impl Drop for ActiveMutGuard {
+    fn drop(&mut self) {
+        ACTIVE_MUT_UNIQS.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&u| u == self.0) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+/// Errors returned when constructing or invoking a Captured Rust Fun.
+#[derive(Debug, thiserror::Error)]
+pub enum CallbackError {
+    /// Target VM has stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+    /// Requested arity exceeds BEAM's `0..=255` function arity bound.
+    #[error("arity {0} exceeds BEAM's 255-argument limit")]
+    ArityOutOfRange(usize),
+    /// Rejects incoming arguments as `error:badarg`.
+    #[error("badarg")]
+    BadArg,
+    /// Raises an explicit BEAM exception `(class, reason)` at the call site.
+    #[error("raised {class:?}: {reason:?}")]
+    Raise {
+        /// BEAM exception class (`error`, `exit`, `throw`).
+        class: ExceptionClass,
+        /// Detached BEAM reason term.
+        reason: OwnedTerm,
+    },
+    /// Raises `error:{host_error, OpAtom, DetailBin}` from a Rust host I/O failure.
+    #[error("host error in {op}: {detail}")]
+    Host {
+        /// Short operation tag.
+        op: &'static str,
+        /// Human-readable error detail.
+        detail: String,
+    },
+    /// Propagates a child `EvalError` (re-raising caught BEAM exceptions directly).
+    #[error(transparent)]
+    Eval(#[from] EvalError),
+}
+
+use dreamvm_nif::OwnedTerm;
+
+impl CallbackError {
+    /// Constructs a host error (`error:{host_error, Op, Detail}`).
+    #[must_use]
+    pub fn host(op: &'static str, detail: impl Into<String>) -> Self {
+        Self::Host {
+            op,
+            detail: detail.into(),
+        }
+    }
+
+    /// Raises `error:Reason` with any encodable term.
+    pub fn error_term<T: BeamEncode>(node: &Node, reason: T) -> Self {
+        let reason_term = node
+            .encode_term(&reason)
+            .unwrap_or_else(|_| OwnedTerm::from_atom(Atom::known("encode_error")));
+        Self::Raise {
+            class: ExceptionClass::Error,
+            reason: reason_term,
+        }
+    }
+
+    fn into_callable_result(
+        self,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult {
+        match self {
+            Self::VmStopped => NativeCallableResult::Closed,
+            Self::ArityOutOfRange(_) | Self::BadArg => NativeCallableResult::Raised {
+                class_atom: ATOM_ERROR,
+                reason: RawWord::atom(ATOM_BADARG),
+            },
+            Self::Raise { class, reason } => {
+                let class_atom = match class {
+                    ExceptionClass::Error => ATOM_ERROR,
+                    ExceptionClass::Exit => ATOM_EXIT,
+                    ExceptionClass::Throw => ATOM_THROW,
+                };
+                let reason_w = encode_on_region_owner(&reason, heap, atoms, resources)
+                    .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
+                NativeCallableResult::Raised {
+                    class_atom,
+                    reason: reason_w,
+                }
+            }
+            Self::Host { op, detail } => {
+                let tup = (
+                    Atom::from_utf8(b"host_error").expect("atom"),
+                    Atom::from_utf8(op.as_bytes()).unwrap_or_else(|_| Atom::known("host")),
+                    dreamvm_nif::Bytes::from(detail.into_bytes()),
+                );
+                let reason_w = encode_on_region_owner(&tup, heap, atoms, resources)
+                    .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
+                NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: reason_w,
+                }
+            }
+            Self::Eval(eval_err) => match eval_err {
+                EvalError::Raised { class, reason } => {
+                    let class_atom = match class {
+                        ExceptionClass::Error => ATOM_ERROR,
+                        ExceptionClass::Exit => ATOM_EXIT,
+                        ExceptionClass::Throw => ATOM_THROW,
+                    };
+                    let reason_w = encode_on_region_owner(&reason, heap, atoms, resources)
+                        .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
+                    NativeCallableResult::Raised {
+                        class_atom,
+                        reason: reason_w,
+                    }
+                }
+                other => {
+                    let msg = dreamvm_nif::Bytes::from(other.to_string().into_bytes());
+                    let tup = (Atom::known("eval_error"), msg);
+                    let reason_w = encode_on_region_owner(&tup, heap, atoms, resources)
+                        .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
+                    NativeCallableResult::Raised {
+                        class_atom: ATOM_ERROR,
+                        reason: reason_w,
+                    }
+                }
+            },
+        }
+    }
+
+    fn into_async_outcome(self, inner: &CoreNodeInner) -> AsyncFunOutcome {
+        let mut temp = RegionOwner::with_capacity(64, 8);
+        match self.into_callable_result(&mut temp, &inner.atoms, &inner.resources) {
+            NativeCallableResult::Raised { class_atom, reason } => AsyncFunOutcome::Raised {
+                class_atom,
+                reason: DetachedTerm::from_owner(&mut temp, reason),
+            },
+            _ => AsyncFunOutcome::Raised {
+                class_atom: ATOM_ERROR,
+                reason: DetachedTerm::immediate(RawWord::atom(
+                    inner.atoms.intern("callback_closed"),
+                )),
+            },
+        }
+    }
+}
+
+/// Convenience alias for `Result<T, CallbackError>`.
+pub type CallbackResult<T> = Result<T, CallbackError>;
+
+/// Return conversion for Captured Rust Fun bodies (`T` or `Result<T, CallbackError>`).
+pub trait IntoCallbackReturn<Out> {
+    /// Converts the Rust return value into `Result<Out, CallbackError>`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CallbackError`] returned by the callback body.
+    fn into_callback_result(self) -> Result<Out, CallbackError>;
+}
+
+impl<T: BeamEncode> IntoCallbackReturn<T> for T {
+    #[inline]
+    fn into_callback_result(self) -> Result<T, CallbackError> {
+        Ok(self)
+    }
+}
+
+impl<T: BeamEncode> IntoCallbackReturn<T> for Result<T, CallbackError> {
+    #[inline]
+    fn into_callback_result(self) -> Result<T, CallbackError> {
+        self
+    }
+}
+
+/// Argument tuple grammar decoded directly from a BEAM turn (`()` through 8-tuples, plus
+/// dynamic `Vec<OwnedTerm>` for runtime arities `0..=255`).
+pub trait FunArgs: Sized + Send + 'static {
+    /// Compile-time arity (`Some(0..=8)`), or `None` for runtime-sized `Vec<OwnedTerm>`.
+    const STATIC_ARITY: Option<u8>;
+
+    /// Decodes `args` from `heap` without intermediate AST allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] when any argument fails `BeamDecode`.
+    fn decode_args(
+        args: &[RawWord],
+        heap: &RegionOwner,
+        atoms: &Arc<AtomTable>,
+        resources: &Arc<SharedColdResourceTable>,
+        nodes: &Arc<dreamvm_core_word::NodeIdentityTable>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<Self, CoreDecodeError>;
+}
+
+impl FunArgs for () {
+    const STATIC_ARITY: Option<u8> = Some(0);
+
+    fn decode_args(
+        args: &[RawWord],
+        _heap: &RegionOwner,
+        _atoms: &Arc<AtomTable>,
+        _resources: &Arc<SharedColdResourceTable>,
+        _nodes: &Arc<dreamvm_core_word::NodeIdentityTable>,
+        _local_node: &Atom,
+        _creation: u32,
+    ) -> Result<Self, CoreDecodeError> {
+        if args.is_empty() {
+            Ok(())
+        } else {
+            Err(CoreDecodeError::WrongType {
+                expected: "0 arguments",
+                actual: "non-empty arguments",
+            })
+        }
+    }
+}
+
+impl FunArgs for Vec<OwnedTerm> {
+    const STATIC_ARITY: Option<u8> = None;
+
+    fn decode_args(
+        args: &[RawWord],
+        heap: &RegionOwner,
+        atoms: &Arc<AtomTable>,
+        resources: &Arc<SharedColdResourceTable>,
+        nodes: &Arc<dreamvm_core_word::NodeIdentityTable>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<Self, CoreDecodeError> {
+        if args.is_empty() {
+            return Ok(Vec::new());
+        }
+        let anchor = args[0];
+        heap.with_turn_read(anchor, |read, _| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, atoms, &scratch)
+                .with_shared_cold_table(resources)
+                .with_node_table(nodes)
+                .with_local_node(local_node, creation)
+                .with_vm_arcs(atoms, Some(resources), Some(nodes));
+            let mut out = Vec::with_capacity(args.len());
+            for &w in args {
+                out.push(OwnedTerm::decode_beam(&dec, read.brand(w))?);
+            }
+            Ok(out)
+        })
+        .unwrap_or(Err(CoreDecodeError::WrongType {
+            expected: "callable arguments",
+            actual: "unavailable turn read",
+        }))
+    }
+}
+
+macro_rules! impl_fun_args_tuple {
+    ($arity:expr, $( $idx:tt : $ty:ident ),+ ) => {
+        impl< $( $ty ),+ > FunArgs for ( $( $ty, )+ )
+        where
+            $( $ty: for<'a> BeamDecode<'a> + Send + 'static, )+
+        {
+            const STATIC_ARITY: Option<u8> = Some($arity);
+
+            fn decode_args(
+                args: &[RawWord],
+                heap: &RegionOwner,
+                atoms: &Arc<AtomTable>,
+                resources: &Arc<SharedColdResourceTable>,
+                nodes: &Arc<dreamvm_core_word::NodeIdentityTable>,
+                local_node: &Atom,
+                creation: u32,
+            ) -> Result<Self, CoreDecodeError> {
+                if args.len() != $arity as usize {
+                    return Err(CoreDecodeError::WrongType {
+                        expected: "matching function arity",
+                        actual: "mismatched argument slice",
+                    });
+                }
+                let anchor = args[0];
+                heap.with_turn_read(anchor, |read, _| {
+                    let scratch = TurnByteScratch::new();
+                    let dec = TurnDecoder::new(read, atoms, &scratch)
+                        .with_shared_cold_table(resources)
+                        .with_node_table(nodes)
+                        .with_local_node(local_node, creation)
+                        .with_vm_arcs(atoms, Some(resources), Some(nodes));
+                    Ok((
+                        $(
+                            <$ty as BeamDecode<'_>>::decode_beam(&dec, read.brand(args[$idx]))?,
+                        )+
+                    ))
+                })
+                .unwrap_or(Err(CoreDecodeError::WrongType {
+                    expected: "tuple arguments",
+                    actual: "unavailable turn read",
+                }))
+            }
+        }
+    };
+}
+
+impl_fun_args_tuple!(1, 0: A0);
+impl_fun_args_tuple!(2, 0: A0, 1: A1);
+impl_fun_args_tuple!(3, 0: A0, 1: A1, 2: A2);
+impl_fun_args_tuple!(4, 0: A0, 1: A1, 2: A2, 3: A3);
+impl_fun_args_tuple!(5, 0: A0, 1: A1, 2: A2, 3: A3, 4: A4);
+impl_fun_args_tuple!(6, 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5);
+impl_fun_args_tuple!(7, 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6);
+impl_fun_args_tuple!(8, 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6, 7: A7);
+
+fn encode_on_region_owner<T: BeamEncode>(
+    val: &T,
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+    resources: &SharedColdResourceTable,
+) -> Result<RawWord, CoreEncodeError> {
+    let (res, overflow) = heap
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, atoms).with_shared_cold_table(resources);
+            val.encode_beam(&mut sink)
+        })
+        .ok_or(CoreEncodeError::SystemLimit)?;
+    let mut root = res?;
+    if let Some(ov) = overflow {
+        let mut roots = [root];
+        heap.collect_minor(&mut roots, Some(&ov));
+        root = roots[0];
+    }
+    Ok(root)
+}
+
+/// Revocation and inspection handle for a [`Fun`].
+#[derive(Clone)]
+pub struct FunControl {
+    callable: Arc<dyn NativeCallableObj>,
+}
+
+impl fmt::Debug for FunControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FunControl")
+            .field("arity", &self.callable.arity())
+            .field("uniq", &self.callable.uniq())
+            .field("closed", &self.callable.is_closed())
+            .finish()
+    }
+}
+
+impl FunControl {
+    /// Atomically fences new admissions (`error:callback_closed` on future BEAM calls)
+    /// and drops idle captured state immediately while allowing in-flight calls to finish.
+    pub fn close(&self) {
+        self.callable.close();
+    }
+
+    /// Whether this callback has been closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.callable.is_closed()
+    }
+}
+
+/// First-class BEAM-callable Rust closure (`HDR_CLOSURE` `CLOSURE_FLAG_NATIVE_FUN`).
+///
+/// Cloning a `Fun<Args, Out>` shares one canonical `ColdRef` identity so clones compare
+/// equal (`=:=`) in Erlang/Elixir, while distinct `node.fun(...)` calls compare unequal.
+pub struct Fun<Args = Vec<OwnedTerm>, Out = OwnedTerm> {
+    cold: ColdRef,
+    callable: Arc<dyn NativeCallableObj>,
+    _marker: PhantomData<fn(Args) -> Out>,
+}
+
+impl<Args, Out> Clone for Fun<Args, Out> {
+    fn clone(&self) -> Self {
+        Self {
+            cold: self.cold.clone(),
+            callable: Arc::clone(&self.callable),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<Args, Out> fmt::Debug for Fun<Args, Out> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fun")
+            .field("arity", &self.callable.arity())
+            .field("uniq", &self.callable.uniq())
+            .field("closed", &self.callable.is_closed())
+            .finish()
+    }
+}
+
+impl<Args, Out> Fun<Args, Out> {
+    fn from_parts(cold: ColdRef, callable: Arc<dyn NativeCallableObj>) -> Self {
+        Self {
+            cold,
+            callable,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Expected BEAM argument count (`0..=255`).
+    #[must_use]
+    pub fn arity(&self) -> u8 {
+        self.callable.arity()
+    }
+
+    /// 128-bit unique identifier of this native closure.
+    #[must_use]
+    pub fn uniq(&self) -> u128 {
+        self.callable.uniq()
+    }
+
+    /// Returns a [`FunControl`] handle for revoking (`close()`) this closure.
+    #[must_use]
+    pub fn control(&self) -> FunControl {
+        FunControl {
+            callable: Arc::clone(&self.callable),
+        }
+    }
+
+    /// Type-erases `Fun<Args, Out>` into `Fun<Vec<OwnedTerm>, OwnedTerm>` so heterogeneous
+    /// closures can be stored in collections or passed dynamically.
+    #[must_use]
+    pub fn erase(self) -> Fun<Vec<OwnedTerm>, OwnedTerm> {
+        Fun {
+            cold: self.cold,
+            callable: self.callable,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<Args, Out> BeamEncode for Fun<Args, Out> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mod_atom_w = sink.intern_atom_str(NATIVE_FUN_MODULE_NAME)?;
+        let mod_atom = mod_atom_w.as_atom().unwrap_or(0);
+        let arity = self.callable.arity();
+        let cold_ref = self.cold.clone();
+        let callable_arc = Arc::clone(&self.callable);
+        let cold_word = sink.write_cold_resource(
+            move |excl| excl.alloc_native_callable(callable_arc),
+            move |shared| {
+                if shared.table_id() == cold_ref.table_id() {
+                    cold_ref
+                } else {
+                    ErrCrossVmFallback::fallback(shared, &cold_ref)
+                }
+            },
+        )?;
+        let packed = (u64::from(mod_atom) << 32) | u64::from(arity);
+        sink.write_boxed_words(&[
+            RawWord::closure_header(1, CLOSURE_FLAG_NATIVE_FUN),
+            RawWord(packed),
+            cold_word,
+        ])
+    }
+}
+
+struct ErrCrossVmFallback;
+impl ErrCrossVmFallback {
+    fn fallback(shared: &SharedColdResourceTable, _orig: &ColdRef) -> ColdRef {
+        shared.alloc_native_callable(Arc::new(UnavailableCallable {
+            arity: 0,
+            uniq: alloc_uniq128(shared.table_id()),
+        }))
+    }
+}
+
+impl<'turn, Args: FunArgs, Out> BeamDecode<'turn> for Fun<Args, Out> {
+    fn decode_beam(
+        dec: &TurnDecoder<'turn, '_>,
+        word: BrandWord<'_>,
+    ) -> Result<Self, CoreDecodeError> {
+        let raw = word.raw();
+        if raw.tag() != TAG_BOXED {
+            return Err(CoreDecodeError::WrongType {
+                expected: "native fun",
+                actual: "non-boxed term",
+            });
+        }
+        let read = dec.read();
+        let s = read.space_slice(raw.0);
+        let idx = raw.ptr_index();
+        let hdr = s
+            .get(idx)
+            .ok_or(CoreDecodeError::WrongType {
+                expected: "native fun",
+                actual: "invalid pointer",
+            })?
+            .0;
+        let flags = ((hdr >> 7) & 0xFF) as u8;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_CLOSURE || (flags & CLOSURE_FLAG_NATIVE_FUN) == 0 {
+            return Err(CoreDecodeError::WrongType {
+                expected: "native fun",
+                actual: "non-native closure",
+            });
+        }
+        let packed = s
+            .get(idx + 1)
+            .ok_or(CoreDecodeError::WrongType {
+                expected: "native fun",
+                actual: "truncated closure",
+            })?
+            .0;
+        let arity = (packed & 0xFF) as u8;
+        if let Some(exp) = Args::STATIC_ARITY
+            && exp != arity
+        {
+            return Err(CoreDecodeError::WrongType {
+                expected: "matching native fun arity",
+                actual: "arity mismatch",
+            });
+        }
+        let handle_w = *s.get(idx + 2).ok_or(CoreDecodeError::WrongType {
+            expected: "native fun",
+            actual: "missing cold handle",
+        })?;
+        let id: ColdHandleId =
+            read_cold_handle(read, read.brand(handle_w)).ok_or(CoreDecodeError::WrongType {
+                expected: "live native fun handle",
+                actual: "closed or remote fun handle",
+            })?;
+        let dreamvm_nif::core_codec::ColdTableRef::Shared(tbl) = dec.resources() else {
+            return Err(CoreDecodeError::WrongType {
+                expected: "shared cold resource table",
+                actual: "missing resource table",
+            });
+        };
+        let cold = tbl.custody(id).ok_or(CoreDecodeError::WrongType {
+            expected: "live native fun",
+            actual: "retired native fun",
+        })?;
+        let callable = tbl.get_native_callable(id.slot_idx, id.generation).ok_or(
+            CoreDecodeError::WrongType {
+                expected: "live native callable",
+                actual: "retired native callable",
+            },
+        )?;
+        Ok(Self::from_parts(cold, callable))
+    }
+}
+
+// ============================================================================
+// Same-Pid Async `CallbackCtx`
+// ============================================================================
+
+/// Execution context handed to [`Node::fun_async`] callbacks, running on the
+/// **exact same BEAM `Pid`** as the invoking caller (`self()`, `pdict`, and Cranelift
+/// JIT eligibility preserved across repeated `.await` points).
+#[derive(Clone)]
+pub struct CallbackCtx {
+    core: CoreAsyncCtx,
+    node: Node,
+}
+
+impl CallbackCtx {
+    /// Invoking actor's canonical [`Pid`].
+    #[must_use]
+    pub fn pid(&self) -> Pid {
+        self.core.self_pid()
+    }
+
+    /// Owning [`Node`] handle.
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// Suspends asynchronously for `duration` on the actor's timer wheel.
+    pub async fn sleep(&self, duration: Duration) {
+        self.core.sleep(duration).await;
+    }
+
+    /// Calls `M:F(Args)` on **this exact `Pid`** (`SuspendedContinuation`, JIT-eligible).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if BEAM execution is unavailable or codec conversion fails.
+    pub async fn apply<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.core.apply(module, function, args).await
+    }
+
+    /// Calls `M:F(Args)` on **this exact `Pid`**, catching BEAM exceptions (`throw`/`error`/`exit`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if BEAM execution is unavailable, target raises, or codecs fail.
+    pub async fn apply_caught<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> Result<Resp, EvalError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.core.apply_caught(module, function, args).await
+    }
+
+    /// Reads `get(Key)` from the invoking actor's process dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if the stored term fails to decode as `V`.
+    pub async fn pdict_get<V>(&self, key: &str) -> Result<Option<V>, CoreDecodeError>
+    where
+        V: for<'a> BeamDecode<'a>,
+    {
+        self.core.pdict_get(key).await
+    }
+
+    /// Writes `put(Key, Val)` in the invoking actor's process dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError`] on encode or decode failure.
+    pub async fn pdict_put<V, Prev>(&self, key: &str, val: &V) -> Result<Option<Prev>, CallError>
+    where
+        V: BeamEncode,
+        Prev: for<'a> BeamDecode<'a>,
+    {
+        self.core.pdict_put(key, val).await
+    }
+
+    /// Sends a fire-and-forget message from this actor's `Pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] if destination resolution or encoding fails.
+    pub fn send<M: BeamEncode>(
+        &self,
+        target: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), SendError> {
+        self.core.send(target, &msg)
+    }
+
+    /// Creates a child stateless Captured Rust Fun attributed to this actor's `Pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: Fn(Args) -> R + Send + Sync + 'static,
+    {
+        self.node.fun_with_creator(self.core.raw_pid(), f)
+    }
+}
+
+// ============================================================================
+// Concrete `NativeCallableObj` Implementations (Modes 1..=5)
+// ============================================================================
+
+struct UnavailableCallable {
+    arity: u8,
+    uniq: u128,
+}
+
+impl NativeCallableObj for UnavailableCallable {
+    fn arity(&self) -> u8 {
+        self.arity
+    }
+    fn uniq(&self) -> u128 {
+        self.uniq
+    }
+    fn creator_pid(&self) -> RawWord {
+        RawWord::local_pid(0, 1, 0)
+    }
+    fn close(&self) {}
+    fn is_closed(&self) -> bool {
+        true
+    }
+    fn invoke(
+        &self,
+        _caller_pid: RawWord,
+        _args: &[RawWord],
+        _heap: &mut RegionOwner,
+        _atoms: &AtomTable,
+        _resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult {
+        NativeCallableResult::Unavailable
+    }
+}
+
+/// Mode 1: Shared stateless/immutable `Fn + Send + Sync + 'static`.
+struct SharedFnCallable<Args, Out, R, F> {
+    arity: u8,
+    uniq: u128,
+    creator_pid: RawWord,
+    closed: AtomicBool,
+    inner: Arc<CoreNodeInner>,
+    body: Mutex<Option<Arc<F>>>,
+    _marker: PhantomData<fn(Args) -> (Out, R)>,
+}
+
+impl<Args, Out, R, F> NativeCallableObj for SharedFnCallable<Args, Out, R, F>
+where
+    Args: FunArgs,
+    Out: BeamEncode + Send + 'static,
+    R: IntoCallbackReturn<Out> + 'static,
+    F: Fn(Args) -> R + Send + Sync + 'static,
+{
+    fn arity(&self) -> u8 {
+        self.arity
+    }
+    fn uniq(&self) -> u128 {
+        self.uniq
+    }
+    fn creator_pid(&self) -> RawWord {
+        self.creator_pid
+    }
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.body.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+    fn invoke(
+        &self,
+        _caller_pid: RawWord,
+        args: &[RawWord],
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult {
+        if self.closed.load(Ordering::Acquire) {
+            return NativeCallableResult::Closed;
+        }
+        let Some(f_arc) = self.body.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return NativeCallableResult::Closed;
+        };
+        let Ok(decoded) = Args::decode_args(
+            args,
+            heap,
+            &self.inner.atoms,
+            &self.inner.resources,
+            &self.inner.nodes,
+            &self.inner.node_atom,
+            self.inner.creation(),
+        ) else {
+            return NativeCallableResult::Raised {
+                class_atom: ATOM_ERROR,
+                reason: RawWord::atom(ATOM_BADARG),
+            };
+        };
+        match catch_unwind(AssertUnwindSafe(|| (f_arc)(decoded).into_callback_result())) {
+            Ok(Ok(out)) => match encode_on_region_owner(&out, heap, atoms, resources) {
+                Ok(w) => NativeCallableResult::Returned(w),
+                Err(_) => NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: RawWord::atom(atoms.intern("system_limit")),
+                },
+            },
+            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, atoms, resources),
+            Err(panic_payload) => {
+                let det = rust_panic_exit_reason(heap, atoms, &*panic_payload);
+                let reason = det.materialize_into(heap);
+                NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason,
+                }
+            }
+        }
+    }
+}
+
+/// Mode 2: Same-pid async `node.fun_async`.
+type BoxedAsyncCb<Args, Out> = Arc<
+    dyn Fn(
+            CallbackCtx,
+            Args,
+        ) -> Pin<Box<dyn Future<Output = Result<Out, CallbackError>> + Send + 'static>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+struct AsyncFnCallable<Args, Out> {
+    arity: u8,
+    uniq: u128,
+    creator_pid: RawWord,
+    closed: AtomicBool,
+    node: Node,
+    body: Mutex<Option<BoxedAsyncCb<Args, Out>>>,
+}
+
+impl<Args, Out> NativeCallableObj for AsyncFnCallable<Args, Out>
+where
+    Args: FunArgs,
+    Out: BeamEncode + Send + 'static,
+{
+    fn arity(&self) -> u8 {
+        self.arity
+    }
+    fn uniq(&self) -> u128 {
+        self.uniq
+    }
+    fn creator_pid(&self) -> RawWord {
+        self.creator_pid
+    }
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.body.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+    fn invoke(
+        &self,
+        _caller_pid: RawWord,
+        args: &[RawWord],
+        heap: &mut RegionOwner,
+        _atoms: &AtomTable,
+        _resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult {
+        if self.closed.load(Ordering::Acquire) {
+            return NativeCallableResult::Closed;
+        }
+        let Some(f_arc) = self.body.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return NativeCallableResult::Closed;
+        };
+        let n = &self.node.core.inner;
+        let Ok(decoded) = Args::decode_args(
+            args,
+            heap,
+            &n.atoms,
+            &n.resources,
+            &n.nodes,
+            &n.node_atom,
+            n.creation(),
+        ) else {
+            return NativeCallableResult::Raised {
+                class_atom: ATOM_ERROR,
+                reason: RawWord::atom(ATOM_BADARG),
+            };
+        };
+        let node_clone = self.node.clone();
+        let inner_arc = Arc::clone(&self.node.core.inner);
+        let starter: BoxedAsyncFunFactory = Box::new(move |raw_pid, dir, outcome_slot| {
+            CoreAsyncCtx::build_callback_future_home(
+                Arc::clone(&inner_arc),
+                raw_pid,
+                dir,
+                outcome_slot,
+                move |core_ctx| {
+                    let cb_ctx = CallbackCtx {
+                        core: core_ctx,
+                        node: node_clone,
+                    };
+                    let fut = (f_arc)(cb_ctx, decoded);
+                    async move {
+                        match fut.await {
+                            Ok(out_val) => {
+                                let mut temp = RegionOwner::with_capacity(64, 8);
+                                match encode_on_region_owner(
+                                    &out_val,
+                                    &mut temp,
+                                    &inner_arc.atoms,
+                                    &inner_arc.resources,
+                                ) {
+                                    Ok(w) => AsyncFunOutcome::Returned(DetachedTerm::from_owner(
+                                        &mut temp, w,
+                                    )),
+                                    Err(_) => AsyncFunOutcome::Raised {
+                                        class_atom: ATOM_ERROR,
+                                        reason: DetachedTerm::immediate(RawWord::atom(
+                                            inner_arc.atoms.intern("system_limit"),
+                                        )),
+                                    },
+                                }
+                            }
+                            Err(cb_err) => cb_err.into_async_outcome(&inner_arc),
+                        }
+                    }
+                },
+            )
+        });
+        NativeCallableResult::ParkAsync(Box::new(starter))
+    }
+}
+
+/// Mode 3: Stateful `FnMut + Send + 'static` (supports `!Sync` state via short `Mutex` custody take).
+enum MutCustody<F> {
+    Idle(F),
+    InUse {
+        holder_pid: RawWord,
+        close_after: bool,
+    },
+    Poisoned,
+    Closed,
+}
+
+struct MutFnCallable<Args, Out, R, F> {
+    arity: u8,
+    uniq: u128,
+    creator_pid: RawWord,
+    inner: Arc<CoreNodeInner>,
+    state: Mutex<MutCustody<F>>,
+    cv: Condvar,
+    _marker: PhantomData<fn(Args) -> (Out, R)>,
+}
+
+impl<Args, Out, R, F> NativeCallableObj for MutFnCallable<Args, Out, R, F>
+where
+    Args: FunArgs,
+    Out: BeamEncode + Send + 'static,
+    R: IntoCallbackReturn<Out> + 'static,
+    F: FnMut(Args) -> R + Send + 'static,
+{
+    fn arity(&self) -> u8 {
+        self.arity
+    }
+    fn uniq(&self) -> u128 {
+        self.uniq
+    }
+    fn creator_pid(&self) -> RawWord {
+        self.creator_pid
+    }
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            MutCustody::Idle(_) => {
+                *guard = MutCustody::Closed;
+            }
+            MutCustody::InUse { close_after, .. } => {
+                *close_after = true;
+            }
+            MutCustody::Poisoned | MutCustody::Closed => {}
+        }
+        self.cv.notify_all();
+    }
+    fn is_closed(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            *guard,
+            MutCustody::Closed
+                | MutCustody::InUse {
+                    close_after: true,
+                    ..
+                }
+        )
+    }
+    fn invoke(
+        &self,
+        caller_pid: RawWord,
+        args: &[RawWord],
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult {
+        // Decode arguments BEFORE taking custody so badarg never mutates or poisons state.
+        let Ok(decoded) = Args::decode_args(
+            args,
+            heap,
+            &self.inner.atoms,
+            &self.inner.resources,
+            &self.inner.nodes,
+            &self.inner.node_atom,
+            self.inner.creation(),
+        ) else {
+            return NativeCallableResult::Raised {
+                class_atom: ATOM_ERROR,
+                reason: RawWord::atom(ATOM_BADARG),
+            };
+        };
+
+        let Ok(_recursion_guard) = ActiveMutGuard::enter(self.uniq) else {
+            return NativeCallableResult::Busy;
+        };
+
+        // Short custody take: NEVER holds `self.state` while running user code!
+        let mut f = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match &*guard {
+                    MutCustody::Closed => return NativeCallableResult::Closed,
+                    MutCustody::Poisoned => return NativeCallableResult::Poisoned,
+                    MutCustody::InUse { holder_pid, .. } => {
+                        if *holder_pid == caller_pid {
+                            return NativeCallableResult::Busy;
+                        }
+                        let (next_g, timeout_res) = self
+                            .cv
+                            .wait_timeout(guard, Duration::from_millis(5))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_g;
+                        if timeout_res.timed_out() && matches!(*guard, MutCustody::InUse { .. }) {
+                            return NativeCallableResult::Busy;
+                        }
+                    }
+                    MutCustody::Idle(_) => {
+                        let prev = core::mem::replace(
+                            &mut *guard,
+                            MutCustody::InUse {
+                                holder_pid: caller_pid,
+                                close_after: false,
+                            },
+                        );
+                        let MutCustody::Idle(taken) = prev else {
+                            unreachable!()
+                        };
+                        break taken;
+                    }
+                }
+            }
+        };
+
+        let run_res = catch_unwind(AssertUnwindSafe(|| f(decoded).into_callback_result()));
+
+        match run_res {
+            Ok(cb_out) => {
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let should_close = matches!(
+                        *guard,
+                        MutCustody::InUse {
+                            close_after: true,
+                            ..
+                        } | MutCustody::Closed
+                    );
+                    if should_close {
+                        *guard = MutCustody::Closed;
+                        drop(f);
+                    } else {
+                        *guard = MutCustody::Idle(f);
+                    }
+                    self.cv.notify_one();
+                }
+                match cb_out {
+                    Ok(out) => match encode_on_region_owner(&out, heap, atoms, resources) {
+                        Ok(w) => NativeCallableResult::Returned(w),
+                        Err(_) => NativeCallableResult::Raised {
+                            class_atom: ATOM_ERROR,
+                            reason: RawWord::atom(atoms.intern("system_limit")),
+                        },
+                    },
+                    Err(cb_err) => cb_err.into_callable_result(heap, atoms, resources),
+                }
+            }
+            Err(panic_payload) => {
+                drop(f);
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = MutCustody::Poisoned;
+                    self.cv.notify_all();
+                }
+                let det = rust_panic_exit_reason(heap, atoms, &*panic_payload);
+                let reason = det.materialize_into(heap);
+                NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason,
+                }
+            }
+        }
+    }
+}
+
+/// Mode 4: Single-shot `FnOnce + Send + 'static`.
+enum OnceCustody<F> {
+    Available(F),
+    Consumed,
+    Closed,
+}
+
+struct OnceFnCallable<Args, Out, R, F> {
+    arity: u8,
+    uniq: u128,
+    creator_pid: RawWord,
+    inner: Arc<CoreNodeInner>,
+    state: Mutex<OnceCustody<F>>,
+    _marker: PhantomData<fn(Args) -> (Out, R)>,
+}
+
+impl<Args, Out, R, F> NativeCallableObj for OnceFnCallable<Args, Out, R, F>
+where
+    Args: FunArgs,
+    Out: BeamEncode + Send + 'static,
+    R: IntoCallbackReturn<Out> + 'static,
+    F: FnOnce(Args) -> R + Send + 'static,
+{
+    fn arity(&self) -> u8 {
+        self.arity
+    }
+    fn uniq(&self) -> u128 {
+        self.uniq
+    }
+    fn creator_pid(&self) -> RawWord {
+        self.creator_pid
+    }
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, OnceCustody::Available(_)) {
+            *guard = OnceCustody::Closed;
+        }
+    }
+    fn is_closed(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*guard, OnceCustody::Closed)
+    }
+    fn invoke(
+        &self,
+        _caller_pid: RawWord,
+        args: &[RawWord],
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult {
+        // Arity was already checked in `exec_call_fun_impl`; now check `BeamDecode` BEFORE
+        // claiming the `FnOnce` body! First verify it hasn't already been consumed/closed:
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                OnceCustody::Closed => return NativeCallableResult::Closed,
+                OnceCustody::Consumed => return NativeCallableResult::Consumed,
+                OnceCustody::Available(_) => {}
+            }
+        }
+        let Ok(decoded) = Args::decode_args(
+            args,
+            heap,
+            &self.inner.atoms,
+            &self.inner.resources,
+            &self.inner.nodes,
+            &self.inner.node_atom,
+            self.inner.creation(),
+        ) else {
+            return NativeCallableResult::Raised {
+                class_atom: ATOM_ERROR,
+                reason: RawWord::atom(ATOM_BADARG),
+            };
+        };
+
+        let f = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match core::mem::replace(&mut *guard, OnceCustody::Consumed) {
+                OnceCustody::Available(f) => f,
+                OnceCustody::Consumed => return NativeCallableResult::Consumed,
+                OnceCustody::Closed => {
+                    *guard = OnceCustody::Closed;
+                    return NativeCallableResult::Closed;
+                }
+            }
+        };
+
+        match catch_unwind(AssertUnwindSafe(|| f(decoded).into_callback_result())) {
+            Ok(Ok(out)) => match encode_on_region_owner(&out, heap, atoms, resources) {
+                Ok(w) => NativeCallableResult::Returned(w),
+                Err(_) => NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: RawWord::atom(atoms.intern("system_limit")),
+                },
+            },
+            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, atoms, resources),
+            Err(panic_payload) => {
+                let det = rust_panic_exit_reason(heap, atoms, &*panic_payload);
+                let reason = det.materialize_into(heap);
+                NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason,
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Mode 5: Zero-Unsafe Scoped Callbacks (`Node::with_callback_scope`)
+// ============================================================================
+
+enum ScopeReply {
+    Returned(DetachedTermSlab),
+    Err(CallbackError),
+    Panicked(String),
+    Closed,
+}
+
+struct ScopeCallReq {
+    slot_idx: usize,
+    arg_slabs: Vec<DetachedTermSlab>,
+    reply_tx: mpsc::SyncSender<ScopeReply>,
+}
+
+struct ScopeGate {
+    closed: AtomicBool,
+    in_flight: AtomicUsize,
+    done_mtx: Mutex<()>,
+    done_cv: Condvar,
+}
+
+impl ScopeGate {
+    fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            done_mtx: Mutex::new(()),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    fn try_enter(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if self.closed.load(Ordering::Acquire) {
+            if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _g = self.done_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                self.done_cv.notify_all();
+            }
+            return false;
+        }
+        true
+    }
+
+    fn leave(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = self.done_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn fence_and_drain(&self) {
+        self.closed.store(true, Ordering::Release);
+        let mut guard = self.done_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        while self.in_flight.load(Ordering::Acquire) > 0 {
+            guard = self.done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct ScopedProxyCallable {
+    arity: u8,
+    uniq: u128,
+    creator_pid: RawWord,
+    slot_idx: usize,
+    local_closed: AtomicBool,
+    gate: Arc<ScopeGate>,
+    req_tx: Mutex<Option<mpsc::Sender<ScopeCallReq>>>,
+    inner: Arc<CoreNodeInner>,
+}
+
+impl NativeCallableObj for ScopedProxyCallable {
+    fn arity(&self) -> u8 {
+        self.arity
+    }
+    fn uniq(&self) -> u128 {
+        self.uniq
+    }
+    fn creator_pid(&self) -> RawWord {
+        self.creator_pid
+    }
+    fn close(&self) {
+        self.local_closed.store(true, Ordering::Release);
+        let _ = self.req_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    fn is_closed(&self) -> bool {
+        self.local_closed.load(Ordering::Acquire) || self.gate.closed.load(Ordering::Acquire)
+    }
+    fn invoke(
+        &self,
+        _caller_pid: RawWord,
+        args: &[RawWord],
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+    ) -> NativeCallableResult {
+        if self.local_closed.load(Ordering::Acquire) || !self.gate.try_enter() {
+            return NativeCallableResult::Closed;
+        }
+        struct LeaveGuard<'a>(&'a ScopeGate);
+        impl Drop for LeaveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.leave();
+            }
+        }
+        let _leave = LeaveGuard(&self.gate);
+
+        let Some(tx) = self
+            .req_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return NativeCallableResult::Closed;
+        };
+
+        let mut arg_slabs = Vec::with_capacity(args.len());
+        for &w in args {
+            let det = DetachedTerm::from_owner(heap, w);
+            let Some(slab) = crate::sdk::detached_to_slab(&det) else {
+                return NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: RawWord::atom(ATOM_BADARG),
+                };
+            };
+            arg_slabs.push(slab);
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(ScopeCallReq {
+                slot_idx: self.slot_idx,
+                arg_slabs,
+                reply_tx,
+            })
+            .is_err()
+        {
+            return NativeCallableResult::Closed;
+        }
+        let Ok(reply) = reply_rx.recv() else {
+            return NativeCallableResult::Closed;
+        };
+        let _ = &self.inner;
+        match reply {
+            ScopeReply::Returned(slab) => {
+                let Some((Ok(mut root), ov)) = heap.with_heap_mut(|hm| slab.copy_into_heap(hm))
+                else {
+                    return NativeCallableResult::Raised {
+                        class_atom: ATOM_ERROR,
+                        reason: RawWord::atom(atoms.intern("system_limit")),
+                    };
+                };
+                if let Some(ov_ref) = ov {
+                    let mut roots = [root];
+                    heap.collect_minor(&mut roots, Some(&ov_ref));
+                    root = roots[0];
+                }
+                NativeCallableResult::Returned(root)
+            }
+            ScopeReply::Err(cb_err) => cb_err.into_callable_result(heap, atoms, resources),
+            ScopeReply::Panicked(msg) => {
+                let tup = (
+                    Atom::known("rust_panic"),
+                    dreamvm_nif::Bytes::from(msg.into_bytes()),
+                );
+                let reason = encode_on_region_owner(&tup, heap, atoms, resources)
+                    .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
+                NativeCallableResult::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason,
+                }
+            }
+            ScopeReply::Closed => NativeCallableResult::Closed,
+        }
+    }
+}
+
+type ScopedHandler<'scope> = Box<dyn Fn(&[DetachedTermSlab]) -> ScopeReply + Send + 'scope>;
+
+enum ScopeControlMsg<'scope> {
+    Register(ScopedHandler<'scope>),
+    Shutdown,
+}
+
+/// Scope handle passed to [`Node::with_callback_scope`], allowing closures to borrow
+/// stack locals for `'scope` with zero `unsafe`.
+pub struct CallbackScope<'scope> {
+    node: Node,
+    gate: Arc<ScopeGate>,
+    ctrl_tx: mpsc::Sender<ScopeControlMsg<'scope>>,
+    req_tx: mpsc::Sender<ScopeCallReq>,
+    next_slot: AtomicUsize,
+}
+
+impl<'scope> CallbackScope<'scope> {
+    /// Registers a `'scope`-borrowing Rust closure callable from BEAM until the scope exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped or [`CallbackError::ArityOutOfRange`]
+    /// if static arity is absent.
+    pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'scope,
+        F: Fn(Args) -> R + Send + 'scope,
+    {
+        let inner = &self.node.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallbackError::VmStopped);
+        }
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let inner_arc = Arc::clone(inner);
+        let handler: ScopedHandler<'scope> = Box::new(move |slabs: &[DetachedTermSlab]| {
+            let mut temp = RegionOwner::with_capacity(64, 8);
+            let mut words = Vec::with_capacity(slabs.len());
+            for s in slabs {
+                let Some((Ok(mut w), ov)) = temp.with_heap_mut(|hm| s.copy_into_heap(hm)) else {
+                    return ScopeReply::Err(CallbackError::BadArg);
+                };
+                if let Some(ov_ref) = ov {
+                    words.push(w);
+                    temp.collect_minor(&mut words, Some(&ov_ref));
+                    w = words.pop().unwrap_or(w);
+                }
+                words.push(w);
+            }
+            let Ok(decoded) = Args::decode_args(
+                &words,
+                &temp,
+                &inner_arc.atoms,
+                &inner_arc.resources,
+                &inner_arc.nodes,
+                &inner_arc.node_atom,
+                inner_arc.creation(),
+            ) else {
+                return ScopeReply::Err(CallbackError::BadArg);
+            };
+            match catch_unwind(AssertUnwindSafe(|| f(decoded).into_callback_result())) {
+                Ok(Ok(out_val)) => match encode_to_detached_slab_with_node(
+                    &out_val,
+                    Arc::clone(&inner_arc.atoms),
+                    Some(Arc::clone(&inner_arc.resources)),
+                    Some(&inner_arc.nodes),
+                    &inner_arc.node_atom,
+                    inner_arc.creation(),
+                ) {
+                    Ok(slab) => ScopeReply::Returned(slab),
+                    Err(_) => ScopeReply::Err(CallbackError::BadArg),
+                },
+                Ok(Err(cb_err)) => ScopeReply::Err(cb_err),
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_owned()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "scoped callback panicked".to_owned()
+                    };
+                    ScopeReply::Panicked(msg)
+                }
+            }
+        });
+
+        let slot_idx = self.next_slot.fetch_add(1, Ordering::Relaxed);
+        self.ctrl_tx
+            .send(ScopeControlMsg::Register(handler))
+            .map_err(|_| CallbackError::VmStopped)?;
+
+        let callable: Arc<dyn NativeCallableObj> = Arc::new(ScopedProxyCallable {
+            arity,
+            uniq: alloc_uniq128(inner.resources.table_id()),
+            creator_pid: RawWord::local_pid(0, 1, 0),
+            slot_idx,
+            local_closed: AtomicBool::new(false),
+            gate: Arc::clone(&self.gate),
+            req_tx: Mutex::new(Some(self.req_tx.clone())),
+            inner: Arc::clone(inner),
+        });
+        let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
+        Ok(Fun::from_parts(cold, callable))
+    }
+}
+
+// ============================================================================
+// Public Constructors on `Node`, `AsyncCtx`, and `ServiceContext`
+// ============================================================================
+
+impl Node {
+    /// Encodes any [`BeamEncode`] value (including [`Fun`] closures and [`dreamvm_resources::ResourceArc`]
+    /// handles) into a VM-bound [`OwnedTerm`] preserving this node's atom, resource, and node tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if `value` fails encoding (such as a non-finite float).
+    pub fn encode_term<T: BeamEncode>(&self, value: &T) -> Result<OwnedTerm, CoreEncodeError> {
+        let n = &self.core.inner;
+        let slab = encode_to_detached_slab_with_node(
+            value,
+            Arc::clone(&n.atoms),
+            Some(Arc::clone(&n.resources)),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation(),
+        )?;
+        Ok(OwnedTerm::from_vm_slab(
+            slab,
+            Arc::clone(&n.atoms),
+            Some(Arc::clone(&n.resources)),
+            Some(Arc::clone(&n.nodes)),
+            n.node_atom.clone(),
+            n.creation(),
+        ))
+    }
+
+    pub(crate) fn fun_with_creator<Args, Out, R, F>(
+        &self,
+        creator_pid: RawWord,
+        f: F,
+    ) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: Fn(Args) -> R + Send + Sync + 'static,
+    {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallbackError::VmStopped);
+        }
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let callable: Arc<dyn NativeCallableObj> = Arc::new(SharedFnCallable {
+            arity,
+            uniq: alloc_uniq128(inner.resources.table_id()),
+            creator_pid,
+            closed: AtomicBool::new(false),
+            inner: Arc::clone(inner),
+            body: Mutex::new(Some(Arc::new(f))),
+            _marker: PhantomData,
+        });
+        let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
+        Ok(Fun::from_parts(cold, callable))
+    }
+
+    /// Creates a shared stateless/immutable BEAM-callable Rust closure (`Fn + Send + Sync + 'static`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: Fn(Args) -> R + Send + Sync + 'static,
+    {
+        self.fun_with_creator(RawWord::local_pid(0, 1, 0), f)
+    }
+
+    /// Creates a shared Rust closure with an explicit runtime arity (`0..=255`), receiving
+    /// `Vec<OwnedTerm>` arguments. Supports full 255-argument closures without `.beam` wrappers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::ArityOutOfRange`] if `arity > 255` or [`CallbackError::VmStopped`].
+    pub fn fun_arity<Out, R, F>(
+        &self,
+        arity: usize,
+        f: F,
+    ) -> Result<Fun<Vec<OwnedTerm>, Out>, CallbackError>
+    where
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: Fn(Vec<OwnedTerm>) -> R + Send + Sync + 'static,
+    {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallbackError::VmStopped);
+        }
+        let arity_u8 = u8::try_from(arity).map_err(|_| CallbackError::ArityOutOfRange(arity))?;
+        let callable: Arc<dyn NativeCallableObj> = Arc::new(SharedFnCallable {
+            arity: arity_u8,
+            uniq: alloc_uniq128(inner.resources.table_id()),
+            creator_pid: RawWord::local_pid(0, 1, 0),
+            closed: AtomicBool::new(false),
+            inner: Arc::clone(inner),
+            body: Mutex::new(Some(Arc::new(f))),
+            _marker: PhantomData,
+        });
+        let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
+        Ok(Fun::from_parts(cold, callable))
+    }
+
+    /// Creates an async BEAM-callable Rust closure that executes on the **invoking actor's own
+    /// `Pid`** via `SuspendedContinuation`, preserving `self()`, `pdict`, and Cranelift JIT
+    /// eligibility across `.await` points and child `CallbackCtx::apply*` calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    pub fn fun_async<Args, Out, R, F, Fut>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + Send + 'static,
+        F: Fn(CallbackCtx, Args) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+    {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallbackError::VmStopped);
+        }
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let wrapped: BoxedAsyncCb<Args, Out> = Arc::new(move |ctx, args| {
+            let fut = f(ctx, args);
+            Box::pin(async move { fut.await.into_callback_result() })
+        });
+        let callable: Arc<dyn NativeCallableObj> = Arc::new(AsyncFnCallable {
+            arity,
+            uniq: alloc_uniq128(inner.resources.table_id()),
+            creator_pid: RawWord::local_pid(0, 1, 0),
+            closed: AtomicBool::new(false),
+            node: self.clone(),
+            body: Mutex::new(Some(wrapped)),
+        });
+        let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
+        Ok(Fun::from_parts(cold, callable))
+    }
+
+    /// Creates a stateful `FnMut + Send + 'static` BEAM-callable Rust closure (`!Sync` captures
+    /// supported). Never holds a `Mutex` while user code runs; raises `error:callback_busy` on
+    /// recursive re-entry and `error:callback_poisoned` after a panic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    pub fn fun_mut<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: FnMut(Args) -> R + Send + 'static,
+    {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallbackError::VmStopped);
+        }
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let callable: Arc<dyn NativeCallableObj> = Arc::new(MutFnCallable {
+            arity,
+            uniq: alloc_uniq128(inner.resources.table_id()),
+            creator_pid: RawWord::local_pid(0, 1, 0),
+            inner: Arc::clone(inner),
+            state: Mutex::new(MutCustody::Idle(f)),
+            cv: Condvar::new(),
+            _marker: PhantomData,
+        });
+        let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
+        Ok(Fun::from_parts(cold, callable))
+    }
+
+    /// Creates a single-shot `FnOnce + Send + 'static` BEAM-callable Rust closure.
+    /// Wrong arity (`badarity`) and argument decode failures (`badarg`) reject *before*
+    /// claiming the body; once admitted, subsequent calls raise `error:callback_consumed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    pub fn fun_once<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: FnOnce(Args) -> R + Send + 'static,
+    {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallbackError::VmStopped);
+        }
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let callable: Arc<dyn NativeCallableObj> = Arc::new(OnceFnCallable {
+            arity,
+            uniq: alloc_uniq128(inner.resources.table_id()),
+            creator_pid: RawWord::local_pid(0, 1, 0),
+            inner: Arc::clone(inner),
+            state: Mutex::new(OnceCustody::Available(f)),
+            _marker: PhantomData,
+        });
+        let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
+        Ok(Fun::from_parts(cold, callable))
+    }
+
+    /// Runs `body` with a [`CallbackScope`] whose closures can borrow local stack variables
+    /// for `'scope` (`100%` `#![forbid(unsafe_code)]`). On return or unwind, admission is
+    /// fenced and active calls drain before borrowed locals go out of scope; escaped BEAM
+    /// copies remain valid terms that raise `error:callback_closed` if called later.
+    pub fn with_callback_scope<'scope, T>(
+        &self,
+        body: impl FnOnce(&CallbackScope<'scope>) -> T,
+    ) -> T {
+        let gate = Arc::new(ScopeGate::new());
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<ScopeControlMsg<'scope>>();
+        let (req_tx, req_rx) = mpsc::channel::<ScopeCallReq>();
+        let scope_handle = CallbackScope {
+            node: self.clone(),
+            gate: Arc::clone(&gate),
+            ctrl_tx: ctrl_tx.clone(),
+            req_tx,
+            next_slot: AtomicUsize::new(0),
+        };
+
+        std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                let mut handlers: Vec<ScopedHandler<'scope>> = Vec::new();
+                loop {
+                    // Drain any newly registered handlers first.
+                    while let Ok(msg) = ctrl_rx.try_recv() {
+                        match msg {
+                            ScopeControlMsg::Register(h) => handlers.push(h),
+                            ScopeControlMsg::Shutdown => return,
+                        }
+                    }
+                    match req_rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(req) => {
+                            while let Ok(msg) = ctrl_rx.try_recv() {
+                                match msg {
+                                    ScopeControlMsg::Register(h) => handlers.push(h),
+                                    ScopeControlMsg::Shutdown => {
+                                        let _ = req.reply_tx.send(ScopeReply::Closed);
+                                        return;
+                                    }
+                                }
+                            }
+                            let rep = match handlers.get(req.slot_idx) {
+                                Some(h) => h(&req.arg_slabs),
+                                None => ScopeReply::Closed,
+                            };
+                            let _ = req.reply_tx.send(rep);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+
+            struct DrainOnDrop<'a, 'sc> {
+                gate: &'a ScopeGate,
+                ctrl_tx: &'a mpsc::Sender<ScopeControlMsg<'sc>>,
+            }
+            impl Drop for DrainOnDrop<'_, '_> {
+                fn drop(&mut self) {
+                    self.gate.fence_and_drain();
+                    let _ = self.ctrl_tx.send(ScopeControlMsg::Shutdown);
+                }
+            }
+
+            let drain_guard = DrainOnDrop {
+                gate: &gate,
+                ctrl_tx: &ctrl_tx,
+            };
+            let out = body(&scope_handle);
+            drop(drain_guard);
+            drop(scope_handle);
+            let _ = worker.join();
+            out
+        })
+    }
+}
+
+impl AsyncCtx {
+    /// Creates a shared stateless/immutable BEAM-callable Rust closure attributed to this
+    /// process's `Pid` (`fun_info(F, pid)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: Fn(Args) -> R + Send + Sync + 'static,
+    {
+        self.node().fun_with_creator(self.raw_pid(), f)
+    }
+}
+
+impl ServiceContext<'_> {
+    /// Creates a shared stateless/immutable BEAM-callable Rust closure attributed to this
+    /// service's `Pid` (`fun_info(F, pid)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
+    where
+        Args: FunArgs,
+        Out: BeamEncode + Send + 'static,
+        R: IntoCallbackReturn<Out> + 'static,
+        F: Fn(Args) -> R + Send + Sync + 'static,
+    {
+        self.node().fun_with_creator(self.raw_pid(), f)
+    }
+}

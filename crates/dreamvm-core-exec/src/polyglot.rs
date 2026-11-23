@@ -80,11 +80,22 @@ pub fn poll_polyglot_home_turn(
         )
     }));
     let outcome = turn.unwrap_or_else(|payload| {
-        *self_term_out = Some(rust_panic_exit_reason(
-            &mut actor.exec.heap,
-            atoms,
-            &*payload,
-        ));
+        let panic_det = rust_panic_exit_reason(&mut actor.exec.heap, atoms, &*payload);
+        if let Some(frame) = actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| c.async_fun_beam_stack.last())
+            && matches!(actor.exec.home, ExecutionHome::RustFuture(_))
+        {
+            *frame.outcome_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(dreamvm_core_actor::AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: panic_det,
+                });
+            return TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK));
+        }
+        *self_term_out = Some(panic_det);
         TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
     });
     if send_traced {
@@ -1174,6 +1185,53 @@ fn deliver_boundary_to_current_home(
                     Err((class, DetachedTerm::from_owner(heap, reason)))
                 }
             });
+        }
+        ExecutionHome::Beam(_) => {
+            if let Some(cold) = actor.exec.cold_suspended.as_mut()
+                && let Some(frame) = cold.async_fun_beam_stack.pop()
+            {
+                let written = frame
+                    .outcome_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let resume = match written {
+                    Some(dreamvm_core_actor::AsyncFunOutcome::Returned(val)) => {
+                        dreamvm_core_actor::AsyncFunResume::Returned {
+                            val,
+                            is_tail: frame.is_tail,
+                            tail_dealloc: frame.tail_dealloc,
+                            call_pc: frame.call_pc,
+                        }
+                    }
+                    Some(dreamvm_core_actor::AsyncFunOutcome::Raised { class_atom, reason }) => {
+                        dreamvm_core_actor::AsyncFunResume::Raised {
+                            class_atom,
+                            reason,
+                            call_pc: frame.call_pc,
+                        }
+                    }
+                    None => match boundary {
+                        BoundaryOutcome::Returned(w) => {
+                            dreamvm_core_actor::AsyncFunResume::Returned {
+                                val: DetachedTerm::from_owner(&mut actor.exec.heap, w),
+                                is_tail: frame.is_tail,
+                                tail_dealloc: frame.tail_dealloc,
+                                call_pc: frame.call_pc,
+                            }
+                        }
+                        BoundaryOutcome::Caught { class, reason } => {
+                            dreamvm_core_actor::AsyncFunResume::Raised {
+                                class_atom: class.as_atom().unwrap_or(ATOM_ERROR),
+                                reason: DetachedTerm::from_owner(&mut actor.exec.heap, reason),
+                                call_pc: frame.call_pc,
+                            }
+                        }
+                    },
+                };
+                actor.hot.pc = frame.call_pc;
+                cold.pending_async_fun_resume = Some(resume);
+            }
         }
         _ => {}
     }

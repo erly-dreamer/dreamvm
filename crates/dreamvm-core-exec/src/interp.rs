@@ -248,6 +248,15 @@ pub fn run_turn_with_kernel_osr_tracked(
             Err(out) => return out,
         }
     }
+    if let Some(resumed) =
+        crate::beam_ops::resume_async_native_fun(env, &mut reds, kctx.as_deref_mut())
+    {
+        match resumed {
+            Ok(Some(next_pc)) => pc = next_pc,
+            Ok(None) => pc += 1,
+            Err(out) => return out,
+        }
+    }
 
     if *env.gc_reductions != 0 {
         bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);

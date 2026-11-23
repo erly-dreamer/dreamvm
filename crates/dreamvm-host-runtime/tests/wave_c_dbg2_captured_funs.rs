@@ -1,0 +1,433 @@
+//! End-to-end Wave C `Batch DBG-2` (Part 2) integration suite for First-Class Captured Rust Funs:
+//! - `HDR_CLOSURE` `CLOSURE_FLAG_NATIVE_FUN` (`0` `.beam` wrappers, full `0..=255` arity).
+//! - All 5 constructors (`node.fun` / `cx.fun`, `node.fun_async` same-pid `SuspendedContinuation`
+//!   reentry with Tokio `.await` + `cx.apply_caught` preserving `self()`/`pdict`/JIT eligibility,
+//!   `node.fun_mut` with `callback_busy` on recursion + `callback_poisoned` on panic,
+//!   `node.fun_once` with pre-consume `badarity`/`badarg` + `callback_consumed`, and
+//!   `node.with_callback_scope` with borrowed `'scope` captures + `callback_closed` after exit).
+//! - `is_function/1,2`, `fun_info/1,2` (`{module, dreamvm_native_fun}`), structural equality &
+//!   ordering, GC destructor drop, same-VM `term_to_binary` weak `LOCAL_EXT` roundtrip, and
+//!   cross-VM remote `callback_unavailable`.
+
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use dreamvm_host_runtime::{CallbackCtx, CallbackError, Fun, ShutdownOutcome, Vm, VmConfig};
+use dreamvm_nif::{Bytes, OwnedTerm};
+use erly_symbols::Atom;
+
+const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
+-export([
+    map_with_fun/2,
+    inspect_fun_reflection_and_eq/2,
+    call_arity_255/1,
+    call_async_with_pdict/2,
+    double_it/1,
+    test_fun_mut_recursion_and_poison/2,
+    test_fun_once_semantics/1,
+    stash_in_ets_and_call/1,
+    call_stashed_ets/0,
+    test_t2b_roundtrip/1,
+    decode_and_call_caught/1
+]).
+
+map_with_fun(F, List) ->
+    lists:map(F, List).
+
+inspect_fun_reflection_and_eq(F1, F2) ->
+    true = is_function(F1),
+    true = is_function(F1, 1),
+    false = is_function(F1, 2),
+    {type, local} = erlang:fun_info(F1, type),
+    {module, dreamvm_native_fun} = erlang:fun_info(F1, module),
+    {arity, 1} = erlang:fun_info(F1, arity),
+    CloneEq = (F1 =:= F1),
+    DistinctNeq = (F1 =/= F2),
+    OrdConsistent = ((F1 < F2) xor (F2 < F1)),
+    true = CloneEq andalso DistinctNeq andalso OrdConsistent,
+    ok.
+
+call_arity_255(F255) ->
+    true = is_function(F255, 255),
+    Args = lists:seq(1, 255),
+    erlang:apply(F255, Args).
+
+double_it(X) ->
+    {erlang:self(), erlang:get(trace_tag), X * 2}.
+
+call_async_with_pdict(AsyncFun, Input) ->
+    erlang:put(trace_tag, <<"same_pid_verified">>),
+    CallerPid = erlang:self(),
+    {ChildPid, TagFromChild, Computed} = AsyncFun(Input),
+    true = (CallerPid =:= ChildPid),
+    <<"same_pid_verified">> = TagFromChild,
+    Computed.
+
+test_fun_mut_recursion_and_poison(MutRec, MutPanic) ->
+    %% 1. Normal call increments state; recursive re-entry raises `error:callback_busy`:
+    1 = MutRec(normal),
+    BusyCaught = try MutRec(recurse) catch error:callback_busy -> ok end,
+    ok = BusyCaught,
+    %% State was NOT poisoned by `callback_busy` — subsequent normal call still works!
+    2 = MutRec(normal),
+
+    %% 2. Panicking inside `fun_mut` raises `{rust_panic, _}` and marks state `callback_poisoned`:
+    PanicCaught = try MutPanic(boom) catch error:{rust_panic, _} -> ok end,
+    ok = PanicCaught,
+    PoisonCaught = try MutPanic(normal) catch error:callback_poisoned -> ok end,
+    ok = PoisonCaught,
+    ok.
+
+test_fun_once_semantics(OnceFun) ->
+    %% Wrong arity (`badarity`) and wrong type (`badarg`) MUST NOT consume `OnceFun`!
+    BadArity = try OnceFun(1, 2) catch error:{badarity, _} -> ok end,
+    ok = BadArity,
+    BadArg = try OnceFun(not_an_integer) catch error:badarg -> ok end,
+    ok = BadArg,
+    %% First valid call consumes the `FnOnce` body:
+    142 = OnceFun(42),
+    %% Subsequent call raises `error:callback_consumed`:
+    Consumed = try OnceFun(42) catch error:callback_consumed -> ok end,
+    ok = Consumed,
+    ok.
+
+stash_in_ets_and_call(ScopedFun) ->
+    ok = persistent_term:put(scoped_fun_stashed, ScopedFun),
+    ScopedFun(7).
+
+call_stashed_ets() ->
+    F = persistent_term:get(scoped_fun_stashed),
+    _ = persistent_term:erase(scoped_fun_stashed),
+    true = is_function(F, 1),
+    try F(7)
+    catch Class:Reason -> {caught, Class, Reason}
+    end.
+
+test_t2b_roundtrip(F) ->
+    Bin = erlang:term_to_binary(F, [local]),
+    FDecoded = erlang:binary_to_term(Bin),
+    {FDecoded(10), Bin}.
+
+decode_and_call_caught(Bin) ->
+    F = erlang:binary_to_term(Bin),
+    true = is_function(F, 1),
+    try {ok, F(10)}
+    catch Class:Reason -> {caught, Class, Reason}
+    end.
+"#;
+
+struct DropCounter(Arc<AtomicUsize>);
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let erl_path = tmp.path().join("fun_probe.erl");
+    std::fs::write(&erl_path, FUN_PROBE_ERL).expect("write fun_probe.erl");
+    let st = Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("-o")
+        .arg(tmp.path())
+        .arg(&erl_path)
+        .stdin(Stdio::null())
+        .status()
+        .expect("erlc");
+    assert!(st.success(), "erlc failed");
+    let probe_beam = std::fs::read(tmp.path().join("fun_probe.beam")).expect("read beam");
+
+    let vm = Vm::start(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(probe_beam.clone()),
+    )
+    .await
+    .expect("VM boots");
+    let node = vm.node();
+    let timeout = Duration::from_secs(10);
+
+    // 1. Mode 1 (`node.fun` & `cx.fun`): `lists:map/2`, reflection, equality/ordering, & arity 255!
+    let add7: Fun<(i64,), i64> = node.fun(|(x,): (i64,)| x + 7).expect("node.fun");
+    let add7_other: Fun<(i64,), i64> = node.fun(|(x,): (i64,)| x + 7).expect("node.fun #2");
+
+    let mapped: Vec<i64> = node
+        .with_process(async |proc| {
+            let local_fun = proc.fun(|(x,): (i64,)| x * 10).expect("proc.fun");
+            let v1: Vec<i64> = proc
+                .apply(
+                    "lists",
+                    "map",
+                    &[
+                        proc.node().encode_term(&local_fun).unwrap(),
+                        proc.node().encode_term(&vec![1_i64, 2, 3]).unwrap(),
+                    ],
+                )
+                .await
+                .expect("lists:map proc.fun");
+            assert_eq!(v1, vec![10, 20, 30]);
+            proc.apply(
+                "fun_probe",
+                "map_with_fun",
+                &[
+                    proc.node().encode_term(&add7).unwrap(),
+                    proc.node().encode_term(&vec![1_i64, 2, 3]).unwrap(),
+                ],
+            )
+            .await
+            .expect("map_with_fun")
+        })
+        .await
+        .expect("with_process");
+    assert_eq!(mapped, vec![8, 9, 10]);
+
+    let refl_ok: Atom = node
+        .eval(
+            "fun_probe",
+            "inspect_fun_reflection_and_eq",
+            vec![add7.clone(), add7_other],
+            timeout,
+        )
+        .await
+        .expect("inspect_fun_reflection_and_eq");
+    assert_eq!(refl_ok.as_str(), "ok");
+
+    // Full 255-argument native closure (`0` `.beam` wrappers, no `254` free-var ceiling!):
+    let sum255 = node
+        .fun_arity(255, |args: Vec<OwnedTerm>| {
+            assert_eq!(args.len(), 255);
+            args.iter()
+                .map(|t| t.as_i64().expect("int arg"))
+                .sum::<i64>()
+        })
+        .expect("fun_arity(255)");
+    let total_255: i64 = node
+        .eval("fun_probe", "call_arity_255", vec![sum255], timeout)
+        .await
+        .expect("call_arity_255");
+    assert_eq!(total_255, (255 * 256) / 2);
+
+    // 2. Mode 2 (`node.fun_async`): Tokio `.await` + same-pid `cx.apply_caught` preserving `self()` & `pdict`!
+    let async_fun = node
+        .fun_async(|cx: CallbackCtx, (x,): (i64,)| async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let (child_pid, tag, doubled): (erly_symbols::Pid, Bytes, i64) =
+                cx.apply_caught("fun_probe", "double_it", &[x]).await?;
+            Ok::<_, CallbackError>((child_pid, tag, doubled + 1))
+        })
+        .expect("node.fun_async");
+    let async_out: i64 = node
+        .with_process(async |proc| {
+            proc.apply(
+                "fun_probe",
+                "call_async_with_pdict",
+                &[
+                    proc.node().encode_term(&async_fun).unwrap(),
+                    proc.node().encode_term(&20_i64).unwrap(),
+                ],
+            )
+            .await
+            .expect("call_async_with_pdict")
+        })
+        .await
+        .expect("with_process async_fun");
+    assert_eq!(async_out, 41);
+
+    // 3. Mode 3 (`node.fun_mut` with `!Sync` `Cell<i64>` state): recursion -> `callback_busy`, panic -> `callback_poisoned`!
+    let holder: Arc<std::sync::Mutex<Option<Fun<(Atom,), i64>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let holder_cl = Arc::clone(&holder);
+    let node_cl = node.clone();
+    let counter_cell = Cell::new(0_i64); // `!Sync` proof!
+    let mut_rec: Fun<(Atom,), i64> = node
+        .fun_mut(move |(cmd,): (Atom,)| {
+            if cmd.as_str() == "recurse" {
+                let self_f = holder_cl.lock().unwrap().clone().unwrap();
+                // Re-invoke the SAME `fun_mut` while in-flight!
+                return match node_cl.eval_blocking::<_, i64>(
+                    "erlang",
+                    "apply",
+                    &[
+                        node_cl.encode_term(&self_f).unwrap(),
+                        node_cl.encode_term(&vec![Atom::known("normal")]).unwrap(),
+                    ],
+                    Duration::from_secs(2),
+                ) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(CallbackError::Eval(e)),
+                };
+            }
+            let next = counter_cell.get() + 1;
+            counter_cell.set(next);
+            Ok(next)
+        })
+        .expect("fun_mut");
+    *holder.lock().unwrap() = Some(mut_rec.clone());
+
+    let mut_panic: Fun<(Atom,), i64> = node
+        .fun_mut(|(cmd,): (Atom,)| {
+            assert!(cmd.as_str() != "boom", "intentional_fun_mut_panic");
+            1_i64
+        })
+        .expect("fun_mut panic");
+
+    let mut_ok: Atom = node
+        .eval(
+            "fun_probe",
+            "test_fun_mut_recursion_and_poison",
+            vec![mut_rec, mut_panic],
+            timeout,
+        )
+        .await
+        .expect("test_fun_mut_recursion_and_poison");
+    assert_eq!(mut_ok.as_str(), "ok");
+    // Break `holder -> Fun -> holder` cycle via `FunControl::close()`!
+    holder.lock().unwrap().take().unwrap().control().close();
+
+    // 4. Mode 4 (`node.fun_once`): `badarity` & `badarg` do NOT consume; 2nd valid call raises `callback_consumed`!
+    let owned_secret = Box::new(100_i64);
+    let once_fun: Fun<(i64,), i64> = node
+        .fun_once(move |(x,): (i64,)| *owned_secret + x)
+        .expect("fun_once");
+    let once_ok: Atom = node
+        .eval(
+            "fun_probe",
+            "test_fun_once_semantics",
+            vec![once_fun],
+            timeout,
+        )
+        .await
+        .expect("test_fun_once_semantics");
+    assert_eq!(once_ok.as_str(), "ok");
+
+    // 5. Mode 5 (`node.with_callback_scope`): borrows local `'scope` data with `#![forbid(unsafe_code)]`;
+    //    escaped ETS copy raises `error:callback_closed` after scope exits!
+    let node_for_scope = node.clone();
+    let scoped_val = tokio::task::spawn_blocking(move || {
+        let stack_local = vec![10_i64, 20, 30];
+        node_for_scope.with_callback_scope(|scope| {
+            let borrowed_ref: &[i64] = &stack_local;
+            let sf = scope
+                .fun(move |(x,): (i64,)| borrowed_ref.iter().sum::<i64>() + x)
+                .expect("scope.fun");
+            node_for_scope
+                .eval_blocking("fun_probe", "stash_in_ets_and_call", &[sf], timeout)
+                .expect("stash_in_ets_and_call")
+        })
+    })
+    .await
+    .expect("join scope task");
+    let scoped_val: i64 = scoped_val;
+    assert_eq!(scoped_val, 67);
+
+    let (caught_tag, caught_cls, caught_rsn): (Atom, Atom, Atom) = node
+        .eval("fun_probe", "call_stashed_ets", Vec::<i64>::new(), timeout)
+        .await
+        .expect("call_stashed_ets");
+    assert_eq!(caught_tag.as_str(), "caught");
+    assert_eq!(caught_cls.as_str(), "error");
+    assert_eq!(caught_rsn.as_str(), "callback_closed");
+
+    // 6. GC drop cleanup + same-VM weak `LOCAL_EXT` `term_to_binary` + cross-VM `callback_unavailable`:
+    let drops = Arc::new(AtomicUsize::new(0));
+    let wire_bytes: Bytes = {
+        let guard = DropCounter(Arc::clone(&drops));
+        let transient_fun: Fun<(i64,), i64> = node
+            .fun(move |(x,): (i64,)| {
+                let _keep = &guard;
+                x + 5
+            })
+            .expect("transient fun");
+        // Live same-VM `term_to_binary(F, [local])` -> `binary_to_term` roundtrips and invokes!
+        let (live_val, raw_bin): (i64, Bytes) = node
+            .eval(
+                "fun_probe",
+                "test_t2b_roundtrip",
+                vec![transient_fun],
+                timeout,
+            )
+            .await
+            .expect("test_t2b_roundtrip");
+        assert_eq!(live_val, 15);
+        raw_bin
+    };
+
+    // Once Rust `Fun` + ephemeral `eval` process drop, finalizer drain drops `DropCounter`
+    // and decoding `wire_bytes` later on the SAME VM raises `error:callback_closed` (no immortal leak!):
+    for _ in 0..20 {
+        if drops.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        let _: bool = node
+            .eval("erlang", "garbage_collect", Vec::<i64>::new(), timeout)
+            .await
+            .unwrap_or(true);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "expected NativeCallable destructor to run"
+    );
+
+    let (t2b_tag, t2b_cls, t2b_rsn): (Atom, Atom, Atom) = node
+        .eval(
+            "fun_probe",
+            "decode_and_call_caught",
+            vec![wire_bytes],
+            timeout,
+        )
+        .await
+        .expect("decode_and_call_caught after drop");
+    assert_eq!(
+        (t2b_tag.as_str(), t2b_cls.as_str(), t2b_rsn.as_str()),
+        ("caught", "error", "callback_closed")
+    );
+
+    // Cross-node / foreign-VM decode of non-local `term_to_binary(Fun)` raises `error:callback_unavailable`!
+    let live_foreign_fun: Fun<(i64,), i64> = node.fun(|(x,): (i64,)| x + 1).expect("foreign fun");
+    let non_local_bin: Bytes = node
+        .eval(
+            "erlang",
+            "term_to_binary",
+            vec![live_foreign_fun.clone()],
+            timeout,
+        )
+        .await
+        .expect("non-local term_to_binary");
+    let vm2 = Vm::start(
+        VmConfig::new()
+            .node_name("other_vm@127.0.0.1")
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(probe_beam),
+    )
+    .await
+    .expect("VM2 boots");
+    let (rem_tag, rem_cls, rem_rsn): (Atom, Atom, Atom) = vm2
+        .node()
+        .eval(
+            "fun_probe",
+            "decode_and_call_caught",
+            vec![non_local_bin],
+            timeout,
+        )
+        .await
+        .expect("remote decode_and_call_caught");
+    assert_eq!(
+        (rem_tag.as_str(), rem_cls.as_str(), rem_rsn.as_str()),
+        ("caught", "error", "callback_unavailable")
+    );
+
+    assert_eq!(
+        vm2.stop().await.expect("stop vm2"),
+        ShutdownOutcome::Drained
+    );
+    assert_eq!(vm.stop().await.expect("stop vm"), ShutdownOutcome::Drained);
+}

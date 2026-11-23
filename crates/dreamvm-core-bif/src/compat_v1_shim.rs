@@ -2850,6 +2850,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
                         dst_st.retain_magic_payload(id, &payload);
                     }
                 }
+                ColdKind::NativeCallable => {}
             }
         }
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(copied)))
