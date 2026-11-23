@@ -4,6 +4,7 @@
 
 mod application_boot;
 mod bif_contract;
+mod bounded_eval_and_initial_call;
 mod compile_and_load;
 mod distribution_seams;
 mod dreamvm_native_get_state;

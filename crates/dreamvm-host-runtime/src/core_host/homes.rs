@@ -3867,7 +3867,7 @@ impl CoreNode {
             }
         }
 
-        let (target, young_cap, old_cap) = match spec.kind {
+        let (target, young_cap, old_cap, init_mod, init_fun, init_arity) = match spec.kind {
             CoreProcessSpecKind::Async(factory) => {
                 let inner = Arc::clone(&self.inner);
                 let home = AsyncFutureHome::new(raw_pid, Arc::clone(dir), move |handle| {
@@ -3892,11 +3892,25 @@ impl CoreNode {
                         }),
                     }
                 });
-                (SpawnTarget::RustFuture(Box::new(home)), 256, 256)
+                (
+                    SpawnTarget::RustFuture(Box::new(home)),
+                    256,
+                    256,
+                    "dreamvm_native",
+                    "async_task",
+                    0,
+                )
             }
             CoreProcessSpecKind::Thread { body, finalizer } => {
                 match self.start_thread_home(raw_pid, body, finalizer) {
-                    Ok(bridge) => (SpawnTarget::RustThread(bridge), 128, 128),
+                    Ok(bridge) => (
+                        SpawnTarget::RustThread(bridge),
+                        128,
+                        128,
+                        "dreamvm_native",
+                        "thread",
+                        0,
+                    ),
                     Err(error) => {
                         dir.release_pid(raw_pid);
                         return Err(error);
@@ -3914,9 +3928,23 @@ impl CoreNode {
                     }
                 }
                 let coro = BoxedCoro(coro_builder(Arc::clone(&self.inner)));
-                (SpawnTarget::RustFiber(Box::new(coro)), 64, 128)
+                (
+                    SpawnTarget::RustFiber(Box::new(coro)),
+                    64,
+                    128,
+                    "dreamvm_fiber",
+                    "boot",
+                    1,
+                )
             }
         };
+        if let Some(slot) = dir.slot_for_pid(raw_pid) {
+            slot.set_initial_call(
+                self.inner.atoms.intern(init_mod),
+                self.inner.atoms.intern(init_fun),
+                init_arity,
+            );
+        }
         let initial_link = spec
             .initial_link
             .and_then(|parent| link_at_spawn(dir, parent, raw_pid).then_some(parent));
@@ -4123,6 +4151,13 @@ impl CoreNode {
             },
         });
 
+        if let Some(slot) = self.inner.dir.slot_for_pid(raw_pid) {
+            slot.set_initial_call(
+                self.inner.atoms.intern("dreamvm_native_service"),
+                self.inner.atoms.intern("init"),
+                1,
+            );
+        }
         self.inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
             pid: raw_pid,
             slot_idx,
@@ -4174,6 +4209,13 @@ impl CoreNode {
             kill: RawWord::atom(self.inner.atoms.intern("kill")),
             finished: false,
         };
+        if let Some(slot) = dir.slot_for_pid(raw_pid) {
+            slot.set_initial_call(
+                self.inner.atoms.intern("dreamvm_native"),
+                self.inner.atoms.intern("with_process"),
+                0,
+            );
+        }
         dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid: raw_pid,
             slot_idx,
@@ -4316,6 +4358,16 @@ impl CoreNode {
             }
             CorePoolBackend::Native(_) => return Err(EvalError::Unavailable),
         };
+        if let (Ok(arity), Some(slot)) = (
+            u8::try_from(args.len()),
+            self.inner.dir.slot_for_pid(runner_pid),
+        ) {
+            slot.set_initial_call(
+                self.inner.atoms.intern(module),
+                self.inner.atoms.intern(function),
+                arity,
+            );
+        }
 
         let deadline = dreamvm_core_actor::instant_after(timeout);
         loop {
@@ -4356,6 +4408,144 @@ impl CoreNode {
             if Instant::now() >= deadline {
                 let _ = self.exit_raw(runner_pid, "kill");
                 return Err(EvalError::Timeout);
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
+    /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam`
+    /// runner actor bounded by [`crate::sdk::EntryBudget`].
+    #[cfg(feature = "beam")]
+    pub fn eval_bounded_slab_blocking(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[DetachedTermSlab],
+        budget: crate::sdk::EntryBudget,
+    ) -> Result<DetachedTermSlab, crate::sdk::BoundedEvalError> {
+        use crate::sdk::BoundedEvalError;
+        const IDLE_POLL: Duration = Duration::from_millis(10);
+
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(BoundedEvalError::Eval(EvalError::VmStopped));
+        }
+        let mut det_args = Vec::with_capacity(args.len());
+        for slab in args {
+            let det =
+                slab_to_detached_term(slab).ok_or(BoundedEvalError::Eval(EvalError::VmStopped))?;
+            det_args.push(det);
+        }
+        let dir = &self.inner.dir;
+        let total_reds = || {
+            dir.shards
+                .iter()
+                .map(|s| s.stats.reductions())
+                .fold(0u64, u64::wrapping_add)
+        };
+        let total_turns = || {
+            dir.shards
+                .iter()
+                .map(|s| s.stats.turns())
+                .fold(0u64, u64::wrapping_add)
+        };
+        let has_active_work = || {
+            dir.shards
+                .iter()
+                .any(|s| s.stats.active_tasks() > 0 || s.has_pending_dirty_signals())
+        };
+        let start_reds = total_reds();
+        let start_turns = total_turns();
+        let mut idle_left = budget.max_idle;
+        let mut charged_timer: Option<u64> = None;
+
+        let runner_pid = match &self.inner.backend {
+            CorePoolBackend::Beam(mtx) => {
+                let guard = mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(pool) = guard.as_ref() else {
+                    return Err(BoundedEvalError::Eval(EvalError::VmStopped));
+                };
+                pool.spawn_beam_mfa(module, function, &det_args)
+            }
+            CorePoolBackend::Native(_) => {
+                return Err(BoundedEvalError::Eval(EvalError::Unavailable));
+            }
+        };
+        if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), dir.slot_for_pid(runner_pid)) {
+            slot.set_initial_call(
+                self.inner.atoms.intern(module),
+                self.inner.atoms.intern(function),
+                arity,
+            );
+        }
+
+        let spawned_at = Instant::now();
+        loop {
+            let rec = match &self.inner.backend {
+                CorePoolBackend::Beam(mtx) => {
+                    let guard = mtx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .as_ref()
+                        .and_then(|p| p.take_completed_record(runner_pid))
+                }
+                CorePoolBackend::Native(_) => None,
+            };
+            if let Some(done) = rec {
+                if let Some(ret_det) = done.normal_return {
+                    return detached_term_to_slab(&ret_det)
+                        .ok_or(BoundedEvalError::Eval(EvalError::VmStopped));
+                }
+                let (class, reason) = match done.uncaught_exception {
+                    Some((class, reason)) => (Some(class), reason),
+                    None => (Some(dreamvm_core_word::ATOM_EXIT), done.exit_reason),
+                };
+                if reason.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
+                    && !self.inner.exported(module, function, args.len())
+                {
+                    return Err(BoundedEvalError::Eval(EvalError::Undef {
+                        module: module.to_owned(),
+                        function: function.to_owned(),
+                        arity: args.len() as u32,
+                    }));
+                }
+                return Err(BoundedEvalError::Eval(self.inner.raised(class, &reason)));
+            }
+            if self.inner.stopped.load(Ordering::Acquire) {
+                return Err(BoundedEvalError::Eval(EvalError::VmStopped));
+            }
+            let used = total_reds().saturating_sub(start_reds);
+            if used > budget.max_reductions {
+                let _ = self.exit_raw(runner_pid, "kill");
+                return Err(BoundedEvalError::ReductionLimit { used });
+            }
+            let started_running =
+                total_turns() > start_turns || spawned_at.elapsed() >= Duration::from_millis(5);
+            if started_running && !has_active_work() {
+                if let Some(deadline) = dir.earliest_bif_timer_deadline() {
+                    let now_ms = dir.current_clock_ms();
+                    let wait = Duration::from_millis(deadline.saturating_sub(now_ms));
+                    if charged_timer != Some(deadline) {
+                        let Some(rem) = idle_left.checked_sub(wait) else {
+                            let _ = self.exit_raw(runner_pid, "kill");
+                            return Err(BoundedEvalError::IdleLimit);
+                        };
+                        idle_left = rem;
+                        charged_timer = Some(deadline);
+                    }
+                } else {
+                    let step = idle_left.min(IDLE_POLL);
+                    if step.is_zero() {
+                        let _ = self.exit_raw(runner_pid, "kill");
+                        return Err(BoundedEvalError::IdleLimit);
+                    }
+                    let t0 = Instant::now();
+                    std::thread::sleep(step.min(Duration::from_millis(2)));
+                    idle_left = idle_left.saturating_sub(t0.elapsed());
+                    continue;
+                }
             }
             std::thread::sleep(Duration::from_micros(250));
         }

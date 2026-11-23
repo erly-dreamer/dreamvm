@@ -45,6 +45,10 @@ dedicated BEAM interpreter stacks).
   admit BEAM processes on
   the actor scheduler and return typed `CoreExecOutcome` results (`Value`,
   `Exception`, or `Halted`) without terminating the embedding Rust process.
+- `Vm::run_scheduled_etf_bounded` runs `Vm::run_scheduled_etf` under an
+  `EntryBudget` of cumulative reductions and idle wait time, returning
+  `BoundedRunError::ReductionLimit` or `BoundedRunError::IdleLimit` once the
+  entry exceeds either limit.
 - `Vm::park_daemon_until_halt_or_stop` drives long-lived daemon and distributed
   node execution across the configured scheduler worker threads until an explicit
   halt or stop signal arrives.

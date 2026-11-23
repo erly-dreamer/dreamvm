@@ -40,7 +40,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:resume_host/6` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
-## The Rust SDK surface: `dreamvm-native` (216 items, 12 modules)
+## The Rust SDK surface: `dreamvm-native` (218 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -196,7 +196,7 @@ The named modules below remain the complete facade.
 | `VmClusterError` | `dreamvm-node` |
 | `VmNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 86 items)
+### `dreamvm_native::process` (tier `experimental`, 88 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -205,6 +205,7 @@ The named modules below remain the complete facade.
 | `AtomError` | `erly-symbols` |
 | `AtomInternError` | `dreamvm-host-runtime` |
 | `AutoShutdown` | `dreamvm-host-runtime` |
+| `BoundedEvalError` | `dreamvm-host-runtime` |
 | `CallCons` | `dreamvm-host-runtime` |
 | `CallError` | `dreamvm-host-runtime` |
 | `Child` | `dreamvm-host-runtime` |
@@ -218,6 +219,7 @@ The named modules below remain the complete facade.
 | `CoreNode` | `dreamvm-host-runtime` |
 | `DEFAULT_STACK_BYTES` | `dreamvm-host-runtime` |
 | `DispatchTypedCalls` | `dreamvm-host-runtime` |
+| `EntryBudget` | `dreamvm-host-runtime` |
 | `EvalError` | `dreamvm-host-runtime` |
 | `Fiber` | `dreamvm-host-runtime` |
 | `FiberApplyError` | `dreamvm-host-runtime` |

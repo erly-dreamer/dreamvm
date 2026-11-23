@@ -77,7 +77,8 @@ home:
   `HandleCall`, `calls!`, `ServiceSpec`, `ServiceStart`, `TypedCallReply`,
   `TypedAction`, `TypedHibernate`), supervision and `SpecError`, the
   destination vocabulary (`IntoNodeDest`, `NodeDest`, `RESOLVE_TIMEOUT`,
-  `MultiCallOutcome`), the call, send, wait, resolve, spawn, eval, compile,
+  `MultiCallOutcome`), the call, send, wait, resolve, spawn, eval (`EvalError`,
+  `BoundedEvalError`, `EntryBudget`), compile,
   effect, receive, pid-scope, atom, and reference errors, `ProcessMonitor`,
   the OS-signal trap vocabulary (`OsSignal`, `SignalTrap`, `SignalStream`,
   `TrapSignalError`),

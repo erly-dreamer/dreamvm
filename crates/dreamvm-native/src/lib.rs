@@ -649,7 +649,9 @@ pub mod process {
     //! ## Running BEAM code
     //!
     //! [`Node::eval`] runs an exported function in an isolated BEAM process
-    //! and reports [`EvalError`]. [`Node::compile_and_load`] compiles one
+    //! and reports [`EvalError`]; [`Node::eval_bounded`] bounds cumulative
+    //! reductions and idle wait time with [`EntryBudget`] and reports
+    //! [`BoundedEvalError`]. [`Node::compile_and_load`] compiles one
     //! Erlang module from source through OTP's scanner, parser, and compiler
     //! and loads it, reporting the failed [`CompileStage`] in a
     //! [`CompileError`]; the OTP `stdlib` and `compiler` applications must be
@@ -663,13 +665,13 @@ pub mod process {
     pub use crate::register_service;
     pub use dreamvm_fiber::FiberDest;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AtomInternError, AutoShutdown, CallCons, CallError, Child, ChildType,
-        CompileError, CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep,
-        CoreNode, DEFAULT_STACK_BYTES, DispatchTypedCalls, EvalError, Fiber, FiberApplyError,
-        FiberCallError, FiberExit, FiberSendError, HandleCall, HibernateAfter, IntoNodeDest,
-        IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome, NoMessage, Node, NodeDest,
-        NodeDestError, PidScopeError, ProcessEffectError, ProcessHandle, ProcessHome,
-        ProcessMonitor, ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout,
+        AsyncCtx, AtomInternError, AutoShutdown, BoundedEvalError, CallCons, CallError, Child,
+        ChildType, CompileError, CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx,
+        CoreFiberStep, CoreNode, DEFAULT_STACK_BYTES, DispatchTypedCalls, EntryBudget, EvalError,
+        Fiber, FiberApplyError, FiberCallError, FiberExit, FiberSendError, HandleCall,
+        HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome,
+        NoMessage, Node, NodeDest, NodeDestError, PidScopeError, ProcessEffectError, ProcessHandle,
+        ProcessHome, ProcessMonitor, ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout,
         ReferenceMintError, RegisteredNameOwner, ResolveError, RestartType, SendError,
         ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError,
         SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,

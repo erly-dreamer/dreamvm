@@ -445,6 +445,40 @@ pub enum EvalError {
     },
 }
 
+/// Reduction and idle-wait budget for [`Node::eval_bounded`] and
+/// [`Node::eval_bounded_blocking`].
+///
+/// - `max_reductions` bounds cumulative VM reductions while the evaluation runs,
+///   checked between scheduler turns.
+/// - `max_idle` bounds time spent with nothing runnable. Runnable processes
+///   never consume the idle budget, so host load does not exhaust it.
+/// - Neither limit interrupts native code that does not yield, and neither
+///   bounds memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntryBudget {
+    /// Maximum reductions the evaluation may consume.
+    pub max_reductions: u64,
+    /// Maximum time the evaluation may wait with nothing runnable.
+    pub max_idle: Duration,
+}
+
+/// Why [`Node::eval_bounded`] or [`Node::eval_bounded_blocking`] ended without a decoded value.
+#[derive(Debug, thiserror::Error)]
+pub enum BoundedEvalError {
+    /// Underlying [`EvalError`] from [`Node::eval`].
+    #[error(transparent)]
+    Eval(#[from] EvalError),
+    /// The run consumed more reductions than `budget.max_reductions`.
+    #[error("evaluation used {used} reductions, more than its budget allows")]
+    ReductionLimit {
+        /// Reductions consumed when the runner was stopped.
+        used: u64,
+    },
+    /// Nothing was runnable and waiting exceeded `budget.max_idle`.
+    #[error("evaluation would have waited longer than its idle budget")]
+    IdleLimit,
+}
+
 // ============================================================================
 // Process Homes Typestate (`ProcessSpec<H>`, `ProcessHome`, `AsyncCtx`, `ThreadCtx`)
 // ============================================================================
@@ -3687,6 +3721,15 @@ where
         .ok_or(SpawnError::ProcessLimitReached)?;
     if let Some(type_atom) = native_type {
         inner.dir.set_native_type_name(raw_pid, type_atom);
+        if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
+            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 0);
+        }
+    } else if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
+        slot.set_initial_call(
+            inner.atoms.intern(NATIVE_SERVICE_MODULE),
+            inner.atoms.intern("init"),
+            1,
+        );
     }
     if let Some(ref name) = reg_name
         && let Err(conflict) = node.register_reserved(name, raw_pid)
@@ -6167,6 +6210,13 @@ impl Node {
             }
         })?;
         let sup_raw_pid = core_handle.raw_pid();
+        if let Some(slot) = self.core.inner.dir.slot_for_pid(sup_raw_pid) {
+            slot.set_initial_call(
+                self.core.inner.atoms.intern("dreamvm_native"),
+                self.core.inner.atoms.intern("supervisor"),
+                0,
+            );
+        }
 
         match wait.recv(&startup_rx, None) {
             Ok(Ok(())) => {
@@ -6362,6 +6412,114 @@ impl Node {
         tokio::task::spawn_blocking(move || node.eval_blocking(&m, &f, &args, timeout))
             .await
             .map_err(|_| EvalError::VmStopped)?
+    }
+
+    /// Evaluates `module:function(args)` synchronously on an isolated `.beam`
+    /// runner under an [`EntryBudget`] of reductions and idle wait time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedEvalError::Eval`] for ordinary evaluation errors,
+    /// [`BoundedEvalError::ReductionLimit`] once cumulative reductions exceed
+    /// `budget.max_reductions`, or [`BoundedEvalError::IdleLimit`] when nothing
+    /// is runnable and waiting exceeds `budget.max_idle`.
+    pub fn eval_bounded_blocking<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        budget: EntryBudget,
+    ) -> Result<Resp, BoundedEvalError>
+    where
+        A: BeamEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (module, function, args, budget);
+            Err(BoundedEvalError::Eval(EvalError::Unavailable))
+        }
+        #[cfg(feature = "beam")]
+        {
+            Atom::from_utf8(module.as_bytes()).map_err(|source| {
+                BoundedEvalError::Eval(EvalError::InvalidModuleName {
+                    name: module.to_owned(),
+                    source,
+                })
+            })?;
+            Atom::from_utf8(function.as_bytes()).map_err(|source| {
+                BoundedEvalError::Eval(EvalError::InvalidFunctionName {
+                    name: function.to_owned(),
+                    source,
+                })
+            })?;
+            crate::blocking::run(|| {
+                let n = &self.core.inner;
+                let mut slabs = Vec::with_capacity(args.len());
+                for a in args {
+                    slabs.push(
+                        encode_to_detached_slab_with_node(
+                            a,
+                            Arc::clone(&n.atoms),
+                            Some(Arc::clone(&n.resources)),
+                            Some(&n.nodes),
+                            &n.node_atom,
+                            n.creation(),
+                        )
+                        .map_err(|e| BoundedEvalError::Eval(EvalError::Encode(e)))?,
+                    );
+                }
+                let reply_slab = self
+                    .core
+                    .eval_bounded_slab_blocking(module, function, &slabs, budget)?;
+                let scratch = TurnByteScratch::new();
+                reply_slab
+                    .with_turn_read(&[], |read, root| {
+                        let dec = TurnDecoder::new(read, &n.atoms, &scratch)
+                            .with_local_node(&n.node_atom, n.creation())
+                            .with_shared_cold_table(&n.resources)
+                            .with_node_table(&n.nodes);
+                        Resp::decode_beam(&dec, root)
+                    })
+                    .map_err(|error| {
+                        BoundedEvalError::Eval(EvalError::Decode {
+                            source: OwnedTerm::from_vm_slab(
+                                reply_slab,
+                                Arc::clone(&n.atoms),
+                                Some(Arc::clone(&n.resources)),
+                                Some(Arc::clone(&n.nodes)),
+                                n.node_atom.clone(),
+                                n.creation(),
+                            ),
+                            error,
+                        })
+                    })
+            })
+        }
+    }
+
+    /// Async twin of [`Self::eval_bounded_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedEvalError`] on evaluation error, reduction limit, or idle limit.
+    pub async fn eval_bounded<A, Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<A>,
+        budget: EntryBudget,
+    ) -> Result<Resp, BoundedEvalError>
+    where
+        A: BeamEncode + Send + 'static,
+        Resp: for<'a> BeamDecode<'a> + Send + 'static,
+    {
+        let node = self.clone();
+        let m = module.to_owned();
+        let f = function.to_owned();
+        tokio::task::spawn_blocking(move || node.eval_bounded_blocking(&m, &f, &args, budget))
+            .await
+            .map_err(|_| BoundedEvalError::Eval(EvalError::VmStopped))?
     }
 
     /// Evaluates a parsed [`Mfa`] synchronously on an isolated `.beam` runner.

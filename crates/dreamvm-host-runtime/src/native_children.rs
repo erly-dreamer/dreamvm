@@ -474,6 +474,9 @@ fn start_native_child<'call>(
             return error_atom(env, "system_limit");
         };
         inner.dir.set_native_type_name(child, type_atom);
+        if let Some(slot) = inner.dir.slot_for_pid(child) {
+            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 0);
+        }
         if !inner.dir.register_name(name_atom, child) {
             inner.dir.release_pid(child);
             return match inner.dir.whereis_name(name_atom) {

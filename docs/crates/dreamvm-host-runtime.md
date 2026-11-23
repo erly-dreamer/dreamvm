@@ -87,10 +87,14 @@ still selects the native pool, and BEAM operations then report
     distribution.
   - `eval` validates module and function names as atoms and runs the MFA in a
     transient runner (`CoreNode::eval_slab_blocking`), polled until its
-    completion record arrives. A deadline kills the runner and returns
-    `EvalError::Timeout`. `EvalError::Undef` names the evaluated function only
-    when it is neither a BIF nor exported. `eval_mfa` rejects an argument count
-    that does not match the `Mfa`'s arity.
+    completion record arrives. The runner stamps `{M, F, length(Args)}` as its
+    `initial_call`. A deadline kills the runner and returns
+    `EvalError::Timeout`. `eval_bounded` and `eval_bounded_blocking` bound the
+    run by an `EntryBudget` of cumulative reductions and idle wait time,
+    killing the runner and returning `BoundedEvalError::ReductionLimit` or
+    `BoundedEvalError::IdleLimit` when either limit is exceeded. `EvalError::Undef`
+    names the evaluated function only when it is neither a BIF nor exported.
+    `eval_mfa` rejects an argument count that does not match the `Mfa`'s arity.
   - `with_process` runs a caller-owned body, which may borrow non-`Send`
     values, as a real process polled by the caller's executor (an external
     `AsyncFutureHome`). The process exits `normal` when the body returns and
