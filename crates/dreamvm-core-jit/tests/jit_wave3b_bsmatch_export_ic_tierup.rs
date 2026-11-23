@@ -794,7 +794,8 @@ fn cranelift_jit_fused_bsmatch_ipv4_unaligned_and_rollback_otp29_parity() {
     run_ipv4_matrix/0,
     run_unaligned_offsets/0,
     run_rollback_cursor_restore/0,
-    run_stream_gc_and_clause_tail_fault/0
+    run_stream_gc_and_clause_tail_fault/0,
+    run_writable_bin_ets_freeze_mid_match/0
 ]).
 
 make_ipv4_pkt(PayLen, Seq) ->
@@ -943,6 +944,57 @@ run_stream_gc_and_clause_tail_fault() ->
             end
     end,
     OkScore + TruncScore + NonBinScore.
+
+%% Regression for Round-2 P0: matching an off-heap `BinBacking::Writable` (`> 64B` private append)
+%% across JIT loop iterations that call fast `ets:insert/2` (`BinStore::freeze_to_shared`), which
+%% replaces `Writable(TrackedBinVec)` with `Shared(Arc<...>)` and frees `TrackedBinVec` without
+%% reallocating `heap.young` or `heap.old`!
+build_writable_ipv4_stream(0, _Salt, Acc) ->
+    Acc;
+build_writable_ipv4_stream(N, Salt, Acc) ->
+    Seq = (N + Salt) band 16#FF,
+    Frame = <<4:4, 5:4, Seq:8, 40:16/big, (2000 + N):16/big,
+              16#4000:16/big, 64:8, 17:8, (16#1100 + Seq):16/big,
+              16#0A010203:32/big, 16#0A040506:32/big,
+              "abcdefghijklmnopqrst">>,
+    build_writable_ipv4_stream(N - 1, Salt, <<Acc/binary, Frame/binary>>).
+
+parse_fused_and_ets_freeze(<<4:4, Ihl:4, Tos:8, TotalLen:16, Id:16, FlagsFrag:16,
+                             Ttl:8, Proto:8, Csum:16, Src:32, Dst:32,
+                             _Pay:20/binary, Rest/binary>>,
+                           OrigBin, Tab, Step, Acc) ->
+    %% On `Step =:= 1`, `cached_bin_ptr` and `cached_refc_ptr` point at `Writable(TrackedBinVec)`;
+    %% `ets:insert/2` runs on `FastJitBifOutcome::Ok` (no `refresh_raw_views`), freezing `OrigBin`
+    %% to `Shared` and freeing `TrackedBinVec` immediately before the next fused `BsMatch` step!
+    true = ets:insert(Tab, {Step, OrigBin}),
+    V = (Ihl + Tos + TotalLen + Id + FlagsFrag + Ttl + Proto + Csum
+         + (Src band 16#FFFF) + (Dst band 16#FFFF)) band 16#3FFFFFFF,
+    parse_fused_and_ets_freeze(Rest, OrigBin, Tab, Step + 1, (Acc + V) band 16#3FFFFFFF);
+parse_fused_and_ets_freeze(<<>>, _OrigBin, _Tab, _Step, Acc) ->
+    Acc.
+
+walk_u32_and_ets_freeze(<<W:32/big, Rest/binary>>, OrigBin, Tab, Step, Acc) ->
+    true = ets:insert(Tab, {Step, OrigBin}),
+    walk_u32_and_ets_freeze(Rest, OrigBin, Tab, Step + 1, (Acc * 3 + (W band 16#FFFF)) band 16#1FFFFFFF);
+walk_u32_and_ets_freeze(<<>>, _OrigBin, _Tab, _Step, Acc) ->
+    Acc.
+
+writable_freeze_rounds(0, _Tab, Acc) ->
+    Acc;
+writable_freeze_rounds(R, Tab, Acc) ->
+    WBin1 = build_writable_ipv4_stream(8, R * 7, <<>>),
+    S1 = parse_fused_and_ets_freeze(WBin1, WBin1, Tab, 1, 0),
+    WBin2 = build_writable_ipv4_stream(4, R * 13 + 3, <<>>),
+    S2 = walk_u32_and_ets_freeze(WBin2, WBin2, Tab, 500, 0),
+    Saved = ets:lookup_element(Tab, 1, 2),
+    Sz = erlang:byte_size(Saved),
+    writable_freeze_rounds(R - 1, Tab, (Acc + S1 + S2 + Sz) band 16#3FFFFFFF).
+
+run_writable_bin_ets_freeze_mid_match() ->
+    Tab = ets:new(n4_writable_freeze_tab, [set]),
+    Res = writable_freeze_rounds(24, Tab, 0),
+    true = ets:delete(Tab),
+    Res.
 "#;
 
     let beam_bytes = compile_erl_to_beam(&scratch, "n4_fused_bs", n4_erl);
@@ -960,6 +1012,7 @@ run_stream_gc_and_clause_tail_fault() ->
         "run_unaligned_offsets",
         "run_rollback_cursor_restore",
         "run_stream_gc_and_clause_tail_fault",
+        "run_writable_bin_ets_freeze_mid_match",
     ] {
         let expr = format!("n4_fused_bs:{fun}()");
         let otp_val: i64 = eval_otp29_oracle(&[&scratch], &expr).parse().unwrap();

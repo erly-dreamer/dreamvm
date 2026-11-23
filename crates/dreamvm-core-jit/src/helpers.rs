@@ -1069,10 +1069,15 @@ pub extern "C" fn rt_call_ext(
                     if young_ptr != ctx.space_ptrs[0] || old_ptr != ctx.space_ptrs[1] {
                         let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
                         ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
-                        ctx.cached_refc_bin_id = u64::MAX;
-                        ctx.cached_bin_word = u64::MAX;
-                        ctx.cached_bin_ptr = core::ptr::null();
                     }
+                    // Fast BIFs such as `ets:insert/2` or `persistent_term:put/2` can call
+                    // `BinStore::freeze_to_shared` (`Writable` -> `Shared`), freeing the previous
+                    // `TrackedBinVec` backing buffer without moving `young_ptr` or `old_ptr`.
+                    ctx.cached_refc_bin_id = u64::MAX;
+                    ctx.cached_refc_ptr = core::ptr::null();
+                    ctx.cached_refc_len = 0;
+                    ctx.cached_bin_word = u64::MAX;
+                    ctx.cached_bin_ptr = core::ptr::null();
                     if let Some(cold) = ctx.rust_env.exec.cold_suspended.as_mut()
                         && cold.save_calls > 0
                     {
@@ -1478,10 +1483,12 @@ pub extern "C" fn rt_call_bif_site(
                     if young_ptr != ctx.space_ptrs[0] || old_ptr != ctx.space_ptrs[1] {
                         let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
                         ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
-                        ctx.cached_refc_bin_id = u64::MAX;
-                        ctx.cached_bin_word = u64::MAX;
-                        ctx.cached_bin_ptr = core::ptr::null();
                     }
+                    ctx.cached_refc_bin_id = u64::MAX;
+                    ctx.cached_refc_ptr = core::ptr::null();
+                    ctx.cached_refc_len = 0;
+                    ctx.cached_bin_word = u64::MAX;
+                    ctx.cached_bin_ptr = core::ptr::null();
                     return val.0;
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val, heap_start, ov) => {
