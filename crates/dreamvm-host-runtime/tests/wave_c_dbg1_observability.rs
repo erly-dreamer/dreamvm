@@ -172,6 +172,8 @@ const PROBE_ERL: &str = r#"
     check_sensitive_redaction/1,
     check_opaque_inspect/1,
     trigger_crash_incident/0,
+    trigger_sensitive_crash_incident/0,
+    crash_inspectable_scorer/0,
     take_snapshot/1,
     latest_incident/0,
     resource_leaked_count/1
@@ -214,6 +216,25 @@ trigger_crash_incident() ->
     receive
         {'DOWN', Mon, process, Victim, _} ->
             {Parent, Victim}
+    end.
+
+trigger_sensitive_crash_incident() ->
+    Victim = spawn(fun() ->
+        erlang:process_flag(sensitive, true),
+        erlang:error({badmatch, <<"ultra_secret_bearer_token">>})
+    end),
+    Mon = erlang:monitor(process, Victim),
+    receive
+        {'DOWN', Mon, process, Victim, _} -> ok
+    end.
+
+crash_inspectable_scorer() ->
+    {ok, Pid} = dreamvm:spawn_native(dbg1_scorer, 777),
+    true = erlang:unlink(Pid),
+    Mon = erlang:monitor(process, Pid),
+    erlang:exit(Pid, abnormal_inspect_probe),
+    receive
+        {'DOWN', Mon, process, Pid, _} -> ok
     end.
 
 take_snapshot(Opts) ->
@@ -537,6 +558,75 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
             .any(|t| t.reason == "max_procs" && t.omitted_bytes > 0),
         "bounded snapshot must emit explicit TruncationMarker; got {:?}",
         bounded_dump.truncations
+    );
+
+    // Regression [P1]: `process_flag(sensitive, true)` redacts crash `exit_reason` (`"$redacted"`):
+    let _: Atom = node
+        .eval_blocking(
+            "dbg1_probe",
+            "trigger_sensitive_crash_incident",
+            &[] as &[i64],
+            timeout,
+        )
+        .expect("trigger_sensitive_crash_incident");
+    let sens_inc: OwnedTerm = node
+        .eval_blocking("dbg1_probe", "latest_incident", &[] as &[i64], timeout)
+        .expect("latest_incident sensitive");
+    let sens_map: std::collections::BTreeMap<Atom, OwnedTerm> =
+        sens_inc.decode().expect("sens incident map");
+    let sens_reason: Bytes = sens_map
+        .get(&atom("exit_reason"))
+        .expect("exit_reason")
+        .decode()
+        .expect("exit_reason bytes");
+    let sens_reason_str = std::str::from_utf8(sens_reason.as_slice()).unwrap();
+    assert_eq!(
+        sens_reason_str, "$redacted",
+        "sensitive actor crash reason must be redacted, got {sens_reason_str}"
+    );
+    assert!(!sens_reason_str.contains("ultra_secret_bearer_token"));
+
+    // Regression [P2]: `dreamvm:snapshot(#{path => PathBin, tier => summary})` returns `ok` and
+    // crashed `#[derive(Inspect)]` `TypedGenServer` renders human-readable Erlang map syntax:
+    let _: Atom = node
+        .eval_blocking(
+            "dbg1_probe",
+            "crash_inspectable_scorer",
+            &[] as &[i64],
+            timeout,
+        )
+        .expect("crash_inspectable_scorer");
+    let tmp_snap_dir = tempfile::tempdir().expect("tempdir snap");
+    let snap_file = tmp_snap_dir.path().join("live.dump.cbor");
+    let mut path_opts: std::collections::BTreeMap<Atom, OwnedTerm> =
+        std::collections::BTreeMap::new();
+    path_opts.insert(
+        atom("path"),
+        OwnedTerm::encode(&Bytes::from(
+            snap_file.to_string_lossy().as_bytes().to_vec(),
+        ))
+        .unwrap(),
+    );
+    path_opts.insert(atom("tier"), OwnedTerm::encode(&atom("full")).unwrap());
+    let path_snap_ok: Atom = node
+        .eval_blocking("dbg1_probe", "take_snapshot", &[path_opts], timeout)
+        .expect("take_snapshot to path");
+    assert_eq!(path_snap_ok, atom("ok"));
+    let written_cbor = std::fs::read(&snap_file).expect("read written live.dump.cbor");
+    let written_dump =
+        read_crashdump(written_cbor.as_slice()).expect("parse written live.dump.cbor");
+    let scorer_inc = written_dump
+        .incidents
+        .iter()
+        .rev()
+        .find(|i| i.inspected_state.is_some())
+        .expect("expected crashed inspectable scorer incident");
+    let insp_str = scorer_inc.inspected_state.as_deref().unwrap();
+    assert!(
+        insp_str.starts_with("#{")
+            && insp_str.contains("model_rev=>777")
+            && insp_str.contains("upstream_api_key=>'$redacted'"),
+        "expected human-readable Erlang map from term_printer, got {insp_str}"
     );
 
     let _ = RawWord::nil();

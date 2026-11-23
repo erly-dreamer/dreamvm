@@ -6,9 +6,10 @@ use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use dreamvm_core_actor::kernel::SpawnSeqTrace;
 use dreamvm_core_actor::{
-    CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, RemoteLink, SignalEnvelope,
-    TurnOutcome,
+    CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, PendingSpawn, RemoteLink,
+    SignalEnvelope, SpawnMemOpts, SpawnTarget, TurnOutcome,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_heap::binary::read_binary;
@@ -177,6 +178,7 @@ struct NodeEndpoint {
     atoms: Arc<AtomTable>,
     code_view: CodeServerView,
     dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
+    watch_pid: Arc<dyn Fn(RawWord) + Send + Sync>,
 }
 
 struct FabricState {
@@ -1057,7 +1059,9 @@ impl CoreSubsystemHooks for SimNodeHooks {
             tag_etf,
         };
 
-        if resolved_remote_pid.is_none() {
+        if let Some(rp) = resolved_remote_pid {
+            (st.endpoints[peer_idx].watch_pid)(rp);
+        } else {
             let obs = &st.endpoints[self.node_idx];
             deliver_remote_down(
                 atoms,
@@ -1136,15 +1140,355 @@ impl CoreSubsystemHooks for SimNodeHooks {
             );
             return Ok(());
         }
-        st.proc_links.push(RemoteProcLink {
-            node_a: self.node_idx,
-            pid_a: caller_pid,
-            pid_a_etf,
-            node_b: peer_idx,
-            pid_b: remote_local_pid,
-            pid_b_etf,
+        if !st.endpoints[peer_idx].dir.is_alive(remote_local_pid) {
+            if !trap_exit {
+                return Err(atoms.intern("noproc"));
+            }
+            let pid_det = DetachedTerm::from_owner(heap, remote_pid_word);
+            let _ = st.endpoints[self.node_idx].dir.send_signal(
+                caller_pid,
+                SignalEnvelope::RemoteExit {
+                    link: RemoteLink {
+                        slot,
+                        id_serial: id_ser,
+                    },
+                    sender: pid_det,
+                    reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("noproc"))),
+                    linked: true,
+                },
+            );
+            return Ok(());
+        }
+
+        if let Some((num_a, ser_a)) = caller_pid.local_pid_numbers() {
+            let local_name = st.endpoints[self.node_idx].name.clone();
+            let local_creation = st.endpoints[self.node_idx].creation;
+            let peer_cs = st.endpoints[peer_idx].code_view.current();
+            let slot_a_on_b = peer_cs.nodes.intern(&local_name, local_creation);
+            let packed_a = (u64::from(ser_a) << 32) | u64::from(num_a);
+            let _ = st.endpoints[peer_idx].dir.send_signal(
+                remote_local_pid,
+                SignalEnvelope::RemoteLinked {
+                    link: RemoteLink {
+                        slot: slot_a_on_b,
+                        id_serial: packed_a,
+                    },
+                },
+            );
+        }
+
+        let already = st.proc_links.iter().any(|l| {
+            (l.node_a == self.node_idx
+                && l.pid_a == caller_pid
+                && l.node_b == peer_idx
+                && l.pid_b == remote_local_pid)
+                || (l.node_b == self.node_idx
+                    && l.pid_b == caller_pid
+                    && l.node_a == peer_idx
+                    && l.pid_a == remote_local_pid)
         });
+        if !already {
+            (st.endpoints[self.node_idx].watch_pid)(caller_pid);
+            (st.endpoints[peer_idx].watch_pid)(remote_local_pid);
+            st.proc_links.push(RemoteProcLink {
+                node_a: self.node_idx,
+                pid_a: caller_pid,
+                pid_a_etf,
+                node_b: peer_idx,
+                pid_b: remote_local_pid,
+                pid_b_etf,
+            });
+        }
         Ok(())
+    }
+
+    fn dist_unlink_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        heap: &RegionOwner,
+        _atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let cs = self.code_view.current();
+        let Some((slot, id_ser)) = read_ext_pid(heap, remote_pid_word) else {
+            return Ok(());
+        };
+        let Some((peer_name, _)) = cs.nodes.resolve(slot) else {
+            return Ok(());
+        };
+        let Some(remote_local_pid) =
+            RawWord::local_pid_from_numbers(id_ser as u32, (id_ser >> 32) as u32)
+        else {
+            return Ok(());
+        };
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
+            return Ok(());
+        };
+        st.proc_links.retain(|l| {
+            !((l.node_a == self.node_idx
+                && l.pid_a == caller_pid
+                && l.node_b == peer_idx
+                && l.pid_b == remote_local_pid)
+                || (l.node_b == self.node_idx
+                    && l.pid_b == caller_pid
+                    && l.node_a == peer_idx
+                    && l.pid_a == remote_local_pid))
+        });
+        if let Some((num_a, ser_a)) = caller_pid.local_pid_numbers() {
+            let local_name = st.endpoints[self.node_idx].name.clone();
+            let local_creation = st.endpoints[self.node_idx].creation;
+            let peer_cs = st.endpoints[peer_idx].code_view.current();
+            let slot_a_on_b = peer_cs.nodes.intern(&local_name, local_creation);
+            let packed_a = (u64::from(ser_a) << 32) | u64::from(num_a);
+            let _ = st.endpoints[peer_idx].dir.send_signal(
+                remote_local_pid,
+                SignalEnvelope::RemoteUnlinked {
+                    link: RemoteLink {
+                        slot: slot_a_on_b,
+                        id_serial: packed_a,
+                    },
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dist_spawn_request(
+        &self,
+        caller_pid: RawWord,
+        _group_leader: RawWord,
+        node_atom: u32,
+        mod_atom: u32,
+        fun_atom: u32,
+        arg_list_word: RawWord,
+        opts_list_word: RawWord,
+        is_spawn_opt: bool,
+        _seq_trace: Option<SpawnSeqTrace>,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(u64, bool), u32> {
+        let raw_args = unpack_proper_list(heap, arg_list_word).ok_or(ATOM_BADARG)?;
+        let Ok(arity) = u8::try_from(raw_args.len()) else {
+            return Err(ATOM_BADARG);
+        };
+        let raw_opts = unpack_proper_list(heap, opts_list_word).ok_or(ATOM_BADARG)?;
+        let mut want_link = false;
+        let mut want_monitor = false;
+        for opt in raw_opts {
+            if let Some(a) = opt.as_atom() {
+                match atoms.resolve(a).as_deref() {
+                    Some("link") => want_link = true,
+                    Some("monitor") => want_monitor = true,
+                    _ => {}
+                }
+            } else if let Some(k_str) = heap
+                .with_turn_read(opt, |read, bw| {
+                    (read.tuple_arity(bw)? == 2)
+                        .then(|| read.tuple_element_1based(bw, 1)?.as_atom())
+                        .flatten()
+                })
+                .flatten()
+                .and_then(|a| atoms.resolve(a))
+            {
+                match k_str.as_str() {
+                    "link" => want_link = true,
+                    "monitor" => want_monitor = true,
+                    _ => {}
+                }
+            }
+        }
+
+        let Some(mod_str) = atoms.resolve(mod_atom) else {
+            return Err(ATOM_BADARG);
+        };
+        let Some(fun_str) = atoms.resolve(fun_atom) else {
+            return Err(ATOM_BADARG);
+        };
+        let cs = self.code_view.current();
+        let local_vm_id = cs.local_vm_identity();
+        let arg_list_etf =
+            encode_word_on_owner(heap, arg_list_word, atoms, &cs.nodes, &local_vm_id)
+                .ok_or(ATOM_BADARG)?;
+        let pid_a_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
+            .ok_or(ATOM_BADARG)?;
+
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.next_seq += 1;
+        let req_ref_id = 0x51A0_0000_0000_u64.wrapping_add(st.next_seq);
+        let noconn_a = atoms.intern("noconnection");
+        let spawn_reply_a = atoms.intern("spawn_reply");
+        let caller_dir = Arc::clone(&st.endpoints[self.node_idx].dir);
+
+        let send_err_reply = |err_a: u32| {
+            let mut tmp = RegionOwner::with_capacity(16, 2);
+            let ref_w = alloc_local_ref_on_owner(&mut tmp, req_ref_id);
+            let tup_w = alloc_tuple_on_owner(
+                &mut tmp,
+                &[
+                    RawWord::atom(spawn_reply_a),
+                    ref_w,
+                    RawWord::atom(ATOM_ERROR),
+                    RawWord::atom(err_a),
+                ],
+            );
+            let payload = DetachedTerm::from_owner(&mut tmp, tup_w);
+            let _ = caller_dir.send_signal(
+                caller_pid,
+                SignalEnvelope::Message {
+                    from: RawWord::nil(),
+                    payload,
+                },
+            );
+        };
+
+        let Some(peer_name) = atoms.resolve(node_atom) else {
+            send_err_reply(noconn_a);
+            return Ok((req_ref_id, want_monitor));
+        };
+        let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
+            send_err_reply(noconn_a);
+            return Ok((req_ref_id, want_monitor));
+        };
+        if !st.try_auto_connect(self.node_idx, peer_idx) {
+            send_err_reply(noconn_a);
+            return Ok((req_ref_id, want_monitor));
+        }
+
+        let local_name = st.endpoints[self.node_idx].name.clone();
+        let local_creation = st.endpoints[self.node_idx].creation;
+        let peer_ep = &st.endpoints[peer_idx];
+        let peer_atoms = Arc::clone(&peer_ep.atoms);
+        let peer_cs = peer_ep.code_view.current();
+        let peer_dir = Arc::clone(&peer_ep.dir);
+
+        let Some(peer_det_args) = decode_etf_on_endpoint(&peer_atoms, &peer_cs, &arg_list_etf)
+        else {
+            send_err_reply(noconn_a);
+            return Ok((req_ref_id, want_monitor));
+        };
+
+        let (sched_id, child_pid, slot_idx) = peer_dir.reserve_pid_round_robin();
+        let peer_m_atom = peer_atoms.intern(&mod_str);
+        let peer_f_atom = peer_atoms.intern(&fun_str);
+        if let Some(ps) = peer_dir.slot_for_pid(child_pid) {
+            ps.set_initial_call(peer_m_atom, peer_f_atom, arity);
+        }
+
+        let peer_vm_id = peer_cs.local_vm_identity();
+        let mut child_tmp = RegionOwner::with_capacity(16, 2);
+        let Some(pid_b_etf) = encode_word_on_owner(
+            &child_tmp,
+            child_pid,
+            &peer_atoms,
+            &peer_cs.nodes,
+            &peer_vm_id,
+        ) else {
+            let _ = &mut child_tmp;
+            send_err_reply(noconn_a);
+            return Ok((req_ref_id, want_monitor));
+        };
+
+        let initial_remote_link = if want_link {
+            caller_pid.local_pid_numbers().map(|(num_a, ser_a)| {
+                let slot_a_on_b = peer_cs.nodes.intern(&local_name, local_creation);
+                RemoteLink {
+                    slot: slot_a_on_b,
+                    id_serial: (u64::from(ser_a) << 32) | u64::from(num_a),
+                }
+            })
+        } else {
+            None
+        };
+
+        peer_dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid: child_pid,
+            slot_idx,
+            target: SpawnTarget::BeamMfa {
+                mod_atom: peer_m_atom,
+                fun_atom: peer_f_atom,
+                args: peer_det_args,
+                arity: usize::from(arity),
+            },
+            initial_link: None,
+            initial_remote_link,
+            initial_monitor: None,
+            young_cap: 233,
+            old_cap: 0,
+            mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
+            dictionary: Vec::new(),
+            trace: Vec::new(),
+            seq_token: None,
+        });
+
+        if want_link {
+            (st.endpoints[self.node_idx].watch_pid)(caller_pid);
+            (st.endpoints[peer_idx].watch_pid)(child_pid);
+            if let Some((num_b, ser_b)) = child_pid.local_pid_numbers() {
+                let slot_b_on_a = cs.nodes.intern(&peer_name, st.endpoints[peer_idx].creation);
+                let packed_b = (u64::from(ser_b) << 32) | u64::from(num_b);
+                let _ = caller_dir.send_signal(
+                    caller_pid,
+                    SignalEnvelope::RemoteLinked {
+                        link: RemoteLink {
+                            slot: slot_b_on_a,
+                            id_serial: packed_b,
+                        },
+                    },
+                );
+            }
+            st.proc_links.push(RemoteProcLink {
+                node_a: self.node_idx,
+                pid_a: caller_pid,
+                pid_a_etf,
+                node_b: peer_idx,
+                pid_b: child_pid,
+                pid_b_etf: pid_b_etf.clone(),
+            });
+        }
+
+        if want_monitor {
+            (st.endpoints[peer_idx].watch_pid)(child_pid);
+            st.proc_monitors.push(RemoteProcMonitor {
+                watcher_node: self.node_idx,
+                watcher_pid: caller_pid,
+                mon_ref_id: req_ref_id,
+                target_node: peer_idx,
+                target_etf: pid_b_etf.clone(),
+                target_pid: Some(child_pid),
+                tag_etf: None,
+            });
+        }
+
+        let flags: i64 = i64::from(want_link) | (i64::from(want_monitor) << 1);
+        let Some(ext_child_det) = decode_etf_on_endpoint(atoms, &cs, &pid_b_etf) else {
+            let _ = is_spawn_opt;
+            send_err_reply(noconn_a);
+            return Ok((req_ref_id, want_monitor));
+        };
+        let mut reply_owner = RegionOwner::with_capacity(32, 4);
+        let ref_w = alloc_local_ref_on_owner(&mut reply_owner, req_ref_id);
+        let pid_w = ext_child_det.materialize_into(&mut reply_owner);
+        let tup_w = alloc_tuple_on_owner(
+            &mut reply_owner,
+            &[
+                RawWord::atom(spawn_reply_a),
+                ref_w,
+                RawWord::small(flags),
+                pid_w,
+            ],
+        );
+        let payload = DetachedTerm::from_owner(&mut reply_owner, tup_w);
+        let _ = caller_dir.send_signal(
+            caller_pid,
+            SignalEnvelope::Message {
+                from: RawWord::nil(),
+                payload,
+            },
+        );
+        Ok((req_ref_id, want_monitor))
     }
 }
 
@@ -1177,6 +1521,18 @@ impl Drop for ActiveSimGuard {
 fn enter_active_sim_ctx(node_idx: usize, fabric: SimNetFabric) -> ActiveSimGuard {
     let prev = ACTIVE_SIM_CTX.with(|c| c.borrow_mut().replace(ActiveSimCtx { node_idx, fabric }));
     ActiveSimGuard { prev }
+}
+
+/// Checks whether the current thread's active simulated node has a scheduled VFS fault
+/// matching `path`, returning its Erlang POSIX atom string (`"enospc"`, `"eacces"`, `"eio"`, etc.).
+pub fn check_current_sim_fs_fault(path: &str) -> Option<&'static str> {
+    ACTIVE_SIM_CTX.with(|c| {
+        let borrow = c.borrow();
+        let ctx = borrow.as_ref()?;
+        ctx.fabric
+            .check_fs_fault(ctx.node_idx, path)
+            .map(FsFaultKind::as_atom_str)
+    })
 }
 
 /// Evaluates `dreamvm_sim:*` BIFs. Returns `{error, not_in_simulation}` (or `false` for
@@ -1455,6 +1811,7 @@ impl MultiNodeSimCluster {
                     atoms: Arc::clone(&atoms),
                     code_view: code_view.clone(),
                     dir: Arc::clone(&sim.dir),
+                    watch_pid: sim.watch_fn(),
                 });
             }
 
@@ -1656,6 +2013,7 @@ impl MultiNodeSimCluster {
     fn drain_remote_process_exits(&mut self) {
         // Check if any monitored or linked remote process on any node has exited:
         let mut dead_mons = Vec::new();
+        let mut dead_links: Vec<(usize, RawWord, Vec<u8>, usize, RawWord)> = Vec::new();
         {
             let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_mons = core::mem::take(&mut st.proc_monitors);
@@ -1671,6 +2029,21 @@ impl MultiNodeSimCluster {
                 }
             }
             st.proc_monitors = keep_mons;
+
+            let prev_links = core::mem::take(&mut st.proc_links);
+            let mut keep_links = Vec::with_capacity(prev_links.len());
+            for lnk in prev_links {
+                let alive_a = st.endpoints[lnk.node_a].dir.is_alive(lnk.pid_a);
+                let alive_b = st.endpoints[lnk.node_b].dir.is_alive(lnk.pid_b);
+                if alive_a && alive_b {
+                    keep_links.push(lnk);
+                } else if !alive_b && alive_a {
+                    dead_links.push((lnk.node_b, lnk.pid_b, lnk.pid_b_etf, lnk.node_a, lnk.pid_a));
+                } else if !alive_a && alive_b {
+                    dead_links.push((lnk.node_a, lnk.pid_a, lnk.pid_a_etf, lnk.node_b, lnk.pid_b));
+                }
+            }
+            st.proc_links = keep_links;
         }
         for mon in dead_mons {
             let exit_reason_etf = mon.target_pid.and_then(|tp| {
@@ -1716,6 +2089,58 @@ impl MultiNodeSimCluster {
                     RawWord::atom(noproc_a),
                 );
             }
+        }
+        for (dead_node, dead_pid, dead_pid_etf, surv_node, surv_pid) in dead_links {
+            let Some((num, ser)) = dead_pid.local_pid_numbers() else {
+                continue;
+            };
+            let dead_sim = &self.nodes[dead_node];
+            let exit_reason_etf = dead_sim.completed_record(dead_pid).and_then(|rec| {
+                let mut temp = RegionOwner::with_capacity(32, 4);
+                let rw = rec.exit_reason.materialize_into(&mut temp);
+                let vm_id = dead_sim.code_server.local_vm_identity();
+                encode_word_on_owner(
+                    &temp,
+                    rw,
+                    &dead_sim.atoms,
+                    &dead_sim.code_server.nodes,
+                    &vm_id,
+                )
+            });
+            let surv_sim = &self.nodes[surv_node];
+            let Some(sender_det) =
+                decode_etf_on_endpoint(&surv_sim.atoms, &surv_sim.code_server, &dead_pid_etf)
+            else {
+                continue;
+            };
+            let reason_det = exit_reason_etf
+                .and_then(|bytes| {
+                    decode_etf_on_endpoint(&surv_sim.atoms, &surv_sim.code_server, &bytes)
+                })
+                .unwrap_or_else(|| {
+                    DetachedTerm::immediate(RawWord::atom(surv_sim.atoms.intern("noproc")))
+                });
+            let (dead_name, dead_creation) = {
+                let st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    st.endpoints[dead_node].name.clone(),
+                    st.endpoints[dead_node].creation,
+                )
+            };
+            let dead_slot = surv_sim.code_server.nodes.intern(&dead_name, dead_creation);
+            let packed = (u64::from(ser) << 32) | u64::from(num);
+            let _ = surv_sim.dir.send_signal(
+                surv_pid,
+                SignalEnvelope::RemoteExit {
+                    link: RemoteLink {
+                        slot: dead_slot,
+                        id_serial: packed,
+                    },
+                    sender: sender_det,
+                    reason: reason_det,
+                    linked: true,
+                },
+            );
         }
     }
 
@@ -2218,6 +2643,47 @@ fn parse_asymmetric_opt(heap: &RegionOwner, atoms: &AtomTable, w: RawWord) -> Op
             };
         }
         Some(false)
+    })
+    .flatten()
+}
+
+fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
+    owner.reserve_young(2);
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::local_ref_header();
+    owner.young[idx + 1] = RawWord(ref_id);
+    owner.young_top = idx + 2;
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
+}
+
+fn alloc_tuple_on_owner(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
+    owner.reserve_young(elems.len() + 1);
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::tuple_header(elems.len());
+    owner.young[idx + 1..idx + 1 + elems.len()].copy_from_slice(elems);
+    owner.young_top = idx + 1 + elems.len();
+    RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+}
+
+fn unpack_proper_list(heap: &RegionOwner, w: RawWord) -> Option<Vec<RawWord>> {
+    if w.is_nil() {
+        return Some(Vec::new());
+    }
+    heap.with_turn_read(w, |read, bw| {
+        let mut cur = bw;
+        let mut out = Vec::new();
+        for _ in 0..512 {
+            if cur.raw().is_nil() {
+                return Some(out);
+            }
+            if cur.raw().tag() != TAG_CONS {
+                return None;
+            }
+            let (h, t) = read.as_cons(cur)?;
+            out.push(h.raw());
+            cur = t;
+        }
+        None
     })
     .flatten()
 }

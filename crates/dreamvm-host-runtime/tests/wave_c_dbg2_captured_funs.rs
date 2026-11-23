@@ -33,6 +33,9 @@ const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
     test_fun_once_semantics/1,
     stash_in_ets_and_call/1,
     call_stashed_ets/0,
+    verify_young_roots_across_large_sync_return/1,
+    call_scoped_f1/2,
+    call_scoped_f2/2,
     test_t2b_roundtrip/1,
     decode_and_call_caught/1
 ]).
@@ -108,6 +111,33 @@ call_stashed_ets() ->
     try F(7)
     catch Class:Reason -> {caught, Class, Reason}
     end.
+
+%% Holds live SPACE_YOUNG terms on Y-stack, in process dictionary, and in unread mailbox
+%% across a synchronous Captured Rust Fun returning > 4 KiB (exceeding initial young capacity):
+verify_young_roots_across_large_sync_return(BigFun) ->
+    YStackYoung = erlang:iolist_to_binary([<<"ystack_young_">>, integer_to_binary(erlang:unique_integer([positive]))]),
+    YTuple = {live_y_root, [10, 20, 30], YStackYoung},
+    erlang:put(pdict_young_key, {live_pdict_root, lists:seq(1, 12)}),
+    self() ! {unread_mail_young, lists:seq(100, 115)},
+    BigList = BigFun(1024),
+    1024 = length(BigList),
+    1 = hd(BigList),
+    {live_y_root, [10, 20, 30], YStackYoung} = YTuple,
+    {live_pdict_root, PdictSeq} = erlang:get(pdict_young_key),
+    78 = lists:sum(PdictSeq),
+    MailSum = receive
+        {unread_mail_young, MSeq} -> lists:sum(MSeq)
+    after 1000 ->
+        missing_mailbox_young_term
+    end,
+    1720 = MailSum,
+    ok.
+
+call_scoped_f1(F1, X) ->
+    F1(X).
+
+call_scoped_f2(F2, Y) ->
+    F2(Y).
 
 test_t2b_roundtrip(F) ->
     Bin = erlang:term_to_binary(F, [local]),
@@ -403,11 +433,13 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         )
         .await
         .expect("non-local term_to_binary");
+    let probe_beam_for_vm2 = probe_beam.clone();
     let vm2 = Vm::start(
         VmConfig::new()
             .node_name("other_vm@127.0.0.1")
+            .schedulers(1)
             .library_dir(otp.root().join("lib"))
-            .with_beam_bytes(probe_beam),
+            .with_beam_bytes(probe_beam_for_vm2),
     )
     .await
     .expect("VM2 boots");
@@ -425,6 +457,68 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         (rem_tag.as_str(), rem_cls.as_str(), rem_rsn.as_str()),
         ("caught", "error", "callback_unavailable")
     );
+
+    // Regression [P0]: Caller holds live SPACE_YOUNG terms in Y-stack, pdict, and unread mailbox
+    // while a synchronous `node.fun` returns a > 4 KiB list (`1024` integers = `2048` words = `16 KiB`)
+    // spilling past initial young heap capacity:
+    let big_sync_fun: Fun<(i64,), Vec<i64>> = node
+        .fun(|(n,): (i64,)| (1..=n).collect::<Vec<i64>>())
+        .expect("big_sync_fun");
+    let roots_ok: Atom = node
+        .eval(
+            "fun_probe",
+            "verify_young_roots_across_large_sync_return",
+            vec![big_sync_fun],
+            timeout,
+        )
+        .await
+        .expect("verify_young_roots_across_large_sync_return");
+    assert_eq!(roots_ok.as_str(), "ok");
+
+    // Regression [P1]: Nested `with_callback_scope` reentry (`f1 -> BEAM -> f2`) on a 1-scheduler VM (`vm2`)!
+    let vm2_node = vm2.node().clone();
+    let nested_res = tokio::task::spawn_blocking(move || {
+        let local_prefix = vec![100_i64, 200_i64];
+        let prefix_ref: &[i64] = &local_prefix;
+        let local_scale = 3_i64;
+        vm2_node.with_callback_scope(|scope| {
+            let f2: Fun<(i64,), i64> = scope
+                .fun(move |(y,): (i64,)| y * local_scale + prefix_ref[0])
+                .expect("scoped f2");
+            let vm2_for_f1 = vm2_node.clone();
+            let f1: Fun<(i64,), i64> = scope
+                .fun(move |(x,): (i64,)| {
+                    let inner: i64 = vm2_for_f1
+                        .eval_blocking(
+                            "fun_probe",
+                            "call_scoped_f2",
+                            &[
+                                vm2_for_f1.encode_term(&f2).unwrap(),
+                                OwnedTerm::encode(&(x + 5)).unwrap(),
+                            ],
+                            timeout,
+                        )
+                        .expect("nested eval_blocking call_scoped_f2");
+                    inner + prefix_ref[1]
+                })
+                .expect("scoped f1");
+            vm2_node
+                .eval_blocking::<_, i64>(
+                    "fun_probe",
+                    "call_scoped_f1",
+                    &[
+                        vm2_node.encode_term(&f1).unwrap(),
+                        OwnedTerm::encode(&7_i64).unwrap(),
+                    ],
+                    timeout,
+                )
+                .expect("outer eval_blocking call_scoped_f1")
+        })
+    })
+    .await
+    .expect("join nested scope");
+    // f2(7 + 5) = 12 * 3 + 100 = 136; f1(7) = 136 + 200 = 336!
+    assert_eq!(nested_res, 336);
 
     assert_eq!(
         vm2.stop().await.expect("stop vm2"),

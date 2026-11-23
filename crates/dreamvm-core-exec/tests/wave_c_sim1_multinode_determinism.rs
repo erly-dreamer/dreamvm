@@ -36,6 +36,9 @@ const SIM_CLUSTER_ERL: &str = r#"-module(sim_cluster_probe).
     fifo_receiver/2,
     fifo_sender/3,
     watch_peer_and_reset/1,
+    spawn_link_remote_crash_untrapped/1,
+    spawn_link_remote_crash_trapped/1,
+    remote_crasher/0,
     chaos_target/0,
     check_outside_sim/0
 ]).
@@ -136,6 +139,43 @@ watch_peer_and_reset(PeerNode) ->
     end,
     ok = ProcDownOk,
     ok.
+
+remote_crasher() ->
+    erlang:error(remote_linked_boom).
+
+spawn_link_remote_crash_untrapped(PeerNode) ->
+    {ReqRef, _} = erts_internal:dist_spawn_request(
+        PeerNode,
+        {sim_cluster_probe, remote_crasher, []},
+        [{link, []}],
+        spawn_opt
+    ),
+    receive
+        {spawn_reply, ReqRef, _Flags, _RemotePid} ->
+            receive
+                never_arrives -> ok
+            after 5000 ->
+                expected_linked_death
+            end
+    end.
+
+spawn_link_remote_crash_trapped(PeerNode) ->
+    erlang:process_flag(trap_exit, true),
+    {ReqRef, _} = erts_internal:dist_spawn_request(
+        PeerNode,
+        {sim_cluster_probe, remote_crasher, []},
+        [{link, []}],
+        spawn_opt
+    ),
+    RemotePid = receive
+        {spawn_reply, ReqRef, _Flags, P} -> P
+    end,
+    receive
+        {'EXIT', RemotePid, {remote_linked_boom, _}} -> ok;
+        {'EXIT', RemotePid, remote_linked_boom} -> ok
+    after 2000 ->
+        missing_remote_exit_signal
+    end.
 
 chaos_target() ->
     %% Fails ONLY when BOTH `/sim/wal` has `enospc` on node_a@sim AND node_a -> node_b is partitioned!
@@ -333,6 +373,56 @@ fn multinode_sim_bit_identical_determinism_timeout_compression_fifo_and_ddmin_sh
             wrec.uncaught_exception.is_none(),
             "watcher failed: {:?}",
             wrec.exit_reason
+        );
+
+        // Cross-node `spawn_link` (`dist_spawn_request` + `proc_links`) crash propagation:
+        // (a) Untrapped caller dies when linked remote child crashes with `remote_linked_boom`:
+        let untrapped = cluster.nodes[0].spawn_beam_mfa(
+            "sim_cluster_probe",
+            "spawn_link_remote_crash_untrapped",
+            &[DetachedTerm::immediate(RawWord::atom(peer_b_atom))],
+        );
+        let _ = cluster.run_until_quiescent(1_000, 5_000);
+        let urec = cluster.nodes[0]
+            .completed_record(untrapped)
+            .expect("untrapped linked parent must terminate on remote child crash");
+        let mut utmp = dreamvm_core_heap::RegionOwner::with_capacity(64, 8);
+        let urw = urec.exit_reason.materialize_into(&mut utmp);
+        let ureason_str = utmp
+            .with_turn_read(urw, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    &cluster.nodes[0].atoms,
+                    None,
+                    urw,
+                    i64::MAX,
+                    None,
+                )
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .flatten()
+            .unwrap_or_default();
+        assert!(
+            ureason_str.contains("remote_linked_boom"),
+            "untrapped linked parent must die with remote_linked_boom, got {ureason_str}"
+        );
+        assert!(urec.normal_return.is_none());
+
+        // (b) `trap_exit = true` caller receives `{'EXIT', RemotePid, {remote_linked_boom, ...}}`:
+        let trapped = cluster.nodes[0].spawn_beam_mfa(
+            "sim_cluster_probe",
+            "spawn_link_remote_crash_trapped",
+            &[DetachedTerm::immediate(RawWord::atom(peer_b_atom))],
+        );
+        let _ = cluster.run_until_quiescent(1_000, 5_000);
+        let trec = cluster.nodes[0]
+            .completed_record(trapped)
+            .expect("trapped linked parent completed");
+        assert!(
+            matches!(trec.normal_return, Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK)),
+            "trap_exit parent must receive {{'EXIT', RemotePid, Reason}}: {:?}",
+            trec.exit_reason
         );
     }
 

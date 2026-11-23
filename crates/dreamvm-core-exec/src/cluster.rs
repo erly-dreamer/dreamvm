@@ -11462,15 +11462,36 @@ impl SchedulerShard {
                 .slot_for_pid(actor.hot.pid)
                 .map(|s| s.wait_profile_snapshot(exit_ns))
                 .unwrap_or_default();
-            let reason_summary = match reason.as_atom().and_then(|a| self.atoms.resolve(a)) {
-                Some(name) => name,
-                None => format!("{reason:?}"),
-            };
             let is_sens = actor
                 .exec
                 .cold_suspended
                 .as_deref()
                 .is_some_and(|c| c.sensitive);
+            let reason_summary = if is_sens {
+                "$redacted".to_string()
+            } else {
+                match reason.as_atom().and_then(|a| self.atoms.resolve(a)) {
+                    Some(name) => name,
+                    None => {
+                        let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(16, 2);
+                        let rw = reason.materialize_into(&mut tmp);
+                        tmp.with_turn_read(rw, |read, _| {
+                            dreamvm_core_heap::term_printer::render_term(
+                                read,
+                                &self.atoms,
+                                None,
+                                rw,
+                                64,
+                                Some(256),
+                            )
+                            .ok()
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| format!("{reason:?}"))
+                    }
+                }
+            };
             let inspected_state = match &actor.exec.home {
                 ExecutionHome::RustService(svc) => svc.inspect_crash_summary(is_sens),
                 _ => None,
@@ -12273,6 +12294,13 @@ impl SimCluster {
 
     fn watch_result(&self, pid: RawWord) {
         self.results.lock().unwrap().watch(pid);
+    }
+
+    pub(crate) fn watch_fn(&self) -> Arc<dyn Fn(RawWord) + Send + Sync> {
+        let res = Arc::clone(&self.results);
+        Arc::new(move |pid: RawWord| {
+            res.lock().unwrap_or_else(|e| e.into_inner()).watch(pid);
+        })
     }
 
     pub fn clear_completed_records(&self) {

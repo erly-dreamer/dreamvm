@@ -332,8 +332,8 @@ started with `ServiceSpec::gen_server` answers it as an Erlang `gen_server`
 does, and `sys:suspend/2` and `sys:resume/2` pause and continue it. Its Rust
 state has no term form, so the status omits OTP's state item unless
 `GenServer::handle_sys` answers the request. Typed services started with
-`ServiceSpec::typed_inspectable` and `#[derive(Inspect)]` (carrying `#[redact]`
-on secret fields) answer `dreamvm_native:get_state/1,2` and
+`ServiceSpec::typed_inspectable` and `#[derive(Inspect)]` (carrying
+`#[inspect(redact)]` on secret fields) answer `dreamvm_native:get_state/1,2` and
 `dreamvm_native:inspect_state/1,2` safely without exposing redacted credentials.
 See
 [Observing native processes](../reference/rust-sdk/observability.md#pause-and-inspect-a-raw-gen_server-service).

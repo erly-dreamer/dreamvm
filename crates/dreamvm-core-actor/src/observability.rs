@@ -522,6 +522,7 @@ impl FlightRing {
         .pack_words();
         let slot = &slots[(seq as usize) & self.mask];
         slot.words[0].store(0, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
         slot.words[1].store(packed[1], Ordering::Relaxed);
         slot.words[2].store(packed[2], Ordering::Relaxed);
         slot.words[3].store(packed[3], Ordering::Relaxed);
@@ -585,6 +586,7 @@ impl FlightRing {
         .pack_words();
         let slot = &slots[(seq as usize) & self.mask];
         slot.words[0].store(0, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
         slot.words[1].store(packed[1], Ordering::Relaxed);
         slot.words[2].store(packed[2], Ordering::Relaxed);
         slot.words[3].store(packed[3], Ordering::Relaxed);
@@ -618,7 +620,8 @@ impl FlightRing {
             let w1 = slot.words[1].load(Ordering::Relaxed);
             let w2 = slot.words[2].load(Ordering::Relaxed);
             let w3 = slot.words[3].load(Ordering::Relaxed);
-            let s2 = slot.words[0].load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.words[0].load(Ordering::Relaxed);
             if s1 == s2 {
                 let ev = FlightEvent::unpack_words([s1, w1, w2, w3]);
                 if ev.kind != FlightKind::Empty {

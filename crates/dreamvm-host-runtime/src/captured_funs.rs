@@ -214,6 +214,28 @@ impl CallbackError {
                 class_atom,
                 reason: DetachedTerm::from_owner(&mut temp, reason),
             },
+            NativeCallableResult::Busy => AsyncFunOutcome::Raised {
+                class_atom: ATOM_ERROR,
+                reason: DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("callback_busy"))),
+            },
+            NativeCallableResult::Consumed => AsyncFunOutcome::Raised {
+                class_atom: ATOM_ERROR,
+                reason: DetachedTerm::immediate(RawWord::atom(
+                    inner.atoms.intern("callback_consumed"),
+                )),
+            },
+            NativeCallableResult::Poisoned => AsyncFunOutcome::Raised {
+                class_atom: ATOM_ERROR,
+                reason: DetachedTerm::immediate(RawWord::atom(
+                    inner.atoms.intern("callback_poisoned"),
+                )),
+            },
+            NativeCallableResult::Unavailable => AsyncFunOutcome::Raised {
+                class_atom: ATOM_ERROR,
+                reason: DetachedTerm::immediate(RawWord::atom(
+                    inner.atoms.intern("callback_unavailable"),
+                )),
+            },
             _ => AsyncFunOutcome::Raised {
                 class_atom: ATOM_ERROR,
                 reason: DetachedTerm::immediate(RawWord::atom(
@@ -393,19 +415,43 @@ fn encode_on_region_owner<T: BeamEncode>(
     atoms: &AtomTable,
     resources: &SharedColdResourceTable,
 ) -> Result<RawWord, CoreEncodeError> {
+    let saved_top = heap.young_top;
+    let saved_vheap = heap.bin_vheap_young;
+    let saved_gc = heap.needs_gc;
     let (res, overflow) = heap
         .with_heap_mut(|hm| {
             let mut sink = HeapMutSink::new(hm, atoms).with_shared_cold_table(resources);
             val.encode_beam(&mut sink)
         })
         .ok_or(CoreEncodeError::SystemLimit)?;
-    let mut root = res?;
-    if let Some(ov) = overflow {
-        let mut roots = [root];
-        heap.collect_minor(&mut roots, Some(&ov));
-        root = roots[0];
+    let root = res?;
+    if overflow.is_none() {
+        return Ok(root);
     }
-    Ok(root)
+    // Encoding spilled into `OverflowScratch`. Never run a rootless `collect_minor` on a
+    // live caller `env.heap` (which would omit `regs`, `Y`-stack `saved_words`, `mailbox`,
+    // `pdict`, and `cold_suspended`!). Roll back partial writes on `heap`, encode onto an
+    // isolated scratch `RegionOwner`, and materialize via `reserve_young`.
+    heap.young_top = saved_top;
+    heap.bin_vheap_young = saved_vheap;
+    heap.needs_gc = saved_gc;
+    let scratch_cap = overflow
+        .as_ref()
+        .map_or(128, |ov| ov.words.len().saturating_add(128));
+    let mut scratch = RegionOwner::with_capacity(scratch_cap, 8);
+    let (s_res, s_ov) = scratch
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, atoms).with_shared_cold_table(resources);
+            val.encode_beam(&mut sink)
+        })
+        .ok_or(CoreEncodeError::SystemLimit)?;
+    let mut s_root = s_res?;
+    if let Some(ov) = s_ov {
+        let mut roots = [s_root];
+        scratch.collect_minor(&mut roots, Some(&ov));
+        s_root = roots[0];
+    }
+    Ok(DetachedTerm::from_owner(&mut scratch, s_root).materialize_into(heap))
 }
 
 /// Revocation and inspection handle for a [`Fun`].
@@ -1265,13 +1311,105 @@ enum ScopeReply {
     Returned(DetachedTermSlab),
     Err(CallbackError),
     Panicked(String),
+    Busy,
     Closed,
+}
+
+struct ScopeLeaveGuard(Arc<ScopeGate>);
+impl Drop for ScopeLeaveGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
 }
 
 struct ScopeCallReq {
     slot_idx: usize,
     arg_slabs: Vec<DetachedTermSlab>,
-    reply_tx: mpsc::SyncSender<ScopeReply>,
+    reply_tx: tokio::sync::oneshot::Sender<ScopeReply>,
+    _leave: ScopeLeaveGuard,
+}
+
+enum ScopeEvent {
+    Invoke(ScopeCallReq),
+    Shutdown,
+}
+
+enum ScopeSlotCustody<'scope> {
+    Idle(ScopedHandler<'scope>),
+    Busy,
+    Closed,
+}
+
+struct ScopeSlotTable<'scope> {
+    slots: Mutex<Vec<ScopeSlotCustody<'scope>>>,
+    cv: Condvar,
+}
+
+impl<'scope> ScopeSlotTable<'scope> {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn clear_all(&self) {
+        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        self.cv.notify_all();
+    }
+
+    fn register(&self, slot_idx: usize, handler: ScopedHandler<'scope>) {
+        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() <= slot_idx {
+            guard.push(ScopeSlotCustody::Closed);
+        }
+        guard[slot_idx] = ScopeSlotCustody::Idle(handler);
+        self.cv.notify_all();
+    }
+
+    fn run_slot(&self, slot_idx: usize, arg_slabs: &[DetachedTermSlab]) -> ScopeReply {
+        let handler = {
+            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waited = false;
+            loop {
+                match guard.get_mut(slot_idx) {
+                    None | Some(ScopeSlotCustody::Closed) => return ScopeReply::Closed,
+                    Some(slot @ ScopeSlotCustody::Idle(_)) => {
+                        let prev = core::mem::replace(slot, ScopeSlotCustody::Busy);
+                        let ScopeSlotCustody::Idle(h) = prev else {
+                            unreachable!()
+                        };
+                        break h;
+                    }
+                    Some(ScopeSlotCustody::Busy) => {
+                        if waited {
+                            return ScopeReply::Busy;
+                        }
+                        let (g, timeout) = self
+                            .cv
+                            .wait_timeout(guard, Duration::from_millis(5))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                        if timeout.timed_out() {
+                            waited = true;
+                        }
+                    }
+                }
+            }
+        };
+        let rep = handler(arg_slabs);
+        {
+            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.get_mut(slot_idx)
+                && matches!(*slot, ScopeSlotCustody::Busy)
+            {
+                *slot = ScopeSlotCustody::Idle(handler);
+            }
+            self.cv.notify_all();
+        }
+        rep
+    }
 }
 
 struct ScopeGate {
@@ -1329,7 +1467,7 @@ struct ScopedProxyCallable {
     slot_idx: usize,
     local_closed: AtomicBool,
     gate: Arc<ScopeGate>,
-    req_tx: Mutex<Option<mpsc::Sender<ScopeCallReq>>>,
+    event_tx: Mutex<Option<mpsc::Sender<ScopeEvent>>>,
     inner: Arc<CoreNodeInner>,
 }
 
@@ -1345,7 +1483,11 @@ impl NativeCallableObj for ScopedProxyCallable {
     }
     fn close(&self) {
         self.local_closed.store(true, Ordering::Release);
-        let _ = self.req_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = self
+            .event_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
     fn is_closed(&self) -> bool {
         self.local_closed.load(Ordering::Acquire) || self.gate.closed.load(Ordering::Acquire)
@@ -1355,22 +1497,16 @@ impl NativeCallableObj for ScopedProxyCallable {
         _caller_pid: RawWord,
         args: &[RawWord],
         heap: &mut RegionOwner,
-        atoms: &AtomTable,
-        resources: &SharedColdResourceTable,
+        _atoms: &AtomTable,
+        _resources: &SharedColdResourceTable,
     ) -> NativeCallableResult {
         if self.local_closed.load(Ordering::Acquire) || !self.gate.try_enter() {
             return NativeCallableResult::Closed;
         }
-        struct LeaveGuard<'a>(&'a ScopeGate);
-        impl Drop for LeaveGuard<'_> {
-            fn drop(&mut self) {
-                self.0.leave();
-            }
-        }
-        let _leave = LeaveGuard(&self.gate);
+        let leave_guard = ScopeLeaveGuard(Arc::clone(&self.gate));
 
         let Some(tx) = self
-            .req_tx
+            .event_tx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -1390,69 +1526,107 @@ impl NativeCallableObj for ScopedProxyCallable {
             arg_slabs.push(slab);
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if tx
-            .send(ScopeCallReq {
+            .send(ScopeEvent::Invoke(ScopeCallReq {
                 slot_idx: self.slot_idx,
                 arg_slabs,
                 reply_tx,
-            })
+                _leave: leave_guard,
+            }))
             .is_err()
         {
             return NativeCallableResult::Closed;
         }
-        let Ok(reply) = reply_rx.recv() else {
-            return NativeCallableResult::Closed;
-        };
-        let _ = &self.inner;
-        match reply {
-            ScopeReply::Returned(slab) => {
-                let Some((Ok(mut root), ov)) = heap.with_heap_mut(|hm| slab.copy_into_heap(hm))
-                else {
-                    return NativeCallableResult::Raised {
-                        class_atom: ATOM_ERROR,
-                        reason: RawWord::atom(atoms.intern("system_limit")),
+
+        let inner_arc = Arc::clone(&self.inner);
+        let starter: BoxedAsyncFunFactory = Box::new(move |raw_pid, dir, outcome_slot| {
+            CoreAsyncCtx::build_callback_future_home(
+                Arc::clone(&inner_arc),
+                raw_pid,
+                dir,
+                outcome_slot,
+                move |_core_ctx| async move {
+                    let Ok(reply) = reply_rx.await else {
+                        return AsyncFunOutcome::Raised {
+                            class_atom: ATOM_ERROR,
+                            reason: DetachedTerm::immediate(RawWord::atom(
+                                inner_arc.atoms.intern("callback_closed"),
+                            )),
+                        };
                     };
-                };
-                if let Some(ov_ref) = ov {
-                    let mut roots = [root];
-                    heap.collect_minor(&mut roots, Some(&ov_ref));
-                    root = roots[0];
-                }
-                NativeCallableResult::Returned(root)
-            }
-            ScopeReply::Err(cb_err) => cb_err.into_callable_result(heap, atoms, resources),
-            ScopeReply::Panicked(msg) => {
-                let tup = (
-                    Atom::known("rust_panic"),
-                    dreamvm_nif::Bytes::from(msg.into_bytes()),
-                );
-                let reason = encode_on_region_owner(&tup, heap, atoms, resources)
-                    .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
-                NativeCallableResult::Raised {
-                    class_atom: ATOM_ERROR,
-                    reason,
-                }
-            }
-            ScopeReply::Closed => NativeCallableResult::Closed,
-        }
+                    match reply {
+                        ScopeReply::Returned(slab) => {
+                            let mut temp =
+                                RegionOwner::with_capacity(slab.words.len().saturating_add(16), 8);
+                            let Some((Ok(mut root), ov)) =
+                                temp.with_heap_mut(|hm| slab.copy_into_heap(hm))
+                            else {
+                                return AsyncFunOutcome::Raised {
+                                    class_atom: ATOM_ERROR,
+                                    reason: DetachedTerm::immediate(RawWord::atom(
+                                        inner_arc.atoms.intern("system_limit"),
+                                    )),
+                                };
+                            };
+                            if let Some(ov_ref) = ov {
+                                let mut roots = [root];
+                                temp.collect_minor(&mut roots, Some(&ov_ref));
+                                root = roots[0];
+                            }
+                            AsyncFunOutcome::Returned(DetachedTerm::from_owner(&mut temp, root))
+                        }
+                        ScopeReply::Err(cb_err) => cb_err.into_async_outcome(&inner_arc),
+                        ScopeReply::Panicked(msg) => {
+                            let tup = (
+                                Atom::known("rust_panic"),
+                                dreamvm_nif::Bytes::from(msg.into_bytes()),
+                            );
+                            let mut temp = RegionOwner::with_capacity(64, 4);
+                            let reason = encode_on_region_owner(
+                                &tup,
+                                &mut temp,
+                                &inner_arc.atoms,
+                                &inner_arc.resources,
+                            )
+                            .map_or_else(
+                                |_| DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+                                |w| DetachedTerm::from_owner(&mut temp, w),
+                            );
+                            AsyncFunOutcome::Raised {
+                                class_atom: ATOM_ERROR,
+                                reason,
+                            }
+                        }
+                        ScopeReply::Busy => AsyncFunOutcome::Raised {
+                            class_atom: ATOM_ERROR,
+                            reason: DetachedTerm::immediate(RawWord::atom(
+                                inner_arc.atoms.intern("callback_busy"),
+                            )),
+                        },
+                        ScopeReply::Closed => AsyncFunOutcome::Raised {
+                            class_atom: ATOM_ERROR,
+                            reason: DetachedTerm::immediate(RawWord::atom(
+                                inner_arc.atoms.intern("callback_closed"),
+                            )),
+                        },
+                    }
+                },
+            )
+        });
+        NativeCallableResult::ParkAsync(Box::new(starter))
     }
 }
 
 type ScopedHandler<'scope> = Box<dyn Fn(&[DetachedTermSlab]) -> ScopeReply + Send + 'scope>;
-
-enum ScopeControlMsg<'scope> {
-    Register(ScopedHandler<'scope>),
-    Shutdown,
-}
 
 /// Scope handle passed to [`Node::with_callback_scope`], allowing closures to borrow
 /// stack locals for `'scope` with zero `unsafe`.
 pub struct CallbackScope<'scope> {
     node: Node,
     gate: Arc<ScopeGate>,
-    ctrl_tx: mpsc::Sender<ScopeControlMsg<'scope>>,
-    req_tx: mpsc::Sender<ScopeCallReq>,
+    table: Arc<ScopeSlotTable<'scope>>,
+    event_tx: mpsc::Sender<ScopeEvent>,
     next_slot: AtomicUsize,
 }
 
@@ -1528,9 +1702,7 @@ impl<'scope> CallbackScope<'scope> {
         });
 
         let slot_idx = self.next_slot.fetch_add(1, Ordering::Relaxed);
-        self.ctrl_tx
-            .send(ScopeControlMsg::Register(handler))
-            .map_err(|_| CallbackError::VmStopped)?;
+        self.table.register(slot_idx, handler);
 
         let callable: Arc<dyn NativeCallableObj> = Arc::new(ScopedProxyCallable {
             arity,
@@ -1539,7 +1711,7 @@ impl<'scope> CallbackScope<'scope> {
             slot_idx,
             local_closed: AtomicBool::new(false),
             gate: Arc::clone(&self.gate),
-            req_tx: Mutex::new(Some(self.req_tx.clone())),
+            event_tx: Mutex::new(Some(self.event_tx.clone())),
             inner: Arc::clone(inner),
         });
         let cold = inner.resources.alloc_native_callable(Arc::clone(&callable));
@@ -1764,69 +1936,54 @@ impl Node {
         body: impl FnOnce(&CallbackScope<'scope>) -> T,
     ) -> T {
         let gate = Arc::new(ScopeGate::new());
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<ScopeControlMsg<'scope>>();
-        let (req_tx, req_rx) = mpsc::channel::<ScopeCallReq>();
+        let (event_tx, event_rx) = mpsc::channel::<ScopeEvent>();
+        let table = Arc::new(ScopeSlotTable::new());
         let scope_handle = CallbackScope {
             node: self.clone(),
             gate: Arc::clone(&gate),
-            ctrl_tx: ctrl_tx.clone(),
-            req_tx,
+            table: Arc::clone(&table),
+            event_tx: event_tx.clone(),
             next_slot: AtomicUsize::new(0),
         };
 
         std::thread::scope(|s| {
-            let worker = s.spawn(move || {
-                let mut handlers: Vec<ScopedHandler<'scope>> = Vec::new();
-                loop {
-                    // Drain any newly registered handlers first.
-                    while let Ok(msg) = ctrl_rx.try_recv() {
-                        match msg {
-                            ScopeControlMsg::Register(h) => handlers.push(h),
-                            ScopeControlMsg::Shutdown => return,
+            let table_ref = &*table;
+            let coordinator = s.spawn(move || {
+                while let Ok(ev) = event_rx.recv() {
+                    match ev {
+                        ScopeEvent::Invoke(req) => {
+                            s.spawn(move || {
+                                let rep = table_ref.run_slot(req.slot_idx, &req.arg_slabs);
+                                let _ = req.reply_tx.send(rep);
+                            });
                         }
-                    }
-                    match req_rx.recv_timeout(Duration::from_millis(2)) {
-                        Ok(req) => {
-                            while let Ok(msg) = ctrl_rx.try_recv() {
-                                match msg {
-                                    ScopeControlMsg::Register(h) => handlers.push(h),
-                                    ScopeControlMsg::Shutdown => {
-                                        let _ = req.reply_tx.send(ScopeReply::Closed);
-                                        return;
-                                    }
-                                }
-                            }
-                            let rep = match handlers.get(req.slot_idx) {
-                                Some(h) => h(&req.arg_slabs),
-                                None => ScopeReply::Closed,
-                            };
-                            let _ = req.reply_tx.send(rep);
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        ScopeEvent::Shutdown => break,
                     }
                 }
             });
 
             struct DrainOnDrop<'a, 'sc> {
                 gate: &'a ScopeGate,
-                ctrl_tx: &'a mpsc::Sender<ScopeControlMsg<'sc>>,
+                event_tx: &'a mpsc::Sender<ScopeEvent>,
+                table: &'a ScopeSlotTable<'sc>,
             }
             impl Drop for DrainOnDrop<'_, '_> {
                 fn drop(&mut self) {
                     self.gate.fence_and_drain();
-                    let _ = self.ctrl_tx.send(ScopeControlMsg::Shutdown);
+                    let _ = self.event_tx.send(ScopeEvent::Shutdown);
+                    self.table.clear_all();
                 }
             }
 
             let drain_guard = DrainOnDrop {
                 gate: &gate,
-                ctrl_tx: &ctrl_tx,
+                event_tx: &event_tx,
+                table: &table,
             };
             let out = body(&scope_handle);
             drop(drain_guard);
             drop(scope_handle);
-            let _ = worker.join();
+            let _ = coordinator.join();
             out
         })
     }

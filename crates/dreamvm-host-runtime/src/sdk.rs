@@ -3205,8 +3205,17 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         if sensitive {
             return Some("'$redacted'".to_string());
         }
-        self.render_inspected_state_detached(false)
-            .map(|det| format!("{det:?}"))
+        let det = self.render_inspected_state_detached(false)?;
+        let mut tmp = RegionOwner::with_capacity(32, 4);
+        let rw = det.materialize_into(&mut tmp);
+        let atoms = &self.node.core.inner.atoms;
+        tmp.with_turn_read(rw, |read, _| {
+            dreamvm_core_heap::term_printer::render_term(read, atoms, None, rw, 128, Some(1024))
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        })
+        .flatten()
+        .or_else(|| Some(format!("{det:?}")))
     }
 
     fn take_flushed_monitors(&mut self) -> Vec<u64> {

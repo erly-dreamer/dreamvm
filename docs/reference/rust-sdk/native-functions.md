@@ -172,13 +172,13 @@ to revoke a closure early.
 
 ## Inspectable state and resource owner-down hooks
 
-Derive `#[derive(Inspect)]` (using `#[redact]` on secret fields) on service or
-resource state types so `dreamvm_native:get_state/1,2`,
+Derive `#[derive(Inspect)]` (using `#[inspect(redact)]` on secret fields) on
+service or resource state types so `dreamvm_native:get_state/1,2`,
 `dreamvm_native:inspect_state/1,2`, and crash-frozen incidents render bounded
 Erlang map diagnostics safely. `#[resource(on_owner_down = my_hook)]` registers
-an owner-exit callback invoked inside `catch_unwind`, and poisoned resource
-mutexes report `AlreadyClosed` (`error:resource_closed`) rather than panicking
-callers.
+an owner-exit callback invoked inside `catch_unwind`; explicitly closed handles
+return `ResourceError::AlreadyClosed`, and locks poisoned by a prior panic
+return `ResourceError::Poisoned` rather than panicking callers.
 
 ## Door B: keep supported Rustler source
 

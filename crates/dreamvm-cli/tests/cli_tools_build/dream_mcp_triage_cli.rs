@@ -261,36 +261,119 @@ process_discount(_Bad) ->
     );
     assert_eq!(sess_json["pinned_findings"].as_array().unwrap().len(), 1);
 
-    // 4. Verify read-only default refuses mutating verbs (`dreamvm_debug_freeze`) with `next_verbs`:
+    // Verify disk dump file was NOT mutated by default read-only `dreamvm_incident_annotate`:
+    let after_ro_bytes = std::fs::read(&dump_path).expect("read dump after ro");
+    let orig_dump =
+        dreamvm_logging::crashdump::read_crashdump(after_ro_bytes.as_slice()).expect("parse dump");
+    assert!(
+        orig_dump.incidents[0].annotations.is_empty(),
+        "read-only dreamvm_incident_annotate must not mutate on-disk dump!"
+    );
+
+    // 4. Verify read-only default refuses mutating verbs (`dreamvm_debug_freeze` & `persist: true`),
+    //    handles multi-byte UTF-8 crossing byte 160 without panic, keeps `dreamvm://session/summary`
+    //    valid JSON <= 2048 B under heavy findings, and handles `Content-Type` + `Content-Length` framing:
     let mut child_ro = Command::new(bin)
-        .args(["mcp", "--stdio"])
+        .args(["mcp", "--stdio", "--dump"])
+        .arg(&dump_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn ro mcp");
-    let mutating_call = json!({
+    let mut ro_in = Vec::new();
+    for req in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "dreamvm_debug_freeze", "arguments": { "target": "<0.1.0>" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "dreamvm_incident_annotate",
+                "arguments": { "incident_id": 7, "summary": "attempt disk write", "persist": true }
+            }
+        }),
+    ] {
+        writeln!(&mut ro_in, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    }
+    // Pin 15 findings containing multi-byte UTF-8 emojis crossing the 160-byte boundary:
+    let utf8_long = format!("{}🦀🦀🦀🦀🦀🦀🦀🦀-tail", "x".repeat(157));
+    for k in 0..15 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 101 + k,
+            "method": "tools/call",
+            "params": {
+                "name": "dreamvm_incident_annotate",
+                "arguments": { "incident_id": 7, "summary": format!("{k}:{utf8_long}") }
+            }
+        });
+        writeln!(&mut ro_in, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    }
+    // Frame `resources/read` with BOTH `Content-Length` AND `Content-Type` headers:
+    let summary_rpc = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
-        "id": 99,
-        "method": "tools/call",
-        "params": { "name": "dreamvm_debug_freeze", "arguments": { "target": "<0.1.0>" } }
-    });
-    writeln!(
-        child_ro.stdin.take().unwrap(),
-        "{}",
-        serde_json::to_string(&mutating_call).unwrap()
+        "id": 200,
+        "method": "resources/read",
+        "params": { "uri": "dreamvm://session/summary" }
+    }))
+    .unwrap();
+    write!(
+        &mut ro_in,
+        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+        summary_rpc.len()
     )
     .unwrap();
+    ro_in.extend_from_slice(&summary_rpc);
+
+    child_ro.stdin.take().unwrap().write_all(&ro_in).unwrap();
     let out_ro = child_ro.wait_with_output().unwrap();
-    let ro_resp: Value = serde_json::from_slice(&out_ro.stdout).expect("ro json");
-    assert_eq!(ro_resp["result"]["isError"], true);
-    assert_eq!(
-        ro_resp["result"]["structuredContent"]["error"],
-        "capability_refused"
-    );
+    assert!(out_ro.status.success(), "ro mcp exited cleanly");
+    let ro_str = String::from_utf8(out_ro.stdout).expect("valid utf8 stdout");
     assert!(
-        ro_resp["result"]["structuredContent"]["next_verbs"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
+        ro_str.contains("\"capability_refused\""),
+        "expected capability_refused in {ro_str}"
+    );
+    // Extract the framed `id: 200` response after `\r\n\r\n`:
+    let (_, framed_body) = ro_str
+        .rsplit_once("\r\n\r\n")
+        .expect("expected Content-Length framed response");
+    let framed_json: Value = serde_json::from_str(framed_body).expect("valid framed json");
+    assert_eq!(framed_json["id"], 200);
+    let bounded_summary_text = framed_json["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("summary text");
+    assert!(
+        bounded_summary_text.len() <= 2048,
+        "bounded summary {} B exceeded 2048 B",
+        bounded_summary_text.len()
+    );
+    let parsed_bounded: Value = serde_json::from_str(bounded_summary_text)
+        .expect("summary must remain valid JSON, never truncated mid-object!");
+    assert_eq!(parsed_bounded["uri"], "dreamvm://session/summary");
+
+    // Verify oversized `Content-Length` (> 4 MiB) is rejected immediately without OOM:
+    let mut child_oom = Command::new(bin)
+        .args(["mcp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oom-guard mcp");
+    child_oom
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Content-Length: 99999999\r\n\r\n{}")
+        .unwrap();
+    let out_oom = child_oom.wait_with_output().unwrap();
+    assert!(
+        !out_oom.status.success(),
+        "oversized Content-Length must fail fast"
     );
 }

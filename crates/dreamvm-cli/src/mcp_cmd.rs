@@ -204,6 +204,10 @@ impl McpSession {
     }
 
     fn build_session_summary(&self) -> Value {
+        self.build_session_summary_capped(24, 8)
+    }
+
+    fn build_session_summary_capped(&self, max_read: usize, max_findings: usize) -> Value {
         let mut grants = vec!["read_only"];
         if self.allow_mutating {
             grants.push("mutating");
@@ -211,13 +215,20 @@ impl McpSession {
         if self.dev_mode {
             grants.push("dev_mode_plus_d");
         }
-        let read_vec: Vec<&String> = self.sections_already_read.iter().take(24).collect();
+        let sid = &self.session_id[..self.session_id.floor_char_boundary(64)];
+        let cid = &self.client_id[..self.client_id.floor_char_boundary(64)];
+        let read_vec: Vec<&str> = self
+            .sections_already_read
+            .iter()
+            .take(max_read)
+            .map(|s| &s[..s.floor_char_boundary(80)])
+            .collect();
         let findings: Vec<&str> = self
             .pinned_findings
             .iter()
             .rev()
-            .take(8)
-            .map(|s| if s.len() > 160 { &s[..160] } else { s.as_str() })
+            .take(max_findings)
+            .map(|s| &s[..s.floor_char_boundary(160)])
             .collect();
         let incident_ids: Vec<u64> = self
             .dump
@@ -226,8 +237,8 @@ impl McpSession {
             .unwrap_or_default();
         json!({
             "uri": "dreamvm://session/summary",
-            "session_id": self.session_id,
-            "client_id": self.client_id,
+            "session_id": sid,
+            "client_id": cid,
             "mode": if self.allow_mutating { "mutating" } else { "read_only" },
             "active_grants": grants,
             "dump_loaded": self.dump.is_some(),
@@ -236,6 +247,17 @@ impl McpSession {
             "sections_already_read": read_vec,
             "pinned_findings": findings,
         })
+    }
+
+    fn build_session_summary_bounded_json(&self) -> String {
+        for &(max_read, max_findings) in &[(24, 8), (12, 5), (8, 3), (4, 1), (0, 0)] {
+            let val = self.build_session_summary_capped(max_read, max_findings);
+            let encoded = serde_json::to_string(&val).unwrap_or_default();
+            if encoded.len() <= 2048 {
+                return encoded;
+            }
+        }
+        String::from("{\"uri\":\"dreamvm://session/summary\"}")
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, Value> {
@@ -393,6 +415,15 @@ impl McpSession {
                 Ok(res)
             }
             "dreamvm_incident_annotate" => {
+                let want_persist = args.get("persist").and_then(Value::as_bool);
+                if want_persist == Some(true) && !self.allow_mutating {
+                    return Err(json!({
+                        "error": "capability_refused",
+                        "required_capability": "mutating",
+                        "reason": "persisting incident annotations to disk requires --allow-mutating; omit persist for session-ephemeral notes",
+                        "next_verbs": ["dreamvm_incident_annotate", "dreamvm_session_summary"]
+                    }));
+                }
                 let inc_id = args.get("incident_id").and_then(Value::as_u64).unwrap_or(1);
                 let summary = args
                     .get("summary")
@@ -405,16 +436,25 @@ impl McpSession {
                     .map(|a| {
                         a.iter()
                             .filter_map(Value::as_str)
+                            .take(16)
                             .map(str::to_owned)
                             .collect()
                     })
                     .unwrap_or_default();
                 let principal = format!("{{agent, {:?}, {:?}}}", self.session_id, self.client_id);
+                if self.pinned_findings.len() >= 64 {
+                    self.pinned_findings.remove(0);
+                }
                 self.pinned_findings
                     .push(format!("incident #{inc_id}: {summary}"));
+                let should_persist = self.allow_mutating && want_persist != Some(false);
+                let mut persisted = false;
                 if let Some(ref mut dump) = self.dump
                     && let Some(inc) = dump.incidents.iter_mut().find(|i| i.incident_id == inc_id)
                 {
+                    if inc.annotations.len() >= 64 {
+                        inc.annotations.remove(0);
+                    }
                     inc.annotations
                         .push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
                             principal: principal.clone(),
@@ -422,19 +462,24 @@ impl McpSession {
                             proposed_next_steps: next_steps.clone(),
                             timestamp_ns: 0,
                         });
-                    if let Some(ref p) = self.dump_path {
+                    if should_persist && let Some(ref p) = self.dump_path {
                         let mut bytes = Vec::new();
-                        if write_crashdump(dump, &mut bytes).is_ok() {
-                            let _ = std::fs::write(p, bytes);
+                        if write_crashdump(dump, &mut bytes).is_ok()
+                            && std::fs::write(p, bytes).is_ok()
+                        {
+                            persisted = true;
                         }
                     }
                 }
-                self.sections_already_read
-                    .insert(format!("annotated:{inc_id}"));
+                if self.sections_already_read.len() < 128 {
+                    self.sections_already_read
+                        .insert(format!("annotated:{inc_id}"));
+                }
                 Ok(json!({
                     "status": "annotated",
                     "incident_id": inc_id,
                     "principal": principal,
+                    "persisted": persisted,
                     "pinned_findings_count": self.pinned_findings.len(),
                     "next_verbs": ["dreamvm_session_summary"]
                 }))
@@ -606,18 +651,23 @@ impl McpSession {
             })),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-                let body = match uri {
-                    "dreamvm://session/summary" => self.build_session_summary(),
-                    "dreamvm://snapshot/summary" => match self.dump {
-                        Some(ref d) => query_crashdump_value(d, SnapshotTier::Summary, &[], None),
-                        None => json!({ "error": "no_snapshot_loaded" }),
-                    },
-                    _ => json!({ "error": "unknown_resource_uri", "uri": uri }),
+                let text = match uri {
+                    "dreamvm://session/summary" => self.build_session_summary_bounded_json(),
+                    "dreamvm://snapshot/summary" => {
+                        let body = match self.dump {
+                            Some(ref d) => {
+                                query_crashdump_value(d, SnapshotTier::Summary, &[], None)
+                            }
+                            None => json!({ "error": "no_snapshot_loaded" }),
+                        };
+                        serde_json::to_string(&body).unwrap_or_default()
+                    }
+                    _ => serde_json::to_string(&json!({
+                        "error": "unknown_resource_uri",
+                        "uri": uri
+                    }))
+                    .unwrap_or_default(),
                 };
-                let mut text = serde_json::to_string(&body).unwrap_or_default();
-                if uri == "dreamvm://session/summary" && text.len() > 2048 {
-                    text.truncate(2048);
-                }
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
@@ -703,6 +753,17 @@ fn preload_sim_beams(atoms: &AtomTable, cs: &mut CodeServer, path: &Path) {
     }
 }
 
+const MAX_MCP_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+fn parse_header_kv(trimmed: &str) -> Option<(&str, &str)> {
+    let (k, v) = trimmed.split_once(':')?;
+    let key = k.trim();
+    if key.is_empty() || key.starts_with('{') || key.contains('"') {
+        return None;
+    }
+    Some((key, v.trim()))
+}
+
 fn serve_mcp_lines(
     mut reader: impl BufRead,
     mut writer: impl Write,
@@ -719,16 +780,48 @@ fn serve_mcp_lines(
         if trimmed.is_empty() {
             continue;
         }
-        let req: Value = if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
+        if !trimmed.starts_with('{')
+            && let Some((first_k, first_v)) = parse_header_kv(trimmed)
         {
-            let Some(len) = rest.trim().parse::<usize>().ok() else {
-                continue;
-            };
-            // Consume blank header separator line.
-            let mut sep = String::new();
-            let _ = reader.read_line(&mut sep);
+            let mut content_len: Option<usize> = None;
+            if first_k.eq_ignore_ascii_case("content-length") {
+                content_len = Some(first_v.parse::<usize>().map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid Content-Length: {e}"),
+                    )
+                })?);
+            }
+            // Read remaining headers until blank `\r\n` / `\n` line.
+            loop {
+                let mut hdr = String::new();
+                let hn = reader.read_line(&mut hdr)?;
+                if hn == 0 || hdr.trim().is_empty() {
+                    break;
+                }
+                if let Some((hk, hv)) = parse_header_kv(hdr.trim())
+                    && hk.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = Some(hv.parse::<usize>().map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid Content-Length: {e}"),
+                        )
+                    })?);
+                }
+            }
+            let len = content_len.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing Content-Length header in MCP frame",
+                )
+            })?;
+            if len > MAX_MCP_FRAME_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("MCP Content-Length {len} exceeds {MAX_MCP_FRAME_BYTES} byte limit"),
+                ));
+            }
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body)?;
             let val: Value = serde_json::from_slice(&body)
@@ -741,10 +834,9 @@ fn serve_mcp_lines(
                 writer.flush()?;
             }
             continue;
-        } else {
-            serde_json::from_str(trimmed)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        };
+        }
+        let req: Value = serde_json::from_str(trimmed)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Some(resp) = session.handle_rpc(&req) {
             let encoded = serde_json::to_string(&resp)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

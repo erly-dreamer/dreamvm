@@ -276,6 +276,7 @@ fn impl_dreamvm_snapshot_1<'call>(
     }
 
     let mut opts = SnapshotOptions::default();
+    let mut output_path: Option<String> = None;
     if opts_arg.is_map() {
         let parse_res = opts_arg.try_for_each_map_entry(|k, v| -> Result<bool, ()> {
             let key_name = k.as_atom_str().ok_or(())?;
@@ -283,6 +284,17 @@ fn impl_dreamvm_snapshot_1<'call>(
                 "tier" => {
                     let t_str = v.as_atom_str().ok_or(())?;
                     opts.tier = SnapshotTier::parse(&t_str).ok_or(())?;
+                }
+                "redact" => {
+                    let r_str = v.as_atom_str().ok_or(())?;
+                    if !matches!(r_str.as_str(), "strict" | "debug") {
+                        return Err(());
+                    }
+                }
+                "path" => {
+                    let bytes = v.as_aligned_bytes().ok_or(())?;
+                    let s = std::str::from_utf8(&bytes).map_err(|_| ())?;
+                    output_path = Some(s.to_owned());
                 }
                 "max_procs" => match v.as_i64() {
                     Some(n) if n > 0 => opts.max_procs = n as usize,
@@ -340,11 +352,33 @@ fn impl_dreamvm_snapshot_1<'call>(
     }
     let cs = host.node.core().current_code_server();
     match encode_live_snapshot_cbor(&inner.dir, cs.as_deref(), &inner.atoms, &opts) {
-        Ok(cbor) => call.return_built(|b| {
-            let ok = b.atom_str("ok")?;
-            let bin = b.bytes(&cbor)?;
-            b.tuple(&[ok, bin])
-        }),
+        Ok(cbor) => {
+            if let Some(ref p) = output_path {
+                if let Some(fs_err) =
+                    dreamvm_core_exec::sim_cluster_multi::check_current_sim_fs_fault(p)
+                {
+                    return call.return_built(|b| {
+                        let err = b.atom_str("error")?;
+                        let reason = b.atom_str(fs_err)?;
+                        b.tuple(&[err, reason])
+                    });
+                }
+                return match std::fs::write(p, &cbor) {
+                    Ok(()) => call.return_atom_str("ok"),
+                    Err(io_err) => call.return_built(|b| {
+                        let err = b.atom_str("error")?;
+                        let msg = io_err.to_string();
+                        let bin = b.bytes(msg.as_bytes())?;
+                        b.tuple(&[err, bin])
+                    }),
+                };
+            }
+            call.return_built(|b| {
+                let ok = b.atom_str("ok")?;
+                let bin = b.bytes(&cbor)?;
+                b.tuple(&[ok, bin])
+            })
+        }
         Err(msg) => call.return_built(|b| {
             let err = b.atom_str("error")?;
             let bin = b.bytes(msg.as_bytes())?;
