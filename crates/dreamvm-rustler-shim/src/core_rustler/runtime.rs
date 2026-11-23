@@ -13,7 +13,7 @@ use dreamvm_core_bif::nif_rustler_bridge::{
 };
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifRegistration};
 use dreamvm_core_heap::cold_resources::{
-    ResourceArc as ColdResourceArc, ResourceMonitor, SharedColdResourceTable,
+    ResourceArc as ColdResourceArc, ResourceLayoutMeta, ResourceMonitor, SharedColdResourceTable,
 };
 use dreamvm_core_word::{ATOM_BADARG, ATOM_ERROR, AtomTable, RawWord};
 use dreamvm_resources::CaughtDispatch;
@@ -153,6 +153,9 @@ pub struct CoreErasedResource {
     pub(crate) type_id: TypeId,
     /// The registration of `type_id` that created this resource.
     pub(crate) type_instance: u64,
+    pub(crate) type_name: &'static str,
+    pub(crate) layout_hash: u64,
+    pub(crate) dylib_gen: u32,
     pub(crate) holder: Arc<dyn Any + Send + Sync>,
 }
 
@@ -210,13 +213,28 @@ static NEXT_TYPE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 struct RegisteredTypeMeta {
     type_id: TypeId,
     instance: u64,
+    type_name: &'static str,
+    layout_hash: u64,
+    dylib_gen: u32,
 }
 
 impl RegisteredTypeMeta {
     fn of<T: Resource>() -> Self {
+        Self::of_with_gen::<T>(0)
+    }
+
+    fn of_with_gen<T: Resource>(dylib_gen: u32) -> Self {
+        let type_name = if T::TYPE_NAME.is_empty() {
+            core::any::type_name::<T>()
+        } else {
+            T::TYPE_NAME
+        };
         Self {
             type_id: TypeId::of::<T>(),
             instance: NEXT_TYPE_INSTANCE.fetch_add(1, AtomicOrd::Relaxed),
+            type_name,
+            layout_hash: T::LAYOUT_HASH,
+            dylib_gen,
         }
     }
 }
@@ -333,6 +351,68 @@ impl CoreResourceDomain {
             .unwrap_or_else(|e| e.into_inner());
         reg.insert(meta.type_id, meta);
         self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
+    }
+
+    /// Directly commit or dev-reload resource type `T` at `dylib_gen`, preserving the
+    /// active `type_instance` iff `T::LAYOUT_HASH != 0` matches the prior registration.
+    pub fn reload_dev_resource_type<T: Resource>(&self, dylib_gen: u32) {
+        let mut meta = RegisteredTypeMeta::of_with_gen::<T>(dylib_gen);
+        let mut reg = self
+            .registered_types
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let prior = reg.get(&meta.type_id).copied().or_else(|| {
+            reg.values()
+                .find(|m| !meta.type_name.is_empty() && m.type_name == meta.type_name)
+                .copied()
+        });
+        if let Some(prev) = prior
+            && meta.layout_hash != 0
+            && prev.layout_hash == meta.layout_hash
+            && prev.type_id == meta.type_id
+        {
+            meta.instance = prev.instance;
+        }
+        reg.insert(meta.type_id, meta);
+        self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
+    }
+
+    /// Checks whether `resource` is a stale handle from an earlier `dreamvm dev` `dylib_gen`
+    /// whose `layout_hash` changed in `T`. Returns `Some((type_name, old_gen, new_gen))` if stale.
+    #[inline]
+    pub(crate) fn check_stale_dev_resource<T: Resource>(
+        &self,
+        resource: &CoreErasedResource,
+    ) -> Option<(&'static str, u32, u32)> {
+        let expected_name = if T::TYPE_NAME.is_empty() {
+            core::any::type_name::<T>()
+        } else {
+            T::TYPE_NAME
+        };
+        let same_logical_type = resource.type_id == TypeId::of::<T>()
+            || (!resource.type_name.is_empty() && resource.type_name == expected_name);
+        if !same_logical_type {
+            return None;
+        }
+        let expected_hash = T::LAYOUT_HASH;
+        if resource.layout_hash != 0 && expected_hash != 0 && resource.layout_hash != expected_hash
+        {
+            let cur_gen = self
+                .registered_types
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&TypeId::of::<T>())
+                .map_or(resource.dylib_gen.saturating_add(1), |m| {
+                    m.dylib_gen.max(resource.dylib_gen.saturating_add(1))
+                });
+            let report_name = if !resource.type_name.is_empty() {
+                resource.type_name
+            } else {
+                expected_name
+            };
+            return Some((report_name, resource.dylib_gen, cur_gen));
+        }
+        None
     }
 
     /// Whether `resource` was made by the registration of its type that is current
@@ -633,6 +713,21 @@ impl CoreResourceDomain {
                 core::any::type_name::<T>()
             )
         });
+        let dylib_gen = if T::LAYOUT_HASH != 0 {
+            self.registered_types
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&TypeId::of::<T>())
+                .map_or(0, |m| m.dylib_gen)
+        } else {
+            0
+        };
+        let type_name = if T::TYPE_NAME.is_empty() {
+            core::any::type_name::<T>()
+        } else {
+            T::TYPE_NAME
+        };
+        let layout_hash = T::LAYOUT_HASH;
         let dyn_holder: Arc<dyn Any + Send + Sync> = Arc::new(CoreResHolder {
             value: Some(data),
             domain: Arc::downgrade(self),
@@ -641,14 +736,20 @@ impl CoreResourceDomain {
             domain_id: self.domain_id,
             type_id: TypeId::of::<T>(),
             type_instance,
+            type_name,
+            layout_hash,
+            dylib_gen,
             holder: dyn_holder,
         });
         let backing_bytes = 4 * core::mem::size_of::<usize>()
             + core::mem::size_of::<CoreResHolder<T>>()
             + core::mem::size_of::<CoreErasedResource>();
-        let (_id, cold) = self
-            .table
-            .alloc_resource_arc_sized(erased, None, backing_bytes);
+        let (_id, cold) = self.table.alloc_resource_arc_sized_with_layout(
+            erased,
+            None,
+            backing_bytes,
+            ResourceLayoutMeta::new(type_name, layout_hash, dylib_gen),
+        );
         ResourceArc {
             cold,
             _marker: core::marker::PhantomData,
@@ -1005,6 +1106,8 @@ pub enum CoreOnLoadRejection {
 pub struct CoreModuleNifLoader {
     module: String,
     prestaged: Vec<RegisteredTypeMeta>,
+    dev_reload: bool,
+    dylib_gen: u32,
 }
 
 impl CoreModuleNifLoader {
@@ -1013,18 +1116,31 @@ impl CoreModuleNifLoader {
         Self {
             module: module.into(),
             prestaged: Vec::new(),
+            dev_reload: false,
+            dylib_gen: 0,
         }
+    }
+
+    /// Marks this transaction as a `dreamvm dev` hot reload (`ADR 0066`), preserving
+    /// `type_instance` across reloads whenever `layout_hash` is unchanged.
+    #[must_use]
+    pub fn with_dev_reload(mut self, dev_reload: bool, dylib_gen: u32) -> Self {
+        self.dev_reload = dev_reload;
+        self.dylib_gen = dylib_gen;
+        self
     }
 
     /// Pre-stage an automatic `#[resource_impl]` type `T` into this module's load transaction.
     #[must_use]
     pub fn with_resource_type<T: Resource>(mut self) -> Self {
-        self.prestaged.push(RegisteredTypeMeta::of::<T>());
+        self.prestaged
+            .push(RegisteredTypeMeta::of_with_gen::<T>(self.dylib_gen));
         self
     }
 
     pub(crate) fn push_resource_type<T: Resource>(&mut self) {
-        self.prestaged.push(RegisteredTypeMeta::of::<T>());
+        self.prestaged
+            .push(RegisteredTypeMeta::of_with_gen::<T>(self.dylib_gen));
     }
 
     /// Execute `load(env, load_info)` against `domain` and `host`.
@@ -1112,7 +1228,17 @@ impl CoreModuleNifLoader {
                 .registered_types
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            for (tid, meta) in final_tx.staged {
+            for (tid, mut meta) in final_tx.staged {
+                if self.dev_reload {
+                    if self.dylib_gen != 0 && meta.dylib_gen == 0 {
+                        meta.dylib_gen = self.dylib_gen;
+                    }
+                    if let Some(prev) = reg.get(&tid).copied()
+                        && (meta.layout_hash == 0 || prev.layout_hash == meta.layout_hash)
+                    {
+                        meta.instance = prev.instance;
+                    }
+                }
                 reg.insert(tid, meta);
             }
             domain.type_epoch.fetch_add(1, AtomicOrd::AcqRel);

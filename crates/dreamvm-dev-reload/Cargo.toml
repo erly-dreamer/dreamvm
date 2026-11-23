@@ -1,0 +1,55 @@
+[package]
+name = "dreamvm-dev-reload"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Dev-only pinned dlopen hot-reload boundary, 64B ABI stamp verification, layout-hash survival, and listener FD handoff"
+
+[features]
+default = ["dev-reload", "beam"]
+# Enables pinned POSIX `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` loading on non-release builds.
+# Ordinary `--release` builds omit `dlopen_ffi` unless `force-dev-reload` is explicitly set.
+dev-reload = ["dep:libc"]
+force-dev-reload = ["dev-reload"]
+beam = ["dep:dreamvm-core-code"]
+# Used only by synthetic leaf dev `cdylib` shims generated in `$CARGO_TARGET_DIR/dream-dev-rustler`.
+leaf-cdylib = ["dev-reload"]
+
+[dependencies]
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-code = { workspace = true, optional = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-word = { workspace = true }
+dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+libc = { version = "0.2", optional = true }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+quote = { workspace = true }
+rustix = { workspace = true, features = ["net", "fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+syn = { workspace = true, features = ["full", "visit"] }
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# The workspace default is `unsafe_code = "forbid"`. ADR 0066 permits one `< 150`-line
+# audited submodule (`src/dlopen_ffi.rs`) for `RTLD_NODELETE` `dlopen`/`dlsym` and C-ABI
+# vtable allocator forwarding in non-release dev-reload builds. All other modules carry
+# `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(dreamvm_dev_reload)',
+    'cfg(loom)',
+] }
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

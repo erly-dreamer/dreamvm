@@ -704,12 +704,140 @@ static ALL_CORE_BIF_INDEX: LazyLock<HashMap<(&'static str, &'static str, u8), us
 
 static EXTERNAL_BIF_PROVIDER: OnceLock<ExternalBifProvider> = OnceLock::new();
 
+/// Slot base reserved for dynamically added `dreamvm dev` `#[bif]` / `#[rustler::nif]` entries
+/// (`ADR 0066`). Kept disjoint from static tables and `EXT_PROVIDER_BASE` (`1 << 24`).
+const DEV_DYNAMIC_BIF_BASE: usize = 1 << 22;
+
+#[derive(Clone, Copy)]
+struct DevBifEntry {
+    module: &'static str,
+    function: &'static str,
+    arity: u8,
+    is_public: bool,
+    base_cost: u32,
+    func: CoreBifFn,
+    crate_name: &'static str,
+    dylib_gen: u32,
+}
+
+#[derive(Default)]
+struct DevBifTable {
+    slot_overrides: HashMap<usize, DevBifEntry>,
+    dynamic_entries: Vec<DevBifEntry>,
+    public_index: HashMap<(&'static str, &'static str, u8), usize>,
+    all_index: HashMap<(&'static str, &'static str, u8), usize>,
+    crate_generations: HashMap<&'static str, u32>,
+}
+
+static HAS_DEV_BIF_OVERRIDES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static DEV_BIF_TABLE: LazyLock<std::sync::RwLock<DevBifTable>> =
+    LazyLock::new(|| std::sync::RwLock::new(DevBifTable::default()));
+
+/// Snapshot of a dev-reloaded native crate recorded in [`CoreBifRegistry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevCrateBifSummary {
+    pub crate_name: &'static str,
+    pub dylib_gen: u32,
+    pub bif_count: usize,
+}
+
 pub struct CoreBifRegistry;
 
 impl CoreBifRegistry {
     /// Installs an optional fallback BIF provider (idempotent after first installation).
     pub fn register_external_provider(provider: ExternalBifProvider) {
         let _ = EXTERNAL_BIF_PROVIDER.set(provider);
+    }
+
+    /// Atomically installs or updates a `#[bif]` / `#[rustler::nif]` entry from a `dreamvm dev`
+    /// `cdylib` generation (`ADR 0066`), returning its stable dispatch `slot`.
+    pub fn upsert_dev_bif(
+        reg: &CoreBifRegistration,
+        crate_name: &'static str,
+        dylib_gen: u32,
+    ) -> Option<usize> {
+        let arity = u8::try_from(reg.arity).ok()?;
+        let entry = DevBifEntry {
+            module: reg.module,
+            function: reg.function,
+            arity,
+            is_public: reg.is_public,
+            base_cost: reg.base_cost,
+            func: reg.func,
+            crate_name,
+            dylib_gen,
+        };
+        let static_slot = ALL_CORE_BIF_INDEX
+            .get(&(reg.module, reg.function, arity))
+            .copied();
+        let mut table = DEV_BIF_TABLE.write().unwrap_or_else(|e| e.into_inner());
+        table.crate_generations.insert(crate_name, dylib_gen);
+        let slot = if let Some(slot) = static_slot {
+            table.slot_overrides.insert(slot, entry);
+            if reg.is_public {
+                table.public_index.insert((reg.module, reg.function, arity), slot);
+            }
+            table.all_index.insert((reg.module, reg.function, arity), slot);
+            slot
+        } else if let Some(&existing_slot) = table.all_index.get(&(reg.module, reg.function, arity))
+        {
+            let dyn_idx = existing_slot - DEV_DYNAMIC_BIF_BASE;
+            if let Some(dst) = table.dynamic_entries.get_mut(dyn_idx) {
+                *dst = entry;
+            }
+            if reg.is_public {
+                table
+                    .public_index
+                    .insert((reg.module, reg.function, arity), existing_slot);
+            } else {
+                table.public_index.remove(&(reg.module, reg.function, arity));
+            }
+            existing_slot
+        } else {
+            let dyn_idx = table.dynamic_entries.len();
+            let new_slot = DEV_DYNAMIC_BIF_BASE + dyn_idx;
+            table.dynamic_entries.push(entry);
+            table
+                .all_index
+                .insert((reg.module, reg.function, arity), new_slot);
+            if reg.is_public {
+                table
+                    .public_index
+                    .insert((reg.module, reg.function, arity), new_slot);
+            }
+            new_slot
+        };
+        HAS_DEV_BIF_OVERRIDES.store(true, core::sync::atomic::Ordering::Release);
+        Some(slot)
+    }
+
+    /// Returns summaries of all dev-reloaded native crates registered in this process.
+    #[must_use]
+    pub fn dev_crate_generations() -> Vec<DevCrateBifSummary> {
+        if !HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<DevCrateBifSummary> = table
+            .crate_generations
+            .iter()
+            .map(|(&crate_name, &dylib_gen)| {
+                let count = table
+                    .slot_overrides
+                    .values()
+                    .chain(table.dynamic_entries.iter())
+                    .filter(|e| e.crate_name == crate_name && e.dylib_gen <= dylib_gen)
+                    .count();
+                DevCrateBifSummary {
+                    crate_name,
+                    dylib_gen,
+                    bif_count: count,
+                }
+            })
+            .collect();
+        out.sort_by_key(|s| s.crate_name);
+        out
     }
 
     #[inline]
@@ -726,6 +854,17 @@ impl CoreBifRegistry {
         };
         if let Some(&slot) = idx_map.get(&(module, name, arity)) {
             return Some(slot);
+        }
+        if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
+            let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+            let dev_map = if include_private {
+                &table.all_index
+            } else {
+                &table.public_index
+            };
+            if let Some(&slot) = dev_map.get(&(module, name, arity)) {
+                return Some(slot);
+            }
         }
         if let Some(ext) = EXTERNAL_BIF_PROVIDER.get()
             && let Some(ext_idx) = (ext.resolve)(module, name, arity, include_private)
@@ -804,12 +943,33 @@ impl CoreBifRegistry {
                 out.push((e.function, ar));
             }
         }
+        if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
+            let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+            for e in table
+                .slot_overrides
+                .values()
+                .chain(table.dynamic_entries.iter())
+            {
+                if e.is_public && e.module == module && !out.contains(&(e.function, e.arity)) {
+                    out.push((e.function, e.arity));
+                }
+            }
+        }
         out
     }
 
     #[must_use]
     pub fn has_module_nifs(module: &str) -> bool {
         INVENTORY_CORE_BIFS.iter().any(|e| e.module == module)
+            || (HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
+                && {
+                    let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                    table
+                        .slot_overrides
+                        .values()
+                        .chain(table.dynamic_entries.iter())
+                        .any(|e| e.module == module)
+                })
             || EXTERNAL_BIF_PROVIDER
                 .get()
                 .is_some_and(|ext| (ext.has_module)(module))
@@ -827,6 +987,31 @@ impl CoreBifRegistry {
         env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
+        if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
+            if slot >= DEV_DYNAMIC_BIF_BASE && slot < EXT_PROVIDER_BASE {
+                let entry_opt = {
+                    let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                    table
+                        .dynamic_entries
+                        .get(slot - DEV_DYNAMIC_BIF_BASE)
+                        .copied()
+                };
+                let Some(dev_entry) = entry_opt else {
+                    reset_bif_call_meta(0);
+                    return BifRet::err(BifErr::BadArg);
+                };
+                reset_bif_call_meta(dev_entry.base_cost.saturating_sub(1));
+                return call_isolated(env, |env| (dev_entry.func)(env, args));
+            }
+            let override_opt = {
+                let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                table.slot_overrides.get(&slot).copied()
+            };
+            if let Some(dev_entry) = override_opt {
+                reset_bif_call_meta(dev_entry.base_cost.saturating_sub(1));
+                return call_isolated(env, |env| (dev_entry.func)(env, args));
+            }
+        }
         if slot >= EXT_PROVIDER_BASE {
             reset_bif_call_meta(0);
             let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {

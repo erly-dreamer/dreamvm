@@ -1608,6 +1608,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-dev-reload"
+version = "0.1.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-nif",
+ "dreamvm-resources",
+ "libc",
+ "proc-macro2",
+ "quote",
+ "rustix",
+ "serde",
+ "serde_json",
+ "syn",
+ "tempfile",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "dreamvm-distribution"
 version = "0.1.0-dev"
 dependencies = [

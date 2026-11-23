@@ -41,6 +41,7 @@ type Callback = for<'ctx, 'call, 'vm> fn(
 ) -> Result<Action, ViewError>;
 
 /// Immutable dispatch metadata. It retains compiled functions, never socket state.
+#[derive(Clone, Copy)]
 pub struct Registration {
     name: &'static str,
     template: fn() -> (&'static [&'static str], u64, bool, ContentContext),
@@ -54,7 +55,29 @@ pub struct Registration {
 
 inventory::collect!(Registration);
 
+static HAS_DEV_LIVEVIEWS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static DEV_LIVEVIEWS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<&'static str, &'static Registration>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+/// Atomically installs or updates a hot-reloaded `LiveView` registration (`ADR 0066`).
+#[doc(hidden)]
+pub fn upsert_dev_liveview(registration: &'static Registration) {
+    DEV_LIVEVIEWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(registration.name, registration);
+    HAS_DEV_LIVEVIEWS.store(true, core::sync::atomic::Ordering::Release);
+}
+
 impl Registration {
+    /// Returns `(view_name, static_template_fingerprint)`.
+    #[must_use]
+    pub fn fingerprint(&self) -> (&'static str, u64) {
+        let (_, fp, _, _) = (self.template)();
+        (self.name, fp)
+    }
     /// Erase a typed view's immutable callbacks without retaining an instance.
     pub const fn of<V: LiveView>() -> Self {
         Self {
@@ -334,6 +357,14 @@ fn find(
     b: &ProjectionBudget,
 ) -> Result<&'static Registration, ViewError> {
     let key = text(env, args, 0, b)?;
+    if HAS_DEV_LIVEVIEWS.load(core::sync::atomic::Ordering::Acquire)
+        && let Some(&dev_entry) = DEV_LIVEVIEWS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key.as_str())
+    {
+        return Ok(dev_entry);
+    }
     let mut entries = inventory::iter::<Registration>
         .into_iter()
         .filter(|entry| entry.name == key);

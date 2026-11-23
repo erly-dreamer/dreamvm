@@ -9185,6 +9185,24 @@ fn eval_load_nif(
     let cur_mod_name = atoms.resolve(name_atom);
     if let (Some(cs), Some(mname)) = (env.code_server, cur_mod_name.as_deref()) {
         let load_info = env.regs[1];
+        if cs.is_dev_reload_enabled()
+            && let Some(dev_res) = cs.run_dev_nif_loader(
+                mname,
+                &path_str,
+                env.self_pid,
+                env.heap,
+                load_info,
+                predecessor_has_nif,
+            )
+        {
+            return match dev_res {
+                Ok(()) => {
+                    this_module.mark_nif_loaded();
+                    Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                }
+                Err(err_tuple) => Ok(err_tuple),
+            };
+        }
         if let Some(hook_res) = cs.run_nif_on_load(
             mname,
             env.self_pid,

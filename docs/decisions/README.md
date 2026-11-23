@@ -74,6 +74,7 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0063: Bound data operations the OTP way](0063-bounded-data-operations.md) (proposed; specifies the next bounded data-operation ownership cut)
 - [0064: Continue qualified pure BIF forwarding in the integer body](0064-repeated-pure-bif-forwarding.md) (accepted; one reader-bound continuation under the selected integer layout, with canonical host fallback)
 - [0065: Select scoped scalar binary matches within the integer body](0065-scoped-scalar-binary-match-helper.md) (accepted; selects the bounded scalar callback in ABI 2.2, amending 0009, 0053 and 0064 with explicit safety and workload tradeoffs)
+- [0066: Dev-only pinned `dlopen` reload boundary](0066-dev-only-pinned-dlopen-reload-boundary.md) (accepted; isolates non-release `RTLD_NODELETE` `cdylib` hot-reloading, `64 B` `.dreamvm_abi_stamp` verification, `DreamDevHostVtable` allocator bridging, and `layout_hash` / `dylib_gen` resource and service survival in `dreamvm-dev-reload`, amending 0009, 0021, and 0025)
 
 ## How to add an ADR
 

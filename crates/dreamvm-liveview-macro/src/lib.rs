@@ -153,7 +153,13 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
             }
         })
         .collect::<Vec<_>>();
-    Ok(quote! {
+    Ok(quote! {{
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[cfg(dreamvm_dev_reload)]
+            const __DREAMVM_DEV_TEMPLATE_FP: u64 = #fingerprint;
+        };
+
         &::dreamvm_liveview::Template::<#assigns> {
             context: ::dreamvm_liveview::ContentContext::#context,
             statics: &[#(#statics),*],
@@ -161,7 +167,7 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
             root: #root,
             slots: &[#(#slots),*],
         }
-    })
+    }})
 }
 
 #[derive(Debug)]

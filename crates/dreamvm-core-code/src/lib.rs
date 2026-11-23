@@ -2598,6 +2598,22 @@ pub type NifOnLoadFn = Arc<
         + Sync,
 >;
 
+/// Optional dev-mode `:erlang.load_nif/2` dynamic builder/loader callback (`ADR 0066`):
+/// `(module_name, nif_path_str, caller_pid, caller_heap, load_info_word, predecessor_has_nif)
+/// -> Option<Result<(), RawWord>>`.
+pub type DevNifLoadFn = Arc<
+    dyn Fn(
+            &str,
+            &str,
+            RawWord,
+            &mut dreamvm_core_heap::region::RegionOwner,
+            RawWord,
+            bool,
+        ) -> Option<Result<(), RawWord>>
+        + Send
+        + Sync,
+>;
+
 pub const MAX_MODULE_GENERATIONS: usize = 65_536;
 
 /// Exports of `module` answered by the same exports of `target_module`.
@@ -2631,6 +2647,9 @@ pub struct CodeServerShared {
     /// [`CodeServer::set_export_redirect`]).
     export_redirect: std::sync::OnceLock<ExportRedirect>,
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
+    dev_reload_enabled: core::sync::atomic::AtomicBool,
+    dev_epoch: AtomicU64,
+    dev_nif_loader: std::sync::RwLock<Option<DevNifLoadFn>>,
     /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
     observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
     breakpoints: breakpoints::BreakpointTable,
@@ -2907,6 +2926,9 @@ impl CodeServer {
                 real_application_controller: core::sync::atomic::AtomicBool::new(false),
                 export_redirect: std::sync::OnceLock::new(),
                 nif_on_load: std::sync::RwLock::new(None),
+                dev_reload_enabled: core::sync::atomic::AtomicBool::new(false),
+                dev_epoch: AtomicU64::new(1),
+                dev_nif_loader: std::sync::RwLock::new(None),
                 observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
                 on_load_requests: breakpoints::OnLoadRequests::default(),
@@ -3364,6 +3386,79 @@ impl CodeServer {
             load_info,
             predecessor_has_nif,
         )
+    }
+
+    /// Enables or disables `dreamvm dev` hot-reload behavior (`ADR 0066`) for this VM.
+    pub fn set_dev_reload_enabled(&self, enabled: bool) {
+        self.dev_reload_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Whether `dreamvm dev` hot-reload behavior is enabled on this VM.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_dev_reload_enabled(&self) -> bool {
+        self.dev_reload_enabled.load(Ordering::Acquire)
+    }
+
+    /// Monotonic dev-reload epoch incremented on every leaf `cdylib` swap.
+    #[inline(always)]
+    #[must_use]
+    pub fn dev_epoch(&self) -> u64 {
+        self.dev_epoch.load(Ordering::Acquire)
+    }
+
+    /// Installs the dynamic `erlang:load_nif/2` dev builder/loader callback (`ADR 0066`).
+    pub fn set_dev_nif_loader(&self, loader: Option<DevNifLoadFn>) {
+        *self
+            .dev_nif_loader
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = loader;
+    }
+
+    /// Runs the installed dynamic dev NIF loader if present.
+    pub fn run_dev_nif_loader(
+        &self,
+        module_name: &str,
+        nif_path: &str,
+        caller_pid: RawWord,
+        heap: &mut dreamvm_core_heap::region::RegionOwner,
+        load_info: RawWord,
+        predecessor_has_nif: bool,
+    ) -> Option<Result<(), RawWord>> {
+        let hook = self
+            .dev_nif_loader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        hook(
+            module_name,
+            nif_path,
+            caller_pid,
+            heap,
+            load_info,
+            predecessor_has_nif,
+        )
+    }
+
+    /// Bumps the global `dev_epoch` and invalidates cached `ExportIC` / `ModuleEpoch` counters
+    /// for `module_name` so subsequent turns re-resolve updated native entrypoints.
+    pub fn bump_dev_epoch_and_module(
+        &self,
+        module_name: &str,
+        atoms: &dreamvm_core_word::AtomTable,
+    ) -> u64 {
+        let next = self.dev_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(mod_atom) = atoms.lookup(module_name)
+            && let Some(slot) = self.slots.get(&mod_atom)
+        {
+            let new_ep = slot.epoch.bump();
+            if let Some((mod_id, _)) = slot.curr
+                && let Some(cell) = self.mod_gen_epochs.get(mod_id as usize)
+            {
+                cell.store(new_ep, Ordering::Release);
+            }
+        }
+        next
     }
 
     /// Records that `load_nif/2` succeeded through `interception`, whose native

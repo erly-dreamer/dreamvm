@@ -176,6 +176,32 @@ pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
             .push(parse_quote!(const #ident: bool = true;));
     }
 
+    let last_ident_str = type_path
+        .path
+        .segments
+        .last()
+        .map_or_else(|| "Unknown".to_owned(), |seg| seg.ident.to_string());
+    let custom_name_str = name
+        .as_ref()
+        .map_or_else(|| last_ident_str.clone(), LitStr::value);
+    let env_key = format!("DREAMVM_LAYOUT_{last_ident_str}");
+    if !existing.contains("TYPE_NAME") {
+        implementation
+            .items
+            .push(parse_quote!(const TYPE_NAME: &'static str = #custom_name_str;));
+    }
+    if !existing.contains("LAYOUT_HASH") {
+        implementation.items.push(parse_quote!(
+            const LAYOUT_HASH: u64 = ::rustler::__private::resources::LayoutHasher::new(
+                ::core::concat!(::core::module_path!(), "::", #custom_name_str),
+            )
+            .u64(::core::mem::size_of::<#type_path>() as u64)
+            .u64(::core::mem::align_of::<#type_path>() as u64)
+            .opt_str(::core::option_env!(#env_key))
+            .finish();
+        ));
+    }
+
     let registration = name.map_or_else(
         || quote!(::rustler::__private::resource_registration::<#type_path>()),
         |name| {
@@ -944,6 +970,12 @@ pub fn init(input: TokenStream) -> TokenStream {
                     },
             }
         }
+
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[cfg(dreamvm_dev_reload)]
+            const __DREAMVM_DEV_RUSTLER_INIT_MODULE: &str = #module;
+        };
     }
     .into()
 }

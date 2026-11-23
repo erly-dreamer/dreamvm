@@ -44,7 +44,7 @@ pub mod core_code {
 /// Exact resource-declaration metadata emitted by `#[rustler::resource_impl]`.
 #[doc(hidden)]
 pub mod resources {
-    pub use dreamvm_resources::NativeResourceDeclaration;
+    pub use dreamvm_resources::{LayoutHasher, NativeResourceDeclaration};
 }
 
 /// Inventory submission macro re-export for generated items.
@@ -95,6 +95,127 @@ pub struct CoreRustlerModuleInit {
 }
 
 ::inventory::collect!(CoreRustlerModuleInit);
+
+#[derive(Clone, Copy)]
+struct DevRustlerModuleEntry {
+    module: &'static str,
+    native_impl: &'static str,
+    load: Option<CoreModuleLoadFn>,
+    dylib_gen: u32,
+}
+
+#[derive(Clone)]
+struct DevRustlerResourceEntry {
+    module: &'static str,
+    native_impl: &'static str,
+    name: &'static str,
+    register_fn: fn(&mut CoreModuleNifLoader),
+    dylib_gen: u32,
+}
+
+#[derive(Default)]
+struct DevRustlerRegistry {
+    modules: HashMap<&'static str, DevRustlerModuleEntry>,
+    resources: Vec<DevRustlerResourceEntry>,
+}
+
+static HAS_DEV_RUSTLER_INITS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static DEV_RUSTLER_REGISTRY: LazyLock<std::sync::RwLock<DevRustlerRegistry>> =
+    LazyLock::new(|| std::sync::RwLock::new(DevRustlerRegistry::default()));
+
+/// Boxed NIF execution closure forwarded across `cdylib` -> host boundaries (`ADR 0066`).
+#[doc(hidden)]
+pub type BoxedCoreNifFn =
+    Box<dyn for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static>;
+
+/// Host NIF dispatch function pointer bridging a leaf `cdylib`'s `invoke_core_nif_on_env`
+/// into the host process's `ATTACHED_VM_HOSTS` and `BIF_CALL_META` TLS (`ADR 0066`).
+#[doc(hidden)]
+pub type HostNifDispatchFn = for<'ctx, 'call, 'vm> fn(
+    &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    &[BifVal<'call>],
+    SchedulerFlags,
+    &'static str,
+    &'static str,
+    BoxedCoreNifFn,
+) -> BifRet<'call>;
+
+static HAS_HOST_NIF_DISPATCH_PROXY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static HOST_NIF_DISPATCH_PROXY: std::sync::OnceLock<HostNifDispatchFn> = std::sync::OnceLock::new();
+
+/// Installs the host's NIF dispatch proxy inside a `dlopen`ed leaf `cdylib` (`ADR 0066`).
+#[doc(hidden)]
+pub fn install_host_nif_dispatch_proxy(proxy: HostNifDispatchFn) {
+    let _ = HOST_NIF_DISPATCH_PROXY.set(proxy);
+    HAS_HOST_NIF_DISPATCH_PROXY.store(true, Ordering::Release);
+}
+
+/// Host-side entrypoint passed in `DreamDevHostVtable` for leaf `cdylib` NIF dispatch.
+#[doc(hidden)]
+pub fn host_dispatch_boxed_core_nif<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    schedule: SchedulerFlags,
+    module: &'static str,
+    native_impl: &'static str,
+    nif_fn: BoxedCoreNifFn,
+) -> BifRet<'call> {
+    invoke_core_nif_on_env_local(env, args, schedule, module, native_impl, nif_fn)
+}
+
+/// Registers or updates a `rustler::init!` module entry from a `dreamvm dev` `cdylib` generation.
+#[doc(hidden)]
+pub fn register_dev_rustler_module_init(
+    module: &'static str,
+    native_impl: &'static str,
+    load: Option<CoreModuleLoadFn>,
+    dylib_gen: u32,
+) {
+    let mut reg = DEV_RUSTLER_REGISTRY
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.resources
+        .retain(|r| !(r.module == module && r.native_impl == native_impl && r.dylib_gen != dylib_gen));
+    reg.modules.insert(
+        module,
+        DevRustlerModuleEntry {
+            module,
+            native_impl,
+            load,
+            dylib_gen,
+        },
+    );
+    HAS_DEV_RUSTLER_INITS.store(true, Ordering::Release);
+}
+
+/// Registers or updates a `#[rustler::resource_impl]` entry from a `dreamvm dev` `cdylib` generation.
+#[doc(hidden)]
+pub fn register_dev_rustler_resource_init(
+    module: &'static str,
+    native_impl: &'static str,
+    name: &'static str,
+    register_fn: fn(&mut CoreModuleNifLoader),
+    dylib_gen: u32,
+) {
+    let mut reg = DEV_RUSTLER_REGISTRY
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.resources.retain(|r| {
+        !(r.module == module
+            && r.native_impl == native_impl
+            && (r.dylib_gen != dylib_gen || r.name == name))
+    });
+    reg.resources.push(DevRustlerResourceEntry {
+        module,
+        native_impl,
+        name,
+        register_fn,
+        dylib_gen,
+    });
+    HAS_DEV_RUSTLER_INITS.store(true, Ordering::Release);
+}
 
 // ============================================================================
 // `NifReturnable`: Disjoint Return Conversion Directly Into `NifResult<Term<'call>>`
@@ -482,6 +603,25 @@ pub fn invoke_core_nif_on_env<'ctx, 'call, 'vm, F>(
     args: &[BifVal<'call>],
     schedule: SchedulerFlags,
     module: &'static str,
+    native_impl: &'static str,
+    nif_fn: F,
+) -> BifRet<'call>
+where
+    F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+{
+    if HAS_HOST_NIF_DISPATCH_PROXY.load(Ordering::Acquire)
+        && let Some(&proxy) = HOST_NIF_DISPATCH_PROXY.get()
+    {
+        return proxy(env, args, schedule, module, native_impl, Box::new(nif_fn));
+    }
+    invoke_core_nif_on_env_local(env, args, schedule, module, native_impl, nif_fn)
+}
+
+fn invoke_core_nif_on_env_local<'ctx, 'call, 'vm, F>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    schedule: SchedulerFlags,
+    module: &'static str,
     _native_impl: &'static str,
     nif_fn: F,
 ) -> BifRet<'call>
@@ -677,12 +817,32 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
         load_info_raw: RawWord,
         predecessor_has_nif: bool,
     ) -> Option<Result<(), RawWord>> {
-        let init_row = ::inventory::iter::<CoreRustlerModuleInit>
-            .into_iter()
-            .find(|entry| entry.module == module_name)?;
+        let dev_entry = if HAS_DEV_RUSTLER_INITS.load(Ordering::Acquire) {
+            DEV_RUSTLER_REGISTRY
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .modules
+                .get(module_name)
+                .copied()
+        } else {
+            None
+        };
+        let (native_impl, load_cb, dylib_gen) = if let Some(dev) = dev_entry {
+            let _ = dev.module;
+            (dev.native_impl, dev.load, dev.dylib_gen)
+        } else {
+            let init_row = ::inventory::iter::<CoreRustlerModuleInit>
+                .into_iter()
+                .find(|entry| entry.module == module_name)?;
+            (init_row.native_impl, init_row.load, 0)
+        };
+
+        let dev_reload = (self.state.callbacks.dev_reload_enabled)();
 
         // Rustler's `init!` declares no `upgrade` callback (`erl_nif.c` `erts_load_nif`).
-        if predecessor_has_nif {
+        // In standard/release mode we preserve exact OTP refusal; in `dreamvm dev` mode
+        // (`ADR 0066`), reloading a NIF wrapper module performs an idempotent generational re-bind.
+        if predecessor_has_nif && !dev_reload {
             return Some(Err(build_load_nif_error_tuple(
                 owner,
                 &self.state.domain.atoms,
@@ -703,13 +863,31 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
         };
 
         let mut seen_names = HashSet::new();
-        let mut loader = CoreModuleNifLoader::new(module_name);
-        for res_decl in ::inventory::iter::<CoreRustlerResourceInit> {
-            if res_decl.module == module_name && res_decl.native_impl == init_row.native_impl {
-                if !seen_names.insert(res_decl.registration.name()) {
+        let mut loader =
+            CoreModuleNifLoader::new(module_name).with_dev_reload(dev_reload, dylib_gen);
+        if dev_entry.is_some() {
+            let dev_resources: Vec<DevRustlerResourceEntry> = DEV_RUSTLER_REGISTRY
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .resources
+                .iter()
+                .filter(|r| r.module == module_name && r.native_impl == native_impl)
+                .cloned()
+                .collect();
+            for res_decl in dev_resources {
+                if !seen_names.insert(res_decl.name) {
                     return Some(Err(load_vetoed(owner)));
                 }
                 (res_decl.register_fn)(&mut loader);
+            }
+        } else {
+            for res_decl in ::inventory::iter::<CoreRustlerResourceInit> {
+                if res_decl.module == module_name && res_decl.native_impl == native_impl {
+                    if !seen_names.insert(res_decl.registration.name()) {
+                        return Some(Err(load_vetoed(owner)));
+                    }
+                    (res_decl.register_fn)(&mut loader);
+                }
             }
         }
 
@@ -728,7 +906,7 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
                 },
                 None => Term::list_new_empty(env),
             },
-            |env, info| match init_row.load {
+            |env, info| match load_cb {
                 Some(cb) => cb(env, info),
                 None => true,
             },
@@ -836,6 +1014,7 @@ mod tests {
             active_export: Arc::new(|_, _, _| false),
             make_export_stub: Arc::new(|_, _, _| {}),
             local_node: Arc::new(|| "nonode@nohost".to_owned()),
+            dev_reload_enabled: Arc::new(|| false),
         }
     }
 

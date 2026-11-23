@@ -686,7 +686,7 @@ macro_rules! register_live_view {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::dispatch::Registration;
+    pub use crate::dispatch::{Registration, upsert_dev_liveview};
 }
 
 /// Generic companion source for production application compilation.

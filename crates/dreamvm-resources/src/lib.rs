@@ -78,7 +78,14 @@ pub use native_registration::{
     NativeResourceRegistration, NativeResourceRegistrationError,
 };
 #[doc(hidden)]
-pub use nif_resource::load_count;
+pub use dreamvm_core_heap::cold_resources::{
+    ColdResourceLookupError, LayoutHasher, LiveDevResourceSlot, ResourceLayoutMeta,
+};
+#[doc(hidden)]
+pub use nif_resource::{
+    DevResourceLayoutInfo, DevServiceLayoutInfo, dev_resource_layout_for_rust_type,
+    dev_resource_layouts_snapshot, load_count, register_dev_resource_layout,
+};
 pub use nif_resource::{NifResource, ResourceTypeInfo, resource_info_all, resource_info_one};
 pub use sendfile_source::{
     IMMUTABLE_SENDFILE_HANDLE_MAGIC, SendfileSource, SendfileSourceLookup,

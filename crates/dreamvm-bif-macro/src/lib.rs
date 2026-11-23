@@ -568,12 +568,21 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     };
 
+    let dev_reload_marker = quote! {
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[cfg(dreamvm_dev_reload)]
+            const _DREAMVM_DEV_BIF_STAMP: (&str, &str, u32) = (#module_str, #bif_name_str, #arity_val);
+        };
+    };
+
     Ok(quote! {
         #inner_fn
         #shim_fn
         #metadata
         #declaration_submit
         #inventory_submit
+        #dev_reload_marker
     })
 }
 

@@ -1,0 +1,48 @@
+#![deny(unsafe_code)]
+
+//! Development-only hot-reload boundary (`ADR 0066`):
+//! - `64 B` `.dreamvm_abi_stamp` ([`AbiStamp`]) verified byte-for-byte before executing leaf code,
+//! - `#[repr(C)]` [`DreamDevHostVtable`] bridging host allocation (`OriginAlloc` / `jemalloc`) and
+//!   generational registration across `RTLD_NODELETE` `cdylib`s (`dlclose` permanently forbidden),
+//! - `layout_hash: u64` + `dylib_gen: u32` survival vs quarantine/migration decisions,
+//! - `RustlerPrecompiled` binary detection with copy-pasteable `:force_build` remediation, and
+//! - Safe `SCM_RIGHTS` / `LISTEN_FDS` TCP listener handoff across outer host rebuilds.
+
+pub mod abi;
+pub mod builder;
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+mod dlopen_ffi;
+pub mod listener_handoff;
+pub mod precompiled;
+pub mod registry;
+
+pub use abi::{
+    ABI_STAMP_FORMAT_VERSION, ABI_STAMP_MAGIC, ABI_STAMP_SYMBOL, AbiStamp, AbiStampMismatch,
+    DEV_HOST_VTABLE_VERSION, DEV_REGISTER_SYMBOL, DevRegisterEntryFn, DevStaticStr,
+    DreamDevHostVtable, blake3_single_chunk, core_word_abi_digest,
+};
+pub use builder::{
+    DevCompileDiagnostic, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
+    parse_leaf_manifest, scan_crate_type_layout_hashes,
+};
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+pub use dlopen_ffi::DevHostProxyAlloc;
+pub use listener_handoff::{ENV_HANDOFF_SOCK, ENV_LISTEN_MAP, take_or_bind_tcp_listener};
+#[cfg(unix)]
+pub use listener_handoff::{recv_listener_scm_rights, send_listener_scm_rights};
+pub use precompiled::{
+    ForeignNifClassification, PrecompiledNifDiagnostic, classify_nif_artifact,
+    infer_package_from_nif_path,
+};
+pub use registry::{
+    DevCrateReloadReport, DevReloadError, DevReloadRegistry, LoadedDevCrateInfo,
+    ResourceReloadAction, ServiceReloadAction,
+};

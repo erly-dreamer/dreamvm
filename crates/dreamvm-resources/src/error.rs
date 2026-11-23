@@ -21,6 +21,17 @@ pub enum ResourceError {
     /// The resource is poisoned: a thread panicked while holding the internal
     /// lock, so the wrapped value may be in a torn state.
     Poisoned,
+
+    /// The resource handle was created by an older `dreamvm dev` `cdylib`
+    /// generation whose memory layout (`layout_hash`) changed in `new_gen`.
+    StaleDevResource {
+        /// Logical resource type label.
+        type_name: &'static str,
+        /// `dylib_gen` that allocated the handle.
+        old_gen: u32,
+        /// Active `dylib_gen` whose layout hash changed.
+        new_gen: u32,
+    },
 }
 
 impl fmt::Display for ResourceError {
@@ -34,6 +45,14 @@ impl fmt::Display for ResourceError {
                 )
             }
             Self::Poisoned => write!(f, "resource poisoned (a holder panicked)"),
+            Self::StaleDevResource {
+                type_name,
+                old_gen,
+                new_gen,
+            } => write!(
+                f,
+                "stale dev resource `{type_name}` from generation {old_gen} (current generation {new_gen} changed struct layout)"
+            ),
         }
     }
 }

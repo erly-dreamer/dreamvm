@@ -1,0 +1,484 @@
+#![forbid(unsafe_code)]
+
+//! Zero-config Rustler (`native/*/Cargo.toml`) & workspace leaf-crate discovery, AST struct
+//! layout-signature extraction, and incremental dev `cdylib` compilation (`ADR 0066`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use dreamvm_core_heap::cold_resources::LayoutHasher;
+use quote::ToTokens;
+
+/// Discovered native Rust crate inside a Mix, Gleam, rebar3, or Cargo workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredLeafCrate {
+    /// Cargo package name (`name` in `[package]`).
+    pub package_name: String,
+    /// Valid Rust identifier (`-` replaced with `_`).
+    pub crate_ident: String,
+    /// Absolute path to the crate's `Cargo.toml`.
+    pub manifest_path: PathBuf,
+    /// Absolute path to the crate's root directory.
+    pub crate_dir: PathBuf,
+    /// Whether the crate depends on `rustler`.
+    pub uses_rustler: bool,
+    /// Whether the crate depends on `dreamvm-native` or `dreamvm-liveview`.
+    pub uses_dream_sdk: bool,
+}
+
+/// Deduplicated compiler diagnostic extracted from `cargo --message-format=json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevCompileDiagnostic {
+    /// Source file path.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub column: usize,
+    /// Primary compiler message.
+    pub message: String,
+    /// Rendered rustc/elixir snippet.
+    pub rendered: String,
+}
+
+impl fmt::Display for DevCompileDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.rendered.is_empty() {
+            write!(f, "{}:{}:{}: {}", self.file, self.line, self.column, self.message)
+        } else {
+            write!(f, "{}", self.rendered.trim_end())
+        }
+    }
+}
+
+/// Discovers zero-config leaf Rust crates under `project_root` (`native/*/Cargo.toml`,
+/// `crates/*/Cargo.toml`, or `deps/*/native/*/Cargo.toml` when `:force_build` is active).
+#[must_use]
+pub fn discover_leaf_rust_crates(project_root: &Path) -> Vec<DiscoveredLeafCrate> {
+    let mut manifests = Vec::new();
+    for subdir in ["native", "crates"] {
+        let base = project_root.join(subdir);
+        if let Ok(entries) = std::fs::read_dir(base) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("Cargo.toml");
+                if candidate.is_file() {
+                    manifests.push(candidate);
+                }
+            }
+        }
+    }
+    manifests.sort();
+
+    let mut out = Vec::new();
+    for manifest_path in manifests {
+        if let Some(leaf) = parse_leaf_manifest(&manifest_path) {
+            out.push(leaf);
+        }
+    }
+    out
+}
+
+/// Parses a single `Cargo.toml` into a [`DiscoveredLeafCrate`] if it is a library crate.
+#[must_use]
+pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> {
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let doc: toml::Value = toml::from_str(&raw).ok()?;
+    let pkg_name = doc.get("package")?.get("name")?.as_str()?.to_owned();
+    let crate_dir = manifest_path.parent()?.to_path_buf();
+
+    // Skip pure binary crates that have `src/main.rs` and no `src/lib.rs` (those are outer hosts).
+    let has_lib = crate_dir.join("src/lib.rs").is_file() || doc.get("lib").is_some();
+    if !has_lib {
+        return None;
+    }
+
+    let deps = doc.get("dependencies");
+    let uses_rustler = deps.and_then(|d| d.get("rustler")).is_some();
+    let uses_dream_sdk = deps.is_some_and(|d| {
+        d.get("dreamvm-native").is_some()
+            || d.get("dreamvm-liveview").is_some()
+            || d.get("dreamvm-core-bif").is_some()
+    });
+
+    Some(DiscoveredLeafCrate {
+        crate_ident: pkg_name.replace('-', "_"),
+        package_name: pkg_name,
+        manifest_path: manifest_path.to_path_buf(),
+        crate_dir,
+        uses_rustler,
+        uses_dream_sdk,
+    })
+}
+
+/// Scans `.rs` files under `src_dir` with `syn` and computes deterministic 64-bit AST layout
+/// hashes for every `struct` and `enum` item (`DREAMVM_LAYOUT_<IDENT>`).
+#[must_use]
+pub fn scan_crate_type_layout_hashes(src_dir: &Path) -> BTreeMap<String, u64> {
+    let mut files = Vec::new();
+    collect_rs_files(src_dir, &mut files);
+    files.sort();
+
+    let mut hashes = BTreeMap::new();
+    for file in files {
+        let Ok(src) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(ast) = syn::parse_file(&src) else {
+            continue;
+        };
+        let rel = file
+            .strip_prefix(src_dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for item in &ast.items {
+            match item {
+                syn::Item::Struct(s) => {
+                    let mut h = LayoutHasher::new(&format!("{rel}::{}", s.ident));
+                    for (idx, field) in s.fields.iter().enumerate() {
+                        let fname = field
+                            .ident
+                            .as_ref()
+                            .map_or_else(|| idx.to_string(), ToString::to_string);
+                        let fty = canonical_type_tokens(&field.ty);
+                        h = h.field(&fname, &fty, idx as u64);
+                    }
+                    hashes.insert(s.ident.to_string(), h.finish());
+                }
+                syn::Item::Enum(e) => {
+                    let mut h = LayoutHasher::new(&format!("{rel}::{}", e.ident));
+                    for (v_idx, v) in e.variants.iter().enumerate() {
+                        h = h.str(&v.ident.to_string()).u64(v_idx as u64);
+                        for (f_idx, field) in v.fields.iter().enumerate() {
+                            let fname = field
+                                .ident
+                                .as_ref()
+                                .map_or_else(|| f_idx.to_string(), ToString::to_string);
+                            let fty = canonical_type_tokens(&field.ty);
+                            h = h.field(&fname, &fty, f_idx as u64);
+                        }
+                    }
+                    hashes.insert(e.ident.to_string(), h.finish());
+                }
+                _ => {}
+            }
+        }
+    }
+    hashes
+}
+
+fn canonical_type_tokens(ty: &syn::Type) -> String {
+    let mut out = String::new();
+    for ch in ty.to_token_stream().to_string().chars() {
+        if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Builds a synthetic `dreamvm_dev_reload` wrapper `cdylib` around `leaf` inside `work_dir`
+/// (`$CARGO_TARGET_DIR/dream-dev-rustler/`), patching `rustler` to `dream_workspace_crates_dir`
+/// without requiring any `unsafe` inside the user's crate (`#![forbid(unsafe_code)]` stays intact!).
+///
+/// # Errors
+///
+/// Returns deduplicated [`DevCompileDiagnostic`] entries when `cargo build` fails.
+pub fn build_dev_leaf_cdylib(
+    leaf: &DiscoveredLeafCrate,
+    dream_crates_dir: &Path,
+    work_dir: &Path,
+    cargo_target_dir: &Path,
+) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
+    let wrapper_pkg = format!("dreamvm-dev-shim-{}", leaf.package_name);
+    let wrapper_ident = wrapper_pkg.replace('-', "_");
+    let wrapper_dir = work_dir.join(&wrapper_pkg);
+    let src_dir = wrapper_dir.join("src");
+    if let Err(e) = std::fs::create_dir_all(&src_dir) {
+        return Err(vec![DevCompileDiagnostic {
+            file: wrapper_dir.display().to_string(),
+            line: 1,
+            column: 1,
+            message: format!("failed to create dev build directory: {e}"),
+            rendered: String::new(),
+        }]);
+    }
+
+    let dev_reload_crate = dream_crates_dir.join("dreamvm-dev-reload");
+    let rustler_shim_crate = dream_crates_dir.join("dreamvm-rustler-shim");
+    let native_crate = dream_crates_dir.join("dreamvm-native");
+    let core_bif_crate = dream_crates_dir.join("dreamvm-core-bif");
+    let resources_crate = dream_crates_dir.join("dreamvm-resources");
+
+    let mut extra_deps = String::new();
+    if leaf.uses_rustler {
+        extra_deps.push_str(&format!(
+            "rustler = {{ path = {:?} }}\n",
+            rustler_shim_crate
+        ));
+    }
+
+    let cargo_toml = format!(
+        r#"[package]
+name = "{wrapper_pkg}"
+version = "0.1.0-dev"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+user_leaf = {{ package = "{}", path = {:?} }}
+dreamvm-dev-reload = {{ path = {:?}, default-features = false, features = ["leaf-cdylib"] }}
+dreamvm-core-bif = {{ path = {:?} }}
+dreamvm-resources = {{ path = {:?} }}
+{extra_deps}
+[patch.crates-io]
+rustler = {{ path = {:?} }}
+dreamvm-native = {{ path = {:?} }}
+"#,
+        leaf.package_name,
+        leaf.crate_dir,
+        dev_reload_crate,
+        core_bif_crate,
+        resources_crate,
+        rustler_shim_crate,
+        native_crate,
+    );
+
+    let rustler_glue = if leaf.uses_rustler {
+        r#"
+    if vtable.host_rustler_dispatch_fn != 0 {
+        let proxy: rustler::__private::HostNifDispatchFn =
+            unsafe { core::mem::transmute(vtable.host_rustler_dispatch_fn) };
+        rustler::__private::install_host_nif_dispatch_proxy(proxy);
+    }
+    if vtable.host_rustler_register_module_fn != 0 {
+        let reg_mod: fn(&'static str, &'static str, Option<rustler::__private::CoreModuleLoadFn>, u32) =
+            unsafe { core::mem::transmute(vtable.host_rustler_register_module_fn) };
+        for m in ::dreamvm_core_bif::inventory::iter::<rustler::__private::CoreRustlerModuleInit> {
+            reg_mod(m.module, m.native_impl, m.load, vtable.dylib_gen);
+        }
+    }
+    if vtable.host_rustler_register_resource_fn != 0 {
+        let reg_res: fn(&'static str, &'static str, &'static str, fn(&mut rustler::core_rustler::runtime::CoreModuleNifLoader), u32) =
+            unsafe { core::mem::transmute(vtable.host_rustler_register_resource_fn) };
+        for r in ::dreamvm_core_bif::inventory::iter::<rustler::__private::CoreRustlerResourceInit> {
+            reg_res(r.module, r.native_impl, r.registration.name(), r.register_fn, vtable.dylib_gen);
+        }
+    }
+"#
+    } else {
+        ""
+    };
+
+    let pkg_lit = &leaf.package_name;
+    let lib_rs = format!(
+        r#"#![allow(unsafe_code)]
+use user_leaf as _;
+
+#[global_allocator]
+static __DREAMVM_DEV_ALLOC: dreamvm_dev_reload::DevHostProxyAlloc =
+    dreamvm_dev_reload::DevHostProxyAlloc::new();
+
+#[unsafe(no_mangle)]
+pub static __DREAMVM_ABI_STAMP: dreamvm_dev_reload::AbiStamp =
+    dreamvm_dev_reload::AbiStamp::HOST;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __dreamvm_dev_register(
+    vtable_ptr: *const dreamvm_dev_reload::DreamDevHostVtable,
+) -> i32 {{
+    let Some(vtable) = (unsafe {{ vtable_ptr.as_ref() }}) else {{
+        return -1;
+    }};
+    __DREAMVM_DEV_ALLOC.bind_host(vtable);
+    let crate_str = dreamvm_dev_reload::DevStaticStr::from_static({pkg_lit:?});
+    for reg in ::dreamvm_core_bif::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {{
+        (vtable.submit_bif)(vtable.collector_ctx, crate_str, core::ptr::from_ref(reg));
+    }}
+    for rlayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevResourceLayoutInfo> {{
+        let rty = dreamvm_dev_reload::DevStaticStr::from_static((rlayout.rust_type)());
+        let lbl = dreamvm_dev_reload::DevStaticStr::from_static(rlayout.label);
+        (vtable.submit_resource_layout)(
+            vtable.collector_ctx,
+            rty,
+            lbl,
+            rlayout.layout_hash,
+            None,
+        );
+    }}
+    for slayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevServiceLayoutInfo> {{
+        let svc = dreamvm_dev_reload::DevStaticStr::from_static(slayout.service_name);
+        let rty = dreamvm_dev_reload::DevStaticStr::from_static((slayout.rust_type)());
+        (vtable.submit_service_layout)(
+            vtable.collector_ctx,
+            svc,
+            rty,
+            slayout.layout_hash,
+            slayout.supports_state_migration,
+        );
+    }}
+    {rustler_glue}
+    0
+}}
+"#
+    );
+
+    let _ = write_if_changed(&wrapper_dir.join("Cargo.toml"), &cargo_toml);
+    let _ = write_if_changed(&src_dir.join("lib.rs"), &lib_rs);
+
+    let type_hashes = scan_crate_type_layout_hashes(&leaf.crate_dir.join("src"));
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build")
+        .arg("--manifest-path")
+        .arg(wrapper_dir.join("Cargo.toml"))
+        .arg("--message-format=json")
+        .env("CARGO_TARGET_DIR", cargo_target_dir)
+        .env("RUSTFLAGS", "--cfg dreamvm_dev_reload");
+    for (ident, hash) in &type_hashes {
+        cmd.env(format!("DREAMVM_LAYOUT_{ident}"), format!("{hash:016x}"));
+    }
+
+    let output = cmd.output().map_err(|e| {
+        vec![DevCompileDiagnostic {
+            file: leaf.manifest_path.display().to_string(),
+            line: 1,
+            column: 1,
+            message: format!("failed to spawn cargo build: {e}"),
+            rendered: String::new(),
+        }]
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut built_artifact: Option<PathBuf> = None;
+    let mut diagnostics = Vec::new();
+
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match val.get("reason").and_then(|r| r.as_str()) {
+            Some("compiler-artifact") => {
+                if val
+                    .get("target")
+                    .and_then(|t| t.get("name"))
+                    .and_then(|n| n.as_str())
+                    == Some(&wrapper_ident)
+                    && let Some(filenames) = val.get("filenames").and_then(|f| f.as_array())
+                {
+                    for f in filenames {
+                        if let Some(p) = f.as_str()
+                            && (p.ends_with(".so") || p.ends_with(".dylib"))
+                        {
+                            built_artifact = Some(PathBuf::from(p));
+                        }
+                    }
+                }
+            }
+            Some("compiler-message") => {
+                if let Some(msg) = val.get("message")
+                    && msg.get("level").and_then(|l| l.as_str()) == Some("error")
+                {
+                    let text = msg
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("compile error")
+                        .to_owned();
+                    // Deduplicate cascading "aborting due to N previous errors" noise!
+                    if text.starts_with("aborting due to ") {
+                        continue;
+                    }
+                    let rendered = msg
+                        .get("rendered")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let (file, line_no, col_no) = msg
+                        .get("spans")
+                        .and_then(|s| s.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|sp| sp.get("is_primary").and_then(|b| b.as_bool()) == Some(true))
+                                .or_else(|| arr.first())
+                        })
+                        .map_or_else(
+                            || (leaf.manifest_path.display().to_string(), 1, 1),
+                            |sp| {
+                                (
+                                    sp.get("file_name")
+                                        .and_then(|f| f.as_str())
+                                        .unwrap_or("<unknown>")
+                                        .to_owned(),
+                                    sp.get("line_start")
+                                        .and_then(|n| n.as_u64())
+                                        .unwrap_or(1) as usize,
+                                    sp.get("column_start")
+                                        .and_then(|n| n.as_u64())
+                                        .unwrap_or(1) as usize,
+                                )
+                            },
+                        );
+                    diagnostics.push(DevCompileDiagnostic {
+                        file,
+                        line: line_no,
+                        column: col_no,
+                        message: text,
+                        rendered,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if output.status.success()
+        && let Some(path) = built_artifact
+    {
+        return Ok(path);
+    }
+
+    if diagnostics.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        diagnostics.push(DevCompileDiagnostic {
+            file: leaf.manifest_path.display().to_string(),
+            line: 1,
+            column: 1,
+            message: if stderr.is_empty() {
+                "cargo build failed without producing a cdylib".to_owned()
+            } else {
+                stderr
+            },
+            rendered: String::new(),
+        });
+    }
+    Err(diagnostics)
+}
+
+fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    std::fs::write(path, content)
+}

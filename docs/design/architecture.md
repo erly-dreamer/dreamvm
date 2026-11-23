@@ -26,7 +26,7 @@ layers above them rather than redefining the lower tiers.
 | 5 | Generational process heaps, ETF boundary, typed codecs, and resources | `dreamvm-core-heap`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
 | 6 | BIF ABI, `.beam` loader and code server, embedded runtime archives, and BIF families | `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-embedded-bundles`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
 | 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
-| 8 | Tier-2 JIT, host and protocol adapters, and BEAM build support | `dreamvm-core-jit`, `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-build` |
+| 8 | Tier-2 JIT, host and protocol adapters, dev hot-reload boundary, and BEAM build support | `dreamvm-core-jit`, `dreamvm-host-runtime`, `dreamvm-dev-reload`, `dreamvm-distribution`, `dreamvm-build` |
 | 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
 | 10 | External Rust SDK facade | `dreamvm-native`, `dreamvm-liveview` |
 

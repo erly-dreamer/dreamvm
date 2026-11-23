@@ -45,6 +45,7 @@ members = [
     # ADR 0012: dreamvm-application removed from main; preserved on rust-ac branch.
     "crates/dreamvm-config",
     "crates/dreamvm-logging",
+    "crates/dreamvm-dev-reload",
     "crates/dreamvm-host-runtime",
     # v0.5 D2: cross-node hot reload 2PC coordinator (layer-9 sans-io state machine).
     "crates/dreamvm-code-server-cluster",
@@ -117,6 +118,7 @@ dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.1.0-dev" }
 dreamvm-embedded-bundles = { path = "crates/dreamvm-embedded-bundles", version = "0.1.0-dev" }
 dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.1.0-dev" }
 dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.1.0-dev" }
+dreamvm-dev-reload = { path = "crates/dreamvm-dev-reload", version = "0.1.0-dev" }
 dreamvm-os-signal = { path = "crates/dreamvm-os-signal", version = "0.1.0-dev" }
 # erly foundation crates consumed via path dependency. DREAM v0.1
 # consumes the pre-concurrency foundation tier only; later milestones
@@ -450,7 +452,7 @@ missing_docs = "warn"
 # (`dreamvm-acceptance`) so the default `cargo test` never spawns OS processes
 # or binds the EPMD port. Register it workspace-wide so `clippy -D warnings`
 # does not flag it as an unexpected cfg.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(dreamvm_dev_reload)', 'cfg(loom)'] }
 
 # The `# Errors` / `# Panics` contract, enabled at the end of the sweep that
 # paid off the backlog so it cannot silently regrow.

@@ -727,11 +727,166 @@ pub enum MagicRefPayload {
 
 pub type ResourceDtor = Box<dyn FnOnce(&dyn Any) + Send>;
 
+/// Deterministic 64-bit compile-time FNV-1a / SplitMix64 layout hasher for `#[resource]`,
+/// `#[derive(Resource)]`, `#[rustler::resource_impl]`, and stateful `Service` types (`ADR 0066`).
+///
+/// Guarantees a non-zero output (`0` is reserved for static/built-in resources that do not
+/// participate in `dylib_gen` reload checks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutHasher(u64);
+
+impl LayoutHasher {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    /// Starts hashing a type layout identified by its canonical `module::Type` path.
+    #[inline]
+    #[must_use]
+    pub const fn new(type_path: &str) -> Self {
+        Self(Self::OFFSET_BASIS).str(type_path)
+    }
+
+    /// Mixes raw bytes with a length prefix so adjacent strings never collide.
+    #[inline]
+    #[must_use]
+    pub const fn bytes(mut self, bytes: &[u8]) -> Self {
+        let len_le = (bytes.len() as u64).to_le_bytes();
+        let mut i = 0;
+        while i < len_le.len() {
+            self.0 ^= len_le[i] as u64;
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+            i += 1;
+        }
+        let mut j = 0;
+        while j < bytes.len() {
+            self.0 ^= bytes[j] as u64;
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+            j += 1;
+        }
+        self
+    }
+
+    /// Mixes a UTF-8 string slice.
+    #[inline]
+    #[must_use]
+    pub const fn str(self, s: &str) -> Self {
+        self.bytes(s.as_bytes())
+    }
+
+    /// Mixes an optional compile-time environment override (e.g. AST struct signature).
+    #[inline]
+    #[must_use]
+    pub const fn opt_str(self, opt: Option<&str>) -> Self {
+        match opt {
+            Some(s) => self.u64(1).str(s),
+            None => self.u64(0),
+        }
+    }
+
+    /// Mixes a 64-bit integer (`size_of`, `align_of`, `offset_of!`, discriminant, etc.).
+    #[inline]
+    #[must_use]
+    pub const fn u64(mut self, v: u64) -> Self {
+        let le = v.to_le_bytes();
+        let mut i = 0;
+        while i < le.len() {
+            self.0 ^= le[i] as u64;
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+            i += 1;
+        }
+        self
+    }
+
+    /// Mixes one struct or variant field `(field_name, canonical_type_tokens, byte_offset)`.
+    #[inline]
+    #[must_use]
+    pub const fn field(self, name: &str, ty_tokens: &str, byte_offset: u64) -> Self {
+        self.str(name).str(ty_tokens).u64(byte_offset)
+    }
+
+    /// Finalizes via SplitMix64 avalanche and clamps `0` to `1`.
+    #[inline]
+    #[must_use]
+    pub const fn finish(self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        if z == 0 { 1 } else { z }
+    }
+}
+
+/// Compile-time layout fingerprint and dev `cdylib` generation recorded on a [`ColdResourceTable`]
+/// resource slot (`ADR 0066`), kept strictly separate from [`ColdHandleId::generation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResourceLayoutMeta {
+    /// Canonical resource type label or Rust path.
+    pub type_name: &'static str,
+    /// Deterministic 64-bit layout hash (`0` for untagged static resources).
+    pub layout_hash: u64,
+    /// Monotonic dev `cdylib` generation (`0` for statically linked code).
+    pub dylib_gen: u32,
+}
+
+impl ResourceLayoutMeta {
+    /// Default metadata for built-in and statically linked resources.
+    pub const STATIC: Self = Self {
+        type_name: "",
+        layout_hash: 0,
+        dylib_gen: 0,
+    };
+
+    /// Constructs layout metadata for a typed resource.
+    #[inline]
+    #[must_use]
+    pub const fn new(type_name: &'static str, layout_hash: u64, dylib_gen: u32) -> Self {
+        Self {
+            type_name,
+            layout_hash,
+            dylib_gen,
+        }
+    }
+}
+
+impl Default for ResourceLayoutMeta {
+    #[inline]
+    fn default() -> Self {
+        Self::STATIC
+    }
+}
+
+/// Snapshot of a live resource slot carrying non-zero dev reload metadata (`dreamvm:code_info/0,1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveDevResourceSlot {
+    pub handle: ColdHandleId,
+    pub layout: ResourceLayoutMeta,
+}
+
+/// Typed lookup failure distinguishing retired slots, unrelated types, and stale dev-reloaded layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdResourceLookupError {
+    /// Slot is empty, retired, or holds a `MagicRef` instead of a resource.
+    MissingOrRetired,
+    /// Slot holds a resource of an unrelated type.
+    TypeMismatch {
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// Slot holds the same logical resource type from an earlier dev `cdylib` generation whose
+    /// memory layout (`layout_hash`) changed in `new_gen`. Never downcast!
+    StaleDevResource {
+        type_name: &'static str,
+        old_gen: u32,
+        new_gen: u32,
+    },
+}
+
 struct ResourceEntry {
     arc: Arc<dyn Any + Send + Sync + 'static>,
     dtor: Option<Mutex<ResourceDtor>>,
     monitors: Vec<ResourceMonitor>,
     lifecycle: Arc<ResourceLifecycle>,
+    layout: ResourceLayoutMeta,
 }
 
 enum ColdEntry {
@@ -953,6 +1108,15 @@ impl ColdResourceTable {
 
     /// Inserts a typed resource without a custom destructor callback.
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&mut self, value: T) -> ColdHandleId {
+        self.alloc_resource_with_layout(value, ResourceLayoutMeta::STATIC)
+    }
+
+    /// Inserts a typed resource tagged with [`ResourceLayoutMeta`] (`ADR 0066`).
+    pub fn alloc_resource_with_layout<T: Any + Send + Sync + 'static>(
+        &mut self,
+        value: T,
+        layout: ResourceLayoutMeta,
+    ) -> ColdHandleId {
         let arc: Arc<dyn Any + Send + Sync + 'static> = Arc::new(value);
         let lifecycle = self.new_lifecycle(0);
         self.alloc_entry(
@@ -962,6 +1126,7 @@ impl ColdResourceTable {
                 dtor: None,
                 monitors: Vec::new(),
                 lifecycle,
+                layout,
             }),
         )
     }
@@ -981,6 +1146,7 @@ impl ColdResourceTable {
                 dtor: Some(Mutex::new(Box::new(dtor))),
                 monitors: Vec::new(),
                 lifecycle,
+                layout: ResourceLayoutMeta::STATIC,
             }),
         )
     }
@@ -992,6 +1158,16 @@ impl ColdResourceTable {
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
     ) -> (ColdHandleId, ResourceArc<T>) {
+        self.alloc_resource_arc_with_layout(arc, dtor, ResourceLayoutMeta::STATIC)
+    }
+
+    /// Registers an existing `Arc<T>` resource tagged with [`ResourceLayoutMeta`] (`ADR 0066`).
+    pub fn alloc_resource_arc_with_layout<T: Any + Send + Sync + 'static>(
+        &mut self,
+        arc: Arc<T>,
+        dtor: Option<ResourceDtor>,
+        layout: ResourceLayoutMeta,
+    ) -> (ColdHandleId, ResourceArc<T>) {
         let dyn_arc: Arc<dyn Any + Send + Sync + 'static> = Arc::clone(&arc) as _;
         let lifecycle = self.new_lifecycle(1);
         let guard = KeepGuard(Arc::clone(&lifecycle));
@@ -1002,6 +1178,7 @@ impl ColdResourceTable {
                 dtor: dtor.map(Mutex::new),
                 monitors: Vec::new(),
                 lifecycle,
+                layout,
             }),
         );
         let res_arc = ResourceArc {
@@ -1095,6 +1272,112 @@ impl ColdResourceTable {
             keep_guard: Some(guard),
             custody: None,
         })
+    }
+
+    /// Layout-checked `ResourceArc<T>` lookup (`ADR 0066`): verifies `layout_hash` before
+    /// `Any::downcast` so a struct layout edit across `dreamvm dev` generations returns
+    /// [`ColdResourceLookupError::StaleDevResource`] instead of casting incompatible memory.
+    pub fn get_resource_arc_checked_layout<T: Any + Send + Sync + 'static>(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+        expected: ResourceLayoutMeta,
+    ) -> Result<ResourceArc<T>, ColdResourceLookupError> {
+        let slot = self
+            .slots
+            .get(slot_idx as usize)
+            .ok_or(ColdResourceLookupError::MissingOrRetired)?;
+        if slot.generation != generation {
+            return Err(ColdResourceLookupError::MissingOrRetired);
+        }
+        let Some(ColdEntry::Resource(res)) = slot.entry.as_ref() else {
+            return Err(ColdResourceLookupError::MissingOrRetired);
+        };
+        if res.layout.layout_hash != 0 && expected.layout_hash != 0 {
+            if res.layout.type_name == expected.type_name
+                && res.layout.layout_hash != expected.layout_hash
+            {
+                let new_gen = expected
+                    .dylib_gen
+                    .max(res.layout.dylib_gen.saturating_add(1));
+                return Err(ColdResourceLookupError::StaleDevResource {
+                    type_name: res.layout.type_name,
+                    old_gen: res.layout.dylib_gen,
+                    new_gen,
+                });
+            }
+            if !res.layout.type_name.is_empty()
+                && !expected.type_name.is_empty()
+                && res.layout.type_name != expected.type_name
+            {
+                return Err(ColdResourceLookupError::TypeMismatch {
+                    expected: expected.type_name,
+                    found: res.layout.type_name,
+                });
+            }
+        }
+        let Ok(typed) = Arc::clone(&res.arc).downcast::<T>() else {
+            if !res.layout.type_name.is_empty() && res.layout.type_name == expected.type_name {
+                let new_gen = expected
+                    .dylib_gen
+                    .max(res.layout.dylib_gen.saturating_add(1));
+                return Err(ColdResourceLookupError::StaleDevResource {
+                    type_name: res.layout.type_name,
+                    old_gen: res.layout.dylib_gen,
+                    new_gen,
+                });
+            }
+            return Err(ColdResourceLookupError::TypeMismatch {
+                expected: expected.type_name,
+                found: res.layout.type_name,
+            });
+        };
+        res.lifecycle.keep_count.fetch_add(1, AtomicOrd::Relaxed);
+        let guard = KeepGuard(Arc::clone(&res.lifecycle));
+        Ok(ResourceArc {
+            inner: typed,
+            handle: Some(ColdHandleId {
+                slot_idx,
+                generation,
+                kind: ColdKind::Resource,
+            }),
+            keep_guard: Some(guard),
+            custody: None,
+        })
+    }
+
+    /// Reads the [`ResourceLayoutMeta`] recorded on a live resource slot, if any.
+    #[must_use]
+    pub fn resource_layout(&self, slot_idx: u32, generation: u32) -> Option<ResourceLayoutMeta> {
+        let slot = self.slots.get(slot_idx as usize)?;
+        if slot.generation != generation {
+            return None;
+        }
+        match slot.entry.as_ref()? {
+            ColdEntry::Resource(res) => Some(res.layout),
+            ColdEntry::MagicRef(_) => None,
+        }
+    }
+
+    /// Snapshots all live resource slots carrying non-zero `layout_hash` or `dylib_gen`.
+    #[must_use]
+    pub fn live_dev_resources(&self) -> Vec<LiveDevResourceSlot> {
+        let mut out = Vec::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(ColdEntry::Resource(res)) = slot.entry.as_ref()
+                && (res.layout.layout_hash != 0 || res.layout.dylib_gen != 0)
+            {
+                out.push(LiveDevResourceSlot {
+                    handle: ColdHandleId {
+                        slot_idx: idx as u32,
+                        generation: slot.generation,
+                        kind: ColdKind::Resource,
+                    },
+                    layout: res.layout,
+                });
+            }
+        }
+        out
     }
 
     /// Looks up a `MagicRef` payload by generational `(slot_idx, generation)`.
@@ -1430,6 +1713,22 @@ impl SharedColdResourceTable {
         dtor: Option<ResourceDtor>,
         backing_bytes: usize,
     ) -> (ColdRef, ResourceArc<T>) {
+        self.alloc_resource_arc_sized_with_layout(
+            arc,
+            dtor,
+            backing_bytes,
+            ResourceLayoutMeta::STATIC,
+        )
+    }
+
+    /// Allocates a sized resource slot tagged with [`ResourceLayoutMeta`] (`ADR 0066`).
+    pub fn alloc_resource_arc_sized_with_layout<T: Any + Send + Sync + 'static>(
+        &self,
+        arc: Arc<T>,
+        dtor: Option<ResourceDtor>,
+        backing_bytes: usize,
+        layout: ResourceLayoutMeta,
+    ) -> (ColdRef, ResourceArc<T>) {
         let total_backing = if backing_bytes == 0 {
             0
         } else {
@@ -1441,7 +1740,7 @@ impl SharedColdResourceTable {
         };
         let mut res_arc = None;
         let cold = self.alloc_with(total_backing, |shard| {
-            let (id, arc) = shard.alloc_resource_arc(arc, dtor);
+            let (id, arc) = shard.alloc_resource_arc_with_layout(arc, dtor, layout);
             res_arc = Some(arc);
             id
         });
@@ -1535,6 +1834,47 @@ impl SharedColdResourceTable {
         });
         res_arc.custody = weak.and_then(|w| w.upgrade()).map(ColdRef);
         Some(res_arc)
+    }
+
+    /// Layout-checked `ResourceArc<T>` lookup on a shared table (`ADR 0066`).
+    pub fn get_resource_arc_checked_layout<T: Any + Send + Sync + 'static>(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+        expected: ResourceLayoutMeta,
+    ) -> Result<ResourceArc<T>, ColdResourceLookupError> {
+        let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
+        let (mut res_arc, weak) = {
+            let shard = self.inner.shards[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let res_arc =
+                shard.get_resource_arc_checked_layout::<T>(local_slot, generation, expected)?;
+            let weak = shard.custody_of(local_slot, generation, ColdKind::Resource);
+            (res_arc, weak)
+        };
+        res_arc.handle = Some(ColdHandleId {
+            slot_idx,
+            generation,
+            kind: ColdKind::Resource,
+        });
+        res_arc.custody = weak.and_then(|w| w.upgrade()).map(ColdRef);
+        Ok(res_arc)
+    }
+
+    /// Snapshots all live resource slots across all shards carrying non-zero dev reload metadata.
+    #[must_use]
+    pub fn live_dev_resources(&self) -> Vec<LiveDevResourceSlot> {
+        let mut out = Vec::new();
+        for (shard_idx, shard) in self.inner.shards.iter().enumerate() {
+            let guard = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            for mut item in guard.live_dev_resources() {
+                item.handle.slot_idx = Self::encode_slot(shard_idx, item.handle.slot_idx);
+                out.push(item);
+            }
+        }
+        out
     }
 
     pub fn add_monitor(&self, slot_idx: u32, generation: u32, monitor: ResourceMonitor) -> bool {

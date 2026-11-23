@@ -70,10 +70,11 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-config", 7),
         ("dreamvm-logging", 7),
         ("dreamvm", 7),
-        // Layer 8: JIT, distribution wire protocol, pg, build, and host runtime.
+        // Layer 8: JIT, distribution wire protocol, pg, build, dev reload, and host runtime.
         ("dreamvm-core-jit", 8),
         ("dreamvm-distribution", 8),
         ("dreamvm-build", 8),
+        ("dreamvm-dev-reload", 8),
         ("dreamvm-host-runtime", 8),
         // Layer 9: node coordinator, cluster reload state machine, and CLI binary.
         ("dreamvm-node", 9),

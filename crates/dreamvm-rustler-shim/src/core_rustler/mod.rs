@@ -2546,6 +2546,10 @@ pub trait CoreResource: Sized + Send + Sync + 'static {
     const IMPLEMENTS_DESTRUCTOR: bool = false;
     /// Set to `true` when [`Self::down`] is implemented.
     const IMPLEMENTS_DOWN: bool = false;
+    /// Canonical resource type label recorded for `dreamvm dev` reload diagnostics (`ADR 0066`).
+    const TYPE_NAME: &'static str = "";
+    /// Deterministic 64-bit compile-time layout hash (`ADR 0066`).
+    const LAYOUT_HASH: u64 = 0;
 
     /// Run immediately before `self` is dropped when all BEAM and Rust handles have released it.
     #[allow(unused_variables)]
@@ -3610,13 +3614,45 @@ impl<T: Resource> Encoder for ResourceArc<T> {
     }
 }
 
+struct StaleDevResourceErrorTuple {
+    type_name: &'static str,
+    old_gen: u32,
+    new_gen: u32,
+}
+
+impl Encoder for StaleDevResourceErrorTuple {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let tag = Term {
+            env,
+            raw: RawWord::atom(env.0.atoms.intern("stale_dev_resource")),
+        };
+        let name = Term {
+            env,
+            raw: RawWord::atom(env.0.atoms.intern(self.type_name)),
+        };
+        (tag, name, self.old_gen, self.new_gen).encode(env)
+    }
+}
+
 impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
     #[inline]
     fn decode(term: Term<'a>) -> NifResult<Self> {
         let cold = term.env.0.bridge.decode_cold_resource(term.raw)?;
         let ctx = &term.env.0.ctx;
-        if cold.domain_id != ctx.domain_id
-            || cold.type_id != TypeId::of::<T>()
+        if cold.domain_id != ctx.domain_id {
+            return Err(Error::BadArg);
+        }
+        if let Some(domain) = ctx.domain
+            && let Some((type_name, old_gen, new_gen)) =
+                domain.check_stale_dev_resource::<T>(&cold)
+        {
+            return Err(Error::RaiseTerm(Box::new(StaleDevResourceErrorTuple {
+                type_name,
+                old_gen,
+                new_gen,
+            })));
+        }
+        if cold.type_id != TypeId::of::<T>()
             || !ctx
                 .domain
                 .is_some_and(|d| d.is_current_type_instance(&cold))
@@ -3639,6 +3675,18 @@ impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
 impl<'a, T: Resource + 'a> Decoder<'a> for &'a T {
     #[inline]
     fn decode(term: Term<'a>) -> NifResult<Self> {
+        if let Ok(cold) = term.env.0.bridge.decode_cold_resource(term.raw)
+            && cold.domain_id == term.env.0.ctx.domain_id
+            && let Some(domain) = term.env.0.ctx.domain
+            && let Some((type_name, old_gen, new_gen)) =
+                domain.check_stale_dev_resource::<T>(&cold)
+        {
+            return Err(Error::RaiseTerm(Box::new(StaleDevResourceErrorTuple {
+                type_name,
+                old_gen,
+                new_gen,
+            })));
+        }
         term.try_get_resource::<T>().ok_or(Error::BadArg)
     }
 }

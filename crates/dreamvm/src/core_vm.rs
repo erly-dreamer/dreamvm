@@ -2745,6 +2745,10 @@ fn attach_rustler_lease_to_core_vm(
                 .resolve(dir_node.local_node_atom())
                 .unwrap_or_else(|| "nonode@nohost".to_owned())
         }),
+        dev_reload_enabled: {
+            let cs_dev = Arc::clone(cs);
+            Arc::new(move || cs_dev.is_dev_reload_enabled())
+        },
     };
 
     let lease_box = attach_core_rustler_vm(res_key, callbacks)?;

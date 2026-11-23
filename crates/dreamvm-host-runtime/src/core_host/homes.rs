@@ -5930,6 +5930,10 @@ impl CoreVm {
                         dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
                     }),
                     local_node: Arc::new(move || node_str.clone()),
+                    dev_reload_enabled: {
+                        let cs_dev = Arc::clone(&cs_arc);
+                        Arc::new(move || cs_dev.is_dev_reload_enabled())
+                    },
                 },
             )
             .map(Arc::from);

@@ -26,9 +26,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdKind, ColdRef, ColdResourceTable, FinalizerDrainStats,
-    ResourceArc as HeapResourceArc, ResourceMonitor, SharedColdResourceTable,
-    alloc_untracked_cold_handle_in_heap, read_cold_handle, read_cold_handle_in_heap,
+    ColdHandleId, ColdKind, ColdRef, ColdResourceLookupError, ColdResourceTable,
+    FinalizerDrainStats, ResourceArc as HeapResourceArc, ResourceLayoutMeta, ResourceMonitor,
+    SharedColdResourceTable, alloc_untracked_cold_handle_in_heap, read_cold_handle,
+    read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_word::erly_bridge::{LocalPidParts, raw_word_to_local_pid};
@@ -571,25 +572,39 @@ impl CoreResourceOwner {
 struct CoreResourceInner<T: ResourceState> {
     value: Mutex<Option<T>>,
     type_name: &'static str,
+    layout: ResourceLayoutMeta,
     count: Option<&'static AtomicUsize>,
     owner_registration: Mutex<Option<CoreOwnerRegistration>>,
 }
 
 impl<T: ResourceState> CoreResourceInner<T> {
     fn new_unregistered(value: T) -> Self {
+        let rust_type = std::any::type_name::<T>();
+        let layout = crate::nif_resource::dev_resource_layout_for_rust_type(rust_type)
+            .unwrap_or(ResourceLayoutMeta::STATIC);
         Self {
             value: Mutex::new(Some(value)),
-            type_name: std::any::type_name::<T>(),
+            type_name: rust_type,
+            layout,
             count: None,
             owner_registration: Mutex::new(None),
         }
     }
 
-    fn new_counted(value: T, count: &'static AtomicUsize) -> Self {
+    fn new_counted(
+        value: T,
+        count: &'static AtomicUsize,
+        default_label: &'static str,
+        default_layout_hash: u64,
+    ) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
+        let rust_type = std::any::type_name::<T>();
+        let layout = crate::nif_resource::dev_resource_layout_for_rust_type(rust_type)
+            .unwrap_or_else(|| ResourceLayoutMeta::new(default_label, default_layout_hash, 0));
         Self {
             value: Mutex::new(Some(value)),
-            type_name: std::any::type_name::<T>(),
+            type_name: rust_type,
+            layout,
             count: Some(count),
             owner_registration: Mutex::new(None),
         }
@@ -781,7 +796,12 @@ impl<T: NifResource> CoreResource<T> {
     #[must_use]
     pub fn new(value: T) -> Self {
         Self {
-            inner: Arc::new(CoreResourceInner::new_counted(value, T::live_count())),
+            inner: Arc::new(CoreResourceInner::new_counted(
+                value,
+                T::live_count(),
+                T::RESOURCE_NAME,
+                T::LAYOUT_HASH,
+            )),
         }
     }
 }
@@ -933,7 +953,11 @@ impl<T: ResourceState> CoreResource<T> {
     /// [`CaughtDispatch`].
     pub fn alloc_in_cold_table(&self, table: &mut ColdResourceTable) -> ColdHandleId {
         let cloned = Arc::clone(&self.inner);
-        let (id, keep) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+        let (id, keep) = table.alloc_resource_arc_with_layout(
+            cloned,
+            Some(Box::new(run_inner_dtor::<T>)),
+            self.inner.layout,
+        );
         // Release the initial external keep guard so GC retirement immediately
         // enqueues finalization unless a `ColdResourceArc<T>` is explicitly taken.
         drop(keep);
@@ -946,7 +970,12 @@ impl<T: ResourceState> CoreResource<T> {
     /// [`ColdResourceArc<T>`]. Dropping the last one retires the slot and queues its finalizer.
     pub fn alloc_in_shared_cold_table(&self, table: &SharedColdResourceTable) -> ColdRef {
         let cloned = Arc::clone(&self.inner);
-        let (cold, keep) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+        let (cold, keep) = table.alloc_resource_arc_sized_with_layout(
+            cloned,
+            Some(Box::new(run_inner_dtor::<T>)),
+            0,
+            self.inner.layout,
+        );
         drop(keep);
         cold
     }
@@ -958,7 +987,11 @@ impl<T: ResourceState> CoreResource<T> {
         table: &mut ColdResourceTable,
     ) -> (ColdHandleId, ColdResourceArc<T>) {
         let cloned = Arc::clone(&self.inner);
-        let (id, keep_arc) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+        let (id, keep_arc) = table.alloc_resource_arc_with_layout(
+            cloned,
+            Some(Box::new(run_inner_dtor::<T>)),
+            self.inner.layout,
+        );
         (id, ColdResourceArc { keep_arc })
     }
 
@@ -969,8 +1002,12 @@ impl<T: ResourceState> CoreResource<T> {
         table: &SharedColdResourceTable,
     ) -> (ColdHandleId, ColdResourceArc<T>) {
         let cloned = Arc::clone(&self.inner);
-        let (cold, keep_arc) =
-            table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+        let (cold, keep_arc) = table.alloc_resource_arc_sized_with_layout(
+            cloned,
+            Some(Box::new(run_inner_dtor::<T>)),
+            0,
+            self.inner.layout,
+        );
         (cold.id(), ColdResourceArc { keep_arc })
     }
 
@@ -986,12 +1023,19 @@ impl<T: ResourceState> CoreResource<T> {
         (id, raw)
     }
 
+    fn expected_dev_layout() -> ResourceLayoutMeta {
+        crate::nif_resource::dev_resource_layout_for_rust_type(std::any::type_name::<T>())
+            .unwrap_or(ResourceLayoutMeta::STATIC)
+    }
+
     /// Recover a [`CoreResource<T>`] from `table` by [`ColdHandleId`].
     ///
     /// # Errors
     ///
     /// - [`ResourceError::AlreadyClosed`] if the slot was retired or `id.kind` is
     ///   not [`ColdKind::Resource`].
+    /// - [`ResourceError::StaleDevResource`] if the handle belongs to an older
+    ///   `dreamvm dev` `cdylib` generation whose layout hash changed.
     /// - [`ResourceError::TypeMismatch`] if the live slot holds a different type.
     pub fn from_cold_table(
         table: &ColdResourceTable,
@@ -1000,27 +1044,44 @@ impl<T: ResourceState> CoreResource<T> {
         if id.kind != ColdKind::Resource {
             return Err(ResourceError::AlreadyClosed);
         }
-        if let Some(keep_arc) =
-            table.get_resource_arc::<CoreResourceInner<T>>(id.slot_idx, id.generation)
-        {
-            return Ok(Self {
+        let expected = Self::expected_dev_layout();
+        match table.get_resource_arc_checked_layout::<CoreResourceInner<T>>(
+            id.slot_idx,
+            id.generation,
+            expected,
+        ) {
+            Ok(keep_arc) => Ok(Self {
                 inner: Arc::clone(keep_arc.as_arc()),
-            });
+            }),
+            Err(ColdResourceLookupError::MissingOrRetired) => Err(ResourceError::AlreadyClosed),
+            Err(ColdResourceLookupError::StaleDevResource {
+                type_name,
+                old_gen,
+                new_gen,
+            }) => Err(ResourceError::StaleDevResource {
+                type_name,
+                old_gen,
+                new_gen,
+            }),
+            Err(ColdResourceLookupError::TypeMismatch { found, .. }) => {
+                Err(ResourceError::TypeMismatch {
+                    expected: std::any::type_name::<T>(),
+                    actual: if found.is_empty() {
+                        "<mismatched cold resource>"
+                    } else {
+                        found
+                    },
+                })
+            }
         }
-        if table.get_any(id.slot_idx, id.generation).is_some() {
-            return Err(ResourceError::TypeMismatch {
-                expected: std::any::type_name::<T>(),
-                actual: "<mismatched cold resource>",
-            });
-        }
-        Err(ResourceError::AlreadyClosed)
     }
 
     /// Recover an external keep-counted [`ColdResourceArc<T>`] from `table`.
     ///
     /// # Errors
     ///
-    /// Returns [`ResourceError::AlreadyClosed`] or [`ResourceError::TypeMismatch`].
+    /// Returns [`ResourceError::AlreadyClosed`], [`ResourceError::StaleDevResource`],
+    /// or [`ResourceError::TypeMismatch`].
     pub fn get_keep_from_cold_table(
         table: &ColdResourceTable,
         id: ColdHandleId,
@@ -1028,25 +1089,43 @@ impl<T: ResourceState> CoreResource<T> {
         if id.kind != ColdKind::Resource {
             return Err(ResourceError::AlreadyClosed);
         }
-        if let Some(keep_arc) =
-            table.get_resource_arc::<CoreResourceInner<T>>(id.slot_idx, id.generation)
-        {
-            return Ok(ColdResourceArc { keep_arc });
+        let expected = Self::expected_dev_layout();
+        match table.get_resource_arc_checked_layout::<CoreResourceInner<T>>(
+            id.slot_idx,
+            id.generation,
+            expected,
+        ) {
+            Ok(keep_arc) => Ok(ColdResourceArc { keep_arc }),
+            Err(ColdResourceLookupError::MissingOrRetired) => Err(ResourceError::AlreadyClosed),
+            Err(ColdResourceLookupError::StaleDevResource {
+                type_name,
+                old_gen,
+                new_gen,
+            }) => Err(ResourceError::StaleDevResource {
+                type_name,
+                old_gen,
+                new_gen,
+            }),
+            Err(ColdResourceLookupError::TypeMismatch { found, .. }) => {
+                Err(ResourceError::TypeMismatch {
+                    expected: std::any::type_name::<T>(),
+                    actual: if found.is_empty() {
+                        "<mismatched cold resource>"
+                    } else {
+                        found
+                    },
+                })
+            }
         }
-        if table.get_any(id.slot_idx, id.generation).is_some() {
-            return Err(ResourceError::TypeMismatch {
-                expected: std::any::type_name::<T>(),
-                actual: "<mismatched cold resource>",
-            });
-        }
-        Err(ResourceError::AlreadyClosed)
     }
 
     /// Recover a [`CoreResource<T>`] from a [`SharedColdResourceTable`].
     ///
     /// # Errors
     ///
-    /// Returns [`ResourceError::AlreadyClosed`] if retired or mismatched.
+    /// Returns [`ResourceError::AlreadyClosed`] if retired or mismatched, or
+    /// [`ResourceError::StaleDevResource`] if the handle belongs to an older
+    /// `dreamvm dev` `cdylib` generation whose layout hash changed.
     pub fn from_shared_cold_table(
         table: &SharedColdResourceTable,
         id: ColdHandleId,
@@ -1054,14 +1133,29 @@ impl<T: ResourceState> CoreResource<T> {
         if id.kind != ColdKind::Resource {
             return Err(ResourceError::AlreadyClosed);
         }
-        if let Some(keep_arc) =
-            table.get_resource_arc::<CoreResourceInner<T>>(id.slot_idx, id.generation)
-        {
-            return Ok(Self {
+        let expected = Self::expected_dev_layout();
+        match table.get_resource_arc_checked_layout::<CoreResourceInner<T>>(
+            id.slot_idx,
+            id.generation,
+            expected,
+        ) {
+            Ok(keep_arc) => Ok(Self {
                 inner: Arc::clone(keep_arc.as_arc()),
-            });
+            }),
+            Err(ColdResourceLookupError::StaleDevResource {
+                type_name,
+                old_gen,
+                new_gen,
+            }) => Err(ResourceError::StaleDevResource {
+                type_name,
+                old_gen,
+                new_gen,
+            }),
+            Err(
+                ColdResourceLookupError::MissingOrRetired
+                | ColdResourceLookupError::TypeMismatch { .. },
+            ) => Err(ResourceError::AlreadyClosed),
         }
-        Err(ResourceError::AlreadyClosed)
     }
 
     /// Decode a 2-word `HDR_COLD_HANDLE` word from `heap` and resolve it in `table`.

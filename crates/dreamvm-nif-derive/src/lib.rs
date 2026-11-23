@@ -722,15 +722,108 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 }
 
 // ===========================================================================
-// #[resource] / #[resource(name = "...")]
 // ===========================================================================
+// Compile-time `layout_hash: u64` (`ADR 0066`) + `#[resource]` / `#[derive(Resource, Service)]`
+// ===========================================================================
+
+fn canonical_ty_string(ty: &Type) -> String {
+    quote!(#ty)
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> TokenStream2 {
+    let ident = &input.ident;
+    let ident_str = ident.unraw().to_string();
+    let mut steps = Vec::new();
+    match &input.data {
+        Data::Struct(s) => match &s.fields {
+            Fields::Named(named) => {
+                for field in &named.named {
+                    let f_ident = field.ident.as_ref().expect("named field");
+                    let f_str = f_ident.unraw().to_string();
+                    let ty_str = canonical_ty_string(&field.ty);
+                    steps.push(quote! {
+                        __h = __h.field(
+                            #f_str,
+                            #ty_str,
+                            ::core::mem::offset_of!(#ident, #f_ident) as u64,
+                        );
+                    });
+                }
+            }
+            Fields::Unnamed(unnamed) => {
+                for (idx, field) in unnamed.unnamed.iter().enumerate() {
+                    let member = syn::Index::from(idx);
+                    let f_str = idx.to_string();
+                    let ty_str = canonical_ty_string(&field.ty);
+                    steps.push(quote! {
+                        __h = __h.field(
+                            #f_str,
+                            #ty_str,
+                            ::core::mem::offset_of!(#ident, #member) as u64,
+                        );
+                    });
+                }
+            }
+            Fields::Unit => {
+                steps.push(quote! { __h = __h.u64(0); });
+            }
+        },
+        Data::Enum(e) => {
+            for (v_idx, variant) in e.variants.iter().enumerate() {
+                let v_str = variant.ident.unraw().to_string();
+                let v_idx_u64 = v_idx as u64;
+                steps.push(quote! {
+                    __h = __h.str(#v_str).u64(#v_idx_u64);
+                });
+                for (f_idx, field) in variant.fields.iter().enumerate() {
+                    let f_str = field
+                        .ident
+                        .as_ref()
+                        .map_or_else(|| f_idx.to_string(), |id| id.unraw().to_string());
+                    let ty_str = canonical_ty_string(&field.ty);
+                    let f_idx_u64 = f_idx as u64;
+                    steps.push(quote! {
+                        __h = __h.field(#f_str, #ty_str, #f_idx_u64);
+                    });
+                }
+            }
+        }
+        Data::Union(u) => {
+            for (f_idx, field) in u.fields.named.iter().enumerate() {
+                let f_str = field
+                    .ident
+                    .as_ref()
+                    .map_or_else(|| f_idx.to_string(), |id| id.unraw().to_string());
+                let ty_str = canonical_ty_string(&field.ty);
+                let f_idx_u64 = f_idx as u64;
+                steps.push(quote! {
+                    __h = __h.field(#f_str, #ty_str, #f_idx_u64);
+                });
+            }
+        }
+    }
+
+    quote! {{
+        let mut __h = #resources_ident::LayoutHasher::new(
+            ::core::concat!(::core::module_path!(), "::", #ident_str),
+        )
+        .u64(::core::mem::size_of::<#ident>() as u64)
+        .u64(::core::mem::align_of::<#ident>() as u64);
+        #(#steps)*
+        __h.finish()
+    }}
+}
 
 /// Mark a concrete Rust type as a counted NIF resource (`dreamvm:resource_info`).
 #[proc_macro_attribute]
 pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
     let args = proc_macro2::TokenStream::from(attr);
-    expand_resource(input, args, ExpansionTarget::Component)
+    expand_resource(input, args, ExpansionTarget::Component, true)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -740,15 +833,147 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn native_resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
     let args = proc_macro2::TokenStream::from(attr);
-    expand_resource(input, args, ExpansionTarget::NativeFacade)
+    expand_resource(input, args, ExpansionTarget::NativeFacade, true)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
+}
+
+/// Derive [`NifResource`](dreamvm_resources::NifResource) with deterministic compile-time
+/// `LAYOUT_HASH` (`#[resource(name = "...")]` optional).
+#[proc_macro_derive(Resource, attributes(resource))]
+pub fn derive_resource(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    expand_derive_resource(input, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[proc_macro_derive(NativeResource, attributes(resource))]
+pub fn derive_native_resource(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    expand_derive_resource(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_derive_resource(
+    input: DeriveInput,
+    target: ExpansionTarget,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let mut attr_tokens = TokenStream2::new();
+    for attr in &input.attrs {
+        if attr.path().is_ident("resource") {
+            let syn::Meta::List(list) = &attr.meta else {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "expected `#[resource(name = \"...\")]`",
+                ));
+            };
+            attr_tokens = list.tokens.clone();
+        }
+    }
+    expand_resource(input, attr_tokens, target, false)
+}
+
+/// Derive compile-time `SERVICE_LAYOUT_HASH` and `dreamvm dev` hot-reload metadata for a
+/// stateful `TypedGenServer` service (`#[service(name = "...", migrate = true)]`).
+#[proc_macro_derive(Service, attributes(service))]
+pub fn derive_service(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    expand_service(input, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[proc_macro_derive(NativeService, attributes(service))]
+pub fn derive_native_service(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    expand_service(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_service(
+    input: DeriveInput,
+    target: ExpansionTarget,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let ident = &input.ident;
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            input.generics.span(),
+            "#[derive(Service)] does not support generic service state types",
+        ));
+    }
+    let mut svc_name: Option<String> = None;
+    let mut migrate = false;
+    for attr in &input.attrs {
+        if !attr.path().is_ident("service") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                if svc_name.is_some() {
+                    return Err(meta.error("duplicate `name` option"));
+                }
+                svc_name = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+                Ok(())
+            } else if meta.path.is_ident("migrate") {
+                migrate = meta.value()?.parse::<syn::LitBool>()?.value;
+                Ok(())
+            } else {
+                Err(meta.error(
+                    "unknown #[service(...)] option; expected `name = \"...\"` or `migrate = true|false`",
+                ))
+            }
+        })?;
+    }
+    let service_name = svc_name.unwrap_or_else(|| inferred_wire_name(ident));
+    let resources_path = sdk_component_path(SdkComponent::Resources, target);
+    let res_alias = format_ident!("dreamvm_resources");
+    let layout_expr = compute_layout_hash_expr(&input, &res_alias);
+
+    Ok(quote! {
+        impl #ident {
+            /// Deterministic 64-bit compile-time memory layout hash (`ADR 0066`).
+            #[doc(hidden)]
+            pub const SERVICE_LAYOUT_HASH: u64 = {
+                #[allow(unused_imports)]
+                use #resources_path as dreamvm_resources;
+                #layout_expr
+            };
+        }
+
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[allow(unused_imports)]
+            use #resources_path as dreamvm_resources;
+
+            dreamvm_resources::inventory::submit! {
+                dreamvm_resources::DevServiceLayoutInfo {
+                    service_name: #service_name,
+                    rust_type: ::core::any::type_name::<#ident>,
+                    layout_hash: <#ident>::SERVICE_LAYOUT_HASH,
+                    supports_state_migration: #migrate,
+                }
+            }
+
+            #[cfg(dreamvm_dev_reload)]
+            const __DREAMVM_DEV_SERVICE_STAMP: (&str, u64, bool) = (
+                #service_name,
+                <#ident>::SERVICE_LAYOUT_HASH,
+                #migrate,
+            );
+        };
+    })
 }
 
 fn expand_resource(
     input: DeriveInput,
     args: proc_macro2::TokenStream,
     target: ExpansionTarget,
+    emit_input: bool,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let ident = &input.ident;
 
@@ -776,16 +1001,21 @@ fn expand_resource(
     }
     let name = name.unwrap_or_else(|| inferred_wire_name(ident));
     let resources_path = sdk_component_path(SdkComponent::Resources, target);
+    let res_alias = format_ident!("dreamvm_resources");
+    let layout_expr = compute_layout_hash_expr(&input, &res_alias);
+    let item_out = if emit_input { quote!(#input) } else { quote!() };
 
     Ok(quote! {
-        #input
+        #item_out
 
+        #[allow(unexpected_cfgs)]
         const _: () = {
             #[allow(unused_imports)]
             use #resources_path as dreamvm_resources;
 
             impl dreamvm_resources::NifResource for #ident {
                 const RESOURCE_NAME: &'static str = #name;
+                const LAYOUT_HASH: u64 = #layout_expr;
                 fn live_count() -> &'static ::std::sync::atomic::AtomicUsize {
                     static COUNT: ::std::sync::atomic::AtomicUsize =
                         ::std::sync::atomic::AtomicUsize::new(0);
@@ -801,6 +1031,23 @@ fn expand_resource(
                     ),
                 }
             }
+
+            dreamvm_resources::inventory::submit! {
+                dreamvm_resources::DevResourceLayoutInfo {
+                    rust_type: ::core::any::type_name::<#ident>,
+                    label: #name,
+                    layout_hash: <#ident as dreamvm_resources::NifResource>::LAYOUT_HASH,
+                    live: || dreamvm_resources::load_count(
+                        <#ident as dreamvm_resources::NifResource>::live_count(),
+                    ),
+                }
+            }
+
+            #[cfg(dreamvm_dev_reload)]
+            const __DREAMVM_DEV_RESOURCE_STAMP: (&str, u64) = (
+                #name,
+                <#ident as dreamvm_resources::NifResource>::LAYOUT_HASH,
+            );
         };
     })
 }
