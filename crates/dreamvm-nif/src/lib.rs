@@ -19,8 +19,28 @@ pub use core_codec::{
     BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
     CoreEncodeError as EncodeError,
 };
-pub use imports::ImportError;
+pub use imports::{
+    BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, ImportError,
+    registered_beam_module_imports,
+};
 pub use types::*;
+
+/// Construct a compile-time-bounded [`erly_symbols::Mfa`] (`mfa!("Elixir.Enum", "join", 2)`).
+#[macro_export]
+macro_rules! mfa {
+    ($module:expr, $function:expr, $arity:expr $(,)?) => {{
+        let __arity: u32 = $arity;
+        ::core::assert!(
+            __arity <= 255,
+            "BEAM MFA arity must be in 0..=255"
+        );
+        $crate::__private::Mfa::new(
+            $crate::Atom::known($module),
+            $crate::Atom::known($function),
+            __arity,
+        )
+    }};
+}
 
 #[doc(hidden)]
 pub use inventory;

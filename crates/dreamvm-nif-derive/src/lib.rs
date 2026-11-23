@@ -1356,23 +1356,90 @@ fn reject_ambiguous_byte_list(ty: &Type, boundary: &str, direction: &str) -> syn
     Ok(())
 }
 
-fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
+enum ImportReturnShape {
+    Bare(TokenStream2),
+    ResultPair {
+        ok_ty: TokenStream2,
+        err_ty: TokenStream2,
+    },
+}
+
+impl ImportReturnShape {
+    fn wrapper_result_ty(&self) -> TokenStream2 {
+        match self {
+            Self::Bare(ok_ty) => quote!(::core::result::Result<#ok_ty, dreamvm_nif::ImportError>),
+            Self::ResultPair { ok_ty, err_ty } => {
+                quote!(::core::result::Result<#ok_ty, dreamvm_nif::ImportError<#err_ty>>)
+            }
+        }
+    }
+
+    fn process_import_ty(&self) -> TokenStream2 {
+        match self {
+            Self::Bare(ok_ty) => quote!(#ok_ty),
+            Self::ResultPair { ok_ty, err_ty } => {
+                quote!(::core::result::Result<#ok_ty, #err_ty>)
+            }
+        }
+    }
+
+    fn decode_expr(&self) -> TokenStream2 {
+        match self {
+            Self::Bare(ok_ty) => {
+                quote!(dreamvm_nif::imports::decode_import_reply::<#ok_ty>(__reply))
+            }
+            Self::ResultPair { ok_ty, err_ty } => {
+                quote!(dreamvm_nif::imports::decode_import_result_reply::<#ok_ty, #err_ty>(__reply))
+            }
+        }
+    }
+
+    fn map_err_expr(&self, expr: TokenStream2) -> TokenStream2 {
+        match self {
+            Self::Bare(_) => expr,
+            Self::ResultPair { .. } => {
+                quote!((#expr).map_err(dreamvm_nif::ImportError::into_domain))
+            }
+        }
+    }
+}
+
+fn import_return_shape(ret: &ReturnType) -> syn::Result<ImportReturnShape> {
     match ret {
-        ReturnType::Default => Ok(quote!(())),
+        ReturnType::Default => Ok(ImportReturnShape::Bare(quote!(()))),
         ReturnType::Type(_, ty) => {
             if let Type::Path(tp) = ty.as_ref()
+                && tp.qself.is_none()
                 && let Some(seg) = tp.path.segments.last()
                 && seg.ident == "Result"
             {
-                return Err(syn::Error::new_spanned(
-                    ty,
-                    "an import cannot declare `Result<T, E>`: BEAM has no universal \
-                     business-error wire shape. Declare the actual reply shape as a \
-                     decodable enum or struct; DREAM adds `ImportError` for boundary \
-                     failures.",
-                ));
+                let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
+                    return Err(syn::Error::new_spanned(
+                        ty,
+                        "`#[import]` `Result` return types must specify both `Ok` and `Err` types: `Result<Out, Err>`",
+                    ));
+                };
+                let mut type_args = args.args.iter().filter_map(|arg| match arg {
+                    syn::GenericArgument::Type(t) => Some(t),
+                    _ => None,
+                });
+                let (Some(ok_t), Some(err_t), None) =
+                    (type_args.next(), type_args.next(), type_args.next())
+                else {
+                    return Err(syn::Error::new_spanned(
+                        ty,
+                        "`#[import]` `Result` return types must specify both `Ok` and `Err` types: `Result<Out, Err>`",
+                    ));
+                };
+                reject_ambiguous_byte_list(ok_t, "typed import return", "decodes")?;
+                reject_ambiguous_byte_list(err_t, "typed import error", "decodes")?;
+                return Ok(ImportReturnShape::ResultPair {
+                    ok_ty: quote!(#ok_t),
+                    err_ty: quote!(#err_t),
+                });
             }
-            Ok(quote!(#ty))
+            reject_ambiguous_byte_list(ty, "typed import return", "decodes")?;
+            Ok(ImportReturnShape::Bare(quote!(#ty)))
         }
     }
 }
@@ -1414,122 +1481,242 @@ fn retire_import_arguments<'a>(
     }
 }
 
-fn process_import_wrapper(
-    function: &ForeignItemFn,
-    registration: &Ident,
-    result: &TokenStream2,
-    blocking_name: &Ident,
-    fiber_name: &Ident,
-    prepare_name: &Ident,
+fn build_eval_submodule_items(
+    fn_vis: &Visibility,
+    fn_docs: &[&syn::Attribute],
+    fn_name: &Ident,
+    blocking_fn_name: &Ident,
+    reg_path: &TokenStream2,
+    arity_usize: usize,
+    arg_decls: &[TokenStream2],
+    push_steps: &[TokenStream2],
+    drop_steps: &TokenStream2,
+    ret_shape: &ImportReturnShape,
 ) -> TokenStream2 {
-    let name = &function.sig.ident;
-    let visibility = &function.vis;
-    let docs: Vec<_> = function
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("doc"))
-        .collect();
-    let arguments: Vec<_> = function
-        .sig
-        .inputs
-        .iter()
-        .filter_map(|arg| {
-            if let syn::FnArg::Typed(arg) = arg {
-                Some(arg)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let arity = arguments.len();
-    let declarations: Vec<_> = arguments.iter().map(|arg| quote!(#arg)).collect();
-    let patterns: Vec<_> = arguments.iter().map(|arg| &arg.pat).collect();
-    let push_steps: Vec<_> = patterns
-        .iter()
-        .map(|pat| {
-            quote! {
-                __pack.push(&#pat)?;
-            }
-        })
-        .collect();
-    let drop_steps = retire_import_arguments(patterns.iter().copied());
+    let wrapper_ret = ret_shape.wrapper_result_ty();
+    let decode_expr = ret_shape.decode_expr();
+    let pack_expr = quote! {
+        (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+            #[allow(unused_mut)]
+            let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+            #(#push_steps)*
+            __pack.finish()
+        })()
+    };
+    let mapped_args = ret_shape.map_err_expr(quote!(__args));
+    let mapped_async_call = ret_shape.map_err_expr(quote! {
+        dreamvm_nif::imports::AsyncImportHost::invoke_import_async(
+            host,
+            #reg_path,
+            __args,
+            __timeout,
+        ).await
+    });
+    let mapped_blocking_call = ret_shape.map_err_expr(quote! {
+        dreamvm_nif::imports::BlockingImportHost::invoke_import_blocking(
+            host,
+            #reg_path,
+            __args,
+            __timeout,
+        )
+    });
+    let blocking_arg_decls = arg_decls.to_vec();
 
     quote! {
-        #[doc = "Prepare this typed call during a serialized callback without retaining any callback borrow."]
-        #visibility fn #prepare_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
-            host: &mut __H, #(#declarations),*
-        ) -> ::core::result::Result<dreamvm_nif::imports::ProcessImport<#result>, dreamvm_nif::ImportError> {
-            let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
-                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
-                #(#push_steps)*
-                __pack.finish()
-            })();
-            #drop_steps
-            let __args = __args?;
-            ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(&#registration, __args))
-        }
-
-        #(#docs)*
-        #[doc = "Run under the exclusive process context. Arguments encode and drop before the returned future is polled."]
-        #visibility fn #name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
-            host: &'__process mut __H, #(#declarations),*
-        ) -> impl ::core::future::Future<Output = ::core::result::Result<#result, dreamvm_nif::ImportError>> + Send + '__process + use<'__process, __H> {
-            let __prepared = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
-                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
-                #(#push_steps)*
-                __pack.finish()
-            })();
+        #(#fn_docs)*
+        #[doc = ""]
+        #[doc = "Evaluate on a crash-isolated BEAM helper process (`Node`). Borrowed arguments encode synchronously before awaiting."]
+        #fn_vis fn #fn_name<'__host, __H: dreamvm_nif::imports::AsyncImportHost + ::core::marker::Sync>(
+            host: &'__host __H,
+            #(#arg_decls,)*
+            __timeout: ::core::time::Duration,
+        ) -> impl ::core::future::Future<Output = #wrapper_ret> + Send + '__host + use<'__host, __H> {
+            let __args = #pack_expr;
             #drop_steps
             async move {
-                let __reply = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(
-                    host,
-                    &#registration,
-                    __prepared?,
-                ).await?;
-                dreamvm_nif::imports::decode_import_reply(&__reply)
+                let __args = #mapped_args?;
+                let __reply = #mapped_async_call?;
+                #decode_expr
             }
         }
 
-        #[doc = "Run under the exclusive thread context, retaining its original OS thread."]
-        #visibility fn #blocking_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
-            host: &mut __H, #(#declarations),*
-        ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
-            let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
-                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
-                #(#push_steps)*
-                __pack.finish()
-            })();
+        #[doc = concat!("Call [`", stringify!(#fn_name), "`] synchronously on an isolated BEAM process from a blocking OS thread.")]
+        #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
+            host: &__H,
+            #(#blocking_arg_decls,)*
+            __timeout: ::core::time::Duration,
+        ) -> #wrapper_ret {
+            let __args = #pack_expr;
             #drop_steps
-            let __args = __args?;
-            let __reply = dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(
-                host,
-                &#registration,
-                __args,
-            )?;
-            dreamvm_nif::imports::decode_import_reply(&__reply)
+            let __args = #mapped_args?;
+            let __reply = #mapped_blocking_call?;
+            #decode_expr
+        }
+    }
+}
+
+fn build_apply_submodule_items(
+    fn_vis: &Visibility,
+    fn_docs: &[&syn::Attribute],
+    fn_name: &Ident,
+    blocking_fn_name: &Ident,
+    prepare_fn_name: &Ident,
+    reg_path: &TokenStream2,
+    arity_usize: usize,
+    arg_decls: &[TokenStream2],
+    push_steps: &[TokenStream2],
+    drop_steps: &TokenStream2,
+    ret_shape: &ImportReturnShape,
+) -> TokenStream2 {
+    let wrapper_ret = ret_shape.wrapper_result_ty();
+    let process_import_ty = ret_shape.process_import_ty();
+    let prepare_err_ty = match ret_shape {
+        ImportReturnShape::Bare(_) => quote!(dreamvm_nif::ImportError),
+        ImportReturnShape::ResultPair { err_ty, .. } => quote!(dreamvm_nif::ImportError<#err_ty>),
+    };
+    let decode_expr = ret_shape.decode_expr();
+    let pack_expr = quote! {
+        (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+            #[allow(unused_mut)]
+            let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+            #(#push_steps)*
+            __pack.finish()
+        })()
+    };
+    let mapped_args = ret_shape.map_err_expr(quote!(__args));
+    let mapped_async_call = ret_shape.map_err_expr(quote! {
+        dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(
+            host,
+            #reg_path,
+            __args,
+        ).await
+    });
+    let mapped_blocking_call = ret_shape.map_err_expr(quote! {
+        dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(
+            host,
+            #reg_path,
+            __args,
+        )
+    });
+    let blocking_decls = arg_decls.to_vec();
+    let prepare_decls = arg_decls.to_vec();
+
+    quote! {
+        #[doc = "Prepare this typed same-PID call during a serialized callback without retaining any callback borrow."]
+        #fn_vis fn #prepare_fn_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
+            host: &mut __H,
+            #(#prepare_decls),*
+        ) -> ::core::result::Result<dreamvm_nif::imports::ProcessImport<#process_import_ty>, #prepare_err_ty> {
+            let __args = #pack_expr;
+            #drop_steps
+            let __args = #mapped_args?;
+            ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(#reg_path, __args))
         }
 
-        #[doc = "Run under the exclusive cooperative Fiber context."]
-        #visibility fn #fiber_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
-            host: &mut __H, #(#declarations),*
-        ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
-            let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
-                dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
-                #(#push_steps)*
-                __pack.finish()
-            })();
+        #(#fn_docs)*
+        #[doc = "Run under the caller's own PID (`AsyncCtx`, `CallbackCtx`, or `SerializedServiceContext`). Arguments encode and drop before awaiting."]
+        #fn_vis fn #fn_name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
+            host: &'__process mut __H,
+            #(#arg_decls),*
+        ) -> impl ::core::future::Future<Output = #wrapper_ret> + Send + '__process + use<'__process, __H> {
+            let __args = #pack_expr;
             #drop_steps
-            let __args = __args?;
-            let __reply = dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(
-                host,
-                &#registration,
-                __args,
-            )?;
-            dreamvm_nif::imports::decode_import_reply(&__reply)
+            async move {
+                let __args = #mapped_args?;
+                let __reply = #mapped_async_call?;
+                #decode_expr
+            }
+        }
+
+        #[doc = "Run under the caller's own PID on a blocking OS-thread process home (`ThreadCtx`)."]
+        #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
+            host: &mut __H,
+            #(#blocking_decls),*
+        ) -> #wrapper_ret {
+            let __args = #pack_expr;
+            #drop_steps
+            let __args = #mapped_args?;
+            let __reply = #mapped_blocking_call?;
+            #decode_expr
+        }
+    }
+}
+
+fn build_fiber_submodule_items(
+    fn_vis: &Visibility,
+    fn_docs: &[&syn::Attribute],
+    fn_name: &Ident,
+    isolated_fn_name: &Ident,
+    reg_path: &TokenStream2,
+    arity_usize: usize,
+    arg_decls: &[TokenStream2],
+    push_steps: &[TokenStream2],
+    drop_steps: &TokenStream2,
+    ret_shape: &ImportReturnShape,
+) -> TokenStream2 {
+    let wrapper_ret = ret_shape.wrapper_result_ty();
+    let decode_expr = ret_shape.decode_expr();
+    let same_pid_pack = quote! {
+        (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+            dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+            #[allow(unused_mut)]
+            let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+            #(#push_steps)*
+            __pack.finish()
+        })()
+    };
+    let isolated_pack = quote! {
+        (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+            #[allow(unused_mut)]
+            let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+            #(#push_steps)*
+            __pack.finish()
+        })()
+    };
+    let mapped_args = ret_shape.map_err_expr(quote!(__args));
+    let mapped_same_pid = ret_shape.map_err_expr(quote! {
+        dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(
+            host,
+            #reg_path,
+            __args,
+        )
+    });
+    let mapped_isolated = ret_shape.map_err_expr(quote! {
+        dreamvm_nif::imports::FiberImportHost::invoke_import_fiber(
+            host,
+            #reg_path,
+            __args,
+            __timeout,
+        )
+    });
+    let isolated_decls = arg_decls.to_vec();
+
+    quote! {
+        #(#fn_docs)*
+        #[doc = "Run under the cooperative [`Fiber`]'s own PID (`self()`, mailbox, and process dictionary preserved)."]
+        #fn_vis fn #fn_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
+            host: &mut __H,
+            #(#arg_decls),*
+        ) -> #wrapper_ret {
+            let __args = #same_pid_pack;
+            #drop_steps
+            let __args = #mapped_args?;
+            let __reply = #mapped_same_pid?;
+            #decode_expr
+        }
+
+        #[doc = concat!("Evaluate [`", stringify!(#fn_name), "`] from a fiber on a crash-isolated BEAM helper process with `timeout`.")]
+        #fn_vis fn #isolated_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
+            host: &mut __H,
+            #(#isolated_decls,)*
+            __timeout: ::core::time::Duration,
+        ) -> #wrapper_ret {
+            let __args = #isolated_pack;
+            #drop_steps
+            let __args = #mapped_args?;
+            let __reply = #mapped_isolated?;
+            #decode_expr
         }
     }
 }
@@ -1566,6 +1753,10 @@ fn expand_beam_module(
     }
 
     let mut items = Vec::new();
+    let mut eval_items = Vec::new();
+    let mut apply_items = Vec::new();
+    let mut fiber_items = Vec::new();
+
     for f in &module.fns {
         let mut import_attrs = f
             .attrs
@@ -1592,6 +1783,7 @@ fn expand_beam_module(
         let blocking_fn_name = format_ident!("{}_blocking", rust_fn_name);
         let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
         let prepare_fn_name = format_ident!("{}_prepare", rust_fn_name);
+        let isolated_fn_name = format_ident!("{}_isolated", rust_fn_name);
         for generated_name in [&blocking_fn_name]
             .into_iter()
             .chain(::core::iter::once(&fiber_fn_name))
@@ -1608,6 +1800,7 @@ fn expand_beam_module(
             }
         }
         let fn_vis = &f.vis;
+        let sub_vis: Visibility = syn::parse_quote!(pub);
         let fn_docs: Vec<_> = f
             .attrs
             .iter()
@@ -1650,111 +1843,193 @@ fn expand_beam_module(
             .collect();
         let drop_steps = retire_import_arguments(args.iter().map(|pt| &pt.pat));
 
-        let ok_ty = import_return_type(&f.sig.output)?;
-        if let ReturnType::Type(_, ty) = &f.sig.output {
-            reject_ambiguous_byte_list(ty, "typed import return", "decodes")?;
-        }
+        let ret_shape = import_return_shape(&f.sig.output)?;
         let reg_name = format_ident!("{}_{}_IMPORT", rust_fn_str.to_uppercase(), arity);
         let reg_init = quote! {
-            dreamvm_nif::imports::BeamImportRegistration {
+            dreamvm_nif::imports::BeamModuleImportDeclaration {
                 module: #module_str,
                 function: #fn_str,
                 arity: #arity,
             }
         };
 
-        let wrapper = if process {
-            process_import_wrapper(
-                f,
-                &reg_name,
-                &ok_ty,
-                &blocking_fn_name,
-                &fiber_fn_name,
-                &prepare_fn_name,
-            )
-        } else {
-            let blocking_arg_decls = arg_decls.clone();
-            let fiber_arg_decls = arg_decls.clone();
-            quote! {
-                #(#fn_docs)*
-                #[doc = ""]
-                #[doc = "The timeout bounds VM execution and the reply wait."]
-                #fn_vis async fn #fn_name<__H: dreamvm_nif::imports::AsyncImportHost>(
-                    host: &__H,
-                    #(#arg_decls,)*
-                    __timeout: ::core::time::Duration,
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
-                        let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
-                        #(#push_steps)*
-                        __pack.finish()
-                    })();
-                    #drop_steps
-                    let __args = __args?;
-                    let __reply = dreamvm_nif::imports::AsyncImportHost::invoke_import_async(
-                        host,
-                        &#reg_name,
-                        __args,
-                        __timeout,
-                    ).await?;
-                    dreamvm_nif::imports::decode_import_reply(&__reply)
-                }
+        let sub_reg_path = quote!(&super::#reg_name);
+        eval_items.push(build_eval_submodule_items(
+            &sub_vis,
+            &fn_docs,
+            fn_name,
+            &blocking_fn_name,
+            &sub_reg_path,
+            arity_usize,
+            &arg_decls,
+            &push_steps,
+            &drop_steps,
+            &ret_shape,
+        ));
+        apply_items.push(build_apply_submodule_items(
+            &sub_vis,
+            &fn_docs,
+            fn_name,
+            &blocking_fn_name,
+            &prepare_fn_name,
+            &sub_reg_path,
+            arity_usize,
+            &arg_decls,
+            &push_steps,
+            &drop_steps,
+            &ret_shape,
+        ));
+        fiber_items.push(build_fiber_submodule_items(
+            &sub_vis,
+            &fn_docs,
+            fn_name,
+            &isolated_fn_name,
+            &sub_reg_path,
+            arity_usize,
+            &arg_decls,
+            &push_steps,
+            &drop_steps,
+            &ret_shape,
+        ));
 
-                #[doc = concat!("Call [`", stringify!(#fn_name), "`] from a blocking OS thread.")]
-                #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
-                    host: &__H,
-                    #(#blocking_arg_decls,)*
-                    __timeout: ::core::time::Duration,
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
-                        let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
-                        #(#push_steps)*
-                        __pack.finish()
-                    })();
+        let top_reg_path = quote!(&#reg_name);
+        let wrapper = if process {
+            let apply_top = build_apply_submodule_items(
+                fn_vis,
+                &fn_docs,
+                fn_name,
+                &blocking_fn_name,
+                &prepare_fn_name,
+                &top_reg_path,
+                arity_usize,
+                &arg_decls,
+                &push_steps,
+                &drop_steps,
+                &ret_shape,
+            );
+            let wrapper_ret = ret_shape.wrapper_result_ty();
+            let decode_expr = ret_shape.decode_expr();
+            let same_pid_pack = quote! {
+                (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+                    dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
+                    #[allow(unused_mut)]
+                    let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+                    #(#push_steps)*
+                    __pack.finish()
+                })()
+            };
+            let mapped_args = ret_shape.map_err_expr(quote!(__args));
+            let mapped_fiber = ret_shape.map_err_expr(quote! {
+                dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(
+                    host,
+                    &#reg_name,
+                    __args,
+                )
+            });
+            quote! {
+                #apply_top
+
+                #[doc = "Run under the exclusive cooperative Fiber context."]
+                #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
+                    host: &mut __H,
+                    #(#arg_decls),*
+                ) -> #wrapper_ret {
+                    let __args = #same_pid_pack;
                     #drop_steps
-                    let __args = __args?;
-                    let __reply = dreamvm_nif::imports::BlockingImportHost::invoke_import_blocking(
-                        host,
-                        &#reg_name,
-                        __args,
-                        __timeout,
-                    )?;
-                    dreamvm_nif::imports::decode_import_reply(&__reply)
+                    let __args = #mapped_args?;
+                    let __reply = #mapped_fiber?;
+                    #decode_expr
                 }
+            }
+        } else {
+            let eval_top = build_eval_submodule_items(
+                fn_vis,
+                &fn_docs,
+                fn_name,
+                &blocking_fn_name,
+                &top_reg_path,
+                arity_usize,
+                &arg_decls,
+                &push_steps,
+                &drop_steps,
+                &ret_shape,
+            );
+            let wrapper_ret = ret_shape.wrapper_result_ty();
+            let decode_expr = ret_shape.decode_expr();
+            let isolated_pack = quote! {
+                (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+                    #[allow(unused_mut)]
+                    let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+                    #(#push_steps)*
+                    __pack.finish()
+                })()
+            };
+            let mapped_args = ret_shape.map_err_expr(quote!(__args));
+            let mapped_fiber = ret_shape.map_err_expr(quote! {
+                dreamvm_nif::imports::FiberImportHost::invoke_import_fiber(
+                    host,
+                    &#reg_name,
+                    __args,
+                    __timeout,
+                )
+            });
+            quote! {
+                #eval_top
 
                 #[doc = concat!("Call [`", stringify!(#fn_name), "`] from a scheduler fiber on an isolated BEAM process.")]
                 #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
                     host: &mut __H,
-                    #(#fiber_arg_decls,)*
+                    #(#arg_decls,)*
                     __timeout: ::core::time::Duration,
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
-                        let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
-                        #(#push_steps)*
-                        __pack.finish()
-                    })();
+                ) -> #wrapper_ret {
+                    let __args = #isolated_pack;
                     #drop_steps
-                    let __args = __args?;
-                    let __reply = dreamvm_nif::imports::FiberImportHost::invoke_import_fiber(
-                        host,
-                        &#reg_name,
-                        __args,
-                        __timeout,
-                    )?;
-                    dreamvm_nif::imports::decode_import_reply(&__reply)
+                    let __args = #mapped_args?;
+                    let __reply = #mapped_fiber?;
+                    #decode_expr
                 }
             }
         };
 
         items.push(quote! {
             #[allow(non_upper_case_globals)]
-            static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
+            pub(self) static #reg_name: dreamvm_nif::imports::BeamModuleImportDeclaration = #reg_init;
 
             dreamvm_nif::inventory::submit! { #reg_init }
 
             #wrapper
         });
     }
+
+    let submod_imports = if !declared_names.contains("eval")
+        && !declared_names.contains("apply")
+        && !declared_names.contains("fiber")
+    {
+        quote! {
+            /// Isolated helper-process entrypoints (`Node::eval` semantics with caller-supplied timeout).
+            pub mod eval {
+                #[allow(unused_imports)]
+                use super::*;
+                #(#eval_items)*
+            }
+
+            /// Same-PID caught entrypoints (`AsyncCtx`, `CallbackCtx`, `SerializedServiceContext`, `ThreadCtx`).
+            pub mod apply {
+                #[allow(unused_imports)]
+                use super::*;
+                #(#apply_items)*
+            }
+
+            /// Cooperative scheduler [`Fiber`] entrypoints (`same-PID` by default, `_isolated` with timeout).
+            pub mod fiber {
+                #[allow(unused_imports)]
+                use super::*;
+                #(#fiber_items)*
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     Ok(quote! {
         #(#mod_attrs)*
@@ -1765,6 +2040,8 @@ fn expand_beam_module(
             use #nif_path as dreamvm_nif;
 
             #(#items)*
+
+            #submod_imports
         }
     })
 }

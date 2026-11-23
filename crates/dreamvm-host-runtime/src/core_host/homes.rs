@@ -1132,6 +1132,192 @@ impl CoreNodeInner {
             })
     }
 
+    /// Decodes a BEAM reply, returning a source-preserving [`DecodeFailure`] with
+    /// bounded field/index path and `OwnedTerm` when decoding fails.
+    pub(crate) fn decode_reply_detailed<Resp>(
+        &self,
+        reply: &DetachedTerm,
+    ) -> Result<Resp, EvalError>
+    where
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        if let Ok(val) = self.decode_detached::<Resp>(reply) {
+            return Ok(val);
+        }
+        self.owned_term(reply)
+            .decode_detailed::<Resp>()
+            .map_err(EvalError::ResultDecode)
+    }
+
+    /// Encode a heterogeneous [`BeamCohortEncode`] argument tuple onto a temporary
+    /// `SPACE_YOUNG` `RegionOwner` (`OverflowScratch` fallback absorbed in place) and
+    /// extract each argument's `DetachedTerm` without intermediate AST staging.
+    pub(crate) fn encode_cohort_detached<Args: dreamvm_nif::BeamCohortEncode>(
+        &self,
+        cohort: &Args,
+    ) -> Result<Vec<DetachedTerm>, CoreEncodeError> {
+        if Args::ARITY == 0 {
+            return Ok(Vec::new());
+        }
+        let mut owner = RegionOwner::with_capacity(32 + Args::ARITY * 4, 8);
+        let (roots, len) = dreamvm_nif::encode_cohort_onto_owner(
+            cohort,
+            &mut owner,
+            &self.atoms,
+            Some(&self.resources),
+            Some(&self.nodes),
+            self.node_atom.as_str(),
+            self.creation(),
+        )?;
+        let mut out = Vec::with_capacity(len);
+        for &w in &roots[..len] {
+            out.push(DetachedTerm::from_owner(&mut owner, w));
+        }
+        Ok(out)
+    }
+
+    /// Verifies a slice/iterator of [`dreamvm_nif::BeamModuleImportDeclaration`]s against
+    /// this VM's `CodeServer` and linked `CoreBifRegistration`s.
+    pub(crate) fn verify_imports<'a>(
+        &self,
+        declarations: impl IntoIterator<Item = &'a dreamvm_nif::BeamModuleImportDeclaration>,
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+        #[cfg(not(feature = "beam"))]
+        {
+            let mut mismatches = Vec::new();
+            for decl in declarations {
+                mismatches.push(dreamvm_nif::BeamExportMismatch::MissingModule {
+                    module: decl.module.to_owned(),
+                    function: decl.function.to_owned(),
+                    arity: decl.arity,
+                });
+            }
+            return if mismatches.is_empty() {
+                Ok(())
+            } else {
+                Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
+            };
+        }
+        #[cfg(feature = "beam")]
+        {
+            let cs_view: Option<Arc<dreamvm_core_code::CodeServer>> = match &self.backend {
+                CorePoolBackend::Beam(mtx) => mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|p| p.latest_code_server().clone())
+                    .or_else(|| self.code_server.clone())
+                    .or_else(|| self.attached_code_view.as_ref().map(|v| v.current())),
+                CorePoolBackend::Native(_) => None,
+            };
+
+            let mut mismatches = Vec::new();
+            for decl in declarations {
+                if dreamvm_bif_erlang::is_canonical_bif(decl.module, decl.function, decl.arity)
+                    || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
+                        .into_iter()
+                        .any(|r| {
+                            r.is_public
+                                && r.module == decl.module
+                                && r.function == decl.function
+                                && r.arity == decl.arity
+                        })
+                {
+                    continue;
+                }
+
+                let Some(ref cs) = cs_view else {
+                    mismatches.push(dreamvm_nif::BeamExportMismatch::MissingModule {
+                        module: decl.module.to_owned(),
+                        function: decl.function.to_owned(),
+                        arity: decl.arity,
+                    });
+                    continue;
+                };
+
+                let mod_atom = self.atoms.intern(decl.module);
+                let fun_atom = self.atoms.intern(decl.function);
+
+                if let Ok(arity_u8) = u8::try_from(decl.arity)
+                    && cs.resolve_export(mod_atom, fun_atom, arity_u8).is_some()
+                {
+                    continue;
+                }
+
+                let mut available_arities: Vec<u32> = Vec::new();
+                for reg in
+                    dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
+                {
+                    if reg.is_public
+                        && reg.module == decl.module
+                        && reg.function == decl.function
+                    {
+                        available_arities.push(reg.arity);
+                    }
+                }
+                let mut module_exists = dreamvm_core_code::inventory::iter::<
+                    dreamvm_core_bif::CoreBifRegistration,
+                >
+                .into_iter()
+                .any(|r| r.is_public && r.module == decl.module);
+
+                if let Some(code_mod) = cs.get_active(mod_atom) {
+                    module_exists = true;
+                    for exp in &code_mod.exports_table {
+                        if exp.fun_atom == fun_atom {
+                            available_arities.push(exp.arity);
+                        }
+                    }
+                } else if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, decl.module)
+                    && let Ok(parsed) = dreamvm_core_code::beam_loader::load_beam_module_with(
+                        &bytes,
+                        &self.atoms,
+                        cs.load_options(),
+                    )
+                {
+                    module_exists = true;
+                    for exp in &parsed.exports_table {
+                        if exp.fun_atom == fun_atom {
+                            available_arities.push(exp.arity);
+                        }
+                    }
+                    if available_arities.contains(&decl.arity) {
+                        continue;
+                    }
+                }
+
+                available_arities.sort_unstable();
+                available_arities.dedup();
+
+                if !available_arities.is_empty() {
+                    mismatches.push(dreamvm_nif::BeamExportMismatch::ArityMismatch {
+                        module: decl.module.to_owned(),
+                        function: decl.function.to_owned(),
+                        expected_arity: decl.arity,
+                        available_arities,
+                    });
+                } else if module_exists {
+                    mismatches.push(dreamvm_nif::BeamExportMismatch::MissingExport {
+                        module: decl.module.to_owned(),
+                        function: decl.function.to_owned(),
+                        arity: decl.arity,
+                    });
+                } else {
+                    mismatches.push(dreamvm_nif::BeamExportMismatch::MissingModule {
+                        module: decl.module.to_owned(),
+                        function: decl.function.to_owned(),
+                        arity: decl.arity,
+                    });
+                }
+            }
+            if mismatches.is_empty() {
+                Ok(())
+            } else {
+                Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
+            }
+        }
+    }
+
     /// A raised BEAM exception of `class` (an atom id) with `reason`.
     pub(crate) fn raised(&self, class: Option<u32>, reason: &DetachedTerm) -> EvalError {
         let class = class
@@ -1902,6 +2088,59 @@ impl CoreAsyncCtx {
             Err((class_w, reason_det)) => Err(self.inner.raised(class_w.as_atom(), &reason_det)),
         }
     }
+
+    /// Invokes `M:F(Args)` on **this exact `Pid`** using a heterogeneous [`BeamCohortEncode`]
+    /// tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking `Args::ARITY == target.arity`
+    /// **before** encoding a single word and encoding borrowed inputs synchronously before awaiting.
+    pub fn apply_typed_caught<Resp, Args>(
+        &self,
+        target: impl core::borrow::Borrow<erly_symbols::Mfa>,
+        cohort: Args,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        let mfa = target.borrow();
+        let module = mfa.module.as_str().to_owned();
+        let function = mfa.function.as_str().to_owned();
+        let expected = mfa.arity;
+        let prep: Result<Vec<DetachedTerm>, EvalError> = if Args::ARITY != expected as usize {
+            Err(EvalError::ArityMismatch {
+                module: module.clone(),
+                function: function.clone(),
+                expected,
+                got: Args::ARITY as u32,
+            })
+        } else {
+            #[cfg(not(feature = "beam"))]
+            let avail = module == "__dreamvm_host";
+            #[cfg(feature = "beam")]
+            let avail =
+                module == "__dreamvm_host" || !matches!(self.inner.backend, CorePoolBackend::Native(_));
+            if !avail {
+                Err(EvalError::Unavailable)
+            } else {
+                self.inner
+                    .encode_cohort_detached(&cohort)
+                    .map_err(EvalError::Encode)
+            }
+        };
+        drop(cohort);
+        async move {
+            let det_args = prep?;
+            match self
+                .handle
+                .apply_beam_caught(&module, &function, det_args)
+                .await
+            {
+                Ok(det) => self.inner.decode_reply_detailed(&det),
+                Err((class_w, reason_det)) => {
+                    Err(self.inner.raised(class_w.as_atom(), &reason_det))
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -2216,6 +2455,55 @@ impl CoreThreadCtx<'_> {
             .ok_or(EvalError::VmStopped)?;
         match outcome {
             Ok(det) => self.inner.decode_reply(&det),
+            Err((class, reason)) => Err(self.inner.raised(class.as_atom(), &reason)),
+        }
+    }
+
+    /// Invokes `M:F(Args)` on this OS thread's **own** `Pid` using a heterogeneous
+    /// [`BeamCohortEncode`] tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking
+    /// `Args::ARITY == target.arity` **before** encoding a single word.
+    pub fn apply_typed_caught<Resp, Args>(
+        &mut self,
+        target: impl core::borrow::Borrow<erly_symbols::Mfa>,
+        cohort: Args,
+    ) -> Result<Resp, EvalError>
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        let mfa = target.borrow();
+        if Args::ARITY != mfa.arity as usize {
+            return Err(EvalError::ArityMismatch {
+                module: mfa.module.as_str().to_owned(),
+                function: mfa.function.as_str().to_owned(),
+                expected: mfa.arity,
+                got: Args::ARITY as u32,
+            });
+        }
+        #[cfg(not(feature = "beam"))]
+        let available = false;
+        #[cfg(feature = "beam")]
+        let available = !matches!(self.inner.backend, CorePoolBackend::Native(_));
+        if !available {
+            return Err(EvalError::Unavailable);
+        }
+        let det_args = self
+            .inner
+            .encode_cohort_detached(&cohort)
+            .map_err(EvalError::Encode)?;
+        drop(cohort);
+        let outcome = self
+            .raw_ctx
+            .apply_beam(
+                mfa.module.as_str().to_owned(),
+                mfa.function.as_str().to_owned(),
+                det_args,
+                true,
+                self.unread_stash.drain(..).collect(),
+            )
+            .ok_or(EvalError::VmStopped)?;
+        match outcome {
+            Ok(det) => self.inner.decode_reply_detailed(&det),
             Err((class, reason)) => Err(self.inner.raised(class.as_atom(), &reason)),
         }
     }
@@ -6757,6 +7045,76 @@ impl CoreVm {
     /// Performs a bounded graceful drain and joins all scheduler and `ThreadHome` threads.
     pub fn stop(mut self) -> CoreShutdownOutcome {
         self.shutdown_inner(true)
+    }
+
+    /// Verifies every link-time `#[beam_module]` import declaration against this VM's
+    /// `CodeServer` and linked BIF table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_nif::BeamExportVerificationError`] if any declared import is missing
+    /// or has a mismatched arity.
+    pub fn verify_beam_module_exports(
+        &self,
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+        self.node
+            .inner
+            .verify_imports(dreamvm_nif::registered_beam_module_imports())
+    }
+
+    /// Verifies an explicit slice/iterator of [`dreamvm_nif::BeamModuleImportDeclaration`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_nif::BeamExportVerificationError`] on missing or mismatched exports.
+    pub fn verify_beam_module_exports_for<'a>(
+        &self,
+        declarations: impl IntoIterator<Item = &'a dreamvm_nif::BeamModuleImportDeclaration>,
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+        self.node.inner.verify_imports(declarations)
+    }
+
+    /// Boots a [`CoreVm`] from `config`, runs `body(node)` asynchronously, and guarantees
+    /// bounded graceful [`Self::stop`] on both `Ok` and early `?` `Err` returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBootError`] if booting the VM fails.
+    pub async fn run<F, R>(
+        config: CoreVmConfig,
+        body: F,
+    ) -> Result<(R, CoreShutdownOutcome), CoreBootError>
+    where
+        F: AsyncFnOnce(CoreNode) -> R,
+    {
+        let vm = tokio::task::spawn_blocking(move || Self::start(config))
+            .await
+            .expect("CoreVm::start task joined")?;
+        let node = vm.node().clone();
+        let out = body(node).await;
+        let shutdown = tokio::task::spawn_blocking(move || vm.stop())
+            .await
+            .unwrap_or(CoreShutdownOutcome::TimedOut);
+        Ok((out, shutdown))
+    }
+
+    /// Blocking twin of [`Self::run`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBootError`] if booting the VM fails.
+    pub fn run_blocking<F, R>(
+        config: CoreVmConfig,
+        body: F,
+    ) -> Result<(R, CoreShutdownOutcome), CoreBootError>
+    where
+        F: FnOnce(CoreNode) -> R,
+    {
+        let vm = crate::blocking::run(|| Self::start(config))?;
+        let node = vm.node().clone();
+        let out = body(node);
+        let shutdown = crate::blocking::run(|| vm.stop());
+        Ok((out, shutdown))
     }
 
     fn shutdown_inner(&mut self, wait_idle: bool) -> CoreShutdownOutcome {

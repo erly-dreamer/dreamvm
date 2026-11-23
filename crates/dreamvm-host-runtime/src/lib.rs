@@ -74,6 +74,10 @@ pub use native_children::{
     CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
     VmNativeChildStart, VmNativeChildren, prepare_registered_service,
 };
+pub use dreamvm_nif::{
+    BeamCohortEncode, BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration,
+    DecodeFailure, mfa, registered_beam_module_imports,
+};
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 pub use sdk::{
     AsyncCtx, AtomInternError, AtomLimit, AutoShutdown, BeamEnvironment, BeamEnvironmentError,

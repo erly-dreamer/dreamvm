@@ -274,8 +274,9 @@ pub mod codec {
     //! ```
     pub use dreamvm_core_word::{BrandWord, RawWord};
     pub use dreamvm_nif::core_codec::{
-        BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
-        CoreEncodeError as EncodeError, TermSink, TurnDecoder, encode_to_bif_ctx,
+        BeamCohortEncode, BeamDecode as Decode, BeamEncode as Encode,
+        CoreDecodeError as DecodeError, CoreEncodeError as EncodeError, DecodeFailure, TermSink,
+        TurnDecoder, encode_to_bif_ctx,
     };
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm,
@@ -743,6 +744,7 @@ pub mod process {
         TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, WaitError, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
+    pub use dreamvm_nif::mfa;
     pub use dreamvm_nif_derive::NativeService as Service;
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 
@@ -846,7 +848,10 @@ pub mod imports {
     //! Every wrapper returns `Result<T, `[`ImportError`]`>`. A target module
     //! or function that is not exported when the wrapper runs is reported
     //! then, as [`ImportError::Undef`].
-    pub use dreamvm_nif::ImportError;
+    pub use dreamvm_nif::{
+        BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, ImportError,
+        registered_beam_module_imports,
+    };
     pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
@@ -1010,7 +1015,7 @@ mod doc_pages {
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    pub use crate::codec::{Bytes, Decode, Encode, OwnedTerm};
+    pub use crate::codec::{BeamCohortEncode, Bytes, Decode, DecodeFailure, Encode, OwnedTerm};
     pub use crate::embed::{
         AtomLimit, LimitError, ProcessLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig,
     };
@@ -1020,5 +1025,6 @@ pub mod prelude {
         Atom, CallbackCtx, CallbackError, CallbackResult, FiberExit, Fun, FunControl, HandleCall,
         NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec, ServiceContext,
         ServiceInitContext, ServiceSpec, TypedAction, TypedCallReply, TypedGenServer, atom, calls,
+        mfa,
     };
 }

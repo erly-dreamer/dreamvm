@@ -1150,10 +1150,7 @@ pub fn invalid_fiber_eval_target(error: &FiberApplyError) -> bool {
 
 /// Prove an undecodable BEAM reply remains available through the SDK facade.
 pub fn invalid_eval_reply(error: &EvalError) -> Option<&OwnedTerm> {
-    match error {
-        EvalError::Decode { source, .. } => Some(source),
-        _ => None,
-    }
+    error.raw_return_term()
 }
 
 /// Borrow an undecodable call reply for caller-side inspection.
@@ -1174,6 +1171,8 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
         ImportError::Unavailable => "unavailable",
         ImportError::Encode(_) => "encode",
         ImportError::Decode(_) => "decode",
+        ImportError::ResultDecode(_) => "result_decode",
+        ImportError::Domain(never) => match *never {},
         ImportError::Dispatch { .. } => "dispatch",
         ImportError::VmStopped => "vm_stopped",
         ImportError::InvalidReply => "invalid_reply",
@@ -1870,7 +1869,7 @@ mod tests {
                 .is_some_and(|error| error.is::<dreamvm_test::OracleParseError>())
         );
 
-        let import_dispatch = ImportError::Dispatch {
+        let import_dispatch: ImportError = ImportError::Dispatch {
             source: Box::new(std::io::Error::other("import dispatch failed")),
         };
         assert!(

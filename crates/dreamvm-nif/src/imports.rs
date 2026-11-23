@@ -10,19 +10,20 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable,
 };
 use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, AtomTable, NodeIdentityTable, RawWord};
 use erly_symbols::Atom;
 use num_bigint::BigInt;
 
 use crate::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, HeapMutSink, TermSink,
-    TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
+    BeamCohortEncode, BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure,
+    HeapMutSink, OwnedTerm, TermSink, TurnByteScratch, TurnDecoder,
+    encode_to_detached_slab_with_node,
 };
 use crate::types::BeamException;
 
 /// Why a typed import did not produce its value.
 #[derive(Debug)]
-pub enum ImportError {
+pub enum ImportError<E = core::convert::Infallible> {
     /// The target `M:F/A` is not exported.
     Undef {
         /// Target module.
@@ -40,8 +41,12 @@ pub enum ImportError {
     Unavailable,
     /// Encoding an import argument failed.
     Encode(CoreEncodeError),
-    /// Decoding the import reply failed.
+    /// Decoding the import reply failed without source term context.
     Decode(CoreDecodeError),
+    /// Decoding the returned BEAM term failed; retains the exact [`OwnedTerm`] and field path.
+    ResultDecode(DecodeFailure),
+    /// The imported MFA returned `{error, E}` matching its declared domain error type.
+    Domain(E),
     /// The call could not be dispatched onto the VM.
     Dispatch {
         /// Underlying runtime dispatch error.
@@ -53,7 +58,7 @@ pub enum ImportError {
     InvalidReply,
 }
 
-impl std::fmt::Display for ImportError {
+impl<E: std::fmt::Debug> std::fmt::Display for ImportError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Undef {
@@ -68,6 +73,8 @@ impl std::fmt::Display for ImportError {
             }
             Self::Encode(err) => write!(f, "import argument encode failed: {err}"),
             Self::Decode(err) => write!(f, "import reply decode failed: {err}"),
+            Self::ResultDecode(failure) => write!(f, "import reply decode failed: {failure}"),
+            Self::Domain(err) => write!(f, "import returned error: {err:?}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::VmStopped => f.write_str("VM stopped before import completed"),
             Self::InvalidReply => f.write_str("invalid import reply"),
@@ -75,19 +82,20 @@ impl std::fmt::Display for ImportError {
     }
 }
 
-impl std::error::Error for ImportError {
+impl<E: std::fmt::Debug + 'static> std::error::Error for ImportError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Raised(exception) => Some(exception),
             Self::Encode(err) => Some(err),
             Self::Decode(err) => Some(err),
+            Self::ResultDecode(failure) => Some(failure),
             Self::Dispatch { source } => Some(source.as_ref()),
             _ => None,
         }
     }
 }
 
-impl ImportError {
+impl<E> ImportError<E> {
     /// Borrow the raised [`BeamException`] when this error is [`Self::Raised`].
     #[must_use]
     pub const fn exception(&self) -> Option<&BeamException> {
@@ -97,20 +105,76 @@ impl ImportError {
         }
     }
 
-    /// Borrow the structured [`OwnedTerm`](crate::core_codec::OwnedTerm) exception reason
+    /// Borrow the structured [`OwnedTerm`] exception reason
     /// when this error is [`Self::Raised`].
     #[must_use]
-    pub const fn exception_reason(&self) -> Option<&crate::core_codec::OwnedTerm> {
+    pub const fn exception_reason(&self) -> Option<&OwnedTerm> {
         match self {
             Self::Raised(exc) => Some(&exc.reason),
             _ => None,
         }
     }
+
+    /// Borrow the source-preserving [`DecodeFailure`] when this error is [`Self::ResultDecode`].
+    #[must_use]
+    pub const fn decode_failure(&self) -> Option<&DecodeFailure> {
+        match self {
+            Self::ResultDecode(failure) => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// Borrow the preserved raw return [`OwnedTerm`] when decoding the reply failed.
+    #[must_use]
+    pub const fn raw_return_term(&self) -> Option<&OwnedTerm> {
+        match self {
+            Self::ResultDecode(failure) => Some(&failure.raw_term),
+            _ => None,
+        }
+    }
+
+    /// Borrow the decoded domain error payload `E` when this error is [`Self::Domain`].
+    #[must_use]
+    pub const fn domain_error(&self) -> Option<&E> {
+        match self {
+            Self::Domain(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
-/// Compile-time MFA registration emitted by `#[beam_module]`.
-#[derive(Debug, Clone, Copy)]
-pub struct BeamImportRegistration {
+impl ImportError<core::convert::Infallible> {
+    /// Lift a boundary-only `ImportError` into `ImportError<E>`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_domain<E>(self) -> ImportError<E> {
+        match self {
+            Self::Undef {
+                module,
+                function,
+                arity,
+            } => ImportError::Undef {
+                module,
+                function,
+                arity,
+            },
+            Self::Raised(exc) => ImportError::Raised(exc),
+            Self::Timeout => ImportError::Timeout,
+            Self::Unavailable => ImportError::Unavailable,
+            Self::Encode(e) => ImportError::Encode(e),
+            Self::Decode(e) => ImportError::Decode(e),
+            Self::ResultDecode(f) => ImportError::ResultDecode(f),
+            Self::Domain(never) => match never {},
+            Self::Dispatch { source } => ImportError::Dispatch { source },
+            Self::VmStopped => ImportError::VmStopped,
+            Self::InvalidReply => ImportError::InvalidReply,
+        }
+    }
+}
+
+/// Compile-time `(module, function, arity)` import declaration emitted by `#[beam_module]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BeamModuleImportDeclaration {
     /// Target module name (`"Elixir.Foo"` or lowercase Erlang atom).
     pub module: &'static str,
     /// Target function name.
@@ -119,12 +183,128 @@ pub struct BeamImportRegistration {
     pub arity: u32,
 }
 
-inventory::collect!(BeamImportRegistration);
+/// Compatibility alias for [`BeamModuleImportDeclaration`].
+pub type BeamImportRegistration = BeamModuleImportDeclaration;
+
+inventory::collect!(BeamModuleImportDeclaration);
 
 /// Iterate every registered import (`#[beam_module]` / `#[import]`).
-pub fn registered_imports() -> impl Iterator<Item = &'static BeamImportRegistration> {
-    inventory::iter::<BeamImportRegistration>.into_iter()
+pub fn registered_imports() -> impl Iterator<Item = &'static BeamModuleImportDeclaration> {
+    inventory::iter::<BeamModuleImportDeclaration>.into_iter()
 }
+
+/// Iterate every link-time [`BeamModuleImportDeclaration`] emitted by `#[beam_module]`.
+pub fn registered_beam_module_imports() -> impl Iterator<Item = &'static BeamModuleImportDeclaration>
+{
+    inventory::iter::<BeamModuleImportDeclaration>.into_iter()
+}
+
+/// Why a declared `#[beam_module]` import failed export verification against a VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeamExportMismatch {
+    /// Target module is neither loaded nor discoverable on the VM's code path,
+    /// and no linked BIF provides `module:function/arity`.
+    MissingModule {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Declared arity.
+        arity: u32,
+    },
+    /// Target module is present and exports `function` at other arities, not `expected_arity`.
+    ArityMismatch {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Arity declared in Rust `#[beam_module]`.
+        expected_arity: u32,
+        /// Sorted arities actually exported by the loaded BEAM module / BIF table.
+        available_arities: Vec<u32>,
+    },
+    /// Target module is loaded, and `function` is not exported at any arity.
+    MissingExport {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Declared arity.
+        arity: u32,
+    },
+}
+
+impl std::fmt::Display for BeamExportMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingModule {
+                module,
+                function,
+                arity,
+            } => write!(
+                f,
+                "module `{module}` (required by import `{module}:{function}/{arity}`) is not loaded"
+            ),
+            Self::ArityMismatch {
+                module,
+                function,
+                expected_arity,
+                available_arities,
+            } => write!(
+                f,
+                "export `{module}:{function}/{expected_arity}` arity mismatch (exported arities: {available_arities:?})"
+            ),
+            Self::MissingExport {
+                module,
+                function,
+                arity,
+            } => write!(f, "export `{module}:{function}/{arity}` is missing"),
+        }
+    }
+}
+
+/// Structured error returned by `verify_beam_module_exports` when one or more
+/// `#[beam_module]` import declarations fail validation against `CodeServer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeamExportVerificationError {
+    /// Every mismatched or missing export found during verification.
+    pub mismatches: Vec<BeamExportMismatch>,
+}
+
+impl BeamExportVerificationError {
+    /// Construct from a non-empty list of export mismatches.
+    #[must_use]
+    pub const fn new(mismatches: Vec<BeamExportMismatch>) -> Self {
+        Self { mismatches }
+    }
+
+    /// Borrow all reported mismatches.
+    #[inline]
+    #[must_use]
+    pub fn mismatches(&self) -> &[BeamExportMismatch] {
+        &self.mismatches
+    }
+}
+
+impl std::fmt::Display for BeamExportVerificationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "beam_module export verification failed ({} mismatch{}): ",
+            self.mismatches.len(),
+            if self.mismatches.len() == 1 { "" } else { "es" }
+        )?;
+        for (idx, m) in self.mismatches.iter().enumerate() {
+            if idx > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{m}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BeamExportVerificationError {}
 
 /// Self-contained reply slab returned by an import host together with the VM
 /// tables needed to decode atoms, resources, and identities.
@@ -143,6 +323,22 @@ pub struct ImportReply {
     pub creation: u32,
 }
 
+impl ImportReply {
+    /// Convert this reply into a self-contained [`OwnedTerm`] retaining all VM tables
+    /// without copying the underlying [`DetachedTermSlab`].
+    #[must_use]
+    pub fn into_owned_term(self) -> OwnedTerm {
+        OwnedTerm::from_vm_slab(
+            self.slab,
+            self.atoms,
+            self.resources,
+            self.nodes,
+            self.local_node,
+            self.creation,
+        )
+    }
+}
+
 impl std::fmt::Debug for ImportReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImportReply")
@@ -152,20 +348,20 @@ impl std::fmt::Debug for ImportReply {
     }
 }
 
-/// Decode a typed return value `R` from an [`ImportReply`].
+/// Decode a typed return value `R` from an [`ImportReply`], preserving the exact
+/// [`OwnedTerm`] and field/index path in [`ImportError::ResultDecode`] on failure.
 ///
 /// # Errors
 ///
-/// Returns [`ImportError::Decode`] if the reply term does not match `R`.
+/// Returns [`ImportError::ResultDecode`] if the reply term does not match `R`.
 #[doc(hidden)]
-pub fn decode_import_reply<R>(reply: &ImportReply) -> Result<R, ImportError>
+pub fn decode_import_reply<R>(reply: ImportReply) -> Result<R, ImportError>
 where
     R: for<'a> BeamDecode<'a>,
 {
-    let scratch = TurnByteScratch::new();
-    reply
-        .slab
-        .with_turn_read(&[], |read, root| {
+    let outcome = {
+        let scratch = TurnByteScratch::new();
+        reply.slab.with_turn_read(&[], |read, root| {
             let mut dec = TurnDecoder::new(read, &reply.atoms, &scratch)
                 .with_local_node(&reply.local_node, reply.creation)
                 .with_vm_arcs(&reply.atoms, reply.resources.as_ref(), reply.nodes.as_ref());
@@ -175,9 +371,107 @@ where
             if let Some(ref nodes) = reply.nodes {
                 dec = dec.with_node_table(nodes.as_ref());
             }
-            R::decode_beam(&dec, root)
+            match R::decode_beam(&dec, root) {
+                Ok(val) => Ok(val),
+                Err(error) => {
+                    let (path, observed) = dec.take_err_summary(root, &error);
+                    Err((path, observed, error))
+                }
+            }
         })
-        .map_err(ImportError::Decode)
+    };
+    match outcome {
+        Ok(val) => Ok(val),
+        Err((path, observed, error)) => Err(ImportError::ResultDecode(DecodeFailure {
+            raw_term: reply.into_owned_term(),
+            path,
+            observed,
+            error,
+        })),
+    }
+}
+
+/// Decode a `{ok, T} | {error, E}` BEAM result envelope from an [`ImportReply`]:
+/// - `{ok, T}` decodes `T` (`Ok(val)`),
+/// - `{error, E}` decodes `E` (`Err(ImportError::Domain(err))`), and
+/// - any non-matching envelope or payload decode failure returns
+///   `Err(ImportError::ResultDecode(DecodeFailure))` retaining the exact [`OwnedTerm`].
+///
+/// # Errors
+///
+/// Returns [`ImportError::Domain`] on `{error, E}` or [`ImportError::ResultDecode`]
+/// when the envelope or payload does not match `(T, E)`.
+#[doc(hidden)]
+pub fn decode_import_result_reply<T, E>(reply: ImportReply) -> Result<T, ImportError<E>>
+where
+    T: for<'a> BeamDecode<'a>,
+    E: for<'a> BeamDecode<'a>,
+{
+    enum RawOutcome<T, E> {
+        Ok(T),
+        Domain(E),
+        Mismatch(String, String, CoreDecodeError),
+    }
+    let outcome = {
+        let scratch = TurnByteScratch::new();
+        reply.slab.with_turn_read(&[], |read, root| {
+            let mut dec = TurnDecoder::new(read, &reply.atoms, &scratch)
+                .with_local_node(&reply.local_node, reply.creation)
+                .with_vm_arcs(&reply.atoms, reply.resources.as_ref(), reply.nodes.as_ref());
+            if let Some(ref res) = reply.resources {
+                dec = dec.with_shared_cold_table(res.as_ref());
+            }
+            if let Some(ref nodes) = reply.nodes {
+                dec = dec.with_node_table(nodes.as_ref());
+            }
+            if read.tuple_arity(root) != Some(2) {
+                let err = CoreDecodeError::WrongType {
+                    expected: "{ok, V} or {error, E}",
+                    actual: "non-2-tuple",
+                };
+                let (path, observed) = dec.take_err_summary(root, &err);
+                return RawOutcome::Mismatch(path, observed, err);
+            }
+            let tag = read.tuple_element_1based(root, 1).unwrap();
+            let payload = read.tuple_element_1based(root, 2).unwrap();
+            match tag.as_atom() {
+                Some(ATOM_OK) => match T::decode_beam(&dec, payload) {
+                    Ok(val) => RawOutcome::Ok(val),
+                    Err(error) => {
+                        let (path, observed) = dec.take_err_summary(payload, &error);
+                        RawOutcome::Mismatch(path, observed, error)
+                    }
+                },
+                Some(ATOM_ERROR) => match E::decode_beam(&dec, payload) {
+                    Ok(domain_err) => RawOutcome::Domain(domain_err),
+                    Err(error) => {
+                        let (path, observed) = dec.take_err_summary(payload, &error);
+                        RawOutcome::Mismatch(path, observed, error)
+                    }
+                },
+                _ => {
+                    let err = CoreDecodeError::WrongType {
+                        expected: "{ok, V} or {error, E}",
+                        actual: "2-tuple with unknown tag",
+                    };
+                    let (path, observed) = dec.take_err_summary(tag, &err);
+                    RawOutcome::Mismatch(path, observed, err)
+                }
+            }
+        })
+    };
+    match outcome {
+        RawOutcome::Ok(val) => Ok(val),
+        RawOutcome::Domain(domain_err) => Err(ImportError::Domain(domain_err)),
+        RawOutcome::Mismatch(path, observed, error) => {
+            Err(ImportError::ResultDecode(DecodeFailure {
+                raw_term: reply.into_owned_term(),
+                path,
+                observed,
+                error,
+            }))
+        }
+    }
 }
 
 /// Compact multi-root argument bundle for `#[beam_module]` imports.
@@ -241,6 +535,33 @@ impl ImportArgPack {
         self.slab
             .is_none()
             .then(|| &self.inline[..self.arity as usize])
+    }
+
+    /// Encode a heterogeneous [`BeamCohortEncode`] tuple into an [`ImportArgPack`],
+    /// keeping `<= 8` immediate arguments inline on the stack (`0` heap allocations)
+    /// and packing compound or `9..=16` arguments into a single `SPACE_DETACHED` slab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
+    pub fn from_cohort<C: BeamCohortEncode>(
+        cohort: &C,
+        atoms: &AtomTable,
+        resources: Option<&SharedColdResourceTable>,
+        nodes: Option<&NodeIdentityTable>,
+        local_node: &Atom,
+        creation: u32,
+    ) -> Result<Self, CoreEncodeError> {
+        let mut builder = ImportArgBuilder::new(
+            C::ARITY,
+            atoms,
+            resources,
+            nodes,
+            local_node,
+            creation,
+        );
+        cohort.encode_into_import_builder(&mut builder)?;
+        builder.finish_encode()
     }
 
     /// Materialize all argument roots onto `owner` in argument order.
@@ -422,12 +743,12 @@ impl<'a> ImportArgBuilder<'a> {
         }
     }
 
-    /// Encode one borrowed argument into this pack.
+    /// Encode one borrowed argument into this pack, returning [`CoreEncodeError`] directly.
     ///
     /// # Errors
     ///
-    /// Returns [`ImportError::Encode`] if `value` fails validation or heap limits.
-    pub fn push<T: BeamEncode>(&mut self, value: &T) -> Result<(), ImportError> {
+    /// Returns [`CoreEncodeError`] if `value` fails validation or heap limits.
+    pub fn push_encode<T: BeamEncode>(&mut self, value: &T) -> Result<(), CoreEncodeError> {
         if self.spilled.is_none() && self.count < 8 {
             let mut imm = ImmediateArgSink {
                 atoms: self.atoms,
@@ -442,7 +763,7 @@ impl<'a> ImportArgBuilder<'a> {
                     return Ok(());
                 }
                 Err(CoreEncodeError::InlineCapacityExceeded) => {}
-                Err(other) => return Err(ImportError::Encode(other)),
+                Err(other) => return Err(other),
             }
             let mut roots = Vec::with_capacity(8);
             roots.extend_from_slice(&self.inline[..self.count]);
@@ -462,21 +783,28 @@ impl<'a> ImportArgBuilder<'a> {
             self.nodes,
             self.local_node.as_str(),
             self.creation,
-        )
-        .map_err(ImportError::Encode)?;
+        )?;
         roots.push(w);
         self.count += 1;
         Ok(())
     }
 
-    /// Finish encoding and return the packed [`ImportArgPack`].
+    /// Encode one borrowed argument into this pack.
     ///
     /// # Errors
     ///
-    /// Returns [`ImportError::Encode`] if extracting a detached slab fails.
-    pub fn finish(self) -> Result<ImportArgPack, ImportError> {
-        let arity = u32::try_from(self.count)
-            .map_err(|_| ImportError::Encode(CoreEncodeError::SystemLimit))?;
+    /// Returns [`ImportError::Encode`] if `value` fails validation or heap limits.
+    pub fn push<T: BeamEncode>(&mut self, value: &T) -> Result<(), ImportError> {
+        self.push_encode(value).map_err(ImportError::Encode)
+    }
+
+    /// Finish encoding and return the packed [`ImportArgPack`] with [`CoreEncodeError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if extracting a detached slab fails.
+    pub fn finish_encode(self) -> Result<ImportArgPack, CoreEncodeError> {
+        let arity = u32::try_from(self.count).map_err(|_| CoreEncodeError::SystemLimit)?;
         let Some((mut owner, roots)) = self.spilled else {
             return Ok(ImportArgPack {
                 arity,
@@ -494,13 +822,21 @@ impl<'a> ImportArgBuilder<'a> {
             dreamvm_core_word::SPACE_YOUNG,
             idx,
         );
-        let slab =
-            crate::core_codec::owner_into_detached_slab(owner, tup).map_err(ImportError::Encode)?;
+        let slab = crate::core_codec::owner_into_detached_slab(owner, tup)?;
         Ok(ImportArgPack {
             arity,
             inline: [RawWord::NIL; 8],
             slab: Some(slab),
         })
+    }
+
+    /// Finish encoding and return the packed [`ImportArgPack`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::Encode`] if extracting a detached slab fails.
+    pub fn finish(self) -> Result<ImportArgPack, ImportError> {
+        self.finish_encode().map_err(ImportError::Encode)
     }
 }
 
@@ -636,7 +972,7 @@ pub trait BlockingImportHost: ImportArgumentEncoder {
 }
 
 /// Async isolated-process import host (`Node`).
-pub trait AsyncImportHost: ImportArgumentEncoder {
+pub trait AsyncImportHost: ImportArgumentEncoder + Sync {
     /// Invoke `registration` asynchronously on an isolated BEAM process with `timeout`.
     fn invoke_import_async(
         &self,

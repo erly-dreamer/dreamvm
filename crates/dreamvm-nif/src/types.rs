@@ -278,7 +278,7 @@ impl<T: Request + ?Sized> Request for &T {
 pub mod __private {
     pub use dreamvm_core_word::{BrandWord, RawWord};
     pub use dreamvm_resources as resources;
-    pub use erly_symbols::Atom;
+    pub use erly_symbols::{Atom, Mfa};
 
     pub use crate::core_codec::{
         BeamDecode, BeamEncode, CachedAtomKey, CoreDecodeError, CoreEncodeError, FlatMapFieldCache,

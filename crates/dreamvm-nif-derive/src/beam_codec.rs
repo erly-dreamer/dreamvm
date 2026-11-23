@@ -397,11 +397,22 @@ fn beam_decode_struct_body(
             let var = format_ident!("__field_{idx}");
             let pos_1based = 2 + idx;
             let ty = &field.ty;
+            let record_err = match &field.ident {
+                Some(f_id) => {
+                    let wire = checked_wire_name(f_id)?;
+                    quote!(__dec.record_field_err(#wire, __elem_w, __e))
+                }
+                None => quote!(__dec.record_index_err(#idx, __elem_w, __e)),
+            };
             decodes.push(quote! {
-                let #var = <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
-                    __dec,
-                    __dec.read().tuple_element_1based(__word, #pos_1based).unwrap(),
-                )?;
+                let #var = {
+                    let __elem_w = __dec.read().tuple_element_1based(__word, #pos_1based).unwrap();
+                    <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
+                        __dec,
+                        __elem_w,
+                    )
+                    .map_err(|__e| #record_err)?
+                };
             });
             match &field.ident {
                 Some(f_id) => inits.push(quote!(#f_id: #var)),
@@ -496,7 +507,8 @@ fn beam_decode_named_map_fields(
             quote! {
                 let #var: #ty = match __dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)? {
                     ::core::option::Option::Some(__fw) => {
-                        <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)?
+                        <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)
+                            .map_err(|__e| __dec.record_field_err(#wire_name, __fw, __e))?
                     }
                     ::core::option::Option::None => ::core::option::Option::None,
                 };
@@ -505,7 +517,8 @@ fn beam_decode_named_map_fields(
             quote! {
                 let #var: #ty = match __dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)? {
                     ::core::option::Option::Some(__fw) => {
-                        <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)?
+                        <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)
+                            .map_err(|__e| __dec.record_field_err(#wire_name, __fw, __e))?
                     }
                     ::core::option::Option::None => ::core::default::Default::default(),
                 };
@@ -514,7 +527,8 @@ fn beam_decode_named_map_fields(
             quote! {
                 let #var: #ty = match __dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)? {
                     ::core::option::Option::Some(__fw) => {
-                        <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)?
+                        <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)
+                            .map_err(|__e| __dec.record_field_err(#wire_name, __fw, __e))?
                     }
                     ::core::option::Option::None => {
                         return ::core::result::Result::Err(
@@ -579,10 +593,14 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                     let pos_1based = 2 + i;
                     let ty = &field.ty;
                     decodes.push(quote! {
-                        let #var = <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
-                            __dec,
-                            __dec.read().tuple_element_1based(__word, #pos_1based).unwrap(),
-                        )?;
+                        let #var = {
+                            let __elem_w = __dec.read().tuple_element_1based(__word, #pos_1based).unwrap();
+                            <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
+                                __dec,
+                                __elem_w,
+                            )
+                            .map_err(|__e| __dec.record_index_err(#i, __elem_w, __e))?
+                        };
                     });
                     vars.push(var);
                 }
@@ -615,14 +633,19 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                     let mut inits = Vec::with_capacity(named.named.len());
                     for (i, field) in named.named.iter().enumerate() {
                         let f_id = field.ident.as_ref().expect("named field");
+                        let f_wire = checked_wire_name(f_id)?;
                         let var = format_ident!("__v_field_{i}");
                         let pos_1based = 2 + i;
                         let ty = &field.ty;
                         decodes.push(quote! {
-                            let #var = <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
-                                __dec,
-                                __dec.read().tuple_element_1based(__word, #pos_1based).unwrap(),
-                            )?;
+                            let #var = {
+                                let __elem_w = __dec.read().tuple_element_1based(__word, #pos_1based).unwrap();
+                                <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
+                                    __dec,
+                                    __elem_w,
+                                )
+                                .map_err(|__e| __dec.record_field_err(#f_wire, __elem_w, __e))?
+                            };
                         });
                         inits.push(quote!(#f_id: #var));
                     }

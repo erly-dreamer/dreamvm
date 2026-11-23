@@ -25,7 +25,7 @@
 //! - zero-copy `&'turn [u8]` / `&'turn str` borrows from off-heap `RefcBin`
 //!   buffers paired with [`TurnByteScratch`] for inline `<= 64`-byte `HeapBin`s.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::hash::BuildHasher;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -485,9 +485,147 @@ impl ScratchLargePage {
     }
 }
 
+const MAX_DECODE_ERR_PATH_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodePathSeg {
+    Field(&'static str),
+    Index(usize),
+}
+
+fn format_decode_path(segs_inner_to_outer: &[DecodePathSeg], truncated: bool) -> String {
+    if segs_inner_to_outer.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(segs_inner_to_outer.len() * 8);
+    if truncated {
+        out.push_str("...");
+    }
+    for seg in segs_inner_to_outer.iter().rev() {
+        match seg {
+            DecodePathSeg::Field(name) => {
+                out.push('.');
+                out.push_str(name);
+            }
+            DecodePathSeg::Index(idx) => {
+                use core::fmt::Write as _;
+                let _ = write!(out, "[{idx}]");
+            }
+        }
+    }
+    out
+}
+
+/// Source-preserving decode failure retaining the exact detached return term
+/// alongside a bounded field/index path (`".items[3].price"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeFailure {
+    /// Exact returned BEAM term (`SPACE_DETACHED` slab + VM tables), preserved so
+    /// callers can log, inspect, or fallback-decode without re-running a
+    /// side-effecting BEAM function.
+    pub raw_term: OwnedTerm,
+    /// Bounded field/index path from the root value to the failing element
+    /// (for example `".items[3].price"`, or `""` when the root value failed).
+    pub path: String,
+    /// Human-readable description of the leaf term that failed to decode
+    /// (for example `"atom 'nil'"` or `"integer 42"`).
+    pub observed: String,
+    /// Underlying codec error.
+    pub error: CoreDecodeError,
+}
+
+impl DecodeFailure {
+    /// Borrow the exact returned [`OwnedTerm`].
+    #[inline]
+    #[must_use]
+    pub const fn raw_term(&self) -> &OwnedTerm {
+        &self.raw_term
+    }
+
+    /// Consume this failure and take ownership of the returned [`OwnedTerm`].
+    #[inline]
+    #[must_use]
+    pub fn into_raw_term(self) -> OwnedTerm {
+        self.raw_term
+    }
+
+    /// Bounded field/index path (`".items[3].price"`, or `""` at root).
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Human-readable description of the failing leaf term.
+    #[inline]
+    #[must_use]
+    pub fn observed(&self) -> &str {
+        &self.observed
+    }
+
+    /// Underlying [`CoreDecodeError`].
+    #[inline]
+    #[must_use]
+    pub const fn error(&self) -> &CoreDecodeError {
+        &self.error
+    }
+
+    /// Re-decode the preserved [`OwnedTerm`] into an alternate fallback type `T`
+    /// without re-running the BEAM call that produced it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if `self.raw_term` also fails to decode as `T`.
+    pub fn fallback_decode<T>(&self) -> Result<T, CoreDecodeError>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        self.raw_term.decode::<T>()
+    }
+}
+
+impl fmt::Display for DecodeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.error {
+            CoreDecodeError::WrongType { expected, .. } => {
+                let got = if self.observed.is_empty() {
+                    "unexpected term"
+                } else {
+                    self.observed.as_str()
+                };
+                if self.path.is_empty() {
+                    write!(f, "expected {expected}, got {got}")
+                } else {
+                    write!(f, "expected {expected} at {}, got {got}", self.path)
+                }
+            }
+            CoreDecodeError::MissingField { field } => {
+                if self.path.is_empty() {
+                    write!(f, "missing map field `{field}`")
+                } else {
+                    write!(f, "missing map field `{field}` at {}", self.path)
+                }
+            }
+            other => {
+                if self.path.is_empty() {
+                    fmt::Display::fmt(other, f)
+                } else {
+                    write!(f, "{other} at {}", self.path)
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Append-only `'turn`-scoped byte scratch arena (`OriginAlloc<Binary>`) used
 /// when decoding inline `<= 64`-byte `HDR_HEAP_BIN` values into borrowed
-/// `&'turn [u8]` or `&'turn str` slices.
+/// `&'turn [u8]` or `&'turn str` slices, plus zero-happy-path-cost error path tracking.
 ///
 /// Off-heap `RefcBin` values (`> 64` bytes) bypass this arena completely and
 /// borrow directly from [`TurnRead::bins`] with zero copies and zero allocations.
@@ -496,6 +634,9 @@ pub struct TurnByteScratch {
     small_count: Cell<usize>,
     large_head: OnceLock<Box<ScratchLargePage, OriginAlloc<Binary>>>,
     large_count: Cell<usize>,
+    err_path: RefCell<Vec<DecodePathSeg>>,
+    err_truncated: Cell<bool>,
+    err_leaf: Cell<Option<RawWord>>,
 }
 
 impl Default for TurnByteScratch {
@@ -524,6 +665,9 @@ impl TurnByteScratch {
             small_count: Cell::new(0),
             large_head: OnceLock::new(),
             large_count: Cell::new(0),
+            err_path: RefCell::new(Vec::new()),
+            err_truncated: Cell::new(false),
+            err_leaf: Cell::new(None),
         }
     }
 
@@ -798,6 +942,104 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
         };
         ic.get_atom_field(self.read, map_word, atom_id)
     }
+
+    /// Clear any recorded error trace on this decoder's scratch arena.
+    #[inline]
+    pub fn clear_err_trace(&self) {
+        if self.scratch.err_leaf.get().is_some() || !self.scratch.err_path.borrow().is_empty() {
+            self.scratch.err_path.borrow_mut().clear();
+            self.scratch.err_truncated.set(false);
+            self.scratch.err_leaf.set(None);
+        }
+    }
+
+    /// Record a struct/map field decode error while unwinding (`0` happy-path cost).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn record_field_err(
+        &self,
+        field: &'static str,
+        field_word: BrandWord<'turn>,
+        err: CoreDecodeError,
+    ) -> CoreDecodeError {
+        if self.scratch.err_leaf.get().is_none() {
+            self.scratch.err_leaf.set(Some(field_word.raw()));
+        }
+        let mut path = self.scratch.err_path.borrow_mut();
+        if path.len() < MAX_DECODE_ERR_PATH_DEPTH {
+            path.push(DecodePathSeg::Field(field));
+        } else {
+            self.scratch.err_truncated.set(true);
+        }
+        err
+    }
+
+    /// Record a list or tuple element index decode error while unwinding (`0` happy-path cost).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn record_index_err(
+        &self,
+        index: usize,
+        elem_word: BrandWord<'turn>,
+        err: CoreDecodeError,
+    ) -> CoreDecodeError {
+        if self.scratch.err_leaf.get().is_none() {
+            self.scratch.err_leaf.set(Some(elem_word.raw()));
+        }
+        let mut path = self.scratch.err_path.borrow_mut();
+        if path.len() < MAX_DECODE_ERR_PATH_DEPTH {
+            path.push(DecodePathSeg::Index(index));
+        } else {
+            self.scratch.err_truncated.set(true);
+        }
+        err
+    }
+
+    /// Materialize the recorded path and observed leaf description for `root` after an error.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn take_err_summary(&self, root: BrandWord<'turn>, err: &CoreDecodeError) -> (String, String) {
+        let leaf_raw = self.scratch.err_leaf.replace(None).unwrap_or_else(|| root.raw());
+        let truncated = self.scratch.err_truncated.replace(false);
+        let path_str = {
+            let mut path = self.scratch.err_path.borrow_mut();
+            let s = format_decode_path(&path, truncated);
+            path.clear();
+            s
+        };
+        let leaf_bw = BrandWord::from_raw_unchecked_brand(leaf_raw);
+        let observed = describe_word_detailed(self.read, self.atoms, leaf_bw, err);
+        (path_str, observed)
+    }
+}
+
+#[cold]
+fn describe_word_detailed<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    atoms: &'a AtomTable,
+    word: BrandWord<'turn>,
+    err: &CoreDecodeError,
+) -> String {
+    let raw = word.raw();
+    if let Some(atom_id) = raw.as_atom() {
+        if let Some(name) = atoms.resolve(atom_id) {
+            return format!("atom '{name}'");
+        }
+        return "atom".to_owned();
+    }
+    if let Some(s) = raw.as_small() {
+        return format!("integer {s}");
+    }
+    if let CoreDecodeError::WrongType { actual, .. } = err
+        && *actual != "atom"
+        && *actual != "integer"
+    {
+        return (*actual).to_owned();
+    }
+    describe_word_kind(read, word).to_owned()
 }
 
 #[inline]
@@ -2742,6 +2984,12 @@ macro_rules! impl_signed_ints {
                             CoreDecodeError::OutOfRange { .. } => {
                                 CoreDecodeError::OutOfRange { target: $name }
                             }
+                            CoreDecodeError::WrongType { actual, .. } => {
+                                CoreDecodeError::WrongType {
+                                    expected: $name,
+                                    actual,
+                                }
+                            }
                             other => other,
                         })?;
                     <$ty>::try_from(full).map_err(|_| CoreDecodeError::OutOfRange { target: $name })
@@ -2783,6 +3031,12 @@ macro_rules! impl_unsigned_ints {
                         .map_err(|e| match e {
                             CoreDecodeError::OutOfRange { .. } => {
                                 CoreDecodeError::OutOfRange { target: $name }
+                            }
+                            CoreDecodeError::WrongType { actual, .. } => {
+                                CoreDecodeError::WrongType {
+                                    expected: $name,
+                                    actual,
+                                }
                             }
                             other => other,
                         })?;
@@ -4342,6 +4596,50 @@ impl OwnedTerm {
             T::decode_beam(&dec, root)
         })
     }
+
+    /// Decode this [`OwnedTerm`] into `T`, returning a source-preserving
+    /// [`DecodeFailure`] with bounded field/index path and `self.clone()` on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeFailure`] when the term does not match `T`.
+    pub fn decode_detailed<T>(&self) -> Result<T, DecodeFailure>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        static FALLBACK_ATOMS: OnceLock<Arc<AtomTable>> = OnceLock::new();
+        let atoms = self.inner.atoms.as_ref().unwrap_or_else(|| {
+            FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap()))
+        });
+        let resources = self.inner.resources.as_ref();
+        let nodes = self.inner.nodes.as_ref();
+        let scratch = TurnByteScratch::new();
+        self.inner.slab.with_turn_read(&[], |read, root| {
+            let mut dec = TurnDecoder::new(read, atoms, &scratch)
+                .with_local_node(&self.inner.local_node, self.inner.creation);
+            if !self.inner.off_vm_atoms {
+                dec = dec.with_vm_arcs(atoms, resources, nodes);
+            }
+            if let Some(res) = resources {
+                dec = dec.with_shared_cold_table(res.as_ref());
+            }
+            if let Some(nds) = nodes {
+                dec = dec.with_node_table(nds.as_ref());
+            }
+            match T::decode_beam(&dec, root) {
+                Ok(val) => Ok(val),
+                Err(error) => {
+                    let (path, observed) = dec.take_err_summary(root, &error);
+                    Err(DecodeFailure {
+                        raw_term: self.clone(),
+                        path,
+                        observed,
+                        error,
+                    })
+                }
+            }
+        })
+    }
 }
 
 macro_rules! impl_owned_term_from_infallible {
@@ -5171,9 +5469,13 @@ impl<'a, T: BeamDecode<'a>> BeamDecode<'a> for Vec<T> {
     ) -> Result<Self, CoreDecodeError> {
         let mut out = Vec::new();
         let mut cur = word;
+        let mut idx = 0usize;
         while let Some((head, tail)) = dec.read.as_cons(cur) {
-            out.push(T::decode_beam(dec, head)?);
+            out.push(
+                T::decode_beam(dec, head).map_err(|e| dec.record_index_err(idx, head, e))?,
+            );
             cur = tail;
+            idx += 1;
         }
         if !cur.raw().is_nil() {
             return Err(CoreDecodeError::WrongType {
@@ -5300,10 +5602,11 @@ macro_rules! impl_tuples {
                     }
                     Ok((
                         $(
-                            $name::decode_beam(
-                                dec,
-                                dec.read.tuple_element_1based(word, $idx + 1).unwrap(),
-                            )?,
+                            {
+                                let __elem = dec.read.tuple_element_1based(word, $idx + 1).unwrap();
+                                $name::decode_beam(dec, __elem)
+                                    .map_err(|__e| dec.record_index_err($idx, __elem, __e))?
+                            },
                         )+
                     ))
                 }
@@ -5325,7 +5628,218 @@ impl_tuples!(
     (10 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9),
     (11 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10),
     (12 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11),
+    (13 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11, 12 => T12),
+    (14 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11, 12 => T12, 13 => T13),
+    (15 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11, 12 => T12, 13 => T13, 14 => T14),
+    (16 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11, 12 => T12, 13 => T13, 14 => T14, 15 => T15),
 );
+
+/// Maximum tuple cohort arity supported by [`BeamCohortEncode`].
+pub const MAX_BEAM_COHORT_ARITY: usize = 16;
+
+/// Heterogeneous typed BEAM argument list (`()`, `(A0,)`, `(A0, A1)`, ..., up to
+/// 16-tuples) written directly into BEAM heap words with zero AST staging.
+///
+/// The outer Rust tuple is unambiguously the BEAM argument list:
+/// - `()` passes `0` arguments,
+/// - `((x, y),)` passes a single 2-tuple BEAM argument,
+/// - `(items,)` passes a single list BEAM argument.
+pub trait BeamCohortEncode {
+    /// Static BEAM argument count (`0..=16`).
+    const ARITY: usize;
+
+    /// Encode all arguments in this cohort directly into `sink`, writing their
+    /// root `RawWord`s into `out[..Self::ARITY]` and returning `Self::ARITY`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
+    fn encode_cohort<S: TermSink>(
+        &self,
+        sink: &mut S,
+        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+    ) -> Result<usize, CoreEncodeError>;
+
+    /// Encode all arguments in this cohort into an [`ImportArgBuilder`](crate::imports::ImportArgBuilder),
+    /// keeping `<= 8` immediate arguments inline on the stack and spilling compound or
+    /// `9..=16` arguments into a single `SPACE_DETACHED` multi-root slab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
+    fn encode_into_import_builder(
+        &self,
+        builder: &mut crate::imports::ImportArgBuilder<'_>,
+    ) -> Result<(), CoreEncodeError>;
+}
+
+impl<C: BeamCohortEncode + ?Sized> BeamCohortEncode for &C {
+    const ARITY: usize = C::ARITY;
+
+    #[inline]
+    fn encode_cohort<S: TermSink>(
+        &self,
+        sink: &mut S,
+        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+    ) -> Result<usize, CoreEncodeError> {
+        (**self).encode_cohort(sink, out)
+    }
+
+    #[inline]
+    fn encode_into_import_builder(
+        &self,
+        builder: &mut crate::imports::ImportArgBuilder<'_>,
+    ) -> Result<(), CoreEncodeError> {
+        (**self).encode_into_import_builder(builder)
+    }
+}
+
+impl BeamCohortEncode for () {
+    const ARITY: usize = 0;
+
+    #[inline(always)]
+    fn encode_cohort<S: TermSink>(
+        &self,
+        _sink: &mut S,
+        _out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+    ) -> Result<usize, CoreEncodeError> {
+        Ok(0)
+    }
+
+    #[inline(always)]
+    fn encode_into_import_builder(
+        &self,
+        _builder: &mut crate::imports::ImportArgBuilder<'_>,
+    ) -> Result<(), CoreEncodeError> {
+        Ok(())
+    }
+}
+
+macro_rules! impl_beam_cohort_encode {
+    ($(($arity:literal : $($idx:tt => $name:ident),+)),+ $(,)?) => {
+        $(
+            impl<$($name: BeamEncode),+> BeamCohortEncode for ($($name,)+) {
+                const ARITY: usize = $arity;
+
+                #[inline]
+                fn encode_cohort<S: TermSink>(
+                    &self,
+                    sink: &mut S,
+                    out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+                ) -> Result<usize, CoreEncodeError> {
+                    $(
+                        out[$idx] = self.$idx.encode_beam(sink)?;
+                    )+
+                    Ok($arity)
+                }
+
+                #[inline]
+                fn encode_into_import_builder(
+                    &self,
+                    builder: &mut crate::imports::ImportArgBuilder<'_>,
+                ) -> Result<(), CoreEncodeError> {
+                    $(
+                        builder.push_encode(&self.$idx)?;
+                    )+
+                    Ok(())
+                }
+            }
+        )+
+    };
+}
+
+impl_beam_cohort_encode!(
+    (1 : 0 => A0),
+    (2 : 0 => A0, 1 => A1),
+    (3 : 0 => A0, 1 => A1, 2 => A2),
+    (4 : 0 => A0, 1 => A1, 2 => A2, 3 => A3),
+    (5 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4),
+    (6 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5),
+    (7 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6),
+    (8 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7),
+    (9 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8),
+    (10 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9),
+    (11 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9, 10 => A10),
+    (12 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9, 10 => A10, 11 => A11),
+    (13 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9, 10 => A10, 11 => A11, 12 => A12),
+    (14 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9, 10 => A10, 11 => A11, 12 => A12, 13 => A13),
+    (15 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9, 10 => A10, 11 => A11, 12 => A12, 13 => A13, 14 => A14),
+    (16 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9, 10 => A10, 11 => A11, 12 => A12, 13 => A13, 14 => A14, 15 => A15),
+);
+
+/// Encode a [`BeamCohortEncode`] argument list directly into a live [`BifCtx<'call>`]
+/// young heap (`OverflowScratch` fallback if full) without staging through ASTs or slabs.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
+#[inline]
+pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
+    cohort: &C,
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    resources: Option<&SharedColdResourceTable>,
+    nodes: Option<&NodeIdentityTable>,
+    local_node: Option<&Atom>,
+    creation: u32,
+) -> Result<([BifVal<'call>; MAX_BEAM_COHORT_ARITY], usize), CoreEncodeError> {
+    let mut sink = BifCtxSink::new(ctx, atoms);
+    if let Some(res) = resources {
+        sink = sink.with_shared_cold_table(res);
+    }
+    if let Some(n) = nodes {
+        sink = sink.with_node_table(n);
+    }
+    if let Some(ln) = local_node {
+        sink = sink.with_local_node(ln, creation);
+    }
+    let mut raw_out = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
+    let len = cohort.encode_cohort(&mut sink, &mut raw_out)?;
+    let vals = raw_out.map(BifVal::from_raw_unchecked_call);
+    Ok((vals, len))
+}
+
+/// Encode a [`BeamCohortEncode`] argument list directly into `owner`'s `SPACE_YOUNG`
+/// heap (`OverflowScratch` fallback absorbed in place) with zero AST staging.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
+pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
+    cohort: &C,
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    resources: Option<&SharedColdResourceTable>,
+    nodes: Option<&NodeIdentityTable>,
+    local_node: &str,
+    creation: u32,
+) -> Result<([RawWord; MAX_BEAM_COHORT_ARITY], usize), CoreEncodeError> {
+    let from = owner.young_top;
+    let mut err = None;
+    let mut raw_out = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
+    let mut len = 0usize;
+    let res = owner.with_heap_mut(|h| {
+        let mut sink = HeapMutSink::new(h, atoms).with_local_node(local_node, creation);
+        if let Some(res) = resources {
+            sink = sink.with_shared_cold_table(res);
+        }
+        if let Some(n) = nodes {
+            sink = sink.with_node_table(n);
+        }
+        match cohort.encode_cohort(&mut sink, &mut raw_out) {
+            Ok(n) => len = n,
+            Err(e) => err = Some(e),
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let ((), overflow) = res.ok_or(CoreEncodeError::SystemLimit)?;
+    if let Some(ov) = overflow {
+        owner.absorb_overflow(ov, from, &mut raw_out[..len]);
+    }
+    Ok((raw_out, len))
+}
 
 // ---------------------------------------------------------------------------
 // Non-Generic `--emit=asm` Verification Probes (`0` `sret`, `0` `panic_bounds_check`)

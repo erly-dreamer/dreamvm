@@ -273,6 +273,13 @@ impl<T: BeamEncode> IntoCallbackReturn<T> for Result<T, CallbackError> {
     }
 }
 
+impl<T: BeamEncode> IntoCallbackReturn<T> for Result<T, EvalError> {
+    #[inline]
+    fn into_callback_result(self) -> Result<T, CallbackError> {
+        self.map_err(CallbackError::Eval)
+    }
+}
+
 /// Argument tuple grammar decoded directly from a BEAM turn (`()` through 8-tuples, plus
 /// dynamic `Vec<OwnedTerm>` for runtime arities `0..=255`).
 pub trait FunArgs: Sized + Send + 'static {
@@ -732,6 +739,26 @@ impl CallbackCtx {
         self.core.apply_caught(module, function, args).await
     }
 
+    /// Calls `M:F(Args)` on **this exact `Pid`** using a heterogeneous [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode)
+    /// tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking `Args::ARITY == target.arity`
+    /// **before** encoding a single word and encoding borrowed arguments synchronously before awaiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on arity mismatch, unavailable BEAM runtime, caught exception,
+    /// encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
+    pub fn apply_typed_caught<Resp, Args>(
+        &self,
+        target: impl core::borrow::Borrow<erly_symbols::Mfa>,
+        cohort: Args,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.core.apply_typed_caught(target, cohort)
+    }
+
     /// Reads `get(Key)` from the invoking actor's process dictionary.
     ///
     /// # Errors
@@ -783,6 +810,68 @@ impl CallbackCtx {
         F: Fn(Args) -> R + Send + Sync + 'static,
     {
         self.node.fun_with_creator(self.core.raw_pid(), f)
+    }
+}
+
+impl dreamvm_nif::imports::ImportArgumentEncoder for CallbackCtx {
+    fn begin_import_args(
+        &self,
+        arity: usize,
+    ) -> Result<dreamvm_nif::imports::ImportArgBuilder<'_>, dreamvm_nif::ImportError> {
+        self.node.begin_import_args(arity)
+    }
+
+    fn encode_import_arg<T: BeamEncode>(
+        &self,
+        value: &T,
+    ) -> Result<DetachedTermSlab, dreamvm_nif::ImportError> {
+        self.node.encode_import_arg(value)
+    }
+}
+
+impl dreamvm_nif::imports::PrepareProcessImportHost for CallbackCtx {
+    fn check_process_import_available(&self) -> Result<(), dreamvm_nif::ImportError> {
+        #[cfg(feature = "beam")]
+        {
+            if !matches!(
+                self.node.core().inner.backend,
+                crate::core_host::homes::CorePoolBackend::Native(_)
+            )
+            {
+                return Ok(());
+            }
+        }
+        Err(dreamvm_nif::ImportError::Unavailable)
+    }
+}
+
+impl dreamvm_nif::imports::AsyncProcessImportHost for CallbackCtx {
+    fn invoke_process_import(
+        &mut self,
+        registration: &'static dreamvm_nif::imports::BeamImportRegistration,
+        args: dreamvm_nif::imports::ImportArgPack,
+    ) -> impl Future<Output = Result<dreamvm_nif::imports::ImportReply, dreamvm_nif::ImportError>>
+    + Send
+    + '_ {
+        async move {
+            #[cfg(not(feature = "beam"))]
+            {
+                let _ = (registration, args);
+                Err(dreamvm_nif::ImportError::Unavailable)
+            }
+            #[cfg(feature = "beam")]
+            {
+                let reply = self
+                    .core
+                    .apply_packed_caught::<OwnedTerm>(
+                        registration.module,
+                        registration.function,
+                        &args,
+                    )
+                    .await;
+                crate::sdk::process_import_reply_pub(&self.node, registration, reply)
+            }
+        }
     }
 }
 

@@ -421,6 +421,18 @@ pub enum EvalError {
         /// Arity.
         arity: u32,
     },
+    /// Cohort tuple arity did not match `Mfa.arity` (checked before encoding arguments).
+    #[error("arity mismatch calling {module}:{function}/{expected}: cohort supplied {got} argument(s)")]
+    ArityMismatch {
+        /// Module name.
+        module: String,
+        /// Function name.
+        function: String,
+        /// Expected `Mfa.arity`.
+        expected: u32,
+        /// Supplied cohort arity.
+        got: u32,
+    },
     /// Evaluation deadline elapsed and the runner was cancelled.
     #[error("evaluation timed out")]
     Timeout,
@@ -444,6 +456,31 @@ pub enum EvalError {
         #[source]
         error: CoreDecodeError,
     },
+    /// Return value failed `BeamDecode`; retains the exact [`OwnedTerm`] and field/index path.
+    #[error("reply decode error: {0}")]
+    ResultDecode(dreamvm_nif::DecodeFailure),
+}
+
+impl EvalError {
+    /// Borrow the source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure) when
+    /// this error is [`Self::ResultDecode`].
+    #[must_use]
+    pub const fn decode_failure(&self) -> Option<&dreamvm_nif::DecodeFailure> {
+        match self {
+            Self::ResultDecode(failure) => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// Borrow the preserved raw return [`OwnedTerm`] when decoding failed.
+    #[must_use]
+    pub const fn raw_return_term(&self) -> Option<&OwnedTerm> {
+        match self {
+            Self::Decode { source, .. } => Some(source),
+            Self::ResultDecode(failure) => Some(&failure.raw_term),
+            _ => None,
+        }
+    }
 }
 
 /// Reduction and idle-wait budget for [`Node::eval_bounded`] and
@@ -1062,6 +1099,27 @@ impl AsyncCtx {
         self.init_gate.mark_ready();
         self.inner.apply_caught(module, function, args).await
     }
+
+    /// Calls `M:F(Args)` as this process using a heterogeneous [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode)
+    /// tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking `Args::ARITY == target.arity`
+    /// **before** encoding a single word and encoding borrowed arguments synchronously before awaiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on arity mismatch, unavailable BEAM runtime, uncaught BEAM
+    /// exception, encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
+    pub fn apply_typed_caught<Resp, Args>(
+        &self,
+        target: impl core::borrow::Borrow<Mfa>,
+        cohort: Args,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.apply_typed_caught(target, cohort)
+    }
 }
 
 /// Dedicated bounded OS-thread execution context passed to [`ProcessSpec::thread`].
@@ -1118,6 +1176,27 @@ impl ThreadCtx<'_, '_> {
     {
         self.init_gate.mark_ready();
         self.inner.apply_caught(module, function, args)
+    }
+
+    /// Calls `M:F(Args)` as this OS-thread process using a heterogeneous
+    /// [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode) tuple (`()`, `(a0,)`, ..., up to
+    /// 16-tuples), checking `Args::ARITY == target.arity` **before** encoding a single word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on arity mismatch, unavailable BEAM runtime, uncaught BEAM
+    /// exception, encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
+    pub fn apply_typed_caught<Resp, Args>(
+        &mut self,
+        target: impl core::borrow::Borrow<Mfa>,
+        cohort: Args,
+    ) -> Result<Resp, EvalError>
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        self.init_gate.mark_ready();
+        self.inner.apply_typed_caught(target, cohort)
     }
 
     /// Immediate `RawWord` PID of this OS-thread process.
@@ -1930,7 +2009,7 @@ impl<S: ?Sized + 'static, Next: 'static> TypedImport<S, Next> {
                 registration,
                 arguments,
                 resume: Box::new(move |service, reply, ctx| {
-                    resume(service, reply.and_then(|r| decode_import_reply(&r)), ctx)
+                    resume(service, reply.and_then(decode_import_reply), ctx)
                 }),
             }),
         }
@@ -6929,6 +7008,206 @@ impl Node {
         )
         .await
     }
+
+    /// Evaluates a [`Mfa`] synchronously on a crash-isolated `.beam` helper process using
+    /// a heterogeneous [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode) tuple (`()`, `(a0,)`,
+    /// ..., up to 16-tuples).
+    ///
+    /// `Args::ARITY` is validated against `target.arity` **before** encoding a single word,
+    /// and all arguments pack into one `SPACE_DETACHED` multi-root slab (or inline stack words
+    /// for `<= 8` immediates).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on arity mismatch, undef, uncaught exception, timeout,
+    /// encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
+    pub fn eval_args_blocking<Resp, Args>(
+        &self,
+        target: impl core::borrow::Borrow<Mfa>,
+        cohort: Args,
+        timeout: Duration,
+    ) -> Result<Resp, EvalError>
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'a> BeamDecode<'a>,
+    {
+        let mfa = target.borrow();
+        if Args::ARITY != mfa.arity as usize {
+            return Err(EvalError::ArityMismatch {
+                module: mfa.module.as_str().to_owned(),
+                function: mfa.function.as_str().to_owned(),
+                expected: mfa.arity,
+                got: Args::ARITY as u32,
+            });
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (cohort, timeout);
+            Err(EvalError::Unavailable)
+        }
+        #[cfg(feature = "beam")]
+        {
+            let n = &self.core.inner;
+            if n.stopped.load(Ordering::Acquire) {
+                return Err(EvalError::VmStopped);
+            }
+            if matches!(n.backend, crate::core_host::homes::CorePoolBackend::Native(_)) {
+                return Err(EvalError::Unavailable);
+            }
+            let packed = ImportArgPack::from_cohort(
+                &cohort,
+                &n.atoms,
+                Some(&n.resources),
+                Some(&n.nodes),
+                &n.node_atom,
+                n.creation(),
+            )
+            .map_err(EvalError::Encode)?;
+            drop(cohort);
+            crate::blocking::run(|| {
+                let slab = self.core.eval_packed_blocking(
+                    mfa.module.as_str(),
+                    mfa.function.as_str(),
+                    &packed,
+                    timeout,
+                )?;
+                let reply = ImportReply {
+                    slab,
+                    atoms: Arc::clone(&n.atoms),
+                    resources: Some(Arc::clone(&n.resources)),
+                    nodes: Some(Arc::clone(&n.nodes)),
+                    local_node: n.node_atom.clone(),
+                    creation: n.creation(),
+                };
+                match decode_import_reply::<Resp>(reply) {
+                    Ok(val) => Ok(val),
+                    Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
+                    Err(_) => Err(EvalError::VmStopped),
+                }
+            })
+        }
+    }
+
+    /// Evaluates a [`Mfa`] asynchronously on a crash-isolated `.beam` helper process using
+    /// a heterogeneous [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode) tuple (`()`, `(a0,)`,
+    /// ..., up to 16-tuples).
+    ///
+    /// `Args::ARITY` is validated against `target.arity` **before** encoding a single word,
+    /// and borrowed arguments (`&str`, `&[u8]`, `&Fun<...>`) encode synchronously into a
+    /// single `SPACE_DETACHED` multi-root slab before awaiting (no `'static` bound required!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on arity mismatch, undef, uncaught exception, timeout,
+    /// encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
+    pub fn eval_args<Resp, Args>(
+        &self,
+        target: impl core::borrow::Borrow<Mfa>,
+        cohort: Args,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    where
+        Args: dreamvm_nif::BeamCohortEncode,
+        Resp: for<'a> BeamDecode<'a> + Send + 'static,
+    {
+        let mfa = target.borrow().clone();
+        let prep: Result<ImportArgPack, EvalError> = if Args::ARITY != mfa.arity as usize {
+            Err(EvalError::ArityMismatch {
+                module: mfa.module.as_str().to_owned(),
+                function: mfa.function.as_str().to_owned(),
+                expected: mfa.arity,
+                got: Args::ARITY as u32,
+            })
+        } else {
+            #[cfg(not(feature = "beam"))]
+            {
+                Err(EvalError::Unavailable)
+            }
+            #[cfg(feature = "beam")]
+            {
+                let n = &self.core.inner;
+                if n.stopped.load(Ordering::Acquire) {
+                    Err(EvalError::VmStopped)
+                } else if matches!(n.backend, crate::core_host::homes::CorePoolBackend::Native(_)) {
+                    Err(EvalError::Unavailable)
+                } else {
+                    ImportArgPack::from_cohort(
+                        &cohort,
+                        &n.atoms,
+                        Some(&n.resources),
+                        Some(&n.nodes),
+                        &n.node_atom,
+                        n.creation(),
+                    )
+                    .map_err(EvalError::Encode)
+                }
+            }
+        };
+        drop(cohort);
+        let node = self.clone();
+        async move {
+            #[cfg(not(feature = "beam"))]
+            {
+                let _ = (node, mfa, timeout);
+                prep.map(|_| unreachable!("unavailable returned above"))
+            }
+            #[cfg(feature = "beam")]
+            {
+                let packed = prep?;
+                tokio::task::spawn_blocking(move || {
+                    let n = &node.core.inner;
+                    let slab = node.core.eval_packed_blocking(
+                        mfa.module.as_str(),
+                        mfa.function.as_str(),
+                        &packed,
+                        timeout,
+                    )?;
+                    let reply = ImportReply {
+                        slab,
+                        atoms: Arc::clone(&n.atoms),
+                        resources: Some(Arc::clone(&n.resources)),
+                        nodes: Some(Arc::clone(&n.nodes)),
+                        local_node: n.node_atom.clone(),
+                        creation: n.creation(),
+                    };
+                    match decode_import_reply::<Resp>(reply) {
+                        Ok(val) => Ok(val),
+                        Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
+                        Err(_) => Err(EvalError::VmStopped),
+                    }
+                })
+                .await
+                .map_err(|_| EvalError::VmStopped)?
+            }
+        }
+    }
+
+    /// Verifies every link-time `#[beam_module]` import declaration against this node's
+    /// `CodeServer` and linked BIFs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_nif::BeamExportVerificationError`] on missing modules, missing
+    /// exports, or arity mismatches.
+    pub fn verify_beam_module_exports(
+        &self,
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+        self.core
+            .inner
+            .verify_imports(dreamvm_nif::registered_beam_module_imports())
+    }
+
+    /// Verifies an explicit slice/iterator of [`dreamvm_nif::BeamModuleImportDeclaration`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_nif::BeamExportVerificationError`] on missing or mismatched exports.
+    pub fn verify_beam_module_exports_for<'a>(
+        &self,
+        declarations: impl IntoIterator<Item = &'a dreamvm_nif::BeamModuleImportDeclaration>,
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+        self.core.inner.verify_imports(declarations)
+    }
 }
 
 // ============================================================================
@@ -7130,6 +7409,14 @@ impl BlockingProcessImportHost for ThreadCtx<'_, '_> {
     }
 }
 
+pub(crate) fn process_import_reply_pub(
+    node: &Node,
+    registration: &'static BeamImportRegistration,
+    reply: Result<OwnedTerm, EvalError>,
+) -> Result<ImportReply, ImportError> {
+    process_import_reply(node, registration, reply)
+}
+
 /// An `#[import(process)]` reply from a same-pid `apply_caught`.
 fn process_import_reply(
     node: &Node,
@@ -7175,6 +7462,7 @@ fn map_eval_to_import_error(
         EvalError::VmStopped => ImportError::VmStopped,
         // A function whose name is not an atom cannot exist.
         EvalError::Undef { .. }
+        | EvalError::ArityMismatch { .. }
         | EvalError::InvalidModuleName { .. }
         | EvalError::InvalidFunctionName { .. } => ImportError::Undef {
             module: registration.module.to_owned(),
@@ -7187,6 +7475,7 @@ fn map_eval_to_import_error(
         }
         EvalError::Encode(e) => ImportError::Encode(e),
         EvalError::Decode { error, .. } => ImportError::Decode(error),
+        EvalError::ResultDecode(f) => ImportError::ResultDecode(f),
     }
 }
 
@@ -7973,6 +8262,67 @@ impl Vm {
     #[must_use]
     pub const fn node(&self) -> &Node {
         &self.node
+    }
+
+    /// Verifies every link-time `#[beam_module]` import declaration against this VM's
+    /// `CodeServer` and linked BIFs after boot/module load.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_nif::BeamExportVerificationError`] on missing modules, missing
+    /// exports, or arity mismatches.
+    pub fn verify_beam_module_exports(
+        &self,
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+        self.node.verify_beam_module_exports()
+    }
+
+    /// Verifies an explicit slice/iterator of [`dreamvm_nif::BeamModuleImportDeclaration`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_nif::BeamExportVerificationError`] on missing or mismatched exports.
+    pub fn verify_beam_module_exports_for<'a>(
+        &self,
+        declarations: impl IntoIterator<Item = &'a dreamvm_nif::BeamModuleImportDeclaration>,
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+        self.node.verify_beam_module_exports_for(declarations)
+    }
+
+    /// Starts an embedded [`Vm`] from `config`, executes `body(node)` asynchronously,
+    /// and guarantees bounded graceful [`Self::stop`] on both `Ok` and early `?` `Err`
+    /// returns, surfacing `(R, ShutdownOutcome)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootError`] if VM startup fails.
+    pub async fn run<F, R>(config: VmConfig, body: F) -> Result<(R, ShutdownOutcome), BootError>
+    where
+        F: AsyncFnOnce(Node) -> R,
+    {
+        let vm = Self::start(config).await?;
+        let node = vm.node().clone();
+        let out = body(node).await;
+        let shutdown = vm.stop().await.unwrap_or(ShutdownOutcome::TimedOut);
+        Ok((out, shutdown))
+    }
+
+    /// Blocking twin of [`Self::run`]: starts an embedded [`Vm`], executes `body(node)`,
+    /// and guarantees bounded graceful [`Self::stop_blocking`] on both `Ok` and early `?`
+    /// `Err` returns, surfacing `(R, ShutdownOutcome)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootError`] if VM startup fails.
+    pub fn run_blocking<F, R>(config: VmConfig, body: F) -> Result<(R, ShutdownOutcome), BootError>
+    where
+        F: FnOnce(Node) -> R,
+    {
+        let vm = Self::start_blocking(config)?;
+        let node = vm.node().clone();
+        let out = body(node);
+        let shutdown = vm.stop_blocking();
+        Ok((out, shutdown))
     }
 
     /// The lower [`CoreVm`] this VM owns, for runtime layers such as

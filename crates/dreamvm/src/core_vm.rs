@@ -382,6 +382,110 @@ impl Default for CoreVm {
     }
 }
 
+/// Why an expected `(module, function, arity)` export failed verification against [`CoreVm`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreBeamExportMismatch {
+    /// Target module is neither loaded nor discoverable on the VM's [`CodePath`],
+    /// and no linked BIF provides `module:function/arity`.
+    MissingModule {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Expected arity.
+        arity: u32,
+    },
+    /// Target module exports `function` at other arities, not `expected_arity`.
+    ArityMismatch {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Declared arity.
+        expected_arity: u32,
+        /// Sorted arities actually exported by the module or BIF table.
+        available_arities: Vec<u32>,
+    },
+    /// Target module is loaded, and `function` is not exported at any arity.
+    MissingExport {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Declared arity.
+        arity: u32,
+    },
+}
+
+impl std::fmt::Display for CoreBeamExportMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingModule {
+                module,
+                function,
+                arity,
+            } => write!(
+                f,
+                "module `{module}` (required by `{module}:{function}/{arity}`) is not loaded"
+            ),
+            Self::ArityMismatch {
+                module,
+                function,
+                expected_arity,
+                available_arities,
+            } => write!(
+                f,
+                "export `{module}:{function}/{expected_arity}` arity mismatch (exported arities: {available_arities:?})"
+            ),
+            Self::MissingExport {
+                module,
+                function,
+                arity,
+            } => write!(f, "export `{module}:{function}/{arity}` is missing"),
+        }
+    }
+}
+
+/// Structured error returned by [`CoreVm::verify_beam_module_exports`] when one or more
+/// declared imports do not match loaded modules or BIFs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreBeamExportVerificationError {
+    /// Every mismatched or missing export found during verification.
+    pub mismatches: Vec<CoreBeamExportMismatch>,
+}
+
+impl std::fmt::Display for CoreBeamExportVerificationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "beam_module export verification failed ({} mismatch{}): ",
+            self.mismatches.len(),
+            if self.mismatches.len() == 1 { "" } else { "es" }
+        )?;
+        for (idx, m) in self.mismatches.iter().enumerate() {
+            if idx > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{m}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CoreBeamExportVerificationError {}
+
+/// Shutdown summary produced when [`CoreVm::stop`] or [`CoreVm::run`] tears down a [`CoreVm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreVmShutdownOutcome {
+    /// Scheduler pools and resource finalizers drained cleanly within budget.
+    Drained,
+    /// VM had already halted explicitly with `status` via `erlang:halt` or `init:stop`.
+    Halted {
+        /// Exit status passed to `erlang:halt` or `init:stop`.
+        status: i32,
+    },
+}
+
 impl CoreVm {
     /// The settings, services, accounting, and environment this VM's code reads.
     #[must_use]
@@ -1034,6 +1138,148 @@ impl CoreVm {
         }
         self.drain_resource_finalizers();
         Ok(mod_name)
+    }
+
+    /// Gracefully stops any background scheduler worker pool, drains cold resource
+    /// finalizers, and fences native callables, returning [`CoreVmShutdownOutcome`].
+    pub fn stop(mut self) -> CoreVmShutdownOutcome {
+        self.stop_in_place()
+    }
+
+    fn stop_in_place(&mut self) -> CoreVmShutdownOutcome {
+        let halted = match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => sim.halt_status(),
+            CoreClusterBackend::Multi(pool) => {
+                let h = pool.halt_status();
+                pool.shutdown_and_join();
+                h
+            }
+        };
+        #[cfg(feature = "ports")]
+        {
+            let mut traces = Vec::new();
+            for port in self.port_host.live_ports() {
+                if let Some(info) = self.port_host.port_info(port) {
+                    let _ = self
+                        .port_host
+                        .port_close(port, info.connected_owner, &mut traces);
+                    self.dir.release_port_name(port);
+                }
+            }
+        }
+        self.shared_cs.resources.fence_all_native_callables();
+        self.drain_resource_finalizers();
+        let _ = self.shared_cs.resources.drain_finalizers();
+        self.os_signals.take();
+        match halted {
+            Some(status) => CoreVmShutdownOutcome::Halted { status },
+            None => CoreVmShutdownOutcome::Drained,
+        }
+    }
+
+    /// Boots a [`CoreVm`] from `config`, runs `body(&mut vm)`, and guarantees
+    /// bounded graceful teardown on both `Ok` and early `?` `Err` returns,
+    /// surfacing `(R, CoreVmShutdownOutcome)`.
+    pub fn run<F, R>(config: CoreVmConfig, body: F) -> (R, CoreVmShutdownOutcome)
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        let mut vm = Self::with_config(config);
+        let out = body(&mut vm);
+        let shutdown = vm.stop();
+        (out, shutdown)
+    }
+
+    /// Verifies that every `(module, function, arity)` import declaration is exported
+    /// by a loaded module, an autoloadable `.beam` module on [`CodePath`], or a linked BIF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBeamExportVerificationError`] listing all missing modules, missing
+    /// exports, and arity mismatches.
+    pub fn verify_beam_module_exports<'a>(
+        &mut self,
+        declarations: impl IntoIterator<Item = (&'a str, &'a str, u32)>,
+    ) -> Result<(), CoreBeamExportVerificationError> {
+        let mut mismatches = Vec::new();
+        for (module, function, arity) in declarations {
+            if dreamvm_bif_erlang::is_canonical_bif(module, function, arity)
+                || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
+                    .into_iter()
+                    .any(|r| {
+                        r.is_public
+                            && r.module == module
+                            && r.function == function
+                            && r.arity == arity
+                    })
+            {
+                continue;
+            }
+
+            let mod_atom = self.atoms.intern(module);
+            if self.code_server().active_id_of(mod_atom).is_none()
+                && let Some(bytes) = self.code_server().fetch_autoload_bytes(mod_atom, module)
+            {
+                let _ = self.load_bytes(&bytes, &format!("{module}.beam"));
+            }
+
+            let cs = self.code_server();
+            let fun_atom = self.atoms.intern(function);
+            if let Ok(arity_u8) = u8::try_from(arity)
+                && cs.resolve_export(mod_atom, fun_atom, arity_u8).is_some()
+            {
+                continue;
+            }
+
+            let mut available_arities: Vec<u32> = Vec::new();
+            for reg in dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {
+                if reg.is_public && reg.module == module && reg.function == function {
+                    available_arities.push(reg.arity);
+                }
+            }
+            let mut module_exists = dreamvm_core_code::inventory::iter::<
+                dreamvm_core_bif::CoreBifRegistration,
+            >
+            .into_iter()
+            .any(|r| r.is_public && r.module == module);
+
+            if let Some(code_mod) = cs.get_active(mod_atom) {
+                module_exists = true;
+                for exp in &code_mod.exports_table {
+                    if exp.fun_atom == fun_atom {
+                        available_arities.push(exp.arity);
+                    }
+                }
+            }
+            available_arities.sort_unstable();
+            available_arities.dedup();
+
+            if !available_arities.is_empty() {
+                mismatches.push(CoreBeamExportMismatch::ArityMismatch {
+                    module: module.to_owned(),
+                    function: function.to_owned(),
+                    expected_arity: arity,
+                    available_arities,
+                });
+            } else if module_exists {
+                mismatches.push(CoreBeamExportMismatch::MissingExport {
+                    module: module.to_owned(),
+                    function: function.to_owned(),
+                    arity,
+                });
+            } else {
+                mismatches.push(CoreBeamExportMismatch::MissingModule {
+                    module: module.to_owned(),
+                    function: function.to_owned(),
+                    arity,
+                });
+            }
+        }
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(CoreBeamExportVerificationError { mismatches })
+        }
     }
 
     /// Preloads DREAM's embedded boot/kernel support `.beam` modules (`dreamvm_user_io`,
