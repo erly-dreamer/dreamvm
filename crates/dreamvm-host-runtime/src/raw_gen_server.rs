@@ -402,7 +402,7 @@ impl<S: Send + 'static> CallReply<S> {
             registration,
             arguments,
             resume: Box::new(move |state, reply, ctx| {
-                resume(state, reply.and_then(|r| decode_import_reply(&r)), ctx)
+                resume(state, reply.and_then(decode_import_reply), ctx)
             }),
         })
     }
@@ -459,7 +459,7 @@ impl<S: Send + 'static> Action<S> {
             registration,
             arguments,
             resume: Box::new(move |state, reply, ctx| {
-                resume(state, reply.and_then(|r| decode_import_reply(&r)), ctx)
+                resume(state, reply.and_then(decode_import_reply), ctx)
             }),
         })
     }

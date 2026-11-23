@@ -24,10 +24,11 @@ pub(crate) use homes::lookup_atom_existing;
 #[cfg(feature = "beam")]
 pub use homes::{AttachedVm, CoreSimVm};
 pub use homes::{
-    CoreAsyncCtx, CoreBootError, CoreBoundaryOutcome, CoreCallFuture, CoreDest, CoreFiberCoroutine,
-    CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec,
-    CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome, CoreSpawnError,
-    CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached, encode_to_detached,
+    CoreAsyncCtx, CoreBirthMonitorReceipt, CoreBootError, CoreBoundaryOutcome, CoreCallFuture,
+    CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle,
+    CoreProcessSpec, CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome,
+    CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached,
+    encode_to_detached,
 };
 pub(crate) use homes::{CoreNodeInner, RemoteDest, ReplyRoute, SendRoute};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};

@@ -350,6 +350,7 @@ impl RegisteredStart {
                     Placement {
                         name: Some(self.name),
                         link: Some(self.caller),
+                        initial_monitor: None,
                         native_type: Some(self.type_atom),
                         parentage: Some(self.parentage),
                     },

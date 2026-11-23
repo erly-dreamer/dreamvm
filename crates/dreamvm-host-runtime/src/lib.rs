@@ -80,8 +80,9 @@ pub use dreamvm_nif::{
 };
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 pub use sdk::{
-    AsyncCtx, AtomInternError, AtomLimit, AutoShutdown, BeamEnvironment, BeamEnvironmentError,
-    BoundedEvalError, CallCons, CallError, Child, ChildType, DEFAULT_STACK_BYTES, Delivery, Dest,
+    AsyncCall, AsyncCallStep, AsyncCtx, AsyncHandleCall, AtomInternError, AtomLimit, AutoShutdown,
+    BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallCons,
+    CallError, Child, ChildType, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery, Dest,
     DispatchTypedCalls, DownObject, EntryBudget, EvalError, Fiber, FiberApplyError, FiberCallError,
     FiberExit, FiberSendError, HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit,
     IntoStopReason, IntrospectionError, LimitError, MemoryStats, Modules, MultiCallOutcome,
@@ -89,10 +90,10 @@ pub use sdk::{
     PidScopeError, ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit, ProcessMonitor,
     ProcessScopeError, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout,
     ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError,
-    ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, ShutdownError,
-    ShutdownOutcome, SignalStream, SignalTrap, SpawnError, SpecError, SupervisorChild,
-    SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-    SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx, TrapSignalError,
-    TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, Vm,
-    VmConfig, WaitError, atom, classify_delivery_slab, home,
+    SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart,
+    Shutdown, ShutdownError, ShutdownOutcome, SignalStream, SignalTrap, SpawnError, SpecError,
+    SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+    SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
+    TrapSignalError, TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate,
+    TypedImport, Vm, VmConfig, WaitError, atom, classify_delivery_slab, home,
 };

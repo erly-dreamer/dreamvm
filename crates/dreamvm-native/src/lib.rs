@@ -728,20 +728,22 @@ pub mod process {
     pub use crate::register_service;
     pub use dreamvm_fiber::FiberDest;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AtomInternError, AutoShutdown, BoundedEvalError, CallCons, CallError,
-        CallbackCtx, CallbackError, CallbackResult, CallbackScope, Child, ChildType, CompileError,
-        CompileStage, CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode,
-        DEFAULT_STACK_BYTES, DispatchTypedCalls, EntryBudget, EvalError, Fiber, FiberApplyError,
+        AsyncCall, AsyncCallStep, AsyncCtx, AsyncHandleCall, AtomInternError, AutoShutdown,
+        BirthMonitorReceipt, BoundedEvalError, CallCons, CallError, CallbackCtx, CallbackError,
+        CallbackResult, CallbackScope, Child, ChildType, CompileError, CompileStage, CoreDest,
+        CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, DEFAULT_STACK_BYTES,
+        DeferredCallReply, DispatchTypedCalls, EntryBudget, EvalError, Fiber, FiberApplyError,
         FiberCallError, FiberExit, FiberSendError, Fun, FunArgs, FunControl, HandleCall,
         HibernateAfter, IntoCallbackReturn, IntoNodeDest, IntoServiceInit, IntoStopReason, Modules,
         MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError, PidScopeError,
         ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor, ProcessScopeError,
         ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError, RegisteredNameOwner,
-        ResolveError, RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec,
-        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
-        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx, TryRecvError,
-        TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, WaitError, calls,
+        ResolveError, RestartType, SendError, SerializedServiceContext, ServiceContext,
+        ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError,
+        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
+        TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport,
+        WaitError, async_calls, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
     pub use dreamvm_nif::mfa;
@@ -798,10 +800,10 @@ pub mod process {
         //! Prefer the typed [`Node`](super::Node) API unless a runtime integration
         //! needs this layer.
         pub use dreamvm_host_runtime::{
-            CoreAsyncCtx, CoreBoundaryOutcome, CoreCallFuture, CoreCallReply, CoreCastAction,
-            CoreDeferredReply, CoreProcessHandle, CoreProcessSpec, CoreRecvTimeoutError,
-            CoreRegisterError, CoreScopeError, CoreServiceCtx, CoreServiceInitCtx, CoreSpawnError,
-            CoreThreadCtx, CoreTypedService, GenCallFrom,
+            CoreAsyncCtx, CoreBirthMonitorReceipt, CoreBoundaryOutcome, CoreCallFuture,
+            CoreCallReply, CoreCastAction, CoreDeferredReply, CoreProcessHandle, CoreProcessSpec,
+            CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreServiceCtx,
+            CoreServiceInitCtx, CoreSpawnError, CoreThreadCtx, CoreTypedService, GenCallFrom,
         };
     }
 }
@@ -1022,9 +1024,9 @@ pub mod prelude {
     pub use crate::introspection::{DynInspect, Inspect};
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
-        Atom, CallbackCtx, CallbackError, CallbackResult, FiberExit, Fun, FunControl, HandleCall,
-        NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec, ServiceContext,
-        ServiceInitContext, ServiceSpec, TypedAction, TypedCallReply, TypedGenServer, atom, calls,
-        mfa,
+        AsyncCall, AsyncHandleCall, Atom, BirthMonitorReceipt, CallbackCtx, CallbackError,
+        CallbackResult, FiberExit, Fun, FunControl, HandleCall, NoMessage, Node, NodeName, Pid,
+        ProcessHandle, ProcessSpec, SerializedServiceContext, ServiceContext, ServiceInitContext,
+        ServiceSpec, TypedAction, TypedCallReply, TypedGenServer, async_calls, atom, calls, mfa,
     };
 }

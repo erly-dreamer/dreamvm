@@ -350,6 +350,10 @@ impl std::fmt::Debug for CoreProcessHandle {
 }
 
 impl CoreProcessHandle {
+    pub(crate) const fn new_raw(raw_pid: RawWord, node: CoreNode) -> Self {
+        Self { raw_pid, node }
+    }
+
     /// Returns the immediate `RawWord` PID.
     #[inline(always)]
     #[must_use]
@@ -1684,6 +1688,70 @@ impl CoreAsyncCtx {
 
     pub(crate) const fn node_inner(&self) -> &Arc<CoreNodeInner> {
         &self.inner
+    }
+
+    pub(crate) fn send_reply_raw(
+        &self,
+        tag_ref_id: Option<u64>,
+        client_raw: RawWord,
+        det: DetachedTerm,
+    ) {
+        if let Some(ref_id) = tag_ref_id
+            && (ref_id & dreamvm_core_actor::ALIAS_REF_FLAG) != 0
+        {
+            self.handle.alias_send(ref_id, det);
+        } else if client_raw.as_pid().is_some() {
+            self.handle
+                .send(dreamvm_core_actor::SentTo::Process(client_raw), det);
+        }
+    }
+
+    pub(crate) async fn raise_exit_detached(&self, reason: DetachedTerm) -> RawWord {
+        if let Some(atom_id) = reason.as_atom()
+            && atom_id == dreamvm_core_word::ATOM_NORMAL
+        {
+            return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
+        }
+        let _ = self
+            .handle
+            .apply_beam("__dreamvm_host", "raise_exit", vec![reason])
+            .await;
+        RawWord::atom(dreamvm_core_word::ATOM_NORMAL)
+    }
+
+    pub(crate) fn build_serialized_service_future_home<F, Fut>(
+        inner: Arc<CoreNodeInner>,
+        raw_pid: RawWord,
+        dir: Arc<PidSlotDirectory>,
+        origin_slot: u16,
+        owner: CoreResourceOwner,
+        owner_down: crate::sdk::SharedOwnerDownGuard,
+        factory: F,
+    ) -> Box<AsyncFutureHome>
+    where
+        F: FnOnce(CoreAsyncCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = RawWord> + Send + 'static,
+    {
+        let home = AsyncFutureHome::new(raw_pid, dir, move |handle| {
+            let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+            let poll_owner = owner.clone();
+            let tokio = inner.tokio.clone();
+            let ctx = CoreAsyncCtx {
+                handle,
+                inner,
+                owner,
+            };
+            EnterTokio {
+                handle: tokio,
+                origin_slot,
+                owner: Some(poll_owner),
+                future: Box::pin(async move {
+                    let _keep = owner_down;
+                    factory(ctx).await
+                }),
+            }
+        });
+        Box::new(home)
     }
 
     pub(crate) fn build_callback_future_home<F, Fut>(
@@ -4318,11 +4386,371 @@ impl CoreNode {
             },
         )
     }
+}
 
+pub(crate) struct BirthMonitorSharedState {
+    outcome: Mutex<Option<OwnedTerm>>,
+    cvar: std::sync::Condvar,
+    notify: tokio::sync::Notify,
+}
+
+pub(crate) struct BirthMonitorWatcher {
+    obs_pid: RawWord,
+    mon_ref: u64,
+    state: Arc<BirthMonitorSharedState>,
+    inner: Arc<CoreNodeInner>,
+}
+
+impl BirthMonitorWatcher {
+    pub(crate) fn abort_before_spawn(self) {
+        let _ = self.inner.dir.send_signal(
+            self.obs_pid,
+            dreamvm_core_actor::SignalEnvelope::Message {
+                from: self.obs_pid,
+                payload: DetachedTerm::immediate(RawWord::atom(dreamvm_core_word::ATOM_OK)),
+            },
+        );
+    }
+
+    pub(crate) fn into_receipt(self, child_raw_pid: RawWord) -> CoreBirthMonitorReceipt {
+        let words = [self.mon_ref as u32, (self.mon_ref >> 32) as u32, 0];
+        let reference = erly_symbols::Ref::new(
+            self.inner.node_atom.clone(),
+            self.inner.creation(),
+            &words,
+        )
+        .expect("a three-word local reference is valid");
+        let child_pid = self.inner.raw_to_erly_pid(child_raw_pid);
+        CoreBirthMonitorReceipt {
+            child_raw_pid,
+            child_pid,
+            obs_pid: self.obs_pid,
+            mon_ref: self.mon_ref,
+            reference,
+            state: self.state,
+            inner: self.inner,
+        }
+    }
+}
+
+/// Atomic birth-monitor receipt registered in `PendingSpawn::initial_monitor`
+/// **before** the spawned child's first turn can execute.
+///
+/// Even if the child exits on its very first microsecond turn before the spawn
+/// call returns to the caller, [`Self::wait`] and [`Self::wait_blocking`] observe
+/// the exact `'DOWN'` exit reason (`0` `noproc` race). Dropping this receipt
+/// demonitors cleanly without sending an exit signal to the child.
+pub struct CoreBirthMonitorReceipt {
+    child_raw_pid: RawWord,
+    child_pid: ErlPid,
+    obs_pid: RawWord,
+    mon_ref: u64,
+    reference: erly_symbols::Ref,
+    state: Arc<BirthMonitorSharedState>,
+    inner: Arc<CoreNodeInner>,
+}
+
+impl std::fmt::Debug for CoreBirthMonitorReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreBirthMonitorReceipt")
+            .field("pid", &self.child_pid)
+            .field("monitor_ref", &self.reference)
+            .finish()
+    }
+}
+
+impl Drop for CoreBirthMonitorReceipt {
+    fn drop(&mut self) {
+        let resolved = self
+            .state
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !resolved {
+            let _ = self.inner.dir.send_signal(
+                self.child_raw_pid,
+                dreamvm_core_actor::SignalEnvelope::Demonitor {
+                    observer: self.obs_pid,
+                    monitor_ref: self.mon_ref,
+                },
+            );
+            let _ = self.inner.dir.send_signal(
+                self.obs_pid,
+                dreamvm_core_actor::SignalEnvelope::Message {
+                    from: self.obs_pid,
+                    payload: DetachedTerm::immediate(RawWord::atom(dreamvm_core_word::ATOM_OK)),
+                },
+            );
+        }
+    }
+}
+
+impl CoreBirthMonitorReceipt {
+    /// Canonical [`Pid`](erly_symbols::Pid) of the monitored child process.
+    #[inline]
+    #[must_use]
+    pub const fn pid(&self) -> &ErlPid {
+        &self.child_pid
+    }
+
+    /// Immediate `RawWord` PID of the monitored child process.
+    #[inline]
+    #[must_use]
+    pub const fn raw_pid(&self) -> RawWord {
+        self.child_raw_pid
+    }
+
+    /// Monitor [`Ref`](erly_symbols::Ref) registered at birth.
+    #[inline]
+    #[must_use]
+    pub const fn monitor_ref(&self) -> &erly_symbols::Ref {
+        &self.reference
+    }
+
+    /// Awaits the child's `'DOWN'` exit reason asynchronously without blocking OS threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WaitError::VmStopped`] if the VM stops before the `'DOWN'` arrives.
+    pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
+        loop {
+            let notified = self.state.notify.notified();
+            if let Some(reason) = self
+                .state
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                return Ok(reason);
+            }
+            if self.inner.stopped.load(Ordering::Acquire) {
+                return Err(WaitError::VmStopped);
+            }
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if self.inner.stopped.load(Ordering::Acquire) {
+                        return Err(WaitError::VmStopped);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Awaits the child's `'DOWN'` exit reason up to `timeout`.
+    ///
+    /// If the deadline elapses while the child is still running, returns
+    /// [`WaitError::Timeout`] and leaves the monitor active (and the child running).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WaitError::Timeout`] on deadline expiry or [`WaitError::VmStopped`] on shutdown.
+    pub async fn wait_timeout(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
+        if let Some(reason) = self
+            .state
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(reason);
+        }
+        match tokio::time::timeout(timeout, self.wait()).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(reason) = self
+                    .state
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
+                    Ok(reason)
+                } else {
+                    Err(WaitError::Timeout)
+                }
+            }
+        }
+    }
+
+    /// Blocking twin of [`Self::wait`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WaitError::VmStopped`] if the VM stops before the `'DOWN'` arrives.
+    pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
+        self.wait_blocking_inner(None)
+    }
+
+    /// Blocking twin of [`Self::wait_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WaitError::Timeout`] on deadline expiry or [`WaitError::VmStopped`] on shutdown.
+    pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
+        self.wait_blocking_inner(Some(timeout))
+    }
+
+    fn wait_blocking_inner(&self, timeout: Option<Duration>) -> Result<OwnedTerm, WaitError> {
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        let mut guard = self
+            .state
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(reason) = guard.clone() {
+                return Ok(reason);
+            }
+            if self.inner.stopped.load(Ordering::Acquire) {
+                return Err(WaitError::VmStopped);
+            }
+            let slice = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(WaitError::Timeout);
+                    }
+                    (dl - now).min(Duration::from_millis(25))
+                }
+                None => Duration::from_millis(25),
+            };
+            let (next_guard, _) = self
+                .state
+                .cvar
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
+    }
+}
+
+impl CoreNode {
+    pub(crate) fn prepare_birth_monitor(
+        &self,
+    ) -> Result<(dreamvm_core_actor::MonitorEntry, BirthMonitorWatcher), CoreSpawnError> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(CoreSpawnError::VmStopped);
+        }
+        let dir = &self.inner.dir;
+        let (obs_sched, obs_pid, obs_slot) = dir
+            .try_reserve_pid_round_robin()
+            .ok_or(CoreSpawnError::ProcessLimitReached)?;
+        let mon_ref = alloc_kernel_ref_id();
+        let state = Arc::new(BirthMonitorSharedState {
+            outcome: Mutex::new(None),
+            cvar: std::sync::Condvar::new(),
+            notify: tokio::sync::Notify::new(),
+        });
+        let state_bg = Arc::clone(&state);
+        let inner_bg = Arc::clone(&self.inner);
+        let cohort = self.inner.atoms.intern("birth_monitor");
+        let (origin_slot, account) = self.inner.lease_native_account(obs_pid, cohort);
+        if let Some(slot) = dir.slot_for_pid(obs_pid) {
+            slot.set_initial_call(
+                self.inner.atoms.intern("dreamvm_native"),
+                self.inner.atoms.intern("birth_monitor"),
+                1,
+            );
+        }
+        let home = AsyncFutureHome::new(obs_pid, Arc::clone(dir), move |handle| {
+            let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+            let cpid = CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
+            let drop_guard = OwnerDownOnDrop {
+                owners: Arc::clone(&inner_bg.owners),
+                pid: cpid,
+                _account: account,
+            };
+            let tokio = inner_bg.tokio.clone();
+            EnterTokio {
+                handle: tokio,
+                origin_slot,
+                owner: None,
+                future: Box::pin(async move {
+                    let _keep = drop_guard;
+                    let mut heap = RegionOwner::with_capacity(32, 32);
+                    loop {
+                        let msg_det = handle.recv().await;
+                        if msg_det.as_atom() == Some(dreamvm_core_word::ATOM_OK) {
+                            return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
+                        }
+                        if let Some(SyncCallMatch::Down(reason)) =
+                            match_sync_call_msg(&mut heap, &msg_det, u64::MAX, mon_ref)
+                        {
+                            let owned = inner_bg.owned_term(&reason);
+                            *state_bg
+                                .outcome
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owned);
+                            state_bg.cvar.notify_all();
+                            state_bg.notify.notify_waiters();
+                            return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
+                        }
+                    }
+                }),
+            }
+        });
+        dir.shards[obs_sched as usize].enqueue_spawn(PendingSpawn {
+            pid: obs_pid,
+            slot_idx: obs_slot,
+            target: SpawnTarget::RustFuture(Box::new(home)),
+            initial_link: None,
+            initial_remote_link: None,
+            initial_monitor: None,
+            young_cap: 64,
+            old_cap: 64,
+            mem_opts: SpawnMemOpts::default(),
+            group_leader: None,
+            dictionary: Vec::new(),
+            trace: Vec::new(),
+            seq_token: None,
+        });
+        Ok((
+            dreamvm_core_actor::MonitorEntry::pid(mon_ref, obs_pid),
+            BirthMonitorWatcher {
+                obs_pid,
+                mon_ref,
+                state,
+                inner: Arc::clone(&self.inner),
+            },
+        ))
+    }
+}
+
+impl CoreNode {
     /// Spawns any [`CoreProcessSpec`] (`async_fn`, `thread`, or `fiber`) on this VM.
     pub fn spawn_process(
         &self,
         spec: CoreProcessSpec,
+    ) -> Result<CoreProcessHandle, CoreSpawnError> {
+        self.spawn_process_with_monitor(spec, None)
+    }
+
+    /// Spawns any [`CoreProcessSpec`] with an atomic [`CoreBirthMonitorReceipt`] installed
+    /// before the child's first turn can execute (`0` `noproc` race on sub-microsecond exits).
+    pub fn spawn_process_monitored(
+        &self,
+        spec: CoreProcessSpec,
+    ) -> Result<(CoreProcessHandle, CoreBirthMonitorReceipt), CoreSpawnError> {
+        let (entry, watcher) = self.prepare_birth_monitor()?;
+        match self.spawn_process_with_monitor(spec, Some(entry)) {
+            Ok(handle) => {
+                let raw_pid = handle.raw_pid();
+                Ok((handle, watcher.into_receipt(raw_pid)))
+            }
+            Err(err) => {
+                watcher.abort_before_spawn();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn spawn_process_with_monitor(
+        &self,
+        spec: CoreProcessSpec,
+        initial_monitor: Option<dreamvm_core_actor::MonitorEntry>,
     ) -> Result<CoreProcessHandle, CoreSpawnError> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(CoreSpawnError::VmStopped);
@@ -4471,7 +4899,7 @@ impl CoreNode {
             target,
             initial_link,
             initial_remote_link: None,
-            initial_monitor: None,
+            initial_monitor,
             young_cap,
             old_cap,
             mem_opts: SpawnMemOpts {
