@@ -2153,11 +2153,28 @@ impl CoreDreamNode {
         if *peer == self.shared.local_name() || self.is_connected(peer) {
             return Ok(true);
         }
-        if !self.awaits_dynamic_name() && self.shared.nodes.local().is_none() {
-            self.shared.nodes.set_local(
-                self.shared.local_name().as_str(),
-                self.shared.local_creation(),
-            );
+        if !self.awaits_dynamic_name()
+            && self
+                .listener
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
+            let local_name = self.shared.local_name();
+            let local_creation = self.shared.local_creation();
+            let needs_sync = match self.shared.nodes.local() {
+                None => true,
+                Some((name, creation)) => {
+                    name == "nonode@nohost"
+                        || name != local_name.as_str()
+                        || creation != local_creation
+                }
+            };
+            if needs_sync {
+                self.shared
+                    .nodes
+                    .set_local(local_name.as_str(), local_creation);
+            }
         }
         let attempt = Arc::clone(
             self.shared
@@ -5779,5 +5796,76 @@ mod tests {
 
         rt_b.finish_shutdown().await;
         rt_a.finish_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn outbound_only_connect_node_replaces_preseeded_nonode_local_identity() {
+        let epmd = EpmdLease::start(
+            crate::EpmdStrategy::Embedded,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .expect("start embedded epmd");
+        let name_a = NodeName::parse("outbound_only_a@127.0.0.1").unwrap();
+        let name_b = NodeName::parse("listener_b@127.0.0.1").unwrap();
+
+        let atoms_a = Arc::new(AtomTable::with_bootstrap());
+        let nodes_a = Arc::new(NodeIdentityTable::new());
+        // Simulate `CodeServer::with_node_table` pre-seeding `("nonode@nohost", 0)`.
+        nodes_a.set_local("nonode@nohost", 0);
+        let dir_a = PidSlotDirectory::new(
+            1,
+            atoms_a.intern("kill"),
+            atoms_a.intern("killed"),
+            atoms_a.intern("noproc"),
+        );
+
+        let atoms_b = Arc::new(AtomTable::with_bootstrap());
+        let nodes_b = Arc::new(NodeIdentityTable::new());
+        let dir_b = PidSlotDirectory::new(
+            1,
+            atoms_b.intern("kill"),
+            atoms_b.intern("killed"),
+            atoms_b.intern("noproc"),
+        );
+
+        let node_a = CoreDreamNode::start(
+            name_a.clone(),
+            "preseed_secret",
+            Arc::clone(&atoms_a),
+            Arc::clone(&nodes_a),
+            Arc::clone(&dir_a),
+        )
+        .unwrap()
+        .with_epmd(epmd.address());
+
+        let node_b = CoreDreamNode::start(
+            name_b.clone(),
+            "preseed_secret",
+            Arc::clone(&atoms_b),
+            Arc::clone(&nodes_b),
+            Arc::clone(&dir_b),
+        )
+        .unwrap()
+        .with_epmd(epmd.address());
+
+        let rt_b = CoreDistributionRuntime::start_with_epmd(
+            node_b,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Some(epmd),
+        )
+        .await
+        .unwrap();
+
+        // Outbound-only `node_a` never called `listen` or `adopt_listener`.
+        assert!(node_a.connect_node(&name_b).await.unwrap());
+        assert_ne!(node_a.creation(), 0);
+        assert_eq!(
+            nodes_a.local(),
+            Some(("outbound_only_a@127.0.0.1".to_owned(), node_a.creation()))
+        );
+
+        let _ = node_a.disconnect_node(&name_b).await;
+        rt_b.finish_shutdown().await;
     }
 }
