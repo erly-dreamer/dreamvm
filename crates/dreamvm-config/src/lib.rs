@@ -114,18 +114,18 @@ pub use vm_config::{
 };
 
 /// Full OTP release targeted by DREAM's `mise.toml`-pinned compatibility surface.
-pub const PINNED_OTP_VERSION: &str = "29.0.5";
+pub const PINNED_OTP_VERSION: &str = "29.1.2";
 
-/// ERTS release shipped by the `mise.toml`-pinned OTP (`OTP 29.0.5` -> `erts-17.0.5`).
-pub const PINNED_ERTS_VERSION: &str = "17.0.5";
+/// ERTS release shipped by the `mise.toml`-pinned OTP (`OTP 29.1.2` -> `erts-17.1.1`).
+pub const PINNED_ERTS_VERSION: &str = "17.1.1";
 
-/// Return the full `mise.toml`-pinned OTP release string (`"29.0.5"`).
+/// Return the full `mise.toml`-pinned OTP release string (`"29.1.2"`).
 #[must_use]
 pub const fn pinned_otp_version() -> &'static str {
     PINNED_OTP_VERSION
 }
 
-/// Return the ERTS version string reported by `erlang:system_info(version)` (`"17.0.5"`).
+/// Return the ERTS version string reported by `erlang:system_info(version)` (`"17.1.1"`).
 #[must_use]
 pub const fn pinned_erts_version() -> &'static str {
     PINNED_ERTS_VERSION

@@ -65,7 +65,7 @@ fn load(file: &str) -> OracleFile {
     let path = format!("{ORACLES}/{file}");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let oracle: OracleFile = toml::from_str(&text).unwrap_or_else(|e| panic!("parse {path}: {e}"));
-    assert_eq!(oracle.provenance.otp_version, "29.0.5", "{file} provenance");
+    assert_eq!(oracle.provenance.otp_version, "29.1.2", "{file} provenance");
     oracle
 }
 

@@ -1,7 +1,7 @@
 # OTP version bump procedure
 
 DREAM pins its BEAM reference toolchain in `mise.toml` (currently
-OTP 29.0.5 / Elixir 1.20.3-otp-29 / Gleam 1.18.1).  "Bumping
+OTP 29.1.2 / Elixir 1.20.5-otp-29 / Gleam 1.19.2).  "Bumping
 OTP" means moving that pin to a new release and regenerating every
 artefact that was produced against the old version.  This document
 describes the full procedure, the risk surface, and how to revert

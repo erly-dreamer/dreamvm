@@ -6,7 +6,7 @@ LiveView, distributed clusters, and Rust-driven BEAM applications, see
 [What works end-to-end](what-works.md).
 
 Compatibility statements below use the OTP version pinned in `mise.toml`
-(currently OTP 29.0.5). APIs and packaging may change before the stability
+(currently OTP 29.1.2). APIs and packaging may change before the stability
 gate; see [versioning and stability](../decisions/0007-versioning-and-stability.md).
 
 ## The five most likely to affect you

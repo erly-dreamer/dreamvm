@@ -249,7 +249,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         "the omitted rebar3 tool should be pinned in the persistent cache"
     );
     assert!(
-        tool_cache.join("tools/gleam/1.16.0").is_dir(),
+        tool_cache.join("tools/gleam/1.19.2").is_dir(),
         "the omitted Gleam tool should be pinned in the persistent cache"
     );
 

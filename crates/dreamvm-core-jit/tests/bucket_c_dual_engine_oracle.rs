@@ -33,7 +33,7 @@ fn all_8_bucket_c_beam_fixtures_match_otp29_across_interp_and_cranelift_jit() {
     let manifest: BucketCManifest =
         serde_json::from_str(&manifest_text).expect("parse otp29_oracle_manifest.json");
     assert_eq!(manifest.otp_release, "29");
-    assert_eq!(manifest.erts_version, "17.0.5");
+    assert_eq!(manifest.erts_version, "17.1.1");
     assert_eq!(manifest.modules.len(), 8);
 
     let mut harness = MicroCoreHarness::new();

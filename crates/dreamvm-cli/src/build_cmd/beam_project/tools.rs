@@ -263,34 +263,34 @@ pub(super) fn remote_tool_artifact(
         std::env::consts::OS,
         std::env::consts::ARCH,
     ) {
-        ("gleam", "1.16.0", "linux", "x86_64") => (
+        ("gleam", "1.19.2", "linux", "x86_64") => (
             "x86_64-unknown-linux-musl",
-            "1ca1183719a32c2cfb15a845ff6192bd2cb4eaf4d8913bfad9662349f8d9a7ff",
+            "2ba2afb66ca9f6dcc01a4a6e9169b6942963bad6483bec9571ddc078cfe6f41f",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.16.0", "linux", "aarch64") => (
+        ("gleam", "1.19.2", "linux", "aarch64") => (
             "aarch64-unknown-linux-musl",
-            "e7af3677a04a1b88f19896b7b351f407784c62e97078fe680f90a91a5da162d8",
+            "d1d1a9d53f6b317c0563a4806873c8ccace54291ead023373728af379402d4f1",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.16.0", "macos", "x86_64") => (
+        ("gleam", "1.19.2", "macos", "x86_64") => (
             "x86_64-apple-darwin",
-            "25a76ae6299f8e45c10da6fc7b3592062c3fe9bd45a29078e197a975c590b327",
+            "c578192530507b868c4a6c8cb7ad5d2ab0830890257f41036f17c82853f19d05",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.16.0", "macos", "aarch64") => (
+        ("gleam", "1.19.2", "macos", "aarch64") => (
             "aarch64-apple-darwin",
-            "a1a2bb4611d379ad8d95c6ef5d0ba8e8e8a8ee1ec9e9619f9198898096eb0d41",
+            "fa7c6113e162ab1d979f72e7dde3e907b87e4b30c518af178768e577d180324d",
             RemotePayload::TarGz,
         ),
-        ("gleam", "1.16.0", "windows", "x86_64") => (
+        ("gleam", "1.19.2", "windows", "x86_64") => (
             "x86_64-pc-windows-msvc",
-            "72ea481f45d819536b068e31b601c96747aeaf44add97c9855d5c9bca2367175",
+            "21744a7fb040f64142c1b45b7a0149bf2c46b4aa46b435abd35848f9821ce729",
             RemotePayload::Zip,
         ),
-        ("gleam", "1.16.0", "windows", "aarch64") => (
+        ("gleam", "1.19.2", "windows", "aarch64") => (
             "aarch64-pc-windows-msvc",
-            "249730535ff673a8ff70d96ee4eafe2303f699d305ca3ec84a654b033bb1e74b",
+            "f9bb658ab191bb0f85e21045dcef36c2900ce83be50aef84dcf2a88c88cd5e32",
             RemotePayload::Zip,
         ),
         _ => {

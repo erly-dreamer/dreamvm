@@ -60,7 +60,7 @@ fn interp_oracle_429_entries_dual_engine_interp_and_cranelift_jit_otp29() {
     let toml_text = std::fs::read_to_string(&oracle_path).expect("read interp_oracle.toml");
     let oracle: InterpOracleFile = toml::from_str(&toml_text).expect("parse interp_oracle.toml");
 
-    assert_eq!(oracle.provenance.otp_version, "29.0.5");
+    assert_eq!(oracle.provenance.otp_version, "29.1.2");
     assert_eq!(oracle.entries.len(), 429);
 
     let mut by_fixture: BTreeMap<String, Vec<&InterpOracleEntry>> = BTreeMap::new();

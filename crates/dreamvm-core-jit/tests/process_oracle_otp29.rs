@@ -41,7 +41,7 @@ fn all_8_process_oracle_entries_match_otp29_across_interp_and_cranelift_jit() {
     let oracle_text = std::fs::read_to_string(&oracle_path).expect("read process_oracle.toml");
     let oracle: ProcessOracleFile =
         toml::from_str(&oracle_text).expect("parse process_oracle.toml");
-    assert_eq!(oracle.provenance.otp_version, "29.0.5");
+    assert_eq!(oracle.provenance.otp_version, "29.1.2");
     assert_eq!(oracle.entries.len(), 8);
 
     let scratch_dir =

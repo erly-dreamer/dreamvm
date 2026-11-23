@@ -50,7 +50,7 @@ fn loader_oracle_otp29_matches_all_8_fixtures_including_relocated_space_literal_
             .get("provenance")
             .and_then(|p| p.get("otp_version"))
             .and_then(toml::Value::as_str);
-        assert_eq!(otp_ver, Some("29.0.5"));
+        assert_eq!(otp_ver, Some("29.1.2"));
 
         let fixtures = oracle
             .get("fixtures")

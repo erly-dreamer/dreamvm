@@ -36,7 +36,7 @@ ordinary BEAM.
 
 ## Receive timeout values
 
-DREAM accepts the same `receive ... after T` values as OTP 29.0.5. `T` may be
+DREAM accepts the same `receive ... after T` values as OTP 29.1.2. `T` may be
 `infinity` or an integer from 0 through 4,294,967,295 milliseconds. When no
 message matches, a negative integer, a non-integer, or a larger integer raises
 `error:timeout_value` before the process parks. A matching queued message is

@@ -8,7 +8,7 @@ same process model without needing Erlang at all.
 
 The project is pre-1.0 and currently built from source. The supported reference
 toolchain is pinned in `mise.toml`; BEAM-compatible behavior is tested against
-OTP 29.0.5.
+OTP 29.1.2.
 
 ## Why this matters
 

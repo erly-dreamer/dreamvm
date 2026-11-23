@@ -12,9 +12,9 @@
 
 [canonical]
 # Must match `mise.toml` exactly.
-erlang = "29.0.5"
-elixir = "1.20.3-otp-29"
-gleam = "1.16.0"
+erlang = "29.1.2"
+elixir = "1.20.5-otp-29"
+gleam = "1.19.2"
 
 # Upstream conformance corpora: the projects' own test suites, used as a
 # parity oracle by the corpus test tier.
@@ -40,8 +40,8 @@ tag_rule = "OTP-{erlang}"
 # the rule against `[canonical]` and compares, so a bumped pin with an
 # unrefreshed corpus fails instead of quietly pairing new tools with an old
 # corpus.
-tag = "OTP-29.0.5"
-commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
+tag = "OTP-29.1.2"
+commit = "d199a49a01a2079afb6f2c5c9ae047cd4555e68d"
 paths = [
     "lib/stdlib/test",
     "lib/kernel/test",
@@ -60,8 +60,8 @@ paths = [
 repo = "https://github.com/elixir-lang/elixir"
 # The mise pin carries an `-otp-NN` suffix that upstream tags do not.
 tag_rule = "v{elixir_base}"
-tag = "v1.20.3"
-commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
+tag = "v1.20.5"
+commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 paths = [
     "lib/elixir/test",
     "lib/elixir/scripts",

@@ -1,7 +1,7 @@
 # Intentional implementation-defined differences from OTP
 
 DREAM targets observable semantic parity with the OTP version pinned in
-`mise.toml` (currently OTP 29.0.5) while owning its internal data structures,
+`mise.toml` (currently OTP 29.1.2) while owning its internal data structures,
 word tagging, hashing, heap layout, garbage collection, and scheduling costs in
 safe Rust.
 
@@ -21,7 +21,7 @@ Use this page for two purposes:
 
 ## Quick reference by surface
 
-| Surface | ERTS (OTP 29.0.5) | DREAM | Real-world application impact |
+| Surface | ERTS (OTP 29.1.2) | DREAM | Real-world application impact |
 | --- | --- | --- | --- |
 | Immediate integer width | 60-bit signed (`[-2^59, 2^59 - 1]`) | 61-bit signed (`[-2^60, 2^60 - 1]`) | None for values, bitwise ops, `phash2`, or ETF wire bytes; `flat_size` is `0` and `erts_debug:same/2` is `true` across `[2^59, 2^60 - 1]` |
 | Boot atom table and `+t` cap | ~6,928 pre-generated boot atoms; `+t` rounded to 1,024-entry pages; `erts_exit` abort on cap | Compact VM bootstrap atom set; exact `+t` limit; catchable `error:system_limit` on exhaustion | None for `<` comparison or `phash2`; `system_info(atom_count)` starts smaller and node survives dynamic atom exhaustion |

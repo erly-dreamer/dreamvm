@@ -432,6 +432,27 @@ pub(crate) fn read_oracle_preamble(
     Ok((workspace_root, otp_version, committed))
 }
 
+/// Synchronize the `[provenance]` `otp_version = "..."` stamp in a generated
+/// oracle TOML when writing against a newly pinned OTP release.
+pub(crate) fn sync_provenance_otp_version(content: &str, otp_version: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut replaced = false;
+    for line in content.lines() {
+        if !replaced && line.trim_start().starts_with("otp_version = \"") {
+            replaced = true;
+            if let Some((prefix, _)) = line.split_once("driven under OTP ") {
+                out.push_str(&format!("{prefix}driven under OTP {otp_version}\"\n"));
+            } else {
+                out.push_str(&format!("otp_version = \"{otp_version}\"\n"));
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Write regenerated oracle output to disk and emit the standard progress report.
 pub(crate) fn write_oracle_output(
     subcommand: &str,
@@ -442,7 +463,8 @@ pub(crate) fn write_oracle_output(
 ) -> Result<(), String> {
     let workspace_root = workspace_root()?;
     let oracle_path = workspace_root.join(oracle_rel);
-    std::fs::write(&oracle_path, content)
+    let stamped = sync_provenance_otp_version(content, otp_version);
+    std::fs::write(&oracle_path, stamped)
         .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
     eprintln!(
         "{subcommand}: regenerated {} from OTP {otp_version} ({summary})",

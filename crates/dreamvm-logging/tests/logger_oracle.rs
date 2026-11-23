@@ -69,7 +69,7 @@ fn logger_oracle_passes() {
         toml::from_str(&text).unwrap_or_else(|e| panic!("parse oracle {oracle_path}: {e}"));
 
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.5",
+        oracle.provenance.otp_version, "29.1.2",
         "oracle provenance otp_version mismatch"
     );
 

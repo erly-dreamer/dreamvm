@@ -1,7 +1,7 @@
 # OTP parity gaps and deferrals
 
 This is the authoritative register of every known way DREAM's behaviour differs
-from pinned OTP 29.0.5: what diverges, why, and how each live gap is tracked.
+from pinned OTP 29.1.2: what diverges, why, and how each live gap is tracked.
 The per-module coverage snapshot lives in
 [`beam-compat-matrix.md`](beam-compat-matrix.md).
 
@@ -14,7 +14,7 @@ Completed or rejected findings leave the live register; durable proof belongs in
 the compatibility matrix and the relevant crate's current-capability
 documentation.
 
-OTP pin: **29.0.5**.
+OTP pin: **29.1.2**.
 
 > **Four crash-avoidance deviations**, each where OTP crashes rather than answering.
 > `socket:ioctl(S, sifflags, _, Flags)` with a flag map OTP cannot encode

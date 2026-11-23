@@ -268,7 +268,7 @@ fn omitted_tool_is_pinned_cached_and_reused_without_the_host_install() {
     let host = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let gleam = host.path().join("gleam");
-    write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.16.0'\n");
+    write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.19.2'\n");
     let path = std::env::join_paths([host.path()]).unwrap();
 
     let acquired =
@@ -290,7 +290,7 @@ fn corrupted_cached_tool_fails_with_an_offline_recovery_hint() {
     let host = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let gleam = host.path().join("gleam");
-    write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.16.0'\n");
+    write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.19.2'\n");
     let path = std::env::join_paths([host.path()]).unwrap();
     let acquired =
         resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), Some(&gleam), &path).unwrap();
@@ -316,7 +316,7 @@ fn offline_acquisition_rejects_a_host_tool_that_does_not_match_the_pin() {
     let error = resolve_pinned_tool(&GLEAM_TOOL, cache.path(), Some(&gleam), &path, false)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("pinned version 1.16.0"), "{error}");
+    assert!(error.contains("pinned version 1.19.2"), "{error}");
     assert!(error.contains("gleam 1.15.0"), "{error}");
     assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
 }
@@ -324,7 +324,7 @@ fn offline_acquisition_rejects_a_host_tool_that_does_not_match_the_pin() {
 #[test]
 fn producer_tool_versions_come_from_the_repository_pins() {
     assert_eq!(pinned_tool_version("rebar").as_deref(), Some("3.25.1"));
-    assert_eq!(pinned_tool_version("gleam").as_deref(), Some("1.16.0"));
+    assert_eq!(pinned_tool_version("gleam").as_deref(), Some("1.19.2"));
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn pinned_tool_downloads_name_an_official_checked_asset() {
         assert_eq!(rebar.sha256.len(), 64);
     }
 
-    let gleam = remote_tool_artifact(&GLEAM_TOOL, "1.16.0");
+    let gleam = remote_tool_artifact(&GLEAM_TOOL, "1.19.2");
     if matches!(std::env::consts::ARCH, "x86_64" | "aarch64")
         && matches!(std::env::consts::OS, "linux" | "macos" | "windows")
     {

@@ -62,7 +62,7 @@ impl Drop for ScratchDir {
 }
 
 fn compile_erl_fixture(dir: &Path, mod_name: &str, src: &str) -> Vec<u8> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.0.5");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let erl_path = dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).expect("write .erl");
@@ -79,7 +79,7 @@ fn compile_erl_fixture(dir: &Path, mod_name: &str, src: &str) -> Vec<u8> {
 }
 
 fn eval_on_stock_otp(beam_dir: &Path, mod_name: &str, fun_name: &str) -> Term {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.0.5");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     let erl = otp.executable("erl").expect("erl executable");
     let out_bin = beam_dir.join(format!("{mod_name}_{fun_name}.etf"));
     let expr = format!(
@@ -105,7 +105,7 @@ fn eval_on_stock_otp(beam_dir: &Path, mod_name: &str, fun_name: &str) -> Term {
 }
 
 fn load_otp_app_beam(h: &mut MicroCoreHarness, app: &str, mod_name: &str) {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.0.5");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     let ebin = otp
         .app_ebin(app)
         .unwrap_or_else(|e| panic!("app_ebin({app}): {e}"));

@@ -158,7 +158,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
     let work = support::tempdir("mix-release-bin-script");
     let rel = build_release_with_erts(&work, &otp_root, &elixir_root, false);
     assert!(
-        !rel.root.join("erts-17.0.5").exists(),
+        !rel.root.join("erts-17.1.1").exists(),
         "include_erts:false must leave runtime selection to the target PATH"
     );
 
@@ -260,7 +260,7 @@ fn bundled_erts_release_runs_on_dream_through_the_link_overlay() {
 
     let work = support::tempdir("mix-release-erts-overlay");
     let rel = build_release(&work, &otp_root, &elixir_root);
-    let erts_bin = rel.root.join("erts-17.0.5").join("bin");
+    let erts_bin = rel.root.join("erts-17.1.1").join("bin");
     assert!(
         erts_bin.join("erl").is_file(),
         "the default release shape must bundle ERTS at {}",

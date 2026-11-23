@@ -25,11 +25,11 @@
 [tools]
 # Canonical BEAM reference. DREAM differential tests run against this
 # version. See ADR 0008.
-erlang = "29.0.5"
+erlang = "29.1.2"
 
 # Elixir release compiled for the pinned OTP. The version string's
 # `-otp-NN` suffix must match the major OTP above.
-elixir = "1.20.3-otp-29"
+elixir = "1.20.5-otp-29"
 
 # Erlang project producer. `dreamvm build` imports this exact version into its
 # content-addressed build-tool cache when an omitted rebar3 tool is first used.
@@ -50,7 +50,7 @@ rebar = "3.25.1"
 # metadata, so the `ModuleInterface` reshapes between Gleam releases (1.16.0
 # replaced the Cap'n Proto schema with a bincode/serde encoding outright) do
 # not reach DREAM. That is erly's surface, via `erly-gleam-cache`.
-gleam = "1.16.0"
+gleam = "1.19.2"
 
 # Rust-side task runner. `just gate` (fast pre-commit) and
 # `just preflight` (full local CI sweep) are the canonical entry

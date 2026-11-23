@@ -126,8 +126,8 @@ fn otp_version_discovery_matches_otp() {
     // The full-version fact must be the patch-level version, not an error: this
     // is the row that was RED before the OTP_VERSION file was packed.
     assert!(
-        otp.iter().any(|l| l == "RELVER:otp_version=ok:29.0.5"),
-        "OTP oracle full-version fact unexpected (pinned OTP is 29.0.5):\n{otp:#?}"
+        otp.iter().any(|l| l == "RELVER:otp_version=ok:29.1.2"),
+        "OTP oracle full-version fact unexpected (pinned OTP is 29.1.2):\n{otp:#?}"
     );
 
     assert_eq!(

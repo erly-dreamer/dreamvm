@@ -60,7 +60,7 @@ use std::process::Command;
 
 use super::{
     compile_term_formatter, mise_available, mise_in_workspace, render_expected_values,
-    verify_resolved_otp_version, workspace_root,
+    sync_provenance_otp_version, verify_resolved_otp_version, workspace_root,
 };
 
 // ---------------------------------------------------------------------------
@@ -486,8 +486,10 @@ pub fn gen_jiffy_oracle() -> Result<(), String> {
     };
 
     let workspace_root = workspace_root()?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(JIFFY_ORACLE_REL);
-    std::fs::write(&oracle_path, toml)
+    let stamped = sync_provenance_otp_version(&toml, &otp_version);
+    std::fs::write(&oracle_path, stamped)
         .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;
 
     eprintln!(
