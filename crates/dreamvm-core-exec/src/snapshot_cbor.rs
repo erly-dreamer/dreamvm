@@ -1,0 +1,432 @@
+//! Live VM snapshot builder producing the unified [`dreamvm_logging::CrashDump`] CBOR
+//! model shared across `dreamvm:snapshot/1`, `dreamvm crashdump query`, and `dreamvm mcp`.
+
+use dreamvm_core_actor::{
+    FlightEvent, FlightRing, NativeKind, NativePending, PROC_FLAG_SUSPENDED, PROC_FLAG_WAITING,
+    PidSlotDirectory,
+};
+use dreamvm_core_code::CodeServer;
+use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_logging::crashdump::{
+    CrashDump, FlightEventEntry, FlightRingCoverage, IncidentEntry, MemoryStats, ModuleInfo,
+    NativeActorEntry, NodeInfo, ProcessInfo, SchedulerInfo, SnapshotPreface, SnapshotTier,
+    TruncationMarker, WaitProfileEntry, write_crashdump,
+};
+
+/// Options controlling `dreamvm:snapshot/1` and live crashdump population.
+#[derive(Clone, Debug)]
+pub struct SnapshotOptions {
+    pub slogan: String,
+    pub created: String,
+    pub system_version: String,
+    pub collection_mode: String,
+    pub tier: SnapshotTier,
+    pub sections: Vec<String>,
+    pub max_procs: usize,
+    pub max_flight_events: usize,
+    pub max_bytes: usize,
+    pub now_ns: u64,
+    pub incident_id: Option<u64>,
+}
+
+impl Default for SnapshotOptions {
+    fn default() -> Self {
+        Self {
+            slogan: "live_snapshot".to_string(),
+            created: "0".to_string(),
+            system_version: format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
+            collection_mode: "live_two_pass".to_string(),
+            tier: SnapshotTier::Full,
+            sections: Vec::new(),
+            max_procs: 4_096,
+            max_flight_events: 2_048,
+            max_bytes: 16 * 1024 * 1024,
+            now_ns: 0,
+            incident_id: None,
+        }
+    }
+}
+
+/// Formats a `RawWord` local PID as `<0.slot.gen>` for OTP/CBOR crashdump identity compatibility.
+#[must_use]
+pub fn format_pid_for_dump(pid: RawWord) -> String {
+    if let Some((sched, generation, slot)) = pid.as_pid() {
+        let id = ((u32::from(sched) & 0x3F) << 21) | (slot & 0x1F_FFFF);
+        format!("<0.{id}.{generation}>")
+    } else {
+        format!("0x{:x}", pid.0)
+    }
+}
+
+fn format_flight_event(ev: FlightEvent) -> FlightEventEntry {
+    FlightEventEntry {
+        seq: ev.seq,
+        sched_id: ev.sched_id,
+        kind: ev.kind.as_str().to_string(),
+        deschedule_reason: ev.deschedule_reason().as_str().to_string(),
+        actor_pid: format_pid_for_dump(ev.actor_pid),
+        peer_or_aux: ev.peer_or_aux,
+        reductions: ev.reductions,
+        home_tag: ev.home_tag_raw(),
+    }
+}
+
+fn unpack_cur_mfa_string(packed: u64, atoms: &AtomTable) -> Option<String> {
+    if packed == 0 {
+        return None;
+    }
+    let is_neg_one = (packed & (1u64 << 62)) != 0;
+    let m = ((packed >> 24) & 0xFF_FFFF) as u32;
+    let f = (packed & 0xFF_FFFF) as u32;
+    let m_str = atoms.resolve(m)?;
+    let f_str = atoms.resolve(f)?;
+    if is_neg_one {
+        // OTP text parser requires non-negative u8 arity in `M:F/A`; represent native `-1`
+        // as `/0` in the OTP-compatible `ProcessInfo` string while `native_actors` carries full detail.
+        Some(format!("{m_str}:{f_str}/0"))
+    } else {
+        let arity = ((packed >> 48) & 0xFF) as u8;
+        Some(format!("{m_str}:{f_str}/{arity}"))
+    }
+}
+
+/// Captures a coherent live [`CrashDump`] from the runtime directory, code server, and atom table.
+#[must_use]
+pub fn capture_live_crashdump(
+    dir: &PidSlotDirectory,
+    code_server: Option<&CodeServer>,
+    atoms: &AtomTable,
+    opts: &SnapshotOptions,
+) -> CrashDump {
+    let mut dump = CrashDump::new(&opts.slogan, &opts.created, &opts.system_version);
+    let wants = |sec: &str| -> bool {
+        opts.sections.is_empty() || opts.sections.iter().any(|s| s == sec || s == "all")
+    };
+
+    let mut truncations: Vec<TruncationMarker> = Vec::new();
+
+    // Atom count & table (omitted in Summary tier to stay compact).
+    let atom_names: Vec<String> = atoms.with_read_slice(|slice| {
+        slice
+            .iter()
+            .skip(1)
+            .map(std::string::ToString::to_string)
+            .collect()
+    });
+    dump.atom_count = Some(atom_names.len() as u64);
+    if opts.tier == SnapshotTier::Full && wants("atoms") {
+        dump.atoms = atom_names;
+    }
+
+    // Node identity.
+    let local_node_atom = dir.local_node_atom();
+    if local_node_atom != 0
+        && let Some(node_name) = atoms.resolve(local_node_atom)
+        && node_name != "nonode@nohost"
+    {
+        dump.node = Some(NodeInfo {
+            name: node_name,
+            creation: None,
+            peers: Vec::new(),
+        });
+    }
+
+    // Schedulers.
+    if wants("schedulers") {
+        let online = dir.online_schedulers();
+        for (idx, shard) in dir.shards.iter().take(online).enumerate() {
+            dump.schedulers.push(SchedulerInfo {
+                id: (idx + 1) as u32,
+                current_process: None,
+                run_queue_len: Some(shard.stats.run_queue_length()),
+            });
+        }
+    }
+
+    // Processes + Wait Profiles + Memory sum.
+    let all_pids = dir.all_live_pids();
+    let total_live = all_pids.len();
+    let proc_cap = match opts.tier {
+        SnapshotTier::Summary => opts.max_procs.min(64),
+        SnapshotTier::Section | SnapshotTier::Full => opts.max_procs,
+    };
+    let mut total_proc_bytes: u64 = 0;
+
+    if wants("processes") || wants("wait_profiles") || wants("memory") {
+        for (idx, pid) in all_pids.iter().copied().enumerate() {
+            let Some(slot) = dir.slot_for_pid(pid) else {
+                continue;
+            };
+            let heap_words = slot
+                .total_heap_words
+                .load(std::sync::atomic::Ordering::Acquire);
+            let rust_bytes = slot.native_rust_heap_bytes() as u64;
+            total_proc_bytes = total_proc_bytes
+                .saturating_add(heap_words.saturating_mul(8))
+                .saturating_add(rust_bytes);
+
+            if idx >= proc_cap {
+                continue;
+            }
+
+            let pid_str = format_pid_for_dump(pid);
+            if wants("processes") {
+                let reg_name = dir
+                    .registered_name_of(pid)
+                    .and_then(|a| atoms.resolve(a));
+                let bits = slot
+                    .proc_flags_bits
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let state = if (bits & PROC_FLAG_SUSPENDED) != 0 {
+                    "Suspended"
+                } else if (bits & PROC_FLAG_WAITING) != 0 {
+                    "Waiting"
+                } else {
+                    "Scheduled"
+                };
+                let spawned_as = slot.initial_call().and_then(|(m, f, a)| {
+                    Some(format!("{}:{}/{a}", atoms.resolve(m)?, atoms.resolve(f)?))
+                });
+                let current_function = unpack_cur_mfa_string(
+                    slot.cur_mfa_packed
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    atoms,
+                );
+                let qlen = u64::from(
+                    slot.msg_queue_len
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .saturating_add(slot.pending_signal_len()),
+                );
+                dump.processes.push(ProcessInfo {
+                    pid: pid_str.clone(),
+                    registered_name: reg_name,
+                    state: state.to_string(),
+                    spawned_as,
+                    current_function,
+                    reductions: None,
+                    stack_heap_words: Some(heap_words),
+                    message_queue_len: Some(qlen),
+                });
+            }
+
+            if wants("wait_profiles") && opts.tier != SnapshotTier::Summary {
+                let wp = slot.wait_profile_snapshot(opts.now_ns);
+                dump.wait_profiles.push(WaitProfileEntry {
+                    pid: pid_str,
+                    executing_ns: wp.executing_ns,
+                    run_queue_wait_ns: wp.run_queue_wait_ns,
+                    receive_wait_ns: wp.receive_wait_ns,
+                    trap_offload_wait_ns: wp.trap_offload_wait_ns,
+                });
+            }
+        }
+
+        if total_live > proc_cap && (wants("processes") || wants("wait_profiles")) {
+            truncations.push(TruncationMarker {
+                reason: "max_procs".to_string(),
+                omitted_bytes: ((total_live - proc_cap) * 128) as u64,
+            });
+        }
+    }
+
+    // Native Rust actors.
+    if wants("native_actors") {
+        for np in dir.native_processes() {
+            let pid_str = format_pid_for_dump(np.pid);
+            let type_name = np
+                .type_name
+                .and_then(|a| atoms.resolve(a))
+                .unwrap_or_else(|| match np.kind {
+                    NativeKind::RustHome | NativeKind::RustFuture => "async".to_string(),
+                    NativeKind::RustService => "gen_server".to_string(),
+                    NativeKind::RustFiber => "fiber".to_string(),
+                    NativeKind::RustThread => "thread".to_string(),
+                });
+            let home = match np.kind {
+                NativeKind::RustHome | NativeKind::RustFuture => "async",
+                NativeKind::RustService => "service",
+                NativeKind::RustFiber => "fiber",
+                NativeKind::RustThread => "thread",
+            };
+            let suspend_point = match np.pending {
+                NativePending::None => "none",
+                NativePending::Trap => "beam_reentry",
+                NativePending::Await => "await_mailbox",
+            };
+            let rust_bytes = dreamvm_alloc::origin_live_bytes(np.origin_slot) as u64;
+            dump.native_actors.push(NativeActorEntry {
+                pid: pid_str,
+                type_name,
+                home: home.to_string(),
+                vm_heap_bytes: np.vm_heap_bytes,
+                rust_heap_bytes: rust_bytes,
+                suspend_point: suspend_point.to_string(),
+                held_resources: Vec::new(),
+                inspected_state: None,
+                panic_backtrace: None,
+            });
+        }
+    }
+
+    // Loaded modules & code memory.
+    let mut total_code_bytes: u64 = 0;
+    if let Some(cs) = code_server
+        && (wants("modules") || wants("memory"))
+    {
+        for mod_atom in cs.modules_with_code() {
+            let cur_bytes = cs
+                .get_active(mod_atom)
+                .map_or(0, |m| m.insns.len().saturating_mul(8));
+            let old_bytes = cs
+                .get_old(mod_atom)
+                .map(|m| m.insns.len().saturating_mul(8));
+            total_code_bytes = total_code_bytes
+                .saturating_add(cur_bytes as u64)
+                .saturating_add(old_bytes.unwrap_or(0) as u64);
+            if wants("modules")
+                && opts.tier != SnapshotTier::Summary
+                && let Some(name) = atoms.resolve(mod_atom)
+            {
+                dump.modules.push(ModuleInfo {
+                    name,
+                    current_size_bytes: Some(cur_bytes as u64),
+                    old_size_bytes: old_bytes.map(|b| b as u64),
+                });
+            }
+        }
+    }
+
+    if wants("memory") {
+        dump.memory = Some(MemoryStats {
+            total: None,
+            processes: Some(total_proc_bytes),
+            processes_used: Some(total_proc_bytes),
+            system: None,
+            atom: None,
+            atom_used: None,
+            binary: None,
+            code: if code_server.is_some() {
+                Some(total_code_bytes)
+            } else {
+                None
+            },
+            ets: None,
+        });
+    }
+
+    // FlightRing coverage + coherent events across active scheduler rings.
+    let mut coverage = Vec::new();
+    let mut merged_events: Vec<FlightEvent> = Vec::new();
+    let online = dir.online_schedulers();
+    for (sched_idx, ring) in dir.shard_flight_rings.iter().take(online).enumerate() {
+        let (written, first_ts, last_ts) = ring.coverage_bounds();
+        if written > 0 || sched_idx == 0 {
+            coverage.push(FlightRingCoverage {
+                sched_id: sched_idx as u16,
+                capacity: ring.capacity() as u64,
+                written_events: written,
+                first_ts_ns: first_ts,
+                last_ts_ns: last_ts,
+            });
+        }
+        if wants("flight_ring") && opts.tier != SnapshotTier::Summary && written > 0 {
+            merged_events.extend(ring.snapshot_tail(opts.max_flight_events));
+        }
+    }
+    if !merged_events.is_empty() {
+        merged_events.sort_by_key(|e| (e.seq, e.sched_id));
+        if merged_events.len() > opts.max_flight_events {
+            let omitted = merged_events.len() - opts.max_flight_events;
+            merged_events.drain(0..omitted);
+            truncations.push(TruncationMarker {
+                reason: "max_flight_events".to_string(),
+                omitted_bytes: (omitted * core::mem::size_of::<FlightEvent>()) as u64,
+            });
+        }
+        dump.flight_ring = merged_events.into_iter().map(format_flight_event).collect();
+    }
+
+    // Crash-frozen incidents.
+    if wants("incidents") {
+        for rec in dir.incidents.recent() {
+            if let Some(filter_id) = opts.incident_id
+                && rec.id.0 != filter_id
+            {
+                continue;
+            }
+            let pid_str = format_pid_for_dump(rec.crashed_pid);
+            dump.incidents.push(IncidentEntry {
+                incident_id: rec.id.0,
+                timestamp_ns: rec.timestamp_ns,
+                crashed_pid: pid_str.clone(),
+                sched_id: rec.sched_id,
+                exit_reason: rec.exit_reason,
+                recent_senders: rec
+                    .recent_senders
+                    .into_iter()
+                    .map(format_pid_for_dump)
+                    .collect(),
+                events: rec
+                    .actor_events
+                    .into_iter()
+                    .map(format_flight_event)
+                    .collect(),
+                wait_profile: Some(WaitProfileEntry {
+                    pid: pid_str,
+                    executing_ns: rec.wait_profile.executing_ns,
+                    run_queue_wait_ns: rec.wait_profile.run_queue_wait_ns,
+                    receive_wait_ns: rec.wait_profile.receive_wait_ns,
+                    trap_offload_wait_ns: rec.wait_profile.trap_offload_wait_ns,
+                }),
+                native_backtrace: rec.native_backtrace,
+                inspected_state: rec.inspected_state,
+            });
+        }
+    }
+
+    let truncated_items = truncations.len() as u64;
+    let omitted_bytes: u64 = truncations.iter().map(|t| t.omitted_bytes).sum();
+    dump.truncations = truncations;
+    dump.preface = Some(SnapshotPreface {
+        collection_mode: opts.collection_mode.clone(),
+        tier: opts.tier.as_str().to_string(),
+        incident_id: opts.incident_id,
+        flight_ring_coverage: coverage,
+        truncated_items,
+        omitted_bytes,
+    });
+
+    let _ = FlightRing::default;
+    dump
+}
+
+/// Encodes [`capture_live_crashdump`] to CBOR bytes, enforcing `opts.max_bytes` by falling back
+/// to a `Summary`-tier snapshot carrying an explicit `max_bytes` [`TruncationMarker`] when exceeded.
+pub fn encode_live_snapshot_cbor(
+    dir: &PidSlotDirectory,
+    code_server: Option<&CodeServer>,
+    atoms: &AtomTable,
+    opts: &SnapshotOptions,
+) -> Result<Vec<u8>, String> {
+    let mut dump = capture_live_crashdump(dir, code_server, atoms, opts);
+    let mut buf = Vec::with_capacity(4096);
+    write_crashdump(&dump, &mut buf)?;
+    if buf.len() > opts.max_bytes && opts.tier != SnapshotTier::Summary {
+        let omitted = (buf.len() - opts.max_bytes) as u64;
+        let mut fallback_opts = opts.clone();
+        fallback_opts.tier = SnapshotTier::Summary;
+        dump = capture_live_crashdump(dir, code_server, atoms, &fallback_opts);
+        let marker = TruncationMarker {
+            reason: "max_bytes".to_string(),
+            omitted_bytes: omitted,
+        };
+        dump.truncations.push(marker);
+        if let Some(pref) = dump.preface.as_mut() {
+            pref.truncated_items += 1;
+            pref.omitted_bytes += omitted;
+        }
+        buf.clear();
+        write_crashdump(&dump, &mut buf)?;
+    }
+    Ok(buf)
+}

@@ -451,8 +451,11 @@ impl<S: CoreTypedService> CoreTypedServiceAdapter<S> {
     pub(crate) fn run_init(&mut self, pid: RawWord) -> Result<(), String> {
         let core_pid = CorePid::from_raw(pid).unwrap_or_else(|| CorePid::new(0, 1));
         let owner = self.inner.owners.owner_for(core_pid);
+        let scope_owner = owner.clone();
         let mut init_ctx = CoreServiceInitCtx::new(pid, owner.clone(), &self.inner.atoms);
-        self.state.init(&mut init_ctx)?;
+        dreamvm_resources::core_resource::with_core_resource_owner(scope_owner, || {
+            self.state.init(&mut init_ctx)
+        })?;
         self.cached_owner = Some(owner);
         Ok(())
     }

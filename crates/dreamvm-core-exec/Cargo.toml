@@ -9,12 +9,14 @@ description = "Single-loop BEAM interpreter and multi-scheduler polyglot actor r
 
 [dependencies]
 tracing = { workspace = true }
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-actor = { workspace = true, features = ["beam"] }
 dreamvm-etf = { path = "../dreamvm-etf" }
+dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 
 

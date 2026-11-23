@@ -479,9 +479,10 @@ fn start_native_child<'call>(
         let Some((sched_id, child, slot_idx)) = inner.dir.try_reserve_pid_round_robin() else {
             return error_atom(env, "system_limit");
         };
+        let (_, _vm_acct) = inner.lease_native_account(child, type_atom);
         inner.dir.set_native_type_name(child, type_atom);
         if let Some(slot) = inner.dir.slot_for_pid(child) {
-            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 0);
+            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 1);
         }
         if !inner.dir.register_name(name_atom, child) {
             inner.dir.release_pid(child);
@@ -643,4 +644,5 @@ pub(crate) fn native_child_bif_link_anchor() -> usize {
         + crate::blocking_pool_info::link_anchor()
         + crate::code_info::link_anchor()
         + crate::native_info::link_anchor()
+        + crate::snapshot_bifs::link_anchor()
 }

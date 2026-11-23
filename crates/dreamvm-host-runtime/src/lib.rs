@@ -27,6 +27,8 @@ pub mod errors;
 mod native_children;
 #[cfg(feature = "beam")]
 mod native_info;
+#[cfg(feature = "beam")]
+mod snapshot_bifs;
 mod node_dest;
 mod process_effects;
 mod support_modules;

@@ -2213,6 +2213,14 @@ pub trait TypedGenServer: Send + Sized + 'static {
     fn trap_exit() -> bool {
         false
     }
+
+    /// Optional `#[derive(Inspect)]` hook returning `Some(self)` so `dreamvm_native:get_state/1,2`,
+    /// `dreamvm_native:inspect_state/1,2`, and post-crash snapshots render the service's fields
+    /// (`#[inspect(redact)]` -> `'$redacted'`, `#[inspect(skip)]` omitted).
+    #[must_use]
+    fn inspect(&self) -> Option<&dyn dreamvm_nif::DynInspect> {
+        None
+    }
 }
 
 /// A typed service whose state can be compacted while it waits.
@@ -2307,6 +2315,16 @@ struct TypedGenServerHome<S: TypedGenServer> {
     import_handled: Option<[DetachedTerm; 2]>,
     /// Replies this step sent, which the scheduler delivers as this process's sends.
     sent: crate::raw_gen_server::TurnSends,
+    /// Cached `process_flag(sensitive, bool)` bit refreshed before `step_message`.
+    sensitive_hint: bool,
+    /// Optional monomorphic `Inspect` renderer attached via `ServiceSpec::typed_inspectable`.
+    inspect_fn: Option<
+        fn(
+            &S,
+            Arc<dreamvm_core_word::AtomTable>,
+            Option<Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        ) -> Result<dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab, dreamvm_nif::CoreEncodeError>,
+    >,
 }
 
 /// A typed callback's same-pid import in flight.
@@ -2504,7 +2522,23 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 atom("ok")
             }
             SystemMessage::GetStatus => self.sys_status(),
-            SystemMessage::GetState => EtfTerm::Tuple(vec![atom("ok"), atom(OPAQUE_STATE)]),
+            SystemMessage::GetState => {
+                if let Some(det) = self.render_inspected_state_detached(self.sensitive_hint) {
+                    let mut tmp = RegionOwner::with_capacity(16, 0);
+                    let state_w = det.materialize_into(&mut tmp);
+                    let ok_w = RawWord::atom(self.node.core.inner.atoms.intern("ok"));
+                    let tup = alloc_tuple_on_owner(&mut tmp, &[ok_w, state_w]);
+                    let reply_det = DetachedTerm::from_owner(&mut tmp, tup);
+                    let _ = from.reply_detached_in_turn(self.raw_pid, reply_det, &mut self.sent);
+                    if !self.suspended
+                        && let Some(after) = self.timeout_after
+                    {
+                        self.arm_timeout(after);
+                    }
+                    return ServiceTurnStep::YieldMore;
+                }
+                EtfTerm::Tuple(vec![atom("ok"), atom(OPAQUE_STATE)])
+            }
             // A BEAM fun cannot see or rebuild Rust state.
             SystemMessage::ReplaceState(_) => EtfTerm::Tuple(vec![
                 atom("error"),
@@ -2739,11 +2773,42 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
 pub(crate) struct SharedOwnerDownGuard {
     owners: Arc<dreamvm_resources::core_resource::CoreResourceOwnerRegistry>,
     pid: CorePid,
+    _account: dreamvm_alloc::NativeAccount,
 }
 
 impl Drop for SharedOwnerDownGuard {
     fn drop(&mut self) {
         let _ = self.owners.fire_owner_down(self.pid);
+    }
+}
+
+impl<S: TypedGenServer> TypedGenServerHome<S> {
+    fn render_inspected_state_detached(&self, sensitive: bool) -> Option<DetachedTerm> {
+        let inner = &self.node.core.inner;
+        if sensitive {
+            return Some(DetachedTerm::immediate(RawWord::atom(
+                inner.atoms.intern("$redacted"),
+            )));
+        }
+        let TypedSlot::Active(ref service) = self.state else {
+            return None;
+        };
+        let slab = if let Some(f) = self.inspect_fn {
+            f(
+                service,
+                Arc::clone(&inner.atoms),
+                Some(Arc::clone(&inner.resources)),
+            )
+            .ok()?
+        } else {
+            service
+                .inspect()?
+                .render_inspect_slab(Arc::clone(&inner.atoms), Some(Arc::clone(&inner.resources)))
+                .ok()?
+        };
+        let mut tmp = RegionOwner::with_capacity(16, 0);
+        let w = copy_slab_onto_owner(&mut tmp, &slab)?;
+        Some(DetachedTerm::from_owner(&mut tmp, w))
     }
 }
 
@@ -3122,6 +3187,18 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         S::trap_exit()
     }
 
+    fn set_sensitive_hint(&mut self, sensitive: bool) {
+        self.sensitive_hint = sensitive;
+    }
+
+    fn inspect_crash_summary(&self, sensitive: bool) -> Option<String> {
+        if sensitive {
+            return Some("'$redacted'".to_string());
+        }
+        self.render_inspected_state_detached(false)
+            .map(|det| format!("{det:?}"))
+    }
+
     fn take_flushed_monitors(&mut self) -> Vec<u64> {
         self.monitors.take_flushed()
     }
@@ -3140,17 +3217,20 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let mut step = self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap);
-        // After `sys:resume`, messages that arrived while suspended run in order.
-        while matches!(step, ServiceTurnStep::YieldMore) && !self.suspended {
-            let Some(deferred) = self.deferred.pop_front() else {
-                break;
-            };
-            let deferred = deferred.materialize_into(heap);
-            step = self.step_one(self_pid, deferred, atom_gen_call, atom_gen_cast, heap);
-        }
-        self.sent.flush(outbound, alias_outbound);
-        step
+        let owner = self.owner.clone();
+        dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
+            let mut step = self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap);
+            // After `sys:resume`, messages that arrived while suspended run in order.
+            while matches!(step, ServiceTurnStep::YieldMore) && !self.suspended {
+                let Some(deferred) = self.deferred.pop_front() else {
+                    break;
+                };
+                let deferred = deferred.materialize_into(heap);
+                step = self.step_one(self_pid, deferred, atom_gen_call, atom_gen_cast, heap);
+            }
+            self.sent.flush(outbound, alias_outbound);
+            step
+        })
     }
 
     /// Continues the callback waiting on a same-pid import with its result.
@@ -3381,6 +3461,35 @@ pub(crate) fn panic_message(incident: &(dyn std::any::Any + Send)) -> String {
 }
 
 impl ServiceSpec {
+    /// Construct a repeatable `ServiceSpec` whose state automatically renders via
+    /// `#[derive(Inspect)]` when queried by `dreamvm_native:get_state/1,2` or
+    /// `dreamvm_native:inspect_state/1,2`.
+    pub fn typed_inspectable<S, O, F>(mut constructor: F) -> Self
+    where
+        S: TypedGenServer + dreamvm_nif::Inspect,
+        O: IntoServiceInit<S>,
+        F: FnMut() -> O + Send + 'static,
+    {
+        Self {
+            registered_name: None,
+            spawner: Arc::new(Mutex::new(
+                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
+                    spawn_typed_service_inner_ext(
+                        &node,
+                        placement,
+                        None,
+                        Some(dreamvm_nif::render_inspect_to_detached_slab::<S>),
+                        |ctx| {
+                            constructor()
+                                .into_service_init(ctx.node)
+                                .map_err(|reason| SpawnError::InitFailed { reason })
+                        },
+                    )
+                },
+            )),
+        }
+    }
+
     /// Construct a repeatable `ServiceSpec` from a synchronous constructor closure.
     ///
     /// The constructor returns the service or `Result<S, E>`; see [`IntoServiceInit`].
@@ -3634,14 +3743,37 @@ where
     S: TypedGenServer,
     F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
 {
+    spawn_typed_service_inner_ext(node, placement, hibernation, None, init)
+}
+
+fn spawn_typed_service_inner_ext<S, F>(
+    node: &Node,
+    placement: Placement,
+    hibernation: Option<TypedHibernation<S>>,
+    inspect_fn: Option<
+        fn(
+            &S,
+            Arc<dreamvm_core_word::AtomTable>,
+            Option<Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+        ) -> Result<dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab, dreamvm_nif::CoreEncodeError>,
+    >,
+    init: F,
+) -> Result<ProcessHandle, SpawnError>
+where
+    S: TypedGenServer,
+    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
+{
     let parent = placement.link;
     spawn_service_home(node, placement, |seat| {
-        let mut init_ctx = ServiceInitContext {
-            raw_pid: seat.raw_pid,
-            owner: &seat.owner,
-            node,
-        };
-        let state = init(&mut init_ctx)?;
+        let init_owner = seat.owner.clone();
+        let state = dreamvm_resources::core_resource::with_core_resource_owner(init_owner, || {
+            let mut init_ctx = ServiceInitContext {
+                raw_pid: seat.raw_pid,
+                owner: &seat.owner,
+                node,
+            };
+            init(&mut init_ctx)
+        })?;
         let home = TypedGenServerHome {
             owner: seat.owner,
             _owner_down: seat.owner_down,
@@ -3659,6 +3791,8 @@ where
             suspended: false,
             deferred: VecDeque::new(),
             sent: crate::raw_gen_server::TurnSends::default(),
+            sensitive_hint: false,
+            inspect_fn,
         };
         home.arm_hibernate_check();
         Ok(Box::new(home))
@@ -3722,10 +3856,12 @@ where
         .dir
         .try_reserve_pid_round_robin()
         .ok_or(SpawnError::ProcessLimitReached)?;
+    let cohort_atom = native_type.unwrap_or_else(|| inner.atoms.intern(NATIVE_SERVICE_MODULE));
+    let (origin_slot, account) = inner.lease_native_account(raw_pid, cohort_atom);
     if let Some(type_atom) = native_type {
         inner.dir.set_native_type_name(raw_pid, type_atom);
         if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
-            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 0);
+            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 1);
         }
     } else if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
         slot.set_initial_call(
@@ -3747,9 +3883,13 @@ where
         owner_down: SharedOwnerDownGuard {
             owners: Arc::clone(&inner.owners),
             pid: cpid,
+            _account: account,
         },
     };
-    let home = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(seat))) {
+    let home = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+        build(seat)
+    })) {
         Ok(Ok(home)) => home,
         Ok(Err(error)) => {
             // Releasing the pid also frees its registered name.

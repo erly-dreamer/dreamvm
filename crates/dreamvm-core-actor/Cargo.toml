@@ -13,6 +13,7 @@ native-processes = []
 beam = ["native-processes", "dep:dreamvm-core-code"]
 
 [dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-code = { workspace = true, optional = true }

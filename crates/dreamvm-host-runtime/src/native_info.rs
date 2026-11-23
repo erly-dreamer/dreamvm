@@ -190,6 +190,7 @@ fn process_fields<'call>(
     process: &NativeProcess,
     type_name: &str,
     diagnostics: &CodeDiagnostics,
+    held_resources: &[(&'static str, usize)],
 ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
     let home = if process.kind == NativeKind::RustFiber {
         "scheduler"
@@ -205,7 +206,22 @@ fn process_fields<'call>(
         ];
         b.map_from_pairs(&pairs)?
     };
-    let unknown = b.atom_str("unknown")?;
+    let (rust_memory, resources_val) = if dreamvm_alloc::is_global_observed() {
+        let bytes = dreamvm_alloc::origin_live_bytes(process.origin_slot);
+        let mem_built = b.i64(i64::try_from(bytes).unwrap_or(i64::MAX))?;
+        let mut res_list = b.nil()?;
+        for &(label, count) in held_resources.iter().rev() {
+            let lbl = b.atom_str(label)?;
+            let cnt = b.i64(i64::try_from(count).unwrap_or(i64::MAX))?;
+            let pair = b.tuple(&[lbl, cnt])?;
+            res_list = b.cons(pair, res_list)?;
+        }
+        (mem_built, res_list)
+    } else {
+        let u1 = b.atom_str("unknown")?;
+        let u2 = b.atom_str("unknown")?;
+        (u1, u2)
+    };
     let mut dangling_imports = b.nil()?;
     for import in diagnostics.dangling_imports.iter().rev() {
         let entry = [
@@ -228,9 +244,9 @@ fn process_fields<'call>(
         ("type", b.atom_str(type_name)?),
         ("home", b.atom_str(home)?),
         ("crate", krate),
-        ("rust_memory", unknown),
+        ("rust_memory", rust_memory),
         ("pending", b.atom_str(pending_atom(process.pending))?),
-        ("resources", unknown),
+        ("resources", resources_val),
         ("dangling_imports", dangling_imports),
         ("nif_interceptions", nif_interceptions),
     ];
@@ -275,7 +291,14 @@ fn impl_native_info_1<'call>(
             return call.return_atom_str("undefined");
         };
         let diagnostics = code_diagnostics(call);
-        return call.return_built(|b| process_fields(b, &process, &type_name, &diagnostics));
+        let held: Vec<(&'static str, usize)> = call
+            .with_atoms(NativeChildHost::for_vm)
+            .zip(dreamvm_resources::core_resource::CorePid::from_raw(process.pid))
+            .map(|(host, cpid)| host.node.core().inner.owners.held_resources_for(cpid))
+            .unwrap_or_default();
+        return call.return_built(|b| {
+            process_fields(b, &process, &type_name, &diagnostics, &held)
+        });
     }
     let after = continuation_position(arg);
     match after {

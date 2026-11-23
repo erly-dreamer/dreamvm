@@ -7280,7 +7280,11 @@ fn eval_one_process_info_item(
             "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
             "memory" => {
                 let words = env.heap.young.len() + env.heap.old.len() + env.saved_words.len();
-                RawWord::small((words * 8) as i64)
+                let rust_bytes = kctx
+                    .dir
+                    .slot_for_pid(target)
+                    .map_or(0, |s| s.native_rust_heap_bytes());
+                RawWord::small((words * 8 + rust_bytes) as i64)
             }
             "min_heap_size" => RawWord::small(
                 env.cold_suspended
@@ -7303,7 +7307,11 @@ fn eval_one_process_info_item(
                 if packed == 0 {
                     RawWord::atom(ATOM_UNDEFINED)
                 } else {
-                    let ar = ((packed >> 48) & 0xFF) as i64;
+                    let ar = if (packed & (1u64 << 62)) != 0 {
+                        -1
+                    } else {
+                        ((packed >> 48) & 0xFF) as i64
+                    };
                     let m = ((packed >> 24) & 0xFF_FFFF) as u32;
                     let f = (packed & 0xFF_FFFF) as u32;
                     alloc_tuple_gc(
@@ -7315,7 +7323,11 @@ fn eval_one_process_info_item(
             "total_heap_size" | "heap_size" => {
                 RawWord::small(slot.total_heap_words.load(Ordering::Acquire) as i64)
             }
-            "memory" => RawWord::small((slot.total_heap_words.load(Ordering::Acquire) * 8) as i64),
+            "memory" => {
+                let vm_bytes = slot.total_heap_words.load(Ordering::Acquire) * 8;
+                let rust_bytes = slot.native_rust_heap_bytes() as u64;
+                RawWord::small(vm_bytes.saturating_add(rust_bytes) as i64)
+            }
             "garbage_collection" => {
                 let entries = [
                     (atoms.intern("min_bin_vheap_size"), 46_422),
@@ -7915,6 +7927,10 @@ pub struct SchedulerShard {
     code_publication: Option<CodePublication>,
     pub atoms: Arc<AtomTable>,
     pub flight_ring: Arc<FlightRing>,
+    pub local_flight_ring: Arc<FlightRing>,
+    flight_seq: u64,
+    flight_turn_counter: u32,
+    cached_now_ns: u64,
     pub default_gates: Arc<AtomicU32>,
     pub slots: dreamvm_core_actor::PagedActorSlots,
     slot_arcs: Vec<Option<Arc<dreamvm_core_actor::kernel::PidSlot>>>,
@@ -7995,6 +8011,11 @@ impl SchedulerShard {
         {
             timer_wheel.set_origin(origin);
         }
+        let local_flight_ring = dir
+            .shard_flight_rings
+            .get(sched_id as usize)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&flight_ring));
         Self {
             sched_id,
             dir,
@@ -8002,6 +8023,10 @@ impl SchedulerShard {
             code_publication: None,
             atoms,
             flight_ring,
+            local_flight_ring,
+            flight_seq: 1,
+            flight_turn_counter: 0,
+            cached_now_ns: now_ms.saturating_mul(1_000_000).max(1),
             default_gates,
             slots,
             slot_arcs,
@@ -8052,11 +8077,85 @@ impl SchedulerShard {
         }
     }
 
-    /// Scheduler 1 is never offline: `erlang:system_flag(schedulers_online, N)` needs
+    /// Scheduler-1 is never offline: `erlang:system_flag(schedulers_online, N)` needs
     /// `N >= 1`.
     #[inline]
     fn is_offline(&self) -> bool {
         self.sched_id != 0 && usize::from(self.sched_id) >= self.dir.online_schedulers()
+    }
+
+    #[inline(always)]
+    fn sample_now_ns(&mut self) -> u64 {
+        if self.timer_wheel.has_origin() {
+            let tick = self.flight_turn_counter;
+            self.flight_turn_counter = tick.wrapping_add(1);
+            if (tick & 15) == 0 || self.cached_now_ns == 0 {
+                let real = (self.timer_wheel.now().as_nanos() as u64).max(1);
+                if real > self.cached_now_ns {
+                    self.cached_now_ns = real;
+                } else {
+                    self.cached_now_ns = self.cached_now_ns.saturating_add(1);
+                }
+            } else {
+                self.cached_now_ns = self.cached_now_ns.saturating_add(1);
+            }
+        } else {
+            self.cached_now_ns = self
+                .timer_wheel
+                .current_ms
+                .saturating_mul(1_000_000)
+                .saturating_add(self.flight_seq)
+                .max(1);
+        }
+        self.cached_now_ns
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_flight_event(
+        &mut self,
+        actor_gates: u32,
+        pid: RawWord,
+        home_tag: u8,
+        reason: dreamvm_core_actor::DescheduleReason,
+        kind: FlightKind,
+        reductions: u32,
+        peer_or_aux: u64,
+    ) {
+        let now_ns = self.cached_now_ns;
+        self.local_flight_ring.record_local(
+            &mut self.flight_seq,
+            self.sched_id,
+            pid,
+            home_tag,
+            reason,
+            kind,
+            reductions,
+            peer_or_aux,
+            now_ns,
+        );
+        if (actor_gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+            && !Arc::ptr_eq(&self.local_flight_ring, &self.flight_ring)
+        {
+            self.flight_ring.record_with_reason(
+                self.sched_id,
+                pid,
+                home_tag,
+                reason,
+                kind,
+                reductions,
+                peer_or_aux,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn transition_slot_wait(&self, slot_idx: u32, next: dreamvm_core_actor::WaitBucket, now_ns: u64) {
+        if let Some(Some(ps)) = self.slot_arcs.get(slot_idx as usize) {
+            ps.transition_wait_bucket(next, now_ns);
+        } else if let Some(ps) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) {
+            ps.transition_wait_bucket(next, now_ns);
+        }
     }
 
     fn ensure_slot_len(&mut self, slot_idx: u32) {
@@ -8471,16 +8570,21 @@ impl SchedulerShard {
                 // A Rust service that traps exits does so from its start, as a
                 // gen_server that sets the flag in `init`.
                 actor.hot.trap_exit |= req.mem_opts.trap_exit;
-                if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-                    self.flight_ring.record(
-                        self.sched_id,
-                        actor.hot.pid,
-                        actor.hot.home_tag as u8,
-                        FlightKind::Spawn,
-                        actor.hot.reds,
-                        req.initial_link.map(|p| p.0).unwrap_or(0),
-                    );
-                }
+                let spawn_now_ns = self.sample_now_ns();
+                self.record_flight_event(
+                    actor.hot.gates,
+                    actor.hot.pid,
+                    actor.hot.home_tag as u8,
+                    dreamvm_core_actor::DescheduleReason::None,
+                    FlightKind::Spawn,
+                    actor.hot.reds,
+                    req.initial_link.map(|p| p.0).unwrap_or(0),
+                );
+                self.transition_slot_wait(
+                    slot_idx,
+                    dreamvm_core_actor::WaitBucket::RunQueueWait,
+                    spawn_now_ns,
+                );
                 if req.mem_opts.bound_scheduler > 0 {
                     ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
                         req.mem_opts.bound_scheduler;
@@ -8820,17 +8924,30 @@ impl SchedulerShard {
                     .code_server
                     .get_by_id(beam.active_mod_id)
                     .unwrap_or(&beam.module);
-                if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
-                    (1u64 << 63)
-                        | (u64::from(arity) << 48)
-                        | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
-                        | (u64::from(f_atom) & 0xFF_FFFF)
+                    if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
+                        (1u64 << 63)
+                            | (u64::from(arity) << 48)
+                            | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
+                            | (u64::from(f_atom) & 0xFF_FFFF)
+                    } else {
+                        0
+                    }
                 } else {
-                    0
-                }
-            } else {
-                0
-            };
+                    let mod_a = self.atoms.intern("dreamvm_native");
+                    let fn_a = self.dir.native_type_name(actor.hot.pid).unwrap_or_else(|| {
+                        let kind = match &actor.exec.home {
+                            ExecutionHome::RustFiber(_) => "fiber",
+                            ExecutionHome::RustThread(_) => "thread",
+                            ExecutionHome::RustService(_) => "gen_server",
+                            _ => "async",
+                        };
+                        self.atoms.intern(kind)
+                    });
+                    (1u64 << 63)
+                        | (1u64 << 62)
+                        | ((u64::from(mod_a) & 0xFF_FFFF) << 24)
+                        | (u64::from(fn_a) & 0xFF_FFFF)
+                };
             if ps.cur_mfa_packed.load(Ordering::Relaxed) != cur_mfa {
                 ps.cur_mfa_packed.store(cur_mfa, Ordering::Release);
             }
@@ -9222,6 +9339,12 @@ impl SchedulerShard {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
             }
             if any_woke {
+                let wake_ns = self.sample_now_ns();
+                self.transition_slot_wait(
+                    slot_idx,
+                    dreamvm_core_actor::WaitBucket::RunQueueWait,
+                    wake_ns,
+                );
                 self.run_queue.push_back(slot_idx);
                 if self.profile.is_some() {
                     self.emit_profile_proc(slot_idx, true);
@@ -9287,7 +9410,18 @@ impl SchedulerShard {
         // the code server's reply to a load: the turn must see that code.
         self.refresh_code_view();
 
-        let (pid, outcome, self_term, monitor_report) = {
+        let turn_in_ns = self.sample_now_ns();
+        let (
+            pid,
+            outcome,
+            self_term,
+            monitor_report,
+            consumed_reds,
+            turn_had_gc,
+            turn_recv_count,
+            turn_gates_out,
+            turn_home_out,
+        ) = {
             let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
                 let _ = dreamvm_core_actor::kernel::msacc_turn::finish();
                 let shard_dir = &self.dir.shards[self.sched_id as usize];
@@ -9322,7 +9456,31 @@ impl SchedulerShard {
             let pid = actor.hot.pid;
             let actor_gates = actor.hot.gates;
             let home_tag_u8 = actor.hot.home_tag as u8;
-            if (actor_gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+            let is_beam_turn = matches!(actor.exec.home, ExecutionHome::Beam(_));
+            let prev_unread = if is_beam_turn {
+                actor.exec.mailbox.unread_len(actor.hot.msg_head)
+            } else {
+                0
+            };
+            if let Some(Some(ps)) = self.slot_arcs.get(slot_idx as usize) {
+                ps.transition_wait_bucket(dreamvm_core_actor::WaitBucket::Executing, turn_in_ns);
+            } else if let Some(ps) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) {
+                ps.transition_wait_bucket(dreamvm_core_actor::WaitBucket::Executing, turn_in_ns);
+            }
+            self.local_flight_ring.record_local(
+                &mut self.flight_seq,
+                self.sched_id,
+                pid,
+                home_tag_u8,
+                dreamvm_core_actor::DescheduleReason::None,
+                FlightKind::SchedIn,
+                reduction_budget,
+                actor.hot.pc as u64,
+                turn_in_ns,
+            );
+            if (actor_gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+                && !Arc::ptr_eq(&self.local_flight_ring, &self.flight_ring)
+            {
                 self.flight_ring.record(
                     self.sched_id,
                     pid,
@@ -9532,6 +9690,9 @@ impl SchedulerShard {
                         &mut self.timer_wheel,
                         &mut self.turn_events,
                         &self.flight_ring,
+                        &self.local_flight_ring,
+                        &mut self.flight_seq,
+                        turn_in_ns,
                         &mut self_term,
                     ),
                 }
@@ -9574,28 +9735,66 @@ impl SchedulerShard {
             {
                 crate::trace_ops::schedule_time_break(cold, &self.code_server, pid, false);
             }
-            if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-                if actor.exec.heap.gc_count > prev_gc_count {
-                    self.flight_ring.record(
-                        self.sched_id,
-                        pid,
-                        actor.hot.home_tag as u8,
-                        FlightKind::Gc,
-                        consumed,
-                        u64::from(actor.exec.heap.gc_count),
-                    );
-                }
-                self.flight_ring.record(
-                    self.sched_id,
-                    pid,
-                    actor.hot.home_tag as u8,
-                    FlightKind::SchedOut,
-                    consumed,
-                    outcome.kind as u64,
-                );
-            }
-            (pid, outcome, self_term, monitor_report)
+            let turn_had_gc = if actor.exec.heap.gc_count > prev_gc_count {
+                Some(u64::from(actor.exec.heap.gc_count))
+            } else {
+                None
+            };
+            let turn_recv_count = if is_beam_turn {
+                let post_unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+                prev_unread.saturating_sub(post_unread) as u64
+            } else {
+                0
+            };
+            let turn_gates_out = actor.hot.gates;
+            let turn_home_out = actor.hot.home_tag as u8;
+            (
+                pid,
+                outcome,
+                self_term,
+                monitor_report,
+                consumed,
+                turn_had_gc,
+                turn_recv_count,
+                turn_gates_out,
+                turn_home_out,
+            )
         };
+        if turn_recv_count > 0 {
+            self.record_flight_event(
+                turn_gates_out,
+                pid,
+                turn_home_out,
+                dreamvm_core_actor::DescheduleReason::None,
+                FlightKind::Recv,
+                consumed_reds,
+                turn_recv_count,
+            );
+        }
+        if let Some(gc_total) = turn_had_gc {
+            self.record_flight_event(
+                turn_gates_out,
+                pid,
+                turn_home_out,
+                dreamvm_core_actor::DescheduleReason::None,
+                FlightKind::Gc,
+                consumed_reds,
+                gc_total,
+            );
+        }
+        if outcome.kind == dreamvm_core_actor::TurnKind::Trap
+            && outcome.payload == crate::beam_ops::DIRTY_NIF_WAIT_TRAP
+        {
+            self.record_flight_event(
+                turn_gates_out,
+                pid,
+                turn_home_out,
+                dreamvm_core_actor::DescheduleReason::None,
+                FlightKind::Dirty,
+                consumed_reds,
+                outcome.payload,
+            );
+        }
 
         // Flush any legacy `outbox` messages emitted by `AsyncTurnCtx::send`.
         if !self.outbox.is_empty() {
@@ -9673,13 +9872,32 @@ impl SchedulerShard {
                         false,
                         ret_val.0,
                         &self.atoms,
+                        &self.dir,
                         &mut resume_events,
                         &self.flight_ring,
+                        &self.local_flight_ring,
+                        &mut self.flight_seq,
+                        turn_in_ns,
                     )
                 } else {
                     false
                 };
                 if resumed {
+                    let out_ns = self.sample_now_ns();
+                    self.record_flight_event(
+                        turn_gates_out,
+                        pid,
+                        turn_home_out,
+                        dreamvm_core_actor::DescheduleReason::Yield,
+                        FlightKind::SchedOut,
+                        consumed_reds,
+                        outcome.kind as u64,
+                    );
+                    self.transition_slot_wait(
+                        slot_idx,
+                        dreamvm_core_actor::WaitBucket::RunQueueWait,
+                        out_ns,
+                    );
                     for ev in resume_events {
                         self.dispatch_turn_event(slot_idx, pid, ev);
                     }
@@ -9699,6 +9917,15 @@ impl SchedulerShard {
                 } else {
                     Some(DetachedTerm::immediate(ret_val))
                 };
+                self.record_flight_event(
+                    turn_gates_out,
+                    pid,
+                    turn_home_out,
+                    dreamvm_core_actor::DescheduleReason::Exited,
+                    FlightKind::SchedOut,
+                    consumed_reds,
+                    outcome.kind as u64,
+                );
                 self.terminate_actor(
                     slot_idx,
                     true,
@@ -9717,13 +9944,32 @@ impl SchedulerShard {
                             true,
                             code as u64,
                             &self.atoms,
+                            &self.dir,
                             &mut resume_events,
                             &self.flight_ring,
+                            &self.local_flight_ring,
+                            &mut self.flight_seq,
+                            turn_in_ns,
                         )
                     } else {
                         false
                     };
                     if resumed {
+                        let out_ns = self.sample_now_ns();
+                        self.record_flight_event(
+                            turn_gates_out,
+                            pid,
+                            turn_home_out,
+                            dreamvm_core_actor::DescheduleReason::Yield,
+                            FlightKind::SchedOut,
+                            consumed_reds,
+                            outcome.kind as u64,
+                        );
+                        self.transition_slot_wait(
+                            slot_idx,
+                            dreamvm_core_actor::WaitBucket::RunQueueWait,
+                            out_ns,
+                        );
                         for ev in resume_events {
                             self.dispatch_turn_event(slot_idx, pid, ev);
                         }
@@ -9739,6 +9985,15 @@ impl SchedulerShard {
                         return true;
                     }
                 }
+                self.record_flight_event(
+                    turn_gates_out,
+                    pid,
+                    turn_home_out,
+                    dreamvm_core_actor::DescheduleReason::Exited,
+                    FlightKind::SchedOut,
+                    consumed_reds,
+                    outcome.kind as u64,
+                );
 
                 let (uncaught_exc, exit_reason) = if let Some(explicit) = self_term {
                     (Some((ATOM_EXIT, explicit.clone())), explicit)
@@ -9923,6 +10178,72 @@ impl SchedulerShard {
                 }
             }
         }
+        if !matches!(
+            outcome.view(),
+            TurnOutcomeView::Completed(_) | TurnOutcomeView::Fault(_)
+        ) {
+            let out_ns = self.sample_now_ns();
+            let post_status = self
+                .slots
+                .get(slot_idx as usize)
+                .and_then(Option::as_ref)
+                .map_or(ActorStatus::WaitingRecv, |a| a.hot.status);
+            let (reason, bucket) = match outcome.view() {
+                TurnOutcomeView::Yield => {
+                    let r = if consumed_reds >= (reduction_budget / 2).max(1) {
+                        dreamvm_core_actor::DescheduleReason::Preempt
+                    } else {
+                        dreamvm_core_actor::DescheduleReason::Yield
+                    };
+                    (r, dreamvm_core_actor::WaitBucket::RunQueueWait)
+                }
+                TurnOutcomeView::Trap => {
+                    if post_status == ActorStatus::Runnable {
+                        (
+                            dreamvm_core_actor::DescheduleReason::Yield,
+                            dreamvm_core_actor::WaitBucket::RunQueueWait,
+                        )
+                    } else {
+                        (
+                            dreamvm_core_actor::DescheduleReason::TrapOffload,
+                            dreamvm_core_actor::WaitBucket::TrapOffloadWait,
+                        )
+                    }
+                }
+                TurnOutcomeView::WaitingRecv | TurnOutcomeView::WaitingTimer(_) => {
+                    if post_status == ActorStatus::Runnable {
+                        (
+                            dreamvm_core_actor::DescheduleReason::Yield,
+                            dreamvm_core_actor::WaitBucket::RunQueueWait,
+                        )
+                    } else if turn_home_out == dreamvm_core_actor::HomeTag::RustThread as u8 {
+                        (
+                            dreamvm_core_actor::DescheduleReason::TrapOffload,
+                            dreamvm_core_actor::WaitBucket::TrapOffloadWait,
+                        )
+                    } else {
+                        (
+                            dreamvm_core_actor::DescheduleReason::RecvWait,
+                            dreamvm_core_actor::WaitBucket::ReceiveWait,
+                        )
+                    }
+                }
+                TurnOutcomeView::Completed(_) | TurnOutcomeView::Fault(_) => (
+                    dreamvm_core_actor::DescheduleReason::Exited,
+                    dreamvm_core_actor::WaitBucket::Exited,
+                ),
+            };
+            self.record_flight_event(
+                turn_gates_out,
+                pid,
+                turn_home_out,
+                reason,
+                FlightKind::SchedOut,
+                consumed_reds,
+                outcome.kind as u64,
+            );
+            self.transition_slot_wait(slot_idx, bucket, out_ns);
+        }
         let shard_dir = &self.dir.shards[self.sched_id as usize];
         shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
         shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
@@ -9951,16 +10272,15 @@ impl SchedulerShard {
         match ev {
             KernelTurnEvent::Deferred(signal) => signal(),
             KernelTurnEvent::Send { target, payload } => {
-                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-                    self.flight_ring.record(
-                        self.sched_id,
-                        from_pid,
-                        sender_gates.1,
-                        FlightKind::Send,
-                        0,
-                        target.0,
-                    );
-                }
+                self.record_flight_event(
+                    sender_gates.0,
+                    from_pid,
+                    sender_gates.1,
+                    dreamvm_core_actor::DescheduleReason::None,
+                    FlightKind::Send,
+                    0,
+                    target.0,
+                );
                 self.route_signal(
                     target,
                     SignalEnvelope::Message {
@@ -9990,16 +10310,15 @@ impl SchedulerShard {
                 payload,
                 seq_token,
             } => {
-                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-                    self.flight_ring.record(
-                        self.sched_id,
-                        from_pid,
-                        sender_gates.1,
-                        FlightKind::Send,
-                        0,
-                        target.0,
-                    );
-                }
+                self.record_flight_event(
+                    sender_gates.0,
+                    from_pid,
+                    sender_gates.1,
+                    dreamvm_core_actor::DescheduleReason::None,
+                    FlightKind::Send,
+                    0,
+                    target.0,
+                );
                 self.route_signal(
                     target,
                     SignalEnvelope::TracedMessage {
@@ -10165,16 +10484,15 @@ impl SchedulerShard {
                 }
             }
             KernelTurnEvent::Link { target } => {
-                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-                    self.flight_ring.record(
-                        self.sched_id,
-                        from_pid,
-                        sender_gates.1,
-                        FlightKind::Link,
-                        0,
-                        target.0,
-                    );
-                }
+                self.record_flight_event(
+                    sender_gates.0,
+                    from_pid,
+                    sender_gates.1,
+                    dreamvm_core_actor::DescheduleReason::None,
+                    FlightKind::Link,
+                    0,
+                    target.0,
+                );
                 if !self.route_signal(target, SignalEnvelope::Link { from: from_pid }) {
                     // A link signal that finds no process triggers a `noproc` exit signal from
                     // that process, queued behind the signals it sent the caller before exiting.
@@ -10420,6 +10738,12 @@ impl SchedulerShard {
                     }
                 }
                 if woke {
+                    let wake_ns = self.sample_now_ns();
+                    self.transition_slot_wait(
+                        slot_idx,
+                        dreamvm_core_actor::WaitBucket::RunQueueWait,
+                        wake_ns,
+                    );
                     self.run_queue.push_back(slot_idx);
                     if self.profile.is_some() {
                         self.emit_profile_proc(slot_idx, true);
@@ -10891,14 +11215,61 @@ impl SchedulerShard {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
         }
-        if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
-            self.flight_ring.record(
-                self.sched_id,
+        let exit_ns = self.sample_now_ns();
+        self.record_flight_event(
+            actor.hot.gates,
+            actor.hot.pid,
+            actor.hot.home_tag as u8,
+            dreamvm_core_actor::DescheduleReason::Exited,
+            FlightKind::Exit,
+            0,
+            reason.as_atom().unwrap_or(0) as u64,
+        );
+        self.transition_slot_wait(slot_idx, dreamvm_core_actor::WaitBucket::Exited, exit_ns);
+
+        // Freeze post-mortem `IncidentRecord` on abnormal exits (`reason != normal` and `reason != shutdown`).
+        let is_benign_exit = reason.as_atom().is_some_and(|a| {
+            a == ATOM_NORMAL || self.atoms.resolve(a).as_deref() == Some("shutdown")
+        });
+        if !is_benign_exit {
+            let mut merged = Vec::new();
+            for ring in self
+                .dir
+                .shard_flight_rings
+                .iter()
+                .take(self.dir.online_schedulers())
+            {
+                merged.extend(ring.snapshot_tail(512));
+            }
+            merged.sort_by_key(|e| (e.seq, e.sched_id));
+            let snap = FlightRing::extract_incident_from_events(merged, actor.hot.pid);
+            let wp = self
+                .dir
+                .slot_for_pid(actor.hot.pid)
+                .map(|s| s.wait_profile_snapshot(exit_ns))
+                .unwrap_or_default();
+            let reason_summary = match reason.as_atom().and_then(|a| self.atoms.resolve(a)) {
+                Some(name) => name,
+                None => format!("{reason:?}"),
+            };
+            let is_sens = actor
+                .exec
+                .cold_suspended
+                .as_deref()
+                .is_some_and(|c| c.sensitive);
+            let inspected_state = match &actor.exec.home {
+                ExecutionHome::RustService(svc) => svc.inspect_crash_summary(is_sens),
+                _ => None,
+            };
+            let _ = self.dir.incidents.record_incident(
+                exit_ns,
                 actor.hot.pid,
-                actor.hot.home_tag as u8,
-                FlightKind::Exit,
-                0,
-                reason.as_atom().unwrap_or(0) as u64,
+                self.sched_id,
+                reason_summary,
+                snap,
+                wp,
+                None,
+                inspected_state,
             );
         }
         // A thread home parked under a same-pid apply waits for it too.
@@ -11002,9 +11373,11 @@ impl SchedulerShard {
             }
         });
         self.dir.begin_exit(pid);
-        // Tables pass to their heirs before the exit is signalled (`on_exit_release_tables`).
+        // Tables pass to their heirs and owner-tracked Rust resources run `on_owner_down`
+        // BEFORE `drop(actor)` / GC `force_close` (`on_exit_release_tables` + `on_exit_owner_resources`).
         if let Some(subs) = self.dir.subsystems() {
             subs.on_exit_release_tables(pid);
+            subs.on_exit_owner_resources(pid, &reason);
         }
         for linked_pid in links {
             let _ = self.dir.send_signal(
@@ -11114,6 +11487,7 @@ impl SchedulerShard {
             .set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
         for i in 0..self.expired_pids.len() {
             let pid = self.expired_pids[i];
+            let mut timer_woke_slot: Option<u32> = None;
             if let Some(slot_idx) = self.local_index(pid)
                 && let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                 && actor.hot.pid == pid
@@ -11127,6 +11501,7 @@ impl SchedulerShard {
                     ) {
                         actor.hot.status = ActorStatus::Runnable;
                         self.run_queue.push_back(slot_idx);
+                        timer_woke_slot = Some(slot_idx);
                     }
                 } else if actor.hot.status == ActorStatus::WaitingTimer {
                     actor.hot.active_timer = TimerToken::NONE;
@@ -11150,7 +11525,16 @@ impl SchedulerShard {
                     }
                     actor.hot.status = ActorStatus::Runnable;
                     self.run_queue.push_back(slot_idx);
+                    timer_woke_slot = Some(slot_idx);
                 }
+            }
+            if let Some(slot_idx) = timer_woke_slot {
+                let wake_ns = self.sample_now_ns();
+                self.transition_slot_wait(
+                    slot_idx,
+                    dreamvm_core_actor::WaitBucket::RunQueueWait,
+                    wake_ns,
+                );
             }
         }
     }

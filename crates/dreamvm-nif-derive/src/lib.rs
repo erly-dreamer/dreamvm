@@ -28,6 +28,7 @@
 //! ```
 
 mod beam_codec;
+mod inspect_derive;
 
 use heck::ToSnakeCase;
 use proc_macro::TokenStream;
@@ -693,6 +694,30 @@ pub fn derive_native_request(input: TokenStream) -> TokenStream {
         .into()
 }
 
+// ===========================================================================
+// #[derive(Inspect)] + #[inspect(redact | skip | rename = "...")]
+// ===========================================================================
+
+/// Derive `Inspect`: render diagnostic state into a `SPACE_DETACHED` `HDR_FLATMAP`
+/// on demand, honoring `#[inspect(redact)]`, `#[inspect(skip)]`, and `#[inspect(rename = "...")]`.
+#[proc_macro_derive(Inspect, attributes(inspect))]
+pub fn derive_inspect(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    inspect_derive::expand_inspect(input, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeInspect, attributes(inspect))]
+pub fn derive_native_inspect(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    inspect_derive::expand_inspect(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
     let messaging_path = sdk_component_path(SdkComponent::Messaging, target);
@@ -997,16 +1022,27 @@ fn expand_resource(
     }
 
     let mut name: Option<String> = None;
+    let mut on_owner_down: Option<syn::ExprPath> = None;
     if !args.is_empty() {
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("name") {
                 if name.is_some() {
                     return Err(meta.error("duplicate `name` option"));
                 }
-                name = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+                let lit = meta.value()?.parse::<syn::LitStr>()?;
+                check_atom_length(&lit.value(), &lit)?;
+                name = Some(lit.value());
+                Ok(())
+            } else if meta.path.is_ident("on_owner_down") {
+                if on_owner_down.is_some() {
+                    return Err(meta.error("duplicate `on_owner_down` option"));
+                }
+                on_owner_down = Some(meta.value()?.parse::<syn::ExprPath>()?);
                 Ok(())
             } else {
-                Err(meta.error("unknown #[resource(...)] option; expected `name = \"...\"`"))
+                Err(meta.error(
+                    "unknown #[resource(...)] option; expected `name = \"...\"` or `on_owner_down = path`",
+                ))
             }
         });
         syn::parse::Parser::parse2(parser, args)?;
@@ -1064,6 +1100,41 @@ fn expand_resource(
         quote!(::core::option::Option::None)
     };
 
+    let (has_owner_down_const, auto_hook_fn, owner_down_impl) = match on_owner_down {
+        Some(hook_path) => (
+            quote!(const HAS_OWNER_DOWN: bool = true;),
+            quote! {
+                fn invoke_auto_owner_down(
+                    &self,
+                    __ctx: &mut dreamvm_resources::OwnerDownCtx<'_>,
+                    __owner: dreamvm_resources::CorePid,
+                ) {
+                    dreamvm_resources::dispatch_owner_down_hook(#hook_path, self, __ctx, __owner);
+                }
+            },
+            quote! {
+                impl dreamvm_resources::CoreOnOwnerDown for #ident {
+                    fn on_owner_down(&self, __owner: dreamvm_resources::CorePid) {
+                        let mut __ctx = dreamvm_resources::OwnerDownCtx::new(
+                            __owner,
+                            dreamvm_resources::ExitReasonView::new(::core::option::Option::None),
+                        );
+                        dreamvm_resources::dispatch_owner_down_hook(#hook_path, self, &mut __ctx, __owner);
+                    }
+
+                    fn on_owner_down_with_ctx(
+                        &self,
+                        __ctx: &mut dreamvm_resources::OwnerDownCtx<'_>,
+                        __owner: dreamvm_resources::CorePid,
+                    ) {
+                        dreamvm_resources::dispatch_owner_down_hook(#hook_path, self, __ctx, __owner);
+                    }
+                }
+            },
+        ),
+        None => (quote!(), quote!(), quote!()),
+    };
+
     Ok(quote! {
         #item_out
 
@@ -1075,19 +1146,37 @@ fn expand_resource(
             impl dreamvm_resources::NifResource for #ident {
                 const RESOURCE_NAME: &'static str = #name;
                 const LAYOUT_HASH: u64 = #layout_expr;
+                #has_owner_down_const
                 fn live_count() -> &'static ::std::sync::atomic::AtomicUsize {
                     static COUNT: ::std::sync::atomic::AtomicUsize =
                         ::std::sync::atomic::AtomicUsize::new(0);
                     &COUNT
                 }
+                fn leaked_destructors() -> &'static ::std::sync::atomic::AtomicUsize {
+                    static LEAKED: ::std::sync::atomic::AtomicUsize =
+                        ::std::sync::atomic::AtomicUsize::new(0);
+                    &LEAKED
+                }
+                #auto_hook_fn
                 #dev_reborrow_method
             }
+
+            #owner_down_impl
 
             dreamvm_resources::inventory::submit! {
                 dreamvm_resources::ResourceTypeInfo {
                     name: #name,
                     live: || dreamvm_resources::load_count(
                         <#ident as dreamvm_resources::NifResource>::live_count(),
+                    ),
+                }
+            }
+
+            dreamvm_resources::inventory::submit! {
+                dreamvm_resources::ResourceLeakedInfo {
+                    name: #name,
+                    leaked: || dreamvm_resources::load_count(
+                        <#ident as dreamvm_resources::NifResource>::leaked_destructors(),
                     ),
                 }
             }

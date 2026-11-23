@@ -290,6 +290,8 @@ pub(crate) fn install_core_vm_subsystems(
     if crate::dev_cmd::is_dev_mode_active() {
         crate::dev_cmd::attach_live_node_to_dev_session(vm, native_children.node().clone());
     }
+    let cs_arc = vm.code_server();
+    crate::daemon_cmd::register_live_crashdump_vm(vm.dir(), Some(&cs_arc), vm.atoms());
     CoreVmSubsystems {
         node,
         _native_children: native_children,

@@ -254,6 +254,30 @@ pub(super) struct PanicCapture {
     pub(super) logging_backend: std::sync::OnceLock<Arc<dreamvm_logging::Backend>>,
 }
 
+struct LiveVmCrashHandles {
+    dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+    code_server: std::sync::Weak<dreamvm_core_code::CodeServer>,
+    atoms: std::sync::Weak<dreamvm_core_word::AtomTable>,
+}
+
+static LIVE_VM_HANDLES: std::sync::Mutex<Option<LiveVmCrashHandles>> = std::sync::Mutex::new(None);
+
+/// Registers weak handles to the active CLI VM so `SIGUSR1`, `erlang:halt(Slogan)`, and
+/// fatal crashdumps populate live processes, schedulers, modules, `FlightRing`, and incidents.
+pub(crate) fn register_live_crashdump_vm(
+    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
+    code_server: Option<&Arc<dreamvm_core_code::CodeServer>>,
+    atoms: &Arc<dreamvm_core_word::AtomTable>,
+) {
+    *LIVE_VM_HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LiveVmCrashHandles {
+        dir: Arc::downgrade(dir),
+        code_server: code_server.map_or_else(std::sync::Weak::new, Arc::downgrade),
+        atoms: Arc::downgrade(atoms),
+    });
+}
+
 /// Install the allocator error hook that writes a crashdump before OOM abort.
 pub(super) fn install_oom_hook(
     path: Option<&std::path::Path>,
@@ -373,11 +397,43 @@ fn build_crashdump(
         format!("{secs}")
     };
 
-    let mut dump = dreamvm_logging::CrashDump::new(
-        slogan,
-        created,
-        format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
-    );
+    let mut dump = {
+        let handles = LIVE_VM_HANDLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|h| Some((h.dir.upgrade()?, h.code_server.upgrade(), h.atoms.upgrade()?)));
+        if let Some((dir, cs, atoms)) = handles {
+            let now_ns = dir
+                .real_time_origin()
+                .map_or(0, |o| o.elapsed().as_nanos() as u64);
+            let opts = dreamvm_core_exec::snapshot_cbor::SnapshotOptions {
+                slogan: slogan.to_string(),
+                created,
+                system_version: format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
+                collection_mode: "crash_frozen_atomic".to_string(),
+                tier: dreamvm_logging::crashdump::SnapshotTier::Full,
+                sections: Vec::new(),
+                max_procs: 16_384,
+                max_flight_events: 4_096,
+                max_bytes: 64 * 1024 * 1024,
+                now_ns,
+                incident_id: None,
+            };
+            dreamvm_core_exec::snapshot_cbor::capture_live_crashdump(
+                &dir,
+                cs.as_deref(),
+                &atoms,
+                &opts,
+            )
+        } else {
+            dreamvm_logging::CrashDump::new(
+                slogan,
+                created,
+                format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
+            )
+        }
+    };
     dump.triggering_thread = Some(crashdump_calling_thread());
 
     if let Some(backend) = logging_backend {

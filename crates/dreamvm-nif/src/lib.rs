@@ -27,11 +27,12 @@ pub use inventory;
 
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::{
-    BeamDecode, BeamEncode, Decode, Encode, Request, beam_module, resource,
+    BeamDecode, BeamEncode, Decode, Encode, Inspect, Request, beam_module, resource,
 };
 pub use dreamvm_resources::{
-    NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
-    ResourceState, resource_info_all, resource_info_one,
+    ExitReasonView, NifResource, OnOwnerDown, OwnerDownCtx, Resource, ResourceError, ResourceOwner,
+    ResourceOwnerError, ResourceState, resource_detailed_info_all, resource_detailed_info_one,
+    resource_info_all, resource_info_one,
 };
 pub use erly_symbols::{Atom, Pid, Port, Ref};
 pub use num_bigint::BigInt;
@@ -39,5 +40,5 @@ pub use num_bigint::BigInt;
 /// Trait-only path for facades that re-export derives separately.
 #[doc(hidden)]
 pub mod selected_traits {
-    pub use crate::core_codec::{BeamDecode as Decode, BeamEncode as Encode};
+    pub use crate::core_codec::{BeamDecode as Decode, BeamEncode as Encode, Inspect};
 }

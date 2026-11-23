@@ -35,8 +35,26 @@ pub trait NifResource: Send + Sync + 'static {
     /// alignment, and field names, types, and byte offsets.
     const LAYOUT_HASH: u64 = 0;
 
+    /// Whether `#[resource(on_owner_down = ...)]` declared an automatic owner-exit hook.
+    const HAS_OWNER_DOWN: bool = false;
+
     /// The host-process-wide live-instance counter for this Rust type.
     fn live_count() -> &'static AtomicUsize;
+
+    /// Host-process-wide counter of destructors for this resource type that panicked
+    /// inside `Drop` and were contained by `catch_unwind`.
+    fn leaked_destructors() -> &'static AtomicUsize {
+        static FALLBACK_LEAKED: AtomicUsize = AtomicUsize::new(0);
+        &FALLBACK_LEAKED
+    }
+
+    /// Invoked during the owning process's exit sweep when [`Self::HAS_OWNER_DOWN`] is `true`.
+    fn invoke_auto_owner_down(
+        &self,
+        _ctx: &mut crate::core_resource::OwnerDownCtx<'_>,
+        _owner: crate::core_resource::CorePid,
+    ) {
+    }
 
     /// Reborrows `&Self` from a type-erased `Arc` payload after layout verification (`ADR 0066`).
     #[doc(hidden)]
@@ -374,6 +392,17 @@ pub fn dev_dynamic_beam_imports_snapshot() -> Vec<(String, String, u32)> {
         .clone()
 }
 
+/// Companion registration tracking panicked/contained destructors per resource label.
+#[derive(Clone, Copy)]
+pub struct ResourceLeakedInfo {
+    /// The reported type label (matches `NifResource::RESOURCE_NAME`).
+    pub name: &'static str,
+    /// Reads the type's contained destructor-panic count.
+    pub leaked: fn() -> usize,
+}
+
+inventory::collect!(ResourceLeakedInfo);
+
 /// Read a host-process-wide snapshot of every registered resource label and its
 /// combined live count, sorted by name. Backs `dreamvm:resource_info/0`.
 #[must_use]
@@ -419,6 +448,65 @@ pub fn resource_info_one(name: &str) -> Option<usize> {
         }
     }
     found.then_some(count)
+}
+
+/// Read a host-process-wide snapshot of `(label, live_count, leaked_destructors)`
+/// across every registered resource label, sorted by name.
+#[must_use]
+pub fn resource_detailed_info_all() -> Vec<(&'static str, usize, usize)> {
+    let mut map: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    for rt in inventory::iter::<ResourceTypeInfo>() {
+        let entry = map.entry(rt.name).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add((rt.live)());
+    }
+    for rl in inventory::iter::<ResourceLeakedInfo>() {
+        let entry = map.entry(rl.name).or_insert((0, 0));
+        entry.1 = entry.1.saturating_add((rl.leaked)());
+    }
+    if HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
+        let table = DEV_RESOURCE_LAYOUTS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &(dyn_name, live) in &table.dynamic_counts {
+            let entry = map.entry(dyn_name).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(live());
+        }
+    }
+    map.into_iter()
+        .map(|(name, (live, leaked))| (name, live, leaked))
+        .collect()
+}
+
+/// Read `(live_count, leaked_destructors)` for a single registered label, or `None` if unregistered.
+#[must_use]
+pub fn resource_detailed_info_one(name: &str) -> Option<(usize, usize)> {
+    let mut found = false;
+    let mut live = 0usize;
+    let mut leaked = 0usize;
+    for rt in inventory::iter::<ResourceTypeInfo>() {
+        if rt.name == name {
+            found = true;
+            live = live.saturating_add((rt.live)());
+        }
+    }
+    for rl in inventory::iter::<ResourceLeakedInfo>() {
+        if rl.name == name {
+            found = true;
+            leaked = leaked.saturating_add((rl.leaked)());
+        }
+    }
+    if HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
+        let table = DEV_RESOURCE_LAYOUTS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &(dyn_name, dyn_live) in &table.dynamic_counts {
+            if dyn_name == name {
+                found = true;
+                live = live.saturating_add(dyn_live());
+            }
+        }
+    }
+    found.then_some((live, leaked))
 }
 
 /// Helper for `#[resource]`-generated and hand-written `live_count` impls:

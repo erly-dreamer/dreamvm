@@ -279,6 +279,75 @@ pub fn with_current_category<R>(category: AllocationCategory, f: impl FnOnce() -
     }
 }
 
+/// A standalone `128 B`-striped allocation account leased for an individual native
+/// actor or registered service cohort (`dreamvm_native:info/0,1` & `process_info(Pid, memory)`).
+///
+/// Entering a [`NativeAccount`] writes its `u16` slot into a destructor-free thread-local
+/// `Cell<u16>` with zero heap allocations, attributing all Rust heap allocations (`Box`, `Vec`,
+/// `String`, `HashMap`, etc.) made during that native poll and crediting them back on `free`
+/// regardless of which OS thread frees them.
+#[derive(Clone, Debug)]
+pub struct NativeAccount(Account);
+
+impl NativeAccount {
+    /// Leases a fresh `128 B`-striped origin slot, or returns [`AccountingError::OriginsExhausted`]
+    /// when all `MAX_ORIGINS` (`4,094`) slots are currently occupied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError::OriginsExhausted`] when no origin slot is free.
+    pub fn try_new() -> Result<Self, AccountingError> {
+        Account::try_new()
+            .map(Self)
+            .map_err(|_| AccountingError::OriginsExhausted)
+    }
+
+    /// An unattributed handle (`slot == 0`) used when origin slots are exhausted.
+    #[must_use]
+    pub fn none() -> Self {
+        Self(Account::none())
+    }
+
+    /// Raw `u16` origin slot identifier (`0` when unattributed).
+    #[inline]
+    #[must_use]
+    pub fn slot(&self) -> u16 {
+        self.0.slot()
+    }
+
+    /// Current live bytes attributed to this account across all 64 stripes.
+    #[must_use]
+    pub fn live_bytes(&self) -> usize {
+        self.0.snapshot_bytes()
+    }
+
+    /// Charges new allocations on the current thread to this account until the guard drops.
+    pub fn enter(&self) -> crate::AccountingScopeGuard {
+        scope::enter_account(self.0.clone())
+    }
+
+    /// Runs `f` with this account entered, restoring the outer scope on return or unwind.
+    pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.enter();
+        f()
+    }
+}
+
+/// Reads the live bytes currently attributed to `slot` (`0` for `slot == 0` or out-of-range),
+/// summing its 64 `128 B`-aligned stripes lock-free.
+#[must_use]
+pub fn origin_live_bytes(slot: u16) -> usize {
+    if slot == 0 || usize::from(slot) > crate::account::MAX_ORIGINS {
+        return 0;
+    }
+    let bytes = crate::account::live_bytes(slot);
+    if bytes > isize::MAX as usize {
+        0
+    } else {
+        bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -100,3 +100,33 @@ fn crashdump_on_missing_file_is_a_usage_error() {
         .code(2)
         .stderr(predicate::str::contains("cannot read"));
 }
+
+#[test]
+fn crashdump_query_supports_summary_and_section_tiers() {
+    let path = write_temp_crashdump();
+    let summary_out = dreamvm_cli()
+        .args(["crashdump", "query", path.to_str().unwrap(), "--tier", "summary"])
+        .assert()
+        .success();
+    let summary: serde_json::Value =
+        serde_json::from_slice(&summary_out.get_output().stdout).expect("summary JSON");
+    assert_eq!(summary["tier"], "summary");
+    assert_eq!(summary["counts"]["processes"], 1);
+
+    let sec_out = dreamvm_cli()
+        .args([
+            "crashdump",
+            "query",
+            path.to_str().unwrap(),
+            "--tier",
+            "section",
+            "--section",
+            "processes",
+        ])
+        .assert()
+        .success();
+    let sec: serde_json::Value =
+        serde_json::from_slice(&sec_out.get_output().stdout).expect("section JSON");
+    assert_eq!(sec["tier"], "section");
+    assert_eq!(sec["processes"][0]["registered_name"], "acceptance_counter");
+}

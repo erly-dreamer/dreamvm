@@ -188,7 +188,7 @@ pub mod __private {
 
     pub use crate::core_codec::{
         BeamDecode, BeamEncode, CachedAtomKey, CoreDecodeError, CoreEncodeError, FlatMapFieldCache,
-        TermSink, TurnDecoder,
+        Inspect, TermSink, TurnDecoder, render_inspect_to_detached_slab,
     };
     pub use crate::types::Request;
 

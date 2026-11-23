@@ -165,7 +165,11 @@ pub use kernel::{
     pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id, release_suspend_on_exit,
     send_tagged_reply, unpack_alias_ref_id,
 };
-pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
+pub use observability::{
+    ActorWaitProfile, DEFAULT_SCHED_FLIGHT_RING_SLOTS, DescheduleReason, FlightEvent, FlightKind,
+    FlightRing, IncidentId, IncidentRecord, IncidentRegistry, IncidentSnapshot, WaitBucket,
+    gate_bits,
+};
 
 // ============================================================================
 // 16-Byte `(rax, rdx)` `ScalarPair` `TurnOutcome`
@@ -1585,6 +1589,9 @@ pub fn refresh_trace_gates(gates: &mut u32, cold: &ColdSuspendedState) {
     }
     if (all_flags & (actor_trace_flags::TF_SCHED_MASK | actor_trace_flags::TF_EXITING)) != 0 {
         g |= gate_bits::TRACE_RUNNING;
+    }
+    if (g & gate_bits::INTERP_REQUIRED_MASK) != 0 {
+        g |= gate_bits::JIT_EXCLUDE;
     }
     *gates = g;
 }

@@ -160,6 +160,7 @@ pub struct VmContext {
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
     io_accounting: Arc<crate::io_accounting::IoAccounting>,
     env: Arc<crate::env_store::EnvStore>,
+    owners: Arc<crate::core_resource::CoreResourceOwnerRegistry>,
 }
 
 impl std::fmt::Debug for VmContext {
@@ -173,13 +174,32 @@ impl VmContext {
     /// environment table.
     #[must_use]
     pub fn new(env: Arc<crate::env_store::EnvStore>) -> Arc<Self> {
+        Self::with_owners(
+            env,
+            Arc::new(crate::core_resource::CoreResourceOwnerRegistry::new()),
+        )
+    }
+
+    /// Construct a context sharing an explicit [`crate::core_resource::CoreResourceOwnerRegistry`].
+    #[must_use]
+    pub fn with_owners(
+        env: Arc<crate::env_store::EnvStore>,
+        owners: Arc<crate::core_resource::CoreResourceOwnerRegistry>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             settings: Arc::new(VmSettings::new()),
             services: Arc::new(VmServices::new()),
             os_monitor: Arc::new(crate::os_monitor::OsMonitorState::default()),
             io_accounting: Arc::new(crate::io_accounting::IoAccounting::default()),
             env,
+            owners,
         })
+    }
+
+    /// The VM's resource owner registry.
+    #[must_use]
+    pub fn owners(&self) -> &Arc<crate::core_resource::CoreResourceOwnerRegistry> {
+        &self.owners
     }
 
     /// The VM's scalar settings.

@@ -1793,7 +1793,7 @@ fn run_with_bundle_provider_inner(mut provider: RuntimeBundleProvider) -> ExitCo
             )
         }
         Command::Inspect { what } => cmd_inspect(what),
-        Command::Crashdump(args) => crashdump_cmd::run(&args.file),
+        Command::Crashdump(args) => crashdump_cmd::dispatch(args),
         Command::Daemon(args) => {
             let bundle = provider.resolve();
             daemon_cmd::run_with_bundle(args, bundle)

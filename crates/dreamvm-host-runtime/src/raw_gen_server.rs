@@ -161,6 +161,31 @@ impl ReplyTo {
         Ok(())
     }
 
+    /// Replies `{Tag, value}` directly from a pre-rendered [`DetachedTerm`] without
+    /// transcoding through [`EtfTerm`].
+    pub(crate) fn reply_detached_in_turn(
+        self,
+        from: RawWord,
+        value: DetachedTerm,
+        sent: &mut TurnSends,
+    ) -> Result<(), ReplyError> {
+        let inner = &self.node.core.inner;
+        if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ReplyError::VmStopped);
+        }
+        let mut temp = RegionOwner::with_capacity(32, 8);
+        let reply = value.materialize_into(&mut temp);
+        let tag = self.tag.materialize_into(&mut temp);
+        let wrapped = alloc_tuple(&mut temp, &[tag, reply]);
+        let message = DetachedTerm::from_owner(&mut temp, wrapped);
+        match self.alias {
+            Some(alias) if alias & ALIAS_REF_FLAG != 0 => sent.push(SentTo::Alias(alias), message),
+            _ if self.client.as_pid().is_some() => sent.push(SentTo::Process(self.client), message),
+            _ => self.deliver_to_pid(from, message),
+        }
+        Ok(())
+    }
+
     /// `{Tag, value}`, with the caller's exact tag.
     fn message(&self, value: &EtfTerm) -> Result<DetachedTerm, ReplyError> {
         let inner = &self.node.core.inner;

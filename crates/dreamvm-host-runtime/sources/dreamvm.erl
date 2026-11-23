@@ -20,7 +20,9 @@
          code_info/0, code_info/1,
          resource_info/0, resource_info/1,
          blocking_pool_info/0,
-         native_info/0, native_info/1]).
+         native_info/0, native_info/1,
+         snapshot/1,
+         incident_info/1]).
 
 spawn_native(Type, Arguments) ->
     case start(Type, Arguments, Type) of
@@ -83,4 +85,10 @@ native_info() ->
     erlang:nif_error(undefined).
 
 native_info(_PidOrContinuation) ->
+    erlang:nif_error(undefined).
+
+snapshot(_Opts) ->
+    erlang:nif_error(undefined).
+
+incident_info(_IncidentId) ->
     erlang:nif_error(undefined).

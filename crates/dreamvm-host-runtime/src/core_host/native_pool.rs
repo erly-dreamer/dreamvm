@@ -418,6 +418,11 @@ impl NativeShardState {
                 return false;
             };
             let pid = actor.hot.pid;
+            let origin_slot = self
+                .dir
+                .slot_for_pid(pid)
+                .map_or(0, |s| s.native_origin_slot());
+            let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
             let out = poll_native_home_turn(
                 actor,
                 &self.atoms,
@@ -523,7 +528,17 @@ impl NativeShardState {
             th.bridge.notify_actor_terminated();
         }
         if let Some(core_pid) = CorePid::from_raw(actor_pid) {
-            let _ = self.owners.fire_owner_down(core_pid);
+            let reason_str = if normal {
+                "normal".to_owned()
+            } else {
+                value_or_reason
+                    .as_atom()
+                    .and_then(|a| self.atoms.resolve(a))
+                    .unwrap_or_else(|| format!("{value_or_reason:?}"))
+            };
+            let _ = self
+                .owners
+                .fire_owner_down_with_reason(core_pid, Some(&reason_str));
         }
 
         // The name is free before linked processes see the exit.

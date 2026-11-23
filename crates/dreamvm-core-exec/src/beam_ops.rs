@@ -1256,6 +1256,8 @@ fn eval_core_bif_slot(
                     }),
                     bad_culprit: RawWord::nil(),
                 };
+                let _active_pid_guard =
+                    dreamvm_resources::core_resource::enter_active_actor_pid(self_pid.0);
                 let ret = CoreBifRegistry::call(slot, &mut cenv, arg_slice);
                 if ret == CompatOutcome::cold_bif_ret() {
                     let Some(cold) = take_pending_cold_outcome() else {
@@ -1462,6 +1464,8 @@ pub fn try_eval_jit_core_bif_fast(
                 }),
                 bad_culprit: RawWord::nil(),
             };
+            let _active_pid_guard =
+                dreamvm_resources::core_resource::enter_active_actor_pid(self_pid.0);
             let ret = CoreBifRegistry::call(slot, &mut cenv, &small_args[..n]);
             if ret == CompatOutcome::cold_bif_ret() {
                 let Some(cold) = take_pending_cold_outcome() else {

@@ -379,6 +379,14 @@ impl<A: GlobalAlloc> Allocator<A> {
 // global allocator.
 static OBSERVED: OnceLock<&'static dyn DirectProvider> = OnceLock::new();
 
+/// Whether [`Allocator::observe_global`] has confirmed that a `dreamvm_alloc::Allocator`
+/// is installed as the process-wide `#[global_allocator]`.
+#[inline]
+#[must_use]
+pub fn is_global_observed() -> bool {
+    OBSERVED.get().is_some()
+}
+
 impl<A: GlobalAlloc + Sync + 'static> Allocator<A> {
     /// Confirms that this instance is the installed global allocator, and
     /// from then on lets [`OriginAllocator`] handles charge through it

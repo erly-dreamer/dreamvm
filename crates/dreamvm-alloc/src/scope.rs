@@ -126,8 +126,38 @@ fn enter(scope: Option<Scope>) -> AccountingScopeGuard {
     }
 }
 
+/// Fast stack-scoped guard switching `ORIGIN` (`Cell<u16>`) to `slot` (`0` = no-op)
+/// and restoring the previous `u16` slot on `Drop` (`0` borrows, `0` `Arc` clones).
+pub struct OriginSlotGuard {
+    prev: Option<u16>,
+}
+
+impl Drop for OriginSlotGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev {
+            ORIGIN.with(|o| o.set(prev));
+        }
+    }
+}
+
+/// Switches the active thread's `OriginAlloc` `u16` slot when `slot != 0` (`no-op` when `0`).
+#[inline(always)]
+#[must_use]
+pub fn enter_origin_slot(slot: u16) -> OriginSlotGuard {
+    if slot == 0 {
+        return OriginSlotGuard { prev: None };
+    }
+    let prev = ORIGIN.with(|o| o.replace(slot));
+    OriginSlotGuard { prev: Some(prev) }
+}
+
 pub(crate) fn enter_context(context: AccountingContext) -> AccountingScopeGuard {
     enter(Some(Scope::Context(context)))
+}
+
+pub(crate) fn enter_account(account: Account) -> AccountingScopeGuard {
+    enter(Some(Scope::Account(account)))
 }
 
 /// Runs `f` with no scope, so its allocations are host allocations.

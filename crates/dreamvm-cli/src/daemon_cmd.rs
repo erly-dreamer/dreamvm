@@ -98,6 +98,7 @@ pub(crate) use dist_bringup::DistBringup;
 mod erlexec;
 mod init_args;
 mod signals;
+pub(crate) use signals::register_live_crashdump_vm;
 mod sys_config;
 
 /// Initial environment policy for a CLI-started VM.

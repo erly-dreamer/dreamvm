@@ -91,8 +91,8 @@ pub use nif_resource::{
     register_dev_resource_layout_shaped,
 };
 pub use nif_resource::{
-    NifResource, ResourceReloadAction, ResourceTypeInfo, ServiceReloadAction, resource_info_all,
-    resource_info_one,
+    NifResource, ResourceLeakedInfo, ResourceReloadAction, ResourceTypeInfo, ServiceReloadAction,
+    resource_detailed_info_all, resource_detailed_info_one, resource_info_all, resource_info_one,
 };
 pub use sendfile_source::{
     IMMUTABLE_SENDFILE_HANDLE_MAGIC, SendfileSource, SendfileSourceLookup,

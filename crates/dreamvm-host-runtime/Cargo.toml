@@ -55,6 +55,7 @@ dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-fiber = { path = "../dreamvm-fiber" }

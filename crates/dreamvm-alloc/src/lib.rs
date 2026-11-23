@@ -45,14 +45,15 @@ mod scope;
 
 pub use accounting::{
     AccountingContext, AccountingError, AllocationCategory, AllocationSnapshot, GlobalObservation,
-    VmAccounting, with_current_category,
+    NativeAccount, VmAccounting, origin_live_bytes, with_current_category,
 };
 #[cfg(feature = "count-allocations")]
 pub use provider::thread_allocations;
 pub use provider::{
-    Allocator, OriginAllocator, capture_allocator, flush_thread_caches, use_thread_caches,
+    Allocator, OriginAllocator, capture_allocator, flush_thread_caches, is_global_observed,
+    use_thread_caches,
 };
-pub use scope::{AccountingScopeGuard, capture_context};
+pub use scope::{AccountingScopeGuard, OriginSlotGuard, capture_context, enter_origin_slot};
 
 /// The crate's own tests run with the observing allocator installed, as the
 /// CLI does.

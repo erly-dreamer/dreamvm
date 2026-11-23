@@ -12,7 +12,9 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1377,6 +1379,12 @@ pub struct NativeProcess {
     pub pending: NativePending,
     /// The registered type atom of a child started from BEAM, if any.
     pub type_name: Option<u32>,
+    /// `OriginAlloc` `u16` slot leased for this native actor (`0` when unattributed).
+    pub origin_slot: u16,
+    /// VM `RegionOwner` heap bytes (`total_heap_words * 8`).
+    pub vm_heap_bytes: u64,
+    /// Pending mailbox + inbound signal queue depth.
+    pub queue_depth: u32,
 }
 
 // `PidSlot::proc_flags_bits` layout, owned here. The owning scheduler publishes the
@@ -1477,6 +1485,16 @@ pub struct PidSlot {
     pub parked_frame_mods: [AtomicU32; 8],
     /// `true` iff the parked call/catch stack holds `> 8` distinct `mod_id`s.
     pub parked_frame_overflow: AtomicBool,
+    /// `OriginAlloc` `u16` account slot attributed to a native Rust process (`0` for BEAM).
+    pub native_origin_slot: AtomicU16,
+    /// Active [`crate::WaitBucket`] (`0..=4`), single-writer on the owning scheduler.
+    wait_bucket: AtomicU8,
+    /// Timestamp (`ns`) when the actor entered `wait_bucket`.
+    wait_since_ns: AtomicU64,
+    pub executing_ns: AtomicU64,
+    pub run_queue_wait_ns: AtomicU64,
+    pub receive_wait_ns: AtomicU64,
+    pub trap_offload_wait_ns: AtomicU64,
 }
 
 /// Computes the 2-bit 64-bit bloom mask for `mod_id` published in [`PidSlot::frame_mod_bloom`].
@@ -1521,7 +1539,103 @@ impl PidSlot {
             parked_caller_mod_pc: AtomicU64::new(u64::MAX),
             parked_frame_mods: core::array::from_fn(|_| AtomicU32::new(u32::MAX)),
             parked_frame_overflow: AtomicBool::new(false),
+            native_origin_slot: AtomicU16::new(0),
+            wait_bucket: AtomicU8::new(crate::WaitBucket::RunQueueWait as u8),
+            wait_since_ns: AtomicU64::new(0),
+            executing_ns: AtomicU64::new(0),
+            run_queue_wait_ns: AtomicU64::new(0),
+            receive_wait_ns: AtomicU64::new(0),
+            trap_offload_wait_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Binds a `dreamvm_alloc::NativeAccount` `u16` slot to this process for
+    /// `process_info(Pid, memory)` and `dreamvm_native:info/0,1`.
+    #[inline]
+    pub fn set_native_origin_slot(&self, slot: u16) {
+        self.native_origin_slot.store(slot, Ordering::Release);
+    }
+
+    /// Reads the `OriginAlloc` `u16` slot bound to this process (`0` if BEAM/unattributed).
+    #[inline]
+    #[must_use]
+    pub fn native_origin_slot(&self) -> u16 {
+        self.native_origin_slot.load(Ordering::Acquire)
+    }
+
+    /// Exact Rust heap bytes currently attributed to this process via `OriginAlloc`.
+    #[inline]
+    #[must_use]
+    pub fn native_rust_heap_bytes(&self) -> usize {
+        dreamvm_alloc::origin_live_bytes(self.native_origin_slot())
+    }
+
+    /// Single-writer 4-bucket wait-profile transition on the owning scheduler (`0` `LOCK` RMWs).
+    #[inline]
+    pub fn transition_wait_bucket(&self, next: crate::WaitBucket, now_ns: u64) {
+        let prev = crate::WaitBucket::from_u8(self.wait_bucket.load(Ordering::Relaxed));
+        let since = self.wait_since_ns.load(Ordering::Relaxed);
+        if since != 0 && now_ns > since {
+            let delta = now_ns - since;
+            match prev {
+                crate::WaitBucket::Executing => {
+                    let cur = self.executing_ns.load(Ordering::Relaxed);
+                    self.executing_ns
+                        .store(cur.saturating_add(delta), Ordering::Relaxed);
+                }
+                crate::WaitBucket::RunQueueWait => {
+                    let cur = self.run_queue_wait_ns.load(Ordering::Relaxed);
+                    self.run_queue_wait_ns
+                        .store(cur.saturating_add(delta), Ordering::Relaxed);
+                }
+                crate::WaitBucket::ReceiveWait => {
+                    let cur = self.receive_wait_ns.load(Ordering::Relaxed);
+                    self.receive_wait_ns
+                        .store(cur.saturating_add(delta), Ordering::Relaxed);
+                }
+                crate::WaitBucket::TrapOffloadWait => {
+                    let cur = self.trap_offload_wait_ns.load(Ordering::Relaxed);
+                    self.trap_offload_wait_ns
+                        .store(cur.saturating_add(delta), Ordering::Relaxed);
+                }
+                crate::WaitBucket::Exited => {}
+            }
+        }
+        self.wait_bucket.store(next as u8, Ordering::Relaxed);
+        self.wait_since_ns.store(now_ns, Ordering::Relaxed);
+    }
+
+    /// Reads a point-in-time 4-bucket wait profile for this process, adding any
+    /// in-flight duration in the currently active bucket up to `now_ns`.
+    #[must_use]
+    pub fn wait_profile_snapshot(&self, now_ns: u64) -> crate::ActorWaitProfile {
+        let mut prof = crate::ActorWaitProfile {
+            executing_ns: self.executing_ns.load(Ordering::Relaxed),
+            run_queue_wait_ns: self.run_queue_wait_ns.load(Ordering::Relaxed),
+            receive_wait_ns: self.receive_wait_ns.load(Ordering::Relaxed),
+            trap_offload_wait_ns: self.trap_offload_wait_ns.load(Ordering::Relaxed),
+        };
+        let cur = crate::WaitBucket::from_u8(self.wait_bucket.load(Ordering::Relaxed));
+        let since = self.wait_since_ns.load(Ordering::Relaxed);
+        if since != 0 && now_ns > since {
+            let delta = now_ns - since;
+            match cur {
+                crate::WaitBucket::Executing => {
+                    prof.executing_ns = prof.executing_ns.saturating_add(delta);
+                }
+                crate::WaitBucket::RunQueueWait => {
+                    prof.run_queue_wait_ns = prof.run_queue_wait_ns.saturating_add(delta);
+                }
+                crate::WaitBucket::ReceiveWait => {
+                    prof.receive_wait_ns = prof.receive_wait_ns.saturating_add(delta);
+                }
+                crate::WaitBucket::TrapOffloadWait => {
+                    prof.trap_offload_wait_ns = prof.trap_offload_wait_ns.saturating_add(delta);
+                }
+                crate::WaitBucket::Exited => {}
+            }
+        }
+        prof
     }
 
     /// Records the `{M, F, A}` a process starts in (`p->u.initial`,
@@ -1580,6 +1694,10 @@ impl PidSlot {
         self.initial_call_arity.store(0, Ordering::Relaxed);
         self.frame_mod_bloom.store(0, Ordering::Relaxed);
         self.parked_caller_mod_pc.store(u64::MAX, Ordering::Relaxed);
+        for slot in &self.parked_frame_mods {
+            slot.store(u32::MAX, Ordering::Relaxed);
+        }
+        self.parked_frame_overflow.store(false, Ordering::Relaxed);
         self.total_heap_words.store(0, Ordering::Relaxed);
         self.minor_gc_count.store(0, Ordering::Relaxed);
         self.msg_queue_len.store(0, Ordering::Relaxed);
@@ -1588,6 +1706,14 @@ impl PidSlot {
         self.max_heap_packed
             .store(MaxHeapSize::DEFAULT.pack(), Ordering::Relaxed);
         self.off_heap_message_queue.store(false, Ordering::Relaxed);
+        self.native_origin_slot.store(0, Ordering::Relaxed);
+        self.wait_bucket
+            .store(crate::WaitBucket::RunQueueWait as u8, Ordering::Relaxed);
+        self.wait_since_ns.store(0, Ordering::Relaxed);
+        self.executing_ns.store(0, Ordering::Relaxed);
+        self.run_queue_wait_ns.store(0, Ordering::Relaxed);
+        self.receive_wait_ns.store(0, Ordering::Relaxed);
+        self.trap_offload_wait_ns.store(0, Ordering::Relaxed);
         self.has_signals.store(false, Ordering::Release);
         self.dirty_queued.store(0, Ordering::Release);
         self.state.store(
@@ -2452,6 +2578,11 @@ pub trait CoreSubsystemHooks: Send + Sync {
     /// observes the exit finds the heir owning the table, and the heir receives
     /// `'ETS-TRANSFER'` before the process's `'EXIT'` and `'DOWN'`.
     fn on_exit_release_tables(&self, dead_pid: RawWord) {}
+
+    /// Invoked during an owner process's exit sweep **strictly before** `drop(actor)`
+    /// retires its heap `ColdCustodyTable`, so `#[resource(on_owner_down = ...)]`
+    /// hooks run deterministically before GC-driven `force_close` (`E2.1`).
+    fn on_exit_owner_resources(&self, dead_pid: RawWord, reason: &DetachedTerm) {}
 
     /// A process has exited with `reason`. `seq_token` is the `seq_trace` token it
     /// held, which its link exits to other nodes carry.
@@ -3324,6 +3455,10 @@ pub struct PidSlotDirectory {
     subsystems: RwLock<Option<Arc<dyn CoreSubsystemHooks>>>,
     /// VM-wide `erlang:statistics/1` state.
     pub statistics: VmStatistics,
+    /// Per-scheduler `2 MiB` (`65,536 × 32 B`) single-writer `FlightRing`s.
+    pub shard_flight_rings: Vec<Arc<crate::FlightRing>>,
+    /// Bounded registry of crash-frozen [`crate::IncidentRecord`]s (`dreamvm:incident_info/1`).
+    pub incidents: crate::IncidentRegistry,
 }
 
 impl PidSlotDirectory {
@@ -3336,6 +3471,13 @@ impl PidSlotDirectory {
         let count = num_schedulers.clamp(1, 1024);
         let shards = (0..count)
             .map(|i| SchedulerShardDir::new(i as u16, 8))
+            .collect();
+        let shard_flight_rings = (0..count)
+            .map(|_| {
+                Arc::new(crate::FlightRing::with_capacity_pow2(
+                    crate::DEFAULT_SCHED_FLIGHT_RING_SLOTS,
+                ))
+            })
             .collect();
         Arc::new(Self {
             shards,
@@ -3374,7 +3516,26 @@ impl PidSlotDirectory {
             subsystems_epoch: AtomicU64::new(0),
             subsystems: RwLock::new(None),
             statistics: VmStatistics::new(),
+            shard_flight_rings,
+            incidents: crate::IncidentRegistry::new(),
         })
+    }
+
+    /// Merges coherent events across all per-scheduler `FlightRing`s ordered by `(ts/seq)`.
+    #[must_use]
+    pub fn snapshot_all_flight_rings(&self, max_per_shard: usize) -> Vec<crate::FlightEvent> {
+        let mut merged = Vec::new();
+        for ring in &self.shard_flight_rings {
+            merged.extend(ring.snapshot_tail(max_per_shard));
+        }
+        merged.sort_by_key(|ev| (ev.seq, ev.sched_id));
+        merged
+    }
+
+    /// Resolves the registered native type atom for `pid`, if any.
+    #[must_use]
+    pub fn native_type_name_of(&self, pid: RawWord) -> Option<u32> {
+        self.native_type_name(pid)
     }
 
     /// Marks whether every scheduler shard runs on its own dedicated OS thread
@@ -4542,12 +4703,19 @@ impl PidSlotDirectory {
     /// The native view of one live process, or `None` for a BEAM or dead pid.
     #[must_use]
     pub fn native_process(&self, pid: RawWord) -> Option<NativeProcess> {
-        let (kind, pending) = self.slot_for_pid(pid)?.native_state()?;
+        let slot = self.slot_for_pid(pid)?;
+        let (kind, pending) = slot.native_state()?;
         Some(NativeProcess {
             pid,
             kind,
             pending,
             type_name: self.native_type_name(pid),
+            origin_slot: slot.native_origin_slot(),
+            vm_heap_bytes: slot.total_heap_words.load(Ordering::Acquire).saturating_mul(8),
+            queue_depth: slot
+                .msg_queue_len
+                .load(Ordering::Acquire)
+                .saturating_add(slot.pending_signals.load(Ordering::Acquire)),
         })
     }
 
@@ -4571,6 +4739,15 @@ impl PidSlotDirectory {
                     kind,
                     pending,
                     type_name: None,
+                    origin_slot: slot.native_origin_slot(),
+                    vm_heap_bytes: slot
+                        .total_heap_words
+                        .load(Ordering::Acquire)
+                        .saturating_mul(8),
+                    queue_depth: slot
+                        .msg_queue_len
+                        .load(Ordering::Acquire)
+                        .saturating_add(slot.pending_signals.load(Ordering::Acquire)),
                 });
             }
         }
@@ -4586,7 +4763,7 @@ impl PidSlotDirectory {
         out
     }
 
-    fn native_type_name(&self, pid: RawWord) -> Option<u32> {
+    pub fn native_type_name(&self, pid: RawWord) -> Option<u32> {
         self.native_type_names
             .lock()
             .unwrap_or_else(|e| e.into_inner())

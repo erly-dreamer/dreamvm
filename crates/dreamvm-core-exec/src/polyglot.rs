@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use dreamvm_core_actor::{
     ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
-    DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
-    LocalTimerWheel, OriginMonitor, PidSlotDirectory, ProcessEffect, SentTo, ServiceTurnStep,
-    SuspendedContinuation, TerminateReport, ThreadOutboundEffect, TurnOutcome,
+    DescheduleReason, DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing,
+    HomeTag, LocalTimerWheel, OriginMonitor, PidSlotDirectory, ProcessEffect, SentTo,
+    ServiceTurnStep, SuspendedContinuation, TerminateReport, ThreadOutboundEffect, TurnOutcome,
     alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits, rust_panic_exit_reason,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
@@ -43,6 +43,9 @@ pub fn poll_polyglot_home_turn(
     timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
+    local_ring: &FlightRing,
+    local_seq: &mut u64,
+    now_ns: u64,
     self_term_out: &mut Option<DetachedTerm>,
 ) -> TurnOutcome {
     // A panic while an apply outcome was delivered selected this exit.
@@ -50,12 +53,16 @@ pub fn poll_polyglot_home_turn(
         *self_term_out = Some(reason);
         return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
     }
+    let origin_slot = dir
+        .slot_for_pid(actor.hot.pid)
+        .map_or(0, |s| s.native_origin_slot());
     let first_event = events.len();
     let mut direct_sends = Vec::new();
     let mut named_sends = Vec::new();
     let send_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
     let turn = catch_unwind(AssertUnwindSafe(|| {
         let _caught = CaughtDispatch::new();
+        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
         drive_home_turn(
             sched_id,
             actor,
@@ -64,6 +71,9 @@ pub fn poll_polyglot_home_turn(
             timer_wheel,
             events,
             flight_ring,
+            local_ring,
+            local_seq,
+            now_ns,
             self_term_out,
             send_traced.then_some(&mut direct_sends),
             &mut named_sends,
@@ -206,6 +216,9 @@ fn drive_home_turn(
     timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
+    local_ring: &FlightRing,
+    local_seq: &mut u64,
+    now_ns: u64,
     self_term_out: &mut Option<DetachedTerm>,
     traced_sends: Option<&mut Vec<(SentTo, DetachedTerm)>>,
     named_sends: &mut Vec<(usize, u32)>,
@@ -213,6 +226,8 @@ fn drive_home_turn(
     let pid = actor.hot.pid;
     let atom_gen_call = atoms.intern("$gen_call");
     let atom_gen_cast = atoms.intern("$gen_cast");
+    let mirror_flight = (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+        && !std::ptr::eq(local_ring, flight_ring);
 
     // 1. Retire any `Drop`-cancelled `PendingRequest`s BEFORE inspecting `MailboxQueue`!
     drain_retired_pending_requests(actor, events);
@@ -227,7 +242,18 @@ fn drive_home_turn(
                 .mailbox
                 .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
             {
-                if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                local_ring.record_local(
+                    local_seq,
+                    sched_id,
+                    pid,
+                    actor.hot.home_tag as u8,
+                    DescheduleReason::None,
+                    FlightKind::Recv,
+                    actor.hot.reds,
+                    msg.0,
+                    now_ns,
+                );
+                if mirror_flight {
                     flight_ring.record(
                         sched_id,
                         pid,
@@ -408,7 +434,18 @@ fn drive_home_turn(
                 else {
                     return TurnOutcome::WAITING_RECV;
                 };
-                if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                local_ring.record_local(
+                    local_seq,
+                    sched_id,
+                    pid,
+                    actor.hot.home_tag as u8,
+                    DescheduleReason::None,
+                    FlightKind::Recv,
+                    actor.hot.reds,
+                    msg.0,
+                    now_ns,
+                );
+                if mirror_flight {
                     flight_ring.record(
                         sched_id,
                         pid,
@@ -418,6 +455,12 @@ fn drive_home_turn(
                         msg.0,
                     );
                 }
+                let is_sens = actor
+                    .exec
+                    .cold_suspended
+                    .as_deref()
+                    .is_some_and(|c| c.sensitive);
+                svc.set_sensitive_hint(is_sens);
                 svc.step_message(
                     pid,
                     msg,
@@ -670,6 +713,9 @@ fn drive_home_turn(
             &args,
             catch_exceptions,
             flight_ring,
+            local_ring,
+            local_seq,
+            now_ns,
             self_term_out,
         );
     }
@@ -858,6 +904,9 @@ fn enter_same_pid_beam_apply(
     args: &[RawWord],
     catch_exceptions: bool,
     flight_ring: &FlightRing,
+    local_ring: &FlightRing,
+    local_seq: &mut u64,
+    now_ns: u64,
     self_term_out: &mut Option<DetachedTerm>,
 ) -> TurnOutcome {
     let mod_atom = atoms.intern(mod_name);
@@ -893,14 +942,28 @@ fn enter_same_pid_beam_apply(
     ));
     let (mod_id, entry_pc) = (u32::MAX, 0);
 
-    if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+    let aux = ((mod_atom as u64) << 32) | (fun_atom as u64);
+    local_ring.record_local(
+        local_seq,
+        sched_id,
+        actor.hot.pid,
+        actor.hot.home_tag as u8,
+        DescheduleReason::None,
+        FlightKind::BoundaryCross,
+        actor.hot.reds,
+        aux,
+        now_ns,
+    );
+    if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+        && !std::ptr::eq(local_ring, flight_ring)
+    {
         flight_ring.record(
             sched_id,
             actor.hot.pid,
             actor.hot.home_tag as u8,
             FlightKind::BoundaryCross,
             actor.hot.reds,
-            ((mod_atom as u64) << 32) | (fun_atom as u64),
+            aux,
         );
     }
 
@@ -946,14 +1009,19 @@ fn enter_same_pid_beam_apply(
 
 /// Checks if a completed or faulted `BeamHome` turn actually returns into a parked same-pid
 /// Rust `SuspendedContinuation` (`gate_bits::SUSPENDED_CONT`). Returns `true` if resumed!
+#[allow(clippy::too_many_arguments)]
 pub fn try_resume_suspended_continuation(
     sched_id: u16,
     actor: &mut Actor,
     is_fault: bool,
     ret_or_fault_code: u64,
     atoms: &AtomTable,
+    dir: &PidSlotDirectory,
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
+    local_ring: &FlightRing,
+    local_seq: &mut u64,
+    now_ns: u64,
 ) -> bool {
     if (actor.hot.gates & gate_bits::SUSPENDED_CONT) == 0 {
         return false;
@@ -1003,7 +1071,20 @@ pub fn try_resume_suspended_continuation(
         actor.exec.x_ext = Vec::new_in(OriginAlloc::new()).into_boxed_slice();
     }
 
-    if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+    local_ring.record_local(
+        local_seq,
+        sched_id,
+        actor.hot.pid,
+        actor.hot.home_tag as u8,
+        DescheduleReason::None,
+        FlightKind::BoundaryCross,
+        actor.hot.reds,
+        0,
+        now_ns,
+    );
+    if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+        && !std::ptr::eq(local_ring, flight_ring)
+    {
         flight_ring.record(
             sched_id,
             actor.hot.pid,
@@ -1014,8 +1095,12 @@ pub fn try_resume_suspended_continuation(
         );
     }
 
+    let origin_slot = dir
+        .slot_for_pid(actor.hot.pid)
+        .map_or(0, |s| s.native_origin_slot());
     let delivered = catch_unwind(AssertUnwindSafe(|| {
         let _caught = CaughtDispatch::new();
+        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
         deliver_boundary_to_current_home(actor, boundary, events);
     }));
     if let Err(payload) = delivered {

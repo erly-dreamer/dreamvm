@@ -10,7 +10,9 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use dreamvm_logging::crashdump::{CrashDumpError, crashdump_to_json, read_crashdump};
+use dreamvm_logging::crashdump::{
+    CrashDumpError, SnapshotTier, crashdump_to_json, query_crashdump_json, read_crashdump,
+};
 
 /// Exit 0: dump read and rendered.
 const EXIT_SUCCESS: u8 = 0;
@@ -19,11 +21,85 @@ const EXIT_USAGE: u8 = 2;
 /// Exit 3: the file is not a valid / compatible DREAM crashdump.
 const EXIT_BAD_DUMP: u8 = 3;
 
-/// Arguments for `dreamvm crashdump`.
+/// Arguments for `dreamvm crashdump` and `dreamvm crashdump query`.
 #[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct CrashdumpArgs {
+    /// Structured query subcommand (`dreamvm crashdump query <file> ...`).
+    #[command(subcommand)]
+    pub command: Option<CrashdumpSubcommand>,
     /// Path to a DREAM CBOR or OTP text crashdump file.
+    pub file: Option<std::path::PathBuf>,
+}
+
+/// Subcommands under `dreamvm crashdump`.
+#[derive(clap::Subcommand)]
+pub enum CrashdumpSubcommand {
+    /// Query a DREAM CBOR crashdump by tier (`summary | section | full`) and section filter.
+    Query(CrashdumpQueryArgs),
+}
+
+/// Arguments for `dreamvm crashdump query`.
+#[derive(clap::Args)]
+pub struct CrashdumpQueryArgs {
+    /// Path to a DREAM CBOR crashdump or `dreamvm:snapshot/1` file.
     pub file: std::path::PathBuf,
+    /// Detail tier: `summary` (`<= 4 KiB`), `section`, or `full`.
+    #[arg(long, default_value = "summary")]
+    pub tier: String,
+    /// Section(s) to project (`processes`, `schedulers`, `memory`, `ets`, `modules`, `ports`,
+    /// `flight_ring`, `wait_profiles`, `incidents`, `native_actors`, `shadow_stacks`, `recent_log`, `build_info`).
+    #[arg(long = "section", value_delimiter = ',')]
+    pub sections: Vec<String>,
+    /// Optional per-section item limit override.
+    #[arg(long = "max-items")]
+    pub max_items: Option<usize>,
+}
+
+/// Dispatch `dreamvm crashdump <file>` or `dreamvm crashdump query ...`.
+pub fn dispatch(args: CrashdumpArgs) -> ExitCode {
+    if let Some(CrashdumpSubcommand::Query(q)) = args.command {
+        return run_query(&q);
+    }
+    let Some(file) = args.file else {
+        eprintln!("error: missing crashdump file path (usage: dreamvm crashdump <FILE> or dreamvm crashdump query <FILE>)");
+        return ExitCode::from(EXIT_USAGE);
+    };
+    run(&file)
+}
+
+/// Execute `dreamvm crashdump query` over a CBOR crashdump or `dreamvm:snapshot/1` artifact.
+pub fn run_query(q: &CrashdumpQueryArgs) -> ExitCode {
+    let Some(tier) = SnapshotTier::parse(&q.tier) else {
+        eprintln!(
+            "error: invalid --tier {:?} (expected summary, section, or full)",
+            q.tier
+        );
+        return ExitCode::from(EXIT_USAGE);
+    };
+    let bytes = match std::fs::read(&q.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", q.file.display());
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    match read_crashdump(bytes.as_slice()) {
+        Ok(dump) => {
+            println!(
+                "{}",
+                query_crashdump_json(&dump, tier, &q.sections, q.max_items)
+            );
+            ExitCode::from(EXIT_SUCCESS)
+        }
+        Err(e) => {
+            eprintln!(
+                "error: {} is not a usable DREAM CBOR crashdump: {e}",
+                q.file.display()
+            );
+            ExitCode::from(EXIT_BAD_DUMP)
+        }
+    }
 }
 
 /// Read the crashdump at `path`, validate its format, and print it as pretty

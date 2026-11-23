@@ -119,6 +119,7 @@ fn duration_to_ms_ceil(dur: Duration) -> u64 {
 struct OwnerDownOnDrop {
     owners: Arc<CoreResourceOwnerRegistry>,
     pid: CorePid,
+    _account: dreamvm_alloc::NativeAccount,
 }
 
 impl Drop for OwnerDownOnDrop {
@@ -873,9 +874,42 @@ pub(crate) struct CoreNodeInner {
     pub(crate) on_stop_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     pub(crate) backend: CorePoolBackend,
     pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) cohort_accounts: Mutex<HashMap<u32, Arc<dreamvm_alloc::NativeAccount>>>,
 }
 
 impl CoreNodeInner {
+    /// Leases a per-process `OriginAlloc` `NativeAccount` (`u16` slot) and publishes it
+    /// on `PidSlot`, falling back to a shared cohort account keyed by `cohort_atom`
+    /// when `4,094` distinct accounts are active simultaneously.
+    pub(crate) fn lease_native_account(
+        &self,
+        raw_pid: RawWord,
+        cohort_atom: u32,
+    ) -> (u16, dreamvm_alloc::NativeAccount) {
+        if let Ok(acct) = dreamvm_alloc::NativeAccount::try_new() {
+            let slot_id = acct.slot();
+            if let Some(slot) = self.dir.slot_for_pid(raw_pid) {
+                slot.set_native_origin_slot(slot_id);
+            }
+            return (slot_id, acct);
+        }
+        let mut cohorts = self
+            .cohort_accounts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = cohorts.entry(cohort_atom).or_insert_with(|| {
+            Arc::new(
+                dreamvm_alloc::NativeAccount::try_new()
+                    .unwrap_or_else(|_| dreamvm_alloc::NativeAccount::none()),
+            )
+        });
+        let slot_id = shared.slot();
+        if let Some(slot) = self.dir.slot_for_pid(raw_pid) {
+            slot.set_native_origin_slot(slot_id);
+        }
+        (slot_id, dreamvm_alloc::NativeAccount::none())
+    }
+
     /// The local node's incarnation number.
     #[inline]
     pub(crate) fn creation(&self) -> u32 {
@@ -2143,6 +2177,8 @@ fn notify_erl_signal_server(
 /// through the waker it polls with; BEAM actors never pay for this.
 struct EnterTokio<F> {
     handle: tokio::runtime::Handle,
+    origin_slot: u16,
+    owner: Option<CoreResourceOwner>,
     future: Pin<Box<F>>,
 }
 
@@ -2152,7 +2188,14 @@ impl<F: Future> Future for EnterTokio<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
         let _entered = this.handle.enter();
-        this.future.as_mut().poll(cx)
+        let _acct = dreamvm_alloc::enter_origin_slot(this.origin_slot);
+        match &this.owner {
+            Some(owner) => dreamvm_resources::core_resource::with_core_resource_owner(
+                owner.clone(),
+                || this.future.as_mut().poll(cx),
+            ),
+            None => this.future.as_mut().poll(cx),
+        }
     }
 }
 
@@ -2339,6 +2382,7 @@ impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
             let guard = OwnerDownOnDrop {
                 owners: Arc::clone(&self.inner.owners),
                 pid: cpid,
+                _account: dreamvm_alloc::NativeAccount::none(),
             };
             self.cached_owner = Some((owner, guard));
         }
@@ -2798,6 +2842,7 @@ impl FiberCoroutine for StackfulFiberDriver {
             let guard = OwnerDownOnDrop {
                 owners: Arc::clone(&self.inner.owners),
                 pid: cpid,
+                _account: dreamvm_alloc::NativeAccount::none(),
             };
             self.cached_owner = Some((owner, guard));
         }
@@ -3623,6 +3668,13 @@ pub(crate) fn link_at_spawn(dir: &PidSlotDirectory, parent: RawWord, child: RawW
 }
 
 impl CoreNode {
+    /// Returns the underlying `PidSlotDirectory` for VM-level diagnostic tests and snapshots.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn inner_dir_for_diagnostics(&self) -> &Arc<PidSlotDirectory> {
+        &self.inner.dir
+    }
+
     /// The BEAM code server as of its latest change, or `None` before the pool starts.
     #[cfg(feature = "beam")]
     pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
@@ -3892,14 +3944,19 @@ impl CoreNode {
 
         let (target, young_cap, old_cap, init_mod, init_fun, init_arity) = match spec.kind {
             CoreProcessSpecKind::Async(factory) => {
+                let cohort = self.inner.atoms.intern("async_task");
+                let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
                 let inner = Arc::clone(&self.inner);
                 let home = AsyncFutureHome::new(raw_pid, Arc::clone(dir), move |handle| {
+                    let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
                     let cpid =
                         CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
                     let owner = inner.owners.owner_for(cpid);
+                    let poll_owner = owner.clone();
                     let drop_guard = OwnerDownOnDrop {
                         owners: Arc::clone(&inner.owners),
                         pid: cpid,
+                        _account: account,
                     };
                     let tokio = inner.tokio.clone();
                     let ctx = CoreAsyncCtx {
@@ -3909,6 +3966,8 @@ impl CoreNode {
                     };
                     EnterTokio {
                         handle: tokio,
+                        origin_slot,
+                        owner: Some(poll_owner),
                         future: Box::pin(async move {
                             let _keep = drop_guard;
                             factory(ctx).await
@@ -3925,7 +3984,9 @@ impl CoreNode {
                 )
             }
             CoreProcessSpecKind::Thread { body, finalizer } => {
-                match self.start_thread_home(raw_pid, body, finalizer) {
+                let cohort = self.inner.atoms.intern("thread");
+                let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
+                match self.start_thread_home(raw_pid, origin_slot, account, body, finalizer) {
                     Ok(bridge) => (
                         SpawnTarget::RustThread(bridge),
                         128,
@@ -3941,16 +4002,45 @@ impl CoreNode {
                 }
             }
             CoreProcessSpecKind::Fiber(coro_builder) => {
-                struct BoxedCoro(Box<dyn FiberCoroutine>);
+                let cohort = self.inner.atoms.intern("fiber");
+                let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
+                let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
+                let owner = self.inner.owners.owner_for(cpid);
+                let drop_guard = OwnerDownOnDrop {
+                    owners: Arc::clone(&self.inner.owners),
+                    pid: cpid,
+                    _account: account,
+                };
+                struct BoxedCoro {
+                    _guard: OwnerDownOnDrop,
+                    owner: CoreResourceOwner,
+                    origin_slot: u16,
+                    inner: Box<dyn FiberCoroutine>,
+                }
                 impl FiberCoroutine for BoxedCoro {
                     fn resume(&mut self, ctx: &mut FiberCtx<'_>) -> FiberStep {
-                        self.0.resume(ctx)
+                        let _acct = dreamvm_alloc::enter_origin_slot(self.origin_slot);
+                        dreamvm_resources::core_resource::with_core_resource_owner(
+                            self.owner.clone(),
+                            || self.inner.resume(ctx),
+                        )
                     }
                     fn pinned_roots_mut(&mut self) -> &mut [RawWord] {
-                        self.0.pinned_roots_mut()
+                        self.inner.pinned_roots_mut()
                     }
                 }
-                let coro = BoxedCoro(coro_builder(Arc::clone(&self.inner)));
+                let inner_coro = {
+                    let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+                    dreamvm_resources::core_resource::with_core_resource_owner(owner.clone(), || {
+                        coro_builder(Arc::clone(&self.inner))
+                    })
+                };
+                let coro = BoxedCoro {
+                    _guard: drop_guard,
+                    owner,
+                    origin_slot,
+                    inner: inner_coro,
+                };
                 (
                     SpawnTarget::RustFiber(Box::new(coro)),
                     64,
@@ -4005,6 +4095,8 @@ impl CoreNode {
     fn start_thread_home(
         &self,
         pid: RawWord,
+        origin_slot: u16,
+        account: dreamvm_alloc::NativeAccount,
         body: ThreadBodyFn,
         finalizer: Option<ThreadFinalizerFn>,
     ) -> Result<Arc<ThreadBridge>, CoreSpawnError> {
@@ -4023,22 +4115,28 @@ impl CoreNode {
         let join = std::thread::Builder::new()
             .name(format!("dream-thread-home-{}", pid.0))
             .spawn(move || {
+                dreamvm_alloc::use_thread_caches();
                 let _tokio = inner.tokio.enter();
+                let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
                 let mut tctx = ThreadCtx::new(pid, Arc::clone(&thread_bridge), wake);
                 let cpid = CorePid::from_raw(pid).unwrap_or_else(|| CorePid::new(0, 1));
+                let owner_handle = inner.owners.owner_for(cpid);
                 let owner_down = OwnerDownOnDrop {
                     owners: Arc::clone(&inner.owners),
                     pid: cpid,
+                    _account: account,
                 };
                 let mut ctx = CoreThreadCtx {
                     raw_ctx: &mut tctx,
                     inner: Arc::clone(&inner),
-                    owner: inner.owners.owner_for(cpid),
+                    owner: owner_handle.clone(),
                     unread_stash: VecDeque::new(),
                 };
                 let ran = catch_unwind(AssertUnwindSafe(|| {
                     let _caught = CaughtDispatch::new();
-                    body(&mut ctx)
+                    dreamvm_resources::core_resource::with_core_resource_owner(owner_handle, || {
+                        body(&mut ctx)
+                    })
                 }));
                 drop(ctx);
                 let result = ran.unwrap_or_else(|payload| {
@@ -4101,8 +4199,17 @@ impl CoreNode {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(CoreSpawnError::ProcessLimitReached)?;
-        let mut adapter = CoreTypedServiceAdapter::new(state, Arc::clone(&self.inner));
-        if let Err(reason) = adapter.run_init(raw_pid) {
+        let cohort = self.inner.atoms.intern("dreamvm_native_service");
+        let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
+        let mut adapter = {
+            let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+            CoreTypedServiceAdapter::new(state, Arc::clone(&self.inner))
+        };
+        let init_res = {
+            let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+            adapter.run_init(raw_pid)
+        };
+        if let Err(reason) = init_res {
             self.inner.dir.release_pid(raw_pid);
             return Err(CoreSpawnError::InitFailed(reason));
         }
@@ -4167,6 +4274,14 @@ impl CoreNode {
             fn trap_exit(&self) -> bool {
                 self.inner.trap_exit()
             }
+
+            fn set_sensitive_hint(&mut self, sensitive: bool) {
+                self.inner.set_sensitive_hint(sensitive);
+            }
+
+            fn inspect_crash_summary(&self, sensitive: bool) -> Option<String> {
+                self.inner.inspect_crash_summary(sensitive)
+            }
         }
 
         let svc_box: Box<dyn ServiceHomeObj> = Box::new(GuardedSvc {
@@ -4174,6 +4289,7 @@ impl CoreNode {
             _guard: OwnerDownOnDrop {
                 owners: Arc::clone(&self.inner.owners),
                 pid: cpid,
+                _account: account,
             },
         });
 
@@ -4224,11 +4340,15 @@ impl CoreNode {
         let (sched_id, raw_pid, slot_idx) = dir
             .try_reserve_pid_round_robin()
             .ok_or(CoreScopeError::Spawn(CoreSpawnError::ProcessLimitReached))?;
+        let cohort = self.inner.atoms.intern("with_process");
+        let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
         let (home, handle) = AsyncFutureHome::external(raw_pid, Arc::clone(dir));
         let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
+        let owner_handle = self.inner.owners.owner_for(cpid);
         let _owner_down = OwnerDownOnDrop {
             owners: Arc::clone(&self.inner.owners),
             pid: cpid,
+            _account: account,
         };
         let mut guard = ExternalScopeGuard {
             handle: handle.clone(),
@@ -4260,10 +4380,12 @@ impl CoreNode {
         let ctx = CoreAsyncCtx {
             handle: handle.clone(),
             inner: Arc::clone(&self.inner),
-            owner: self.inner.owners.owner_for(cpid),
+            owner: owner_handle.clone(),
         };
         let mut body = EnterTokio {
             handle: self.inner.tokio.clone(),
+            origin_slot,
+            owner: Some(owner_handle),
             future: Box::pin(body(&ctx)),
         };
         let out = core::future::poll_fn(|cx| {
@@ -5055,6 +5177,7 @@ pub(crate) struct HostBeamSubsystems {
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: SharedColdResourceTable,
+    owners: Arc<CoreResourceOwnerRegistry>,
     /// An upper layer's hooks, such as distribution, consulted after these.
     /// Installed at most once, so every process exit reads it without a lock.
     external: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
@@ -5155,6 +5278,19 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
 
     fn on_exit_release_tables(&self, dead_pid: RawWord) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
+    }
+
+    fn on_exit_owner_resources(&self, dead_pid: RawWord, reason: &DetachedTerm) {
+        if let Some(cpid) = CorePid::from_raw(dead_pid) {
+            let reason_str = reason
+                .as_atom()
+                .and_then(|a| self.atoms.resolve(a))
+                .unwrap_or_else(|| format!("{reason:?}"));
+            let _ = self
+                .owners
+                .fire_owner_down_with_reason(cpid, Some(&reason_str));
+        }
+        self.with_ext((), |ext| ext.on_exit_owner_resources(dead_pid, reason));
     }
 
     fn drain_resource_finalizers(
@@ -5992,7 +6128,10 @@ impl CoreVm {
                     .map_err(CoreBootError::OsSignals)?,
                 );
             }
-            let vm_context = dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&env_store));
+            let vm_context = dreamvm_resources::vm_settings::VmContext::with_owners(
+                Arc::clone(&env_store),
+                Arc::clone(&owners),
+            );
             if config.unicode_printable_range {
                 vm_context
                     .settings()
@@ -6006,6 +6145,7 @@ impl CoreVm {
                 rustler_lease: lease.clone(),
                 atoms: Arc::clone(&atoms),
                 resources: (*shared_resources).clone(),
+                owners: Arc::clone(&owners),
                 external: std::sync::OnceLock::new(),
                 vm_context,
                 os_signal_scope: os_signals
@@ -6099,6 +6239,7 @@ impl CoreVm {
             on_stop_hooks: Mutex::new(Vec::new()),
             backend,
             thread_joins: Mutex::new(Vec::new()),
+            cohort_accounts: Mutex::new(HashMap::new()),
         });
         Ok(Self {
             node: CoreNode { inner },
@@ -6188,6 +6329,7 @@ impl CoreVm {
             on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
             thread_joins: Mutex::new(Vec::new()),
+            cohort_accounts: Mutex::new(HashMap::new()),
         });
         Ok(Self {
             node: CoreNode { inner },
@@ -6249,6 +6391,7 @@ impl CoreVm {
             on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Beam(Mutex::new(None)),
             thread_joins: Mutex::new(Vec::new()),
+            cohort_accounts: Mutex::new(HashMap::new()),
         });
         Ok(Self {
             node: CoreNode { inner },

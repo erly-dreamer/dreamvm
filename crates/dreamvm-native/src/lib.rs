@@ -822,8 +822,8 @@ pub mod resources {
     //! # Ok::<(), ResourceError>(())
     //! ```
     pub use dreamvm_nif::{
-        NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
-        ResourceState,
+        ExitReasonView, NifResource, OnOwnerDown, OwnerDownCtx, Resource, ResourceError,
+        ResourceOwner, ResourceOwnerError, ResourceState,
     };
     pub use dreamvm_nif_derive::{NativeResource as Resource, native_resource as resource};
     pub use dreamvm_resources::core_resource::CorePid;
@@ -850,7 +850,7 @@ pub mod dev {
 }
 
 pub mod introspection {
-    //! Typed views of DREAM process and memory state.
+    //! Typed views of DREAM process and memory state, plus on-demand `Inspect` rendering.
     //!
     //! **Stability: experimental.** Field sets and names may still change.
     //!
@@ -859,8 +859,13 @@ pub mod introspection {
     //! [`Node::memory_stats`](crate::process::Node::memory_stats) returns VM
     //! [`MemoryStats`]. Both have explicit `_blocking` twins for synchronous
     //! hosts and report [`IntrospectionError`] once the VM has stopped.
-    //! Rust-owned heap memory is not included.
+    //!
+    //! Derive [`macro@Inspect`] (`#[inspect(redact)]`, `#[inspect(skip)]`) on
+    //! service or process state structs so `dreamvm_native:get_state/1,2` and
+    //! crashdumps render live fields without runtime overhead on normal turns.
     pub use dreamvm_host_runtime::{IntrospectionError, MemoryStats, ProcessSummary};
+    pub use dreamvm_nif::core_codec::{DynInspect, Inspect, render_inspect_to_detached_slab};
+    pub use dreamvm_nif_derive::NativeInspect as Inspect;
 }
 
 /// Compiles the Rust snippets in the SDK reference pages and guides.
@@ -946,6 +951,7 @@ pub mod prelude {
     pub use crate::embed::{
         AtomLimit, LimitError, ProcessLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig,
     };
+    pub use crate::introspection::{DynInspect, Inspect};
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
         Atom, FiberExit, HandleCall, NoMessage, Node, NodeName, Pid, ProcessHandle, ProcessSpec,

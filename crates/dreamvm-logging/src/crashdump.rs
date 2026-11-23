@@ -172,6 +172,29 @@ pub struct CrashDump {
     /// provenance exposed by `dreamvm:build_info/0`.
     #[serde(default)]
     pub build_info: Option<BuildInfoSection>,
+    /// Epistemic trust preface (`live_two_pass | crash_frozen_atomic | sim_deterministic`),
+    /// tier (`summary | section | full`), `FlightRing` coverage bounds, and truncation totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preface: Option<SnapshotPreface>,
+    /// Coherent events from per-scheduler `FlightRing`s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flight_ring: Vec<FlightEventEntry>,
+    /// Per-actor 4-bucket wall/virtual wait profiles (`executing`, `run_queue_wait`,
+    /// `receive_wait`, `trap_offload_wait`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_profiles: Vec<WaitProfileEntry>,
+    /// Crash-frozen `IncidentId(u64)` bundles (`dreamvm:incident_info/1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incidents: Vec<IncidentEntry>,
+    /// Native Rust process attribution, `#[derive(Inspect)]` states, and panic backtraces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_actors: Vec<NativeActorEntry>,
+    /// Tail-call-preserving `ShadowRing` stack frames (`DBG-2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadow_stacks: Vec<ShadowStackEntry>,
+    /// Explicit `{dreamvm_truncated, Reason, OmittedBytes}` markers emitted during capture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncations: Vec<TruncationMarker>,
 }
 
 impl CrashDump {
@@ -204,6 +227,13 @@ impl CrashDump {
             memory: None,
             recent_log: Vec::new(),
             build_info: None,
+            preface: None,
+            flight_ring: Vec::new(),
+            wait_profiles: Vec::new(),
+            incidents: Vec::new(),
+            native_actors: Vec::new(),
+            shadow_stacks: Vec::new(),
+            truncations: Vec::new(),
         }
     }
 
@@ -956,6 +986,377 @@ pub fn read_crashdump<R: Read>(r: R) -> Result<CrashDump, CrashDumpError> {
 pub fn crashdump_to_json(dump: &CrashDump) -> String {
     serde_json::to_string_pretty(dump)
         .unwrap_or_else(|e| format!("{{\"error\":\"crashdump JSON render failed: {e}\"}}"))
+}
+
+// ---------------------------------------------------------------------------
+// Unified Live & Post-Mortem Snapshot Extensions (`dreamvm:snapshot/1`, `crashdump query`, `mcp`)
+// ---------------------------------------------------------------------------
+
+/// Tiered query granularity shared across `dreamvm:snapshot/1`, `dreamvm crashdump query`, and `dreamvm mcp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotTier {
+    /// Compact top-card summary (`<= 4 KiB` target).
+    Summary,
+    /// Selected named sections with bounded per-section budgets.
+    Section,
+    /// Unabridged dump across all requested sections.
+    Full,
+}
+
+impl SnapshotTier {
+    /// Parse `"summary" | "section" | "full"`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "summary" => Some(Self::Summary),
+            "section" => Some(Self::Section),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase atom/JSON label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Section => "section",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Epistemic collection mode embedded at the top of every live snapshot or crashdump.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPreface {
+    /// `"live_two_pass" | "crash_frozen_atomic" | "sim_deterministic"`.
+    pub collection_mode: String,
+    /// `"summary" | "section" | "full"`.
+    pub tier: String,
+    /// Correlated `IncidentId` when triggered by a crash/incident.
+    #[serde(default)]
+    pub incident_id: Option<u64>,
+    /// Per-scheduler `FlightRing` coverage bounds.
+    #[serde(default)]
+    pub flight_ring_coverage: Vec<FlightRingCoverage>,
+    /// Number of items truncated by bounds enforcement.
+    #[serde(default)]
+    pub truncated_items: u64,
+    /// Total bytes omitted across truncated items.
+    #[serde(default)]
+    pub omitted_bytes: u64,
+}
+
+/// Per-scheduler `FlightRing` coverage window metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlightRingCoverage {
+    /// Scheduler index (`0`-based).
+    pub sched_id: u16,
+    /// Ring slot capacity (`65,536` default).
+    pub capacity: u64,
+    /// Total events written since boot.
+    pub written_events: u64,
+    /// Earliest timestamp (`ns`) observed on this ring.
+    pub first_ts_ns: u64,
+    /// Latest timestamp (`ns`) observed on this ring.
+    pub last_ts_ns: u64,
+}
+
+/// Serializable `FlightEvent` entry in the unified CBOR/JSON schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlightEventEntry {
+    /// Monotonic sequence number within the scheduler ring.
+    pub seq: u64,
+    /// Scheduler index.
+    pub sched_id: u16,
+    /// Event kind (`sched_in`, `sched_out`, `send`, `recv`, `spawn`, `exit`, `link`, `gc`, `dirty`, `boundary_cross`).
+    pub kind: String,
+    /// Deschedule reason (`none`, `preempt`, `recv_wait`, `trap_offload`, `yield`, `exited`).
+    pub deschedule_reason: String,
+    /// Actor PID display string.
+    pub actor_pid: String,
+    /// Peer PID or auxiliary scalar detail.
+    pub peer_or_aux: u64,
+    /// Reductions associated with the slice/event.
+    pub reductions: u32,
+    /// Execution home tag (`0` = BEAM, `1..=5` = Rust homes).
+    pub home_tag: u8,
+}
+
+/// Serializable 4-bucket wait profile for one actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitProfileEntry {
+    /// Actor PID display string.
+    pub pid: String,
+    /// Nanoseconds spent executing turns.
+    pub executing_ns: u64,
+    /// Nanoseconds spent runnable waiting on scheduler run queues.
+    pub run_queue_wait_ns: u64,
+    /// Nanoseconds spent parked waiting on mailbox/timers.
+    pub receive_wait_ns: u64,
+    /// Nanoseconds spent parked on trap/async/dirty offloads.
+    pub trap_offload_wait_ns: u64,
+}
+
+/// Serializable crash-frozen incident summary (`IncidentId(u64)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentEntry {
+    /// Monotonic `IncidentId`.
+    pub incident_id: u64,
+    /// Timestamp (`ns`) when frozen.
+    pub timestamp_ns: u64,
+    /// Crashed process PID string.
+    pub crashed_pid: String,
+    /// Owning scheduler index.
+    pub sched_id: u16,
+    /// Exit reason summary.
+    pub exit_reason: String,
+    /// Unique recent sender PIDs extracted from `FlightRing`.
+    #[serde(default)]
+    pub recent_senders: Vec<String>,
+    /// Frozen causal/scheduler events involving `crashed_pid`.
+    #[serde(default)]
+    pub events: Vec<FlightEventEntry>,
+    /// Wait profile of `crashed_pid` at exit.
+    pub wait_profile: Option<WaitProfileEntry>,
+    /// Captured Rust panic backtrace when exited via `{rust_panic, _}`.
+    #[serde(default)]
+    pub native_backtrace: Option<String>,
+    /// Rendered `#[derive(Inspect)]` state when available.
+    #[serde(default)]
+    pub inspected_state: Option<String>,
+}
+
+/// Serializable native Rust actor entry (`=proc_native_state` / `dreamvm_native:info`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeActorEntry {
+    /// Process PID string.
+    pub pid: String,
+    /// Registered type atom or home kind (`async`, `gen_server`, `fiber`, `thread`).
+    pub type_name: String,
+    /// Execution home (`async`, `thread`, `fiber`, `service`, `with_process`).
+    pub home: String,
+    /// VM `RegionOwner` heap bytes.
+    pub vm_heap_bytes: u64,
+    /// Exact `OriginAlloc` attributed Rust heap bytes.
+    pub rust_heap_bytes: u64,
+    /// Current suspend point (`none`, `await_mailbox`, `beam_reentry`).
+    pub suspend_point: String,
+    /// Held owner-tracked resources `(label, count)`.
+    #[serde(default)]
+    pub held_resources: Vec<(String, u64)>,
+    /// Rendered `#[derive(Inspect)]` diagnostic state (`$redacted` / `$opaque` / map summary).
+    #[serde(default)]
+    pub inspected_state: Option<String>,
+    /// Post-unwind Rust backtrace if exited via `{rust_panic, _}`.
+    #[serde(default)]
+    pub panic_backtrace: Option<String>,
+}
+
+/// Serializable `ShadowRing` tail-call history entry (`DBG-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowStackEntry {
+    /// Process PID string.
+    pub pid: String,
+    /// Collapsed head + rolling tail frames (`M:F/A` + repeat count).
+    #[serde(default)]
+    pub frames: Vec<String>,
+    /// Number of middle frames elided between head and tail windows.
+    pub elided_gap: u64,
+}
+
+/// Explicit `{dreamvm_truncated, Reason, OmittedBytes}` marker produced by bounded capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TruncationMarker {
+    /// Section or field where truncation occurred (e.g. `"max_procs"`, `"max_bytes"`).
+    pub reason: String,
+    /// Exact byte or item count omitted.
+    pub omitted_bytes: u64,
+}
+
+impl TruncationMarker {
+    /// Formats the canonical BEAM diagnostic marker string `{dreamvm_truncated, Reason, OmittedBytes}`.
+    #[must_use]
+    pub fn to_beam_marker_string(&self) -> String {
+        format!(
+            "{{dreamvm_truncated, {}, {}}}",
+            self.reason, self.omitted_bytes
+        )
+    }
+}
+
+/// Truncate a UTF-8 diagnostic string to `max_bytes` on a character boundary, returning
+/// an explicit [`TruncationMarker`] when bytes were omitted.
+#[must_use]
+pub fn truncate_diagnostic_str(
+    input: &str,
+    max_bytes: usize,
+    reason: &str,
+) -> (String, Option<TruncationMarker>) {
+    if input.len() <= max_bytes {
+        return (input.to_string(), None);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !input.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let omitted = (input.len() - cut) as u64;
+    let marker = TruncationMarker {
+        reason: reason.to_string(),
+        omitted_bytes: omitted,
+    };
+    let rendered = format!("{}...{}", &input[..cut], marker.to_beam_marker_string());
+    (rendered, Some(marker))
+}
+
+/// Project a [`CrashDump`] into tiered JSON (`summary | section | full`) with optional
+/// section filtering (`processes`, `schedulers`, `memory`, `ets`, `modules`, `ports`,
+/// `flight_ring`, `wait_profiles`, `incidents`, `native_actors`, `shadow_stacks`, `recent_log`, `build_info`).
+///
+/// Shared across `dreamvm crashdump query` and `dreamvm mcp`.
+pub fn query_crashdump_value(
+    dump: &CrashDump,
+    tier: SnapshotTier,
+    sections: &[String],
+    max_items: Option<usize>,
+) -> serde_json::Value {
+    let limit = max_items.unwrap_or(match tier {
+        SnapshotTier::Summary => 10,
+        SnapshotTier::Section => 100,
+        SnapshotTier::Full => usize::MAX,
+    });
+    let wants = |name: &str| -> bool {
+        sections.is_empty() || sections.iter().any(|s| s == name || s == "all")
+    };
+
+    if tier == SnapshotTier::Summary && sections.is_empty() {
+        let mut top_reds: Vec<&ProcessInfo> = dump.processes.iter().collect();
+        top_reds.sort_by_key(|p| std::cmp::Reverse(p.reductions.unwrap_or(0)));
+        top_reds.truncate(limit.min(5));
+
+        let mut top_q: Vec<&ProcessInfo> = dump.processes.iter().collect();
+        top_q.sort_by_key(|p| std::cmp::Reverse(p.message_queue_len.unwrap_or(0)));
+        top_q.truncate(limit.min(5));
+
+        let incident_cards: Vec<serde_json::Value> = dump
+            .incidents
+            .iter()
+            .take(limit.min(5))
+            .map(|inc| {
+                serde_json::json!({
+                    "incident_id": inc.incident_id,
+                    "crashed_pid": inc.crashed_pid,
+                    "sched_id": inc.sched_id,
+                    "exit_reason": inc.exit_reason,
+                    "recent_senders": inc.recent_senders,
+                    "event_count": inc.events.len(),
+                })
+            })
+            .collect();
+
+        return serde_json::json!({
+            "magic": dump.magic,
+            "version": dump.version,
+            "tier": "summary",
+            "slogan": dump.slogan,
+            "created": dump.created,
+            "system_version": dump.system_version,
+            "triggering_thread": dump.triggering_thread,
+            "preface": dump.preface,
+            "counts": {
+                "schedulers": dump.schedulers.len(),
+                "processes": dump.processes.len(),
+                "native_actors": dump.native_actors.len(),
+                "modules": dump.modules.len(),
+                "ets_tables": dump.ets_tables.len(),
+                "ports": dump.ports.len(),
+                "flight_ring_events": dump.flight_ring.len(),
+                "wait_profiles": dump.wait_profiles.len(),
+                "incidents": dump.incidents.len(),
+                "recent_log": dump.recent_log.len(),
+                "truncations": dump.truncations.len(),
+            },
+            "memory": dump.memory,
+            "top_reductions_processes": top_reds,
+            "top_mailbox_processes": top_q,
+            "incidents": incident_cards,
+            "truncations": dump.truncations,
+        });
+    }
+
+    if tier == SnapshotTier::Full && sections.is_empty() {
+        return serde_json::to_value(dump).unwrap_or(serde_json::Value::Null);
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert("magic".into(), serde_json::json!(dump.magic));
+    map.insert("version".into(), serde_json::json!(dump.version));
+    map.insert("tier".into(), serde_json::json!(tier.as_str()));
+    if wants("summary") || wants("header") {
+        map.insert("slogan".into(), serde_json::json!(dump.slogan));
+        map.insert("created".into(), serde_json::json!(dump.created));
+        map.insert("system_version".into(), serde_json::json!(dump.system_version));
+        map.insert("preface".into(), serde_json::json!(dump.preface));
+    }
+    let mut extra_truncations: Vec<TruncationMarker> = dump.truncations.clone();
+    macro_rules! insert_bounded_vec {
+        ($key:literal, $vec:expr) => {
+            if wants($key) {
+                let total = $vec.len();
+                let take_n = total.min(limit);
+                if total > take_n {
+                    extra_truncations.push(TruncationMarker {
+                        reason: concat!("section_", $key, "_max_items").to_string(),
+                        omitted_bytes: (total - take_n) as u64,
+                    });
+                }
+                let slice: Vec<_> = $vec.iter().take(take_n).collect();
+                map.insert($key.into(), serde_json::json!(slice));
+            }
+        };
+    }
+    insert_bounded_vec!("schedulers", dump.schedulers);
+    insert_bounded_vec!("processes", dump.processes);
+    insert_bounded_vec!("modules", dump.modules);
+    insert_bounded_vec!("ets_tables", dump.ets_tables);
+    if wants("ets") && !map.contains_key("ets_tables") {
+        let slice: Vec<_> = dump.ets_tables.iter().take(limit).collect();
+        map.insert("ets_tables".into(), serde_json::json!(slice));
+    }
+    insert_bounded_vec!("ports", dump.ports);
+    if wants("memory") {
+        map.insert("memory".into(), serde_json::json!(dump.memory));
+    }
+    if wants("node") || wants("distribution") {
+        map.insert("node".into(), serde_json::json!(dump.node));
+    }
+    if wants("build_info") {
+        map.insert("build_info".into(), serde_json::json!(dump.build_info));
+    }
+    insert_bounded_vec!("recent_log", dump.recent_log);
+    insert_bounded_vec!("flight_ring", dump.flight_ring);
+    insert_bounded_vec!("wait_profiles", dump.wait_profiles);
+    insert_bounded_vec!("incidents", dump.incidents);
+    insert_bounded_vec!("native_actors", dump.native_actors);
+    insert_bounded_vec!("shadow_stacks", dump.shadow_stacks);
+    if !extra_truncations.is_empty() {
+        map.insert("truncations".into(), serde_json::json!(extra_truncations));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Render [`query_crashdump_value`] as pretty JSON.
+#[must_use]
+pub fn query_crashdump_json(
+    dump: &CrashDump,
+    tier: SnapshotTier,
+    sections: &[String],
+    max_items: Option<usize>,
+) -> String {
+    let val = query_crashdump_value(dump, tier, sections, max_items);
+    serde_json::to_string_pretty(&val)
+        .unwrap_or_else(|e| format!("{{\"error\":\"crashdump query JSON failed: {e}\"}}"))
 }
 
 #[cfg(test)]

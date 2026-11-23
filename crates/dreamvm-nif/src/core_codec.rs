@@ -3607,3 +3607,250 @@ pub fn beam_encode_tuple_probe<'call>(
         Err(_) => 0,
     }
 }
+
+// ---------------------------------------------------------------------------
+// On-Demand Diagnostic State Rendering (`#[derive(Inspect)]`)
+// ---------------------------------------------------------------------------
+
+/// Zero-ambient-cost diagnostic state rendering into any [`TermSink`]
+/// (`SPACE_DETACHED` `HDR_FLATMAP` on demand for `dreamvm_native:get_state/1,2`,
+/// interactive debugging, and crashdumps).
+///
+/// Derive with `#[derive(Inspect)]` and annotate secret fields with
+/// `#[inspect(redact)]` (emits `'$redacted'`) or transient buffers with
+/// `#[inspect(skip)]`.
+pub trait Inspect {
+    /// Render a diagnostic BEAM term representation of `self` into `sink`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if atom or heap limits are exceeded.
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError>;
+}
+
+/// Object-safe companion to [`Inspect`] for dynamic state-inspection hooks on
+/// `TypedGenServer` and polyglot process homes.
+pub trait DynInspect {
+    /// Render `self` into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if atom or heap limits are exceeded.
+    fn render_inspect_slab(
+        &self,
+        atoms: Arc<AtomTable>,
+        resources: Option<Arc<SharedColdResourceTable>>,
+    ) -> Result<DetachedTermSlab, CoreEncodeError>;
+}
+
+impl<T: Inspect + ?Sized> DynInspect for T {
+    #[inline]
+    fn render_inspect_slab(
+        &self,
+        atoms: Arc<AtomTable>,
+        resources: Option<Arc<SharedColdResourceTable>>,
+    ) -> Result<DetachedTermSlab, CoreEncodeError> {
+        render_inspect_to_detached_slab(self, atoms, resources)
+    }
+}
+
+/// Render an [`Inspect`] value directly into a self-contained `SPACE_DETACHED`
+/// [`DetachedTermSlab`].
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError`] if rendering fails.
+pub fn render_inspect_to_detached_slab<T: Inspect + ?Sized>(
+    val: &T,
+    atoms: Arc<AtomTable>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+) -> Result<DetachedTermSlab, CoreEncodeError> {
+    struct InspectAdapter<'a, T: ?Sized>(&'a T);
+    impl<T: Inspect + ?Sized> BeamEncode for InspectAdapter<'_, T> {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            self.0.render_inspect(sink)
+        }
+    }
+    encode_to_detached_slab(&InspectAdapter(val), atoms, resources)
+}
+
+impl<T: Inspect + ?Sized> Inspect for &T {
+    #[inline]
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (**self).render_inspect(sink)
+    }
+}
+
+impl<T: Inspect + ?Sized> Inspect for Box<T> {
+    #[inline]
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (**self).render_inspect(sink)
+    }
+}
+
+impl<T: Inspect + ?Sized> Inspect for Arc<T> {
+    #[inline]
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (**self).render_inspect(sink)
+    }
+}
+
+impl<T: Inspect + ?Sized> Inspect for std::rc::Rc<T> {
+    #[inline]
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (**self).render_inspect(sink)
+    }
+}
+
+macro_rules! impl_inspect_via_encode {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl Inspect for $ty {
+                #[inline]
+                fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+                    BeamEncode::encode_beam(self, sink)
+                }
+            }
+        )*
+    };
+}
+
+impl_inspect_via_encode!(
+    (),
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f32,
+    f64,
+    str,
+    String,
+    Bytes,
+    ByteList,
+    BigInt,
+    Atom,
+    ErlyPid,
+    ErlyPort,
+    ErlyRef,
+    CorePid,
+    RawWord,
+    OwnedTerm,
+);
+
+impl<T: Inspect> Inspect for Option<T> {
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Some(v) => v.render_inspect(sink),
+            None => sink.write_immediate(RawWord::atom(ATOM_UNDEFINED)),
+        }
+    }
+}
+
+impl<T: Inspect, E: Inspect> Inspect for Result<T, E> {
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Ok(v) => {
+                let ok = sink.write_immediate(RawWord::atom(ATOM_OK))?;
+                let vw = v.render_inspect(sink)?;
+                sink.write_tuple(&[ok, vw])
+            }
+            Err(e) => {
+                let err = sink.write_immediate(RawWord::atom(ATOM_ERROR))?;
+                let ew = e.render_inspect(sink)?;
+                sink.write_tuple(&[err, ew])
+            }
+        }
+    }
+}
+
+impl<T: Inspect> Inspect for [T] {
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut rendered = Vec::with_capacity(self.len());
+        for item in self {
+            rendered.push(item.render_inspect(sink)?);
+        }
+        let mut list = sink.write_immediate(RawWord::nil())?;
+        for w in rendered.into_iter().rev() {
+            list = sink.write_cons(w, list)?;
+        }
+        Ok(list)
+    }
+}
+
+impl<T: Inspect> Inspect for Vec<T> {
+    #[inline]
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        self.as_slice().render_inspect(sink)
+    }
+}
+
+impl<T: Inspect, const N: usize> Inspect for [T; N] {
+    #[inline]
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        self.as_slice().render_inspect(sink)
+    }
+}
+
+impl<K: Inspect, V: Inspect> Inspect for BTreeMap<K, V> {
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut pairs = Vec::with_capacity(self.len());
+        for (k, v) in self {
+            pairs.push((k.render_inspect(sink)?, v.render_inspect(sink)?));
+        }
+        sink.write_map_pairs(&pairs)
+    }
+}
+
+impl<K: Inspect, V: Inspect, H: BuildHasher> Inspect for HashMap<K, V, H> {
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut pairs = Vec::with_capacity(self.len());
+        for (k, v) in self {
+            pairs.push((k.render_inspect(sink)?, v.render_inspect(sink)?));
+        }
+        sink.write_map_pairs(&pairs)
+    }
+}
+
+impl<T: dreamvm_resources::NifResource> Inspect for CoreResource<T> {
+    fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        static K_RES: CachedAtomKey = CachedAtomKey::new("__resource__");
+        static K_CLOSED: CachedAtomKey = CachedAtomKey::new("closed");
+        let k_res = sink.intern_cached_atom(&K_RES)?;
+        let v_res = sink.intern_atom_str(T::RESOURCE_NAME)?;
+        let k_closed = sink.intern_cached_atom(&K_CLOSED)?;
+        let v_closed =
+            sink.write_immediate(RawWord::atom(if self.is_closed() { ATOM_TRUE } else { ATOM_FALSE }))?;
+        sink.write_map_pairs(&[(k_closed, v_closed), (k_res, v_res)])
+    }
+}
+
+macro_rules! impl_inspect_tuples {
+    ($(($($idx:tt => $T:ident),+)),+ $(,)?) => {
+        $(
+            impl<$($T: Inspect),+> Inspect for ($($T,)+) {
+                fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+                    let elems = [$(self.$idx.render_inspect(sink)?),+];
+                    sink.write_tuple(&elems)
+                }
+            }
+        )+
+    };
+}
+
+impl_inspect_tuples!(
+    (0 => T0),
+    (0 => T0, 1 => T1),
+    (0 => T0, 1 => T1, 2 => T2),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5),
+);

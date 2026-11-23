@@ -1511,6 +1511,15 @@ pub trait ServiceHomeObj: Send {
     fn trap_exit(&self) -> bool {
         false
     }
+
+    /// Updates the cached `process_flag(sensitive, bool)` state observed by diagnostic
+    /// `get_state` / `inspect_state` queries before `step_message` runs.
+    fn set_sensitive_hint(&mut self, _sensitive: bool) {}
+
+    /// Renders a post-unwind or crashdump diagnostic state string when supported (`#[derive(Inspect)]`).
+    fn inspect_crash_summary(&self, _sensitive: bool) -> Option<String> {
+        None
+    }
 }
 
 pub struct ServiceHome<S: TypedGenServer> {

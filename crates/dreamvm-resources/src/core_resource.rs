@@ -286,24 +286,148 @@ impl CorePid {
 // CoreOnOwnerDown, CoreResourceOwnerRegistry, & CoreResourceOwner
 // ---------------------------------------------------------------------------
 
+/// Read-only view of an exiting owner's exit reason supplied to `on_owner_down` hooks.
+#[derive(Clone, Copy, Debug)]
+pub struct ExitReasonView<'a> {
+    reason: Option<&'a str>,
+}
+
+impl<'a> ExitReasonView<'a> {
+    /// Construct a view over an optional exit-reason summary string.
+    #[inline]
+    #[must_use]
+    pub const fn new(reason: Option<&'a str>) -> Self {
+        Self { reason }
+    }
+
+    /// The exit-reason atom or summary text if available, or `"unknown"`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &'a str {
+        self.reason.unwrap_or("unknown")
+    }
+}
+
+/// Execution context passed to 4-argument `#[resource(on_owner_down = ...)]` hooks.
+pub struct OwnerDownCtx<'a> {
+    owner: CorePid,
+    reason: ExitReasonView<'a>,
+    deregistered_fds: usize,
+}
+
+impl<'a> OwnerDownCtx<'a> {
+    /// Construct a context for `owner` exiting with `reason`.
+    #[must_use]
+    pub const fn new(owner: CorePid, reason: ExitReasonView<'a>) -> Self {
+        Self {
+            owner,
+            reason,
+            deregistered_fds: 0,
+        }
+    }
+
+    /// Return the exiting owner's [`CorePid`].
+    #[inline]
+    #[must_use]
+    pub const fn owner(&self) -> CorePid {
+        self.owner
+    }
+
+    /// Return the exiting owner's [`ExitReasonView`].
+    #[inline]
+    #[must_use]
+    pub const fn reason(&self) -> ExitReasonView<'a> {
+        self.reason
+    }
+
+    /// Record an I/O descriptor deregistration performed during owner-down cleanup.
+    pub fn deregister_io<F: ?Sized>(&mut self, _fd: &F) {
+        self.deregistered_fds = self.deregistered_fds.saturating_add(1);
+    }
+
+    /// Number of [`Self::deregister_io`] calls recorded during this hook invocation.
+    #[inline]
+    #[must_use]
+    pub const fn deregistered_io_count(&self) -> usize {
+        self.deregistered_fds
+    }
+}
+
+/// Adapter trait allowing `#[resource(on_owner_down = path)]` to accept `fn(&Self)`,
+/// `fn(&Self, CorePid)`, or `fn(&Self, &mut OwnerDownCtx<'_>, Pid, ExitReasonView<'_>)`.
+pub trait IntoOwnerDownHook<T: ?Sized, Marker> {
+    /// Invoke the owner-down hook on `value`.
+    fn call_owner_down(&self, value: &T, ctx: &mut OwnerDownCtx<'_>, owner: CorePid);
+}
+
+#[doc(hidden)]
+pub struct HookArity0;
+#[doc(hidden)]
+pub struct HookArity1;
+#[doc(hidden)]
+pub struct HookArity3;
+
+impl<T: ?Sized, F: Fn(&T)> IntoOwnerDownHook<T, HookArity0> for F {
+    fn call_owner_down(&self, value: &T, _ctx: &mut OwnerDownCtx<'_>, _owner: CorePid) {
+        (self)(value);
+    }
+}
+
+impl<T: ?Sized, F: Fn(&T, CorePid)> IntoOwnerDownHook<T, HookArity1> for F {
+    fn call_owner_down(&self, value: &T, _ctx: &mut OwnerDownCtx<'_>, owner: CorePid) {
+        (self)(value, owner);
+    }
+}
+
+impl<T: ?Sized, F> IntoOwnerDownHook<T, HookArity3> for F
+where
+    F: for<'a, 'b> Fn(&T, &'a mut OwnerDownCtx<'b>, ErlyPid, ExitReasonView<'b>),
+{
+    fn call_owner_down(&self, value: &T, ctx: &mut OwnerDownCtx<'_>, owner: CorePid) {
+        let node =
+            NodeName::from_atom(erly_symbols::Atom::known("nonode@nohost")).expect("valid node");
+        let erly_pid = owner.to_erly_pid(node, 0);
+        let reason = ctx.reason();
+        (self)(value, ctx, erly_pid, reason);
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn dispatch_owner_down_hook<T: ?Sized, Marker, H: IntoOwnerDownHook<T, Marker>>(
+    hook: H,
+    value: &T,
+    ctx: &mut OwnerDownCtx<'_>,
+    owner: CorePid,
+) {
+    hook.call_owner_down(value, ctx, owner);
+}
+
 /// Optional hook invoked during a process's exit sweep for resources tracked via
-/// [`CoreResource::new_owned`] or [`CoreResource::track_owner`].
+/// [`CoreResource::new_owned`], [`CoreResource::track_owner`], or `#[resource(on_owner_down = ...)]`.
 pub trait CoreOnOwnerDown: NifResource {
     /// Release or abort external state tied to the exiting `owner` process.
     ///
     /// Invoked at most once per registration inside [`CaughtDispatch`] +
     /// `catch_unwind`. Panics are contained and never abort the exit sweep.
     fn on_owner_down(&self, owner: CorePid);
+
+    /// Context-carrying entry point invoked by the owner registry; defaults to [`Self::on_owner_down`].
+    fn on_owner_down_with_ctx(&self, _ctx: &mut OwnerDownCtx<'_>, owner: CorePid) {
+        self.on_owner_down(owner);
+    }
 }
 
 trait ErasedCoreOwnerDownHook: Send + Sync {
-    fn fire_owner_down(&self, owner: CorePid);
+    fn resource_label(&self) -> &'static str;
+    fn is_live_open(&self) -> bool;
+    fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>);
 }
 
 #[derive(Default)]
 struct OwnerProcessBucket {
     next_hook_id: u64,
-    hooks: HashMap<u64, Weak<dyn ErasedCoreOwnerDownHook>>,
+    hooks: HashMap<u64, Box<dyn ErasedCoreOwnerDownHook>>,
 }
 
 struct CoreOwnerLease {
@@ -391,6 +515,12 @@ impl CoreResourceOwnerRegistry {
     /// Hooks execute outside the registry lock inside [`CaughtDispatch`] +
     /// `catch_unwind`. Returns the number of live hooks invoked.
     pub fn fire_owner_down(&self, owner: CorePid) -> usize {
+        self.fire_owner_down_with_reason(owner, None)
+    }
+
+    /// Fire all live owner-down hooks registered under `owner`, passing `reason`
+    /// into [`OwnerDownCtx`], and forget `owner`.
+    pub fn fire_owner_down_with_reason(&self, owner: CorePid, reason: Option<&str>) -> usize {
         if let Some(lease) = self
             .leases
             .lock()
@@ -399,7 +529,7 @@ impl CoreResourceOwnerRegistry {
         {
             lease.alive.store(false, Ordering::Release);
         }
-        let hooks: Vec<Arc<dyn ErasedCoreOwnerDownHook>> = {
+        let hooks: Vec<Box<dyn ErasedCoreOwnerDownHook>> = {
             let mut buckets = self
                 .buckets
                 .lock()
@@ -410,7 +540,7 @@ impl CoreResourceOwnerRegistry {
                     bucket
                         .hooks
                         .into_values()
-                        .filter_map(|weak| weak.upgrade())
+                        .filter(|h| h.is_live_open())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -420,16 +550,40 @@ impl CoreResourceOwnerRegistry {
             fired += 1;
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let _caught = CaughtDispatch::new();
-                hook.fire_owner_down(owner);
+                hook.fire_owner_down(owner, reason);
             }));
         }
         fired
     }
 
+    /// Snapshot live open resource counts grouped by `NifResource::RESOURCE_NAME`
+    /// for `owner` (`dreamvm_native:info(Pid)` `held_resources`).
+    #[must_use]
+    pub fn held_resources_for(&self, owner: CorePid) -> Vec<(&'static str, usize)> {
+        let buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bucket) = buckets.get(&owner.raw()) else {
+            return Vec::new();
+        };
+        let mut counts: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
+        for hook in bucket.hooks.values() {
+            if hook.is_live_open() {
+                let label = hook.resource_label();
+                if !label.is_empty() {
+                    *counts.entry(label).or_insert(0) += 1;
+                }
+            }
+        }
+        counts.into_iter().collect()
+    }
+
     fn register_hook(
         self: &Arc<Self>,
         owner: &CoreResourceOwner,
-        hook: Weak<dyn ErasedCoreOwnerDownHook>,
+        hook: Box<dyn ErasedCoreOwnerDownHook>,
     ) -> Result<CoreOwnerRegistration, ResourceOwnerError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::VmStopped);
@@ -508,6 +662,29 @@ impl fmt::Debug for CoreResourceOwner {
 thread_local! {
     static SAFE_CURRENT_CORE_OWNER: RefCell<Option<CoreResourceOwner>> =
         const { RefCell::new(None) };
+    static CURRENT_ACTIVE_ACTOR_PID_RAW: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Stack guard restoring the previous active actor PID raw word on `Drop`.
+pub struct ActiveActorPidGuard {
+    prev: u64,
+}
+
+impl Drop for ActiveActorPidGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        CURRENT_ACTIVE_ACTOR_PID_RAW.with(|c| c.set(prev));
+    }
+}
+
+/// Bind `raw_pid` as the active actor PID for `#[bif]` calls that construct
+/// owner-tracked `#[resource(on_owner_down = ...)]` values (`1` `Cell<u64>` write, `0` allocs).
+#[inline(always)]
+#[must_use]
+pub fn enter_active_actor_pid(raw_pid: u64) -> ActiveActorPidGuard {
+    let prev = CURRENT_ACTIVE_ACTOR_PID_RAW.with(|c| c.replace(raw_pid));
+    ActiveActorPidGuard { prev }
 }
 
 struct SafeCoreOwnerGuard {
@@ -533,10 +710,19 @@ pub fn with_core_resource_owner<R>(owner: CoreResourceOwner, f: impl FnOnce() ->
 
 impl CoreResourceOwner {
     /// Capture the ambient [`CoreResourceOwner`] installed on the current
-    /// scheduler slot, if any.
+    /// scheduler slot or active `#[bif]` call, if any.
     #[must_use]
     pub fn current() -> Option<Self> {
-        SAFE_CURRENT_CORE_OWNER.with(|slot| slot.borrow().clone())
+        if let Some(explicit) = SAFE_CURRENT_CORE_OWNER.with(|slot| slot.borrow().clone()) {
+            return Some(explicit);
+        }
+        let raw_pid = CURRENT_ACTIVE_ACTOR_PID_RAW.with(core::cell::Cell::get);
+        if raw_pid == 0 {
+            return None;
+        }
+        let cpid = CorePid::from_raw(RawWord(raw_pid))?;
+        let vm_ctx = crate::vm_settings::current_context()?;
+        Some(vm_ctx.owners().owner_for(cpid))
     }
 
     /// Return the owning process's [`CorePid`].
@@ -573,10 +759,32 @@ impl CoreResourceOwner {
 #[doc(hidden)]
 pub struct CoreResourceInner<T: ResourceState> {
     value: Mutex<Option<T>>,
+    poisoned: AtomicBool,
     type_name: &'static str,
+    resource_label: &'static str,
     layout: ResourceLayoutMeta,
     count: Option<&'static AtomicUsize>,
+    leaked_count: Option<&'static AtomicUsize>,
     owner_registration: Mutex<Option<CoreOwnerRegistration>>,
+}
+
+static GLOBAL_PANICKED_DESTRUCTORS: AtomicUsize = AtomicUsize::new(0);
+static RECENT_PANICKED_DESTRUCTOR_TYPES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Total number of resource destructors across the host process whose `Drop`
+/// panicked and was contained without aborting the VM.
+#[must_use]
+pub fn total_leaked_destructors() -> usize {
+    GLOBAL_PANICKED_DESTRUCTORS.load(Ordering::Relaxed)
+}
+
+/// Recent `std::any::type_name::<T>()` labels for destructors that panicked inside `Drop`.
+#[must_use]
+pub fn recent_panicked_destructors() -> Vec<&'static str> {
+    RECENT_PANICKED_DESTRUCTOR_TYPES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 impl<T: ResourceState> CoreResourceInner<T> {
@@ -588,42 +796,52 @@ impl<T: ResourceState> CoreResourceInner<T> {
         layout.align = core::mem::align_of::<Self>();
         Self {
             value: Mutex::new(Some(value)),
+            poisoned: AtomicBool::new(false),
             type_name: rust_type,
+            resource_label: "",
             layout,
             count: None,
+            leaked_count: None,
             owner_registration: Mutex::new(None),
         }
     }
 
     fn new_counted(
         value: T,
-        count: &'static AtomicUsize,
-        default_label: &'static str,
+        resource_label: &'static str,
         default_layout_hash: u64,
+        count: &'static AtomicUsize,
+        leaked_count: &'static AtomicUsize,
     ) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
         let rust_type = std::any::type_name::<T>();
         let mut layout = crate::nif_resource::dev_resource_layout_for_rust_type(rust_type)
-            .unwrap_or_else(|| ResourceLayoutMeta::new(default_label, default_layout_hash, 0));
+            .unwrap_or_else(|| ResourceLayoutMeta::new(resource_label, default_layout_hash, 0));
         layout.size = core::mem::size_of::<Self>();
         layout.align = core::mem::align_of::<Self>();
         Self {
             value: Mutex::new(Some(value)),
+            poisoned: AtomicBool::new(false),
             type_name: rust_type,
+            resource_label,
             layout,
             count: Some(count),
+            leaked_count: Some(leaked_count),
             owner_registration: Mutex::new(None),
         }
     }
 
     fn is_closed(&self) -> bool {
+        if self.poisoned.load(Ordering::Acquire) {
+            return true;
+        }
         self.value
             .lock()
             .map(|guard| guard.is_none())
             .unwrap_or(true)
     }
 
-    fn take_for_retirement(&self) -> Option<T> {
+    fn unregister_owner(&self) {
         let mut reg = self
             .owner_registration
             .lock()
@@ -631,16 +849,28 @@ impl<T: ResourceState> CoreResourceInner<T> {
         if let Some(prev) = reg.take() {
             prev.unregister();
         }
-        let taken = match self.value.lock() {
+    }
+
+    fn take_for_retirement(&self) -> Option<T> {
+        self.unregister_owner();
+        if self.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        match self.value.lock() {
             Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
-        drop(reg);
-        taken
+            Err(_) => {
+                self.poisoned.store(true, Ordering::Release);
+                None
+            }
+        }
     }
 
     fn force_close(&self) {
-        drop_caught_with_dispatch(self.take_for_retirement());
+        drop_caught_with_dispatch(
+            self.take_for_retirement(),
+            self.leaked_count,
+            self.type_name,
+        );
     }
 }
 
@@ -653,37 +883,115 @@ impl<T: ResourceState> Drop for CoreResourceInner<T> {
         if let Some(prev) = reg {
             prev.unregister();
         }
-        let taken = match self.value.get_mut() {
-            Ok(slot) => slot.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
+        let taken = if self.poisoned.load(Ordering::Acquire) {
+            None
+        } else {
+            match self.value.get_mut() {
+                Ok(slot) => slot.take(),
+                Err(_) => None,
+            }
         };
-        drop_caught_with_dispatch(taken);
+        drop_caught_with_dispatch(taken, self.leaked_count, self.type_name);
         if let Some(count) = self.count {
             count.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
 
-impl<T: CoreOnOwnerDown> ErasedCoreOwnerDownHook for CoreResourceInner<T> {
-    fn fire_owner_down(&self, owner: CorePid) {
-        let Ok(guard) = self.value.lock() else {
+struct AutoNifOwnerHook<T: NifResource>(Weak<CoreResourceInner<T>>);
+
+impl<T: NifResource> ErasedCoreOwnerDownHook for AutoNifOwnerHook<T> {
+    fn resource_label(&self) -> &'static str {
+        T::RESOURCE_NAME
+    }
+
+    fn is_live_open(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|inner| !inner.is_closed())
+    }
+
+    fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>) {
+        if !T::HAS_OWNER_DOWN {
+            return;
+        }
+        // Hold strong `Arc` across `invoke_auto_owner_down` so concurrent last-ref drops
+        // on other threads never free `T` mid-hook (`E2.1`).
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        if inner.poisoned.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(guard) = inner.value.lock() else {
             return;
         };
         if let Some(value) = guard.as_ref() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let _caught = CaughtDispatch::new();
-                value.on_owner_down(owner);
+                let mut ctx = OwnerDownCtx::new(owner, ExitReasonView::new(reason));
+                value.invoke_auto_owner_down(&mut ctx, owner);
             }));
         }
     }
 }
 
-fn drop_caught_with_dispatch<T: Send + 'static>(taken: Option<T>) {
+struct ExplicitOwnerHook<T: CoreOnOwnerDown>(Weak<CoreResourceInner<T>>);
+
+impl<T: CoreOnOwnerDown> ErasedCoreOwnerDownHook for ExplicitOwnerHook<T> {
+    fn resource_label(&self) -> &'static str {
+        T::RESOURCE_NAME
+    }
+
+    fn is_live_open(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|inner| !inner.is_closed())
+    }
+
+    fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        if inner.poisoned.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(guard) = inner.value.lock() else {
+            return;
+        };
+        if let Some(value) = guard.as_ref() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _caught = CaughtDispatch::new();
+                let mut ctx = OwnerDownCtx::new(owner, ExitReasonView::new(reason));
+                value.on_owner_down_with_ctx(&mut ctx, owner);
+            }));
+        }
+    }
+}
+
+fn drop_caught_with_dispatch<T: Send + 'static>(
+    taken: Option<T>,
+    leaked_count: Option<&'static AtomicUsize>,
+    type_name: &'static str,
+) {
     if let Some(value) = taken {
-        let _ = catch_unwind(AssertUnwindSafe(move || {
+        let res = catch_unwind(AssertUnwindSafe(move || {
             let _caught = CaughtDispatch::new();
             drop(value);
         }));
+        if res.is_err() {
+            GLOBAL_PANICKED_DESTRUCTORS.fetch_add(1, Ordering::Relaxed);
+            if let Some(counter) = leaked_count {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut log = RECENT_PANICKED_DESTRUCTOR_TYPES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if log.len() >= 64 {
+                log.remove(0);
+            }
+            log.push(type_name);
+        }
     }
 }
 
@@ -762,8 +1070,10 @@ impl<T: ResourceState> Clone for CoreResource<T> {
 
 impl<T: ResourceState> fmt::Debug for CoreResource<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.inner_ref();
         f.debug_struct("CoreResource")
-            .field("type", &self.inner.inner_ref().type_name)
+            .field("type", &inner.type_name)
+            .field("label", &inner.resource_label)
             .field("closed", &self.is_closed())
             .field("strong_count", &self.strong_count())
             .finish()
@@ -922,11 +1232,14 @@ impl<T: ResourceState> ColdResourceArc<T> {
     ///
     /// Returns [`ResourceError::AlreadyClosed`] or [`ResourceError::Poisoned`].
     pub fn with_value<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, ResourceError> {
-        let guard = self
-            .inner_ref()
-            .value
-            .lock()
-            .map_err(|_| ResourceError::Poisoned)?;
+        let inner = self.inner_ref();
+        if inner.poisoned.load(Ordering::Acquire) {
+            return Err(ResourceError::Poisoned);
+        }
+        let guard = inner.value.lock().map_err(|_| ResourceError::Poisoned)?;
+        if inner.poisoned.load(Ordering::Acquire) {
+            return Err(ResourceError::Poisoned);
+        }
         match guard.as_ref() {
             Some(v) => Ok(f(v)),
             None => Err(ResourceError::AlreadyClosed),
@@ -936,17 +1249,46 @@ impl<T: ResourceState> ColdResourceArc<T> {
 
 impl<T: NifResource> CoreResource<T> {
     /// Construct a counted [`CoreResource<T>`] registered in `resource_info_all`
-    /// / `resource_info_one`.
+    /// / `resource_info_one`. If an ambient [`CoreResourceOwner::current`] is active,
+    /// binds per-process resource tracking (and any `#[resource(on_owner_down = ...)]` hook)
+    /// automatically.
     #[must_use]
     pub fn new(value: T) -> Self {
-        Self {
+        let res = Self {
             inner: CoreResourceBacking::Local(Arc::new(CoreResourceInner::new_counted(
                 value,
-                T::live_count(),
                 T::RESOURCE_NAME,
                 T::LAYOUT_HASH,
+                T::live_count(),
+                T::leaked_destructors(),
             ))),
+        };
+        if let Some(owner) = CoreResourceOwner::current() {
+            let _ = res.track_auto_owner(&owner);
         }
+        res
+    }
+
+    fn track_auto_owner(&self, owner: &CoreResourceOwner) -> Result<(), ResourceOwnerError> {
+        let CoreResourceBacking::Local(ref local_arc) = self.inner else {
+            return Ok(());
+        };
+        let hook: Box<dyn ErasedCoreOwnerDownHook> =
+            Box::new(AutoNifOwnerHook(Arc::downgrade(local_arc)));
+        let inner = self.inner.inner_ref();
+        let mut reg_guard = inner
+            .owner_registration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.is_closed() {
+            return Ok(());
+        }
+        let registry = owner.upgrade_registry()?;
+        let next = registry.register_hook(owner, hook)?;
+        if let Some(prev) = reg_guard.replace(next) {
+            prev.unregister();
+        }
+        Ok(())
     }
 }
 
@@ -959,7 +1301,15 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
     /// Returns [`ResourceOwnerError::VmStopped`] or
     /// [`ResourceOwnerError::OwnerExited`].
     pub fn new_owned(value: T, owner: &CoreResourceOwner) -> Result<Self, ResourceOwnerError> {
-        let resource = Self::new(value);
+        let resource = Self {
+            inner: CoreResourceBacking::Local(Arc::new(CoreResourceInner::new_counted(
+                value,
+                T::RESOURCE_NAME,
+                T::LAYOUT_HASH,
+                T::live_count(),
+                T::leaked_destructors(),
+            ))),
+        };
         resource.track_owner(owner)?;
         Ok(resource)
     }
@@ -976,17 +1326,14 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
         let CoreResourceBacking::Local(ref local_arc) = self.inner else {
             return Ok(());
         };
-        let hook: Weak<dyn ErasedCoreOwnerDownHook> = Arc::downgrade(local_arc) as _;
-        let inner_ref = self.inner.inner_ref();
-        let mut reg_guard = inner_ref
+        let hook: Box<dyn ErasedCoreOwnerDownHook> =
+            Box::new(ExplicitOwnerHook(Arc::downgrade(local_arc)));
+        let inner = self.inner.inner_ref();
+        let mut reg_guard = inner
             .owner_registration
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_open = match inner_ref.value.lock() {
-            Ok(v) => v.is_some(),
-            Err(_) => false,
-        };
-        if !is_open {
+        if inner.is_closed() {
             return Ok(());
         }
         let registry = owner.upgrade_registry()?;
@@ -1071,12 +1418,14 @@ impl<T: ResourceState> CoreResource<T> {
     where
         F: FnOnce(&T) -> R,
     {
-        let guard = self
-            .inner
-            .inner_ref()
-            .value
-            .lock()
-            .map_err(|_| ResourceError::Poisoned)?;
+        let inner = self.inner.inner_ref();
+        if inner.poisoned.load(Ordering::Acquire) {
+            return Err(ResourceError::Poisoned);
+        }
+        let guard = inner.value.lock().map_err(|_| ResourceError::Poisoned)?;
+        if inner.poisoned.load(Ordering::Acquire) {
+            return Err(ResourceError::Poisoned);
+        }
         match guard.as_ref() {
             Some(value) => Ok(f(value)),
             None => Err(ResourceError::AlreadyClosed),
@@ -1084,6 +1433,10 @@ impl<T: ResourceState> CoreResource<T> {
     }
 
     /// Borrow `&mut T` under the internal mutex.
+    ///
+    /// If `f` panics while holding `&mut T`, the resource transitions immediately
+    /// to poisoned/force-closed (`ResourceError::Poisoned`) and drops the torn state
+    /// inside [`CaughtDispatch`] without ever serving torn state to later callers.
     ///
     /// # Errors
     ///
@@ -1093,15 +1446,27 @@ impl<T: ResourceState> CoreResource<T> {
     where
         F: FnOnce(&mut T) -> R,
     {
-        let mut guard = self
-            .inner
-            .inner_ref()
-            .value
-            .lock()
-            .map_err(|_| ResourceError::Poisoned)?;
-        match guard.as_mut() {
-            Some(value) => Ok(f(value)),
-            None => Err(ResourceError::AlreadyClosed),
+        let inner = self.inner.inner_ref();
+        if inner.poisoned.load(Ordering::Acquire) {
+            return Err(ResourceError::Poisoned);
+        }
+        let mut guard = inner.value.lock().map_err(|_| ResourceError::Poisoned)?;
+        if inner.poisoned.load(Ordering::Acquire) {
+            return Err(ResourceError::Poisoned);
+        }
+        let Some(value) = guard.as_mut() else {
+            return Err(ResourceError::AlreadyClosed);
+        };
+        match catch_unwind(AssertUnwindSafe(|| f(value))) {
+            Ok(out) => Ok(out),
+            Err(panic_payload) => {
+                let torn = guard.take();
+                inner.poisoned.store(true, Ordering::Release);
+                drop(guard);
+                inner.unregister_owner();
+                drop_caught_with_dispatch(torn, inner.leaked_count, inner.type_name);
+                std::panic::resume_unwind(panic_payload);
+            }
         }
     }
 
