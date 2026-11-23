@@ -41,12 +41,10 @@ dreamvm-os-signal = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
-inventory = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
@@ -54,7 +52,6 @@ dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

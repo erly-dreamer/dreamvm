@@ -19,7 +19,6 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive", optional = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
-num-traits = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]

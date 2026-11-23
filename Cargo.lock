@@ -1102,14 +1102,11 @@ dependencies = [
  "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
- "inventory",
  "ring",
  "serde",
- "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
- "tokio",
  "tracing",
 ]
 
@@ -1229,7 +1226,6 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-os-signal",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
  "erly-beam-format",
  "erly-symbols",
  "fancy-regex",
@@ -1412,7 +1408,6 @@ dependencies = [
  "dreamvm-core-jit",
  "dreamvm-core-word",
  "dreamvm-dev-reload",
- "dreamvm-distribution",
  "dreamvm-embedded-bundles",
  "dreamvm-ets",
  "dreamvm-host-runtime",
@@ -1474,7 +1469,6 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
  "erly-etf",
- "erly-symbols",
  "num-bigint",
  "num-traits",
  "thiserror",
@@ -1486,7 +1480,6 @@ version = "0.1.0-dev"
 dependencies = [
  "erly-app-resource",
  "erly-config",
- "erly-erl-term",
  "erly-etf",
  "erly-release",
  "erly-symbols",
@@ -1521,8 +1514,6 @@ dependencies = [
  "inventory",
  "libm",
  "memchr",
- "num-bigint",
- "num-traits",
 ]
 
 [[package]]
@@ -1673,7 +1664,6 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-word",
- "erly-beam-format",
  "flate2",
  "sha2",
  "tempfile",
@@ -1761,7 +1751,6 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "inventory",
- "rustix",
  "rustler",
  "sha2",
  "tempfile",
@@ -1839,7 +1828,6 @@ dependencies = [
  "dreamvm-node",
  "dreamvm-resources",
  "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
  "erly-symbols",
  "inventory",
  "stats_alloc",
@@ -1859,7 +1847,6 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
- "num-traits",
  "trybuild",
 ]
 
@@ -4174,7 +4161,6 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
- "num-traits",
  "serde",
  "trybuild",
 ]

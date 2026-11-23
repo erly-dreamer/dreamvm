@@ -12,7 +12,6 @@ dreamvm-core-code = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 erly-etf = { workspace = true }
-erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 thiserror = { workspace = true }

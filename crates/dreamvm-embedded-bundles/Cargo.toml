@@ -29,7 +29,6 @@ zip = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-erly-beam-format = { workspace = true }
 flate2 = { workspace = true }
 tempfile = { workspace = true }
 zip = { workspace = true }

@@ -464,6 +464,9 @@ fn embed_frozen_atoms() {
 }
 
 fn emit_size_note(kind: &str, zip: &Path) {
+    if std::env::var_os("DREAM_BUILD_VERBOSE").is_none() {
+        return;
+    }
     if let Ok(meta) = std::fs::metadata(zip) {
         println!(
             "cargo:warning={kind}: packed archive is {:.1} MB",
@@ -473,6 +476,9 @@ fn emit_size_note(kind: &str, zip: &Path) {
 }
 
 fn emit_policy_note(kind: &str, policy: OtpZipPolicy, stats: build_support::ArchiveStats) {
+    if std::env::var_os("DREAM_BUILD_VERBOSE").is_none() {
+        return;
+    }
     println!(
         "cargo:warning={kind}: ZIP policy {} has {} Stored and {} Deflated entries",
         policy.as_str(),

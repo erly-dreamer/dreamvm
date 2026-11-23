@@ -23,21 +23,15 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-dev-reload = { path = "../dreamvm-dev-reload", default-features = false, features = ["dev-reload"] }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
-num-traits = { workspace = true }
 num-bigint = { version = "0.4", optional = true }
 serde = { version = "1", optional = true }
 
 [dev-dependencies]
 trybuild = { workspace = true }
-dreamvm-core-word = { workspace = true }
-dreamvm-core-heap = { workspace = true }
 dreamvm-core-actor = { workspace = true }
 dreamvm-core-exec = { workspace = true }
-dreamvm-core-bif = { workspace = true }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 serde = { workspace = true, features = ["derive"] }
-dreamvm-resources = { path = "../dreamvm-resources" }
-inventory = { workspace = true }
 
 [features]
 big_integer = ["dep:num-bigint"]
