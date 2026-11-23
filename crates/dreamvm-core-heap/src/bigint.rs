@@ -759,23 +759,27 @@ fn mul_bigint_by_u64_in_place(
         let a_idx = a_raw.ptr_index();
         if let Some(a_limbs) = src_space.get(a_idx + 1..a_idx + 1 + alen)
             && let Some(dst) = young_free.get_mut(..max_words)
+            && let Some((hdr_slot, body_and_carry)) = dst.split_first_mut()
+            && let Some((carry_slot, body)) = body_and_carry.split_last_mut()
         {
             let s128 = scalar as u128;
             let mut carry = 0u128;
-            for (dst_slot, &a_w) in dst[1..1 + alen].iter_mut().zip(a_limbs.iter()) {
+            for (dst_slot, &a_w) in body.iter_mut().zip(a_limbs.iter()) {
                 let prod = (a_w.0 as u128) * s128 + carry;
                 *dst_slot = RawWord(prod as u64);
                 carry = prod >> 64;
             }
             let out_len = if carry != 0 {
-                dst[1 + alen] = RawWord(carry as u64);
+                *carry_slot = RawWord(carry as u64);
                 alen + 1
             } else {
                 alen
             };
             // Edge case: `+(1 << 60) * -1 == SMALL_MIN` must normalize back to `Small`.
-            if out_len == 1 {
-                let mag = dst[1].0;
+            if out_len == 1
+                && let Some(&first_w) = body.first()
+            {
+                let mag = first_w.0;
                 if !neg && mag <= SMALL_MAX as u64 {
                     return Ok(RawWord::small(mag as i64));
                 }
@@ -783,7 +787,7 @@ fn mul_bigint_by_u64_in_place(
                     return Ok(RawWord::small((mag as i64).wrapping_neg()));
                 }
             }
-            dst[0] = RawWord::big_int_header(neg, out_len);
+            *hdr_slot = RawWord::big_int_header(neg, out_len);
             heap.young_top = top + 1 + out_len;
             return Ok(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top));
         }
@@ -793,20 +797,22 @@ fn mul_bigint_by_u64_in_place(
     // use the thread-local workspace so even overflow spill allocates zero temporary `Vec<u64>`.
     Ok(with_karatsuba_workspace(alen + 1, |out| {
         let sa = read_int_in_heap(heap, a_raw).expect("validated BigInt source");
+        let Some((carry_slot, body)) = out.split_last_mut() else {
+            return RawWord::small(0);
+        };
         let s128 = scalar as u128;
         let mut carry = 0u128;
-        for (i, slot) in out[..alen].iter_mut().enumerate() {
+        for (i, slot) in body.iter_mut().enumerate() {
             let p = (sa.limb(i) as u128) * s128 + carry;
             *slot = p as u64;
             carry = p >> 64;
         }
-        let out_len = if carry != 0 {
-            out[alen] = carry as u64;
-            alen + 1
+        if carry != 0 {
+            *carry_slot = carry as u64;
+            from_sign_and_limbs(heap, neg, out)
         } else {
-            alen
-        };
-        from_sign_and_limbs(heap, neg, &out[..out_len])
+            from_sign_and_limbs(heap, neg, body)
+        }
     }))
 }
 
@@ -842,45 +848,59 @@ fn try_mul_schoolbook_in_young(
     let s_idx = short_raw.ptr_index();
     let long = space_of(long_raw).get(l_idx + 1..l_idx + 1 + alen)?;
     let short = space_of(short_raw).get(s_idx + 1..s_idx + 1 + blen)?;
+    let (&b0_w, short_rest) = short.split_first()?;
     let dst_block = young_free.get_mut(..1 + prod_max)?;
-    let prod = &mut dst_block[1..1 + prod_max];
+    let (hdr_slot, prod) = dst_block.split_first_mut()?;
 
-    let b0 = short[0].0 as u128;
-    if b0 == 0 {
-        prod[..alen + 1].fill(RawWord(0));
-    } else {
-        let mut carry = 0u128;
-        for (slot, &aw) in prod[..alen].iter_mut().zip(long.iter()) {
-            let acc = (aw.0 as u128) * b0 + carry;
-            *slot = RawWord(acc as u64);
-            carry = acc >> 64;
+    {
+        let (first_row_plus, upper_zero) = prod.split_at_mut_checked(alen + 1)?;
+        let (c0_slot, first_row) = first_row_plus.split_last_mut()?;
+        let b0 = b0_w.0 as u128;
+        if b0 == 0 {
+            first_row_plus.fill(RawWord(0));
+        } else {
+            let mut carry = 0u128;
+            for (slot, &aw) in first_row.iter_mut().zip(long.iter()) {
+                let acc = (aw.0 as u128) * b0 + carry;
+                *slot = RawWord(acc as u64);
+                carry = acc >> 64;
+            }
+            *c0_slot = RawWord(carry as u64);
         }
-        prod[alen] = RawWord(carry as u64);
+        upper_zero.fill(RawWord(0));
     }
-    prod[alen + 1..prod_max].fill(RawWord(0));
 
-    for (j, &bw) in short.iter().enumerate().skip(1) {
+    for (step, &bw) in short_rest.iter().enumerate() {
         let bj = bw.0 as u128;
         if bj == 0 {
             continue;
         }
-        let mut carry = 0u128;
-        for (slot, &aw) in prod[j..j + alen].iter_mut().zip(long.iter()) {
-            let acc = (aw.0 as u128) * bj + (slot.0 as u128) + carry;
-            *slot = RawWord(acc as u64);
-            carry = acc >> 64;
+        let j = step + 1;
+        if let Some(win) = prod.get_mut(j..=j + alen)
+            && let Some((carry_slot, row)) = win.split_last_mut()
+        {
+            let mut carry = 0u128;
+            for (slot, &aw) in row.iter_mut().zip(long.iter()) {
+                let acc = (aw.0 as u128) * bj + (slot.0 as u128) + carry;
+                *slot = RawWord(acc as u64);
+                carry = acc >> 64;
+            }
+            *carry_slot = RawWord(carry as u64);
         }
-        prod[j + alen] = RawWord(carry as u64);
     }
 
-    let mut out_len = prod_max;
-    while out_len > 0 && prod[out_len - 1].0 == 0 {
-        out_len -= 1;
+    let mut trimmed: &[RawWord] = prod;
+    while let Some((&last, rest)) = trimmed.split_last() {
+        if last.0 != 0 {
+            break;
+        }
+        trimmed = rest;
     }
+    let out_len = trimmed.len();
     if out_len == 0 {
         return Some(RawWord::small(0));
     }
-    dst_block[0] = RawWord::big_int_header(neg, out_len);
+    *hdr_slot = RawWord::big_int_header(neg, out_len);
     heap.young_top = top + 1 + out_len;
     Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top))
 }
@@ -888,33 +908,48 @@ fn try_mul_schoolbook_in_young(
 fn mul_schoolbook_into(out: &mut [u64], long: &[u64], short: &[u64]) {
     let alen = long.len();
     let blen = short.len();
-    let b0 = short[0] as u128;
-    if b0 == 0 {
-        out[..alen + 1].fill(0);
-    } else {
-        let mut carry = 0u128;
-        for (slot, &au) in out[..alen].iter_mut().zip(long.iter()) {
-            let acc = (au as u128) * b0 + carry;
-            *slot = acc as u64;
-            carry = acc >> 64;
+    let Some((&b0_u, short_rest)) = short.split_first() else {
+        out.fill(0);
+        return;
+    };
+    let Some(prod) = out.get_mut(..alen + blen) else {
+        return;
+    };
+    if let Some((first_row_plus, upper_zero)) = prod.split_at_mut_checked(alen + 1)
+        && let Some((c0_slot, first_row)) = first_row_plus.split_last_mut()
+    {
+        let b0 = b0_u as u128;
+        if b0 == 0 {
+            first_row_plus.fill(0);
+        } else {
+            let mut carry = 0u128;
+            for (slot, &au) in first_row.iter_mut().zip(long.iter()) {
+                let acc = (au as u128) * b0 + carry;
+                *slot = acc as u64;
+                carry = acc >> 64;
+            }
+            *c0_slot = carry as u64;
         }
-        out[alen] = carry as u64;
+        upper_zero.fill(0);
     }
-    out[alen + 1..alen + blen].fill(0);
 
-    for (j, &bj_u) in short.iter().enumerate().skip(1) {
+    for (step, &bj_u) in short_rest.iter().enumerate() {
         let bj = bj_u as u128;
         if bj == 0 {
             continue;
         }
-        let mut carry = 0u128;
-        let dst = &mut out[j..j + alen];
-        for (slot, &au) in dst.iter_mut().zip(long.iter()) {
-            let acc = (au as u128) * bj + (*slot as u128) + carry;
-            *slot = acc as u64;
-            carry = acc >> 64;
+        let j = step + 1;
+        if let Some(win) = prod.get_mut(j..=j + alen)
+            && let Some((carry_slot, dst)) = win.split_last_mut()
+        {
+            let mut carry = 0u128;
+            for (slot, &au) in dst.iter_mut().zip(long.iter()) {
+                let acc = (au as u128) * bj + (*slot as u128) + carry;
+                *slot = acc as u64;
+                carry = acc >> 64;
+            }
+            *carry_slot = carry as u64;
         }
-        out[j + alen] = carry as u64;
     }
 }
 
@@ -936,18 +971,34 @@ fn trim_u64(mut s: &[u64]) -> &[u64] {
 /// the written length (`len` or `len + 1`).
 #[inline]
 fn add_slices_into_u64(dst: &mut [u64], a: &[u64], b: &[u64]) -> usize {
-    let len = a.len().max(b.len());
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let len = long.len();
+    let Some(win) = dst.get_mut(..len + 1) else {
+        return 0;
+    };
+    let Some((carry_slot, body)) = win.split_last_mut() else {
+        return 0;
+    };
+    let Some((body_lo, body_hi)) = body.split_at_mut_checked(short.len()) else {
+        return 0;
+    };
+    let Some((long_lo, long_hi)) = long.split_at_checked(short.len()) else {
+        return 0;
+    };
     let mut carry = 0u64;
-    for (i, slot) in dst[..len].iter_mut().enumerate() {
-        let la = a.get(i).copied().unwrap_or(0);
-        let lb = b.get(i).copied().unwrap_or(0);
+    for ((slot, &la), &lb) in body_lo.iter_mut().zip(long_lo.iter()).zip(short.iter()) {
         let (s1, c1) = la.overflowing_add(lb);
         let (s2, c2) = s1.overflowing_add(carry);
         *slot = s2;
         carry = u64::from(c1) + u64::from(c2);
     }
+    for (slot, &la) in body_hi.iter_mut().zip(long_hi.iter()) {
+        let (s, c) = la.overflowing_add(carry);
+        *slot = s;
+        carry = u64::from(c);
+    }
     if carry != 0 {
-        dst[len] = carry;
+        *carry_slot = carry;
         len + 1
     } else {
         len
@@ -955,36 +1006,47 @@ fn add_slices_into_u64(dst: &mut [u64], a: &[u64], b: &[u64]) -> usize {
 }
 
 fn add_at_offset_u64(dst: &mut [u64], src: &[u64], offset: usize) {
+    let Some(tail) = dst.get_mut(offset..) else {
+        return;
+    };
+    let Some((body, rest)) = tail.split_at_mut_checked(src.len()) else {
+        return;
+    };
     let mut carry = 0u64;
-    for (slot, &val) in dst[offset..offset + src.len()].iter_mut().zip(src.iter()) {
+    for (slot, &val) in body.iter_mut().zip(src.iter()) {
         let (s1, c1) = (*slot).overflowing_add(val);
         let (s2, c2) = s1.overflowing_add(carry);
         *slot = s2;
         carry = u64::from(c1) + u64::from(c2);
     }
-    let mut idx = offset + src.len();
-    while carry != 0 {
-        let (s, c) = dst[idx].overflowing_add(carry);
-        dst[idx] = s;
+    for slot in rest.iter_mut() {
+        if carry == 0 {
+            break;
+        }
+        let (s, c) = (*slot).overflowing_add(carry);
+        *slot = s;
         carry = u64::from(c);
-        idx += 1;
     }
 }
 
 fn sub_in_place_u64(dst: &mut [u64], src: &[u64]) {
+    let Some((body, rest)) = dst.split_at_mut_checked(src.len()) else {
+        return;
+    };
     let mut borrow = 0u64;
-    for (slot, &val) in dst[..src.len()].iter_mut().zip(src.iter()) {
+    for (slot, &val) in body.iter_mut().zip(src.iter()) {
         let (d1, b1) = (*slot).overflowing_sub(val);
         let (d2, b2) = d1.overflowing_sub(borrow);
         *slot = d2;
         borrow = u64::from(b1) + u64::from(b2);
     }
-    let mut idx = src.len();
-    while borrow != 0 {
-        let (d, b) = dst[idx].overflowing_sub(borrow);
-        dst[idx] = d;
+    for slot in rest.iter_mut() {
+        if borrow == 0 {
+            break;
+        }
+        let (d, b) = (*slot).overflowing_sub(borrow);
+        *slot = d;
         borrow = u64::from(b);
-        idx += 1;
     }
 }
 
@@ -1014,10 +1076,12 @@ fn mul_scratch_words(long_len: usize, short_len: usize) -> usize {
 }
 
 /// Zero-allocation slice-partitioned multiplication (`out[..a.len() + b.len()] = a * b`).
-/// All intermediate buffers are sliced from `scratch` via `split_at_mut`, performing **zero**
-/// heap allocations across every recursive Karatsuba and unbalanced chunking step.
+/// All intermediate buffers are sliced from `scratch` via `split_at_mut_checked`, performing
+/// **zero** heap allocations and **zero** `panic_bounds_check` calls across recursive steps.
 fn mul_limbs_into(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
-    let out = &mut out[..a.len() + b.len()];
+    let Some(out) = out.get_mut(..a.len() + b.len()) else {
+        return;
+    };
     let a = trim_u64(a);
     let b = trim_u64(b);
     if a.is_empty() || b.is_empty() {
@@ -1025,10 +1089,10 @@ fn mul_limbs_into(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
         return;
     }
     let prod_len = a.len() + b.len();
-    if prod_len < out.len() {
-        out[prod_len..].fill(0);
-    }
-    let out = &mut out[..prod_len];
+    let Some((out, trailing_zero)) = out.split_at_mut_checked(prod_len) else {
+        return;
+    };
+    trailing_zero.fill(0);
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     let alen = long.len();
     let blen = short.len();
@@ -1040,54 +1104,71 @@ fn mul_limbs_into(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
     // Unbalanced operands: chunk `long` into `blen`-sized pieces so each piece is balanced.
     if alen >= blen.saturating_mul(2) {
         out.fill(0);
-        let (partial, rem_scratch) = scratch.split_at_mut(2 * blen);
+        let Some((partial, rem_scratch)) = scratch.split_at_mut_checked(2 * blen) else {
+            return;
+        };
         let mut off = 0usize;
-        while off < alen {
-            let end = (off + blen).min(alen);
-            let chunk = &long[off..end];
+        while let Some(rem_long) = long.get(off..) {
+            if rem_long.is_empty() {
+                break;
+            }
+            let chunk = rem_long.get(..blen).unwrap_or(rem_long);
             let plen = chunk.len() + blen;
-            mul_limbs_into(&mut partial[..plen], chunk, short, rem_scratch);
-            add_at_offset_u64(out, trim_u64(&partial[..plen]), off);
-            off = end;
+            if let Some(p_slice) = partial.get_mut(..plen) {
+                mul_limbs_into(p_slice, chunk, short, rem_scratch);
+                add_at_offset_u64(out, trim_u64(p_slice), off);
+            }
+            off += chunk.len();
         }
         return;
     }
 
     let m = alen.div_ceil(2);
-    let (a_lo, a_hi) = long.split_at(m);
-    let (b_lo, b_hi) = if m < blen {
-        short.split_at(m)
-    } else {
-        (short, &[][..])
+    let Some((a_lo, a_hi)) = long.split_at_checked(m) else {
+        return;
     };
+    let (b_lo, b_hi) = short.split_at_checked(m).unwrap_or((short, &[]));
 
     // Compute `z0 = a_lo * b_lo` and `z2 = a_hi * b_hi` directly into disjoint halves of `out`!
     let z0_cap = a_lo.len() + b_lo.len();
     if !b_hi.is_empty() {
-        let (z0_dst, z2_dst) = out.split_at_mut(2 * m);
+        let Some((z0_dst, z2_dst)) = out.split_at_mut_checked(2 * m) else {
+            return;
+        };
         mul_limbs_into(z0_dst, a_lo, b_lo, scratch);
         mul_limbs_into(z2_dst, a_hi, b_hi, scratch);
-    } else {
-        let (z0_dst, hi_zero) = out.split_at_mut(z0_cap);
+    } else if let Some((z0_dst, hi_zero)) = out.split_at_mut_checked(z0_cap) {
         mul_limbs_into(z0_dst, a_lo, b_lo, scratch);
         hi_zero.fill(0);
     }
 
-    let (sa_buf, s1) = scratch.split_at_mut(m + 1);
-    let (sb_buf, s2) = s1.split_at_mut(m + 1);
+    let Some((sa_buf, s1)) = scratch.split_at_mut_checked(m + 1) else {
+        return;
+    };
+    let Some((sb_buf, s2)) = s1.split_at_mut_checked(m + 1) else {
+        return;
+    };
     let sa_len = add_slices_into_u64(sa_buf, a_lo, a_hi);
     let sb_len = add_slices_into_u64(sb_buf, b_lo, b_hi);
     let z1_len = sa_len + sb_len;
-    let (z1_buf, rem_scratch) = s2.split_at_mut(2 * m + 2);
-    let z1 = &mut z1_buf[..z1_len];
-    mul_limbs_into(z1, &sa_buf[..sa_len], &sb_buf[..sb_len], rem_scratch);
+    let Some((z1_buf, rem_scratch)) = s2.split_at_mut_checked(2 * m + 2) else {
+        return;
+    };
+    let Some(z1) = z1_buf.get_mut(..z1_len) else {
+        return;
+    };
+    let (Some(sa_in), Some(sb_in)) = (sa_buf.get(..sa_len), sb_buf.get(..sb_len)) else {
+        return;
+    };
+    mul_limbs_into(z1, sa_in, sb_in, rem_scratch);
 
     if !b_hi.is_empty() {
-        let (z0_part, z2_part) = out.split_at(2 * m);
+        if let Some((z0_part, z2_part)) = out.split_at_checked(2 * m) {
+            sub_in_place_u64(z1, trim_u64(z0_part));
+            sub_in_place_u64(z1, trim_u64(z2_part));
+        }
+    } else if let Some(z0_part) = out.get(..z0_cap) {
         sub_in_place_u64(z1, trim_u64(z0_part));
-        sub_in_place_u64(z1, trim_u64(z2_part));
-    } else {
-        sub_in_place_u64(z1, trim_u64(&out[..z0_cap]));
     }
 
     add_at_offset_u64(out, trim_u64(z1), m);

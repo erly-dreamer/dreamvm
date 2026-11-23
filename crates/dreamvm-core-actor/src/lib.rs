@@ -2059,7 +2059,6 @@ pub struct ColdSuspendedState {
     /// `monitor/3`'s `{tag, Tag}` per local monitor reference: the term that
     /// replaces `'DOWN'` in its down message. OTP keeps it on the monitor's origin.
     pub monitor_tags: Vec<(u64, DetachedTerm), OriginAlloc<Processes>>,
-    pub process_dict: Vec<(RawWord, RawWord), OriginAlloc<Processes>>,
     /// The slots OTP's linear-hash process dictionary would use after the same
     /// calls (`usedSlots`, erl_process_dict.c; `0` while it has no table). The
     /// rest of its geometry follows from it, and with the keys it fixes the heap
@@ -2086,7 +2085,6 @@ pub struct ColdSuspendedState {
     pub seq_trace_lastcnt: u64,
     pub seq_reset_epoch: u64,
     pub seq_token: Option<ActorSeqToken>,
-    pub group_leader: Option<RawWord>,
     pub error_handler: Option<u32>,
     /// `process_flag(save_calls, N)`: how many recent calls the process records (`0..=10000`).
     pub save_calls: u16,
@@ -2186,7 +2184,6 @@ impl ColdSuspendedState {
                 active_aliases: Vec::new_in(OriginAlloc::new()),
                 monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
                 monitor_tags: Vec::new_in(OriginAlloc::new()),
-                process_dict: Vec::new_in(OriginAlloc::new()),
                 pdict_used_slots: 0,
                 max_heap: kernel::MaxHeapSize::DEFAULT,
                 off_heap_message_queue: false,
@@ -2205,7 +2202,6 @@ impl ColdSuspendedState {
                 seq_trace_lastcnt: 0,
                 seq_reset_epoch: 0,
                 seq_token: None,
-                group_leader: None,
                 error_handler: None,
                 save_calls: 0,
                 last_calls: VecDeque::new(),
@@ -2357,21 +2353,37 @@ pub struct ActorColdExec {
     pub gc_reductions: u32,
 }
 
+impl ActorColdExec {
+    #[inline(always)]
+    #[must_use]
+    pub fn group_leader(&self) -> Option<RawWord> {
+        self.heap.group_leader_opt()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn process_dict(&self) -> &[(RawWord, RawWord)] {
+        self.heap.process_dict_slice()
+    }
+}
+
 /// `get(Key)`, or `put(Key, Value)` when `value` is given, on a process
-/// dictionary for an immediate `key` such as an atom; returns the previous value.
+/// dictionary for an immediate `key` such as an atom; returns the previous value
+/// without allocating [`ColdSuspendedState`].
 pub fn exchange_pdict_entry(
-    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+    _cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     heap: &mut RegionOwner,
     key: RawWord,
     value: Option<DetachedTerm>,
 ) -> Option<DetachedTerm> {
-    let dict = &mut cold
-        .get_or_insert_with(ColdSuspendedState::new_empty)
-        .process_dict;
-    let slot = dict.iter().position(|&(k, _)| k == key);
-    let previous = slot.map(|idx| dict[idx].1);
+    let slot = heap
+        .process_dict_slice()
+        .iter()
+        .position(|&(k, _)| k == key);
+    let previous = slot.map(|idx| heap.process_dict_slice()[idx].1);
     if let Some(value) = value {
         let word = value.materialize_into(heap);
+        let dict = heap.process_dict_vec_mut();
         match slot {
             Some(idx) => dict[idx].1 = word,
             None => dict.push((key, word)),
@@ -2528,15 +2540,24 @@ impl Actor {
         }
     }
 
-    /// Makes `leader` this process's group leader.
+    /// Makes `leader` this process's group leader without allocating [`ColdSuspendedState`].
     pub fn set_group_leader(&mut self, leader: &DetachedTerm) {
         let leader_w = leader.materialize_into(&mut self.exec.heap);
         self.hot.young_top = self.exec.heap.young_used() as u32;
         self.hot.young_limit = self.exec.heap.young_alloc_limit() as u32;
-        self.exec
-            .cold_suspended
-            .get_or_insert_with(ColdSuspendedState::new_empty)
-            .group_leader = Some(leader_w);
+        self.exec.heap.set_group_leader_raw(leader_w);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn group_leader(&self) -> Option<RawWord> {
+        self.exec.group_leader()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn process_dict(&self) -> &[(RawWord, RawWord)] {
+        self.exec.process_dict()
     }
 
     /// The native kind and park state to publish for this actor, or `None` for a BEAM
@@ -2814,7 +2835,9 @@ impl Actor {
     pub fn copy_literal_area_all(&mut self, area: &ActiveLiteralArea, old_block_words: usize) {
         let mut referenced = false;
         self.with_all_roots(|heap, roots| {
-            referenced = heap.references_literal_area(roots, area);
+            let mut all = roots.to_vec();
+            heap.push_meta_roots(&mut all);
+            referenced = heap.references_literal_area(&all, area);
             MinorGcStats::default()
         });
         if referenced {
@@ -2823,7 +2846,12 @@ impl Actor {
             self.with_all_roots(|heap, roots| {
                 let stats = heap.collect_full(roots, None, false);
                 let live = heap.young_top + heap.old_top;
-                heap.copy_literal_area(roots, area, old_block_words);
+                let mut all = roots.to_vec();
+                let meta_at = all.len();
+                heap.push_meta_roots(&mut all);
+                heap.copy_literal_area(&mut all, area, old_block_words);
+                roots.copy_from_slice(&all[..meta_at]);
+                heap.write_back_meta_roots(&all[meta_at..]);
                 // The full sweep's cost and the copy's, as
                 // `erts_garbage_collect_literals` (erl_gc.c) adds them.
                 reds = dreamvm_core_heap::gc_cost(live, 0)
@@ -2835,8 +2863,9 @@ impl Actor {
         }
     }
 
-    /// Runs `collect` over this process's heap with every root the actor holds, and
-    /// writes the roots back.
+    /// Runs `collect` over this process's heap with every external root the actor holds, and
+    /// writes the roots back (`heap.group_leader` and `heap.process_dict` are traced directly
+    /// inside `RegionOwner::collect_*_visit`).
     fn with_all_roots(
         &mut self,
         collect: impl FnOnce(&mut RegionOwner, &mut [RawWord]) -> MinorGcStats,
@@ -2864,15 +2893,10 @@ impl Actor {
         }
         let cont_end = roots.len();
 
-        let dict_start = roots.len();
+        let cold_start = roots.len();
         let mut seq_label_slot: Option<usize> = None;
-        let mut gl_slot: Option<usize> = None;
         let mut parked_slot: Option<usize> = None;
         if let Some(cold) = self.exec.cold_suspended.as_ref() {
-            for &(k, v) in &cold.process_dict {
-                roots.push(k);
-                roots.push(v);
-            }
             if let Some(tok) = cold.seq_token.as_ref() {
                 seq_label_slot = Some(roots.len());
                 roots.push(tok.label);
@@ -2886,11 +2910,6 @@ impl Actor {
                     roots.extend([class, reason]);
                 }
                 None => {}
-            }
-            // A remote group leader is a boxed external pid on this heap.
-            if let Some(gl) = cold.group_leader {
-                gl_slot = Some(roots.len());
-                roots.push(gl);
             }
             if let Some(parked) = cold.parked_bif.as_ref() {
                 parked_slot = Some(roots.len());
@@ -2914,12 +2933,7 @@ impl Actor {
             for sc in &mut cold.suspended_continuations {
                 write_back_home_roots(&mut sc.parked_home, &roots[..cont_end], &mut ccur);
             }
-            let mut dcur = dict_start;
-            for pair in &mut cold.process_dict {
-                pair.0 = roots[dcur];
-                pair.1 = roots[dcur + 1];
-                dcur += 2;
-            }
+            let mut dcur = cold_start;
             if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
                 tok.label = roots[slot_idx];
                 tok.sender = roots[slot_idx + 1];
@@ -2931,9 +2945,6 @@ impl Actor {
                     (*class, *reason) = (roots[dcur], roots[dcur + 1]);
                 }
                 None => {}
-            }
-            if let Some(slot_idx) = gl_slot {
-                cold.group_leader = Some(roots[slot_idx]);
             }
             if let (Some(at), Some(parked)) = (parked_slot, cold.parked_bif.as_mut()) {
                 parked.write_back_roots(&roots[at..]);
@@ -3277,13 +3288,181 @@ fn write_back_home_roots(home: &mut ExecutionHome, roots: &[RawWord], cursor: &m
 }
 
 // ============================================================================
-// `ActorTable` Leveraging Rust `1.86` `[Option<Actor>]::get_disjoint_mut`
+// Fixed-Page `PagedActorSlots` & `ActorTable` (`O(1)` shift+mask, `0` `2x` realloc spikes)
 // ============================================================================
 
-/// Contiguous slot-indexed actor table supporting **zero-slab same-scheduler `Send`, `Link`,
-/// and `Monitor`** via Rust `1.86` `[Option<Actor>]::get_disjoint_mut([a, b])`!
+pub const ACTOR_SLOT_PAGE_SHIFT: usize = 8;
+pub const ACTOR_SLOT_PAGE_LEN: usize = 1 << ACTOR_SLOT_PAGE_SHIFT;
+pub const ACTOR_SLOT_PAGE_MASK: usize = ACTOR_SLOT_PAGE_LEN - 1;
+
+type ActorSlotPage = Box<[Option<Actor>; ACTOR_SLOT_PAGE_LEN], OriginAlloc<Processes>>;
+
+fn alloc_actor_slot_page() -> ActorSlotPage {
+    let mut vec: Vec<Option<Actor>, OriginAlloc<Processes>> =
+        Vec::with_capacity_in(ACTOR_SLOT_PAGE_LEN, OriginAlloc::new());
+    vec.resize_with(ACTOR_SLOT_PAGE_LEN, || None);
+    match vec.into_boxed_slice().try_into() {
+        Ok(page) => page,
+        Err(_) => unreachable!(),
+    }
+}
+
+/// Segmented slot storage backed by fixed `256`-actor pages (`OriginAlloc<Processes>`),
+/// giving `O(1)` `slot >> 8` / `slot & 255` lookup, safe `get_disjoint_mut`, and zero
+/// monolithic `Vec<Option<Actor>>` power-of-two doubling spikes at `65,537+` processes.
+pub struct PagedActorSlots {
+    pages: Vec<ActorSlotPage, OriginAlloc<Processes>>,
+    len: usize,
+}
+
+impl Default for PagedActorSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PagedActorSlots {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            pages: Vec::new_in(OriginAlloc::new()),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Total physical slot capacity across currently allocated pages.
+    #[inline(always)]
+    pub fn allocated_slots(&self) -> usize {
+        self.pages.len() * ACTOR_SLOT_PAGE_LEN
+    }
+
+    /// Ensures slots `0..need` exist without power-of-two over-provisioning.
+    #[inline]
+    pub fn ensure_len(&mut self, need: usize) {
+        if need > self.len {
+            let need_pages = need.div_ceil(ACTOR_SLOT_PAGE_LEN);
+            while self.pages.len() < need_pages {
+                self.pages.push(alloc_actor_slot_page());
+            }
+            self.len = need;
+        }
+    }
+
+    pub fn push(&mut self, slot: Option<Actor>) -> usize {
+        let idx = self.len;
+        self.ensure_len(idx + 1);
+        if let Some(page) = self.pages.get_mut(idx >> ACTOR_SLOT_PAGE_SHIFT) {
+            page[idx & ACTOR_SLOT_PAGE_MASK] = slot;
+        }
+        idx
+    }
+
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> Option<&Option<Actor>> {
+        if idx >= self.len {
+            return None;
+        }
+        let page = self.pages.get(idx >> ACTOR_SLOT_PAGE_SHIFT)?;
+        Some(&page[idx & ACTOR_SLOT_PAGE_MASK])
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut Option<Actor>> {
+        if idx >= self.len {
+            return None;
+        }
+        let page = self.pages.get_mut(idx >> ACTOR_SLOT_PAGE_SHIFT)?;
+        Some(&mut page[idx & ACTOR_SLOT_PAGE_MASK])
+    }
+
+    /// Simultaneous disjoint mutable borrow across same-page or cross-page slot pairs
+    /// in 100% `#![forbid(unsafe_code)]` Rust.
+    #[inline]
+    pub fn get_disjoint_mut(
+        &mut self,
+        [a, b]: [usize; 2],
+    ) -> Result<[&mut Option<Actor>; 2], core::slice::GetDisjointMutError> {
+        if a >= self.len || b >= self.len {
+            return Err(core::slice::GetDisjointMutError::IndexOutOfBounds);
+        }
+        if a == b {
+            return Err(core::slice::GetDisjointMutError::OverlappingIndices);
+        }
+        let pa = a >> ACTOR_SLOT_PAGE_SHIFT;
+        let pb = b >> ACTOR_SLOT_PAGE_SHIFT;
+        let oa = a & ACTOR_SLOT_PAGE_MASK;
+        let ob = b & ACTOR_SLOT_PAGE_MASK;
+        if pa == pb {
+            self.pages[pa].get_disjoint_mut([oa, ob])
+        } else {
+            let [page_a, page_b] = self.pages.get_disjoint_mut([pa, pb])?;
+            Ok([&mut page_a[oa], &mut page_b[ob]])
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &Option<Actor>> + '_ {
+        self.pages
+            .iter()
+            .flat_map(|page| page.iter())
+            .take(self.len)
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Option<Actor>> + '_ {
+        let len = self.len;
+        self.pages
+            .iter_mut()
+            .flat_map(|page| page.iter_mut())
+            .take(len)
+    }
+}
+
+impl core::ops::Index<usize> for PagedActorSlots {
+    type Output = Option<Actor>;
+
+    #[inline(always)]
+    fn index(&self, idx: usize) -> &Self::Output {
+        assert!(
+            idx < self.len,
+            "actor slot index {idx} out of bounds {}",
+            self.len
+        );
+        &self.pages[idx >> ACTOR_SLOT_PAGE_SHIFT][idx & ACTOR_SLOT_PAGE_MASK]
+    }
+}
+
+impl core::ops::IndexMut<usize> for PagedActorSlots {
+    #[inline(always)]
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        assert!(
+            idx < self.len,
+            "actor slot index {idx} out of bounds {}",
+            self.len
+        );
+        &mut self.pages[idx >> ACTOR_SLOT_PAGE_SHIFT][idx & ACTOR_SLOT_PAGE_MASK]
+    }
+}
+
+/// Paged slot-indexed actor table supporting **zero-slab same-scheduler `Send`, `Link`,
+/// and `Monitor`** via [`PagedActorSlots::get_disjoint_mut`]!
 pub struct ActorTable {
-    pub slots: Vec<Option<Actor>>,
+    pub slots: PagedActorSlots,
     pub pid_to_slot: HashMap<u64, usize>,
     next_local_id: u32,
     next_monitor_ref: u64,
@@ -3298,7 +3477,7 @@ impl Default for ActorTable {
 impl ActorTable {
     pub fn new() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: PagedActorSlots::new(),
             pid_to_slot: HashMap::new(),
             next_local_id: 1,
             next_monitor_ref: 1,
@@ -3665,5 +3844,162 @@ mod tests {
         assert_eq!(beam.call_frames.capacity(), 0);
         assert_eq!(beam.catch_frames.capacity(), 0);
         assert_eq!(beam.saved_words.capacity(), 0);
+    }
+
+    #[test]
+    fn ordinary_spawn_group_leader_and_proc_lib_pdict_keep_cold_suspended_none_and_root_gc() {
+        assert_eq!(core::mem::size_of::<ActorHot>(), 128);
+        assert_eq!(core::mem::align_of::<ActorHot>(), 64);
+        assert!(core::mem::size_of::<ActorColdExec>() <= 512);
+
+        let code = Arc::new(CodeModule::new(
+            1,
+            &[Insn::ret(0)],
+            Arc::from([RawWord::nil()]),
+            &[],
+            0,
+        ));
+        let pid = RawWord::pid(42, 1);
+        let mut actor = Actor::new_beam(pid, code, 64, 16);
+
+        // Allocate dead young garbage ahead of boxed `group_leader` and `process_dict` values
+        // so both Minor GC and Full GC relocate them!
+        let _dead = actor
+            .exec
+            .heap
+            .try_alloc_tuple2(RawWord::small(999), RawWord::small(888))
+            .unwrap();
+
+        // Use a heap-allocated tuple/external-like term as `group_leader` to verify GC relocation
+        // alongside `$ancestors` (`[ParentPid]`) and `$initial_call` (`{m, f, 1}`).
+        let mut scratch = RegionOwner::with_capacity(64, 0);
+        let boxed_gl = scratch
+            .try_alloc_tuple2(RawWord::atom(10), RawWord::small(777))
+            .unwrap();
+        let det_gl = DetachedTerm::from_owner(&mut scratch, boxed_gl);
+        let parent_pid = RawWord::pid(1, 1);
+        let ancestors_list = scratch.try_alloc_cons(parent_pid, RawWord::nil()).unwrap();
+        let det_ancestors = DetachedTerm::from_owner(&mut scratch, ancestors_list);
+        let init_call = scratch
+            .try_alloc_tuple(&[RawWord::atom(11), RawWord::atom(12), RawWord::small(1)])
+            .unwrap();
+        let det_init_call = DetachedTerm::from_owner(&mut scratch, init_call);
+
+        let k_ancestors = RawWord::atom(200);
+        let k_init_call = RawWord::atom(201);
+
+        actor.set_group_leader(&det_gl);
+        assert!(
+            actor.exec.cold_suspended.is_none(),
+            "set_group_leader must never allocate ColdSuspendedState"
+        );
+
+        assert!(
+            exchange_pdict_entry(
+                &mut actor.exec.cold_suspended,
+                &mut actor.exec.heap,
+                k_ancestors,
+                Some(det_ancestors),
+            )
+            .is_none()
+        );
+        assert!(
+            exchange_pdict_entry(
+                &mut actor.exec.cold_suspended,
+                &mut actor.exec.heap,
+                k_init_call,
+                Some(det_init_call),
+            )
+            .is_none()
+        );
+        assert!(
+            actor.exec.cold_suspended.is_none(),
+            "$ancestors and $initial_call in process_dict must leave cold_suspended None"
+        );
+
+        let gl_before = actor.group_leader().unwrap();
+        // Minor GC #1 (evacuates inside `Young`) -> Minor GC #2 (promotes to `Old`) -> Full GC (`Old` -> `Young`).
+        actor.collect_minor_all(None);
+        assert_ne!(
+            actor.group_leader().unwrap(),
+            gl_before,
+            "dead young tuple ahead of group_leader must relocate group_leader"
+        );
+        actor.collect_minor_all(None);
+        assert_eq!(
+            actor.group_leader().unwrap().ptr_space(),
+            dreamvm_core_word::SPACE_OLD
+        );
+        actor.collect_full_all(None, false);
+        assert_eq!(
+            actor.group_leader().unwrap().ptr_space(),
+            dreamvm_core_word::SPACE_YOUNG
+        );
+        assert!(actor.exec.cold_suspended.is_none());
+
+        // Verify `group_leader` and both `process_dict` entries survived intact across all 3 GCs!
+        let gl_after = actor.group_leader().unwrap();
+        actor
+            .exec
+            .heap
+            .with_turn_read(gl_after, |read, bw| {
+                assert_eq!(
+                    read.tuple_element_1based(bw, 1).unwrap().as_atom(),
+                    Some(10)
+                );
+                assert_eq!(
+                    read.tuple_element_1based(bw, 2).unwrap().as_small(),
+                    Some(777)
+                );
+            })
+            .unwrap();
+        assert_eq!(actor.process_dict().len(), 2);
+        let anc_w = actor
+            .process_dict()
+            .iter()
+            .find(|&&(k, _)| k == k_ancestors)
+            .unwrap()
+            .1;
+        let ic_w = actor
+            .process_dict()
+            .iter()
+            .find(|&&(k, _)| k == k_init_call)
+            .unwrap()
+            .1;
+        actor
+            .exec
+            .heap
+            .with_turn_read(anc_w, |read, bw| {
+                let (h, t) = read.as_cons(bw).unwrap();
+                assert_eq!(h.raw(), parent_pid);
+                assert!(t.raw().is_nil());
+                let ic = read.brand(ic_w);
+                assert_eq!(
+                    read.tuple_element_1based(ic, 1).unwrap().as_atom(),
+                    Some(11)
+                );
+                assert_eq!(
+                    read.tuple_element_1based(ic, 2).unwrap().as_atom(),
+                    Some(12)
+                );
+                assert_eq!(
+                    read.tuple_element_1based(ic, 3).unwrap().as_small(),
+                    Some(1)
+                );
+            })
+            .unwrap();
+
+        // Also verify `PagedActorSlots` avoids 2x doubling at 100,000 slots (< 0.1% slack)
+        // and supports cross-page `get_disjoint_mut`.
+        let mut paged = PagedActorSlots::new();
+        paged.ensure_len(100_000);
+        assert_eq!(paged.len(), 100_000);
+        assert!(
+            paged.allocated_slots() <= 100_096,
+            "expected <= 100,096 paged slots for 100,000 actors, got {}",
+            paged.allocated_slots()
+        );
+        let [s0, s_far] = paged.get_disjoint_mut([3, 99_999]).unwrap();
+        assert!(s0.is_none() && s_far.is_none());
     }
 }

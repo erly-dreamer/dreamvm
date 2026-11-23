@@ -471,13 +471,9 @@ fn drive_home_turn(
                         if w == RawWord::atom(dreamvm_core_word::ATOM_NORMAL))
                     {
                         TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
-                    } else if let Some(exit) = proc_lib_exit(
-                        &mut actor.exec.heap,
-                        actor.exec.cold_suspended.as_deref(),
-                        code_server,
-                        atoms,
-                        &reason,
-                    ) {
+                    } else if let Some(exit) =
+                        proc_lib_exit(&mut actor.exec.heap, code_server, atoms, &reason)
+                    {
                         apply_req = Some(exit);
                         TurnOutcome::YIELD
                     } else {
@@ -490,14 +486,9 @@ fn drive_home_turn(
                         if w == RawWord::atom(dreamvm_core_word::ATOM_NORMAL))
                     {
                         TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
-                    } else if let Some(exit) = gen_server_exit(
-                        &mut actor.exec.heap,
-                        actor.exec.cold_suspended.as_deref(),
-                        code_server,
-                        atoms,
-                        &reason,
-                        &report,
-                    ) {
+                    } else if let Some(exit) =
+                        gen_server_exit(&mut actor.exec.heap, code_server, atoms, &reason, &report)
+                    {
                         apply_req = Some(exit);
                         TurnOutcome::YIELD
                     } else {
@@ -769,14 +760,13 @@ fn push_process_effect(
 /// `proc_lib` is not loaded.
 fn proc_lib_exit(
     heap: &mut RegionOwner,
-    cold: Option<&ColdSuspendedState>,
     code_server: &CodeServer,
     atoms: &AtomTable,
     reason: &DetachedTerm,
 ) -> Option<SamePidApply> {
     let initial_call = RawWord::atom(atoms.intern("$initial_call"));
-    if !cold?
-        .process_dict
+    if !heap
+        .process_dict_slice()
         .iter()
         .any(|&(key, _)| key == initial_call)
     {
@@ -809,7 +799,6 @@ fn proc_lib_exit(
 /// `None` when `logger` is not loaded.
 fn gen_server_exit(
     heap: &mut RegionOwner,
-    cold: Option<&ColdSuspendedState>,
     code_server: &CodeServer,
     atoms: &AtomTable,
     reason: &DetachedTerm,
@@ -828,8 +817,10 @@ fn gen_server_exit(
     .collect();
     let (host, stop) = (atoms.intern("__dreamvm_host"), atoms.intern("stop_service"));
     let initial_call = RawWord::atom(atoms.intern("$initial_call"));
-    let proc_lib_child = cold
-        .is_some_and(|c| c.process_dict.iter().any(|&(k, _)| k == initial_call))
+    let proc_lib_child = heap
+        .process_dict_slice()
+        .iter()
+        .any(|&(k, _)| k == initial_call)
         && code_server.get_active(atoms.intern("proc_lib")).is_some();
     if !proc_lib_child {
         return Some(SamePidApply {

@@ -2441,10 +2441,6 @@ fn gc_turn_roots_impl(
             }
             mailbox.visit_live_roots_mut(msg_head, relocate);
             if let Some(cold) = cold_suspended.as_deref_mut() {
-                for (k, v) in &mut cold.process_dict {
-                    relocate(k);
-                    relocate(v);
-                }
                 for sc in &mut cold.suspended_continuations {
                     if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
                         for r in &mut beam.saved_words {
@@ -2455,9 +2451,6 @@ fn gc_turn_roots_impl(
                 if let Some(tok) = cold.seq_token.as_mut() {
                     relocate(&mut tok.label);
                     relocate(&mut tok.sender);
-                }
-                if let Some(gl) = cold.group_leader.as_mut() {
-                    relocate(gl);
                 }
             }
             for r in parked_slice.iter_mut() {
@@ -2641,9 +2634,10 @@ pub(crate) struct GcRoots {
     window: usize,
     mb_start: usize,
     mb_end: usize,
-    dict_start: usize,
+    meta_start: usize,
+    meta_end: usize,
+    cold_start: usize,
     seq_label_slot: Option<usize>,
-    gl_slot: Option<usize>,
     parked_slot: Option<usize>,
 }
 
@@ -2657,15 +2651,14 @@ impl GcRoots {
         env.mailbox.push_live_roots(*env.msg_head, &mut words);
         let mb_end = words.len();
 
-        let dict_start = words.len();
+        let meta_start = words.len();
+        env.heap.push_meta_roots(&mut words);
+        let meta_end = words.len();
+
+        let cold_start = words.len();
         let mut seq_label_slot: Option<usize> = None;
-        let mut gl_slot: Option<usize> = None;
         let mut parked_slot: Option<usize> = None;
         if let Some(cold) = env.cold_suspended.as_ref() {
-            for &(k, v) in &cold.process_dict {
-                words.push(k);
-                words.push(v);
-            }
             for sc in &cold.suspended_continuations {
                 if let ExecutionHome::Beam(beam) = &sc.parked_home {
                     words.extend_from_slice(&beam.saved_words);
@@ -2675,10 +2668,6 @@ impl GcRoots {
                 seq_label_slot = Some(words.len());
                 words.push(tok.label);
                 words.push(tok.sender);
-            }
-            if let Some(gl) = cold.group_leader {
-                gl_slot = Some(words.len());
-                words.push(gl);
             }
             if let Some(parked) = cold.parked_bif.as_ref() {
                 parked_slot = Some(words.len());
@@ -2690,9 +2679,10 @@ impl GcRoots {
             window,
             mb_start,
             mb_end,
-            dict_start,
+            meta_start,
+            meta_end,
+            cold_start,
             seq_label_slot,
-            gl_slot,
             parked_slot,
         }
     }
@@ -2709,13 +2699,10 @@ impl GcRoots {
             .copy_from_slice(&roots[window..self.mb_start]);
         env.mailbox
             .write_back_live_roots(*env.msg_head, &roots[self.mb_start..self.mb_end]);
+        env.heap
+            .write_back_meta_roots(&roots[self.meta_start..self.meta_end]);
         if let Some(cold) = env.cold_suspended.as_mut() {
-            let mut cur = self.dict_start;
-            for pair in &mut cold.process_dict {
-                pair.0 = roots[cur];
-                pair.1 = roots[cur + 1];
-                cur += 2;
-            }
+            let mut cur = self.cold_start;
             for sc in &mut cold.suspended_continuations {
                 if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
                     let n = beam.saved_words.len();
@@ -2726,9 +2713,6 @@ impl GcRoots {
             if let (Some(slot_idx), Some(tok)) = (self.seq_label_slot, cold.seq_token.as_mut()) {
                 tok.label = roots[slot_idx];
                 tok.sender = roots[slot_idx + 1];
-            }
-            if let Some(slot_idx) = self.gl_slot {
-                cold.group_leader = Some(roots[slot_idx]);
             }
             if let (Some(at), Some(parked)) = (self.parked_slot, cold.parked_bif.as_mut()) {
                 parked.write_back_roots(&roots[at..]);

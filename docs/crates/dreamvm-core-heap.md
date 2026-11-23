@@ -52,6 +52,7 @@ Format (`etf_wire`) wire encoding and decoding.
 - **Generational region ownership and zero-alloc Cheney GC (`region`).**
   `RegionOwner` holds contiguous `Young` (with lazy `spare_young`, `0 B` until
   first collection), `Old`, and shared `Literal` (`LiteralSnapshot`) spaces,
+  inline `group_leader` and lazy `process_dict` (`0 B` until first `put/2`),
   `OffHeapBinTable`, `ColdCustodyTable`, and truthful physical byte/word
   accounting (`allocated_words`, `total_heap_words`, `bin_vheap_young`,
   `bin_vheap_old`). `HeapMut` provides `std::mem::DropGuard` transactional

@@ -22,9 +22,11 @@ heap, and one causal message/monitor/link/alias contract.
   `reds`, `total_reds`, `active_timer`, `reply_alias_token`, `young_top`,
   `young_limit`, `msg_head`, `save_cursor`, inline `X[0..6]`, `y_top`, and
   run-queue links. `ActorColdExec` (`<= 512` bytes) holds `x_ext`,
-  `RegionOwner`, `MailboxQueue`, `monitors`, `links`, `cold_suspended`, and
-  `ExecutionHome`. `cold_suspended.parked_bif` holds a BIF call that yielded
-  its turn (`ParkedBif`); `Actor` collections trace and update its words.
+  `RegionOwner` (including inline `group_leader` and lazy `process_dict` so
+  ordinary OTP and `proc_lib` spawns leave `cold_suspended` unallocated),
+  `MailboxQueue`, `monitors`, `links`, `cold_suspended`, and `ExecutionHome`.
+  `cold_suspended.parked_bif` holds a BIF call that yielded its turn
+  (`ParkedBif`); `Actor` collections trace and update its words.
 - **Per-scheduler X register file (`XRegFile`).** As in C BEAM, a running
   process uses its scheduler's `1024`-register file (OTP `MAX_REG`) and keeps
   only its live window between turns: `X0..X5` inline in `ActorHot::x`, the
@@ -166,9 +168,11 @@ heap, and one causal message/monitor/link/alias contract.
   built only for a traced port. During a process's call into the port host,
   those events go to the caller's `PortTraceSink` as the port reports them, so
   the caller orders them against its own turn's signals.
-- **Same-scheduler fast paths and flight recording (`ActorTable`, `observability`).**
-  Uses `[Option<Actor>]::get_disjoint_mut` for zero-slab same-scheduler sends
-  and exposes lock-free `FlightRing` (`FlightKind`) event capture.
+- **Same-scheduler fast paths, paged actor slots, and flight recording (`PagedActorSlots`, `ActorTable`, `observability`).**
+  `PagedActorSlots` stores actors in fixed `256`-slot pages (`O(1)` shift-and-mask
+  lookup without monolithic power-of-two reallocation spikes) and supports
+  `get_disjoint_mut` for zero-slab same-scheduler sends alongside lock-free
+  `FlightRing` (`FlightKind`) event capture.
 
 ## Out of scope
 

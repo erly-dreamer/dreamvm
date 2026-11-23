@@ -85,11 +85,11 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   reductions without synthetic schedule-in trap cycles.
 - **Multi-scheduler cluster, `SimDriver`, and `RealDriver` (`cluster`, `runtime`).**
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
-  `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`, preserving causal
-  per-sender signal ordering (`Send`, `AliasSend`, `Link`, `Unlink`, `Monitor`,
-  `Demonitor`, `Exit`) and `max_heap_size` enforcement. A garbage-collection
-  request from another process runs on the target between its turns through the
-  same collector as its own collections.
+  `PagedActorSlots`, `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`,
+  preserving causal per-sender signal ordering (`Send`, `AliasSend`, `Link`,
+  `Unlink`, `Monitor`, `Demonitor`, `Exit`) and `max_heap_size` enforcement. A
+  garbage-collection request from another process runs on the target between its
+  turns through the same collector as its own collections.
 - **Collection policy (`interp::gc_turn_roots`).** Ports `erl_gc.c`'s
   `garbage_collect`: minor or full by `GEN_GCS`, a minor that falls back to a
   full sweep when the old heap cannot take the mature data or the old binary

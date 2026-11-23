@@ -26,6 +26,8 @@ const NO_FREE_BIN: u32 = u32::MAX;
 pub const DEFAULT_BIN_VHEAP_LIMIT: usize = 46_422 * core::mem::size_of::<RawWord>();
 
 pub type ProcWordVec = Vec<RawWord, OriginAlloc<Processes>>;
+pub type ProcDictVec = Vec<(RawWord, RawWord), OriginAlloc<Processes>>;
+pub type ThinProcDict = Option<Box<ProcDictVec, OriginAlloc<Processes>>>;
 
 /// Virtual-heap charge for an off-heap binary in bytes (exact physical `byte_len`).
 #[inline(always)]
@@ -1128,9 +1130,14 @@ pub struct RegionOwner {
     pub minor_gc_count: u16,
     /// Every collection this heap has run, minor and full, wrapping; never reset.
     pub gc_count: u32,
-    /// Monotonic physical allocation counter `(before_gc_words, high_water)`, initialized
-    /// lazily on first `allocated_words()` call (`call_memory` profiling).
-    alloc_counter: Option<(u64, usize)>,
+    /// Inline group leader (`RawWord::NIL` when unset; may hold an immediate local PID
+    /// or a boxed external PID rooted on this heap).
+    pub group_leader: RawWord,
+    /// Lazy process dictionary (`None` = `0 B` heap until first `put/2`; rooted across GC).
+    pub process_dict: ThinProcDict,
+    /// Monotonic physical allocation counter `(before_gc_words, high_water)`, allocated
+    /// lazily only when `allocated_words()` (`call_memory` profiling) is queried.
+    alloc_counter: Option<Box<(u64, usize), OriginAlloc<Processes>>>,
 }
 
 fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
@@ -1162,7 +1169,88 @@ impl RegionOwner {
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
+            group_leader: RawWord::NIL,
+            process_dict: None,
             alloc_counter: None,
+        }
+    }
+
+    /// Returns this process's explicit group leader, or `None` when unset (`NIL`).
+    #[inline(always)]
+    #[must_use]
+    pub fn group_leader_opt(&self) -> Option<RawWord> {
+        (!self.group_leader.is_nil()).then_some(self.group_leader)
+    }
+
+    /// Sets this process's group leader word (`RawWord::NIL` clears it).
+    #[inline(always)]
+    pub fn set_group_leader_raw(&mut self, gl: RawWord) {
+        self.group_leader = gl;
+    }
+
+    /// Read-only slice view of this process's dictionary (`&[]` when empty, `0` allocs).
+    #[inline(always)]
+    #[must_use]
+    pub fn process_dict_slice(&self) -> &[(RawWord, RawWord)] {
+        self.process_dict.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// Mutable vector view of this process's dictionary, allocating lazily on first write.
+    #[inline]
+    pub fn process_dict_vec_mut(&mut self) -> &mut ProcDictVec {
+        self.process_dict
+            .get_or_insert_with(|| Box::new_in(Vec::new_in(OriginAlloc::new()), OriginAlloc::new()))
+    }
+
+    /// Removes entry `idx` from the process dictionary (`swap_remove`), freeing the backing
+    /// box when the last entry is removed.
+    #[inline]
+    pub fn remove_process_dict_at(&mut self, idx: usize) -> Option<(RawWord, RawWord)> {
+        let dict = self.process_dict.as_deref_mut()?;
+        if idx >= dict.len() {
+            return None;
+        }
+        let pair = dict.swap_remove(idx);
+        if dict.is_empty() {
+            self.process_dict = None;
+        }
+        Some(pair)
+    }
+
+    /// Drains and frees the process dictionary (`erlang:erase/0`), returning its pairs.
+    #[inline]
+    pub fn take_process_dict(&mut self) -> Vec<(RawWord, RawWord)> {
+        match self.process_dict.take() {
+            Some(b) => b.to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Appends `group_leader` (if set) and all `process_dict` words into `out` for
+    /// literal-area scans (`references_literal_area` / `copy_literal_area`).
+    pub fn push_meta_roots(&self, out: &mut Vec<RawWord>) {
+        if !self.group_leader.is_nil() {
+            out.push(self.group_leader);
+        }
+        for &(k, v) in self.process_dict_slice() {
+            out.push(k);
+            out.push(v);
+        }
+    }
+
+    /// Writes relocated words back in [`Self::push_meta_roots`] order.
+    pub fn write_back_meta_roots(&mut self, words: &[RawWord]) {
+        let mut cur = 0usize;
+        if !self.group_leader.is_nil() {
+            self.group_leader = words[cur];
+            cur += 1;
+        }
+        if let Some(dict) = self.process_dict.as_deref_mut() {
+            for pair in dict.iter_mut() {
+                pair.0 = words[cur];
+                pair.1 = words[cur + 1];
+                cur += 2;
+            }
         }
     }
 
@@ -1170,14 +1258,17 @@ impl RegionOwner {
     #[inline]
     pub fn allocated_words(&mut self) -> u64 {
         let top = self.young_top;
-        let (before_gc, high_water) = *self.alloc_counter.get_or_insert((0, top));
+        let (before_gc, high_water) = **self
+            .alloc_counter
+            .get_or_insert_with(|| Box::new_in((0, top), OriginAlloc::new()));
         before_gc.saturating_add(top.saturating_sub(high_water) as u64)
     }
 
     /// Updates the `O(1)` physical allocation counter across a collection.
     #[inline]
     fn note_collected_allocation(&mut self, survivors: usize, overflow: Option<&OverflowScratch>) {
-        if let Some((before_gc, high_water)) = self.alloc_counter.as_mut() {
+        if let Some(counter) = self.alloc_counter.as_deref_mut() {
+            let (before_gc, high_water) = counter;
             let fresh = self
                 .young_top
                 .saturating_sub(*high_water)
@@ -1648,6 +1739,15 @@ impl RegionOwner {
                     );
                 };
                 visit_roots(&mut relocate_root);
+                if !self.group_leader.is_nil() {
+                    relocate_root(&mut self.group_leader);
+                }
+                if let Some(dict) = self.process_dict.as_deref_mut() {
+                    for (k, v) in dict.iter_mut() {
+                        relocate_root(k);
+                        relocate_root(v);
+                    }
+                }
             }
 
             // Phases 2 & 3: Single-pass Cheney transitive scan over `to_space` and newly tenured `Old`.
@@ -1888,6 +1988,15 @@ impl RegionOwner {
                     );
                 };
                 visit_roots(&mut relocate_root);
+                if !self.group_leader.is_nil() {
+                    relocate_root(&mut self.group_leader);
+                }
+                if let Some(dict) = self.process_dict.as_deref_mut() {
+                    for (k, v) in dict.iter_mut() {
+                        relocate_root(k);
+                        relocate_root(v);
+                    }
+                }
             }
 
             // Phase 2: Single-pass Cheney transitive scan.

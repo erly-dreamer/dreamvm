@@ -1696,7 +1696,10 @@ impl PidSlot {
         let mut guard = self.inbox.lock().unwrap();
         self.pending_signals.store(0, Ordering::Release);
         self.has_signals.store(false, Ordering::Release);
-        core::mem::swap(&mut *guard, out);
+        out.append(&mut *guard);
+        if guard.capacity() > 0 {
+            *guard = Vec::new_in(OriginAlloc::new());
+        }
     }
 }
 

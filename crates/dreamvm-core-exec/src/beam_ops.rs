@@ -2985,10 +2985,7 @@ pub fn ensure_cold_state(
 }
 
 pub(crate) fn pdict_get_one(env: &InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
-    let Some(cold) = env.cold_suspended.as_ref() else {
-        return RawWord::atom(ATOM_UNDEFINED);
-    };
-    for &(k, v) in &cold.process_dict {
+    for &(k, v) in env.heap.process_dict_slice() {
         if eq_exact(env.heap, k, key) {
             return v;
         }
@@ -2997,23 +2994,20 @@ pub(crate) fn pdict_get_one(env: &InterpTurnEnv<'_, '_>, key: RawWord) -> RawWor
 }
 
 pub(crate) fn pdict_get_all(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
-    let pairs: Vec<(RawWord, RawWord)> = env
-        .cold_suspended
-        .as_ref()
-        .map_or_else(Vec::new, |c| c.process_dict.to_vec());
+    let pairs: Vec<(RawWord, RawWord)> = env.heap.process_dict_slice().to_vec();
     build_kv_tuple_list(env, &pairs)
 }
 
 /// `erlang:get_keys/0,1`: every key of the process dictionary, or the keys whose
 /// value matches `value` exactly (`=:=`).
 fn pdict_get_keys(env: &mut InterpTurnEnv<'_, '_>, value: Option<RawWord>) -> RawWord {
-    let keys: Vec<RawWord> = env.cold_suspended.as_ref().map_or_else(Vec::new, |cold| {
-        cold.process_dict
-            .iter()
-            .filter(|&&(_, v)| value.is_none_or(|wanted| eq_exact(env.heap, v, wanted)))
-            .map(|&(k, _)| k)
-            .collect()
-    });
+    let keys: Vec<RawWord> = env
+        .heap
+        .process_dict_slice()
+        .iter()
+        .filter(|&&(_, v)| value.is_none_or(|wanted| eq_exact(env.heap, v, wanted)))
+        .map(|&(k, _)| k)
+        .collect();
     let base = env.saved_words.len();
     env.saved_words.extend_from_slice(&keys);
     let mut list = RawWord::nil();
@@ -3028,12 +3022,12 @@ fn pdict_get_keys(env: &mut InterpTurnEnv<'_, '_>, value: Option<RawWord>) -> Ra
 }
 
 fn pdict_put(env: &mut InterpTurnEnv<'_, '_>, key: RawWord, val: RawWord) -> RawWord {
-    let found = env.cold_suspended.as_ref().and_then(|cold| {
-        cold.process_dict
-            .iter()
-            .position(|&(k, _)| eq_exact(env.heap, k, key))
-    });
-    let dict = &mut ensure_cold_state(env.cold_suspended).process_dict;
+    let found = env
+        .heap
+        .process_dict_slice()
+        .iter()
+        .position(|&(k, _)| eq_exact(env.heap, k, key));
+    let dict = env.heap.process_dict_vec_mut();
     match found {
         Some(idx) => core::mem::replace(&mut dict[idx], (key, val)).1,
         None => {
@@ -3044,33 +3038,22 @@ fn pdict_put(env: &mut InterpTurnEnv<'_, '_>, key: RawWord, val: RawWord) -> Raw
 }
 
 fn pdict_erase_one(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
-    let found = env.cold_suspended.as_ref().and_then(|cold| {
-        cold.process_dict
-            .iter()
-            .position(|&(k, _)| eq_exact(env.heap, k, key))
-    });
+    let found = env
+        .heap
+        .process_dict_slice()
+        .iter()
+        .position(|&(k, _)| eq_exact(env.heap, k, key));
     if let Some(idx) = found {
-        let (_, old_v) = env
-            .cold_suspended
-            .as_mut()
-            .unwrap()
-            .process_dict
-            .swap_remove(idx);
-        old_v
+        env.heap
+            .remove_process_dict_at(idx)
+            .map_or(RawWord::atom(ATOM_UNDEFINED), |(_, old_v)| old_v)
     } else {
         RawWord::atom(ATOM_UNDEFINED)
     }
 }
 
 fn pdict_erase_all(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
-    let pairs: Vec<(RawWord, RawWord)> = match env.cold_suspended.as_mut() {
-        Some(c) => {
-            let v = c.process_dict.to_vec();
-            c.process_dict.clear();
-            v
-        }
-        None => Vec::new(),
-    };
+    let pairs = env.heap.take_process_dict();
     build_kv_tuple_list(env, &pairs)
 }
 
@@ -12170,9 +12153,8 @@ pub(crate) fn report_emulator_log(
         return;
     };
     let gl = env
-        .cold_suspended
-        .as_ref()
-        .and_then(|c| c.group_leader)
+        .heap
+        .group_leader_opt()
         .or_else(|| {
             kctx.dir
                 .whereis_name(atoms.intern("user"))

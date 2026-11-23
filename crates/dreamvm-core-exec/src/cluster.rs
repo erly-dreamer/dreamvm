@@ -2605,9 +2605,8 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("group_leader", 0) => {
             let gl = env
-                .cold_suspended
-                .as_ref()
-                .and_then(|c| c.group_leader)
+                .heap
+                .group_leader_opt()
                 .or_else(|| {
                     let atoms = env.atoms?;
                     kctx.dir
@@ -2631,7 +2630,7 @@ pub fn try_eval_kernel_bif<'code>(
                 )));
             }
             if target_pid == env.self_pid {
-                ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+                env.heap.set_group_leader_raw(gl_pid);
             } else if !kctx.dir.is_alive(target_pid) {
                 // A target that no longer exists is `badarg` (`group_leader_2`).
                 return Some(Err(raise_beam_error(
@@ -3807,7 +3806,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 return Some(Ok(RawWord::atom(ATOM_BADARG)));
             }
             if target_pid == env.self_pid {
-                ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+                env.heap.set_group_leader_raw(gl_pid);
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
             if target_pid.as_pid().is_some() {
@@ -3839,7 +3838,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             }
             let mut status = ATOM_TRUE;
             if target_pid == env.self_pid {
-                ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+                env.heap.set_group_leader_raw(gl_pid);
             } else if target_pid.as_pid().is_some() {
                 if kctx.dir.is_alive(target_pid) {
                     let det = DetachedTerm::from_owner(env.heap, gl_pid);
@@ -4543,9 +4542,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 _ => return Some(Ok(RawWord::atom(ATOM_BADARG))),
             };
             let gl = env
-                .cold_suspended
-                .as_ref()
-                .and_then(|c| c.group_leader)
+                .heap
+                .group_leader_opt()
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("user")))
                 .unwrap_or(env.self_pid);
             let opts_w = env.regs[2];
@@ -5660,7 +5658,7 @@ fn raise_process_table_full(
 /// The spawning process's group leader, which the child inherits
 /// (`erl_process.c::erl_create_process`).
 fn parent_group_leader(env: &mut InterpTurnEnv<'_, '_>) -> Option<DetachedTerm> {
-    let leader = env.cold_suspended.as_ref().and_then(|c| c.group_leader)?;
+    let leader = env.heap.group_leader_opt()?;
     Some(DetachedTerm::from_owner(env.heap, leader))
 }
 
@@ -7053,9 +7051,8 @@ fn eval_one_process_info_item(
             }
             "current_stacktrace" => crate::beam_ops::build_current_stacktrace(env, pc),
             "group_leader" => env
-                .cold_suspended
-                .as_ref()
-                .and_then(|c| c.group_leader)
+                .heap
+                .group_leader_opt()
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("user")))
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
                 .unwrap_or(env.self_pid),
@@ -7738,7 +7735,7 @@ pub struct SchedulerShard {
     pub atoms: Arc<AtomTable>,
     pub flight_ring: Arc<FlightRing>,
     pub default_gates: Arc<AtomicU32>,
-    pub slots: Vec<Option<Actor>>,
+    pub slots: dreamvm_core_actor::PagedActorSlots,
     slot_arcs: Vec<Option<Arc<dreamvm_core_actor::kernel::PidSlot>>>,
     slot_active_pos: Vec<u32>,
     pub active_slot_indices: Vec<u32>,
@@ -7805,11 +7802,9 @@ impl SchedulerShard {
         default_gates: Arc<AtomicU32>,
         results: Option<SharedCompletedRecords>,
     ) -> Self {
-        let mut slots = Vec::with_capacity(64);
-        slots.resize_with(64, || None);
-        let mut slot_arcs = Vec::with_capacity(64);
-        slot_arcs.resize_with(64, || None);
-        let slot_active_pos = vec![u32::MAX; 64];
+        let slots = dreamvm_core_actor::PagedActorSlots::new();
+        let slot_arcs = Vec::new();
+        let slot_active_pos = Vec::new();
         code_server
             .schedulers
             .store(dir.num_schedulers(), Ordering::Release);
@@ -7836,7 +7831,7 @@ impl SchedulerShard {
             offline_bound: Vec::new(),
             guests: HashMap::new(),
             timer_wheel,
-            default_young_cap: 64,
+            default_young_cap: 32,
             default_old_cap: 0,
             xregs: XRegFile::new(),
             fregs: [0.0; NUM_F_REGS],
@@ -7885,9 +7880,10 @@ impl SchedulerShard {
 
     fn ensure_slot_len(&mut self, slot_idx: u32) {
         let need = (slot_idx as usize) + 1;
-        if self.slots.len() < need {
-            let cap = need.next_power_of_two();
-            self.slots.resize_with(cap, || None);
+        self.slots.ensure_len(need);
+        if self.slot_arcs.len() < need {
+            let cap = (need + dreamvm_core_actor::ACTOR_SLOT_PAGE_MASK)
+                & !dreamvm_core_actor::ACTOR_SLOT_PAGE_MASK;
             self.slot_arcs.resize_with(cap, || None);
             self.slot_active_pos.resize(cap, u32::MAX);
         }
@@ -10342,13 +10338,7 @@ impl SchedulerShard {
     fn detached_group_leader(&mut self, slot_idx: u32) -> Option<DetachedTerm> {
         let user = self.dir.whereis_name(self.atoms.intern("user"));
         let actor = self.slots.get_mut(slot_idx as usize)?.as_mut()?;
-        let word = actor
-            .exec
-            .cold_suspended
-            .as_deref()
-            .and_then(|c| c.group_leader)
-            .or(user)
-            .unwrap_or(actor.hot.pid);
+        let word = actor.exec.group_leader().or(user).unwrap_or(actor.hot.pid);
         DetachedTerm::try_from_owner(&mut actor.exec.heap, word).ok()
     }
 
@@ -13787,10 +13777,7 @@ fn copy_unread_message_literals(
 /// (`erts_check_copy_literals_gc_need_max_reds`): above `CONTEXT_REDS`, the check
 /// is left to a `check_gc` request.
 fn copy_literals_check_reds(env: &InterpTurnEnv<'_, '_>) -> usize {
-    let dict_words = env
-        .cold_suspended
-        .as_ref()
-        .map_or(0, |c| 2 * c.process_dict.len());
+    let dict_words = 2 * env.heap.process_dict_slice().len();
     let words = 1
         + env.saved_words.len()
         + env.call_frames.len()
