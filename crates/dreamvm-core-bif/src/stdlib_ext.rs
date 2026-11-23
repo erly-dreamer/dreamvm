@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_cmp_in_heap_with_atom_table};
+use dreamvm_core_heap::compare::beam_cmp_in_heap_with_atom_table;
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw,
 };
@@ -1382,7 +1382,7 @@ pub fn bif_maps_from_list<'call>(
         });
         for (k, v) in raw_pairs {
             match unique.last_mut() {
-                Some(last) if heap_term_eq_exact(&ctx.heap, last.0, k) => last.1 = v,
+                Some(last) if heap_term_eq_exact(&ctx.heap, atoms, last.0, k) => last.1 = v,
                 _ => unique.push((k, v)),
             }
         }
@@ -1393,7 +1393,7 @@ pub fn bif_maps_from_list<'call>(
             } else {
                 unique
                     .iter()
-                    .position(|(uk, _)| heap_term_eq_exact(&ctx.heap, *uk, k))
+                    .position(|(uk, _)| heap_term_eq_exact(&ctx.heap, atoms, *uk, k))
             };
             if let Some(pos) = existing {
                 if let Some(slot) = unique.get_mut(pos) {
@@ -1428,6 +1428,26 @@ pub fn bif_maps_from_list<'call>(
 /// `[NextPos, Map, {K, V}, ... | Acc]`, raising `badarg` on invalid map/pos/action per OTP 29).
 pub fn bif_erts_internal_map_next<'call>(
     ctx: &mut BifCtx<'call>,
+    pos_val: BifVal<'call>,
+    map_val: BifVal<'call>,
+    action_val: BifVal<'call>,
+    iterator_atom_id: u32,
+    none_atom_id: u32,
+) -> BifRet<'call> {
+    bif_erts_internal_map_next_with_atoms(
+        ctx,
+        None,
+        pos_val,
+        map_val,
+        action_val,
+        iterator_atom_id,
+        none_atom_id,
+    )
+}
+
+fn bif_erts_internal_map_next_with_atoms<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: Option<&AtomTable>,
     pos_val: BifVal<'call>,
     map_val: BifVal<'call>,
     action_val: BifVal<'call>,
@@ -1479,7 +1499,7 @@ pub fn bif_erts_internal_map_next<'call>(
             } else {
                 pairs
                     .iter()
-                    .find(|&&(k, _)| heap_term_eq_exact(&ctx.heap, k, key))
+                    .find(|&&(k, _)| heap_term_eq_exact(&ctx.heap, atoms, k, key))
                     .map(|&(_, v)| v)
             };
             let Some(v) = found else {
@@ -1915,8 +1935,9 @@ fn maps_iterator_to_list<'call>(
             env.bad_culprit = iter_val.raw();
             return BifRet::err(BifErr::BadMap);
         }
-        let step = bif_erts_internal_map_next(
+        let step = bif_erts_internal_map_next_with_atoms(
             env.ctx,
+            Some(env.atoms),
             BifVal::from_raw_unchecked_call(path),
             BifVal::from_raw_unchecked_call(map),
             BifVal::atom(iterator_atom),
@@ -1967,7 +1988,15 @@ fn cbif_erts_internal_map_next_3<'call>(
     };
     let iterator_atom = env.atoms.intern("iterator");
     let none_atom = env.atoms.intern("none");
-    bif_erts_internal_map_next(env.ctx, a0, a1, a2, iterator_atom, none_atom)
+    bif_erts_internal_map_next_with_atoms(
+        env.ctx,
+        Some(env.atoms),
+        a0,
+        a1,
+        a2,
+        iterator_atom,
+        none_atom,
+    )
 }
 
 /// `erts_internal:term_type/1` (`erl_map.c`): the name of a term's OTP storage class, as
@@ -2719,7 +2748,12 @@ fn cmp_int_keys(a: IntKeyView<'_>, b: IntKeyView<'_>) -> Ordering {
 /// Exact structural equality (`=:=`) over `&HeapMut<'_>` supporting `TAG_OVERFLOW`, `+0.0 =/= -0.0`,
 /// `HDR_BIG_INT`, `SubBin` bitstrings, `Tuple`, `Cons`, `FlatMap`/`HAMT`, `Closure`, and `LocalRef`
 /// with an explicit work-stack (`0` Rust call-stack recursion).
-fn heap_term_eq_exact(heap: &HeapMut<'_>, a_root: RawWord, b_root: RawWord) -> bool {
+fn heap_term_eq_exact(
+    heap: &HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    a_root: RawWord,
+    b_root: RawWord,
+) -> bool {
     if a_root == b_root {
         return true;
     }
@@ -2813,8 +2847,12 @@ fn heap_term_eq_exact(heap: &HeapMut<'_>, a_root: RawWord, b_root: RawWord) -> b
                 if pa.len() != pb.len() {
                     return false;
                 }
-                pa.sort_by(|(ka, _), (kb, _)| beam_cmp_in_heap(heap, *ka, *kb, true));
-                pb.sort_by(|(ka, _), (kb, _)| beam_cmp_in_heap(heap, *ka, *kb, true));
+                pa.sort_by(|(ka, _), (kb, _)| {
+                    beam_cmp_in_heap_with_atom_table(heap, atoms, *ka, *kb, true)
+                });
+                pb.sort_by(|(ka, _), (kb, _)| {
+                    beam_cmp_in_heap_with_atom_table(heap, atoms, *ka, *kb, true)
+                });
                 for ((ka_i, va_i), (kb_i, vb_i)) in pa.into_iter().zip(pb).rev() {
                     stack.push((va_i, vb_i));
                     stack.push((ka_i, kb_i));

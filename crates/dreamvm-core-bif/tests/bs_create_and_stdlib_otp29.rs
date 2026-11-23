@@ -2177,3 +2177,52 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
     assert_eq!(io_sz, 10_000);
     assert_eq!(read_proper_list(&owner, flat_len).len(), 10_000);
 }
+
+#[test]
+fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
+    let atoms = AtomTable::with_bootstrap();
+    // Intern `"zz_node@host"` BEFORE `"aa_node@host"` so atom ID order reverses lexical order.
+    let zz_atom = atoms.intern("zz_node@host");
+    let aa_atom = atoms.intern("aa_node@host");
+    assert!(zz_atom < aa_atom);
+
+    let mut owner = RegionOwner::with_capacity(8192, 256);
+    let (dedup_len, winning_val) = owner
+        .with_bif_ctx(|ctx| {
+            // Build two structurally equal flatmaps whose two keys are late-interned atoms
+            // constructed in opposite input orders so `heap_term_eq_exact` sorts both maps'
+            // keys via `beam_cmp_in_heap_with_atom_table`.
+            let p1 = ctx.tuple2(BifVal::atom(zz_atom), BifVal::small(1));
+            let p2 = ctx.tuple2(BifVal::atom(aa_atom), BifVal::small(2));
+            let t1 = ctx.cons(p2, BifVal::nil());
+            let l1 = ctx.cons(p1, t1);
+            let t2 = ctx.cons(p1, BifVal::nil());
+            let l2 = ctx.cons(p2, t2);
+            let km1 = bif_maps_from_list(ctx, Some(&atoms), l1)
+                .into_result()
+                .unwrap();
+            let km2 = bif_maps_from_list(ctx, Some(&atoms), l2)
+                .into_result()
+                .unwrap();
+            let outer_1 = ctx.tuple2(km1, BifVal::small(100));
+            let outer_2 = ctx.tuple2(km2, BifVal::small(200));
+            let outer_tail = ctx.cons(outer_2, BifVal::nil());
+            let outer_list = ctx.cons(outer_1, outer_tail);
+            let outer_map = bif_maps_from_list(ctx, Some(&atoms), outer_list)
+                .into_result()
+                .unwrap();
+            let pairs = bif_maps_to_list(ctx, outer_map)
+                .into_result()
+                .unwrap()
+                .raw();
+            let vals = bif_maps_values(ctx, outer_map).into_result().unwrap().raw();
+            (pairs, vals)
+        })
+        .unwrap()
+        .0;
+
+    let pair_elems = read_proper_list(&owner, dedup_len);
+    assert_eq!(pair_elems.len(), 1, "nested map keys must deduplicate");
+    let val_elems = read_proper_list(&owner, winning_val);
+    assert_eq!(val_elems, vec![RawWord::small(200)]);
+}

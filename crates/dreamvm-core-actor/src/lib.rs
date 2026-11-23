@@ -3148,7 +3148,15 @@ impl Actor {
         true
     }
 
-    pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> (bool, Option<RawWord>) {
+    /// Consumes a one-shot reply alias (or checks an `explicit_unalias` alias) and
+    /// removes its associated `monitor_reply_demonitor` / `outbound_monitors` entry
+    /// WITHOUT inserting into `flushed_monitors` yet (so same-scheduler callers that
+    /// synchronously remove `MonitorEntry` from the live target actor avoid growing
+    /// `FlushedMonitorSet`).
+    pub fn consume_or_check_alias_defer_flush(
+        &mut self,
+        alias_ref: u64,
+    ) -> (bool, Option<RawWord>) {
         let Some(cold) = self.exec.cold_suspended.as_mut() else {
             return (false, None);
         };
@@ -3164,13 +3172,27 @@ impl Actor {
                 .position(|&(r, _)| r == alias_ref)
             {
                 let (_, target) = cold.monitor_reply_demonitor.swap_remove(mpos);
-                cold.outbound_monitors
-                    .retain(|m| m.monitor_ref != alias_ref);
-                cold.flushed_monitors.insert(alias_ref);
+                if let Some(opos) = cold
+                    .outbound_monitors
+                    .iter()
+                    .position(|m| m.monitor_ref == alias_ref)
+                {
+                    cold.outbound_monitors.swap_remove(opos);
+                }
                 auto_demon_target = Some(target);
             }
         }
         (true, auto_demon_target)
+    }
+
+    pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> (bool, Option<RawWord>) {
+        let (accepted, auto_demon_target) = self.consume_or_check_alias_defer_flush(alias_ref);
+        if auto_demon_target.is_some()
+            && let Some(cold) = self.exec.cold_suspended.as_mut()
+        {
+            cold.flushed_monitors.insert(alias_ref);
+        }
+        (accepted, auto_demon_target)
     }
 
     /// `process_info(Pid, priority_messages)`: whether any priority alias, link or monitor

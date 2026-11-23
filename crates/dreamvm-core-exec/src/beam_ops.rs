@@ -47,7 +47,7 @@ use dreamvm_core_word::{
     TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
-use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif};
+use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif, try_eval_kernel_bif_by_atom};
 use crate::interp::{
     InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, run_turn,
 };
@@ -4774,6 +4774,27 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     // Intercept special control & process-kernel BIFs (`erlang:apply/2,3`, `error/1,2,3`, `throw/1`,
     // `exit/1,2`, `spawn*`, `monitor/2,3`, `demonitor/1,2`, `link/1`, `unlink/1`, `process_flag/2`).
     let is_erlang = env.atoms.is_some_and(|t| is_erlang_atom(t, mod_atom));
+    if is_erlang && kctx.is_some() {
+        env.raising_bif = Some((mod_atom, fun_atom, arity));
+        let fast_kernel = match kctx.as_deref_mut() {
+            Some(kc) => try_eval_kernel_bif_by_atom(env, kc, pc, reds, fun_atom, arity),
+            None => None,
+        };
+        env.raising_bif = None;
+        if let Some(kres) = fast_kernel {
+            return match kres {
+                Ok(val) => {
+                    *reds = reds.saturating_sub(1);
+                    finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
+                }
+                Err(Ok(handler_pc)) => {
+                    *reds = reds.saturating_sub(1);
+                    Ok(Some(handler_pc))
+                }
+                Err(Err(turn_out)) => Err(turn_out),
+            };
+        }
+    }
     let mut inline_fname = [0u8; 64];
     let mut inline_fname_len = 0usize;
     let mut heap_fname: Option<String> = None;
@@ -5528,7 +5549,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         }
     }
 
-    if let Some(mname) = env.atoms.and_then(|t| t.resolve(mod_atom))
+    if !is_erlang
+        && let Some(mname) = env.atoms.and_then(|t| t.resolve(mod_atom))
         && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom))
     {
         if mname == "code" && fname == "is_module_native" && arity == 1 {

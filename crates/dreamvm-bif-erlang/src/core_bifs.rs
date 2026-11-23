@@ -1632,11 +1632,13 @@ fn impl_atomics_info_1<'call>(
 }
 
 /// Per-thread add stripes of a `write_concurrency` counter array. OTP keeps one
-/// atomic per scheduler plus a base value (`erl_bif_counters.c`); here each
-/// thread adds into its own stripe and `put` rewrites the caller's stripe.
-const COUNTER_WC_STRIPES: usize = 16;
+/// cache-padded atomic stripe per scheduler (`erl_bif_counters.c`); here each
+/// thread adds into its own `128 B`-aligned stripe (`& 63`) so adjacent-sector
+/// hardware prefetchers never false-share across cores, and `put` rewrites the
+/// caller's stripe.
+const COUNTER_WC_STRIPES: usize = 64;
 
-#[repr(C, align(64))]
+#[repr(C, align(128))]
 struct CounterCacheBlock([AtomicI64; 8]);
 
 impl Default for CounterCacheBlock {
@@ -1683,9 +1685,18 @@ impl CoreCountersRes {
         if idx >= self.len {
             return None;
         }
-        Some((0..COUNTER_WC_STRIPES).fold(0i64, |sum, s| {
-            sum.wrapping_add(self.cell(s, idx).load(Ordering::Relaxed))
-        }))
+        let mut sum = 0i64;
+        let blk_off = idx >> 3;
+        let lane = idx & 7;
+        let stride = self.blocks_per_stripe;
+        let mut base = blk_off;
+        for _ in 0..COUNTER_WC_STRIPES {
+            if let Some(blk) = self.blocks.get(base) {
+                sum = sum.wrapping_add(blk.0[lane].load(Ordering::Relaxed));
+            }
+            base += stride;
+        }
+        Some(sum)
     }
 
     #[inline(always)]
@@ -1693,7 +1704,10 @@ impl CoreCountersRes {
         if idx >= self.len {
             return None;
         }
-        self.cell(stripe, idx).fetch_add(delta, Ordering::Relaxed);
+        let s = stripe & (COUNTER_WC_STRIPES - 1);
+        if let Some(blk) = self.blocks.get(s * self.blocks_per_stripe + (idx >> 3)) {
+            blk.0[idx & 7].fetch_add(delta, Ordering::Relaxed);
+        }
         Some(())
     }
 
@@ -1727,21 +1741,69 @@ struct CountersTlsEntry {
 
 struct CountersTlsCache {
     stripe: usize,
+    atoms_ptr: usize,
+    wc_atom: u32,
+    atomics_atom: u32,
     entries: [Option<CountersTlsEntry>; 4],
 }
 
 impl CountersTlsCache {
-    fn new() -> Self {
+    const fn const_new() -> Self {
         Self {
-            stripe: NEXT_COUNTER_TLS_STRIPE.fetch_add(1, Ordering::Relaxed)
-                & (COUNTER_WC_STRIPES - 1),
+            stripe: usize::MAX,
+            atoms_ptr: 0,
+            wc_atom: u32::MAX,
+            atomics_atom: u32::MAX,
             entries: [const { None }; 4],
         }
+    }
+
+    #[inline(always)]
+    fn stripe_id(&mut self) -> usize {
+        if self.stripe == usize::MAX {
+            self.stripe =
+                NEXT_COUNTER_TLS_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_WC_STRIPES - 1);
+        }
+        self.stripe
+    }
+
+    #[inline(always)]
+    fn resolve_backend(
+        &mut self,
+        atoms: &dreamvm_core_word::AtomTable,
+        tag_atom: u32,
+    ) -> Option<CounterBackend> {
+        let ptr = core::ptr::from_ref(atoms) as usize;
+        if self.atoms_ptr != ptr {
+            self.atoms_ptr = ptr;
+            self.wc_atom = atoms.lookup("write_concurrency").unwrap_or(u32::MAX);
+            self.atomics_atom = atoms.lookup("atomics").unwrap_or(u32::MAX);
+        }
+        if tag_atom == self.wc_atom {
+            return Some(CounterBackend::WriteConcurrency);
+        }
+        if tag_atom == self.atomics_atom {
+            return Some(CounterBackend::Atomics);
+        }
+        // Refresh lazily if `write_concurrency` or `atomics` was interned after first sight.
+        if self.wc_atom == u32::MAX {
+            self.wc_atom = atoms.lookup("write_concurrency").unwrap_or(u32::MAX);
+            if tag_atom == self.wc_atom {
+                return Some(CounterBackend::WriteConcurrency);
+            }
+        }
+        if self.atomics_atom == u32::MAX {
+            self.atomics_atom = atoms.lookup("atomics").unwrap_or(u32::MAX);
+            if tag_atom == self.atomics_atom {
+                return Some(CounterBackend::Atomics);
+            }
+        }
+        None
     }
 }
 
 thread_local! {
-    static COUNTERS_TLS: RefCell<CountersTlsCache> = RefCell::new(CountersTlsCache::new());
+    static COUNTERS_TLS: RefCell<CountersTlsCache> = const { RefCell::new(CountersTlsCache::const_new()) };
 }
 
 /// A counter index as `term_to_UWord` reads it, made zero-based; `None` for a
@@ -1788,23 +1850,28 @@ fn with_counters<R>(
     ref_v: BifVal<'_>,
     f: impl FnOnce(&CoreCountersRes, usize) -> Option<R>,
 ) -> Option<R> {
-    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle};
+    with_counters_raw(env, ref_v.raw(), f)
+}
 
-    let id = {
-        let read = env.turn_read();
-        let id = read_cold_handle(&read, read.brand(ref_v.raw()))?;
-        if id.kind != ColdKind::Resource {
-            return None;
-        }
-        id
-    };
+#[inline(always)]
+fn with_counters_raw<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    ref_raw: RawWord,
+    f: impl FnOnce(&CoreCountersRes, usize) -> Option<R>,
+) -> Option<R> {
+    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle_in_heap};
+
+    let id = read_cold_handle_in_heap(&env.ctx.heap, ref_raw)?;
+    if id.kind != ColdKind::Resource {
+        return None;
+    }
 
     let table_id = env.resources.table_id();
     let cache_slot = (id.slot_idx as usize ^ (id.slot_idx as usize >> 5)) & 3;
 
     COUNTERS_TLS.with(|cell| {
         let mut tls = cell.borrow_mut();
-        let stripe = tls.stripe;
+        let stripe = tls.stripe_id();
         if let Some(entry) = tls.entries[cache_slot].as_ref()
             && entry.table_id == table_id
             && entry.slot_idx == id.slot_idx
@@ -1960,22 +2027,18 @@ fn cbif_erts_internal_counters_put_3<'call>(
 }
 
 /// Runs `f` on the `CoreAtomicsRes` named by `ref_raw`, or returns `None`.
-#[inline]
+#[inline(always)]
 fn with_atomics<R>(
     env: &CoreBifEnv<'_, '_, '_>,
     ref_raw: RawWord,
     f: impl FnOnce(&CoreAtomicsRes) -> Option<R>,
 ) -> Option<R> {
-    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle};
+    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle_in_heap};
 
-    let id = {
-        let read = env.turn_read();
-        let id = read_cold_handle(&read, read.brand(ref_raw))?;
-        if id.kind != ColdKind::Resource {
-            return None;
-        }
-        id
-    };
+    let id = read_cold_handle_in_heap(&env.ctx.heap, ref_raw)?;
+    if id.kind != ColdKind::Resource {
+        return None;
+    }
     env.resources
         .with_resource::<CoreAtomicsRes, _>(id.slot_idx, id.generation, f)
         .flatten()
@@ -1987,8 +2050,9 @@ enum CounterBackend {
     Atomics,
 }
 
-/// Unwraps a `{write_concurrency, Ref}` or `{atomics, Ref}` counter handle.
-#[inline]
+/// Unwraps a `{write_concurrency, Ref}` or `{atomics, Ref}` counter handle
+/// using cached per-`AtomTable` atom IDs (`0` `AtomTable` `RwLock` acquisitions).
+#[inline(always)]
 fn unwrap_counter_ref(
     env: &CoreBifEnv<'_, '_, '_>,
     ref_v: BifVal<'_>,
@@ -2002,12 +2066,91 @@ fn unwrap_counter_ref(
     }
     let tag_atom = tail.get(1)?.as_atom()?;
     let inner_ref = *tail.get(2)?;
-    let backend = env.atoms.with_str(tag_atom, |s| match s {
-        "write_concurrency" => Some(CounterBackend::WriteConcurrency),
-        "atomics" => Some(CounterBackend::Atomics),
-        _ => None,
-    })??;
+    let backend =
+        COUNTERS_TLS.with(|cell| cell.borrow_mut().resolve_backend(env.atoms, tag_atom))?;
     Some((backend, inner_ref))
+}
+
+/// Fused single-TLS-borrow `write_concurrency` / `atomics` add for `counters:add/3` & `sub/3`.
+#[inline(always)]
+fn counters_add_fast(
+    env: &CoreBifEnv<'_, '_, '_>,
+    ref_raw: RawWord,
+    idx: usize,
+    incr: i64,
+) -> bool {
+    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle_in_heap};
+    use dreamvm_core_word::{HDR_SUBTAG_MASK, HDR_TUPLE, TAG_TUPLE};
+
+    let Some(tail) = env.ctx.heap.object_tail(ref_raw, TAG_TUPLE) else {
+        return false;
+    };
+    let Some(tup) = tail.get(..3) else {
+        return false;
+    };
+    if (tup[0].0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(tup[0].0) != 2 {
+        return false;
+    }
+    let Some(tag_atom) = tup[1].as_atom() else {
+        return false;
+    };
+    let Some(id) = read_cold_handle_in_heap(&env.ctx.heap, tup[2]) else {
+        return false;
+    };
+    if id.kind != ColdKind::Resource {
+        return false;
+    }
+
+    let table_id = env.resources.table_id();
+    let cache_slot = (id.slot_idx as usize ^ (id.slot_idx as usize >> 5)) & 3;
+
+    COUNTERS_TLS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        let Some(backend) = tls.resolve_backend(env.atoms, tag_atom) else {
+            return false;
+        };
+        match backend {
+            CounterBackend::WriteConcurrency => {
+                let stripe = tls.stripe_id();
+                if let Some(entry) = tls.entries[cache_slot].as_ref()
+                    && entry.table_id == table_id
+                    && entry.slot_idx == id.slot_idx
+                    && entry.generation == id.generation
+                {
+                    if !entry.res.retired.load(Ordering::Relaxed) {
+                        return entry.res.add(stripe, idx, incr).is_some();
+                    }
+                    tls.entries[cache_slot] = None;
+                }
+                let Some(arc) = env.resources.with_resource::<CountersSlot, _>(
+                    id.slot_idx,
+                    id.generation,
+                    |s| Arc::clone(&s.0),
+                ) else {
+                    return false;
+                };
+                if arc.retired.load(Ordering::Acquire) {
+                    return false;
+                }
+                let ok = arc.add(stripe, idx, incr).is_some();
+                tls.entries[cache_slot] = Some(CountersTlsEntry {
+                    table_id,
+                    slot_idx: id.slot_idx,
+                    generation: id.generation,
+                    res: arc,
+                });
+                ok
+            }
+            CounterBackend::Atomics => env
+                .resources
+                .with_resource::<CoreAtomicsRes, _>(id.slot_idx, id.generation, |r| {
+                    r.cells.get(idx)?.fetch_add(incr as u64, Ordering::SeqCst);
+                    Some(())
+                })
+                .flatten()
+                .is_some(),
+        }
+    })
 }
 
 #[inline]
@@ -2037,27 +2180,10 @@ fn cbif_counters_add_3<'call>(
     let [ref_v, ix_v, incr_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some((backend, inner_ref)), Some(idx), Some(incr)) = (
-        unwrap_counter_ref(env, *ref_v),
-        counters_index(env, *ix_v),
-        counters_incr(env, *incr_v),
-    ) else {
+    let (Some(idx), Some(incr)) = (counters_index(env, *ix_v), counters_incr(env, *incr_v)) else {
         return decline_call();
     };
-    let ok = match backend {
-        CounterBackend::WriteConcurrency => {
-            with_counters(env, env.ctx.brand_raw(inner_ref), |c, stripe| {
-                c.add(stripe, idx, incr)
-            })
-            .is_some()
-        }
-        CounterBackend::Atomics => with_atomics(env, inner_ref, |r| {
-            r.cells.get(idx)?.fetch_add(incr as u64, Ordering::SeqCst);
-            Some(())
-        })
-        .is_some(),
-    };
-    if ok {
+    if counters_add_fast(env, ref_v.raw(), idx, incr) {
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
         decline_call()
@@ -2076,27 +2202,13 @@ fn cbif_counters_sub_3<'call>(
     let [ref_v, ix_v, decr_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some((backend, inner_ref)), Some(idx), Some(incr)) = (
-        unwrap_counter_ref(env, *ref_v),
+    let (Some(idx), Some(incr)) = (
         counters_index(env, *ix_v),
         counters_decr_as_add(env, *decr_v),
     ) else {
         return decline_call();
     };
-    let ok = match backend {
-        CounterBackend::WriteConcurrency => {
-            with_counters(env, env.ctx.brand_raw(inner_ref), |c, stripe| {
-                c.add(stripe, idx, incr)
-            })
-            .is_some()
-        }
-        CounterBackend::Atomics => with_atomics(env, inner_ref, |r| {
-            r.cells.get(idx)?.fetch_add(incr as u64, Ordering::SeqCst);
-            Some(())
-        })
-        .is_some(),
-    };
-    if ok {
+    if counters_add_fast(env, ref_v.raw(), idx, incr) {
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
         decline_call()
@@ -5573,4 +5685,90 @@ pub fn core_bif_link_anchor() -> usize {
         + crate::dist_ctrl::link_anchor()
         + crate::dreamvm_info::link_anchor()
         + crate::term_conversions::link_anchor()
+}
+
+#[cfg(test)]
+mod counters_striped_tls_tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_heap::ets_full::DetachedRow;
+    use dreamvm_core_word::AtomTable;
+    use std::sync::Arc;
+
+    #[test]
+    fn striped_write_concurrency_counters_accumulate_across_fresh_threads() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let wc_atom = atoms.intern("write_concurrency");
+        let ets = Arc::new(EtsRegistry::new());
+
+        let mut init_owner = RegionOwner::with_capacity(1024, 128);
+        let detached_handle = Arc::new(
+            init_owner
+                .with_bif_ctx(|ctx| {
+                    let mut env =
+                        CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                    let sz = env.ctx.brand_raw(RawWord::small(10));
+                    let raw_inner = cbif_erts_internal_counters_new_1(&mut env, &[sz])
+                        .into_result()
+                        .expect("counters_new")
+                        .raw();
+                    let tup = env.ctx.heap.alloc_tuple2(RawWord::atom(wc_atom), raw_inner);
+                    DetachedRow::from_heap_mut(&mut env.ctx.heap, tup).expect("detach counter ref")
+                })
+                .unwrap()
+                .0,
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let atoms = Arc::clone(&atoms);
+            let ets = Arc::clone(&ets);
+            let detached = Arc::clone(&detached_handle);
+            handles.push(std::thread::spawn(move || {
+                let mut owner = RegionOwner::with_capacity(1024, 128);
+                owner
+                    .with_bif_ctx(|ctx| {
+                        let tup = detached.copy_to_heap(&mut ctx.heap, detached.root);
+                        let mut env = CoreBifEnv::with_defaults(
+                            ctx,
+                            RawWord::local_pid(0, 0, 2),
+                            &atoms,
+                            &ets,
+                        );
+                        let ref_v = BifVal::from_raw_unchecked_call(tup);
+                        let ix_v = BifVal::from_raw_unchecked_call(RawWord::small(1));
+                        let inc_v = BifVal::from_raw_unchecked_call(RawWord::small(250));
+                        for _ in 0..1000 {
+                            assert!(
+                                cbif_counters_add_3(&mut env, &[ref_v, ix_v, inc_v])
+                                    .into_result()
+                                    .is_ok()
+                            );
+                        }
+                    })
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let total = init_owner
+            .with_bif_ctx(|ctx| {
+                let tup = detached_handle.copy_to_heap(&mut ctx.heap, detached_handle.root);
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let ref_v = BifVal::from_raw_unchecked_call(tup);
+                let ix_v = BifVal::from_raw_unchecked_call(RawWord::small(1));
+                cbif_counters_get_2(&mut env, &[ref_v, ix_v])
+                    .into_result()
+                    .expect("counters:get")
+                    .as_small()
+            })
+            .unwrap()
+            .0;
+        assert_eq!(total, Some(4 * 1000 * 250));
+    }
 }

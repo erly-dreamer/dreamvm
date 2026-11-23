@@ -27,14 +27,14 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `putenv`, `unsetenv`, `getpid`, `type`, `version`, `system_time`, `timestamp`,
   `cmd`), `re`, `zlib`, `atomics`, and `prim_buffer`. `counters` is OTP's own
   `counters.erl` over `atomics` and the `erts_internal:counters_*` BIFs of its
-  `write_concurrency` backend (`erl_bif_counters.c`): signed 64-bit cells that
-  wrap, with each thread adding into its own stripe and `get` summing them. An
-  `atomics` or `write_concurrency` counters array carries its OTP magic
-  binary's `orig_size` (`erts_create_magic_binary_x`), which its references
-  charge to the binary virtual heap and `info/1` reports as `memory`. A
-  `write_concurrency` array's size follows the VM's scheduler count
-  (`ATOMICS_PER_COUNTER` in `erl_bif_counters.c`), so
-  `erts_internal:counters_new/1` is a raw BIF reading it from `CoreBifEnv`.
+  `write_concurrency` backend (`erl_bif_counters.c`), plus direct zero-lock
+  `counters:{add,sub,get,put}` fast paths (declining to `counters.beam` on
+  invalid arguments for exact `erl_erts_errors` `error_info`): signed 64-bit
+  cells that wrap across 64 `128 B`-aligned (`#[repr(C, align(128))]`)
+  per-thread stripes (`& 63`) with thread-local atom and resource caching, and
+  `get` summing all stripes. An `atomics` or `write_concurrency` counters array
+  carries its backing size, which its references charge to the binary virtual
+  heap and `info/1` reports as `memory`.
 - **`src/stateless.rs`**: the `stateless_bif!` macro that registers a compat
   stateless function as a `CoreBifRegistration` and declares the entry point a
   link anchor retains. The three modules below use it.

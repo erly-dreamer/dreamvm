@@ -1491,6 +1491,137 @@ fn drain_resource_finalizers(
     });
 }
 
+#[derive(Clone, Copy)]
+struct ClusterFastAtoms {
+    atoms_ptr: usize,
+    // Hot kernel BIF function names on `erlang`
+    f_monitor: u32,
+    f_demonitor: u32,
+    f_send: u32,
+    f_bang: u32,
+    f_alias: u32,
+    f_unalias: u32,
+    f_link: u32,
+    f_unlink: u32,
+    // Hot option atoms for `monitor/3`, `demonitor/2`, `alias/1`, `send/3`
+    o_priority: u32,
+    o_alias: u32,
+    o_explicit_unalias: u32,
+    o_demonitor: u32,
+    o_reply_demonitor: u32,
+    o_reply: u32,
+    o_tag: u32,
+    o_flush: u32,
+    o_info: u32,
+    o_noconnect: u32,
+    o_nosuspend: u32,
+}
+
+impl ClusterFastAtoms {
+    const fn empty() -> Self {
+        Self {
+            atoms_ptr: 0,
+            f_monitor: u32::MAX,
+            f_demonitor: u32::MAX,
+            f_send: u32::MAX,
+            f_bang: u32::MAX,
+            f_alias: u32::MAX,
+            f_unalias: u32::MAX,
+            f_link: u32::MAX,
+            f_unlink: u32::MAX,
+            o_priority: u32::MAX,
+            o_alias: u32::MAX,
+            o_explicit_unalias: u32::MAX,
+            o_demonitor: u32::MAX,
+            o_reply_demonitor: u32::MAX,
+            o_reply: u32::MAX,
+            o_tag: u32::MAX,
+            o_flush: u32::MAX,
+            o_info: u32::MAX,
+            o_noconnect: u32::MAX,
+            o_nosuspend: u32::MAX,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn populate(&mut self, atoms: &AtomTable) {
+        self.atoms_ptr = core::ptr::from_ref(atoms) as usize;
+        self.f_monitor = atoms.intern("monitor");
+        self.f_demonitor = atoms.intern("demonitor");
+        self.f_send = atoms.intern("send");
+        self.f_bang = atoms.intern("!");
+        self.f_alias = atoms.intern("alias");
+        self.f_unalias = atoms.intern("unalias");
+        self.f_link = atoms.intern("link");
+        self.f_unlink = atoms.intern("unlink");
+        self.o_priority = atoms.intern("priority");
+        self.o_alias = atoms.intern("alias");
+        self.o_explicit_unalias = atoms.intern("explicit_unalias");
+        self.o_demonitor = atoms.intern("demonitor");
+        self.o_reply_demonitor = atoms.intern("reply_demonitor");
+        self.o_reply = atoms.intern("reply");
+        self.o_tag = atoms.intern("tag");
+        self.o_flush = atoms.intern("flush");
+        self.o_info = atoms.intern("info");
+        self.o_noconnect = atoms.intern("noconnect");
+        self.o_nosuspend = atoms.intern("nosuspend");
+    }
+
+    #[inline(always)]
+    fn get(atoms: &AtomTable) -> Self {
+        let ptr = core::ptr::from_ref(atoms) as usize;
+        CLUSTER_FAST_ATOMS.with(|cell| {
+            let mut cur = cell.get();
+            if cur.atoms_ptr != ptr {
+                cur.populate(atoms);
+                cell.set(cur);
+            }
+            cur
+        })
+    }
+}
+
+thread_local! {
+    static CLUSTER_FAST_ATOMS: std::cell::Cell<ClusterFastAtoms> = const {
+        std::cell::Cell::new(ClusterFastAtoms::empty())
+    };
+}
+
+/// O(1) zero-`AtomTable`-lock kernel BIF dispatch for hot `erlang` process/message BIFs.
+#[inline]
+pub(crate) fn try_eval_kernel_bif_by_atom(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: &mut u32,
+    fun_atom: u32,
+    arity: u8,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    let atoms = env.atoms?;
+    let fa = ClusterFastAtoms::get(atoms);
+    let fname = if fun_atom == fa.f_monitor && (arity == 2 || arity == 3) {
+        "monitor"
+    } else if fun_atom == fa.f_demonitor && (arity == 1 || arity == 2) {
+        "demonitor"
+    } else if fun_atom == fa.f_send && (arity == 2 || arity == 3) {
+        "send"
+    } else if fun_atom == fa.f_bang && arity == 2 {
+        "!"
+    } else if fun_atom == fa.f_alias && (arity == 0 || arity == 1) {
+        "alias"
+    } else if fun_atom == fa.f_unalias && arity == 1 {
+        "unalias"
+    } else if fun_atom == fa.f_link && (arity == 1 || arity == 2) {
+        "link"
+    } else if fun_atom == fa.f_unlink && arity == 1 {
+        "unlink"
+    } else {
+        return None;
+    };
+    try_eval_kernel_bif(env, kctx, pc, reds, fname, arity)
+}
+
 fn fold_self_alias_signal(
     env: &mut InterpTurnEnv<'_, '_>,
     kept: &mut Vec<KernelTurnEvent>,
@@ -1844,65 +1975,54 @@ pub fn try_eval_kernel_bif<'code>(
             if arity == 3 {
                 let opts_w = env.regs[2];
                 if !opts_w.is_nil() {
+                    let fa = env.atoms.map(ClusterFastAtoms::get);
                     let max_steps =
                         (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
                     let parsed = env
                         .heap
                         .with_turn_read(opts_w, |read, _| {
-                            let mut parse_with = |slice: Option<&[String]>| -> Option<()> {
-                                let mut cur = opts_w;
-                                let mut steps = 0usize;
-                                while cur.tag() == TAG_CONS {
-                                    if steps >= max_steps {
-                                        return None;
-                                    }
-                                    steps += 1;
-                                    let (h, t) =
-                                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
-                                    let opt = h.raw();
-                                    if let Some(id) = opt.as_atom() {
-                                        let name = slice.and_then(|s| s.get(id as usize));
-                                        if name.map(String::as_str) == Some("priority") {
-                                            alias_prio = true;
-                                            cur = t.raw();
-                                            continue;
-                                        }
-                                        return None;
-                                    }
-                                    if read.tuple_arity(h)? != 2 {
-                                        return None;
-                                    }
-                                    let k_atom = read.tuple_element_1based(h, 1)?.as_atom()?;
-                                    let v_word = read.tuple_element_1based(h, 2)?.raw();
-                                    let k_str = slice
-                                        .and_then(|s| s.get(k_atom as usize))
-                                        .map(String::as_str);
-                                    match k_str {
-                                        Some("alias") => {
-                                            let v_str = v_word.as_atom().and_then(|id| {
-                                                slice
-                                                    .and_then(|s| s.get(id as usize))
-                                                    .map(String::as_str)
-                                            });
-                                            alias_mode = match v_str {
-                                                Some("explicit_unalias") => 1,
-                                                Some("demonitor") => 2,
-                                                Some("reply_demonitor") => 3,
-                                                _ => return None,
-                                            };
-                                        }
-                                        Some("tag") => tag_word = Some(v_word),
-                                        _ => return None,
-                                    }
-                                    cur = t.raw();
+                            let fa = fa?;
+                            let mut cur = opts_w;
+                            let mut steps = 0usize;
+                            while cur.tag() == TAG_CONS {
+                                if steps >= max_steps {
+                                    return None;
                                 }
-                                cur.is_nil().then_some(())
-                            };
-                            if let Some(atoms) = env.atoms {
-                                atoms.with_read_slice(|s| parse_with(Some(s)))
-                            } else {
-                                parse_with(None)
+                                steps += 1;
+                                let (h, t) =
+                                    read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                                let opt = h.raw();
+                                cur = t.raw();
+                                if let Some(id) = opt.as_atom() {
+                                    if id == fa.o_priority {
+                                        alias_prio = true;
+                                        continue;
+                                    }
+                                    return None;
+                                }
+                                if read.tuple_arity(h)? != 2 {
+                                    return None;
+                                }
+                                let k_atom = read.tuple_element_1based(h, 1)?.as_atom()?;
+                                let v_word = read.tuple_element_1based(h, 2)?.raw();
+                                if k_atom == fa.o_alias {
+                                    let v_atom = v_word.as_atom()?;
+                                    alias_mode = if v_atom == fa.o_reply_demonitor {
+                                        3
+                                    } else if v_atom == fa.o_demonitor {
+                                        2
+                                    } else if v_atom == fa.o_explicit_unalias {
+                                        1
+                                    } else {
+                                        return None;
+                                    };
+                                } else if k_atom == fa.o_tag {
+                                    tag_word = Some(v_word);
+                                } else {
+                                    return None;
+                                }
                             }
+                            cur.is_nil().then_some(())
                         })
                         .flatten();
                     if parsed.is_none() {
@@ -2322,38 +2442,33 @@ pub fn try_eval_kernel_bif<'code>(
             if arity == 2 {
                 let opts_w = env.regs[1];
                 if !opts_w.is_nil() {
+                    let fa = env.atoms.map(ClusterFastAtoms::get);
                     let max_steps =
                         (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
                     let parsed = env
                         .heap
                         .with_turn_read(opts_w, |read, _| {
-                            let mut parse_with = |slice: Option<&[String]>| -> Option<()> {
-                                let mut cur = opts_w;
-                                let mut steps = 0usize;
-                                while cur.tag() == TAG_CONS {
-                                    if steps >= max_steps {
-                                        return None;
-                                    }
-                                    steps += 1;
-                                    let (h, t) =
-                                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
-                                    let opt_name = h.raw().as_atom().and_then(|id| {
-                                        slice.and_then(|s| s.get(id as usize)).map(String::as_str)
-                                    });
-                                    match opt_name {
-                                        Some("flush") => opt_flush = true,
-                                        Some("info") => opt_info = true,
-                                        _ => return None,
-                                    }
-                                    cur = t.raw();
+                            let fa = fa?;
+                            let mut cur = opts_w;
+                            let mut steps = 0usize;
+                            while cur.tag() == TAG_CONS {
+                                if steps >= max_steps {
+                                    return None;
                                 }
-                                cur.is_nil().then_some(())
-                            };
-                            if let Some(atoms) = env.atoms {
-                                atoms.with_read_slice(|s| parse_with(Some(s)))
-                            } else {
-                                parse_with(None)
+                                steps += 1;
+                                let (h, t) =
+                                    read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                                let id = h.raw().as_atom()?;
+                                cur = t.raw();
+                                if id == fa.o_flush {
+                                    opt_flush = true;
+                                } else if id == fa.o_info {
+                                    opt_info = true;
+                                } else {
+                                    return None;
+                                }
                             }
+                            cur.is_nil().then_some(())
                         })
                         .flatten();
                     if parsed.is_none() {
@@ -2369,10 +2484,28 @@ pub fn try_eval_kernel_bif<'code>(
             }
             let removed_target = env.cold_suspended.as_mut().zip(mon_ref_id);
             let removed_target = removed_target.and_then(|(c, mon_ref_id)| {
-                c.prio_monitors.retain(|&r| r != mon_ref_id);
-                c.active_aliases.retain(|&r| r != mon_ref_id);
-                c.monitor_reply_demonitor.retain(|&(r, _)| r != mon_ref_id);
-                c.monitor_tags.retain(|(r, _)| *r != mon_ref_id);
+                if !c.prio_monitors.is_empty() {
+                    c.prio_monitors.retain(|&r| r != mon_ref_id);
+                }
+                if !c.active_aliases.is_empty()
+                    && let Some(apos) = c.active_aliases.iter().position(|&r| r == mon_ref_id)
+                {
+                    c.active_aliases.swap_remove(apos);
+                }
+                if !c.monitor_reply_demonitor.is_empty()
+                    && let Some(rpos) = c
+                        .monitor_reply_demonitor
+                        .iter()
+                        .position(|&(r, _)| r == mon_ref_id)
+                {
+                    c.monitor_reply_demonitor.swap_remove(rpos);
+                }
+                if !c.monitor_tags.is_empty() {
+                    c.monitor_tags.retain(|(r, _)| *r != mon_ref_id);
+                }
+                if c.outbound_monitors.is_empty() {
+                    return None;
+                }
                 let pos = c
                     .outbound_monitors
                     .iter()
@@ -2434,40 +2567,36 @@ pub fn try_eval_kernel_bif<'code>(
             if arity == 1 {
                 let opts_w = env.regs[0];
                 if !opts_w.is_nil() {
+                    let fa = env.atoms.map(ClusterFastAtoms::get);
                     let max_steps =
                         (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
                     let parsed = env
                         .heap
                         .with_turn_read(opts_w, |read, _| {
-                            let mut parse_with = |slice: Option<&[String]>| -> Option<()> {
-                                let mut cur = opts_w;
-                                let mut steps = 0usize;
-                                while cur.tag() == TAG_CONS {
-                                    if steps >= max_steps {
-                                        return None;
-                                    }
-                                    steps += 1;
-                                    let (h, t) =
-                                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
-                                    let opt_name = h.raw().as_atom().and_then(|id| {
-                                        slice.and_then(|s| s.get(id as usize)).map(String::as_str)
-                                    });
-                                    // The last of `reply` and `explicit_unalias` wins (`alias_1` in bif.c).
-                                    match opt_name {
-                                        Some("reply") => reply_only = true,
-                                        Some("priority") => priority = true,
-                                        Some("explicit_unalias") => reply_only = false,
-                                        _ => return None,
-                                    }
-                                    cur = t.raw();
+                            let fa = fa?;
+                            let mut cur = opts_w;
+                            let mut steps = 0usize;
+                            while cur.tag() == TAG_CONS {
+                                if steps >= max_steps {
+                                    return None;
                                 }
-                                cur.is_nil().then_some(())
-                            };
-                            if let Some(atoms) = env.atoms {
-                                atoms.with_read_slice(|s| parse_with(Some(s)))
-                            } else {
-                                parse_with(None)
+                                steps += 1;
+                                let (h, t) =
+                                    read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                                let id = h.raw().as_atom()?;
+                                cur = t.raw();
+                                // The last of `reply` and `explicit_unalias` wins (`alias_1` in bif.c).
+                                if id == fa.o_reply {
+                                    reply_only = true;
+                                } else if id == fa.o_priority {
+                                    priority = true;
+                                } else if id == fa.o_explicit_unalias {
+                                    reply_only = false;
+                                } else {
+                                    return None;
+                                }
                             }
+                            cur.is_nil().then_some(())
                         })
                         .flatten();
                     if parsed.is_none() {
@@ -2518,33 +2647,52 @@ pub fn try_eval_kernel_bif<'code>(
             let mut prio = false;
             let mut noconnect = false;
             let mut nosuspend = false;
+            let fa_opt = if arity == 3 {
+                env.atoms.map(ClusterFastAtoms::get)
+            } else {
+                None
+            };
             if arity == 3 {
-                let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                };
-                for opt in opts {
-                    let opt_name = env
-                        .atoms
-                        .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)));
-                    match opt_name.as_deref() {
-                        Some("priority") => prio = true,
-                        Some("noconnect") => noconnect = true,
-                        Some("nosuspend") => nosuspend = true,
-                        _ => {
-                            return Some(Err(raise_beam_error(
-                                env,
-                                pc,
-                                *reds,
-                                ATOM_ERROR,
-                                RawWord::atom(ATOM_BADARG),
-                            )));
-                        }
+                let opts_w = env.regs[2];
+                if !opts_w.is_nil() {
+                    let max_steps =
+                        (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
+                    let parsed = env
+                        .heap
+                        .with_turn_read(opts_w, |read, _| {
+                            let fa = fa_opt?;
+                            let mut cur = opts_w;
+                            let mut steps = 0usize;
+                            while cur.tag() == TAG_CONS {
+                                if steps >= max_steps {
+                                    return None;
+                                }
+                                steps += 1;
+                                let (h, t) =
+                                    read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                                let id = h.raw().as_atom()?;
+                                cur = t.raw();
+                                if id == fa.o_noconnect {
+                                    noconnect = true;
+                                } else if id == fa.o_nosuspend {
+                                    nosuspend = true;
+                                } else if id == fa.o_priority {
+                                    prio = true;
+                                } else {
+                                    return None;
+                                }
+                            }
+                            cur.is_nil().then_some(())
+                        })
+                        .flatten();
+                    if parsed.is_none() {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
                     }
                 }
             }
@@ -2552,7 +2700,18 @@ pub fn try_eval_kernel_bif<'code>(
                 Ok(sent) => {
                     *reds = reds.saturating_sub(sent.copy_reductions);
                     Some(Ok(if arity == 3 {
-                        let a_id = env.atoms.map_or(ATOM_OK, |a| a.intern(sent.status));
+                        let a_id = match sent.status {
+                            "ok" => ATOM_OK,
+                            "noconnect" => fa_opt.map_or_else(
+                                || env.atoms.map_or(ATOM_OK, |a| a.intern("noconnect")),
+                                |fa| fa.o_noconnect,
+                            ),
+                            "nosuspend" => fa_opt.map_or_else(
+                                || env.atoms.map_or(ATOM_OK, |a| a.intern("nosuspend")),
+                                |fa| fa.o_nosuspend,
+                            ),
+                            other => env.atoms.map_or(ATOM_OK, |a| a.intern(other)),
+                        };
                         RawWord::atom(a_id)
                     } else {
                         msg
@@ -9795,24 +9954,38 @@ impl SchedulerShard {
                     dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                     && sched == self.sched_id
                 {
-                    let sig = SignalEnvelope::AliasReply {
-                        from: from_pid,
+                    let mut payload_opt = Some(payload);
+                    let mut seq_opt = None;
+                    if !self.try_direct_local_alias_reply(
+                        slot_idx,
                         alias_ref,
-                        payload,
-                        priority_send: priority,
-                        seq_token: None,
-                    };
-                    if let Some(SignalEnvelope::AliasReply {
-                        from,
-                        alias_ref,
-                        payload,
-                        priority_send,
-                        ..
-                    }) = self.try_direct_local_fold(slot_idx, None, sig)
+                        &mut payload_opt,
+                        priority,
+                        &mut seq_opt,
+                    ) && let Some(payload) = payload_opt
                     {
-                        let _ =
-                            self.dir
-                                .send_alias_reply_ext(from, alias_ref, payload, priority_send);
+                        let sig = SignalEnvelope::AliasReply {
+                            from: from_pid,
+                            alias_ref,
+                            payload,
+                            priority_send: priority,
+                            seq_token: None,
+                        };
+                        if let Some(SignalEnvelope::AliasReply {
+                            from,
+                            alias_ref,
+                            payload,
+                            priority_send,
+                            ..
+                        }) = self.try_direct_local_fold(slot_idx, None, sig)
+                        {
+                            let _ = self.dir.send_alias_reply_ext(
+                                from,
+                                alias_ref,
+                                payload,
+                                priority_send,
+                            );
+                        }
                     }
                 } else {
                     let _ = self
@@ -9830,28 +10003,39 @@ impl SchedulerShard {
                     dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                     && sched == self.sched_id
                 {
-                    let sig = SignalEnvelope::AliasReply {
-                        from: from_pid,
+                    let mut payload_opt = Some(payload);
+                    let mut seq_opt = Some(seq_token);
+                    if !self.try_direct_local_alias_reply(
+                        slot_idx,
                         alias_ref,
-                        payload,
-                        priority_send: priority,
-                        seq_token: Some(seq_token),
-                    };
-                    if let Some(SignalEnvelope::AliasReply {
-                        from,
-                        alias_ref,
-                        payload,
-                        priority_send,
-                        seq_token,
-                    }) = self.try_direct_local_fold(slot_idx, None, sig)
+                        &mut payload_opt,
+                        priority,
+                        &mut seq_opt,
+                    ) && let Some(payload) = payload_opt
                     {
-                        let _ = self.dir.send_alias_reply_with_seq(
+                        let sig = SignalEnvelope::AliasReply {
+                            from: from_pid,
+                            alias_ref,
+                            payload,
+                            priority_send: priority,
+                            seq_token: seq_opt,
+                        };
+                        if let Some(SignalEnvelope::AliasReply {
                             from,
                             alias_ref,
                             payload,
                             priority_send,
                             seq_token,
-                        );
+                        }) = self.try_direct_local_fold(slot_idx, None, sig)
+                        {
+                            let _ = self.dir.send_alias_reply_with_seq(
+                                from,
+                                alias_ref,
+                                payload,
+                                priority_send,
+                                seq_token,
+                            );
+                        }
                     }
                 } else {
                     let _ = self.dir.send_alias_reply_with_seq(
@@ -10183,6 +10367,147 @@ impl SchedulerShard {
             }
         }
         None
+    }
+
+    /// Direct same-scheduler `AliasReply` fold + synchronous `MonitorEntry` removal on
+    /// local `auto_demon_target` actors (`0` `Demonitor` signal enqueueing so the server's
+    /// `has_pending_signals()` stays `false`, `0` `FlushedMonitorSet` growth, and `bool`
+    /// single-register return with `0` `sret` spills!).
+    fn try_direct_local_alias_reply(
+        &mut self,
+        slot_idx: u32,
+        alias_ref: u64,
+        payload_opt: &mut Option<DetachedTerm>,
+        priority_send: bool,
+        seq_token_opt: &mut Option<dreamvm_core_actor::DetachedSeqTraceToken>,
+    ) -> bool {
+        if (self.dir.monitor_flags.get() & dreamvm_core_actor::trace_registry::MONITOR_TURN_MASK)
+            != 0
+            || self.in_progress_slot == Some(slot_idx)
+        {
+            return false;
+        }
+        let idx = slot_idx as usize;
+        let unavailable = self
+            .slot_arcs
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_none_or(|ps| {
+                ps.has_pending_signals()
+                    || ps.is_killed()
+                    || ps.live_generation().is_none()
+                    || ps.route() != (self.sched_id, slot_idx)
+            });
+        if unavailable {
+            return false;
+        }
+        let (client_pid, auto_demon_target, woke, qlen) = {
+            let Some(Some(actor)) = self.slots.get_mut(idx) else {
+                return false;
+            };
+            if (actor.hot.gates & (gate_bits::TRACE_SEND_RECV | gate_bits::TRACE_PROCS)) != 0 {
+                return false;
+            }
+            let (accepted, auto_demon_target) = actor.consume_or_check_alias_defer_flush(alias_ref);
+            if !accepted {
+                *payload_opt = None;
+                return true;
+            }
+            let Some(payload) = payload_opt.take() else {
+                return true;
+            };
+            let seq_token = seq_token_opt.take();
+            let msg_word = actor.materialize_message(payload);
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+            if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
+                actor.exec.mailbox.push_priority_with_seq(
+                    actor.hot.msg_head,
+                    &mut actor.hot.prio_save_cursor,
+                    &mut actor.hot.save_cursor,
+                    msg_word,
+                    seq_token,
+                );
+            } else {
+                actor.exec.mailbox.push_back_with_seq(msg_word, seq_token);
+            }
+            let woke = actor.wake_on_message(&mut self.timer_wheel);
+            let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
+            (actor.hot.pid, auto_demon_target, woke, qlen)
+        };
+
+        if let Some(Some(ps)) = self.slot_arcs.get(idx) {
+            if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
+                ps.msg_queue_len.store(qlen, Ordering::Release);
+            }
+            if woke {
+                ps.proc_flags_bits
+                    .fetch_and(!dreamvm_core_actor::PROC_FLAG_WAITING, Ordering::Release);
+            }
+        }
+        if woke {
+            self.run_queue.push_back(slot_idx);
+            if self.profile.is_some() {
+                self.emit_profile_proc(slot_idx, true);
+            }
+        }
+
+        // Handle auto-demonitor of `target`: if `target` is live on this same scheduler shard
+        // and already holds `(alias_ref, client_pid)` in `exec.monitors`, remove it in place
+        // (`0` Demonitor signal, `0` FlushedMonitorSet insertion!).
+        match auto_demon_target {
+            None => {}
+            Some(RawWord::NIL) => {
+                if let Some(Some(actor)) = self.slots.get_mut(idx) {
+                    actor.mark_monitor_flushed(alias_ref);
+                }
+                if let Some(subs) = self.dir.subsystems() {
+                    subs.dist_demonitor_remote(client_pid, alias_ref);
+                }
+            }
+            Some(target_pid) => {
+                let mut removed_locally = false;
+                if let Some((t_sched, _, t_slot)) = target_pid.as_pid()
+                    && t_sched == self.sched_id
+                    && t_slot != slot_idx
+                {
+                    let t_idx = t_slot as usize;
+                    let target_live = self
+                        .slot_arcs
+                        .get(t_idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|ps| {
+                            !ps.is_killed()
+                                && ps.live_generation().is_some()
+                                && ps.route() == (self.sched_id, t_slot)
+                        });
+                    if target_live
+                        && let Some(Some(t_actor)) = self.slots.get_mut(t_idx)
+                        && t_actor.hot.pid == target_pid
+                        && let Some(mpos) = t_actor.exec.monitors.iter().position(|m| {
+                            m.monitor_ref == alias_ref && m.observer_pid == client_pid
+                        })
+                    {
+                        t_actor.exec.monitors.swap_remove(mpos);
+                        removed_locally = true;
+                    }
+                }
+                if !removed_locally {
+                    if let Some(Some(actor)) = self.slots.get_mut(idx) {
+                        actor.mark_monitor_flushed(alias_ref);
+                    }
+                    let _ = self.route_signal(
+                        target_pid,
+                        SignalEnvelope::Demonitor {
+                            observer: client_pid,
+                            monitor_ref: alias_ref,
+                        },
+                    );
+                }
+            }
+        }
+
+        true
     }
 
     fn route_signal(&mut self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
