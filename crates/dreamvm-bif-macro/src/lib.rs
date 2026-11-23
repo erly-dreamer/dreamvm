@@ -716,7 +716,10 @@ fn has_v2_env_signature(user_fn: &ItemFn) -> bool {
     let Type::Reference(env_ref) = env.ty.as_ref() else {
         return false;
     };
-    if env_ref.mutability.is_none() || !type_path_ends_with(&env_ref.elem, "CoreBifEnv") {
+    if env_ref.mutability.is_none()
+        || !(type_path_ends_with(&env_ref.elem, "CoreBifEnv")
+            || type_path_ends_with(&env_ref.elem, "BifEnv"))
+    {
         return false;
     }
 

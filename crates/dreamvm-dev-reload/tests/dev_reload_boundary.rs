@@ -188,7 +188,7 @@ use std::sync::atomic::{{AtomicI64, Ordering}};
 
 use dreamvm_native::bif::{{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif}};
 use dreamvm_native::codec::{{
-    BifCtxSink, Decode, DecodeError, Encode, TermSink, encode_to_bif_ctx,
+    Decode, DecodeError, Encode, TermSink, encode_to_bif_ctx,
 }};
 use dreamvm_native::process::Service;
 use dreamvm_native::resources::{{Resource, ResourceError, resource}};
@@ -236,11 +236,10 @@ fn make_counter<'ctx, 'call, 'vm>(
     let res = Resource::new(DevProbeCounter {{
         count: AtomicI64::new(init),
 {extra_init}    }});
-    let mut sink = BifCtxSink::new(env.ctx, env.atoms).with_shared_cold_table(env.resources);
-    let Ok(raw) = res.encode_beam(&mut sink) else {{
+    let Ok(val) = env.encode(&res) else {{
         return BifRet::err(BifErr::SystemLimit);
     }};
-    BifRet::ok(env.ctx.brand_raw(raw))
+    BifRet::ok(val)
 }}
 
 #[bif(module = "dev_probe_mod", name = "bump_counter", arity = 1)]
