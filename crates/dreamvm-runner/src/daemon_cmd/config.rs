@@ -369,11 +369,23 @@ pub(super) fn resolve_config(
         .as_deref()
         .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
 
+    let is_erlexec = launch_state.is_some_and(|ls| ls.erlexec_prepared);
     let mut file = load_dream_toml_for_runtime(
         args.config.as_deref(),
         args.profile.as_deref(),
-        dreamvm_config::unified::SubcommandKind::Daemon,
+        if is_erlexec {
+            dreamvm_config::unified::SubcommandKind::Run
+        } else {
+            dreamvm_config::unified::SubcommandKind::Daemon
+        },
     )?;
+    if is_erlexec && args.config.is_none() {
+        // `erl`-family tools (`erl`, `elixir`, `iex`, `mix`, `escript`) own their own
+        // application startup and keep OTP's `"notice"` logger level unless overridden
+        // via `--start`, `--config`, `--log-level`, or `DREAM_LOG_LEVEL`.
+        file.boot.start_apps.clear();
+        file.logging.level = None;
+    }
 
     // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
     // a loud usage error here, not a silent fall-back to the file/default at
@@ -991,10 +1003,12 @@ pub(crate) fn load_dream_toml_for_runtime(
     let base_file = if base_path.is_file() {
         let raw = std::fs::read_to_string(&base_path)
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", base_path.display())))?;
-        Some(
-            UnifiedDreamToml::parse(&raw)
-                .map_err(|e| DaemonError::usage(format!("{}: {e}", base_path.display())))?,
-        )
+        Some(UnifiedDreamToml::parse(&raw).map_err(|e| {
+            DaemonError::usage(format!(
+                "dream.toml parse error ({}): {e}",
+                base_path.display()
+            ))
+        })?)
     } else {
         None
     };
@@ -1004,10 +1018,12 @@ pub(crate) fn load_dream_toml_for_runtime(
         let raw = std::fs::read_to_string(&local_path).map_err(|e| {
             DaemonError::usage(format!("cannot read {}: {e}", local_path.display()))
         })?;
-        Some(
-            UnifiedDreamToml::parse(&raw)
-                .map_err(|e| DaemonError::usage(format!("{}: {e}", local_path.display())))?,
-        )
+        Some(UnifiedDreamToml::parse(&raw).map_err(|e| {
+            DaemonError::usage(format!(
+                "dream.toml parse error ({}): {e}",
+                local_path.display()
+            ))
+        })?)
     } else {
         None
     };
@@ -1015,8 +1031,12 @@ pub(crate) fn load_dream_toml_for_runtime(
     let runtime_file = if let Some(rt_path) = chosen_explicit {
         let raw = std::fs::read_to_string(&rt_path)
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", rt_path.display())))?;
-        let parsed = UnifiedDreamToml::parse(&raw)
-            .map_err(|e| DaemonError::usage(format!("{}: {e}", rt_path.display())))?;
+        let parsed = UnifiedDreamToml::parse(&raw).map_err(|e| {
+            DaemonError::usage(format!(
+                "dream.toml parse error ({}): {e}",
+                rt_path.display()
+            ))
+        })?;
         Some((rt_path, parsed))
     } else {
         None

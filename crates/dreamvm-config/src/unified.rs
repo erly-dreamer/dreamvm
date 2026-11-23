@@ -1522,7 +1522,7 @@ pub struct UnifiedEnvOverrides {
     pub epmd: Option<(SocketAddr, &'static str)>,
     /// `ERL_DIST_PORT`.
     pub erl_dist_port: Option<(u16, &'static str)>,
-    /// `DREAM_LOG_LEVEL` or `DREAM_LOG`.
+    /// `DREAM_LOG_LEVEL`.
     pub log_level: Option<(String, &'static str)>,
     /// `DREAM_LOG_FORMAT`.
     pub log_format: Option<(String, &'static str)>,
@@ -1725,15 +1725,6 @@ impl UnifiedEnvOverrides {
                 });
             }
             Some((raw, "DREAM_LOG_LEVEL"))
-        } else if let Some(raw) = text("DREAM_LOG")? {
-            if !VALID_LOG_LEVELS.contains(&raw.as_str()) {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "DREAM_LOG".to_owned(),
-                    value: raw,
-                    expected: "an OTP log level (emergency..debug, all, or none)",
-                });
-            }
-            Some((raw, "DREAM_LOG"))
         } else {
             None
         };

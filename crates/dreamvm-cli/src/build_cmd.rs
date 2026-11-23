@@ -8,7 +8,7 @@
 //! (never `dreamvm-cli`), locks against `Cargo.lock`, and stamps runtime
 //! profile, application, and native-crate provenance into the executable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -2235,6 +2235,59 @@ fn collect_external_packages_from_lock(doc: &toml::Table, out: &mut BTreeSet<Ext
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockPkgOrigin {
+    Bundled,
+    User,
+}
+
+type SemverBucket = (u64, u64, u64, String);
+type SemverOrd = (u64, u64, u64, String);
+
+fn parse_lock_semver(ver: &str) -> (SemverBucket, SemverOrd) {
+    let without_build = ver.split('+').next().unwrap_or(ver);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, p.to_owned()),
+        None => (without_build, String::new()),
+    };
+    let mut nums = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    let major = nums.next().unwrap_or(0);
+    let minor = nums.next().unwrap_or(0);
+    let patch = nums.next().unwrap_or(0);
+    let bucket = if !pre.is_empty() {
+        (major, minor, patch, pre.clone())
+    } else if major > 0 {
+        (major, 0, 0, String::new())
+    } else if minor > 0 {
+        (0, minor, 0, String::new())
+    } else {
+        (0, 0, patch, String::new())
+    };
+    (bucket, (major, minor, patch, pre))
+}
+
+fn collect_single_package_versions(doc: &toml::Table) -> BTreeMap<String, String> {
+    let mut counts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if let Some(pkgs) = doc.get("package").and_then(toml::Value::as_array) {
+        for pkg in pkgs.iter().filter_map(toml::Value::as_table) {
+            let (Some(name), Some(version)) = (
+                pkg.get("name").and_then(toml::Value::as_str),
+                pkg.get("version").and_then(toml::Value::as_str),
+            ) else {
+                continue;
+            };
+            counts
+                .entry(name.to_owned())
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some(version.to_owned()));
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|ver| (k, ver)))
+        .collect()
+}
+
 fn seed_assembled_cargo_lock(
     bundled_lock_bytes: &[u8],
     user_lock_bytes: Option<&[u8]>,
@@ -2255,32 +2308,35 @@ fn seed_assembled_cargo_lock(
         toml::from_str(user_str).map_err(|e| format!("cannot parse Cargo.lock: {e}"))?;
     collect_external_packages_from_lock(&user_doc, &mut allowed);
 
+    let bundled_single_versions = collect_single_package_versions(&bundled_doc);
+    let user_single_versions = collect_single_package_versions(&user_doc);
+
     if let Some(user_pkgs) = user_doc.get("package").and_then(toml::Value::as_array)
-        && let Some(bundled_pkgs) = bundled_doc
-            .get_mut("package")
-            .and_then(toml::Value::as_array_mut)
+        && let Some(bundled_pkgs) = bundled_doc.get("package").and_then(toml::Value::as_array)
     {
-        let mut existing_keys = BTreeSet::new();
-        for pkg in bundled_pkgs.iter().filter_map(toml::Value::as_table) {
+        let mut merged_entries: Vec<(LockPkgOrigin, toml::Table)> = Vec::new();
+        let mut bucket_index: BTreeMap<(String, SemverBucket, String), (usize, SemverOrd)> =
+            BTreeMap::new();
+
+        for tbl in bundled_pkgs.iter().filter_map(toml::Value::as_table) {
+            let idx = merged_entries.len();
             if let (Some(n), Some(v), Some(s)) = (
-                pkg.get("name").and_then(toml::Value::as_str),
-                pkg.get("version").and_then(toml::Value::as_str),
-                pkg.get("source").and_then(toml::Value::as_str),
+                tbl.get("name").and_then(toml::Value::as_str),
+                tbl.get("version").and_then(toml::Value::as_str),
+                tbl.get("source").and_then(toml::Value::as_str),
             ) {
-                existing_keys.insert((n.to_owned(), v.to_owned(), s.to_owned()));
+                let (bucket, ord) = parse_lock_semver(v);
+                bucket_index.insert((n.to_owned(), bucket, s.to_owned()), (idx, ord));
             }
+            merged_entries.push((LockPkgOrigin::Bundled, tbl.clone()));
         }
-        for pkg in user_pkgs {
-            let Some(tbl) = pkg.as_table() else {
-                continue;
-            };
-            let Some(source) = tbl.get("source").and_then(toml::Value::as_str) else {
-                continue;
-            };
-            let Some(name) = tbl.get("name").and_then(toml::Value::as_str) else {
-                continue;
-            };
-            let Some(version) = tbl.get("version").and_then(toml::Value::as_str) else {
+
+        for tbl in user_pkgs.iter().filter_map(toml::Value::as_table) {
+            let (Some(name), Some(version), Some(source)) = (
+                tbl.get("name").and_then(toml::Value::as_str),
+                tbl.get("version").and_then(toml::Value::as_str),
+                tbl.get("source").and_then(toml::Value::as_str),
+            ) else {
                 continue;
             };
             if matches!(
@@ -2289,12 +2345,88 @@ fn seed_assembled_cargo_lock(
             ) {
                 continue;
             }
-            let key = (name.to_owned(), version.to_owned(), source.to_owned());
-            if existing_keys.insert(key) {
-                bundled_pkgs.push(pkg.clone());
+            let (bucket, ord) = parse_lock_semver(version);
+            let key = (name.to_owned(), bucket, source.to_owned());
+            if let Some((idx, existing_ord)) = bucket_index.get_mut(&key) {
+                if ord > *existing_ord {
+                    merged_entries[*idx] = (LockPkgOrigin::User, tbl.clone());
+                    *existing_ord = ord;
+                }
+            } else {
+                let idx = merged_entries.len();
+                merged_entries.push((LockPkgOrigin::User, tbl.clone()));
+                bucket_index.insert(key, (idx, ord));
             }
         }
-        bundled_pkgs.sort_by(|a, b| {
+
+        let mut winner_by_name_bucket: BTreeMap<(String, SemverBucket), String> = BTreeMap::new();
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, tbl) in &merged_entries {
+            if let (Some(n), Some(v)) = (
+                tbl.get("name").and_then(toml::Value::as_str),
+                tbl.get("version").and_then(toml::Value::as_str),
+            ) {
+                *name_counts.entry(n.to_owned()).or_insert(0) += 1;
+                let (bucket, _) = parse_lock_semver(v);
+                winner_by_name_bucket.insert((n.to_owned(), bucket), v.to_owned());
+            }
+        }
+
+        for (origin, tbl) in &mut merged_entries {
+            let Some(deps) = tbl
+                .get_mut("dependencies")
+                .and_then(toml::Value::as_array_mut)
+            else {
+                continue;
+            };
+            let single_map = match origin {
+                LockPkgOrigin::Bundled => &bundled_single_versions,
+                LockPkgOrigin::User => &user_single_versions,
+            };
+            for dep_val in deps {
+                let Some(dep_str) = dep_val.as_str() else {
+                    continue;
+                };
+                let parts: Vec<&str> = dep_str.split_whitespace().collect();
+                match parts.as_slice() {
+                    [dep_name] => {
+                        if name_counts.get(*dep_name).copied().unwrap_or(0) > 1
+                            && let Some(orig_ver) = single_map.get(*dep_name)
+                        {
+                            let (bucket, _) = parse_lock_semver(orig_ver);
+                            let winning_ver: &str = winner_by_name_bucket
+                                .get(&((*dep_name).to_owned(), bucket))
+                                .unwrap_or(orig_ver);
+                            *dep_val = toml::Value::String(format!("{dep_name} {winning_ver}"));
+                        }
+                    }
+                    [dep_name, ver] => {
+                        let (bucket, _) = parse_lock_semver(ver);
+                        let winning_ver = winner_by_name_bucket
+                            .get(&((*dep_name).to_owned(), bucket))
+                            .map_or(*ver, String::as_str);
+                        if name_counts.get(*dep_name).copied().unwrap_or(0) <= 1 {
+                            *dep_val = toml::Value::String((*dep_name).to_owned());
+                        } else {
+                            *dep_val = toml::Value::String(format!("{dep_name} {winning_ver}"));
+                        }
+                    }
+                    [dep_name, ver, rest @ ..] if !rest.is_empty() => {
+                        let (bucket, _) = parse_lock_semver(ver);
+                        let winning_ver = winner_by_name_bucket
+                            .get(&((*dep_name).to_owned(), bucket))
+                            .map_or(*ver, String::as_str);
+                        *dep_val = toml::Value::String(format!(
+                            "{dep_name} {winning_ver} {}",
+                            rest.join(" ")
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        merged_entries.sort_by(|(_, a), (_, b)| {
             let ka = (
                 a.get("name").and_then(toml::Value::as_str).unwrap_or(""),
                 a.get("version").and_then(toml::Value::as_str).unwrap_or(""),
@@ -2307,6 +2439,12 @@ fn seed_assembled_cargo_lock(
             );
             ka.cmp(&kb)
         });
+
+        let final_array = merged_entries
+            .into_iter()
+            .map(|(_, tbl)| toml::Value::Table(tbl))
+            .collect();
+        bundled_doc.insert("package".to_owned(), toml::Value::Array(final_array));
     }
 
     let rendered =
@@ -5042,8 +5180,8 @@ mod tests {
             "assembled binaries must not depend on dreamvm-build"
         );
         assert!(
-            !pkg_names.contains("dreamvm-dev-reload"),
-            "assembled binaries must not depend on dreamvm-dev-reload"
+            !pkg_names.contains("ureq"),
+            "assembled binaries must not depend on ureq"
         );
     }
 

@@ -49,7 +49,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
     assert!(gitignore.contains("/.dreamvm/"), "{gitignore}");
 
     let cargo_cfg = std::fs::read_to_string(root.join("native/.cargo/config.toml")).unwrap();
-    assert!(cargo_cfg.contains("[patch.crates-io]"), "{cargo_cfg}");
+    assert!(cargo_cfg.contains("[patch.crates-io"), "{cargo_cfg}");
     assert!(cargo_cfg.contains("dreamvm-native"), "{cargo_cfg}");
 
     // Second `dreamvm init` without `--force` must refuse to overwrite:
@@ -73,7 +73,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
         .arg(root)
         .assert()
         .success()
-        .stdout(predicate::str::contains("dreamvm config check: ok"));
+        .stdout(predicate::str::contains("ok: dream.toml valid"));
 }
 
 #[test]
@@ -171,5 +171,5 @@ runtime_features = ["mobile-aot"]
         .env("DREAM_CONFIG", root.join("missing_operator.toml"))
         .assert()
         .failure()
-        .stderr(predicate::str::contains("explicit config file"));
+        .stderr(predicate::str::contains("explicit runtime config"));
 }

@@ -19,7 +19,7 @@ use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
 The starters include unified `dream.toml` configuration and pre-configured
 Cargo SDK patches so `cargo check` and `cargo test` work out of the box, and
-`dreamvm build` produces one self-contained executable."#
+the `build` command produces one self-contained executable."#
 )]
 pub(crate) struct NewArgs {
     /// Create a Rust project using DREAM's native process runtime.
@@ -624,7 +624,6 @@ fn mixed_readme(name: &str, language: &str) -> String {
 const MIXED_NATIVE_RS: &str = r#"//! A typed Rust service called by the BEAM application.
 
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::register_native_typed_gen_server;
 
 #[derive(Clone, Decode, Encode, Request)]
 #[reply(CounterReply)]
@@ -639,10 +638,8 @@ enum CounterReply {
 
 struct Counter(i64);
 
-impl Counter {
-    fn from_beam_args(_args: Vec<OwnedTerm>) -> Result<Self, String> {
-        Ok(Self(0))
-    }
+fn counter(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+    ServiceSpec::typed(|| Counter(0))
 }
 
 impl TypedGenServer for Counter {
@@ -663,7 +660,7 @@ impl HandleCall<CounterCall> for Counter {
     }
 }
 
-register_native_typed_gen_server!(dreamvm_counter, Counter, Counter::from_beam_args);
+dreamvm_native::register_service!("dreamvm_counter", counter);
 "#;
 
 const RUST_KEYWORDS: &[&str] = &[
