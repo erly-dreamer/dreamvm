@@ -6,17 +6,25 @@
 //! partitioned redacted isolate crashdumps.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "fs")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+#[cfg(feature = "fs")]
 pub use dreamvm_bif_file::core_file::BoundedMemFs;
+#[cfg(feature = "fs")]
 use dreamvm_bif_file::core_file::CoreVfsPolicy;
+#[cfg(feature = "net")]
 use dreamvm_bif_inet::core_inet::CoreNetPolicy;
+#[cfg(feature = "net")]
 pub use dreamvm_bif_inet::core_inet::IpCidr;
 use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
-use dreamvm_core_actor::{ActorStatus, ExecutionHome, SignalEnvelope};
+use dreamvm_core_actor::SignalEnvelope;
+#[cfg(feature = "logging")]
+use dreamvm_core_actor::{ActorStatus, ExecutionHome};
 use dreamvm_core_exec::cluster::ClusterFuelStep;
 use dreamvm_core_heap::clock::{
     ClockEntropyRealm, ClockRealmMode, EntropyRealmMode, with_clock_entropy_realm,
@@ -29,10 +37,14 @@ pub use dreamvm_core_heap::quota::{
 use dreamvm_core_word::{
     ATOM_BADARG, AtomLimit, AtomTable, FrozenAtomBase, IsolateAtomDeltaPolicy, RawWord,
 };
+#[cfg(all(feature = "logging", feature = "ets"))]
+use dreamvm_logging::crashdump::EtsTableInfo;
+#[cfg(feature = "logging")]
 use dreamvm_logging::crashdump::{
-    CrashDump, EtsTableInfo, IsolateForensicsSection, IsolateProcessForensics, MemoryStats,
-    ModuleInfo, ProcessInfo, SchedulerInfo,
+    CrashDump, IsolateForensicsSection, IsolateProcessForensics, MemoryStats, ModuleInfo,
+    ProcessInfo, SchedulerInfo,
 };
+#[cfg(feature = "ports")]
 use dreamvm_port::core_port_host::CorePortPolicy;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -42,6 +54,146 @@ use sha2::{Digest as _, Sha256};
 
 use crate::core_vm::{CoreExecOutcome, CoreVm, CoreVmConfig, CoreVmError};
 use crate::snapshot::{PrevalidatedBootImage, SnapshotDecodeError, fresh_os_csprng_u64};
+
+/// Ephemeral in-memory virtual filesystem capacity container when feature `fs` is disabled.
+#[cfg(not(feature = "fs"))]
+#[derive(Debug)]
+pub struct BoundedMemFs {
+    max_bytes: usize,
+}
+
+#[cfg(not(feature = "fs"))]
+impl BoundedMemFs {
+    /// Creates an empty in-memory filesystem capacity handle.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self { max_bytes })
+    }
+
+    /// Current live file payload bytes stored in this virtual filesystem.
+    #[must_use]
+    pub const fn used_bytes(&self) -> usize {
+        0
+    }
+
+    /// Configured maximum byte capacity.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
+/// IPv4 or IPv6 CIDR network prefix used by [`SocketProvider::EgressAllowlist`].
+#[cfg(not(feature = "net"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    /// IPv4 network and prefix length (`0..=32`).
+    V4 {
+        /// Base IPv4 network address.
+        network: std::net::Ipv4Addr,
+        /// Prefix bit length (`0..=32`).
+        prefix_len: u8,
+    },
+    /// IPv6 network and prefix length (`0..=128`).
+    V6 {
+        /// Base IPv6 network address.
+        network: std::net::Ipv6Addr,
+        /// Prefix bit length (`0..=128`).
+        prefix_len: u8,
+    },
+}
+
+#[cfg(not(feature = "net"))]
+impl IpCidr {
+    /// Parses `"A.B.C.D/P"` or `"ADDR6/P"` (or a bare IP address as `/32` or `/128`).
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        let s = spec.trim();
+        if let Some((ip_part, p_part)) = s.split_once('/') {
+            let prefix_len: u8 = p_part.parse().ok()?;
+            if let Ok(v4) = ip_part.parse::<std::net::Ipv4Addr>() {
+                return (prefix_len <= 32).then_some(Self::V4 {
+                    network: v4,
+                    prefix_len,
+                });
+            }
+            if let Ok(v6) = ip_part.parse::<std::net::Ipv6Addr>() {
+                return (prefix_len <= 128).then_some(Self::V6 {
+                    network: v6,
+                    prefix_len,
+                });
+            }
+            None
+        } else if let Ok(v4) = s.parse::<std::net::Ipv4Addr>() {
+            Some(Self::V4 {
+                network: v4,
+                prefix_len: 32,
+            })
+        } else if let Ok(v6) = s.parse::<std::net::Ipv6Addr>() {
+            Some(Self::V6 {
+                network: v6,
+                prefix_len: 128,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Prefix length in bits.
+    #[must_use]
+    pub const fn prefix_len(&self) -> u8 {
+        match self {
+            Self::V4 { prefix_len, .. } | Self::V6 { prefix_len, .. } => *prefix_len,
+        }
+    }
+
+    /// Returns `true` when `ip` falls inside this CIDR prefix.
+    #[must_use]
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        match (*self, ip) {
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V4(v4),
+            ) => {
+                if prefix_len == 0 {
+                    return true;
+                }
+                let mask = u32::MAX << (32 - u32::from(prefix_len.min(32)));
+                (u32::from(network) & mask) == (u32::from(v4) & mask)
+            }
+            (
+                Self::V6 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V6(v6),
+            ) => {
+                if prefix_len == 0 {
+                    return true;
+                }
+                let mask = u128::MAX << (128 - u32::from(prefix_len.min(128)));
+                (u128::from(network) & mask) == (u128::from(v6) & mask)
+            }
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                std::net::IpAddr::V6(v6),
+            ) => v6.to_ipv4_mapped().is_some_and(|v4| {
+                Self::V4 {
+                    network,
+                    prefix_len,
+                }
+                .contains(std::net::IpAddr::V4(v4))
+            }),
+            _ => false,
+        }
+    }
+}
 
 /// Domain-separated prefix bound into Ed25519 `.beam` module signatures.
 pub const ED25519_BEAM_SIG_DOMAIN: &[u8] = b"DREAMVM_ISO_BEAM_ED25519_V1\0";
@@ -599,6 +751,7 @@ impl VirtualPortRegistry {
             );
     }
 
+    #[cfg(feature = "ports")]
     pub(crate) fn instantiate(&self, cmd_str: &str) -> Option<Box<dyn PortDriver>> {
         let f = self
             .handlers
@@ -933,93 +1086,103 @@ impl ActiveIsolateState {
         let this = Arc::clone(self);
 
         // 1. VFS policy
-        let vfs_audit = {
-            let st = Arc::clone(&this);
-            Some(Arc::new(move |op: &str, path: &Path| {
-                st.emit_audit(AuditEvent::VfsDenied {
-                    op: op.to_owned(),
-                    path: path.to_string_lossy().into_owned(),
-                });
-            })
-                as dreamvm_bif_file::core_file::VfsAuditCallback)
-        };
-        let vfs_policy = match &self.config.io_realm.vfs {
-            VfsProvider::DenyAll => CoreVfsPolicy::DenyAll { audit: vfs_audit },
-            VfsProvider::ReadOnlyBundle => CoreVfsPolicy::ReadOnlyBundle { audit: vfs_audit },
-            VfsProvider::BoundedMemFs {
-                fs,
-                allow_bundle_reads,
-            } => CoreVfsPolicy::BoundedMemFs {
-                fs: Arc::clone(fs),
-                allow_bundle_reads: *allow_bundle_reads,
-                audit: vfs_audit,
-            },
-            VfsProvider::PreopenDir { root, read_only } => {
-                let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-                CoreVfsPolicy::PreopenDir {
-                    canonical_root,
-                    read_only: *read_only,
+        #[cfg(feature = "fs")]
+        {
+            let vfs_audit = {
+                let st = Arc::clone(&this);
+                Some(Arc::new(move |op: &str, path: &Path| {
+                    st.emit_audit(AuditEvent::VfsDenied {
+                        op: op.to_owned(),
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                })
+                    as dreamvm_bif_file::core_file::VfsAuditCallback)
+            };
+            let vfs_policy = match &self.config.io_realm.vfs {
+                VfsProvider::DenyAll => CoreVfsPolicy::DenyAll { audit: vfs_audit },
+                VfsProvider::ReadOnlyBundle => CoreVfsPolicy::ReadOnlyBundle { audit: vfs_audit },
+                VfsProvider::BoundedMemFs {
+                    fs,
+                    allow_bundle_reads,
+                } => CoreVfsPolicy::BoundedMemFs {
+                    fs: Arc::clone(fs),
+                    allow_bundle_reads: *allow_bundle_reads,
                     audit: vfs_audit,
+                },
+                VfsProvider::PreopenDir { root, read_only } => {
+                    let canonical_root =
+                        std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                    CoreVfsPolicy::PreopenDir {
+                        canonical_root,
+                        read_only: *read_only,
+                        audit: vfs_audit,
+                    }
                 }
-            }
-        };
-        vm.file_registry().set_vfs_policy(vfs_policy);
+            };
+            vm.file_registry().set_vfs_policy(vfs_policy);
+        }
 
         // 2. Socket / Net policy
-        let net_audit = {
-            let st = Arc::clone(&this);
-            Some(Arc::new(move |op: &str, target: &str| {
-                st.emit_audit(AuditEvent::NetEgressDenied {
-                    op: op.to_owned(),
-                    target: target.to_owned(),
-                });
-            })
-                as dreamvm_bif_inet::core_inet::NetAuditCallback)
-        };
-        let net_policy = match &self.config.io_realm.net {
-            SocketProvider::DenyAll | SocketProvider::VirtualPipes { .. } => {
-                CoreNetPolicy::DenyAll { audit: net_audit }
-            }
-            SocketProvider::EgressAllowlist {
-                cidrs,
-                allow_ports,
-                allow_loopback_bind,
-                max_connects,
-            } => CoreNetPolicy::EgressAllowlist {
-                cidrs: Arc::from(cidrs.as_slice()),
-                allow_ports: Arc::from(allow_ports.as_slice()),
-                allow_loopback_bind: *allow_loopback_bind,
-                max_connects: *max_connects,
-                connect_count: Arc::new(AtomicU64::new(0)),
-                audit: net_audit,
-            },
-        };
-        vm.socket_registry().set_net_policy(net_policy);
+        #[cfg(feature = "net")]
+        {
+            let net_audit = {
+                let st = Arc::clone(&this);
+                Some(Arc::new(move |op: &str, target: &str| {
+                    st.emit_audit(AuditEvent::NetEgressDenied {
+                        op: op.to_owned(),
+                        target: target.to_owned(),
+                    });
+                })
+                    as dreamvm_bif_inet::core_inet::NetAuditCallback)
+            };
+            let net_policy = match &self.config.io_realm.net {
+                SocketProvider::DenyAll | SocketProvider::VirtualPipes { .. } => {
+                    CoreNetPolicy::DenyAll { audit: net_audit }
+                }
+                SocketProvider::EgressAllowlist {
+                    cidrs,
+                    allow_ports,
+                    allow_loopback_bind,
+                    max_connects,
+                } => CoreNetPolicy::EgressAllowlist {
+                    cidrs: Arc::from(cidrs.as_slice()),
+                    allow_ports: Arc::from(allow_ports.as_slice()),
+                    allow_loopback_bind: *allow_loopback_bind,
+                    max_connects: *max_connects,
+                    connect_count: Arc::new(AtomicU64::new(0)),
+                    audit: net_audit,
+                },
+            };
+            vm.socket_registry().set_net_policy(net_policy);
+        }
 
         // 3. Port / Subprocess policy
-        let port_audit = {
-            let st = Arc::clone(&this);
-            Some(Arc::new(move |kind: &str, target: &str| {
-                st.emit_audit(AuditEvent::PortDenied {
-                    kind: kind.to_owned(),
-                    target: target.to_owned(),
-                });
-            })
-                as dreamvm_port::core_port_host::PortAuditCallback)
-        };
-        let virtual_ports = match &self.config.io_realm.ports {
-            PortCapability::DenySubprocess => None,
-            PortCapability::VirtualRustPorts { registry } => {
-                let reg = Arc::clone(registry);
-                Some(Arc::new(move |cmd: &str| reg.instantiate(cmd))
-                    as dreamvm_port::core_port_host::VirtualPortFactory)
-            }
-        };
-        vm.port_host().set_port_policy(CorePortPolicy::Sandboxed {
-            allow_ram_file: true,
-            virtual_ports,
-            audit: port_audit,
-        });
+        #[cfg(feature = "ports")]
+        {
+            let port_audit = {
+                let st = Arc::clone(&this);
+                Some(Arc::new(move |kind: &str, target: &str| {
+                    st.emit_audit(AuditEvent::PortDenied {
+                        kind: kind.to_owned(),
+                        target: target.to_owned(),
+                    });
+                })
+                    as dreamvm_port::core_port_host::PortAuditCallback)
+            };
+            let virtual_ports = match &self.config.io_realm.ports {
+                PortCapability::DenySubprocess => None,
+                PortCapability::VirtualRustPorts { registry } => {
+                    let reg = Arc::clone(registry);
+                    Some(Arc::new(move |cmd: &str| reg.instantiate(cmd))
+                        as dreamvm_port::core_port_host::VirtualPortFactory)
+                }
+            };
+            vm.port_host().set_port_policy(CorePortPolicy::Sandboxed {
+                allow_ram_file: true,
+                virtual_ports,
+                audit: port_audit,
+            });
+        }
 
         // 4. Dynamic Code Load & Dynamic NIF Denial Policy
         let cs = vm.code_server();
@@ -1393,6 +1556,7 @@ impl CoreVm {
     /// atoms (`FrozenAtomBase` + private `delta_atoms`), modules, and ETS tables, redacting
     /// stack, dictionary, and mailbox dumps to `"<redacted>"` for any process with
     /// `process_flag(sensitive, true)`.
+    #[cfg(feature = "logging")]
     #[must_use]
     pub fn capture_crashdump(&self, slogan: &str) -> CrashDump {
         let mut dump = CrashDump::new(slogan, "1970-01-01T00:00:00Z", "DREAM 0.1.0-dev [64-bit]");
@@ -1421,30 +1585,33 @@ impl CoreVm {
             }
         }
 
-        let (_, ets_snaps) = self.ets_registry().export_boot_snapshot();
-        for t in &ets_snaps {
-            let owner = if let Some((_, _, slot_idx)) = t.owner_pid.as_pid() {
-                format!("<0.{slot_idx}.0>")
-            } else {
-                "<0.0.0>".to_owned()
-            };
-            let name = atoms
-                .resolve(t.name_atom)
-                .unwrap_or_else(|| format!("ets_{}", t.id_num));
-            let table_type = match t.table_type {
-                dreamvm_ets::core_rehost::TableType::Set => "set",
-                dreamvm_ets::core_rehost::TableType::OrderedSet => "ordered_set",
-                dreamvm_ets::core_rehost::TableType::Bag => "bag",
-                dreamvm_ets::core_rehost::TableType::DuplicateBag => "duplicate_bag",
+        #[cfg(feature = "ets")]
+        {
+            let (_, ets_snaps) = self.ets_registry().export_boot_snapshot();
+            for t in &ets_snaps {
+                let owner = if let Some((_, _, slot_idx)) = t.owner_pid.as_pid() {
+                    format!("<0.{slot_idx}.0>")
+                } else {
+                    "<0.0.0>".to_owned()
+                };
+                let name = atoms
+                    .resolve(t.name_atom)
+                    .unwrap_or_else(|| format!("ets_{}", t.id_num));
+                let table_type = match t.table_type {
+                    dreamvm_ets::core_rehost::TableType::Set => "set",
+                    dreamvm_ets::core_rehost::TableType::OrderedSet => "ordered_set",
+                    dreamvm_ets::core_rehost::TableType::Bag => "bag",
+                    dreamvm_ets::core_rehost::TableType::DuplicateBag => "duplicate_bag",
+                }
+                .to_owned();
+                dump.ets_tables.push(EtsTableInfo {
+                    owner,
+                    name,
+                    table_type,
+                    object_count: Some(t.rows.len() as u64),
+                    words: None,
+                });
             }
-            .to_owned();
-            dump.ets_tables.push(EtsTableInfo {
-                owner,
-                name,
-                table_type,
-                object_count: Some(t.rows.len() as u64),
-                words: None,
-            });
         }
 
         let reg_map: HashMap<u64, String> = self
@@ -1634,6 +1801,7 @@ impl CoreVm {
     }
 }
 
+#[cfg(feature = "logging")]
 fn format_forensic_etf(term: &EtfTerm) -> String {
     match term {
         EtfTerm::Atom(a) => a.as_str().to_owned(),

@@ -8,9 +8,17 @@ license.workspace = true
 description = "Build-time helpers for packaging BEAM applications for DREAM"
 
 [dependencies]
-dreamvm = { path = "../dreamvm", default-features = false }
+dreamvm = { path = "../dreamvm", default-features = false, features = [
+    "beam-std",
+    "ports",
+    "password",
+    "zstd",
+    "os-mon",
+    "rustler-compat",
+] }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-exec = { workspace = true }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, features = ["aot-emit"] }
 dreamvm-core-word = { workspace = true }
 erly-app-resource = { workspace = true }
 erly-symbols = { workspace = true }

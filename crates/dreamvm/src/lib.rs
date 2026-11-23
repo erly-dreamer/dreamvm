@@ -44,6 +44,8 @@ pub mod snapshot;
 
 pub use core_vm::*;
 pub use dreamvm_core_code::CodePath;
+#[cfg(feature = "aot")]
+use dreamvm_core_jit as _;
 pub use isolate::*;
 pub use snapshot::*;
 

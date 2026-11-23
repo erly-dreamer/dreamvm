@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
+#[cfg(feature = "distribution")]
+use dreamvm_config::{CookieMode, EpmdMode};
 use dreamvm_config::{
-    CliOverrides, CookieMode, DreamToml, EnvOverrides, EnvTuple, EpmdMode, NodeNameMode, VmConfig,
-    VmFlags, collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve,
-    validate_mode_flag,
+    CliOverrides, DreamToml, EnvOverrides, EnvTuple, NodeNameMode, VmConfig, VmFlags,
+    collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve, validate_mode_flag,
 };
 use dreamvm_core_code::{EmbeddedArchive, RuntimeBundle};
+#[cfg(feature = "distribution")]
 use dreamvm_node::{EpmdLease, EpmdStrategy};
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
@@ -20,9 +22,11 @@ use config::{
     erl_flags_to_vm_args, expose_self_tool_commands, prepare_release_runtime_config, read_vm_args,
     resolve_config, resolve_release_layout, validate_beam_environment_assignments,
 };
+use cookie::print_banner;
 #[cfg(unix)]
 use cookie::start_custom_epmd;
-use cookie::{acquire_epmd, print_banner, resolve_configured_cookie};
+#[cfg(feature = "distribution")]
+use cookie::{acquire_epmd, resolve_configured_cookie};
 use core_daemon::{
     OtpSource, discover_otp_root_auto, otp_lib_ebins_on_disk, resolve_otp_source,
     resolve_otp_source_opt, resolved_async_threads, validate_preboot_vm_flags,
@@ -40,8 +44,6 @@ pub(crate) use erlexec::{
 };
 pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
 use init_args::{host_part_for_bare_name, invoked_program_name, resolve_boot_value};
-#[cfg(feature = "oom-hook")]
-use signals::oom_hook_fn;
 use signals::{
     PanicCapture, UndeliveredSigterm, daemon_crash_reason, install_oom_hook,
     set_otp_boot_dispositions, set_undelivered_sigterm, trap_daemon_operator_signals,
@@ -90,10 +92,12 @@ macro_rules! daemon_enote {
 }
 
 mod break_handler;
-mod config;
+pub(crate) mod config;
 mod cookie;
 mod core_daemon;
+#[cfg(feature = "distribution")]
 mod dist_bringup;
+#[cfg(feature = "distribution")]
 pub(crate) use dist_bringup::DistBringup;
 mod erlexec;
 mod init_args;
@@ -133,9 +137,13 @@ pub(crate) struct DaemonLaunchState {
 #[derive(Args, Debug, Default)]
 pub struct DaemonArgs {
     /// Path to a `dream.toml` VM-config file. If omitted, DREAM uses
-    /// `dream.toml` in the current directory when present.
+    /// `DREAM_CONFIG` when set, else `dream.toml` in the current directory when present.
     #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
+
+    /// Active profile in `dream.toml` (`[profiles.<NAME>]`; overrides `DREAM_PROFILE`).
+    #[arg(long = "profile", value_name = "NAME")]
+    pub profile: Option<String>,
 
     /// Node name (`name@host`). This overrides `DREAM_NODE`, `dream.toml`, and
     /// `-name` or `-sname` in the trailing Erlang flags.
@@ -491,7 +499,7 @@ pub(crate) fn discover_otp_ebins_for_core_vm(
 
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
 #[derive(Debug)]
-struct DaemonError {
+pub(crate) struct DaemonError {
     code: u8,
     message: String,
 }

@@ -10,10 +10,12 @@ use dreamvm_config::VmConfig;
 use dreamvm_core_code::{
     CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
+#[cfg(feature = "distribution")]
 use dreamvm_node::NodeStartOptions;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
+#[cfg(feature = "distribution")]
 use super::dist_bringup::DistBringup;
 use super::*;
 use crate::core_engine::{
@@ -224,7 +226,9 @@ fn run_core_node_inner(
                     dir: Arc::clone(vm.dir()),
                     atoms: Arc::clone(vm.atoms()),
                     code: vm.code_server_view(),
+                    #[cfg(feature = "ets")]
                     ets: Arc::clone(vm.ets_registry()),
+                    #[cfg(feature = "ports")]
                     ports: Arc::clone(vm.port_host()),
                 };
                 (
@@ -238,50 +242,67 @@ fn run_core_node_inner(
 
     let mut epmd_port_override: Option<u16> = None;
 
-    let bringup = DistBringup::new(
-        config.clone(),
-        args.listen_port,
-        peer_cookies,
-        Arc::clone(vm.atoms()),
-        Arc::clone(&vm.code_server().nodes),
-        Arc::clone(vm.dir()),
-        vm.code_server_view(),
-    );
-    let hooks = if let Some(ref qualified_name) = config.node {
-        let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
-        // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
-        // EPMD; `-no_epmd` leaves it out of `net_sup`.
-        let erl_epmd = config.dist.effective_epmd_module() == "erl_epmd"
-            && !init_flag_groups(&boot_args)
-                .0
-                .iter()
-                .any(|(key, _)| key == "no_epmd");
-        let prepared = runtime.block_on(bringup.prepare(&NodeStartOptions {
-            qualified_name: qualified_name.clone(),
-            hidden: is_hidden,
-            net_ticktime,
-            tick_intensity,
-            listen: true,
-            erl_epmd,
-        }))?;
-        if let Some(lease) = &prepared.epmd_lease
-            && lease.address().port() != 4369
-        {
-            epmd_port_override = Some(lease.address().port());
+    #[cfg(feature = "distribution")]
+    let hooks = {
+        let bringup = DistBringup::new(
+            config.clone(),
+            args.listen_port,
+            peer_cookies,
+            Arc::clone(vm.atoms()),
+            Arc::clone(&vm.code_server().nodes),
+            Arc::clone(vm.dir()),
+            vm.code_server_view(),
+        );
+        if let Some(ref qualified_name) = config.node {
+            let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
+            // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
+            // EPMD; `-no_epmd` leaves it out of `net_sup`.
+            let erl_epmd = config.dist.effective_epmd_module() == "erl_epmd"
+                && !init_flag_groups(&boot_args)
+                    .0
+                    .iter()
+                    .any(|(key, _)| key == "no_epmd");
+            let prepared = runtime.block_on(bringup.prepare(&NodeStartOptions {
+                qualified_name: qualified_name.clone(),
+                hidden: is_hidden,
+                net_ticktime,
+                tick_intensity,
+                listen: true,
+                erl_epmd,
+            }))?;
+            if let Some(lease) = &prepared.epmd_lease
+                && lease.address().port() != 4369
+            {
+                epmd_port_override = Some(lease.address().port());
+            }
+            install_core_vm_subsystems(
+                &vm,
+                CoreDistAttachment::Boot {
+                    prepared,
+                    longnames: config.node_name_mode.is_long(),
+                    bringup: Arc::new(bringup),
+                },
+                Some(tokio_handle.clone()),
+            )
+        } else {
+            install_core_vm_subsystems(
+                &vm,
+                CoreDistAttachment::OnDemand(Arc::new(bringup)),
+                Some(tokio_handle.clone()),
+            )
+        }
+    };
+    #[cfg(not(feature = "distribution"))]
+    let _hooks = {
+        let _ = (&peer_cookies, is_hidden, &mut epmd_port_override);
+        if config.node.is_some() {
+            return Err(DaemonError::usage(
+                "distributed node startup requires Cargo feature `distribution`",
+            ));
         }
         install_core_vm_subsystems(
             &vm,
-            CoreDistAttachment::Boot {
-                prepared,
-                longnames: config.node_name_mode.is_long(),
-                bringup: Arc::new(bringup),
-            },
-            Some(tokio_handle.clone()),
-        )
-    } else {
-        install_core_vm_subsystems(
-            &vm,
-            CoreDistAttachment::OnDemand(Arc::new(bringup)),
+            CoreDistAttachment::Unavailable,
             Some(tokio_handle.clone()),
         )
     };
@@ -429,6 +450,7 @@ fn run_core_node_inner(
     // Readiness follows OTP's boot: `dreamvm_boot` records when its applications run and
     // `init` reports `started`. Boot lasts until then, kernel's `erl_signal_server` included.
     let boot_code_server = vm.code_server();
+    #[cfg(feature = "distribution")]
     let node_hooks = Arc::clone(&hooks.node);
     let readiness = tokio_handle.spawn(async move {
         while !boot_code_server.boot_started() {
@@ -439,9 +461,9 @@ fn run_core_node_inner(
                 daemon_note!("dreamvm daemon: started application {app}");
             }
         }
-        // Kernel's `net_sup` starts the `net_kernel` that binds and registers the node, or,
-        // for a boot whose kernel started none, `dreamvm_boot` starts the bare one.
+        #[cfg(feature = "distribution")]
         let node = node_hooks.node().filter(|_| !seeds.is_empty());
+        #[cfg(feature = "distribution")]
         if let Some(node) = &node {
             daemon_note!(
                 "dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)"
@@ -452,9 +474,12 @@ fn run_core_node_inner(
                 }
             }
         }
+        #[cfg(not(feature = "distribution"))]
+        let _ = &seeds;
         set_undelivered_sigterm(served_sigterm);
         health_ready.set_ready();
         sd_notify_ready();
+        #[cfg(feature = "distribution")]
         if let Some(node) = node {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
@@ -480,6 +505,7 @@ fn run_core_node_inner(
         None => EXIT_SUCCESS,
     };
 
+    #[cfg(feature = "distribution")]
     if let Some(embedded) = runtime.block_on(hooks.node.finish_shutdown()) {
         let epmd_shutdown_note = if embedded {
             " + embedded EPMD stopped"
@@ -497,6 +523,8 @@ fn run_core_node_inner(
     } else {
         daemon_note!("dreamvm daemon: shutdown complete");
     }
+    #[cfg(not(feature = "distribution"))]
+    daemon_note!("dreamvm daemon: shutdown complete");
 
     Ok(exit_code)
 }
@@ -504,6 +532,7 @@ fn run_core_node_inner(
 /// The boot node's tick settings, completed from the `kernel` environment exactly as
 /// `net_kernel:make_init_opts/1` does (`lib/kernel/src/net_kernel.erl:922`): the tick time
 /// in milliseconds rounded up to a multiple of the intensity.
+#[cfg(feature = "distribution")]
 fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
     let integer = |key: &str| match dreamvm_config::kernel_env_value(env_tuples, key) {
         Some(EtfTerm::Integer(n)) => Some(i64::from(*n)),

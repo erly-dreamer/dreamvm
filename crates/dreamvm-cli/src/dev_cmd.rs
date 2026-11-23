@@ -4,7 +4,7 @@
 //!
 //! Supports both:
 //! - **Topology A (BEAM-Outer):** `mix.exs` (Elixir / Phoenix), `gleam.toml` (Gleam 1.19+),
-//!   `rebar.config` (Erlang), or `dream.build.toml`, running a persistent in-process `CoreVm`
+//!   `rebar.config` (Erlang), or `dream.toml`, running a persistent in-process `CoreVm`
 //!   with zero-config `:erlang.load_nif/2` Rustler `cdylib` interception, `.ex`/`.heex`/`.erl`/`.gleam`
 //!   recompilation, 3-rung `config/*.exs` sandbox diffing, and live `deps` hot-mounting.
 //! - **Topology B (Rust-Outer):** Cargo binary crates (`src/main.rs`) embedding `dreamvm-native`,
@@ -33,7 +33,7 @@ use dreamvm_host_runtime::Node;
 use dreamvm_host_runtime::dev::OwnedTerm;
 use erly_symbols::Atom;
 
-use crate::{EXIT_SUCCESS, EXIT_USAGE, daemon_cmd};
+use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
 static DEV_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FORCE_BUILD_PRECOMPILED: AtomicBool = AtomicBool::new(false);
@@ -88,14 +88,14 @@ pub enum BeamBuildTool {
     Gleam,
     /// Erlang rebar3 (`rebar.config`).
     Rebar3,
-    /// Standalone `dream.build.toml`.
+    /// Standalone `dream.toml`.
     DreamManifest,
 }
 
 /// Auto-detected project topology for `dreamvm dev`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevTopology {
-    /// BEAM owns the outer entrypoint (`mix.exs`, `gleam.toml`, `rebar.config`, `dream.build.toml`).
+    /// BEAM owns the outer entrypoint (`mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`).
     BeamOuter {
         /// Project root directory.
         root: PathBuf,
@@ -117,7 +117,7 @@ pub enum DevTopology {
 ///
 /// # Errors
 ///
-/// Returns a human-readable error if no Mix, Gleam, rebar3, `dream.build.toml`, or Cargo binary
+/// Returns a human-readable error if no Mix, Gleam, rebar3, `dream.toml`, or Cargo binary
 /// project is found in `project_dir`.
 pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String> {
     let root = project_dir
@@ -129,7 +129,7 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
     let mix_exs = root.join("mix.exs");
     let gleam_toml = root.join("gleam.toml");
     let rebar_cfg = root.join("rebar.config");
-    let dream_manifest = root.join("dream.build.toml");
+    let dream_manifest = root.join("dream.toml");
 
     if mix_exs.is_file() {
         let src = std::fs::read_to_string(&mix_exs).unwrap_or_default();
@@ -168,7 +168,7 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
     }
 
     Err(format!(
-        "no `mix.exs`, `gleam.toml`, `rebar.config`, `dream.build.toml`, or Rust binary `Cargo.toml` found in {}",
+        "no `mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`, or Rust binary `Cargo.toml` found in {}",
         root.display()
     ))
 }
@@ -2448,8 +2448,9 @@ fn run_beam_outer(
             } else {
                 vec!["-S".to_owned(), "mix".to_owned()]
             };
-            let flags = crate::iex_erl_flags_for_bundle(std::mem::take(&mut mix_args), &bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle("iex", flags, bundle, false)
+            let flags =
+                dreamvm_runner::iex_erl_flags_for_bundle(std::mem::take(&mut mix_args), &bundle);
+            dreamvm_runner::run_as_erl_tool_with_bundle("iex", flags, bundle, false)
         }
         BeamBuildTool::Gleam => {
             let mut flags = collect_pa_flags_for_ebins(root);
@@ -2459,7 +2460,7 @@ fn run_beam_outer(
                 flags.push("-eval".to_owned());
                 flags.push(format!("_ = application:ensure_all_started('{pkg}')."));
             }
-            daemon_cmd::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
+            dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::Rebar3 => {
             let mut flags = collect_pa_flags_for_ebins(root);
@@ -2471,10 +2472,10 @@ fn run_beam_outer(
                     flags.push(format!("_ = application:ensure_all_started('{app}')."));
                 }
             }
-            daemon_cmd::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
+            dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::DreamManifest => {
-            daemon_cmd::run_as_erl_tool_with_bundle("erl", args.runner_args.clone(), bundle, false)
+            dreamvm_runner::run_as_erl_tool_with_bundle("erl", args.runner_args.clone(), bundle, false)
         }
     };
 

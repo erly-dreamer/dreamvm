@@ -23,15 +23,16 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 /// Layer 7: actor kernel and substrate (`dreamvm-core-actor`), stackful fiber
 ///          home (`dreamvm-fiber`), bytecode interpreter and multi-scheduler
 ///          cluster (`dreamvm-core-exec`), ETS (`dreamvm-ets`), ports
-///          (`dreamvm-port`), config (`dreamvm-config`), logging
-///          (`dreamvm-logging`), and VM facade (`dreamvm`).
+///          (`dreamvm-port`), config (`dreamvm-config`), and logging
+///          (`dreamvm-logging`).
 /// Layer 8: Cranelift JIT and W^X loader (`dreamvm-core-jit`), distribution
-///          wire engine (`dreamvm-distribution`), application builder
-///          (`dreamvm-build`), and polyglot host runtime
-///          (`dreamvm-host-runtime`).
-/// Layer 9: distributed node coordinator (`dreamvm-node`), cluster reload
-///          coordinator (`dreamvm-code-server-cluster`), and CLI binary
-///          (`dreamvm-cli`).
+///          wire engine (`dreamvm-distribution`), and live dev reload
+///          (`dreamvm-dev-reload`).
+/// Layer 9: VM facade (`dreamvm`), polyglot host runtime
+///          (`dreamvm-host-runtime`), application builder (`dreamvm-build`),
+///          distributed node coordinator (`dreamvm-node`), cluster reload
+///          coordinator (`dreamvm-code-server-cluster`), deployed binary
+///          runner (`dreamvm-runner`), and developer CLI (`dreamvm-cli`).
 /// Layer 10: external Rust SDK (`dreamvm-native`) and LiveView surface
 ///           (`dreamvm-liveview`).
 pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
@@ -61,7 +62,7 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-bif-asn1", 6),
         ("dreamvm-bif-inet", 6),
         // Layer 7: actor kernel, fiber home, interpreter/scheduler, ETS, port,
-        // config, logging, and VM facade.
+        // config, and logging.
         ("dreamvm-core-actor", 7),
         ("dreamvm-fiber", 7),
         ("dreamvm-core-exec", 7),
@@ -69,16 +70,18 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-port", 7),
         ("dreamvm-config", 7),
         ("dreamvm-logging", 7),
-        ("dreamvm", 7),
-        // Layer 8: JIT, distribution wire protocol, pg, build, dev reload, and host runtime.
+        // Layer 8: JIT, distribution wire protocol, and dev reload.
         ("dreamvm-core-jit", 8),
         ("dreamvm-distribution", 8),
-        ("dreamvm-build", 8),
         ("dreamvm-dev-reload", 8),
-        ("dreamvm-host-runtime", 8),
-        // Layer 9: node coordinator, cluster reload state machine, and CLI binary.
+        // Layer 9: VM facade, host runtime, application builder, node coordinator,
+        // cluster reload state machine, deployed runner, and developer CLI.
+        ("dreamvm", 9),
+        ("dreamvm-host-runtime", 9),
+        ("dreamvm-build", 9),
         ("dreamvm-node", 9),
         ("dreamvm-code-server-cluster", 9),
+        ("dreamvm-runner", 9),
         ("dreamvm-cli", 9),
         // Layer 10: public Rust SDK assembly and LiveView surface.
         ("dreamvm-native", 10),

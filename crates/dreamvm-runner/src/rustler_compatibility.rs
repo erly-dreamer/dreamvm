@@ -1,4 +1,4 @@
-//! Executable-specific Rustler source-shim compatibility and native-cost inventories.
+//! Executable-specific Rustler source-shim compatibility inventory.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -8,7 +8,6 @@ const SCHEMA_VERSION: u32 = 1;
 const PROFILE: &str = "rustler-0.37.4-high-level-source-shim";
 const LEDGER_AUTHORITY: &str = "docs/plans/rustler-shim-ledger.md";
 const LEDGER_SCOPE: &str = "coarse profile summary; executable inventory and limitations, not terminal conformance certification";
-const SEMANTIC_HASH_BASIS: &str = "dreamvm.native-costs.entry-semantics.v1";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct ExecutableSubject {
@@ -37,177 +36,6 @@ pub(crate) struct RustlerCostEntry {
     pub(crate) disposition_reason: &'static str,
 }
 
-#[derive(Serialize)]
-struct NativeCostsReport {
-    schema_version: u32,
-    executable: ExecutableSubject,
-    build: Option<NativeCostsBuildProvenance>,
-    semantic_hash_basis: &'static str,
-    semantic_inventory_sha256: String,
-    entries: Vec<NativeCostEntry>,
-    coverage_gaps: Vec<NativeCostCoverageGap>,
-}
-
-#[derive(Serialize)]
-struct NativeCostsBuildProvenance {
-    runtime_profile: String,
-    otp_archive_sha256: Option<String>,
-    elixir_archive_sha256: Option<String>,
-    rust_target: String,
-    manifest_sha256: String,
-    lockfile_sha256: String,
-    application_bundle_sha256: Option<String>,
-    applications: Vec<ApplicationProvenance>,
-    natives: Vec<NativeProvenance>,
-}
-
-#[derive(Serialize)]
-struct ApplicationProvenance {
-    name: String,
-    version: String,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-struct NativeProvenance {
-    name: String,
-    source: String,
-    rustler_shim: bool,
-}
-
-#[derive(Serialize)]
-struct NativeCostCoverageGap {
-    kind: &'static str,
-    component: &'static str,
-    reason: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct NativeCostEntry {
-    identity: String,
-    fingerprint_basis: &'static str,
-    fingerprint_sha256: String,
-    pole: &'static str,
-    module: &'static str,
-    function: &'static str,
-    arity: u32,
-    native_impl: &'static str,
-    origin: &'static str,
-    authoring_surface: &'static str,
-    declared_cost_kind: &'static str,
-    declared_cost: Option<&'static str>,
-    evaluated_shape: &'static str,
-    evaluated_constant: Option<u32>,
-    cost_origin: &'static str,
-    schedule: &'static str,
-    charge_owner: &'static str,
-    capability: Option<&'static str>,
-    disposition: &'static str,
-    disposition_reason: &'static str,
-}
-
-impl NativeCostEntry {
-    fn canonical_semantics(&self) -> Result<serde_json::Value, String> {
-        let mut value = serde_json::to_value(self)
-            .map_err(|error| format!("cannot serialize native-cost entry: {error}"))?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| "native-cost entry did not serialize as an object".to_owned())?;
-        object.remove("fingerprint_basis");
-        object.remove("fingerprint_sha256");
-        Ok(value)
-    }
-}
-
-pub(crate) fn write_native_costs_report(json: bool) -> Result<(), String> {
-    let executable = executable_subject()?;
-    let entries = collect_native_cost_entries()?;
-    let semantics: Vec<_> = entries
-        .iter()
-        .map(NativeCostEntry::canonical_semantics)
-        .collect::<Result<_, _>>()?;
-    let semantic_inventory_sha256 = sha256_json(&semantics)?;
-    let report = NativeCostsReport {
-        schema_version: SCHEMA_VERSION,
-        executable,
-        build: dreamvm_resources::build_info().map(|info| NativeCostsBuildProvenance {
-            runtime_profile: info.runtime_profile.clone(),
-            otp_archive_sha256: info.otp_archive_sha256.clone(),
-            elixir_archive_sha256: info.elixir_archive_sha256.clone(),
-            rust_target: info.rust_target.clone(),
-            manifest_sha256: info.manifest_sha256.clone(),
-            lockfile_sha256: info.lockfile_sha256.clone(),
-            application_bundle_sha256: info.application_bundle_sha256.clone(),
-            applications: info
-                .applications
-                .iter()
-                .map(|app| ApplicationProvenance {
-                    name: app.name.clone(),
-                    version: app.version.clone(),
-                    sha256: app.sha256.clone(),
-                })
-                .collect(),
-            natives: info
-                .natives
-                .iter()
-                .map(|native| NativeProvenance {
-                    name: native.name.clone(),
-                    source: native.source.clone(),
-                    rustler_shim: native.rustler_shim,
-                })
-                .collect(),
-        }),
-        semantic_hash_basis: SEMANTIC_HASH_BASIS,
-        semantic_inventory_sha256,
-        entries,
-        coverage_gaps: vec![
-            NativeCostCoverageGap {
-                kind: "runtime-intercept-report-only",
-                component: "ordered interpreter runtime-intercept chain",
-                reason: "actual context-owning handlers and their live charges are outside the static BIF inventory; any shadow or fallback registration is declaration evidence only",
-            },
-            NativeCostCoverageGap {
-                kind: "opcode-owned-native-report-only",
-                component: "interpreter-owned opcode implementations",
-                reason: "bytecode instructions and non-registration helpers have no standalone linked native declaration and are intentionally excluded from descriptor advice",
-            },
-        ],
-    };
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("cannot serialize native-cost report: {error}"))?
-        );
-    } else {
-        println!("Native cost census (advisory only)");
-        println!("Executable: {}", report.executable.path);
-        println!("Executable SHA-256: {}", report.executable.sha256);
-        println!(
-            "Semantic inventory SHA-256: {}",
-            report.semantic_inventory_sha256
-        );
-        println!("Entries: {}", report.entries.len());
-        for item in &report.entries {
-            let declared = item.declared_cost.unwrap_or("<default/incomplete>");
-            println!(
-                "{}:{}/{} [{}] {} cost={} evaluated={} disposition={}",
-                item.module,
-                item.function,
-                item.arity,
-                item.pole,
-                item.native_impl,
-                declared,
-                item.evaluated_constant
-                    .map_or_else(|| "dynamic".into(), |value| value.to_string()),
-                item.disposition,
-            );
-        }
-        println!("Coverage gaps: {}", report.coverage_gaps.len());
-    }
-    Ok(())
-}
-
 pub(crate) fn executable_subject() -> Result<ExecutableSubject, String> {
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
@@ -221,7 +49,7 @@ pub(crate) fn executable_subject() -> Result<ExecutableSubject, String> {
     })
 }
 
-fn collect_native_cost_entries() -> Result<Vec<NativeCostEntry>, String> {
+fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
     dreamvm::retain_core_bif_registrations();
     let rustler_modules: BTreeSet<(&'static str, &'static str)> =
         inventory::iter::<dreamvm_core_code::nif_interception::ModuleNifInterception>
@@ -263,7 +91,7 @@ fn collect_native_cost_entries() -> Result<Vec<NativeCostEntry>, String> {
     });
 
     let mut seen_mfas = BTreeSet::new();
-    let mut entries = Vec::with_capacity(raw.len());
+    let mut entries = Vec::new();
     for reg in raw {
         let pole = if reg.wants_process {
             "process"
@@ -273,7 +101,9 @@ fn collect_native_cost_entries() -> Result<Vec<NativeCostEntry>, String> {
         if !seen_mfas.insert((pole, reg.module, reg.function, reg.arity)) {
             continue;
         }
-        let is_rustler = rustler_modules.contains(&(reg.native_impl, reg.module));
+        if !rustler_modules.contains(&(reg.native_impl, reg.module)) {
+            continue;
+        }
         let identity = serde_json::to_string(&(
             pole,
             reg.module,
@@ -282,105 +112,31 @@ fn collect_native_cost_entries() -> Result<Vec<NativeCostEntry>, String> {
             reg.native_impl,
             reg.origin,
         ))
-        .expect("native-cost identity serialization is infallible");
-        let (
-            authoring_surface,
-            declared_cost_kind,
-            declared_cost,
-            cost_origin,
-            disposition,
-            disposition_reason,
-        ) = if is_rustler {
-            (
-                "rustler",
-                "literal",
-                Some("1"),
-                "explicit",
-                "rustler-report-only",
-                "the compatibility baseline is not author cost evidence",
-            )
-        } else if reg.base_cost == 1 {
-            (
-                "dream-bif",
-                "default",
-                None,
-                "default",
-                "eligible-default-advisory",
-                "the macro supplied the advisory baseline",
-            )
-        } else {
-            (
-                "dream-bif",
-                "literal",
-                None,
-                "explicit",
-                "source-explicit-authoritative",
-                "the source declaration pins this cost",
-            )
-        };
-        let mut item = NativeCostEntry {
+        .expect("rustler compatibility identity serialization is infallible");
+        entries.push(RustlerCostEntry {
             identity,
-            fingerprint_basis: SEMANTIC_HASH_BASIS,
-            fingerprint_sha256: String::new(),
             pole,
             module: reg.module,
             function: reg.function,
             arity: reg.arity,
             native_impl: reg.native_impl,
             origin: reg.origin,
-            authoring_surface,
-            declared_cost_kind,
-            declared_cost,
+            declared_cost_kind: "literal",
+            declared_cost: Some("1"),
             evaluated_shape: "constant",
-            evaluated_constant: Some(if is_rustler { 1 } else { reg.base_cost }),
-            cost_origin,
+            evaluated_constant: Some(1),
+            cost_origin: "explicit",
             schedule: "normal",
             charge_owner: "descriptor",
-            capability: reg.capability,
-            disposition,
-            disposition_reason,
-        };
-        item.fingerprint_sha256 = sha256_json(&item.canonical_semantics()?)?;
-        entries.push(item);
+            disposition: "rustler-report-only",
+            disposition_reason: "the compatibility baseline is not author cost evidence",
+        });
     }
     Ok(entries)
 }
 
-fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
-    collect_native_cost_entries().map(|entries| {
-        entries
-            .into_iter()
-            .filter(|item| item.authoring_surface == "rustler")
-            .map(|report| RustlerCostEntry {
-                identity: report.identity,
-                pole: report.pole,
-                module: report.module,
-                function: report.function,
-                arity: report.arity,
-                native_impl: report.native_impl,
-                origin: report.origin,
-                declared_cost_kind: report.declared_cost_kind,
-                declared_cost: report.declared_cost,
-                evaluated_shape: report.evaluated_shape,
-                evaluated_constant: report.evaluated_constant,
-                cost_origin: report.cost_origin,
-                schedule: report.schedule,
-                charge_owner: report.charge_owner,
-                disposition: report.disposition,
-                disposition_reason: report.disposition_reason,
-            })
-            .collect()
-    })
-}
-
 fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-fn sha256_json<T: Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_vec(value)
-        .map(|bytes| sha256_bytes(&bytes))
-        .map_err(|error| format!("cannot serialize semantic native-cost inventory: {error}"))
 }
 
 #[derive(Debug, Serialize)]

@@ -410,7 +410,7 @@ mod tests {
 
 /// Arguments for the `link` subcommand.
 #[derive(Args, Debug)]
-pub(crate) struct LinkArgs {
+pub struct LinkArgs {
     /// Directory in which to create the command entries.
     ///
     /// Defaults to the directory of the running executable

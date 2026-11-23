@@ -31,7 +31,9 @@ pub(crate) struct BreakVm {
     pub(crate) dir: Arc<PidSlotDirectory>,
     pub(crate) atoms: Arc<AtomTable>,
     pub(crate) code: dreamvm_core_exec::CodeServerView,
+    #[cfg(feature = "ets")]
     pub(crate) ets: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    #[cfg(feature = "ports")]
     pub(crate) ports: Arc<dreamvm_port::core_port_host::CorePortHost>,
 }
 
@@ -395,6 +397,7 @@ fn distribution_info(vm: &BreakVm) -> String {
 }
 
 /// `erl_db.c::db_info` with every table shown.
+#[cfg(feature = "ets")]
 fn db_info(vm: &BreakVm) -> String {
     use dreamvm_ets::{AccessMode, TableType, WriteConcurrency};
 
@@ -439,7 +442,13 @@ fn db_info(vm: &BreakVm) -> String {
     out
 }
 
+#[cfg(not(feature = "ets"))]
+fn db_info(_vm: &BreakVm) -> String {
+    String::new()
+}
+
 /// `io.c::print_port_info` for the ports DREAM records.
+#[cfg(feature = "ports")]
 fn port_info(vm: &BreakVm) -> String {
     let mut out = String::new();
     for port in vm.ports.live_ports() {
@@ -457,6 +466,11 @@ fn port_info(vm: &BreakVm) -> String {
         }
     }
     out
+}
+
+#[cfg(not(feature = "ports"))]
+fn port_info(_vm: &BreakVm) -> String {
+    String::new()
 }
 
 /// `break.c::info`, from the counters DREAM keeps: `erts_memory`'s items as

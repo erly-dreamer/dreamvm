@@ -1,0 +1,180 @@
+[package]
+name = "dreamvm-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Lean deployed runtime entrypoint, OTP/Elixir launcher, config resolver, and daemon runner for assembled DREAM executables"
+
+[lib]
+name = "dreamvm_runner"
+path = "src/lib.rs"
+
+[features]
+default = ["server", "alloc-jemalloc"]
+native-processes = [
+    "dreamvm-core-actor/native-processes",
+    "dreamvm-host-runtime/native-processes",
+]
+beam-core = [
+    "native-processes",
+    "dep:dreamvm",
+    "dreamvm/beam-core",
+    "dreamvm-core-actor/beam",
+    "dep:dreamvm-bif-erlang",
+    "dep:dreamvm-core-bif",
+    "dep:dreamvm-core-code",
+    "dep:dreamvm-core-exec",
+    "dep:dreamvm-embedded-bundles",
+    "dep:erly-beam-format",
+    "dep:erly-config",
+    "dep:erly-app-resource",
+    "dep:erly-erl-term",
+    "dep:erly-crashdump",
+    "dep:erly-release",
+    "dep:erly-cookie",
+    "dep:erly-etf",
+    "dep:erly-dialect",
+    "dep:flate2",
+    "dep:sha2",
+]
+aot = [
+    "beam-core",
+    "dreamvm/aot",
+    "dep:dreamvm-core-jit",
+    "dreamvm-core-jit/aot-runtime",
+]
+jit = ["aot", "dreamvm/jit", "dreamvm-core-jit/jit"]
+fiber = ["dreamvm?/fiber"]
+ets = ["beam-core", "dreamvm/ets", "dep:dreamvm-ets"]
+fs = ["beam-core", "dreamvm/fs"]
+net = ["beam-core", "dreamvm/net", "dep:dreamvm-bif-inet"]
+ports = ["beam-core", "dreamvm/ports", "dep:dreamvm-port"]
+crypto = ["beam-core", "dreamvm/crypto"]
+asn1 = ["beam-core", "dreamvm/asn1"]
+tls = ["asn1", "dreamvm/tls"]
+password = ["beam-core", "dreamvm/password"]
+json = ["beam-core", "dreamvm/json"]
+zstd = ["beam-core", "dreamvm/zstd"]
+os-mon = ["beam-core", "dreamvm/os-mon"]
+rustler-compat = [
+    "beam-core",
+    "dreamvm/rustler-compat",
+    "dep:dreamvm-rustler-shim",
+]
+logging = ["beam-core", "dreamvm/logging", "dep:dreamvm-logging"]
+distribution = [
+    "beam-core",
+    "dreamvm/distribution",
+    "dep:dreamvm-node",
+    "dep:erly-erldist-tokio",
+    "dep:erly-rpc-tokio",
+    "dep:erly-rpc",
+    "dep:erly-ei-term",
+    "dep:erly-ei-print",
+]
+dist-tls = ["distribution", "tls", "dreamvm/dist-tls"]
+dist-quic = ["distribution", "tls", "dreamvm/dist-quic"]
+beam-std = [
+    "beam-core",
+    "dreamvm/beam-std",
+    "dreamvm-host-runtime/beam",
+    "ets",
+    "fs",
+    "net",
+    "crypto",
+    "asn1",
+    "json",
+    "logging",
+]
+mobile-aot = ["beam-std", "aot", "tls"]
+server = [
+    "beam-std",
+    "dreamvm/server",
+    "jit",
+    "aot",
+    "fiber",
+    "ports",
+    "tls",
+    "password",
+    "zstd",
+    "os-mon",
+    "rustler-compat",
+    "distribution",
+    "dist-tls",
+]
+embedded-otp = [
+    "beam-core",
+    "dep:dreamvm-embedded-bundles",
+    "dreamvm-embedded-bundles/embedded-otp",
+]
+embedded-elixir = ["embedded-otp", "dreamvm-embedded-bundles/embedded-elixir"]
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-jemalloc = ["dep:tikv-jemallocator", "dreamvm-alloc/jemalloc"]
+c-openssl = ["crypto", "dreamvm/c-openssl"]
+c-pcre2 = ["beam-core", "dreamvm/c-pcre2"]
+c-backends = ["c-openssl", "c-pcre2"]
+test-observability = ["dreamvm?/test-observability"]
+
+[dependencies]
+clap = { workspace = true }
+dreamvm = { path = "../dreamvm", default-features = false, optional = true }
+dreamvm-alloc = { path = "../dreamvm-alloc" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
+dreamvm-config = { path = "../dreamvm-config" }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
+dreamvm-core-bif = { path = "../dreamvm-core-bif", optional = true }
+dreamvm-core-code = { path = "../dreamvm-core-code", optional = true }
+dreamvm-core-exec = { path = "../dreamvm-core-exec", optional = true }
+dreamvm-core-heap = { path = "../dreamvm-core-heap" }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, optional = true }
+dreamvm-core-word = { path = "../dreamvm-core-word" }
+dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
+dreamvm-ets = { path = "../dreamvm-ets", optional = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["native-processes"] }
+dreamvm-logging = { path = "../dreamvm-logging", optional = true }
+dreamvm-node = { path = "../dreamvm-node", optional = true }
+dreamvm-port = { path = "../dreamvm-port", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
+erly-app-resource = { workspace = true, optional = true }
+erly-beam-format = { workspace = true, optional = true }
+erly-config = { workspace = true, optional = true }
+erly-cookie = { workspace = true, optional = true }
+erly-crashdump = { workspace = true, features = ["serde"], optional = true }
+erly-dialect = { workspace = true, optional = true }
+erly-ei-print = { workspace = true, optional = true }
+erly-ei-term = { workspace = true, optional = true }
+erly-erl-term = { workspace = true, optional = true }
+erly-erldist-tokio = { workspace = true, optional = true }
+erly-etf = { workspace = true, optional = true }
+erly-release = { workspace = true, optional = true }
+erly-rpc = { workspace = true, optional = true }
+erly-rpc-tokio = { workspace = true, optional = true }
+erly-symbols = { workspace = true }
+flate2 = { workspace = true, optional = true }
+inventory = { workspace = true }
+mimalloc = { version = "0.1", optional = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tikv-jemallocator = { version = "0.6", optional = true }
+tokio = { workspace = true, features = ["signal"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+dreamvm-os-signal = { workspace = true }
+nix = { version = "0.31", default-features = false, features = ["hostname", "signal"] }
+signal-hook = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+
+[lints]
+workspace = true

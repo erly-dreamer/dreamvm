@@ -74,7 +74,6 @@ mod dream_hibernate_into_bif_diff;
 mod dream_identity_provenance_lifecycle_diff;
 mod dream_inbound_call_diff;
 mod dream_inline_copy_blowup_diff;
-mod dream_inspect_native_costs;
 mod dream_inspect_rustler_compatibility;
 mod dream_intercept_send_trace_diff;
 mod dream_large_heap_need_diff;

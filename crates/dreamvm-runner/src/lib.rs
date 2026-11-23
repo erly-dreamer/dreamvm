@@ -1,0 +1,3135 @@
+//! Deployed runtime entrypoint, OTP/Elixir compatibility launcher, config resolver,
+//! and daemon runner for assembled DREAM executables.
+//!
+//! Application binaries emitted by `dreamvm build` link `dreamvm-runner` rather than
+//! the developer workstation CLI (`dreamvm-cli`), keeping `syn`, `proc-macro2`,
+//! `ureq`, `tar`, `zip`, `dreamvm-build`, `dreamvm-dev-reload`, and embedded SDK
+//! source archives out of deployed executables.
+//!
+//! ```no_run
+//! let _ = dreamvm_runner::run_assembled;
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+#[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
+compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
+
+#[cfg(feature = "alloc-mimalloc")]
+#[global_allocator]
+static GLOBAL: dreamvm_alloc::Allocator<mimalloc::MiMalloc> =
+    dreamvm_alloc::Allocator::from_allocator(mimalloc::MiMalloc);
+
+#[cfg(feature = "alloc-jemalloc")]
+#[global_allocator]
+static GLOBAL: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
+    dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
+
+#[cfg(not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc")))]
+#[global_allocator]
+static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
+
+#[cfg(feature = "beam-std")]
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// `dreamvm config {check, effective}` validation and 8-rung provenance display.
+pub mod config_cmd;
+
+/// Exit 0: success; result printed.
+pub const EXIT_SUCCESS: u8 = 0;
+/// Exit 1: runtime exception in the called function.
+pub const EXIT_EXCEPTION: u8 = 1;
+/// Exit 2: usage error (bad args, bad MFA syntax, missing file).
+pub const EXIT_USAGE: u8 = 2;
+/// Exit 3: load error (malformed .beam, missing module or export).
+pub const EXIT_LOAD_ERROR: u8 = 3;
+/// Exit 4: internal DREAM bug; structured diagnostic on stderr.
+pub const EXIT_INTERNAL: u8 = 4;
+
+pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
+
+/// Verifies that the installed `#[global_allocator]` provider can be observed.
+///
+/// # Errors
+///
+/// Returns an error string if the process-global allocator cannot be observed.
+pub fn observe_global_allocator() -> Result<(), String> {
+    GLOBAL
+        .observe_global()
+        .map(|_| ())
+        .map_err(|_| "cannot observe the installed allocation provider".to_owned())
+}
+
+/// Stamp the build provenance for `dreamvm:build_info/0`.
+pub fn register_build_info(info: BuildInfo) {
+    dreamvm_resources::set_build_info(info);
+}
+
+#[cfg(feature = "beam-core")]
+pub use dreamvm::PrevalidatedBootImage;
+#[cfg(feature = "beam-core")]
+pub use dreamvm_core_code::{
+    ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+};
+
+/// Internal runtime re-exports referenced by `dreamvm build --snapshot`-generated `boot_snapshot.rs`.
+#[cfg(feature = "beam-core")]
+#[doc(hidden)]
+pub mod __snapshot_rt {
+    pub use dreamvm::{
+        AlignedBytes, AlignedInsns, AlignedWords, PrevalidatedBootImage, StaticActorOldSpec,
+        StaticBootImageSpec, StaticModuleSpec,
+    };
+    pub use dreamvm_core_code::Insn;
+    pub use dreamvm_core_word::RawWord;
+}
+
+/// Internal runtime re-exports referenced by `dreamvm build --codegen aot*`-generated `aot_modules.rs`.
+#[cfg(feature = "aot")]
+#[doc(hidden)]
+pub mod __aot_rt {
+    pub use dreamvm_core_jit::{JitModuleEntryFn, StaticNativeArtifact};
+}
+
+#[cfg(not(feature = "beam-std"))]
+mod minimal_runner {
+    use clap::{Parser, Subcommand};
+    use std::process::ExitCode;
+
+    use crate::config_cmd;
+
+    #[derive(Parser)]
+    #[command(name = "dreamvm", version, about = "DREAM native process runtime")]
+    struct MinimalCli {
+        #[command(subcommand)]
+        command: MinimalCommand,
+    }
+
+    #[derive(Subcommand)]
+    enum MinimalCommand {
+        /// Validate `dream.toml` or inspect effective 8-rung provenance.
+        Config(config_cmd::ConfigArgs),
+    }
+
+    pub(super) fn run_minimal() -> ExitCode {
+        if let Err(msg) = crate::observe_global_allocator() {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        let cli = MinimalCli::parse();
+        match cli.command {
+            MinimalCommand::Config(args) => config_cmd::run(args),
+        }
+    }
+}
+
+/// Run an assembled executable using its compiled runtime configuration.
+#[cfg(not(feature = "beam-std"))]
+pub fn run_assembled() -> ExitCode {
+    minimal_runner::run_minimal()
+}
+
+// ===========================================================================
+// Full BEAM Runtime Runner (`feature = "beam-std"`, including `mobile-aot` & `server`)
+// ===========================================================================
+
+#[cfg(feature = "beam-std")]
+mod accounted_future;
+#[cfg(all(feature = "beam-std", feature = "distribution"))]
+/// Operator cluster probes (`ping`, `nodes`, `status`, `app-status`, `global-converge`, `rpc`).
+pub mod cluster_cmd;
+#[cfg(feature = "beam-std")]
+mod compat_help;
+#[cfg(feature = "beam-std")]
+pub(crate) mod core_engine;
+#[cfg(feature = "beam-std")]
+/// Crashdump inspection (`dreamvm crashdump`).
+pub mod crashdump_cmd;
+#[cfg(feature = "beam-std")]
+/// Long-lived node daemon and `erl`-family launcher (`dreamvm daemon` / `erl`).
+pub mod daemon_cmd;
+#[cfg(feature = "beam-std")]
+/// Runtime health and compatibility report (`dreamvm doctor`).
+pub mod doctor_cmd;
+#[cfg(feature = "beam-std")]
+pub(crate) mod embedded_elixir;
+#[cfg(feature = "beam-std")]
+pub(crate) mod embedded_otp;
+#[cfg(all(feature = "beam-std", feature = "distribution"))]
+mod erl_call_cmd;
+#[cfg(feature = "beam-std")]
+pub(crate) mod health_probe;
+#[cfg(feature = "beam-std")]
+mod heart_cmd;
+#[cfg(feature = "beam-std")]
+/// Compatibility command link installer (`dreamvm link`).
+pub mod link_cmd;
+#[cfg(all(feature = "beam-std", unix))]
+mod pipe_to;
+#[cfg(feature = "beam-std")]
+pub(crate) mod release_layout;
+#[cfg(feature = "beam-std")]
+mod result_format;
+#[cfg(feature = "beam-std")]
+mod rustler_compatibility;
+
+#[cfg(feature = "beam-std")]
+pub use core_engine::DevModeHooks;
+#[cfg(all(feature = "beam-std", feature = "aot"))]
+pub use core_engine::StaticAotModuleSpec;
+
+/// Registers workstation `dreamvm dev` callbacks from `dreamvm-cli`.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+pub fn register_dev_mode_hooks(hooks: DevModeHooks) {
+    core_engine::set_dev_mode_hooks(hooks);
+}
+
+/// Registers linked `.text` AOT module descriptors emitted by `dreamvm build`.
+#[cfg(all(feature = "beam-std", feature = "aot"))]
+pub fn register_static_aot_modules(specs: &'static [StaticAotModuleSpec]) {
+    core_engine::set_static_aot_modules(specs);
+}
+
+/// Returns the embedded OTP archive bytes when `embedded-otp` is enabled.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+#[must_use]
+pub fn embedded_otp_zip() -> Option<&'static [u8]> {
+    embedded_otp::embedded_otp_zip()
+}
+
+/// Returns the embedded Elixir archive bytes when `embedded-elixir` is enabled.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+#[must_use]
+pub fn embedded_elixir_zip() -> Option<&'static [u8]> {
+    embedded_elixir::embedded_elixir_zip()
+}
+
+/// Runs an OTP/Elixir tool entrypoint (`erl`, `iex`, `mix`, etc.) with `bundle`.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+pub fn run_as_erl_tool_with_bundle(
+    tool: &'static str,
+    erl_flags: Vec<String>,
+    bundle: RuntimeBundle,
+    elixir_cli_startup: bool,
+) -> ExitCode {
+    daemon_cmd::run_as_erl_tool_with_bundle(tool, erl_flags, bundle, elixir_cli_startup)
+}
+
+/// Suppresses daemon banner notes on stdout during interactive tool launches.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+pub fn mark_quiet_launcher() {
+    daemon_cmd::mark_quiet_launcher();
+}
+
+#[cfg(feature = "beam-std")]
+const OTP_SHIM_NAMES: &[&str] = &["erl"];
+
+#[cfg(feature = "beam-std")]
+fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut flags = vec![
+        "-noinput".to_string(),
+        "-mode".to_string(),
+        "minimal".to_string(),
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+        "-s".to_string(),
+        "erl_compile".to_string(),
+        "compile_cmdline".to_string(),
+        "-extra".to_string(),
+    ];
+    flags.extend(user_args);
+    flags
+}
+
+#[cfg(feature = "beam-std")]
+fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let split = split_escript_args(&user_args);
+    let mut flags = vec![
+        "-noshell".to_string(),
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+    ];
+    if let Some((_, script_path, _)) = split.as_ref() {
+        flags.extend(parse_shebang_args(std::path::Path::new(script_path)));
+    }
+    flags.extend([
+        "-run".to_string(),
+        "escript".to_string(),
+        "start".to_string(),
+    ]);
+    if let Some((options, script_path, script_args)) = split {
+        flags.extend(options);
+        flags.push("-extra".to_string());
+        flags.push(script_path);
+        flags.extend(script_args);
+    } else {
+        flags.push("-extra".to_string());
+    }
+    flags
+}
+
+#[cfg(feature = "beam-std")]
+fn run_as_escript(user_args: Vec<String>, bundle: RuntimeBundle) -> ExitCode {
+    if split_escript_args(&user_args).is_none() {
+        eprintln!("escript: Missing filename\n");
+        return ExitCode::FAILURE;
+    }
+    daemon_cmd::run_as_erl_tool_with_bundle("escript", escript_erl_flags(user_args), bundle, false)
+}
+
+#[cfg(feature = "beam-std")]
+fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<String>)> {
+    let mut options = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = user_args.get(i)
+        && arg.starts_with('-')
+    {
+        options.push(arg.strip_prefix('-').unwrap_or(arg).to_string());
+        i += 1;
+    }
+    let script_path = user_args.get(i)?.clone();
+    let script_args = user_args[i + 1..].to_vec();
+    Some((options, script_path, script_args))
+}
+
+#[cfg(feature = "beam-std")]
+fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(script_path) else {
+        return Vec::new();
+    };
+    let mut reader = std::io::BufReader::new(file);
+    for line_no in 0..3 {
+        let mut buf = Vec::new();
+        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+            break;
+        }
+        if line_no == 0 {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            break;
+        };
+        if let Some(args) = line.trim_end().strip_prefix("%%!") {
+            return args.split_whitespace().map(String::from).collect();
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(all(test, feature = "beam-std"))]
+fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    assemble_elixir_launcher(user_args, true)
+}
+
+#[cfg(feature = "beam-std")]
+fn elixir_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    assemble_elixir_launcher(user_args, bundle.has_elixir())
+}
+
+#[cfg(all(test, feature = "beam-std"))]
+fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut args = vec!["+elixirc".to_string()];
+    args.extend(user_args);
+    assemble_elixir_launcher(args, true)
+}
+
+#[cfg(feature = "beam-std")]
+fn elixirc_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    let mut args = vec!["+elixirc".to_string()];
+    args.extend(user_args);
+    assemble_elixir_launcher(args, bundle.has_elixir())
+}
+
+#[cfg(all(test, feature = "beam-std"))]
+fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut args = vec![
+        "--no-halt".to_string(),
+        "--erl".to_string(),
+        "-user elixir".to_string(),
+        "+iex".to_string(),
+    ];
+    args.extend(user_args);
+    assemble_elixir_launcher(args, true)
+}
+
+/// Assembles `erl` flags for `iex` against `bundle`.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+#[must_use]
+pub fn iex_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    let mut args = vec![
+        "--no-halt".to_string(),
+        "--erl".to_string(),
+        "-user elixir".to_string(),
+        "+iex".to_string(),
+    ];
+    args.extend(user_args);
+    assemble_elixir_launcher(args, bundle.has_elixir())
+}
+
+#[cfg(all(test, feature = "beam-std"))]
+fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    assemble_elixir_launcher(direct_mix_cli_args(user_args), true)
+}
+
+#[cfg(feature = "beam-std")]
+fn mix_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    assemble_elixir_launcher(direct_mix_cli_args(user_args), bundle.has_elixir())
+}
+
+#[cfg(feature = "beam-std")]
+fn direct_mix_cli_args(user_args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut args = vec![
+        "-e".to_string(),
+        "Mix.CLI.main()".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(user_args);
+    args
+}
+
+#[cfg(feature = "beam-std")]
+struct ElixirLauncherArgs {
+    erl_pre: Vec<String>,
+    elixir_post: Vec<String>,
+    iex_mode: bool,
+}
+
+#[cfg(feature = "beam-std")]
+fn parse_elixir_launcher_args(user_args: Vec<String>) -> ElixirLauncherArgs {
+    let mut erl_passthrough: Vec<String> = Vec::new();
+    let mut erl_set: Vec<String> = Vec::new();
+    let mut elixir_post: Vec<String> = Vec::new();
+    let mut iex_mode = false;
+
+    let mut i = 0;
+    while i < user_args.len() {
+        let arg = user_args[i].as_str();
+        match arg {
+            "+elixirc" | "-v" | "--no-halt" | "--color" | "--no-color" => {
+                elixir_post.push(user_args[i].clone());
+                i += 1;
+            }
+            "+iex" => {
+                iex_mode = true;
+                elixir_post.push(user_args[i].clone());
+                i += 1;
+            }
+            "-e" | "-r" | "-pr" | "-pa" | "-pz" | "--eval" | "--remsh" | "--dot-iex" | "--dbg" => {
+                push_copy(&user_args, &mut i, &mut elixir_post, 2);
+            }
+            "--rpc-eval" => {
+                push_copy(&user_args, &mut i, &mut elixir_post, 3);
+            }
+            "--hidden" => {
+                erl_passthrough.push("-hidden".to_string());
+                i += 1;
+            }
+            "--logger-otp-reports" | "--logger-sasl-reports" => {
+                let handler = if arg == "--logger-otp-reports" {
+                    "handle_otp_reports"
+                } else {
+                    "handle_sasl_reports"
+                };
+                if let Some(val) = user_args.get(i + 1)
+                    && (val == "true" || val == "false")
+                {
+                    erl_passthrough.push("-logger".to_string());
+                    erl_passthrough.push(handler.to_string());
+                    erl_passthrough.push(val.clone());
+                }
+                i += 2;
+            }
+            "--erl" => {
+                if let Some(switches) = user_args.get(i + 1) {
+                    erl_passthrough.extend(switches.split_whitespace().map(str::to_string));
+                }
+                i += 2;
+            }
+            "--cookie" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-setcookie", 1);
+            }
+            "--name" | "--sname" => {
+                let flag = arg[1..].to_string();
+                push_erl_set(&user_args, &mut i, &mut erl_set, &flag, 1);
+            }
+            "--erl-config" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-config", 1);
+            }
+            "--vm-args" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-args_file", 1);
+            }
+            "--boot" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-boot", 1);
+            }
+            "--boot-var" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-boot_var", 2);
+            }
+            _ => {
+                if arg == "-S" && user_args.get(i + 1).is_some_and(|script| script == "mix") {
+                    elixir_post.extend(direct_mix_cli_args(user_args[i + 2..].iter().cloned()));
+                } else {
+                    elixir_post.extend(user_args[i..].iter().cloned());
+                }
+                break;
+            }
+        }
+    }
+
+    let mut erl_pre = erl_passthrough;
+    erl_pre.extend(erl_set);
+
+    ElixirLauncherArgs {
+        erl_pre,
+        elixir_post,
+        iex_mode,
+    }
+}
+
+#[cfg(feature = "beam-std")]
+fn push_copy(args: &[String], i: &mut usize, dst: &mut Vec<String>, count: usize) {
+    let end = (*i + count).min(args.len());
+    dst.extend(args[*i..end].iter().cloned());
+    *i = end;
+}
+
+#[cfg(feature = "beam-std")]
+fn push_erl_set(
+    args: &[String],
+    i: &mut usize,
+    dst: &mut Vec<String>,
+    flag: &str,
+    operands: usize,
+) {
+    dst.push(flag.to_string());
+    let start = *i + 1;
+    let end = (start + operands).min(args.len());
+    dst.extend(args[start..end].iter().cloned());
+    *i = start + operands;
+}
+
+#[cfg(feature = "beam-std")]
+fn assemble_elixir_launcher(user_args: Vec<String>, has_embedded_elixir: bool) -> Vec<String> {
+    let parsed = parse_elixir_launcher_args(user_args);
+    let user_supplied_boot = parsed.erl_pre.iter().any(|f| f == "-boot");
+
+    let mut flags = vec!["-noshell".to_string()];
+    if !user_supplied_boot {
+        flags.push("-boot".to_string());
+        flags.push("no_dot_erlang".to_string());
+    }
+    flags.extend(elixir_root_flags(has_embedded_elixir));
+    flags.extend(elixir_erl_options_env());
+    if !parsed.iex_mode {
+        flags.push("-s".to_string());
+        flags.push("elixir".to_string());
+        flags.push("start_cli".to_string());
+    }
+    flags.extend(parsed.erl_pre);
+    flags.push("-extra".to_string());
+    flags.extend(parsed.elixir_post);
+    flags
+}
+
+#[cfg(feature = "beam-std")]
+fn maybe_launch_pipe_to(tool: &str, user_args: &[String]) -> Option<ExitCode> {
+    let request = match extract_pipe_to(user_args) {
+        Ok(request) => request?,
+        Err(message) => {
+            eprintln!("dream: {tool}: {message}");
+            return Some(ExitCode::from(EXIT_USAGE));
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        Some(pipe_to::launch(
+            tool,
+            request.pipe_dir,
+            request.log_dir,
+            request.child_args,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        eprintln!("dream: {tool}: --pipe-to is only supported on Unix");
+        Some(ExitCode::from(EXIT_USAGE))
+    }
+}
+
+#[cfg(feature = "beam-std")]
+#[derive(Debug, Eq, PartialEq)]
+struct PipeToRequest {
+    pipe_dir: PathBuf,
+    log_dir: PathBuf,
+    child_args: Vec<String>,
+}
+
+#[cfg(feature = "beam-std")]
+fn extract_pipe_to(user_args: &[String]) -> Result<Option<PipeToRequest>, &'static str> {
+    let mut child_args = Vec::with_capacity(user_args.len());
+    let mut pipe_dirs = None;
+    let mut i = 0;
+
+    while i < user_args.len() {
+        let arg = user_args[i].as_str();
+        let arity = match arg {
+            "+elixirc" | "+iex" | "-v" | "--no-halt" | "--color" | "--no-color" | "--hidden" => 1,
+            "-e"
+            | "-r"
+            | "-pr"
+            | "-pa"
+            | "-pz"
+            | "--eval"
+            | "--remsh"
+            | "--dot-iex"
+            | "--dbg"
+            | "--logger-otp-reports"
+            | "--logger-sasl-reports"
+            | "--erl"
+            | "--cookie"
+            | "--sname"
+            | "--name"
+            | "--erl-config"
+            | "--vm-args"
+            | "--boot" => 2,
+            "--rpc-eval" | "--boot-var" | "--pipe-to" => 3,
+            _ => {
+                child_args.extend_from_slice(&user_args[i..]);
+                break;
+            }
+        };
+
+        if arg == "--pipe-to" {
+            let Some(pipe_dir) = user_args.get(i + 1) else {
+                return Err("--pipe-to requires PIPEDIR and LOGDIR");
+            };
+            let Some(log_dir) = user_args.get(i + 2) else {
+                return Err("--pipe-to requires PIPEDIR and LOGDIR");
+            };
+            if pipe_dir.starts_with('-') {
+                return Err("--pipe-to PIPEDIR cannot be a switch");
+            }
+            if log_dir.starts_with('-') {
+                return Err("--pipe-to LOGDIR cannot be a switch");
+            }
+            pipe_dirs = Some((PathBuf::from(pipe_dir), PathBuf::from(log_dir)));
+        } else {
+            let end = (i + arity).min(user_args.len());
+            child_args.extend_from_slice(&user_args[i..end]);
+        }
+        i = (i + arity).min(user_args.len());
+    }
+
+    Ok(pipe_dirs.map(|(pipe_dir, log_dir)| PipeToRequest {
+        pipe_dir,
+        log_dir,
+        child_args,
+    }))
+}
+
+#[cfg(feature = "beam-std")]
+fn elixir_erl_options_env() -> Vec<String> {
+    std::env::var("ELIXIR_ERL_OPTIONS")
+        .ok()
+        .into_iter()
+        .flat_map(|v| v.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .collect()
+}
+
+#[cfg(feature = "beam-std")]
+fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
+    if let Some(root) = discover_elixir_root() {
+        let lib = elixir_root_lib(&root);
+        return elixir_root_flag_pair(&lib);
+    }
+
+    if has_embedded_elixir {
+        let lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT).join("lib");
+        return elixir_root_flag_pair(&lib);
+    }
+
+    eprintln!(
+        "dreamvm: no Elixir installation found (DREAM_ELIXIR_ROOT is unset, no \
+         `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH, and this build \
+         carries no embedded Elixir). Set DREAM_ELIXIR_ROOT to an Elixir install \
+         root."
+    );
+    Vec::new()
+}
+
+#[cfg(feature = "beam-std")]
+fn elixir_root_flag_pair(lib: &Path) -> Vec<String> {
+    let elixir_ebin = lib.join("elixir").join("ebin");
+    vec![
+        "-elixir_root".to_string(),
+        lib.to_string_lossy().into_owned(),
+        "-pa".to_string(),
+        elixir_ebin.to_string_lossy().into_owned(),
+    ]
+}
+
+#[cfg(feature = "beam-std")]
+fn elixir_root_lib(root: &Path) -> PathBuf {
+    root.join("bin").join("..").join("lib")
+}
+
+#[cfg(feature = "beam-std")]
+fn discover_elixir_root() -> Option<PathBuf> {
+    if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
+        let p = PathBuf::from(root);
+        if p.join("lib").join("elixir").join("ebin").is_dir() {
+            return Some(p);
+        }
+        eprintln!(
+            "dreamvm: DREAM_ELIXIR_ROOT is set but {}/lib/elixir/ebin is not a directory",
+            p.display()
+        );
+        return None;
+    }
+
+    for name in ["elixir", "iex", "mix"] {
+        for bin in daemon_cmd::path_candidates(name) {
+            let Ok(real) = bin.canonicalize() else {
+                continue;
+            };
+            if let Some(root) = real.parent().and_then(Path::parent)
+                && root.join("lib").join("elixir").join("ebin").is_dir()
+            {
+                return Some(root.to_path_buf());
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(feature = "beam-std")]
+fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut node_flag: Vec<String> = vec!["-sname".to_string(), "ct".to_string()];
+    let mut rest: Vec<String> = Vec::new();
+    let mut iter = user_args.into_iter();
+    #[allow(clippy::while_let_on_iterator)]
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-name" | "-sname" => {
+                if let Some(value) = iter.next() {
+                    node_flag = vec![arg, value];
+                } else {
+                    rest.push(arg);
+                }
+            }
+            _ => rest.push(arg),
+        }
+    }
+
+    let mut translated: Vec<String> = Vec::new();
+    let mut after_erl_args = false;
+    for arg in rest {
+        if after_erl_args {
+            translated.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "-erl_args" => {
+                translated.push("-ct_erl_args".to_string());
+                after_erl_args = true;
+            }
+            "-config" => translated.push("-ct_config".to_string()),
+            "-decrypt_key" => translated.push("-ct_decrypt_key".to_string()),
+            "-decrypt_file" => translated.push("-ct_decrypt_file".to_string()),
+            _ => translated.push(arg),
+        }
+    }
+
+    let mut flags = node_flag;
+    flags.extend([
+        "-s".to_string(),
+        "ct_run".to_string(),
+        "script_start".to_string(),
+        "-s".to_string(),
+        "erlang".to_string(),
+        "halt".to_string(),
+    ]);
+    flags.extend(translated);
+    flags
+}
+
+#[cfg(feature = "beam-std")]
+fn dialyzer_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    tool_run_erl_flags("dialyzer", "plain_cl", user_args)
+}
+
+#[cfg(feature = "beam-std")]
+fn typer_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    tool_run_erl_flags("typer", "start", user_args)
+}
+
+#[cfg(feature = "beam-std")]
+fn tool_run_erl_flags(module: &str, function: &str, user_args: Vec<String>) -> Vec<String> {
+    let want_shell = user_args.iter().any(|a| a == "--shell");
+    let forwarded: Vec<String> = user_args.into_iter().filter(|a| a != "--shell").collect();
+
+    let mut flags = Vec::new();
+    if !want_shell {
+        flags.push("-noinput".to_string());
+    }
+    flags.extend([
+        "-boot".to_string(),
+        "no_dot_erlang".to_string(),
+        "-run".to_string(),
+        module.to_string(),
+        function.to_string(),
+        "-extra".to_string(),
+    ]);
+    flags.extend(forwarded);
+    flags
+}
+
+#[cfg(feature = "beam-std")]
+fn argv0_basename(argv0: &str) -> &str {
+    let name = argv0
+        .rsplit_once(['/', '\\'])
+        .map(|(_, base)| base)
+        .unwrap_or(argv0);
+    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+}
+
+#[cfg(feature = "beam-std")]
+const LAUNCHER_OWN_OPTIONS: &[&str] = &["-h", "--help", "-V", "--version"];
+
+#[cfg(feature = "beam-std")]
+fn is_emulator_self_exec(args: &[String]) -> bool {
+    args.first().is_some_and(|first| {
+        first.starts_with(['-', '+']) && !LAUNCHER_OWN_OPTIONS.contains(&first.as_str())
+    })
+}
+
+/// Subcommands provided by `dreamvm-runner` (also flattened into `dreamvm-cli`).
+#[cfg(feature = "beam-std")]
+#[derive(clap::Subcommand)]
+pub enum RunnerCommand {
+    /// Load a .beam file (or resolve a module on the code path) and call an exported function.
+    Run {
+        /// A `.beam` file path, OR a bare module name to resolve on the code search path.
+        beam_file: PathBuf,
+        /// MFA in `module:function/arity` form (e.g. `factorial:fact/1`).
+        mfa: String,
+        /// Erlang terms to pass to the function.
+        #[arg(num_args = 0..)]
+        args: Vec<String>,
+        /// Prepend a directory to the code search path (highest precedence).
+        #[arg(long = "pa", value_name = "DIR")]
+        pa: Vec<PathBuf>,
+        /// Append a directory to the code search path (lowest precedence).
+        #[arg(long = "pz", value_name = "DIR")]
+        pz: Vec<PathBuf>,
+        /// Path to a `dream.toml` config file (overrides `DREAM_CONFIG`).
+        #[arg(long = "config", value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// Active profile in `dream.toml` (`[profiles.<NAME>]`; overrides `DREAM_PROFILE`).
+        #[arg(long = "profile", value_name = "NAME")]
+        profile: Option<String>,
+        /// Override the primary log level (`emergency`..`debug`, or `none`/`all`).
+        #[arg(long = "log-level", value_name = "LEVEL")]
+        log_level: Option<String>,
+    },
+    /// Validate `dream.toml` or inspect effective 8-rung configuration provenance.
+    Config(config_cmd::ConfigArgs),
+    /// Inspect BEAM structure or metadata linked into this executable.
+    Inspect {
+        /// Inspection target.
+        #[command(subcommand)]
+        what: InspectWhat,
+    },
+    /// Read a DREAM CBOR crashdump and print it as JSON.
+    Crashdump(crashdump_cmd::CrashdumpArgs),
+    /// Run DREAM as a long-lived node.
+    Daemon(daemon_cmd::DaemonArgs),
+    /// Inspect or probe a DREAM cluster.
+    #[cfg(feature = "distribution")]
+    Cluster(cluster_cmd::ClusterArgs),
+    /// Check the local configuration and runtime prerequisites.
+    Doctor(doctor_cmd::DoctorArgs),
+    /// Start DREAM with an interactive Erlang shell.
+    Erl(daemon_cmd::DaemonArgs),
+    /// Compile Erlang source files.
+    Erlc {
+        /// Erlang compiler options and source files.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Run an escript.
+    Escript {
+        /// The escript path followed by its arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Run Common Test suites.
+    #[command(name = "ct_run")]
+    CtRun {
+        /// Common Test options, suite paths, groups, and cases.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Find discrepancies in Erlang code with Dialyzer.
+    Dialyzer {
+        /// Dialyzer options, applications, source files, and BEAM files.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Show or write inferred type specifications with TypEr.
+    Typer {
+        /// TypEr options and Erlang source files.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Run Elixir code.
+    Elixir {
+        /// Elixir options, a script path, and script arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Compile Elixir source files.
+    Elixirc {
+        /// Elixir compiler options and source files.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Start the interactive Elixir shell.
+    Iex {
+        /// IEx and Elixir options, such as `-S mix` or `--remsh NAME`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Run a Mix task.
+    Mix {
+        /// A Mix task followed by its options and arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Create Erlang and Elixir command entries for this executable.
+    Link(link_cmd::LinkArgs),
+}
+
+/// Targets for `dreamvm inspect`.
+#[cfg(feature = "beam-std")]
+#[derive(clap::Subcommand)]
+pub enum InspectWhat {
+    /// Report the Rustler source-shim surface linked into this executable.
+    RustlerCompatibility {
+        /// Emit the versioned JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the IFF chunks in a .beam file.
+    Chunks {
+        /// Path to the .beam file.
+        beam_file: PathBuf,
+    },
+    /// Dump the atom table for a .beam file.
+    Atoms {
+        /// Path to the .beam file.
+        beam_file: PathBuf,
+    },
+    /// Dump the lowered DREAM IR for a function.
+    Ir {
+        /// Path to the .beam file.
+        beam_file: PathBuf,
+        /// MFA in `module:function/arity` form (e.g. `factorial:fact/1`).
+        mfa: String,
+    },
+}
+
+#[cfg(feature = "beam-std")]
+#[derive(clap::Parser)]
+#[command(
+    name = "dreamvm",
+    version,
+    about = "Run BEAM code and native Rust services with DREAM"
+)]
+struct RunnerCli {
+    #[command(subcommand)]
+    command: RunnerCommand,
+}
+
+/// Default runtime bundle constructed from compiled `embedded-otp` / `embedded-elixir` features.
+///
+/// # Panics
+///
+/// Panics if the compiled runtime archives fail validation against their matching profile.
+#[cfg(feature = "beam-std")]
+#[must_use]
+pub fn default_runtime_bundle() -> RuntimeBundle {
+    let profile = if cfg!(feature = "embedded-elixir") {
+        RuntimeProfile::Elixir
+    } else if cfg!(feature = "embedded-otp") {
+        RuntimeProfile::Otp
+    } else {
+        RuntimeProfile::Minimal
+    };
+    compiled_runtime_bundle(profile, ApplicationBundle::empty())
+        .expect("compiled runtime features must match their selected profile")
+}
+
+/// Run an assembled executable using the default runtime bundle.
+#[cfg(feature = "beam-std")]
+pub fn run_assembled() -> ExitCode {
+    run()
+}
+
+/// Run the command-line application using the default runtime bundle.
+#[cfg(feature = "beam-std")]
+pub fn run() -> ExitCode {
+    run_with_bundle_provider(RuntimeBundleProvider::LazyDefault(None))
+}
+
+/// Run an assembled executable with its explicit [`RuntimeBundle`].
+#[cfg(feature = "beam-std")]
+pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
+    run_with_bundle_provider(RuntimeBundleProvider::Supplied(bundle))
+}
+
+/// Run an assembled executable with its [`RuntimeBundle`] and `.rodata` [`PrevalidatedBootImage`].
+#[cfg(feature = "beam-std")]
+pub fn run_with_snapshot(
+    bundle: RuntimeBundle,
+    snapshot: &'static PrevalidatedBootImage,
+) -> ExitCode {
+    core_engine::register_static_boot_snapshot(snapshot);
+    run_with_bundle(bundle)
+}
+
+/// Bind a profile to the runtime archives compiled into this executable.
+///
+/// # Errors
+///
+/// Returns a [`RuntimeBundleError`] when the selected profile, archive layout,
+/// paths, or size bounds are rejected during bundle construction.
+#[cfg(feature = "beam-std")]
+pub fn compiled_runtime_bundle(
+    profile: RuntimeProfile,
+    applications: ApplicationBundle,
+) -> Result<RuntimeBundle, RuntimeBundleError> {
+    let otp = match profile {
+        RuntimeProfile::Minimal => None,
+        RuntimeProfile::Otp | RuntimeProfile::Elixir => crate::embedded_otp::embedded_otp(),
+    };
+    let elixir = (profile == RuntimeProfile::Elixir)
+        .then(crate::embedded_elixir::embedded_elixir)
+        .flatten();
+    RuntimeBundle::from_archives(profile, otp, elixir, applications)
+}
+
+/// Dispatch an Erlang or Elixir compatibility command selected by `argv[0]`.
+#[cfg(feature = "beam-std")]
+#[must_use]
+pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCode> {
+    #[cfg(unix)]
+    if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
+        return Some(exit);
+    }
+
+    let argv0 = std::env::args().next()?;
+    let tool = argv0_basename(&argv0);
+    if !link_cmd::COMPAT_BASENAMES.contains(&tool) {
+        return None;
+    }
+
+    if let Some(exit) = compat_help::dispatch() {
+        return Some(exit);
+    }
+
+    initialize_runtime_support();
+    let user_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(tool, "elixir" | "elixirc" | "iex")
+        && let Some(exit) = maybe_launch_pipe_to(tool, &user_args)
+    {
+        return Some(exit);
+    }
+    let exit = match tool {
+        tool if OTP_SHIM_NAMES.contains(&tool) => {
+            if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
+                eprintln!(
+                    "dreamvm: erl on PATH resolves to dreamvm itself; cannot use it for OTP discovery"
+                );
+                ExitCode::FAILURE
+            } else {
+                daemon_cmd::run_as_erl_tool_with_bundle("erl", user_args, bundle.clone(), false)
+            }
+        }
+        "erlc" | "escript" | "ct_run" | "dialyzer" | "typer" | "elixir" | "elixirc" | "iex"
+        | "mix" => dispatch_named_erl_tool(tool, user_args, bundle),
+        #[cfg(unix)]
+        "run_erl" => pipe_to::run_run_erl(&user_args),
+        #[cfg(unix)]
+        "to_erl" => pipe_to::run_to_erl(&user_args),
+        #[cfg(not(unix))]
+        "run_erl" | "to_erl" => {
+            eprintln!("dream: {tool}: this compatibility command is only supported on Unix");
+            ExitCode::FAILURE
+        }
+        "heart" => heart_cmd::run(&user_args),
+        #[cfg(feature = "distribution")]
+        "erl_call" => erl_call_cmd::run(&argv0, &user_args),
+        #[cfg(not(feature = "distribution"))]
+        "erl_call" => {
+            let _ = argv0;
+            eprintln!("dream: erl_call requires Cargo feature `distribution`");
+            ExitCode::FAILURE
+        }
+        _ => unreachable!("compatibility command set and dispatcher must agree"),
+    };
+    Some(exit)
+}
+
+#[cfg(feature = "beam-std")]
+fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeBundle) -> ExitCode {
+    let elixir_cli_startup = daemon_cmd::elixir_cli_startup_eligible(tool, &user_args);
+    match tool {
+        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "erlc",
+            erlc_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "escript" => run_as_escript(user_args, bundle.clone()),
+        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "ct_run",
+            ct_run_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "dialyzer",
+            dialyzer_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "typer" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "typer",
+            typer_erl_flags(user_args),
+            bundle.clone(),
+            elixir_cli_startup,
+        ),
+        "elixir" => {
+            let flags = elixir_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "elixir",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        "elixirc" => {
+            let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "elixirc",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        "iex" => {
+            if std::path::Path::new("mix.exs").is_file() {
+                core_engine::activate_implicit_mix_iex_if_registered();
+            }
+            let flags = iex_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "iex",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        "mix" => {
+            let flags = mix_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "mix",
+                flags,
+                bundle.clone(),
+                elixir_cli_startup,
+            )
+        }
+        _ => unreachable!("unsupported named erl tool: {tool}"),
+    }
+}
+
+#[cfg(feature = "beam-std")]
+fn initialize_runtime_support() {
+    static LOG_BRIDGE: std::sync::Once = std::sync::Once::new();
+    LOG_BRIDGE.call_once(|| {
+        if dreamvm_logging::install_log_bridge(dreamvm_logging::DreamLogBridge::for_current_vm())
+            .is_err()
+        {
+            tracing::debug!("leaving the existing process-global Rust logger installed");
+        }
+    });
+}
+
+/// Lazy or supplied [`RuntimeBundle`] provider shared by `dreamvm-runner` and `dreamvm-cli`.
+#[cfg(feature = "beam-std")]
+pub enum RuntimeBundleProvider {
+    /// Pre-built bundle supplied by an assembled binary.
+    Supplied(RuntimeBundle),
+    /// Lazily constructed default bundle from embedded runtime archives.
+    LazyDefault(Option<RuntimeBundle>),
+}
+
+#[cfg(feature = "beam-std")]
+impl RuntimeBundleProvider {
+    /// Resolves and clones the active [`RuntimeBundle`].
+    pub fn resolve(&mut self) -> RuntimeBundle {
+        match self {
+            Self::Supplied(bundle) => bundle.clone(),
+            Self::LazyDefault(slot) => slot.get_or_insert_with(default_runtime_bundle).clone(),
+        }
+    }
+}
+
+/// Restores terminal state on exit after running `f`.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+pub fn with_tty_restore(f: impl FnOnce() -> ExitCode) -> ExitCode {
+    let code = f();
+    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+    code
+}
+
+/// Handles allocator observation, `pipe_to` supervisor, `argv[0]` compat dispatch, compat help,
+/// logger bridge setup, and emulator self-exec routing before clap subcommand parsing.
+///
+/// Returns `Some(exit_code)` when handled early, or `None` when the caller should parse clap CLI args.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+pub fn intercept_pre_clap_entry(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
+    if let Err(msg) = observe_global_allocator() {
+        eprintln!("{msg}");
+        return Some(ExitCode::FAILURE);
+    }
+
+    #[cfg(unix)]
+    if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
+        return Some(exit);
+    }
+
+    if let Some(argv0) = std::env::args().next() {
+        let tool = argv0_basename(&argv0);
+        if link_cmd::COMPAT_BASENAMES.contains(&tool) {
+            let bundle = provider.resolve();
+            if let Some(exit) = dispatch_compat_tool_with_bundle(&bundle) {
+                return Some(exit);
+            }
+        }
+    }
+
+    if let Some(exit) = compat_help::dispatch() {
+        return Some(exit);
+    }
+
+    initialize_runtime_support();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if is_emulator_self_exec(&args) {
+        let bundle = provider.resolve();
+        return Some(daemon_cmd::run_as_erl_tool_with_bundle(
+            "erl", args, bundle, false,
+        ));
+    }
+
+    None
+}
+
+/// Dispatches a parsed [`RunnerCommand`].
+#[cfg(feature = "beam-std")]
+pub fn dispatch_runner_command(
+    command: RunnerCommand,
+    provider: &mut RuntimeBundleProvider,
+) -> ExitCode {
+    match command {
+        RunnerCommand::Run {
+            beam_file,
+            mfa,
+            args,
+            pa,
+            pz,
+            config,
+            profile,
+            log_level,
+        } => {
+            let bundle = provider.resolve();
+            cmd_run(
+                beam_file,
+                &mfa,
+                &args,
+                RunCodeSources { pa, pz, bundle },
+                config,
+                profile,
+                log_level,
+            )
+        }
+        RunnerCommand::Config(args) => config_cmd::run(args),
+        RunnerCommand::Inspect { what } => cmd_inspect(what),
+        RunnerCommand::Crashdump(args) => crashdump_cmd::dispatch(args),
+        RunnerCommand::Daemon(args) => {
+            let bundle = provider.resolve();
+            daemon_cmd::run_with_bundle(args, bundle)
+        }
+        #[cfg(feature = "distribution")]
+        RunnerCommand::Cluster(args) => cluster_cmd::run(args),
+        RunnerCommand::Doctor(args) => {
+            let bundle = provider.resolve();
+            doctor_cmd::run(args, &bundle)
+        }
+        RunnerCommand::Erl(args) => {
+            let (args, launch_state) = match daemon_cmd::prepare_erl_tool_daemon_args("erl", args) {
+                Ok(pair) => pair,
+                Err(code) => return code,
+            };
+            let bundle = provider.resolve();
+            daemon_cmd::run_with_bundle_and_launch_state(args, launch_state, bundle)
+        }
+        RunnerCommand::Erlc { args } => {
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("erlc", args, &bundle)
+        }
+        RunnerCommand::Escript { args } => {
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("escript", args, &bundle)
+        }
+        RunnerCommand::CtRun { args } => {
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("ct_run", args, &bundle)
+        }
+        RunnerCommand::Dialyzer { args } => {
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("dialyzer", args, &bundle)
+        }
+        RunnerCommand::Typer { args } => {
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("typer", args, &bundle)
+        }
+        RunnerCommand::Elixir { args } => {
+            if let Some(exit) = maybe_launch_pipe_to("elixir", &args) {
+                return exit;
+            }
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("elixir", args, &bundle)
+        }
+        RunnerCommand::Elixirc { args } => {
+            if let Some(exit) = maybe_launch_pipe_to("elixirc", &args) {
+                return exit;
+            }
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("elixirc", args, &bundle)
+        }
+        RunnerCommand::Iex { args } => {
+            if let Some(exit) = maybe_launch_pipe_to("iex", &args) {
+                return exit;
+            }
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("iex", args, &bundle)
+        }
+        RunnerCommand::Mix { args } => {
+            let bundle = provider.resolve();
+            dispatch_named_erl_tool("mix", args, &bundle)
+        }
+        RunnerCommand::Link(args) => link_cmd::run(&args),
+    }
+}
+
+#[cfg(feature = "beam-std")]
+fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
+    use clap::Parser as _;
+    with_tty_restore(|| {
+        if let Some(exit) = intercept_pre_clap_entry(&mut provider) {
+            return exit;
+        }
+        let cli = RunnerCli::parse();
+        dispatch_runner_command(cli.command, &mut provider)
+    })
+}
+
+#[cfg(feature = "beam-std")]
+fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
+    let colon_pos = mfa.find(':').ok_or_else(|| {
+        format!("MFA {mfa:?}: missing ':' separator (expected module:function/arity)")
+    })?;
+    let module = &mfa[..colon_pos];
+    let rest = &mfa[colon_pos + 1..];
+
+    let slash_pos = rest
+        .rfind('/')
+        .ok_or_else(|| format!("MFA {mfa:?}: missing '/' separator (expected function/arity)"))?;
+    let function = &rest[..slash_pos];
+    let arity_str = &rest[slash_pos + 1..];
+
+    if module.is_empty() {
+        return Err(format!("MFA {mfa:?}: module name must not be empty"));
+    }
+    if function.is_empty() {
+        return Err(format!("MFA {mfa:?}: function name must not be empty"));
+    }
+
+    let arity = arity_str.parse::<u32>().map_err(|_| {
+        format!("MFA {mfa:?}: arity {arity_str:?} is not a valid non-negative integer")
+    })?;
+
+    Ok((module.to_string(), function.to_string(), arity))
+}
+
+#[cfg(feature = "beam-std")]
+fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
+    use erly_etf::Term;
+    enum Work<'a> {
+        Parse(&'a str),
+        Finish { tuple: bool, start: usize },
+    }
+    let resource_error = || "cannot allocate CLI argument parser storage".to_owned();
+    let mut work = Vec::new();
+    work.try_reserve(1).map_err(|_| resource_error())?;
+    work.push(Work::Parse(input));
+    let mut values = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Finish { tuple, start } => {
+                let mut elements = Vec::new();
+                elements
+                    .try_reserve_exact(values.len() - start)
+                    .map_err(|_| resource_error())?;
+                elements.extend(values.drain(start..));
+                let value = if tuple {
+                    Term::Tuple(elements)
+                } else if elements.is_empty() {
+                    Term::Nil
+                } else {
+                    Term::List {
+                        elements,
+                        tail: Box::new(Term::Nil),
+                    }
+                };
+                values.try_reserve(1).map_err(|_| resource_error())?;
+                values.push(value);
+            }
+            Work::Parse(source) => {
+                let source = source.trim();
+                let value = if let Ok(number) = source.parse::<i64>() {
+                    if let Ok(byte) = u8::try_from(number) {
+                        Term::SmallInteger(byte)
+                    } else if let Ok(integer) = i32::try_from(number) {
+                        Term::Integer(integer)
+                    } else {
+                        let mut digits = Vec::new();
+                        digits
+                            .try_reserve_exact(8)
+                            .map_err(|_| "argument storage unavailable")?;
+                        digits.extend_from_slice(&number.unsigned_abs().to_le_bytes());
+                        while digits.last() == Some(&0) {
+                            digits.pop();
+                        }
+                        Term::BigInt(erly_etf::BigInt {
+                            sign: if number < 0 {
+                                erly_etf::Sign::Negative
+                            } else {
+                                erly_etf::Sign::Positive
+                            },
+                            digits,
+                        })
+                    }
+                } else if (source.starts_with('[') && source.ends_with(']'))
+                    || (source.starts_with('{') && source.ends_with('}'))
+                {
+                    let elements = split_elements(&source[1..source.len() - 1])?;
+                    work.try_reserve(elements.len().checked_add(1).ok_or_else(resource_error)?)
+                        .map_err(|_| resource_error())?;
+                    work.push(Work::Finish {
+                        tuple: source.starts_with('{'),
+                        start: values.len(),
+                    });
+                    for element in elements.into_iter().rev() {
+                        work.push(Work::Parse(element));
+                    }
+                    continue;
+                } else {
+                    let name = if source.starts_with('\'')
+                        && source.ends_with('\'')
+                        && source.len() >= 2
+                    {
+                        &source[1..source.len() - 1]
+                    } else if source
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_lowercase() || c == '_')
+                        && source
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '@')
+                    {
+                        source
+                    } else {
+                        return Err(format!(
+                            "cannot parse {source:?} as a Term; supported: integers, atoms, lists, tuples"
+                        ));
+                    };
+                    Term::Atom(
+                        erly_symbols::Atom::from_utf8(name.as_bytes())
+                            .map_err(|error| format!("invalid atom {name:?}: {error}"))?,
+                    )
+                };
+                values.try_reserve(1).map_err(|_| resource_error())?;
+                values.push(value);
+            }
+        }
+    }
+    values
+        .pop()
+        .ok_or_else(|| "CLI argument parser produced no value".to_owned())
+}
+
+#[cfg(feature = "beam-std")]
+fn split_elements(source: &str) -> Result<Vec<&str>, String> {
+    let mut elements = Vec::new();
+    let mut depth = 0i64;
+    let mut start = 0;
+    let mut in_quote = false;
+    let mut prev_backslash = false;
+    for (index, ch) in source.char_indices() {
+        if in_quote {
+            if ch == '\'' && !prev_backslash {
+                in_quote = false;
+            }
+            prev_backslash = ch == '\\' && !prev_backslash;
+            continue;
+        }
+        match ch {
+            '\'' => in_quote = true,
+            '[' | '{' | '(' => depth += 1,
+            ']' | '}' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                elements
+                    .try_reserve(1)
+                    .map_err(|_| "cannot allocate CLI argument elements")?;
+                elements.push(&source[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        prev_backslash = false;
+    }
+    let tail = source[start..].trim();
+    if !tail.is_empty() {
+        elements
+            .try_reserve(1)
+            .map_err(|_| "cannot allocate CLI argument elements")?;
+        elements.push(tail);
+    }
+    Ok(elements)
+}
+
+#[cfg(feature = "beam-std")]
+fn build_code_path(
+    pa: Vec<PathBuf>,
+    dream_toml_paths: Vec<PathBuf>,
+) -> dreamvm_core_code::CodePath {
+    use dreamvm_core_code::{CodePath, CodePathSources};
+    let sources = CodePathSources {
+        pa,
+        erl_libs: std::env::var_os("ERL_LIBS"),
+        dream_toml_paths,
+        ..Default::default()
+    };
+    CodePath::from_sources(&sources)
+}
+
+#[cfg(feature = "beam-std")]
+fn resolve_vm_config(
+    config: Option<&Path>,
+    profile: Option<&str>,
+    log_level: Option<String>,
+) -> Result<dreamvm_config::VmConfig, String> {
+    use dreamvm_config::{CliOverrides, EnvOverrides, VmFlags, resolve};
+
+    let file = daemon_cmd::config::load_dream_toml_for_runtime(
+        config,
+        profile,
+        dreamvm_config::unified::SubcommandKind::Run,
+    )
+    .map_err(|e| e.to_string())?;
+    let cli = CliOverrides {
+        log_level,
+        ..CliOverrides::default()
+    };
+    let env = EnvOverrides::from_env().map_err(|error| error.to_string())?;
+    let cfg = resolve(&cli, &env, &file, &VmFlags::default());
+    if dreamvm_logging::Threshold::from_atom_name(&cfg.logging.level).is_none() {
+        return Err(format!(
+            "log level must be one of emergency|alert|critical|error|warning|notice|info|debug|all|none, got {:?}",
+            cfg.logging.level
+        ));
+    }
+
+    Ok(cfg)
+}
+
+#[cfg(feature = "beam-std")]
+pub(crate) fn logging_file_target(
+    logging: &dreamvm_config::LoggingConfig,
+) -> Option<dreamvm_logging::FileTarget> {
+    logging
+        .file
+        .as_ref()
+        .map(|path| dreamvm_logging::FileTarget {
+            path: path.clone(),
+            rotation: logging.rotation.map(|r| dreamvm_logging::Rotation {
+                max_no_bytes: r.max_no_bytes,
+                max_no_files: r.max_no_files,
+            }),
+        })
+}
+
+#[cfg(feature = "beam-std")]
+fn resolve_run_target(
+    arg: &Path,
+    path: &dreamvm_core_code::CodePath,
+) -> Option<(RunTarget, PathBuf)> {
+    if arg.is_file() {
+        return Some((RunTarget::File, arg.to_path_buf()));
+    }
+    let module_name = arg.file_stem().and_then(|s| s.to_str())?;
+    let atom = erly_symbols::Atom::from_utf8(module_name.as_bytes()).ok()?;
+    let resolved = path.which(&atom)?;
+    Some((RunTarget::Module(atom), resolved))
+}
+
+#[cfg(feature = "beam-std")]
+pub(crate) enum RunTarget {
+    File,
+    Module(erly_symbols::Atom),
+}
+
+#[cfg(feature = "beam-std")]
+struct RunCodeSources {
+    pa: Vec<PathBuf>,
+    pz: Vec<PathBuf>,
+    bundle: RuntimeBundle,
+}
+
+#[cfg(feature = "beam-std")]
+fn cmd_run(
+    beam_file: PathBuf,
+    mfa: &str,
+    raw_args: &[String],
+    code_sources: RunCodeSources,
+    config: Option<PathBuf>,
+    profile: Option<String>,
+    log_level: Option<String>,
+) -> ExitCode {
+    let vm_config = match resolve_vm_config(config.as_deref(), profile.as_deref(), log_level) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+
+    {
+        let format = if vm_config.logging.format.eq_ignore_ascii_case("json") {
+            dreamvm_logging::Format::Json
+        } else {
+            dreamvm_logging::Format::Text
+        };
+        dreamvm_logging::init_with_target(
+            format,
+            &vm_config.logging.level,
+            logging_file_target(&vm_config.logging),
+        );
+    }
+
+    let (module, function, arity) = match parse_mfa(mfa) {
+        Ok(triple) => triple,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+
+    let mut args = Vec::new();
+    if args.try_reserve_exact(raw_args.len()).is_err() {
+        eprintln!("error: cannot allocate CLI arguments");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    for raw in raw_args {
+        match parse_term_arg(raw) {
+            Ok(term) => args.push(term),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        }
+    }
+
+    if u32::try_from(args.len()).ok() != Some(arity) {
+        eprintln!(
+            "error: MFA specifies arity {arity} but {} argument(s) provided",
+            args.len()
+        );
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    let boot_args = daemon_cmd::run_boot_args(
+        &code_sources.bundle,
+        &code_sources.pa,
+        &vm_config.code_paths,
+        &code_sources.pz,
+    );
+    let mut code_path = build_code_path(code_sources.pa, vm_config.code_paths.clone());
+    let pz = code_sources.pz;
+
+    code_sources
+        .bundle
+        .applications()
+        .append_code_paths(&mut code_path);
+
+    daemon_cmd::augment_run_code_path_with_otp_libs(&mut code_path, &code_sources.bundle);
+    code_path.add_paths(pz);
+    code_sources.bundle.register_archives(&mut code_path);
+
+    let (run_target, resolved) = match resolve_run_target(&beam_file, &code_path) {
+        Some(target) => target,
+        None => {
+            if beam_file.exists() {
+                eprintln!("error: not a .beam file: {}", beam_file.display());
+            } else {
+                eprintln!(
+                    "error: {} is neither a file nor a module resolvable on the \
+                     code path ({} dir(s) searched)",
+                    beam_file.display(),
+                    code_path.len()
+                );
+            }
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+
+    core_engine::run_cmd_on_core_vm(
+        &run_target,
+        &resolved,
+        &module,
+        &function,
+        arity,
+        &args,
+        code_path,
+        &code_sources.bundle,
+        boot_args,
+        core_engine::default_engine_mode(),
+    )
+}
+
+#[cfg(feature = "beam-std")]
+fn cmd_inspect(what: InspectWhat) -> ExitCode {
+    match what {
+        InspectWhat::RustlerCompatibility { json } => {
+            match rustler_compatibility::write_report(json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::from(EXIT_INTERNAL)
+                }
+            }
+        }
+        InspectWhat::Chunks { beam_file } => cmd_inspect_chunks(beam_file),
+        InspectWhat::Atoms { beam_file } => cmd_inspect_atoms(beam_file),
+        InspectWhat::Ir { beam_file, mfa } => cmd_inspect_ir(beam_file, &mfa),
+    }
+}
+
+#[cfg(feature = "beam-std")]
+fn read_beam_container_bytes(beam_file: &Path) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(beam_file).map_err(|e| e.to_string())?;
+    if raw.starts_with(b"\x1f\x8b") {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::MultiGzDecoder::new(raw.as_slice());
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    } else {
+        Ok(raw)
+    }
+}
+
+#[cfg(feature = "beam-std")]
+fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
+    if !beam_file.exists() {
+        eprintln!("error: file not found: {}", beam_file.display());
+        return ExitCode::from(EXIT_LOAD_ERROR);
+    }
+    let container = match read_beam_container_bytes(&beam_file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+    let parsed = match erly_beam_format::ParsedBeam::parse(&container) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+    let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+    match dreamvm_core_code::beam_loader::load_beam_module(&container, &atoms) {
+        Ok(module) => {
+            let name = atoms.resolve(module.name_atom).unwrap_or_default();
+            println!("Module: {name}");
+            println!("Atoms: {} atoms (AtU8/Atom chunk)", parsed.atoms().len());
+            println!("Code: {} functions", module.functions.len());
+            println!("ExpT: {} exports", module.exports_table.len());
+            println!("ImpT: {} imports", module.imports_table.len());
+            if !module.locals_table.is_empty() {
+                println!("LocT: {} locals", module.locals_table.len());
+            }
+            if !module.lit_table_roots.is_empty() {
+                println!("LitT: {} literals", module.lit_table_roots.len());
+            }
+            if parsed.chunk(b"Line").is_some() {
+                println!("Line: present");
+            }
+            if parsed.chunk(b"Attr").is_some() {
+                println!("Attr: present");
+            }
+            println!(
+                "MD5: {}",
+                module
+                    .md5
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+            ExitCode::from(EXIT_SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("error: {e:?}");
+            ExitCode::from(EXIT_LOAD_ERROR)
+        }
+    }
+}
+
+#[cfg(feature = "beam-std")]
+fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
+    if !beam_file.exists() {
+        eprintln!("error: file not found: {}", beam_file.display());
+        return ExitCode::from(EXIT_LOAD_ERROR);
+    }
+    let container = match read_beam_container_bytes(&beam_file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+    match erly_beam_format::ParsedBeam::parse(&container) {
+        Ok(parsed) => {
+            if parsed.atom_encoding() == erly_beam_format::AtomEncoding::Latin1Obsolete {
+                eprintln!("error: obsolete Latin-1 Atom chunk");
+                return ExitCode::from(EXIT_LOAD_ERROR);
+            }
+            for (i, atom) in parsed.atoms().iter().enumerate() {
+                println!("{}: {}", i + 1, atom.as_str());
+            }
+            ExitCode::from(EXIT_SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(EXIT_LOAD_ERROR)
+        }
+    }
+}
+
+#[cfg(feature = "beam-std")]
+fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
+    if !beam_file.exists() {
+        eprintln!("error: file not found: {}", beam_file.display());
+        return ExitCode::from(EXIT_LOAD_ERROR);
+    }
+
+    let (module_name, function_name, arity) = match parse_mfa(mfa) {
+        Ok(triple) => triple,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+
+    let raw = match std::fs::read(&beam_file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+
+    let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+    let module = match dreamvm_core_code::beam_loader::load_beam_module(&raw, &atoms) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e:?}");
+            return ExitCode::from(EXIT_LOAD_ERROR);
+        }
+    };
+
+    let func = module.functions.iter().find(|f| {
+        u32::from(f.arity) == arity
+            && atoms
+                .resolve(f.fun_atom)
+                .is_some_and(|name| name == function_name)
+    });
+
+    let Some(func) = func else {
+        eprintln!(
+            "error: {module_name}:{function_name}/{arity} not found in {}",
+            beam_file.display()
+        );
+        return ExitCode::from(EXIT_LOAD_ERROR);
+    };
+
+    println!("{module_name}:{function_name}/{arity}:");
+
+    let entry_offset = func.entry_pc as usize;
+    let next_func_offset = module
+        .functions
+        .iter()
+        .map(|f| f.func_info_pc.min(f.entry_pc) as usize)
+        .filter(|&off| off > entry_offset)
+        .min()
+        .unwrap_or(module.insns.len());
+
+    for (i, insn) in module.insns[entry_offset..next_func_offset]
+        .iter()
+        .enumerate()
+    {
+        println!("  {:4}: {insn:?}", entry_offset + i);
+    }
+
+    ExitCode::from(EXIT_SUCCESS)
+}
+
+#[cfg(all(test, feature = "beam-std"))]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_runtime_uses_raw_archives_for_every_profile() {
+        let profile = if cfg!(feature = "embedded-elixir") {
+            RuntimeProfile::Elixir
+        } else if cfg!(feature = "embedded-otp") {
+            RuntimeProfile::Otp
+        } else {
+            RuntimeProfile::Minimal
+        };
+        let bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty()).unwrap();
+        assert_eq!(bundle.has_otp(), profile != RuntimeProfile::Minimal);
+
+        let minimal =
+            compiled_runtime_bundle(RuntimeProfile::Minimal, ApplicationBundle::empty()).unwrap();
+        assert!(!minimal.has_otp());
+        assert!(!minimal.has_elixir());
+    }
+
+    #[test]
+    fn argv0_basename_plain_name() {
+        assert_eq!(argv0_basename("erl"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_absolute_path() {
+        assert_eq!(argv0_basename("/usr/local/bin/erl"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_relative_path() {
+        assert_eq!(argv0_basename("../bin/erl"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_with_extension() {
+        assert_eq!(argv0_basename("erl.exe"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_windows_path_with_extension() {
+        assert_eq!(argv0_basename(r"C:\Program Files\DREAM\mix.exe"), "mix");
+    }
+
+    #[test]
+    fn argv0_basename_dreamvm() {
+        assert_eq!(argv0_basename("dreamvm"), "dreamvm");
+    }
+
+    #[test]
+    fn is_otp_shim_name_erl() {
+        assert!(OTP_SHIM_NAMES.contains(&"erl"));
+    }
+
+    #[test]
+    fn iex_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"iex"));
+    }
+
+    #[test]
+    fn elixir_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"elixir"));
+    }
+
+    #[test]
+    fn is_not_otp_shim_name_dreamvm() {
+        assert!(!OTP_SHIM_NAMES.contains(&"dreamvm"));
+    }
+
+    #[test]
+    fn erlc_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"erlc"));
+    }
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn peer_self_spawn_standard_io_routes() {
+        assert!(is_emulator_self_exec(&v(&["-user", "peer"])));
+    }
+
+    #[test]
+    fn peer_self_spawn_with_sname_routes() {
+        assert!(is_emulator_self_exec(&v(&[
+            "-sname", "peer42", "-user", "peer"
+        ])));
+    }
+
+    #[test]
+    fn peer_self_spawn_distribution_clause_routes() {
+        assert!(is_emulator_self_exec(&v(&[
+            "-name",
+            "peer42@host",
+            "-user",
+            "peer",
+            "-origin",
+            "g2g...",
+        ])));
+    }
+
+    #[test]
+    fn slave_mk_cmd_vector_routes() {
+        assert!(is_emulator_self_exec(&v(&[
+            "-detached",
+            "-noinput",
+            "-master",
+            "master@host",
+            "-sname",
+            "slave@host",
+            "-s",
+            "slave",
+            "slave_start",
+            "master@host",
+            "slave_waiter_0",
+        ])));
+    }
+
+    #[test]
+    fn peer_self_spawn_leading_emulator_flag_routes() {
+        assert!(is_emulator_self_exec(&v(&["+S1:1", "-user", "peer"])));
+    }
+
+    #[test]
+    fn leading_emulator_flags_of_every_shape_route() {
+        for first in ["+S", "+P", "+K", "+A", "+t", "+MBas", "++S"] {
+            assert!(
+                is_emulator_self_exec(&v(&[first, "true"])),
+                "{first} is an emulator flag and must route to the erl tool"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_forward_compat_name_does_not_route() {
+        assert!(!is_emulator_self_exec(&v(&[
+            "daemon",
+            "--name",
+            "dream_explicit@127.0.0.1",
+            "--",
+            "-name",
+            "dream_fromargs@127.0.0.1",
+        ])));
+    }
+
+    #[test]
+    fn ct_run_vector_does_not_route() {
+        assert!(!is_emulator_self_exec(&v(&[
+            "ct_run",
+            "-sname",
+            "ct",
+            "-s",
+            "ct_run",
+            "script_start",
+            "-s",
+            "erlang",
+            "halt",
+        ])));
+    }
+
+    #[test]
+    fn launcher_own_options_do_not_route() {
+        for own in LAUNCHER_OWN_OPTIONS {
+            assert!(
+                !is_emulator_self_exec(&v(&[own])),
+                "{own} belongs to the launcher's own CLI, not to the emulator"
+            );
+        }
+    }
+
+    #[test]
+    fn elixir_user_flag_routes() {
+        assert!(is_emulator_self_exec(&v(&["-user", "elixir", "+iex"])));
+    }
+
+    #[test]
+    fn empty_args_do_not_route() {
+        assert!(!is_emulator_self_exec(&[]));
+    }
+
+    #[test]
+    fn a_leading_bare_word_stays_a_subcommand() {
+        assert!(!is_emulator_self_exec(&v(&["daemon"])));
+        assert!(!is_emulator_self_exec(&v(&["not_a_subcommand"])));
+    }
+
+    #[cfg(feature = "distribution")]
+    fn parsed_cluster_probe_epmd(subcommand: &str) -> Option<String> {
+        use clap::Parser as _;
+        let cli = RunnerCli::try_parse_from([
+            "dreamvm",
+            "cluster",
+            subcommand,
+            "peer@127.0.0.1",
+            "--name",
+            "probe@127.0.0.1",
+            "--cookie",
+            "cookie",
+            "--epmd-address",
+            "127.0.0.1:54321",
+        ])
+        .expect("cluster probe args must parse");
+
+        let RunnerCommand::Cluster(args) = cli.command else {
+            panic!("expected cluster command");
+        };
+        match args.what {
+            cluster_cmd::ClusterWhat::Ping(p)
+            | cluster_cmd::ClusterWhat::Nodes(p)
+            | cluster_cmd::ClusterWhat::Status(p) => p.dial.epmd_address,
+            other => panic!("expected probe subcommand, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "distribution")]
+    #[test]
+    fn cluster_ping_accepts_epmd_address() {
+        assert_eq!(
+            parsed_cluster_probe_epmd("ping").as_deref(),
+            Some("127.0.0.1:54321")
+        );
+    }
+
+    #[cfg(feature = "distribution")]
+    #[test]
+    fn cluster_nodes_accepts_epmd_address() {
+        assert_eq!(
+            parsed_cluster_probe_epmd("nodes").as_deref(),
+            Some("127.0.0.1:54321")
+        );
+    }
+
+    #[cfg(feature = "distribution")]
+    #[test]
+    fn cluster_status_accepts_epmd_address() {
+        assert_eq!(
+            parsed_cluster_probe_epmd("status").as_deref(),
+            Some("127.0.0.1:54321")
+        );
+    }
+
+    #[test]
+    fn erlc_erl_flags_carries_otp_prefix_then_user_args() {
+        let flags = erlc_erl_flags(vec!["-o".into(), "out/".into(), "foo.erl".into()]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noinput",
+                "-mode",
+                "minimal",
+                "-boot",
+                "no_dot_erlang",
+                "-s",
+                "erl_compile",
+                "compile_cmdline",
+                "-extra",
+                "-o",
+                "out/",
+                "foo.erl",
+            ]
+        );
+    }
+
+    #[test]
+    fn erlc_erl_flags_boots_no_dot_erlang() {
+        let flags = erlc_erl_flags(vec!["foo.erl".into()]);
+        let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
+        assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
+    }
+
+    #[test]
+    fn erlc_erl_flags_user_args_after_extra_unmangled() {
+        let flags = erlc_erl_flags(vec!["+debug_info".into(), "-I".into(), "inc/".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["+debug_info", "-I", "inc/"]);
+    }
+
+    #[test]
+    fn erlc_erl_flags_empty_user_args() {
+        let flags = erlc_erl_flags(vec![]);
+        assert_eq!(flags.last().map(String::as_str), Some("-extra"));
+    }
+
+    #[test]
+    fn escript_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"escript"));
+    }
+
+    #[test]
+    fn escript_erl_flags_carries_otp_prefix_then_script_and_args() {
+        let flags = escript_erl_flags(vec![
+            "/no/such/hello.escript".into(),
+            "alpha".into(),
+            "beta".into(),
+        ]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-run",
+                "escript",
+                "start",
+                "-extra",
+                "/no/such/hello.escript",
+                "alpha",
+                "beta",
+            ]
+        );
+    }
+
+    #[test]
+    fn escript_erl_flags_strips_pre_script_options() {
+        let flags = escript_erl_flags(vec![
+            "-s".into(),
+            "--emu".into(),
+            "hello.escript".into(),
+            "alpha".into(),
+        ]);
+        let run = flags.iter().position(|f| f == "-run").unwrap();
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(
+            &flags[run..extra],
+            &["-run", "escript", "start", "s", "-emu"]
+        );
+        assert_eq!(&flags[extra + 1..], &["hello.escript", "alpha"]);
+    }
+
+    #[test]
+    fn split_escript_args_missing_when_only_options() {
+        assert!(split_escript_args(&["-h".to_string()]).is_none());
+    }
+
+    #[test]
+    fn escript_erl_flags_boots_no_dot_erlang_not_noinput() {
+        let flags = escript_erl_flags(vec!["/no/such/x.escript".into()]);
+        assert!(flags.contains(&"-noshell".to_string()));
+        assert!(!flags.contains(&"-noinput".to_string()));
+        let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
+        assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
+    }
+
+    #[test]
+    fn escript_erl_flags_empty_user_args() {
+        let flags = escript_erl_flags(vec![]);
+        assert_eq!(flags.last().map(String::as_str), Some("-extra"));
+    }
+
+    #[test]
+    fn parse_shebang_args_extracts_emu_args_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("a.escript");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env escript\n%%!-escript main real_main +S3\nmain(_) -> ok.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_shebang_args(&script),
+            vec!["-escript", "main", "real_main", "+S3"]
+        );
+    }
+
+    #[test]
+    fn parse_shebang_args_none_when_no_emu_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("b.escript");
+        std::fs::write(&script, "#!/usr/bin/env escript\nmain(_) -> ok.\n").unwrap();
+        assert!(parse_shebang_args(&script).is_empty());
+    }
+
+    #[test]
+    fn parse_shebang_args_missing_file_is_empty_not_panic() {
+        assert!(parse_shebang_args(std::path::Path::new("/no/such/file.escript")).is_empty());
+    }
+
+    #[test]
+    fn ct_run_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"ct_run"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_default_node_and_normal_mode_prefix() {
+        let flags = ct_run_erl_flags(vec![
+            "-dir".into(),
+            "suites".into(),
+            "-suite".into(),
+            "trivial_SUITE".into(),
+            "-no_auto_compile".into(),
+        ]);
+        assert_eq!(
+            flags,
+            vec![
+                "-sname",
+                "ct",
+                "-s",
+                "ct_run",
+                "script_start",
+                "-s",
+                "erlang",
+                "halt",
+                "-dir",
+                "suites",
+                "-suite",
+                "trivial_SUITE",
+                "-no_auto_compile",
+            ]
+        );
+    }
+
+    #[test]
+    fn ct_run_erl_flags_renames_config_to_ct_config() {
+        let flags = ct_run_erl_flags(vec!["-config".into(), "test.cfg".into()]);
+        let pos = flags.iter().position(|f| f == "-ct_config").unwrap();
+        assert_eq!(flags[pos + 1], "test.cfg");
+        assert!(!flags.iter().any(|f| f == "-config"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_renames_decrypt_flags() {
+        let flags = ct_run_erl_flags(vec![
+            "-decrypt_key".into(),
+            "secret".into(),
+            "-decrypt_file".into(),
+            "key.pem".into(),
+        ]);
+        assert!(flags.iter().any(|f| f == "-ct_decrypt_key"));
+        assert!(flags.iter().any(|f| f == "-ct_decrypt_file"));
+        assert!(
+            !flags
+                .iter()
+                .any(|f| f == "-decrypt_key" || f == "-decrypt_file")
+        );
+    }
+
+    #[test]
+    fn ct_run_erl_flags_user_sname_overrides_default() {
+        let flags = ct_run_erl_flags(vec![
+            "-sname".into(),
+            "myct".into(),
+            "-suite".into(),
+            "foo_SUITE".into(),
+        ]);
+        assert_eq!(&flags[0], "-sname");
+        assert_eq!(&flags[1], "myct");
+        assert_eq!(flags.iter().filter(|f| *f == "-sname").count(), 1);
+        assert!(!flags.iter().any(|f| f == "ct"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_user_name_overrides_default() {
+        let flags = ct_run_erl_flags(vec!["-name".into(), "ct@host".into()]);
+        assert_eq!(&flags[0], "-name");
+        assert_eq!(&flags[1], "ct@host");
+        assert!(!flags.iter().any(|f| f == "-sname"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_erl_args_marker_stops_translation() {
+        let flags = ct_run_erl_flags(vec![
+            "-suite".into(),
+            "foo_SUITE".into(),
+            "-erl_args".into(),
+            "-config".into(),
+            "emu.cfg".into(),
+        ]);
+        assert!(flags.iter().any(|f| f == "-ct_erl_args"));
+        assert!(flags.iter().any(|f| f == "-config"));
+        assert!(!flags.iter().any(|f| f == "-ct_config"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_no_boot_no_dot_erlang() {
+        let flags = ct_run_erl_flags(vec!["-suite".into(), "foo_SUITE".into()]);
+        assert!(!flags.iter().any(|f| f == "-boot"));
+    }
+
+    #[test]
+    fn ct_run_erl_flags_empty_user_args_still_boots_and_halts() {
+        let flags = ct_run_erl_flags(vec![]);
+        assert_eq!(
+            flags,
+            vec![
+                "-sname",
+                "ct",
+                "-s",
+                "ct_run",
+                "script_start",
+                "-s",
+                "erlang",
+                "halt",
+            ]
+        );
+    }
+
+    #[test]
+    fn dialyzer_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"dialyzer"));
+    }
+
+    #[test]
+    fn typer_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"typer"));
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_carries_otp_prefix_then_user_args() {
+        let flags =
+            dialyzer_erl_flags(vec!["--plt".into(), "dt.plt".into(), "subject.beam".into()]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noinput",
+                "-boot",
+                "no_dot_erlang",
+                "-run",
+                "dialyzer",
+                "plain_cl",
+                "-extra",
+                "--plt",
+                "dt.plt",
+                "subject.beam",
+            ]
+        );
+    }
+
+    #[test]
+    fn typer_erl_flags_carries_otp_prefix_then_user_args() {
+        let flags = typer_erl_flags(vec!["mod.erl".into()]);
+        assert_eq!(
+            flags,
+            vec![
+                "-noinput",
+                "-boot",
+                "no_dot_erlang",
+                "-run",
+                "typer",
+                "start",
+                "-extra",
+                "mod.erl",
+            ]
+        );
+    }
+
+    #[test]
+    fn dialyzer_shell_flag_drops_noinput_and_is_consumed() {
+        let flags = dialyzer_erl_flags(vec!["--shell".into(), "subject.beam".into()]);
+        assert!(!flags.contains(&"-noinput".to_string()));
+        assert!(!flags.contains(&"--shell".to_string()));
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["subject.beam"]);
+    }
+
+    #[test]
+    fn typer_shell_flag_drops_noinput_and_is_consumed() {
+        let flags = typer_erl_flags(vec!["--shell".into(), "mod.erl".into()]);
+        assert!(!flags.contains(&"-noinput".to_string()));
+        assert!(!flags.contains(&"--shell".to_string()));
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_boots_no_dot_erlang() {
+        let flags = dialyzer_erl_flags(vec!["subject.beam".into()]);
+        let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
+        assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_user_args_after_extra_unmangled() {
+        let flags =
+            dialyzer_erl_flags(vec!["--build_plt".into(), "--apps".into(), "stdlib".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["--build_plt", "--apps", "stdlib"]);
+    }
+
+    #[test]
+    fn dialyzer_erl_flags_empty_user_args() {
+        let flags = dialyzer_erl_flags(vec![]);
+        assert_eq!(flags.last().map(String::as_str), Some("-extra"));
+    }
+
+    #[test]
+    fn elixir_root_lib_keeps_the_bin_dotdot_lib_shape() {
+        let lib = elixir_root_lib(Path::new("/opt/elixir"));
+        assert_eq!(lib, Path::new("/opt/elixir/bin/../lib"));
+        assert_ne!(lib, Path::new("/opt/elixir/lib"));
+    }
+
+    #[test]
+    fn elixir_erl_flags_head_is_noshell_no_dot_erlang_boot() {
+        let flags = elixir_erl_flags(vec!["-e".into(), "IO.puts(:ok)".into()]);
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
+    }
+
+    #[test]
+    fn explicit_minimal_bundle_never_emits_the_compiled_elixir_root() {
+        #[cfg(feature = "embedded-elixir")]
+        assert!(crate::embedded_elixir::embedded_elixir().is_some());
+        let flags = elixir_erl_flags_for_bundle(
+            vec!["-e".into(), "IO.puts(:should_not_run)".into()],
+            &RuntimeBundle::minimal(ApplicationBundle::empty()),
+        );
+        assert!(
+            flags
+                .iter()
+                .all(|flag| !flag.contains(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)),
+            "minimal launcher leaked the compiled Elixir archive: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn elixir_erl_flags_dispatches_start_cli() {
+        let flags = elixir_erl_flags(vec![]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra - 3..extra], &["-s", "elixir", "start_cli"]);
+    }
+
+    #[test]
+    fn elixir_erl_flags_user_args_after_extra_unmangled() {
+        let flags = elixir_erl_flags(vec!["-e".into(), "IO.puts(:ok)".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["-e", "IO.puts(:ok)"]);
+    }
+
+    #[test]
+    fn pipe_to_is_extracted_only_from_the_elixir_launcher_prefix() {
+        let args = v(&[
+            "--name",
+            "node@host",
+            "--pipe-to",
+            "/pipes",
+            "/logs",
+            "-e",
+            "IO.puts(:ok)",
+        ]);
+        assert_eq!(
+            extract_pipe_to(&args).unwrap(),
+            Some(PipeToRequest {
+                pipe_dir: PathBuf::from("/pipes"),
+                log_dir: PathBuf::from("/logs"),
+                child_args: v(&["--name", "node@host", "-e", "IO.puts(:ok)"]),
+            })
+        );
+
+        let script_args = v(&["script.exs", "--pipe-to", "/pipes", "/logs"]);
+        assert_eq!(extract_pipe_to(&script_args).unwrap(), None);
+        let task_args = v(&["-S", "mix", "--pipe-to", "/pipes", "/logs"]);
+        assert_eq!(extract_pipe_to(&task_args).unwrap(), None);
+    }
+
+    #[test]
+    fn last_pipe_to_request_wins_and_all_launcher_occurrences_are_removed() {
+        let args = v(&[
+            "--pipe-to",
+            "/old-pipes",
+            "/old-logs",
+            "--pipe-to",
+            "/pipes",
+            "/logs",
+            "--no-halt",
+        ]);
+        let request = extract_pipe_to(&args).unwrap().unwrap();
+        assert_eq!(request.pipe_dir, Path::new("/pipes"));
+        assert_eq!(request.log_dir, Path::new("/logs"));
+        assert_eq!(request.child_args, v(&["--no-halt"]));
+    }
+
+    #[test]
+    fn pipe_to_directory_operands_cannot_be_switches() {
+        assert_eq!(
+            extract_pipe_to(&v(&["--pipe-to", "--bad", "/logs"])),
+            Err("--pipe-to PIPEDIR cannot be a switch")
+        );
+        assert_eq!(
+            extract_pipe_to(&v(&["--pipe-to", "/pipes", "--bad"])),
+            Err("--pipe-to LOGDIR cannot be a switch")
+        );
+    }
+
+    #[test]
+    fn elixirc_erl_flags_prepends_elixirc_mode_word_after_extra() {
+        let flags = elixirc_erl_flags(vec!["-o".into(), "ebin".into(), "foo.ex".into()]);
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra - 3..extra], &["-s", "elixir", "start_cli"]);
+        assert_eq!(&flags[extra + 1..], &["+elixirc", "-o", "ebin", "foo.ex"]);
+    }
+
+    #[test]
+    fn elixirc_erl_flags_is_elixir_flags_with_elixirc_prepended() {
+        let args = vec!["-o".into(), "ebin".into(), "foo.ex".into()];
+        let via_elixirc = elixirc_erl_flags(args.clone());
+        let mut elixir_args = vec!["+elixirc".to_string()];
+        elixir_args.extend(args);
+        let via_elixir = elixir_erl_flags(elixir_args);
+        assert_eq!(via_elixirc, via_elixir);
+    }
+
+    #[test]
+    fn iex_erl_flags_uses_user_elixir_not_start_cli() {
+        let flags = iex_erl_flags(vec![]);
+        assert!(flags.windows(2).any(|w| w == ["-user", "elixir"]));
+        assert!(!flags.windows(3).any(|w| w == ["-s", "elixir", "start_cli"]));
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..extra + 3], &["--no-halt", "+iex"]);
+    }
+
+    #[test]
+    fn iex_erl_flags_head_is_noshell_no_dot_erlang_boot() {
+        let flags = iex_erl_flags(vec![]);
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
+    }
+
+    #[test]
+    fn mix_is_not_a_passthrough_shim_name() {
+        assert!(!OTP_SHIM_NAMES.contains(&"mix"));
+    }
+
+    #[test]
+    fn mix_erl_flags_head_is_noshell_no_dot_erlang_boot() {
+        let flags = mix_erl_flags(vec!["test".into()]);
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
+    }
+
+    #[test]
+    fn mix_erl_flags_dispatches_start_cli() {
+        let flags = mix_erl_flags(vec![]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra - 3..extra], &["-s", "elixir", "start_cli"]);
+    }
+
+    #[test]
+    fn mix_erl_flags_injects_mix_cli_before_user_args() {
+        let flags = mix_erl_flags(vec!["test".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(
+            &flags[extra + 1..extra + 4],
+            &["-e", "Mix.CLI.main()", "--"]
+        );
+        assert_eq!(flags[extra + 4], "test");
+    }
+
+    #[test]
+    fn mix_erl_flags_user_args_forwarded_verbatim() {
+        let flags = mix_erl_flags(vec!["deps.get".into(), "--force".into()]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(
+            &flags[extra + 1..],
+            &["-e", "Mix.CLI.main()", "--", "deps.get", "--force"]
+        );
+    }
+
+    #[test]
+    fn mix_erl_flags_empty_user_args() {
+        let flags = mix_erl_flags(vec![]);
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["-e", "Mix.CLI.main()", "--"]);
+    }
+
+    #[test]
+    fn mix_erl_flags_matches_elixir_eval_of_mix_cli() {
+        let user_args = vec!["compile".to_string(), "--warnings-as-errors".to_string()];
+        let via_mix = mix_erl_flags(user_args.clone());
+        let mut elixir_args = vec![
+            "-e".to_string(),
+            "Mix.CLI.main()".to_string(),
+            "--".to_string(),
+        ];
+        elixir_args.extend(user_args);
+        let via_elixir = elixir_erl_flags(elixir_args);
+        assert_eq!(via_mix, via_elixir);
+    }
+
+    fn erl_pre_of(flags: &[String]) -> Vec<String> {
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        let dispatch = flags
+            .windows(3)
+            .position(|w| w == ["-s", "elixir", "start_cli"]);
+        let start = match dispatch {
+            Some(p) => p + 3,
+            None => flags
+                .windows(2)
+                .position(|w| w == ["-user", "elixir"])
+                .map(|p| p + 2)
+                .unwrap_or(0),
+        };
+        flags[start..extra].to_vec()
+    }
+
+    fn elixir_post_of(flags: &[String]) -> Vec<String> {
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        flags[extra + 1..].to_vec()
+    }
+
+    #[test]
+    fn elixir_name_cookie_translate_to_erl_flags_before_extra() {
+        let flags = elixir_erl_flags(vec![
+            "--name".into(),
+            "x@127.0.0.1".into(),
+            "--cookie".into(),
+            "ck".into(),
+            "-e".into(),
+            "code".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec!["-name", "x@127.0.0.1", "-setcookie", "ck"]
+        );
+        assert_eq!(elixir_post_of(&flags), vec!["-e", "code"]);
+    }
+
+    #[test]
+    fn elixir_sname_translates_and_strips_one_dash() {
+        let flags = elixir_erl_flags(vec![
+            "--sname".into(),
+            "bar".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(erl_pre_of(&flags), vec!["-sname", "bar"]);
+        assert_eq!(elixir_post_of(&flags), vec!["-e", "x"]);
+    }
+
+    #[test]
+    fn elixir_erl_passthrough_precedes_erl_set_bucket() {
+        let flags = elixir_erl_flags(vec![
+            "--name".into(),
+            "x@h".into(),
+            "--erl".into(),
+            "-proto_dist inet_tcp".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec!["-proto_dist", "inet_tcp", "-name", "x@h"]
+        );
+    }
+
+    #[test]
+    fn elixir_hidden_vmargs_erlconfig_boot_translate() {
+        let flags = elixir_erl_flags(vec![
+            "--hidden".into(),
+            "--vm-args".into(),
+            "vm.args".into(),
+            "--erl-config".into(),
+            "sys.config".into(),
+            "--boot".into(),
+            "myboot".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec![
+                "-hidden",
+                "-args_file",
+                "vm.args",
+                "-config",
+                "sys.config",
+                "-boot",
+                "myboot"
+            ]
+        );
+    }
+
+    #[test]
+    fn elixir_boot_var_translates_with_two_operands() {
+        let flags = elixir_erl_flags(vec![
+            "--boot-var".into(),
+            "FOO".into(),
+            "/bar".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(erl_pre_of(&flags), vec!["-boot_var", "FOO", "/bar"]);
+    }
+
+    #[test]
+    fn elixir_logger_reports_translate_only_for_bool() {
+        let flags = elixir_erl_flags(vec![
+            "--logger-otp-reports".into(),
+            "true".into(),
+            "--logger-sasl-reports".into(),
+            "false".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec![
+                "-logger",
+                "handle_otp_reports",
+                "true",
+                "-logger",
+                "handle_sasl_reports",
+                "false"
+            ]
+        );
+        let flags2 = elixir_erl_flags(vec![
+            "--logger-otp-reports".into(),
+            "maybe".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert!(erl_pre_of(&flags2).is_empty());
+    }
+
+    #[test]
+    fn elixir_pa_pz_stay_after_extra_not_erl_flags() {
+        let flags = elixir_erl_flags(vec![
+            "-pa".into(),
+            "/p1".into(),
+            "-pz".into(),
+            "/p2".into(),
+            "script.exs".into(),
+        ]);
+        assert!(erl_pre_of(&flags).is_empty());
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["-pa", "/p1", "-pz", "/p2", "script.exs"]
+        );
+    }
+
+    #[test]
+    fn elixir_positional_first_keeps_trailing_flags_after_extra() {
+        let flags = elixir_erl_flags(vec!["foo.exs".into(), "--name".into(), "x".into()]);
+        assert!(erl_pre_of(&flags).is_empty());
+        assert_eq!(elixir_post_of(&flags), vec!["foo.exs", "--name", "x"]);
+    }
+
+    #[test]
+    fn elixir_user_boot_yields_default_no_dot_erlang() {
+        let flags = elixir_erl_flags(vec![
+            "--boot".into(),
+            "myboot".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        let boots: Vec<&String> = flags
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| *f == "-boot" && i + 1 < flags.len())
+            .map(|(i, _)| &flags[i + 1])
+            .collect();
+        assert_eq!(boots, vec!["myboot"]);
+        assert!(!flags.iter().any(|f| f == "no_dot_erlang"));
+    }
+
+    #[test]
+    fn elixir_erl_boot_also_yields_default_no_dot_erlang() {
+        let flags = elixir_erl_flags(vec![
+            "--erl".into(),
+            "-boot mystart".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert!(!flags.iter().any(|f| f == "no_dot_erlang"));
+        assert!(flags.windows(2).any(|w| w == ["-boot", "mystart"]));
+    }
+
+    #[test]
+    fn elixir_no_dist_flags_still_injects_default_boot() {
+        let flags = elixir_erl_flags(vec!["-e".into(), "x".into()]);
+        assert_eq!(&flags[0..3], &["-noshell", "-boot", "no_dot_erlang"]);
+    }
+
+    #[test]
+    fn iex_sname_translates_before_extra_keeps_iex_tail() {
+        let flags = iex_erl_flags(vec![
+            "--sname".into(),
+            "x".into(),
+            "--cookie".into(),
+            "ck".into(),
+            "-S".into(),
+            "mix".into(),
+        ]);
+        assert!(!flags.windows(3).any(|w| w == ["-s", "elixir", "start_cli"]));
+        assert!(flags.windows(2).any(|w| w == ["-user", "elixir"]));
+        assert_eq!(erl_pre_of(&flags), vec!["-sname", "x", "-setcookie", "ck"]);
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["--no-halt", "+iex", "-e", "Mix.CLI.main()", "--"]
+        );
+    }
+
+    #[test]
+    fn elixir_s_mix_runs_the_embedded_mix_entry_point() {
+        let flags = elixir_erl_flags(vec![
+            "--name".into(),
+            "build@host".into(),
+            "-S".into(),
+            "mix".into(),
+            "test".into(),
+            "--trace".into(),
+        ]);
+
+        assert_eq!(erl_pre_of(&flags), vec!["-name", "build@host"]);
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["-e", "Mix.CLI.main()", "--", "test", "--trace"]
+        );
+    }
+
+    #[test]
+    fn elixir_s_only_rewrites_the_bare_mix_launcher() {
+        let other_script = elixir_erl_flags(vec!["-S".into(), "project_tool".into(), "arg".into()]);
+        assert_eq!(
+            elixir_post_of(&other_script),
+            vec!["-S", "project_tool", "arg"]
+        );
+
+        let after_separator =
+            elixir_erl_flags(vec!["--".into(), "-S".into(), "mix".into(), "arg".into()]);
+        assert_eq!(
+            elixir_post_of(&after_separator),
+            vec!["--", "-S", "mix", "arg"]
+        );
+
+        let script_argument = elixir_erl_flags(vec![
+            "program.exs".into(),
+            "-S".into(),
+            "mix".into(),
+            "arg".into(),
+        ]);
+        assert_eq!(
+            elixir_post_of(&script_argument),
+            vec!["program.exs", "-S", "mix", "arg"]
+        );
+    }
+
+    #[test]
+    fn mix_arguments_are_not_reparsed_as_elixir_launcher_flags() {
+        let flags = mix_erl_flags(vec!["--name".into(), "x".into(), "compile".into()]);
+        assert!(erl_pre_of(&flags).is_empty());
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["-e", "Mix.CLI.main()", "--", "--name", "x", "compile"]
+        );
+
+        let flags2 = elixir_erl_flags(vec![
+            "--name".into(),
+            "foo@h".into(),
+            "-S".into(),
+            "mix".into(),
+            "compile".into(),
+        ]);
+        assert_eq!(erl_pre_of(&flags2), vec!["-name", "foo@h"]);
+        assert_eq!(
+            elixir_post_of(&flags2),
+            vec!["-e", "Mix.CLI.main()", "--", "compile"]
+        );
+    }
+
+    #[test]
+    fn elixirc_name_translates_keeps_elixirc_mode_word() {
+        let flags = elixirc_erl_flags(vec!["--name".into(), "x@h".into(), "foo.ex".into()]);
+        assert_eq!(erl_pre_of(&flags), vec!["-name", "x@h"]);
+        assert_eq!(elixir_post_of(&flags), vec!["+elixirc", "foo.ex"]);
+    }
+
+    use erly_etf::Term;
+
+    fn parse_one(s: &str) -> Result<Term, String> {
+        parse_term_arg(s)
+    }
+
+    #[test]
+    fn parse_integer_positive() {
+        let t = parse_one("42").unwrap();
+        assert_eq!(t, Term::SmallInteger(42));
+    }
+
+    #[test]
+    fn parse_integer_negative() {
+        let t = parse_one("-1").unwrap();
+        assert_eq!(t, Term::Integer(-1));
+    }
+
+    #[test]
+    fn parse_integer_zero() {
+        let t = parse_one("0").unwrap();
+        assert_eq!(t, Term::SmallInteger(0));
+    }
+
+    #[test]
+    fn parse_nil() {
+        let t = parse_one("[]").unwrap();
+        assert_eq!(t, Term::Nil);
+    }
+
+    #[test]
+    fn parse_list_of_integers() {
+        let t = parse_one("[1,2,3]").unwrap();
+        let expected = Term::List {
+            elements: vec![
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+                Term::SmallInteger(3),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(t, expected);
+    }
+
+    #[test]
+    fn parse_empty_tuple() {
+        let t = parse_one("{}").unwrap();
+        assert_eq!(t, Term::Tuple(Vec::new()));
+    }
+
+    #[test]
+    fn parse_tuple_with_elements() {
+        let t = parse_one("{1,2}").unwrap();
+        assert_eq!(
+            t,
+            Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)])
+        );
+    }
+
+    #[test]
+    fn parse_tuple_with_quoted_atom_containing_comma() {
+        let t = parse_term_arg("{'a,b'}").unwrap();
+        let expected_atom = erly_symbols::Atom::from_utf8(b"a,b").unwrap();
+        assert_eq!(t, Term::Tuple(vec![Term::Atom(expected_atom)]));
+    }
+
+    #[test]
+    fn parse_list_with_quoted_atom_containing_comma() {
+        let t = parse_term_arg("['a,b', ok]").unwrap();
+        let expected = Term::List {
+            elements: vec![
+                Term::Atom(erly_symbols::Atom::from_utf8(b"a,b").unwrap()),
+                Term::Atom(erly_symbols::Atom::known("ok")),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(t, expected);
+    }
+
+    #[test]
+    fn parse_mfa_valid() {
+        let (m, f, a) = parse_mfa("factorial:fact/1").unwrap();
+        assert_eq!(m, "factorial");
+        assert_eq!(f, "fact");
+        assert_eq!(a, 1);
+    }
+
+    #[test]
+    fn parse_mfa_missing_colon() {
+        assert!(parse_mfa("factorialfact/1").is_err());
+    }
+
+    #[test]
+    fn parse_mfa_missing_slash() {
+        assert!(parse_mfa("factorial:fact").is_err());
+    }
+
+    #[test]
+    fn parse_mfa_bad_arity() {
+        assert!(parse_mfa("factorial:fact/xyz").is_err());
+    }
+
+    #[test]
+    fn parse_unquoted_atom_ok() {
+        let t = parse_one("ok").unwrap();
+        assert!(matches!(t, Term::Atom(_)));
+    }
+
+    #[test]
+    fn parse_quoted_atom() {
+        let t = parse_one("'My Atom'").unwrap();
+        assert!(matches!(t, Term::Atom(_)));
+    }
+
+    #[test]
+    fn atoms_equal_across_calls() {
+        assert_eq!(parse_term_arg("ok").unwrap(), parse_term_arg("ok").unwrap());
+    }
+
+    #[test]
+    fn inspect_ir_lowering_retains_portable_function_identity() {
+        let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+        let module = dreamvm_core_code::beam_loader::load_beam_module(
+            dreamvm_test_fixtures::fixture_bytes("factorial"),
+            &atoms,
+        )
+        .expect("the fixture lowers into a CodeModule");
+
+        assert_eq!(
+            atoms.resolve(module.name_atom).as_deref(),
+            Some("factorial")
+        );
+        assert!(module.functions.iter().any(|function| {
+            function.arity == 1 && atoms.resolve(function.fun_atom).as_deref() == Some("fact")
+        }));
+    }
+}

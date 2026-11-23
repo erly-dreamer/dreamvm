@@ -4,6 +4,7 @@ use super::*;
 
 /// Resolve the cookie when `~/.erlang.cookie` is missing, according to the
 /// configured [`CookieMode`].
+#[cfg(feature = "distribution")]
 pub(super) fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonError> {
     match mode {
         CookieMode::AutoMint => {
@@ -38,6 +39,7 @@ pub(super) fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonE
 /// Handle the case where `~/.erlang.cookie` exists but has wrong Unix
 /// permissions (`mode & 0o077 != 0`), according to the configured
 /// [`CookieMode`].
+#[cfg(feature = "distribution")]
 pub(super) fn resolve_bad_perm_cookie(
     mode: u32,
     cookie_mode: CookieMode,
@@ -97,6 +99,7 @@ pub(super) fn print_banner(config: &VmConfig) {
 
 /// Decide whether to embed EPMD and, if so, bind + serve the in-process erly
 /// EPMD daemon at the configured address.
+#[cfg(feature = "distribution")]
 pub(super) async fn acquire_epmd(
     mode: EpmdMode,
     epmd_addr: SocketAddr,
@@ -127,6 +130,7 @@ pub(super) fn start_custom_epmd(command: &str) -> Result<(), DaemonError> {
 }
 
 /// Resolve the cookie used by one statically named configured node.
+#[cfg(feature = "distribution")]
 pub(super) fn resolve_configured_cookie(config: &VmConfig) -> Result<String, DaemonError> {
     let cookie = match config.cookie.clone() {
         Some(explicit) => explicit,

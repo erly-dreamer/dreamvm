@@ -41,6 +41,7 @@ use dreamvm_core_heap::region::{OldSpace, TrackedBinBox, validate_no_match_ctx_i
 use dreamvm_core_word::{
     AtomTable, FrozenAtomBase, FunIdentity, RawWord, advance_ref_id_past, current_ref_id_watermark,
 };
+#[cfg(feature = "ets")]
 use dreamvm_ets::core_rehost::{AccessMode, EtsTableSnapshot, TableType, WriteConcurrency};
 use ring::rand::SecureRandom as _;
 use sha2::{Digest as _, Sha256};
@@ -280,14 +281,14 @@ struct DetachedRowRecord {
 struct EtsTableRecord {
     id_num: u64,
     tid_ref_id: u64,
-    table_type: TableType,
+    table_type_code: u8,
     named_table: bool,
     name_atom: u32,
     owner_pid: RawWord,
-    access: AccessMode,
+    access_code: u8,
     keypos_1based: usize,
     read_concurrency: bool,
-    write_concurrency: WriteConcurrency,
+    write_concurrency_code: (u8, u32),
     compressed: bool,
     decentralized_counters: bool,
     heir: Option<(RawWord, Option<DetachedRowRecord>)>,
@@ -1241,9 +1242,18 @@ impl CoreVm {
         &mut self,
     ) -> Result<PrevalidatedBootImage, SnapshotCaptureError> {
         let _ = crate::core_vm::retain_core_bif_registrations();
+        #[cfg(feature = "net")]
         let open_sockets = self.socket_registry().open_socket_count();
+        #[cfg(not(feature = "net"))]
+        let open_sockets = 0u64;
+        #[cfg(feature = "ports")]
         let open_ports = self.port_host().active_external_port_count();
+        #[cfg(not(feature = "ports"))]
+        let open_ports = 0usize;
+        #[cfg(feature = "fs")]
         let open_files = self.file_registry().open_handle_count();
+        #[cfg(not(feature = "fs"))]
+        let open_files = 0u64;
         if open_sockets > 0 || open_ports > 0 || open_files > 0 {
             return Err(SnapshotCaptureError::ExternalIoOpenBeforeSnapshot {
                 open_sockets,
@@ -1290,7 +1300,10 @@ impl CoreVm {
 
         let cs = self.code_server();
         let cs_snap = cs.export_boot_snapshot();
+        #[cfg(feature = "ets")]
         let (ets_next_id, ets_snaps) = self.ets_registry().export_boot_snapshot();
+        #[cfg(not(feature = "ets"))]
+        let ets_next_id = 1u64;
         let registered_names = self.dir().export_registered_names();
         let frozen_base = self.atoms().seal_to_frozen_base().map_err(|e| {
             SnapshotCaptureError::ActorCompactionFailed {
@@ -1325,39 +1338,62 @@ impl CoreVm {
             app_env.push((*k, kr_rec, vr_rec));
         }
 
-        let mut ets_tables = Vec::with_capacity(ets_snaps.len());
-        for t in ets_snaps {
-            let owner_label = format!("ets(owner={})", format_pid_label(t.owner_pid));
-            let heir = t.heir.map(|(hp, opt_row)| {
-                (
-                    hp,
-                    opt_row.map(|r| {
-                        bin_interner.record_detached_row(&r, &mut cold_owners, &owner_label)
-                    }),
-                )
-            });
-            let rows = t
-                .rows
-                .iter()
-                .map(|r| bin_interner.record_detached_row(r, &mut cold_owners, &owner_label))
-                .collect();
-            ets_tables.push(EtsTableRecord {
-                id_num: t.id_num,
-                tid_ref_id: t.tid_ref_id,
-                table_type: t.table_type,
-                named_table: t.named_table,
-                name_atom: t.name_atom,
-                owner_pid: t.owner_pid,
-                access: t.access,
-                keypos_1based: t.keypos_1based,
-                read_concurrency: t.read_concurrency,
-                write_concurrency: t.write_concurrency,
-                compressed: t.compressed,
-                decentralized_counters: t.decentralized_counters,
-                heir,
-                rows,
-            });
-        }
+        #[cfg(feature = "ets")]
+        let ets_tables = {
+            let mut tables = Vec::with_capacity(ets_snaps.len());
+            for t in ets_snaps {
+                let owner_label = format!("ets(owner={})", format_pid_label(t.owner_pid));
+                let heir = t.heir.map(|(hp, opt_row)| {
+                    (
+                        hp,
+                        opt_row.map(|r| {
+                            bin_interner.record_detached_row(&r, &mut cold_owners, &owner_label)
+                        }),
+                    )
+                });
+                let rows = t
+                    .rows
+                    .iter()
+                    .map(|r| bin_interner.record_detached_row(r, &mut cold_owners, &owner_label))
+                    .collect();
+                let table_type_code = match t.table_type {
+                    TableType::Set => 0,
+                    TableType::OrderedSet => 1,
+                    TableType::Bag => 2,
+                    TableType::DuplicateBag => 3,
+                };
+                let access_code = match t.access {
+                    AccessMode::Public => 0,
+                    AccessMode::Protected => 1,
+                    AccessMode::Private => 2,
+                };
+                let write_concurrency_code = match t.write_concurrency {
+                    WriteConcurrency::Off => (0, 0),
+                    WriteConcurrency::On => (1, 0),
+                    WriteConcurrency::Auto => (2, 0),
+                    WriteConcurrency::ExplicitLocks(n) => (3, n),
+                };
+                tables.push(EtsTableRecord {
+                    id_num: t.id_num,
+                    tid_ref_id: t.tid_ref_id,
+                    table_type_code,
+                    named_table: t.named_table,
+                    name_atom: t.name_atom,
+                    owner_pid: t.owner_pid,
+                    access_code,
+                    keypos_1based: t.keypos_1based,
+                    read_concurrency: t.read_concurrency,
+                    write_concurrency_code,
+                    compressed: t.compressed,
+                    decentralized_counters: t.decentralized_counters,
+                    heir,
+                    rows,
+                });
+            }
+            tables
+        };
+        #[cfg(not(feature = "ets"))]
+        let ets_tables = Vec::new();
 
         let mut actors = Vec::with_capacity(actor_snaps.len());
         for a in actor_snaps {
@@ -1681,37 +1717,60 @@ impl CoreVm {
             atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
             crate::core_vm::install_code_path_hooks(&mut cs, &code_path);
 
-            let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
-                Arc::clone(&atoms),
-            ));
-            let ets_snaps: Vec<EtsTableSnapshot> = image
-                .ets_tables
-                .iter()
-                .map(|t| EtsTableSnapshot {
-                    id_num: t.id_num,
-                    tid_ref_id: t.tid_ref_id,
-                    table_type: t.table_type,
-                    named_table: t.named_table,
-                    name_atom: t.name_atom,
-                    owner_pid: t.owner_pid,
-                    access: t.access,
-                    keypos_1based: t.keypos_1based,
-                    read_concurrency: t.read_concurrency,
-                    write_concurrency: t.write_concurrency,
-                    compressed: t.compressed,
-                    decentralized_counters: t.decentralized_counters,
-                    heir: t
-                        .heir
-                        .as_ref()
-                        .map(|(hp, opt_r)| (*hp, opt_r.as_ref().map(&resolve_row))),
-                    rows: t.rows.iter().map(&resolve_row).collect(),
-                })
-                .collect();
-            ets_registry
-                .restore_boot_snapshot(image.ets_next_id, ets_snaps)
-                .map_err(|e| {
-                    SnapshotDecodeError::RehydrateFailed(format!("ETS restore failed: {e:?}"))
-                })?;
+            #[cfg(feature = "ets")]
+            let ets_registry = {
+                let reg = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
+                    Arc::clone(&atoms),
+                ));
+                let ets_snaps: Vec<EtsTableSnapshot> = image
+                    .ets_tables
+                    .iter()
+                    .map(|t| EtsTableSnapshot {
+                        id_num: t.id_num,
+                        tid_ref_id: t.tid_ref_id,
+                        table_type: match t.table_type_code {
+                            1 => TableType::OrderedSet,
+                            2 => TableType::Bag,
+                            3 => TableType::DuplicateBag,
+                            _ => TableType::Set,
+                        },
+                        named_table: t.named_table,
+                        name_atom: t.name_atom,
+                        owner_pid: t.owner_pid,
+                        access: match t.access_code {
+                            0 => AccessMode::Public,
+                            2 => AccessMode::Private,
+                            _ => AccessMode::Protected,
+                        },
+                        keypos_1based: t.keypos_1based,
+                        read_concurrency: t.read_concurrency,
+                        write_concurrency: match t.write_concurrency_code {
+                            (1, _) => WriteConcurrency::On,
+                            (2, _) => WriteConcurrency::Auto,
+                            (3, n) => WriteConcurrency::ExplicitLocks(n),
+                            _ => WriteConcurrency::Off,
+                        },
+                        compressed: t.compressed,
+                        decentralized_counters: t.decentralized_counters,
+                        heir: t
+                            .heir
+                            .as_ref()
+                            .map(|(hp, opt_r)| (*hp, opt_r.as_ref().map(&resolve_row))),
+                        rows: t.rows.iter().map(&resolve_row).collect(),
+                    })
+                    .collect();
+                reg.restore_boot_snapshot(image.ets_next_id, ets_snaps)
+                    .map_err(|e| {
+                        SnapshotDecodeError::RehydrateFailed(format!("ETS restore failed: {e:?}"))
+                    })?;
+                reg
+            };
+            #[cfg(not(feature = "ets"))]
+            if !image.ets_tables.is_empty() {
+                return Err(SnapshotDecodeError::RehydrateFailed(
+                    "snapshot contains ETS tables, which require feature `ets`".to_owned(),
+                ));
+            }
 
             let max_actor_sched = image
                 .actors
@@ -1799,6 +1858,7 @@ impl CoreVm {
                 Arc::clone(&atoms),
                 cs_arc,
                 code_path,
+                #[cfg(feature = "ets")]
                 ets_registry,
                 effective_cfg,
                 image.kernel_io_ready,
@@ -2054,30 +2114,17 @@ fn decode_cold_descriptor(
 fn encode_ets_table_rec(out: &mut Vec<u8>, t: &EtsTableRecord) {
     write_u64(out, t.id_num);
     write_u64(out, t.tid_ref_id);
-    out.push(match t.table_type {
-        TableType::Set => 0,
-        TableType::OrderedSet => 1,
-        TableType::Bag => 2,
-        TableType::DuplicateBag => 3,
-    });
+    out.push(t.table_type_code);
     write_bool(out, t.named_table);
     write_u32(out, t.name_atom);
     write_u64(out, t.owner_pid.0);
-    out.push(match t.access {
-        AccessMode::Public => 0,
-        AccessMode::Protected => 1,
-        AccessMode::Private => 2,
-    });
+    out.push(t.access_code);
     write_u32(out, t.keypos_1based as u32);
     write_bool(out, t.read_concurrency);
-    match t.write_concurrency {
-        WriteConcurrency::Off => out.push(0),
-        WriteConcurrency::On => out.push(1),
-        WriteConcurrency::Auto => out.push(2),
-        WriteConcurrency::ExplicitLocks(n) => {
-            out.push(3);
-            write_u32(out, n);
-        }
+    let (wc_tag, wc_locks) = t.write_concurrency_code;
+    out.push(wc_tag);
+    if wc_tag == 3 {
+        write_u32(out, wc_locks);
     }
     write_bool(out, t.compressed);
     write_bool(out, t.decentralized_counters);
@@ -2104,11 +2151,8 @@ fn encode_ets_table_rec(out: &mut Vec<u8>, t: &EtsTableRecord) {
 fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, SnapshotDecodeError> {
     let id_num = cur.read_u64()?;
     let tid_ref_id = cur.read_u64()?;
-    let table_type = match cur.read_u8()? {
-        0 => TableType::Set,
-        1 => TableType::OrderedSet,
-        2 => TableType::Bag,
-        3 => TableType::DuplicateBag,
+    let table_type_code = match cur.read_u8()? {
+        v @ 0..=3 => v,
         v => {
             return Err(SnapshotDecodeError::CorruptPayload(format!(
                 "bad EtsTableType {v}"
@@ -2118,10 +2162,8 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
     let named_table = cur.read_bool()?;
     let name_atom = cur.read_u32()?;
     let owner_pid = RawWord(cur.read_u64()?);
-    let access = match cur.read_u8()? {
-        0 => AccessMode::Public,
-        1 => AccessMode::Protected,
-        2 => AccessMode::Private,
+    let access_code = match cur.read_u8()? {
+        v @ 0..=2 => v,
         v => {
             return Err(SnapshotDecodeError::CorruptPayload(format!(
                 "bad AccessMode {v}"
@@ -2130,11 +2172,9 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
     };
     let keypos_1based = cur.read_u32()? as usize;
     let read_concurrency = cur.read_bool()?;
-    let write_concurrency = match cur.read_u8()? {
-        0 => WriteConcurrency::Off,
-        1 => WriteConcurrency::On,
-        2 => WriteConcurrency::Auto,
-        3 => WriteConcurrency::ExplicitLocks(cur.read_u32()?),
+    let write_concurrency_code = match cur.read_u8()? {
+        v @ 0..=2 => (v, 0),
+        3 => (3, cur.read_u32()?),
         v => {
             return Err(SnapshotDecodeError::CorruptPayload(format!(
                 "bad WriteConcurrency {v}"
@@ -2162,14 +2202,14 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
     Ok(EtsTableRecord {
         id_num,
         tid_ref_id,
-        table_type,
+        table_type_code,
         named_table,
         name_atom,
         owner_pid,
-        access,
+        access_code,
         keypos_1based,
         read_concurrency,
-        write_concurrency,
+        write_concurrency_code,
         compressed,
         decentralized_counters,
         heir,

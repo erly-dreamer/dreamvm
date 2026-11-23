@@ -552,6 +552,91 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         }
     }
 
+    // Verify that `dreamvm` and `dreamvm-runner` under `--no-default-features
+    // --features mobile-aot` include `dreamvm-core-jit` (`aot-runtime`) while
+    // pulling zero `cranelift-*` and zero `memmap2` packages, and lint cleanly.
+    for mobile_pkg in ["dreamvm", "dreamvm-runner"] {
+        let tree_out = Command::new("cargo")
+            .current_dir(&root.workspace_root)
+            .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+            .args([
+                "tree",
+                "--frozen",
+                "-p",
+                mobile_pkg,
+                "--no-default-features",
+                "--features",
+                "mobile-aot",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+            ])
+            .output()
+            .map_err(|error| {
+                format!("failed to inspect `{mobile_pkg}` mobile-aot dependency tree: {error}")
+            })?;
+        if !tree_out.status.success() {
+            return Err(format!(
+                "`cargo tree` failed for `{mobile_pkg}` mobile-aot:\n{}",
+                String::from_utf8_lossy(&tree_out.stderr)
+            ));
+        }
+        let tree_stdout = String::from_utf8_lossy(&tree_out.stdout);
+        let mut saw_core_jit = false;
+        let mut forbidden_jit_pkgs = Vec::new();
+        for line in tree_stdout.lines() {
+            let Some(pkg) = line.split_whitespace().next() else {
+                continue;
+            };
+            if pkg == "dreamvm-core-jit" {
+                saw_core_jit = true;
+            }
+            if pkg.starts_with("cranelift") || pkg == "memmap2" {
+                forbidden_jit_pkgs.push(pkg.to_owned());
+            }
+        }
+        forbidden_jit_pkgs.sort();
+        forbidden_jit_pkgs.dedup();
+        if !saw_core_jit {
+            return Err(format!(
+                "`{mobile_pkg}` mobile-aot graph must include `dreamvm-core-jit` (`aot-runtime`)"
+            ));
+        }
+        if !forbidden_jit_pkgs.is_empty() {
+            return Err(format!(
+                "`{mobile_pkg}` mobile-aot graph must contain zero cranelift/memmap2 packages, found: {forbidden_jit_pkgs:?}"
+            ));
+        }
+    }
+
+    let mobile_aot_clippy = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "clippy",
+            "--frozen",
+            "-p",
+            "dreamvm",
+            "-p",
+            "dreamvm-runner",
+            "--no-default-features",
+            "--features",
+            "mobile-aot",
+            "--lib",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .status()
+        .map_err(|error| format!("failed to lint mobile-aot packages: {error}"))?;
+    if !mobile_aot_clippy.success() {
+        return Err(format!(
+            "mobile-aot clippy failed (exit {})",
+            mobile_aot_clippy.code().unwrap_or(-1)
+        ));
+    }
+
     // The workspace clippy pass exercises the default BEAM-enabled facade.
     // Check the native-only facade as a primary package too, so warnings in
     // feature-gated code fail the same gate instead of merely appearing while

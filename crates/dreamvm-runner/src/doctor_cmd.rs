@@ -149,11 +149,11 @@ fn build_cli_compat_report(
     let native_target = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
     dreamvm_host_runtime::compat_report::CompatReport::with_capabilities(
         dreamvm_host_runtime::compat_report::RuntimeCapabilities {
-            jit: native_target,
-            aot: native_target,
-            distribution: true,
-            rustler: true,
-            native_processes: true,
+            jit: cfg!(feature = "jit") && native_target,
+            aot: cfg!(feature = "aot") && native_target,
+            distribution: cfg!(feature = "distribution"),
+            rustler: cfg!(feature = "rustler-compat"),
+            native_processes: cfg!(feature = "native-processes"),
             c_openssl: cfg!(feature = "c-openssl"),
             c_pcre2: cfg!(feature = "c-pcre2"),
             runtime_profile: runtime_profile_label(bundle.profile()).to_owned(),
@@ -370,6 +370,10 @@ fn write_report_bytes(bytes: &[u8]) -> Result<(), std::io::Error> {
 
 /// Run all doctor checks (or `--compat` compatibility reporting).
 /// Returns exit code (0 = all pass, 1 = some fail).
+///
+/// # Panics
+///
+/// Panics only if serializing the static doctor JSON report struct fails.
 pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::process::ExitCode {
     if args.compat {
         let report = build_cli_compat_report(bundle);

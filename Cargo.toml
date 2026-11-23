@@ -13,6 +13,7 @@ members = [
     # modules (layer 7). Runtime selection and admission remain downstream.
     "crates/dreamvm-bif-erlang",
     "crates/dreamvm",
+    "crates/dreamvm-runner",
     "crates/dreamvm-cli",
     "crates/dreamvm-test-harness",
     "crates/dreamvm-test-fixtures",
@@ -119,6 +120,7 @@ dreamvm-embedded-bundles = { path = "crates/dreamvm-embedded-bundles", version =
 dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.1.0-dev" }
 dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.1.0-dev" }
 dreamvm-dev-reload = { path = "crates/dreamvm-dev-reload", version = "0.1.0-dev" }
+dreamvm-runner = { path = "crates/dreamvm-runner", version = "0.1.0-dev" }
 dreamvm-os-signal = { path = "crates/dreamvm-os-signal", version = "0.1.0-dev" }
 # erly foundation crates consumed via path dependency. DREAM v0.1
 # consumes the pre-concurrency foundation tier only; later milestones

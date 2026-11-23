@@ -44,6 +44,7 @@ use crate::{EXIT_EXCEPTION, EXIT_SUCCESS, EXIT_USAGE};
 /// Arguments for `dreamvm cluster`.
 #[derive(Args, Debug)]
 pub struct ClusterArgs {
+    /// Selected cluster subcommand.
     #[command(subcommand)]
     pub what: ClusterWhat,
 }
@@ -93,6 +94,7 @@ pub struct RpcArgs {
         default_value = "dream_probe@127.0.0.1"
     )]
     pub name: String,
+    /// Shared distribution cookie and EPMD address options.
     #[command(flatten)]
     pub dial: DialArgs,
     /// Per-RPC timeout in milliseconds.
@@ -130,6 +132,7 @@ pub struct GlobalConvergeArgs {
         default_value = "dream_gprobe@127.0.0.1"
     )]
     pub name: String,
+    /// Shared distribution cookie and EPMD address options.
     #[command(flatten)]
     pub dial: DialArgs,
     /// Per-RPC timeout in milliseconds. `global:register_name/2` runs a
@@ -152,6 +155,7 @@ pub struct AppStatusArgs {
         default_value = "dream_probe@127.0.0.1"
     )]
     pub name: String,
+    /// Shared distribution cookie and EPMD address options.
     #[command(flatten)]
     pub dial: DialArgs,
 }
@@ -169,6 +173,7 @@ pub struct ProbeArgs {
         default_value = "dream_probe@127.0.0.1"
     )]
     pub name: String,
+    /// Shared distribution cookie and EPMD address options.
     #[command(flatten)]
     pub dial: DialArgs,
 }

@@ -369,7 +369,11 @@ pub(super) fn resolve_config(
         .as_deref()
         .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
 
-    let mut file = load_dream_toml(args.config.as_deref())?;
+    let mut file = load_dream_toml_for_runtime(
+        args.config.as_deref(),
+        args.profile.as_deref(),
+        dreamvm_config::unified::SubcommandKind::Daemon,
+    )?;
 
     // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
     // a loud usage error here, not a silent fall-back to the file/default at
@@ -839,25 +843,210 @@ pub(super) fn collect_vm_args_flags(
     Ok(vm_flags)
 }
 
-/// Load the `dream.toml`, honouring `--config` then default-discovering a
-/// `dream.toml` in the current directory. A malformed file is a loud usage
-/// error (operator-facing dev tooling: fail fast with a clear diagnostic).
-pub(super) fn load_dream_toml(explicit: Option<&Path>) -> Result<DreamToml, DaemonError> {
-    let path = match explicit {
-        Some(p) => Some(p.to_path_buf()),
-        None => {
-            let default = PathBuf::from("dream.toml");
-            default.is_file().then_some(default)
-        }
+/// Returns `true` when raw TOML uses legacy runtime section names (`[dist]`, `[code]`, `[boot]`, etc.)
+/// emitted by legacy test harnesses (`dreamvm-acceptance`), allowing fallback to [`DreamToml::parse`]
+/// while keeping strict `#[serde(deny_unknown_fields)]` typo rejection on both schemas.
+pub(crate) fn raw_toml_uses_legacy_sections(text: &str) -> bool {
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return false;
     };
-    match path {
-        Some(p) => {
-            let text = std::fs::read_to_string(&p)
-                .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", p.display())))?;
-            DreamToml::parse(&text).map_err(|e| DaemonError::usage(format!("{}: {e}", p.display())))
-        }
-        None => Ok(DreamToml::default()),
+    let Some(tbl) = val.as_table() else {
+        return false;
+    };
+    const LEGACY_KEYS: &[&str] = &[
+        "node",
+        "cookie",
+        "code",
+        "boot",
+        "dist",
+        "cluster",
+        "scheduler",
+        "security",
+        "health",
+        "crashdump",
+        "native",
+        "release",
+        "heart_command",
+        "dirty_io_schedulers",
+    ];
+    tbl.keys().any(|k| {
+        LEGACY_KEYS.contains(&k.as_str())
+            && !(k == "node" && tbl.get("node").is_some_and(toml::Value::is_table))
+    })
+}
+
+/// Converts a resolved [`dreamvm_config::unified::ResolvedDreamConfig`] into a [`DreamToml`] file-rung
+/// structure so `vm.args`, `RELEASE_*`, `sys.config`, and CLI overrides layer cleanly on top.
+pub(crate) fn unified_resolved_to_dream_toml(
+    resolved: &dreamvm_config::unified::ResolvedDreamConfig,
+) -> DreamToml {
+    use dreamvm_config::unified::ConfigRung;
+    let e = &resolved.effective;
+    let is_non_default = |key: &str| {
+        resolved
+            .provenance_of(key)
+            .is_some_and(|r| !matches!(r, ConfigRung::Default | ConfigRung::Env(_)))
+    };
+    let mut dt = DreamToml::default();
+    if is_non_default("node.name") {
+        dt.node = e.node_name.clone();
     }
+    if is_non_default("node.cookie") {
+        dt.cookie = e.cookie.clone();
+    }
+    dt.code.paths = e.code_paths.clone();
+    dt.logging.level = is_non_default("logging.level").then(|| e.log_level.clone());
+    dt.logging.ring_capacity =
+        is_non_default("logging.ring_capacity").then_some(e.log_ring_capacity);
+    dt.logging.format = is_non_default("logging.format").then(|| e.log_format.clone());
+    dt.logging.file = is_non_default("logging.file")
+        .then(|| e.log_file.clone())
+        .flatten();
+    dt.logging.max_no_bytes = e.log_rotation.map(|r| r.max_no_bytes);
+    dt.logging.max_no_files = e.log_rotation.map(|r| r.max_no_files);
+    dt.crashdump.enabled =
+        is_non_default("observability.crashdump.enabled").then_some(e.crashdump.enabled);
+    dt.crashdump.path = is_non_default("observability.crashdump.path")
+        .then(|| e.crashdump.path.clone())
+        .flatten();
+    dt.crashdump.dump_seconds = is_non_default("observability.crashdump.timeout")
+        .then_some(e.crashdump.dump_seconds)
+        .flatten();
+    dt.crashdump.format = is_non_default("observability.crashdump.format")
+        .then(|| e.crashdump.format.as_str().to_owned());
+    dt.scheduler.schedulers = e.schedulers;
+    dt.scheduler.max_processes =
+        is_non_default("limits.max_processes").then_some(e.max_processes as u64);
+    dt.scheduler.max_ets_tables = is_non_default("limits.max_ets_tables")
+        .then(|| u32::try_from(e.max_ets_tables).unwrap_or(u32::MAX));
+    dt.dist.port_min = e.port_range.map(|(lo, _)| lo);
+    dt.dist.port_max = e.port_range.map(|(_, hi)| hi);
+    dt.dist.tls_cert = e.node_tls.as_ref().map(|tls| tls.cert.clone());
+    dt.dist.tls_key = e.node_tls.as_ref().map(|tls| tls.key.clone());
+    dt.dist.tls_ca = e.node_tls.as_ref().map(|tls| tls.ca.clone());
+    dt.dist.tls_verify = e.node_tls.as_ref().map(|tls| match tls.verify {
+        dreamvm_config::DistTlsVerify::MutualAuth => "mutual".to_owned(),
+        dreamvm_config::DistTlsVerify::ServerAuth => "server".to_owned(),
+    });
+    dt.dist.epmd = e.epmd.map(|a| a.to_string());
+    dt.dist.epmd_mode = is_non_default("node.epmd_mode")
+        .then(|| e.epmd_mode.to_legacy_epmd_mode().as_str().to_owned());
+    dt.cluster.seed_nodes = e.seed_nodes.clone();
+    dt.boot.start_apps = e.start_apps.clone();
+    dt.health.enabled =
+        is_non_default("observability.health_bind").then_some(e.health_bind.is_some());
+    dt.health.bind = e.health_bind.map(|a| a.to_string());
+    dt.security.cookie_mode =
+        is_non_default("node.cookie_mode").then(|| e.cookie_mode.as_str().to_owned());
+    dt
+}
+
+/// Load `dream.toml` (honoring `--config`, `DREAM_CONFIG`, `--profile`, `DREAM_PROFILE`,
+/// `[profiles.*]`, `[targets.*]`, and `dream.local.toml`), failing loudly when an explicit
+/// `--config` or `DREAM_CONFIG` path is missing.
+pub(crate) fn load_dream_toml_for_runtime(
+    explicit: Option<&Path>,
+    profile: Option<&str>,
+    subcommand: dreamvm_config::unified::SubcommandKind,
+) -> Result<DreamToml, DaemonError> {
+    use dreamvm_config::unified::{
+        UnifiedCliOverrides, UnifiedDreamToml, UnifiedEnvOverrides, UnifiedResolveInputs,
+        host_target_triple, resolve_unified,
+    };
+
+    let env_cfg = std::env::var_os("DREAM_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let chosen_explicit = explicit.map(Path::to_path_buf).or(env_cfg);
+
+    // If an explicit file was requested and uses legacy runtime sections, parse via DreamToml;
+    // if missing, fail loudly without falling back!
+    if let Some(ref exp_path) = chosen_explicit {
+        let text = std::fs::read_to_string(exp_path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", exp_path.display())))?;
+        if UnifiedDreamToml::parse(&text).is_err() && raw_toml_uses_legacy_sections(&text) {
+            return DreamToml::parse(&text)
+                .map_err(|e| DaemonError::usage(format!("{}: {e}", exp_path.display())));
+        }
+    }
+
+    let base_path = PathBuf::from("dream.toml");
+    if chosen_explicit.is_none() && base_path.is_file() {
+        let text = std::fs::read_to_string(&base_path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", base_path.display())))?;
+        if UnifiedDreamToml::parse(&text).is_err() && raw_toml_uses_legacy_sections(&text) {
+            return DreamToml::parse(&text)
+                .map_err(|e| DaemonError::usage(format!("{}: {e}", base_path.display())));
+        }
+    }
+
+    let u_env = UnifiedEnvOverrides::from_process_env()
+        .map_err(|e| DaemonError::usage(e.to_string()))?;
+    let u_cli = UnifiedCliOverrides {
+        profile: profile.map(str::to_owned),
+        config_path: explicit.map(Path::to_path_buf),
+        ..UnifiedCliOverrides::default()
+    };
+
+    let base_file = if base_path.is_file() {
+        let raw = std::fs::read_to_string(&base_path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", base_path.display())))?;
+        Some(
+            UnifiedDreamToml::parse(&raw)
+                .map_err(|e| DaemonError::usage(format!("{}: {e}", base_path.display())))?,
+        )
+    } else {
+        None
+    };
+
+    let local_path = PathBuf::from("dream.local.toml");
+    let local_file = if subcommand.allows_local_override() && local_path.is_file() {
+        let raw = std::fs::read_to_string(&local_path).map_err(|e| {
+            DaemonError::usage(format!("cannot read {}: {e}", local_path.display()))
+        })?;
+        Some(
+            UnifiedDreamToml::parse(&raw)
+                .map_err(|e| DaemonError::usage(format!("{}: {e}", local_path.display())))?,
+        )
+    } else {
+        None
+    };
+
+    let runtime_file = if let Some(rt_path) = chosen_explicit {
+        let raw = std::fs::read_to_string(&rt_path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", rt_path.display())))?;
+        let parsed = UnifiedDreamToml::parse(&raw)
+            .map_err(|e| DaemonError::usage(format!("{}: {e}", rt_path.display())))?;
+        Some((rt_path, parsed))
+    } else {
+        None
+    };
+
+    if base_file.is_none() && local_file.is_none() && runtime_file.is_none() {
+        return Ok(DreamToml::default());
+    }
+
+    let resolved = resolve_unified(&UnifiedResolveInputs {
+        subcommand,
+        cli: u_cli,
+        env: u_env,
+        runtime_file,
+        local_file,
+        base_file,
+        host_target: Some(host_target_triple().to_owned()),
+    })
+    .map_err(|e| DaemonError::usage(e.to_string()))?;
+
+    Ok(unified_resolved_to_dream_toml(&resolved))
+}
+
+#[allow(dead_code)]
+pub(super) fn load_dream_toml(explicit: Option<&Path>) -> Result<DreamToml, DaemonError> {
+    load_dream_toml_for_runtime(
+        explicit,
+        None,
+        dreamvm_config::unified::SubcommandKind::Daemon,
+    )
 }
 
 /// Parse the forward-compat OTP flags (a `--vm-args` file plus any inline

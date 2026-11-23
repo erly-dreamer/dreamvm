@@ -5,12 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The DREAM command-line entry point: run a .beam, the erl-style daemon node-runner, the interactive erl shell, cluster/doctor probes, and crashdump inspection"
+description = "The DREAM developer workstation CLI: init, new, build, dev, test, debug, mcp, lint, and runtime delegation over dreamvm-runner"
 
-# The bulk of the CLI is a library so `dreamvm build` (E1 assembly,
-# docs/reference/rust-sdk/assembly.md) can generate a thin bin crate that links
-# the operator's declared native crates and delegates to `dreamvm_cli::run()`.
-# The `dreamvm` binary itself is a three-line shim over the same entry point.
 [lib]
 name = "dreamvm_cli"
 path = "src/lib.rs"
@@ -20,192 +16,79 @@ name = "dreamvm"
 path = "src/main.rs"
 
 [dependencies]
-inventory = { workspace = true }
-dreamvm = { path = "../dreamvm", default-features = false }
-dreamvm-alloc = { path = "../dreamvm-alloc" }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+clap = { workspace = true }
+dreamvm = { path = "../dreamvm", default-features = false, features = ["server"] }
 dreamvm-build = { path = "../dreamvm-build" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }
-dreamvm-embedded-bundles = { workspace = true, default-features = false }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
-dreamvm-ets = { path = "../dreamvm-ets" }
-dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
-dreamvm-core-jit = { path = "../dreamvm-core-jit" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-dev-reload = { workspace = true }
-# `beam` supplies the `dreamvm:spawn_native/2,3` host for registered Rust children.
+dreamvm-embedded-bundles = { workspace = true, default-features = false }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["beam"] }
 dreamvm-logging = { path = "../dreamvm-logging" }
-dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-runner = { workspace = true, default-features = false, features = ["server"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
-erly-beam-format = { workspace = true }
-erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
-erly-erl-term = { workspace = true }
-erly-crashdump = { workspace = true, features = ["serde"] }
-erly-release = { workspace = true }
-erly-cookie = { workspace = true }
-erly-etf = { workspace = true }
-erly-dialect = { workspace = true }
 erly-symbols = { workspace = true }
-# The `erl_call` compatibility entry's term surface: `-a 'Mod Fun Args'` is
-# parsed with the same `ei_format` dialect scanner the C tool uses, and every
-# result term is rendered by the `ei_print_term` port rather than a Rust
-# `Debug` shape, so scripts reading `erl_call` output see identical bytes.
-erly-ei-term = { workspace = true }
-erly-ei-print = { workspace = true }
-clap = { workspace = true }
-# `dreamvm build` (E1): parse dream.build.toml, emit the generated bin crate's
-# Cargo.toml, and hash the manifest + lockfile for dreamvm:build_info/0.
-toml = { workspace = true }
-serde = { workspace = true }
-sha2 = { workspace = true }
-# `dreamvm build` generates the thin bin crate into a self-cleaning temp dir
-# (unless --eject names a path).
-tempfile = { workspace = true }
-# `dreamvm build` extracts the bundled unpublished DREAM + erly workspaces
-# into the generated Cargo project so ejected projects remain copyable.
-zip = { workspace = true }
-# Pinned producer tools are downloaded from their official release assets when
-# neither the verified cache nor a matching host executable is available.
 flate2 = { workspace = true }
-tar = { workspace = true }
-ureq = { workspace = true }
-# `dreamvm lint` / the `dreamvm build` warn hook (E6, docs/reference/native-lints.md):
-# the Tier-A footgun scanner parses each native `.rs` with `syn` and walks it with
-# the `visit` recursor. `span-locations` on `proc-macro2` turns node spans into the
-# file:line:col a finding reports. `serde_json` reads `cargo metadata` to locate a
-# manifest-named native crate's source tree for the post-build scan.
-syn = { workspace = true, features = ["visit"] }
 proc-macro2 = { workspace = true, features = ["span-locations"] }
-serde_json = { workspace = true }
-# Structured diagnostics for the daemon: tracing::warn!/info! on accepted-but-
-# not-yet-wired VM flags (`+P`, `+Q`, etc.) so the operator sees the flag was
-# received without bringing the node down (warn-and-continue policy).
-tracing = { workspace = true }
-thiserror = { workspace = true }
-# SIGHUP log-fd reopen: dup2_stderr + open for rename-and-create logrotate support.
-# The "stdio" feature exposes rustix::stdio::dup2_stderr (safe wrapper for dup2(2)).
-# rustix is safe Rust and does not require the `unsafe` crate feature gate (ADR 0009).
 rustix = { workspace = true }
-# cluster status: direct dist + RPC path for querying a live peer node.
-# Uses erly-erldist-tokio (already a transitive dep) + the tokio RPC state
-# machine so the CLI can issue erlang:nodes/1 + erlang:statistics(uptime)
-# RPC calls over a transient dist connection without a running scheduler.
-erly-erldist-tokio = { workspace = true }
-erly-rpc-tokio = { workspace = true }
-erly-rpc = { workspace = true }
-# The daemon needs a tokio runtime to drive the async node (listen / accept /
-# poll) plus SIGTERM/SIGINT handling, so it adds the `signal` feature on top of
-# the workspace set (additive; does not affect other crates).
-tokio = { workspace = true, features = ["signal"] }
-# Optional global allocators for workloads dominated by term allocation.
-# Their per-thread heaps recycle the fixed-size `Rc<Boxed>` blocks implicated
-# by process-row profiles. Both build vendored C libraries
-# (libmimalloc-sys / tikv-jemalloc-sys) -- fine for an experiment binary; a
-# default flip needs the ADR 0021 necessary-FFI adjudication. Wired via the
-# `alloc-mimalloc` / `alloc-jemalloc` features below.
-mimalloc = { version = "0.1", optional = true }
-tikv-jemallocator = { version = "0.6", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+syn = { workspace = true, features = ["visit"] }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+ureq = { workspace = true }
+zip = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# `erl -configfd` transfers ownership of an inherited POSIX descriptor to the
-# VM. nix's safe `close` wrapper lets the CLI honor that ownership contract
-# without opening an unsafe-code exception in this composition crate.
-#
-# `erl_call` needs two more safe wrappers: `unistd::gethostname` (the local
-# host part of its own hidden node name, as `ei_connect_xinit` uses) and
-# `unistd::alarm` (`-timeout Secs`, which OTP arms with `alarm(2)` and lets
-# SIGALRM's default disposition kill the process -- the exit status scripts
-# observe).
-nix = { version = "0.31", default-features = false, features = [
-    "hostname",
-    "signal",
-] }
-# Standalone `to_erl` must turn SIGINT into OTP's break byte and forward every
-# post-handshake SIGWINCH without leaving the caller's terminal in its attached
-# mode. The iterator owns and unregisters those handlers without an unsafe
-# signal-handler block in this safe composition crate.
-dreamvm-os-signal = { workspace = true }
-signal-hook = { workspace = true }
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [features]
-# Ordinary execution uses the selected process heap and interpreter, with the
-# bounded native default candidate selected by dreamvm-core-jit.
-# The shipped executable embeds OTP, Elixir, and the assembly source bundle,
-# and uses jemalloc. The alloc-jemalloc and alloc-mimalloc features are
-# mutually exclusive; omitting both selects the system allocator.
 default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
-unsafe-jit = []
-test-observability = []
-# Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app
-# resources) into the binary as a hybrid ZIP, so `dreamvm` boots with no OTP
-# install on disk and no DREAM_OTP_ROOT set. DEFAULT ON. Owned by
-# `dreamvm-embedded-bundles` and forwarded here.
-embedded-otp = ["dreamvm-embedded-bundles/embedded-otp"]
-# Embed the pinned Elixir stdlib (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin`
-# + each app's `priv`) into the binary as a compressed (deflate) ZIP, mirroring
-# `embedded-otp`, so `elixir`/`iex`/`mix` run with no Elixir install on disk and
-# no DREAM_ELIXIR_ROOT set. DEFAULT ON. Owned by `dreamvm-embedded-bundles` and
-# forwarded here.
-embedded-elixir = ["embedded-otp", "dreamvm-embedded-bundles/embedded-elixir"]
-# Bundle the unpublished DREAM + erly Cargo sources required by `dreamvm build`.
-# Distribution builds keep this enabled. A custom minimal CLI may disable it,
-# in which case the build subcommand fails with an actionable error.
+test-observability = ["dreamvm-runner/test-observability"]
+embedded-otp = [
+    "dreamvm-runner/embedded-otp",
+    "dreamvm-embedded-bundles/embedded-otp",
+]
+embedded-elixir = [
+    "embedded-otp",
+    "dreamvm-runner/embedded-elixir",
+    "dreamvm-embedded-bundles/embedded-elixir",
+]
 embedded-source = []
-# Enable the OOM crashdump hook via `std::alloc::set_alloc_error_hook`.
-# Requires the `alloc_error_hook` Rust nightly feature (tracking issue #51245);
-# the feature is OFF by default so the binary compiles on stable Rust.
-# Enable once the feature stabilises or on a nightly build:
-#   cargo build -p dreamvm-cli --features oom-hook
-# OTP reference: erts/emulator/beam/erl_alloc.c::erts_alloc_error.
-oom-hook = []
-# Global-allocator selection (mutually exclusive -- enabling both is a
-# compile_error in main.rs). Swaps the process allocator to a per-thread pooling
-# allocator that recycles the boxed-term alloc/free churn
-# (docs/perf/runs/msgcopy-alloc-2026-07-10.md) without touching the term layer.
-# alloc-jemalloc is now DEFAULT-ON (see the `default` block above; ADR 0028
-# increment 1, docs/perf/runs/jemalloc-decision-2026-07-11.md). alloc-mimalloc
-# is the OPT-IN alternative for compile-heavy workflows (its -7% on mix-compile
-# is real, at +5-14% RSS); build it with:
-#   cargo build --release -p dreamvm-cli --no-default-features \
-#     --features embedded-otp,embedded-elixir,embedded-source,alloc-mimalloc
-# Necessary-FFI adjudication ADR 0021; evidence bar ADR 0009; the experiment
-# history is docs/perf/runs/allocator-experiment-2026-07-10.md.
-alloc-mimalloc = ["dep:mimalloc"]
-alloc-jemalloc = ["dep:tikv-jemallocator", "dreamvm-alloc/jemalloc"]
-# Curated default-off C backends, forwarded to the shipped executable per
-# ADR 0041. `c-backends` turns on both; take them individually when only one
-# tail matters, since OpenSSL 3.x and bundled-PCRE2 have unrelated build
-# prerequisites. Deliberately NOT named "full parity": enabling both still
-# leaves SLH-DSA, wx, and the other deferred rows in
-# `docs/reference/otp-parity-gaps.md` open, and a flag that overclaims stops
-# users from looking. `dreamvm doctor` reports what the running binary has.
-c-openssl = ["dreamvm/c-openssl"]
-c-pcre2 = ["dreamvm/c-pcre2"]
+alloc-mimalloc = ["dreamvm-runner/alloc-mimalloc"]
+alloc-jemalloc = ["dreamvm-runner/alloc-jemalloc"]
+c-openssl = ["dreamvm-runner/c-openssl"]
+c-pcre2 = ["dreamvm-runner/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [build-dependencies]
 zip = { workspace = true }
 
 [dev-dependencies]
+assert_cmd = { workspace = true }
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-assert_cmd = { workspace = true }
-predicates = { workspace = true }
-# Query the daemon's EPMD service over the real wire (PORT_PLEASE2 / NAMES)
-# with the same client OTP nodes use.
+erly-beam-format = { workspace = true }
 erly-epmd-tokio = { workspace = true }
-# ssl accept-active inheritance differential: mint a self-signed leaf cert on
-# disk so the escript can `ssl:listen` with a real `{certfile, _}` / `{keyfile, _}`.
+erly-erldist-tokio = { workspace = true }
+erly-etf = { workspace = true }
+predicates = { workspace = true }
 rcgen = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+signal-hook = { workspace = true }
 
 [[bench]]
 name = "embedded_cold_start"

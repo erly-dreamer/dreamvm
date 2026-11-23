@@ -237,17 +237,6 @@ pub(super) fn trap_interrupt(
     }
 }
 
-/// Process-global crashdump path snapshot for the OOM hook.
-pub(super) static OOM_CRASHDUMP_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Dump-seconds cap for the OOM hook (seconds; 0 = no cap).
-pub(super) static OOM_DUMP_SECONDS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Crashdump format for the OOM hook: 0 = Both, 1 = Cbor, 2 = Text.
-pub(super) static OOM_DUMP_FORMAT: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
 /// VM-owned state made available to the process-wide panic hook.
 #[derive(Default)]
 pub(super) struct PanicCapture {
@@ -278,79 +267,14 @@ pub(crate) fn register_live_crashdump_vm(
     });
 }
 
-/// Install the allocator error hook that writes a crashdump before OOM abort.
+/// Install the allocator error hook when supported; on stable Rust this is a no-op trace.
 pub(super) fn install_oom_hook(
     path: Option<&std::path::Path>,
     dump_seconds: Option<u64>,
     format: dreamvm_config::CrashdumpFormat,
 ) {
-    if let Some(p) = path {
-        let _ = OOM_CRASHDUMP_PATH.set(p.to_string_lossy().into_owned());
-    }
-    if let Some(s) = dump_seconds {
-        OOM_DUMP_SECONDS.store(s, std::sync::atomic::Ordering::Release);
-    }
-    let fmt_byte: u8 = match format {
-        dreamvm_config::CrashdumpFormat::Both => 0,
-        dreamvm_config::CrashdumpFormat::Cbor => 1,
-        dreamvm_config::CrashdumpFormat::Text => 2,
-    };
-    OOM_DUMP_FORMAT.store(fmt_byte, std::sync::atomic::Ordering::Release);
-
-    #[cfg(feature = "oom-hook")]
-    {
-        std::alloc::set_alloc_error_hook(oom_hook_fn);
-    }
-
-    #[cfg(not(feature = "oom-hook"))]
-    {
-        tracing::trace!(
-            "OOM crashdump hook not installed (requires `oom-hook` feature + nightly Rust \
-             or stable once rust-lang/rust#51245 lands); OOM will abort without a crashdump"
-        );
-    }
-}
-
-/// The bare-function OOM hook body.
-#[cfg(feature = "oom-hook")]
-pub(super) fn oom_hook_fn(layout: std::alloc::Layout) {
-    use std::io::Write;
-    let _ = write!(
-        std::io::stderr(),
-        "dreamvm daemon: VM aborted: out of memory; \
-         layout=size:{} align:{}\n",
-        layout.size(),
-        layout.align()
-    );
-
-    let path: Option<&std::path::Path> = OOM_CRASHDUMP_PATH
-        .get()
-        .map(|s| std::path::Path::new(s.as_str()));
-    let dump_seconds_raw = OOM_DUMP_SECONDS.load(std::sync::atomic::Ordering::Acquire);
-    let dump_seconds = if dump_seconds_raw == 0 {
-        None
-    } else {
-        Some(dump_seconds_raw)
-    };
-    let dump_format = match OOM_DUMP_FORMAT.load(std::sync::atomic::Ordering::Acquire) {
-        1 => dreamvm_config::CrashdumpFormat::Cbor,
-        2 => dreamvm_config::CrashdumpFormat::Text,
-        _ => dreamvm_config::CrashdumpFormat::Both,
-    };
-
-    write_crashdump_now(
-        "VM aborted: out of memory",
-        None,
-        path,
-        dump_seconds,
-        dump_format,
-    );
-
-    panic!(
-        "VM aborted: out of memory (size={}, align={})",
-        layout.size(),
-        layout.align()
-    );
+    let _ = (path, dump_seconds, format);
+    tracing::trace!("OOM crashdump hook skipped on stable Rust");
 }
 
 /// The daemon panic hook's P6 / P5 gate.

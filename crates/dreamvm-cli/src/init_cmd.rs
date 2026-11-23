@@ -1,0 +1,237 @@
+//! `dreamvm init`: Non-destructively initialize `dream.toml` in an existing Mix, Phoenix, Gleam,
+//! rebar3, or Cargo project directory, materialize `.cargo/config.toml` SDK `[patch]` entries so
+//! `rust-analyzer` and `cargo check` work immediately, and append `/dream.local.toml` to `.gitignore`.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Args;
+use dreamvm_config::unified::{UnifiedConfigError, detect_project_layout, init_dream_toml_in_dir};
+
+use crate::{EXIT_SUCCESS, EXIT_USAGE};
+
+/// Command-line arguments for `dreamvm init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Existing project directory to initialize (defaults to current working directory).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+
+    /// Accept auto-detected project defaults without interactive prompts.
+    #[arg(short = 'y', long = "yes")]
+    pub yes: bool,
+
+    /// Overwrite an existing `dream.toml`.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Entrypoint for `dreamvm init`.
+pub fn run(args: InitArgs) -> ExitCode {
+    let _ = args.yes;
+    let root = args.path.unwrap_or_else(|| PathBuf::from("."));
+    if !root.is_dir() {
+        eprintln!("dreamvm init: directory not found: {}", root.display());
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    let layout = detect_project_layout(&root);
+    let dream_toml_path = match init_dream_toml_in_dir(&root, args.force) {
+        Ok(path) => path,
+        Err(UnifiedConfigError::AlreadyExists(path)) => {
+            eprintln!(
+                "dreamvm init: {} already exists (pass --force to overwrite)",
+                path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("dreamvm init: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if (layout.has_native_cargo || layout.has_root_cargo)
+        && crate::build_cmd::has_embedded_source()
+        && let Err(error) = materialize_sdk_patches_for_existing_cargo(&root, &layout)
+    {
+        eprintln!("dreamvm init: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "Initialized unified `dream.toml` for `{}` (runtime = `{}`) at {}",
+        layout.name,
+        layout.runtime.as_str(),
+        dream_toml_path.display()
+    );
+    println!("Inspect resolved configuration anytime with: dreamvm config effective");
+    ExitCode::from(EXIT_SUCCESS)
+}
+
+/// Materialize `<project_root>/.dreamvm/source` and write `.cargo/config.toml` `[patch.crates-io]`
+/// entries for `<cargo_dir>` (`native/` or project root) so `rust-analyzer`, `cargo check`,
+/// `cargo clippy`, and `cargo test` work out of the box without running `dreamvm build` first.
+pub(crate) fn materialize_sdk_patches_for_existing_cargo(
+    project_root: &Path,
+    layout: &dreamvm_config::unified::DetectedProjectLayout,
+) -> Result<(), String> {
+    crate::build_cmd::materialize_runtime_source(project_root)?;
+    ensure_gitignore_line(project_root, "/.dreamvm/")?;
+
+    if layout.has_native_cargo {
+        ensure_cargo_sdk_patch_config(
+            &project_root.join("native"),
+            "../.dreamvm/source",
+            &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
+        )?;
+    }
+    if layout.has_root_cargo {
+        ensure_cargo_sdk_patch_config(
+            project_root,
+            ".dreamvm/source",
+            &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Writes or merges `[patch.crates-io]` entries in `<cargo_dir>/.cargo/config.toml` pointing to
+/// `<rel_source_prefix>/dreamvm/crates/...` and seeds `Cargo.lock` when absent.
+pub(crate) fn ensure_cargo_sdk_patch_config(
+    cargo_dir: &Path,
+    rel_source_prefix: &str,
+    bundled_lock: &Path,
+) -> Result<(), String> {
+    let manifest_path = cargo_dir.join("Cargo.toml");
+    let manifest_text = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+    if manifest_text.contains(".dreamvm/source/dreamvm/crates/") {
+        return Ok(());
+    }
+
+    let dot_cargo = cargo_dir.join(".cargo");
+    std::fs::create_dir_all(&dot_cargo)
+        .map_err(|e| format!("cannot create {}: {e}", dot_cargo.display()))?;
+    let config_path = dot_cargo.join("config.toml");
+
+    let mut doc: toml::Table = if config_path.is_file() {
+        let raw = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
+        toml::from_str(&raw).map_err(|e| format!("cannot parse {}: {e}", config_path.display()))?
+    } else {
+        toml::Table::new()
+    };
+
+    let patch_entry = doc
+        .entry("patch")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let patch_table = patch_entry.as_table_mut().ok_or_else(|| {
+        format!(
+            "`patch` in {} must be a TOML table",
+            config_path.display()
+        )
+    })?;
+    let crates_io_entry = patch_table
+        .entry("crates-io")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let crates_io = crates_io_entry.as_table_mut().ok_or_else(|| {
+        format!(
+            "`patch.crates-io` in {} must be a TOML table",
+            config_path.display()
+        )
+    })?;
+
+    let wanted = select_sdk_patches_for_workspace(cargo_dir);
+    for (crate_name, subdir) in wanted {
+        let mut spec = toml::Table::new();
+        spec.insert(
+            "path".to_owned(),
+            toml::Value::String(format!("{rel_source_prefix}/dreamvm/crates/{subdir}")),
+        );
+        crates_io.insert(crate_name.to_owned(), toml::Value::Table(spec));
+    }
+
+    let rendered = toml::to_string_pretty(&doc)
+        .map_err(|e| format!("cannot serialize {}: {e}", config_path.display()))?;
+    let header = "# Managed by `dreamvm` so `cargo check` and `rust-analyzer` resolve unpublished DREAM SDK crates.\n";
+    std::fs::write(&config_path, format!("{header}{rendered}"))
+        .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
+
+    let lock_path = cargo_dir.join("Cargo.lock");
+    if !lock_path.exists() && bundled_lock.is_file() {
+        let _ = std::fs::copy(bundled_lock, &lock_path);
+    }
+    Ok(())
+}
+
+fn select_sdk_patches_for_workspace(cargo_dir: &Path) -> Vec<(&'static str, &'static str)> {
+    const ALL_SDK_CRATES: [(&str, &str); 4] = [
+        ("dreamvm-native", "dreamvm-native"),
+        ("dreamvm-liveview", "dreamvm-liveview"),
+        ("dreamvm-test", "dreamvm-test"),
+        ("rustler", "dreamvm-rustler-shim"),
+    ];
+    let mut combined = String::new();
+    collect_cargo_toml_texts(cargo_dir, 0, &mut combined);
+
+    let matched: Vec<(&'static str, &'static str)> = ALL_SDK_CRATES
+        .into_iter()
+        .filter(|(pkg, _)| combined.contains(pkg))
+        .collect();
+    if matched.is_empty() {
+        vec![("dreamvm-native", "dreamvm-native")]
+    } else {
+        matched
+    }
+}
+
+fn collect_cargo_toml_texts(dir: &Path, depth: usize, out: &mut String) {
+    if depth > 3 {
+        return;
+    }
+    let manifest = dir.join("Cargo.toml");
+    if let Ok(text) = std::fs::read_to_string(&manifest) {
+        out.push_str(&text);
+        out.push('\n');
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str == "target" || name_str == "_build" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_cargo_toml_texts(&path, depth + 1, out);
+        }
+    }
+}
+
+pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<(), String> {
+    let gitignore_path = project_root.join(".gitignore");
+    let existing = if gitignore_path.exists() {
+        std::fs::read_to_string(&gitignore_path)
+            .map_err(|e| format!("cannot read {}: {e}", gitignore_path.display()))?
+    } else {
+        String::new()
+    };
+    let trimmed_entry = entry.trim_matches('/');
+    let present = existing.lines().any(|line| {
+        let t = line.trim().trim_matches('/');
+        t == trimmed_entry
+    });
+    if !present {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(entry);
+        updated.push('\n');
+        std::fs::write(&gitignore_path, updated)
+            .map_err(|e| format!("cannot write {}: {e}", gitignore_path.display()))?;
+    }
+    Ok(())
+}

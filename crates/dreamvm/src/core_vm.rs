@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use dreamvm_core_actor::DetachedTerm;
+#[cfg(feature = "ports")]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_code::{CodePath, CodeServer, EmbeddedFileType, HostWriteFn};
@@ -42,20 +43,52 @@ const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_k
 /// Retains all linked `CoreBifRegistration` slices across peripheral BIF crates.
 pub fn retain_core_bif_registrations() -> usize {
     dreamvm_core_bif::oracle_bifs::ensure_compiled_pattern_serializer_registered();
-    dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_logging::core_bif_link_anchor()
-        + dreamvm_bif_os_mon::core_bif_link_anchor()
+    #[allow(unused_mut)]
+    let mut total = dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
         + dreamvm_bif_lists::core_bif_link_anchor()
         + dreamvm_bif_maps::core_bif_link_anchor()
-        + dreamvm_bif_asn1::core_bif_link_anchor()
-        + dreamvm_bif_password::core_bif_link_anchor()
-        + dreamvm_bif_zstd::core_bif_link_anchor()
-        + dreamvm_bif_jiffy::core_bif_link_anchor()
-        + dreamvm_bif_crypto::core_bif_link_anchor()
-        + dreamvm_bif_erlang::core_bif_link_anchor()
-        + dreamvm_ets::core_bif_link_anchor()
-        + dreamvm_bif_file::core_bif_link_anchor()
-        + dreamvm_bif_inet::core_bif_link_anchor()
+        + dreamvm_bif_erlang::core_bif_link_anchor();
+    #[cfg(feature = "logging")]
+    {
+        total += dreamvm_logging::core_bif_link_anchor();
+    }
+    #[cfg(feature = "os-mon")]
+    {
+        total += dreamvm_bif_os_mon::core_bif_link_anchor();
+    }
+    #[cfg(feature = "asn1")]
+    {
+        total += dreamvm_bif_asn1::core_bif_link_anchor();
+    }
+    #[cfg(feature = "password")]
+    {
+        total += dreamvm_bif_password::core_bif_link_anchor();
+    }
+    #[cfg(feature = "zstd")]
+    {
+        total += dreamvm_bif_zstd::core_bif_link_anchor();
+    }
+    #[cfg(feature = "json")]
+    {
+        total += dreamvm_bif_jiffy::core_bif_link_anchor();
+    }
+    #[cfg(feature = "crypto")]
+    {
+        total += dreamvm_bif_crypto::core_bif_link_anchor();
+    }
+    #[cfg(feature = "ets")]
+    {
+        total += dreamvm_ets::core_bif_link_anchor();
+    }
+    #[cfg(feature = "fs")]
+    {
+        total += dreamvm_bif_file::core_bif_link_anchor();
+    }
+    #[cfg(feature = "net")]
+    {
+        total += dreamvm_bif_inet::core_bif_link_anchor();
+    }
+    total
 }
 
 /// Optional native execution backend injected by upper-layer consumers (such as `dreamvm-cli`).
@@ -324,10 +357,15 @@ pub struct CoreVm {
     atoms: Arc<AtomTable>,
     shared_cs: Arc<CodeServer>,
     code_path: Arc<RwLock<CodePath>>,
+    #[cfg(feature = "ets")]
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    #[cfg(feature = "ets")]
     _ets_guard: dreamvm_ets::core_rehost::CoreEtsBindingGuard,
+    #[cfg(feature = "fs")]
     file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
+    #[cfg(feature = "net")]
     socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
+    #[cfg(feature = "ports")]
     port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     subsystems: Arc<CoreVmSubsystems>,
@@ -384,9 +422,11 @@ impl CoreVm {
         let cs = Arc::new(cs);
         let shared_cs = Arc::clone(&cs);
         let shared_lits = cs.global_literals();
+        #[cfg(feature = "ets")]
         let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
             Arc::clone(&atoms),
         ));
+        #[cfg(feature = "ets")]
         let ets_guard =
             dreamvm_ets::core_rehost::bind_core_ets_registry(&cs.ets, Arc::clone(&ets_registry));
         let sched_count = config.schedulers.max(1);
@@ -406,19 +446,29 @@ impl CoreVm {
             (CoreClusterBackend::Single(sim), d)
         };
         dir.set_process_limit(config.process_limit);
+        #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
-        let file_registry = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
-        install_file_virtual_fs_hooks(&file_registry, &code_path);
+        #[cfg(feature = "fs")]
+        let file_registry = {
+            let reg = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
+            install_file_virtual_fs_hooks(&reg, &code_path);
+            reg
+        };
 
-        let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
-        install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
-        {
-            let files = Arc::clone(&file_registry);
-            socket_registry.set_sendfile_source_lookup(Some(Arc::new(move |file| {
-                files.duplicate_sendfile_source(file)
-            })));
-        }
+        #[cfg(feature = "net")]
+        let socket_registry = {
+            let reg = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
+            install_socket_notification_sink(&reg, &dir, &atoms, &shared_lits);
+            #[cfg(feature = "fs")]
+            {
+                let files = Arc::clone(&file_registry);
+                reg.set_sendfile_source_lookup(Some(Arc::new(move |file| {
+                    files.duplicate_sendfile_source(file)
+                })));
+            }
+            reg
+        };
         install_tty_select_sink(&dir, &atoms);
 
         let vm_context =
@@ -427,21 +477,26 @@ impl CoreVm {
             CoreClusterBackend::Single(sim) => sim.code_server_view(),
             CoreClusterBackend::Multi(pool) => pool.code_server_view(),
         };
-        let port_code = code_view.clone();
-        let port_files = Arc::clone(&file_registry);
-        let port_host = Arc::new(
-            dreamvm_port::core_port_host::CorePortHost::new(
+        #[cfg(feature = "ports")]
+        let port_host = {
+            let port_code = code_view.clone();
+            let host = dreamvm_port::core_port_host::CorePortHost::new(
                 Arc::clone(&dir),
                 &atoms,
                 Arc::new(move || port_code.current()),
                 dreamvm_core_exec::beam_ops::default_port_limit(),
                 64 * 1024 * 1024,
             )
-            .with_environment(Arc::clone(vm_context.env()))
-            .with_sendfile_source_lookup(Arc::new(move |file| {
-                port_files.duplicate_sendfile_source(file)
-            })),
-        );
+            .with_environment(Arc::clone(vm_context.env()));
+            #[cfg(feature = "fs")]
+            let host = {
+                let port_files = Arc::clone(&file_registry);
+                host.with_sendfile_source_lookup(Arc::new(move |file| {
+                    port_files.duplicate_sendfile_source(file)
+                }))
+            };
+            Arc::new(host)
+        };
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,
             &shared_cs,
@@ -453,12 +508,18 @@ impl CoreVm {
         );
 
         let subsystems = Arc::new(CoreVmSubsystems {
+            #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
+            #[cfg(feature = "ets")]
             ets_registry: Arc::clone(&ets_registry),
+            #[cfg(feature = "fs")]
             file_registry: Arc::clone(&file_registry),
+            #[cfg(feature = "net")]
             socket_registry: Arc::clone(&socket_registry),
+            #[cfg(feature = "ports")]
             port_host: Arc::clone(&port_host),
             rustler_lease: rustler_lease.clone(),
+            #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
             ext_hooks: std::sync::OnceLock::new(),
@@ -479,10 +540,15 @@ impl CoreVm {
             atoms,
             shared_cs,
             code_path,
+            #[cfg(feature = "ets")]
             ets_registry,
+            #[cfg(feature = "ets")]
             _ets_guard: ets_guard,
+            #[cfg(feature = "fs")]
             file_registry,
+            #[cfg(feature = "net")]
             socket_registry,
+            #[cfg(feature = "ports")]
             port_host,
             rustler_lease,
             subsystems,
@@ -500,7 +566,7 @@ impl CoreVm {
         atoms: Arc<AtomTable>,
         shared_cs: Arc<CodeServer>,
         code_path: Arc<RwLock<CodePath>>,
-        ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+        #[cfg(feature = "ets")] ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
         config: CoreVmConfig,
         kernel_io_ready: bool,
         isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
@@ -508,47 +574,64 @@ impl CoreVm {
         let shared_resources = shared_cs.resources.clone();
         let res_key = shared_resources.table_id();
         let shared_lits = shared_cs.global_literals();
+        #[cfg(feature = "ets")]
         let ets_guard = dreamvm_ets::core_rehost::bind_core_ets_registry(
             &shared_cs.ets,
             Arc::clone(&ets_registry),
         );
+        #[cfg(feature = "ets")]
         let sched_count = config.schedulers.max(1);
         let dir = Arc::clone(&sim.dir);
         dir.set_process_limit(config.process_limit);
         let code_view = sim.code_server_view();
         let cluster = CoreClusterBackend::Single(sim);
+        #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
-        let file_registry = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
-        install_file_virtual_fs_hooks(&file_registry, &code_path);
+        #[cfg(feature = "fs")]
+        let file_registry = {
+            let reg = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
+            install_file_virtual_fs_hooks(&reg, &code_path);
+            reg
+        };
 
-        let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
-        install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
-        {
-            let files = Arc::clone(&file_registry);
-            socket_registry.set_sendfile_source_lookup(Some(Arc::new(move |file| {
-                files.duplicate_sendfile_source(file)
-            })));
-        }
+        #[cfg(feature = "net")]
+        let socket_registry = {
+            let reg = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
+            install_socket_notification_sink(&reg, &dir, &atoms, &shared_lits);
+            #[cfg(feature = "fs")]
+            {
+                let files = Arc::clone(&file_registry);
+                reg.set_sendfile_source_lookup(Some(Arc::new(move |file| {
+                    files.duplicate_sendfile_source(file)
+                })));
+            }
+            reg
+        };
         install_tty_select_sink(&dir, &atoms);
 
         let vm_context =
             dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
-        let port_code = code_view.clone();
-        let port_files = Arc::clone(&file_registry);
-        let port_host = Arc::new(
-            dreamvm_port::core_port_host::CorePortHost::new(
+        #[cfg(feature = "ports")]
+        let port_host = {
+            let port_code = code_view.clone();
+            let host = dreamvm_port::core_port_host::CorePortHost::new(
                 Arc::clone(&dir),
                 &atoms,
                 Arc::new(move || port_code.current()),
                 dreamvm_core_exec::beam_ops::default_port_limit(),
                 64 * 1024 * 1024,
             )
-            .with_environment(Arc::clone(vm_context.env()))
-            .with_sendfile_source_lookup(Arc::new(move |file| {
-                port_files.duplicate_sendfile_source(file)
-            })),
-        );
+            .with_environment(Arc::clone(vm_context.env()));
+            #[cfg(feature = "fs")]
+            let host = {
+                let port_files = Arc::clone(&file_registry);
+                host.with_sendfile_source_lookup(Arc::new(move |file| {
+                    port_files.duplicate_sendfile_source(file)
+                }))
+            };
+            Arc::new(host)
+        };
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,
             &shared_cs,
@@ -559,12 +642,18 @@ impl CoreVm {
             &shared_lits,
         );
         let subsystems = Arc::new(CoreVmSubsystems {
+            #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
+            #[cfg(feature = "ets")]
             ets_registry: Arc::clone(&ets_registry),
+            #[cfg(feature = "fs")]
             file_registry: Arc::clone(&file_registry),
+            #[cfg(feature = "net")]
             socket_registry: Arc::clone(&socket_registry),
+            #[cfg(feature = "ports")]
             port_host: Arc::clone(&port_host),
             rustler_lease: rustler_lease.clone(),
+            #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
             ext_hooks: std::sync::OnceLock::new(),
@@ -585,10 +674,15 @@ impl CoreVm {
             atoms,
             shared_cs,
             code_path,
+            #[cfg(feature = "ets")]
             ets_registry,
+            #[cfg(feature = "ets")]
             _ets_guard: ets_guard,
+            #[cfg(feature = "fs")]
             file_registry,
+            #[cfg(feature = "net")]
             socket_registry,
+            #[cfg(feature = "ports")]
             port_host,
             rustler_lease,
             subsystems,
@@ -680,24 +774,28 @@ impl CoreVm {
     }
 
     /// Returns the per-VM [`dreamvm_ets::core_rehost::CoreEtsRegistry`].
+    #[cfg(feature = "ets")]
     #[must_use]
     pub fn ets_registry(&self) -> &Arc<dreamvm_ets::core_rehost::CoreEtsRegistry> {
         &self.ets_registry
     }
 
     /// Returns the per-VM [`dreamvm_bif_file::core_file::CoreFileRegistry`].
+    #[cfg(feature = "fs")]
     #[must_use]
     pub fn file_registry(&self) -> &Arc<dreamvm_bif_file::core_file::CoreFileRegistry> {
         &self.file_registry
     }
 
     /// Returns the per-VM [`dreamvm_bif_inet::core_inet::CoreSocketRegistry`].
+    #[cfg(feature = "net")]
     #[must_use]
     pub fn socket_registry(&self) -> &Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry> {
         &self.socket_registry
     }
 
     /// Returns the per-VM [`dreamvm_port::core_port_host::CorePortHost`].
+    #[cfg(feature = "ports")]
     #[must_use]
     pub fn port_host(&self) -> &Arc<dreamvm_port::core_port_host::CorePortHost> {
         &self.port_host
@@ -903,47 +1001,21 @@ impl CoreVm {
             module = %mod_name,
             "module prepared"
         );
-        let file_reg = Arc::clone(&self.file_registry);
-        let sock_reg = Arc::clone(&self.socket_registry);
-        let os_scope = self.subsystems.os_signal_scope();
+        let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let tty_output = Arc::clone(&self.subsystems.tty_output);
-        let ets_reg = Arc::clone(&self.ets_registry);
         let budget = dreamvm_core_actor::CONTEXT_REDS;
         let max_turns = self.config.max_turns;
         let iso_st = self.isolate_state.clone();
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 let run_load = || {
-                    dreamvm_os_signal::with_thread_scope(os_scope, || {
-                        dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
-                            Some(Arc::clone(&tty_output)),
-                            || {
-                                dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                                    &ets_reg,
-                                    || {
-                                        dreamvm_bif_file::core_file::with_core_file_registry(
-                                            file_reg,
-                                            || {
-                                                dreamvm_bif_inet::core_inet::with_core_socket_registry(
-                                                    sock_reg,
-                                                    || {
-                                                        sim.load_beam_module(
-                                                            code_mod, budget, max_turns,
-                                                        )
-                                                        .map_err(|e| CoreVmError::BeamLoad {
-                                                            label: mod_name.clone(),
-                                                            detail: format!("{e:?}"),
-                                                        })
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
-                            },
-                        )
+                    subs.enter_turn_scopes(|| {
+                        sim.load_beam_module(code_mod, budget, max_turns)
+                            .map_err(|e| CoreVmError::BeamLoad {
+                                label: mod_name.clone(),
+                                detail: format!("{e:?}"),
+                            })
                     })
                 };
                 if let Some(st) = iso_st {
@@ -972,13 +1044,14 @@ impl CoreVm {
     ///
     /// Returns [`CoreVmError`] if any embedded `.beam` fails validation.
     pub fn preload_boot_support_modules(&mut self) -> Result<(), CoreVmError> {
-        let needed = [
+        let needed: &[(&str, &[u8], &str)] = &[
             (
                 "dreamvm_user_io",
                 DREAMVM_USER_IO_BEAM,
                 "dreamvm_user_io.beam",
             ),
             ("dreamvm_boot", DREAMVM_BOOT_BEAM, "dreamvm_boot.beam"),
+            #[cfg(feature = "logging")]
             (
                 "dreamvm_log_handler",
                 dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
@@ -999,7 +1072,7 @@ impl CoreVm {
         // introduce precede DREAM's own support modules' atoms.
         self.preload_otp_modules()?;
         let cs_now = self.code_server();
-        for (mod_name, bytes, label) in needed {
+        for &(mod_name, bytes, label) in needed {
             let ma = self.atoms.intern(mod_name);
             if cs_now.active_id_of(ma).is_none() {
                 self.load_bytes(bytes, label)?;
@@ -1388,13 +1461,9 @@ impl CoreVm {
             CoreClusterBackend::Single(sim) => {
                 sim.clear_halt_status();
                 let root_pid = sim.spawn_beam_mfa(module, function, &det_args);
-                let ets_reg = Arc::clone(&self.ets_registry);
-                let file_reg = Arc::clone(&self.file_registry);
-                let sock_reg = Arc::clone(&self.socket_registry);
-                let os_scope = self.subsystems.os_signal_scope();
+                let subs = Arc::clone(&self.subsystems);
                 let _vm_context =
                     dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-                let tty_output = Arc::clone(&self.subsystems.tty_output);
                 let slice_budget = dreamvm_core_actor::CONTEXT_REDS;
                 let max_turns = self.config.max_turns;
                 let jit_backend = &mut self.jit_backend;
@@ -1403,204 +1472,110 @@ impl CoreVm {
                     &mut self.cluster
                 {
                     sim.set_target_actor(Some(root_pid));
-                    let out = dreamvm_os_signal::with_thread_scope(os_scope, || {
-                        dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
-                            Some(Arc::clone(&tty_output)),
-                            || {
-                                dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                                    &ets_reg,
-                                    || {
-                                        dreamvm_bif_file::core_file::with_core_file_registry(
-                                            file_reg,
-                                            || {
-                                                dreamvm_bif_inet::core_inet::with_core_socket_registry(
-                                                    sock_reg,
-                                                    || {
-                                                        let mut turns = 0usize;
-                                                        loop {
-                                                            if sim.dir.is_real_time_clock() {
-                                                                let now_ms =
-                                                                    sim.dir.current_clock_ms();
-                                                                sim.virtual_ms = now_ms;
-                                                                let _ = sim
-                                                                    .dir
-                                                                    .advance_bif_timers_to(now_ms);
-                                                                for shard in &mut sim.shards {
-                                                                    shard.advance_timers_to(now_ms);
-                                                                }
-                                                            }
-                                                            for _ in 0..64 {
-                                                                for shard in &mut sim.shards {
-                                                                    shard
-                                                                        .drain_spawns_and_signals();
-                                                                }
-                                                                let code_progressed =
-                                                                    sim.service_code_traps();
-                                                                if sim.halt_status().is_some()
-                                                                    || sim
-                                                                        .completed_record(root_pid)
-                                                                        .is_some()
-                                                                {
-                                                                    return Ok(());
-                                                                }
-                                                                if !code_progressed
-                                                                    && !sim.shards.iter().any(
-                                                                        dreamvm_core_exec::cluster::SchedulerShard::has_pending_inbox_work,
-                                                                    )
-                                                                {
-                                                                    break;
-                                                                }
-                                                            }
-                                                            if turns >= max_turns {
-                                                                return Err(BoundedRunError::Vm(
-                                                                    CoreVmError::TurnLimitExceeded {
-                                                                        mfa: format!(
-                                                                            "{module}:{function}/{}",
-                                                                            args.len()
-                                                                        ),
-                                                                        max_turns,
-                                                                    },
-                                                                ));
-                                                            }
-                                                            let used =
-                                                                total_dir_reductions(&sim.dir)
-                                                                    .saturating_sub(start_reds);
-                                                            if used > budget.max_reductions {
-                                                                return Err(
-                                                                    BoundedRunError::ReductionLimit {
-                                                                        used,
-                                                                    },
-                                                                );
-                                                            }
-                                                            let has_ready = sim
-                                                                .shards
-                                                                .iter()
-                                                                .any(|s| !s.run_queue.is_empty());
-                                                            if has_ready {
-                                                                if let Some(jit) =
-                                                                    jit_backend.as_mut()
-                                                                {
-                                                                    turns += jit
-                                                                        .run_cluster_until_quiescent(
-                                                                            sim,
-                                                                            slice_budget,
-                                                                            1,
-                                                                        )
-                                                                        .map_err(|e| {
-                                                                            BoundedRunError::Vm(
-                                                                                CoreVmError::Jit(e),
-                                                                            )
-                                                                        })?;
-                                                                } else {
-                                                                    turns += sim
-                                                                        .run_until_quiescent(
-                                                                            slice_budget,
-                                                                            1,
-                                                                        );
-                                                                }
-                                                                continue;
-                                                            }
-                                                            let shard_min = sim
-                                                                .shards
-                                                                .iter()
-                                                                .filter_map(|s| {
-                                                                    s.timer_wheel
-                                                                        .earliest_active_deadline()
-                                                                })
-                                                                .min();
-                                                            let earliest = match (
-                                                                shard_min,
-                                                                sim.dir
-                                                                    .earliest_bif_timer_deadline(),
-                                                            ) {
-                                                                (Some(a), Some(b)) => {
-                                                                    Some(a.min(b))
-                                                                }
-                                                                (Some(a), None) => Some(a),
-                                                                (None, Some(b)) => Some(b),
-                                                                (None, None) => None,
-                                                            };
-                                                            if let Some(deadline) = earliest {
-                                                                let now_ms =
-                                                                    if sim.dir.is_real_time_clock()
-                                                                    {
-                                                                        sim.dir.current_clock_ms()
-                                                                    } else {
-                                                                        sim.virtual_ms
-                                                                    };
-                                                                let unpaid_from = now_ms.max(
-                                                                    paid_until_ms.unwrap_or(now_ms),
-                                                                );
-                                                                let charge =
-                                                                    std::time::Duration::from_millis(
-                                                                        deadline.saturating_sub(
-                                                                            unpaid_from,
-                                                                        ),
-                                                                    );
-                                                                idle_left = idle_left
-                                                                    .checked_sub(charge)
-                                                                    .ok_or(
-                                                                        BoundedRunError::IdleLimit,
-                                                                    )?;
-                                                                paid_until_ms = Some(
-                                                                    paid_until_ms.map_or(
-                                                                        deadline,
-                                                                        |p| p.max(deadline),
-                                                                    ),
-                                                                );
-                                                                if sim.dir.is_real_time_clock() {
-                                                                    if deadline > now_ms {
-                                                                        let step_ms = deadline
-                                                                            .saturating_sub(now_ms)
-                                                                            .clamp(1, 10);
-                                                                        sim.dir.shards[0].park(
-                                                                            std::time::Duration::from_millis(step_ms),
-                                                                            sim.dir
-                                                                                .statistics
-                                                                                .msacc_enabled(),
-                                                                        );
-                                                                    }
-                                                                } else {
-                                                                    let target_ms =
-                                                                        deadline.max(sim.virtual_ms);
-                                                                    sim.virtual_ms = target_ms;
-                                                                    sim.wake_epochs_ms
-                                                                        .push(target_ms);
-                                                                    let _ = sim
-                                                                        .dir
-                                                                        .advance_bif_timers_to(
-                                                                            target_ms,
-                                                                        );
-                                                                    for shard in &mut sim.shards {
-                                                                        shard.advance_timers_to(
-                                                                            target_ms,
-                                                                        );
-                                                                    }
-                                                                }
-                                                            } else {
-                                                                idle_left = idle_left
-                                                                    .checked_sub(BOUNDED_IDLE_POLL)
-                                                                    .ok_or(
-                                                                        BoundedRunError::IdleLimit,
-                                                                    )?;
-                                                                if sim.dir.is_real_time_clock() {
-                                                                    sim.dir.shards[0].park(
-                                                                        BOUNDED_IDLE_POLL,
-                                                                        sim.dir
-                                                                            .statistics
-                                                                            .msacc_enabled(),
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
-                            },
-                        )
+                    let out = subs.enter_turn_scopes(|| {
+                        let mut turns = 0usize;
+                        loop {
+                            if sim.dir.is_real_time_clock() {
+                                let now_ms = sim.dir.current_clock_ms();
+                                sim.virtual_ms = now_ms;
+                                let _ = sim.dir.advance_bif_timers_to(now_ms);
+                                for shard in &mut sim.shards {
+                                    shard.advance_timers_to(now_ms);
+                                }
+                            }
+                            for _ in 0..64 {
+                                for shard in &mut sim.shards {
+                                    shard.drain_spawns_and_signals();
+                                }
+                                let code_progressed = sim.service_code_traps();
+                                if sim.halt_status().is_some()
+                                    || sim.completed_record(root_pid).is_some()
+                                {
+                                    return Ok(());
+                                }
+                                if !code_progressed
+                                    && !sim.shards.iter().any(
+                                        dreamvm_core_exec::cluster::SchedulerShard::has_pending_inbox_work,
+                                    )
+                                {
+                                    break;
+                                }
+                            }
+                            if turns >= max_turns {
+                                return Err(BoundedRunError::Vm(CoreVmError::TurnLimitExceeded {
+                                    mfa: format!("{module}:{function}/{}", args.len()),
+                                    max_turns,
+                                }));
+                            }
+                            let used = total_dir_reductions(&sim.dir).saturating_sub(start_reds);
+                            if used > budget.max_reductions {
+                                return Err(BoundedRunError::ReductionLimit { used });
+                            }
+                            let has_ready = sim.shards.iter().any(|s| !s.run_queue.is_empty());
+                            if has_ready {
+                                if let Some(jit) = jit_backend.as_mut() {
+                                    turns += jit
+                                        .run_cluster_until_quiescent(sim, slice_budget, 1)
+                                        .map_err(|e| BoundedRunError::Vm(CoreVmError::Jit(e)))?;
+                                } else {
+                                    turns += sim.run_until_quiescent(slice_budget, 1);
+                                }
+                                continue;
+                            }
+                            let shard_min = sim
+                                .shards
+                                .iter()
+                                .filter_map(|s| s.timer_wheel.earliest_active_deadline())
+                                .min();
+                            let earliest = match (shard_min, sim.dir.earliest_bif_timer_deadline())
+                            {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            if let Some(deadline) = earliest {
+                                let now_ms = if sim.dir.is_real_time_clock() {
+                                    sim.dir.current_clock_ms()
+                                } else {
+                                    sim.virtual_ms
+                                };
+                                let unpaid_from = now_ms.max(paid_until_ms.unwrap_or(now_ms));
+                                let charge = std::time::Duration::from_millis(
+                                    deadline.saturating_sub(unpaid_from),
+                                );
+                                idle_left = idle_left
+                                    .checked_sub(charge)
+                                    .ok_or(BoundedRunError::IdleLimit)?;
+                                paid_until_ms =
+                                    Some(paid_until_ms.map_or(deadline, |p| p.max(deadline)));
+                                if sim.dir.is_real_time_clock() {
+                                    if deadline > now_ms {
+                                        let step_ms = deadline.saturating_sub(now_ms).clamp(1, 10);
+                                        sim.dir.shards[0].park(
+                                            std::time::Duration::from_millis(step_ms),
+                                            sim.dir.statistics.msacc_enabled(),
+                                        );
+                                    }
+                                } else {
+                                    let target_ms = deadline.max(sim.virtual_ms);
+                                    sim.virtual_ms = target_ms;
+                                    sim.wake_epochs_ms.push(target_ms);
+                                    let _ = sim.dir.advance_bif_timers_to(target_ms);
+                                    for shard in &mut sim.shards {
+                                        shard.advance_timers_to(target_ms);
+                                    }
+                                }
+                            } else {
+                                idle_left = idle_left
+                                    .checked_sub(BOUNDED_IDLE_POLL)
+                                    .ok_or(BoundedRunError::IdleLimit)?;
+                                if sim.dir.is_real_time_clock() {
+                                    sim.dir.shards[0]
+                                        .park(BOUNDED_IDLE_POLL, sim.dir.statistics.msacc_enabled());
+                                }
+                            }
+                        }
                     });
                     sim.set_target_actor(None);
                     if out.is_err() {
@@ -1733,49 +1708,19 @@ impl CoreVm {
         &mut self,
         stop_flag: &core::sync::atomic::AtomicBool,
     ) -> Result<Option<i32>, CoreVmError> {
-        let ets_reg = Arc::clone(&self.ets_registry);
-        let file_reg = Arc::clone(&self.file_registry);
-        let sock_reg = Arc::clone(&self.socket_registry);
-        let os_scope = self.subsystems.os_signal_scope();
+        let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let tty_output = Arc::clone(&self.subsystems.tty_output);
         let budget = dreamvm_core_actor::CONTEXT_REDS;
         let out = match &mut self.cluster {
-            CoreClusterBackend::Single(sim) => {
-                dreamvm_os_signal::with_thread_scope(os_scope, || {
-                    dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
-                        Some(Arc::clone(&tty_output)),
-                        || {
-                            dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                                &ets_reg,
-                                || {
-                                    dreamvm_bif_file::core_file::with_core_file_registry(
-                                        file_reg,
-                                        || {
-                                            dreamvm_bif_inet::core_inet::with_core_socket_registry(
-                                                sock_reg,
-                                                || {
-                                                    if let Some(jit) = &mut self.jit_backend {
-                                                        jit.park_cluster_until_halt_or_stop(
-                                                            sim, budget, stop_flag,
-                                                        )
-                                                        .map_err(CoreVmError::Jit)
-                                                    } else {
-                                                        Ok(sim.park_until_halt_or_stop(
-                                                            budget, stop_flag, None,
-                                                        ))
-                                                    }
-                                                },
-                                            )
-                                        },
-                                    )
-                                },
-                            )
-                        },
-                    )
-                })
-            }
+            CoreClusterBackend::Single(sim) => subs.enter_turn_scopes(|| {
+                if let Some(jit) = &mut self.jit_backend {
+                    jit.park_cluster_until_halt_or_stop(sim, budget, stop_flag)
+                        .map_err(CoreVmError::Jit)
+                } else {
+                    Ok(sim.park_until_halt_or_stop(budget, stop_flag, None))
+                }
+            }),
             CoreClusterBackend::Multi(pool) => Ok(pool.park_until_halt_or_stop(stop_flag)),
         };
         self.drain_resource_finalizers();
@@ -1867,50 +1812,22 @@ impl CoreVm {
     }
 
     fn drive_cluster(&mut self) -> Result<usize, CoreVmError> {
-        let ets_reg = Arc::clone(&self.ets_registry);
-        let file_reg = Arc::clone(&self.file_registry);
-        let sock_reg = Arc::clone(&self.socket_registry);
-        let os_scope = self.subsystems.os_signal_scope();
+        let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let tty_output = Arc::clone(&self.subsystems.tty_output);
         let budget = dreamvm_core_actor::CONTEXT_REDS;
         let max_turns = self.config.max_turns;
         let iso_st = self.isolate_state.clone();
         let res = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
-                let run_drive = || {
-                    dreamvm_os_signal::with_thread_scope(os_scope, || {
-                        dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
-                            Some(Arc::clone(&tty_output)),
-                            || {
-                                dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                                    &ets_reg,
-                                    || {
-                                        dreamvm_bif_file::core_file::with_core_file_registry(
-                                            file_reg,
-                                            || {
-                                                dreamvm_bif_inet::core_inet::with_core_socket_registry(
-                                                    sock_reg,
-                                                    || {
-                                                        if let Some(jit) = &mut self.jit_backend {
-                                                            jit.run_cluster_until_quiescent(
-                                                                sim, budget, max_turns,
-                                                            )
-                                                            .map_err(CoreVmError::Jit)
-                                                        } else {
-                                                            Ok(sim.run_until_quiescent(
-                                                                budget, max_turns,
-                                                            ))
-                                                        }
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
-                            },
-                        )
+                let mut run_drive = || {
+                    subs.enter_turn_scopes(|| {
+                        if let Some(jit) = &mut self.jit_backend {
+                            jit.run_cluster_until_quiescent(sim, budget, max_turns)
+                                .map_err(CoreVmError::Jit)
+                        } else {
+                            Ok(sim.run_until_quiescent(budget, max_turns))
+                        }
                     })
                 };
                 if let Some(st) = iso_st {
@@ -1929,13 +1846,9 @@ impl CoreVm {
         &mut self,
         max_reds: u64,
     ) -> Result<dreamvm_core_exec::cluster::ClusterFuelStep, CoreVmError> {
-        let ets_reg = Arc::clone(&self.ets_registry);
-        let file_reg = Arc::clone(&self.file_registry);
-        let sock_reg = Arc::clone(&self.socket_registry);
-        let os_scope = self.subsystems.os_signal_scope();
+        let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let tty_output = Arc::clone(&self.subsystems.tty_output);
         let slice_budget = self
             .isolate_state
             .as_ref()
@@ -1950,41 +1863,19 @@ impl CoreVm {
         let res = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 let run_step = || {
-                    dreamvm_os_signal::with_thread_scope(os_scope, || {
-                        dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
-                            Some(Arc::clone(&tty_output)),
-                            || {
-                                dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                                    &ets_reg,
-                                    || {
-                                        dreamvm_bif_file::core_file::with_core_file_registry(
-                                            file_reg,
-                                            || {
-                                                dreamvm_bif_inet::core_inet::with_core_socket_registry(
-                                                    sock_reg,
-                                                    || {
-                                                        if let Some(factory) = jit_factory {
-                                                            let mut runner = factory();
-                                                            Ok(sim.run_with_fuel_and_quota(
-                                                                max_reds,
-                                                                Some(
-                                                                    &mut *runner
-                                                                        as &mut dreamvm_core_exec::cluster::CustomBeamFn<'_>,
-                                                                ),
-                                                            ))
-                                                        } else {
-                                                            Ok(sim.run_with_fuel_and_quota(
-                                                                max_reds, None,
-                                                            ))
-                                                        }
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
-                            },
-                        )
+                    subs.enter_turn_scopes(|| {
+                        if let Some(factory) = jit_factory {
+                            let mut runner = factory();
+                            Ok(sim.run_with_fuel_and_quota(
+                                max_reds,
+                                Some(
+                                    &mut *runner
+                                        as &mut dreamvm_core_exec::cluster::CustomBeamFn<'_>,
+                                ),
+                            ))
+                        } else {
+                            Ok(sim.run_with_fuel_and_quota(max_reds, None))
+                        }
                     })
                 };
                 if let Some(st) = iso_st {
@@ -2717,6 +2608,7 @@ fn seed_core_boot_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     }
 }
 
+#[cfg(feature = "ets")]
 fn install_ets_host_hooks(
     ets_registry: &Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
@@ -2775,6 +2667,7 @@ fn install_ets_host_hooks(
     });
 }
 
+#[cfg(feature = "fs")]
 fn install_file_virtual_fs_hooks(
     file_registry: &Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
     code_path: &Arc<RwLock<CodePath>>,
@@ -2859,6 +2752,7 @@ fn install_tty_select_sink(
     })));
 }
 
+#[cfg(feature = "net")]
 fn install_socket_notification_sink(
     socket_registry: &Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
@@ -3066,12 +2960,18 @@ fn notify_erl_signal_server(
 }
 
 struct CoreVmSubsystems {
+    #[cfg(feature = "ports")]
     dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+    #[cfg(feature = "ets")]
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    #[cfg(feature = "fs")]
     file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
+    #[cfg(feature = "net")]
     socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
+    #[cfg(feature = "ports")]
     port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
+    #[cfg(feature = "ports")]
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     /// Upper-layer hooks, such as distribution, installed at most once
@@ -3093,6 +2993,55 @@ impl CoreVmSubsystems {
             .clone()
     }
 
+    fn enter_turn_scopes<R>(&self, f: impl FnOnce() -> R) -> R {
+        let with_net = || {
+            #[cfg(feature = "net")]
+            {
+                dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                    Arc::clone(&self.socket_registry),
+                    f,
+                )
+            }
+            #[cfg(not(feature = "net"))]
+            {
+                f()
+            }
+        };
+        let with_fs = || {
+            #[cfg(feature = "fs")]
+            {
+                dreamvm_bif_file::core_file::with_core_file_registry(
+                    Arc::clone(&self.file_registry),
+                    with_net,
+                )
+            }
+            #[cfg(not(feature = "fs"))]
+            {
+                with_net()
+            }
+        };
+        let with_ets = || {
+            #[cfg(feature = "ets")]
+            {
+                dreamvm_ets::core_rehost::with_active_core_ets_registry(
+                    &self.ets_registry,
+                    with_fs,
+                )
+            }
+            #[cfg(not(feature = "ets"))]
+            {
+                with_fs()
+            }
+        };
+        dreamvm_os_signal::with_thread_scope(self.os_signal_scope(), || {
+            dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+                Some(Arc::clone(&self.tty_output)),
+                with_ets,
+            )
+        })
+    }
+
+    #[cfg(feature = "ports")]
     fn map_port_err(&self, err: dreamvm_port::core_port_host::CorePortErr) -> u32 {
         use dreamvm_port::core_port_host::CorePortErr;
         match err {
@@ -3127,9 +3076,11 @@ impl CoreVmSubsystems {
 
 impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
     fn on_scheduler_thread_start(&self, sched_id: u16) {
+        #[cfg(feature = "fs")]
         dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
+        #[cfg(feature = "net")]
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
@@ -3141,7 +3092,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
+        #[cfg(feature = "fs")]
         dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
+        #[cfg(feature = "net")]
         dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
         dreamvm_os_signal::bind_thread_scope(None);
         dreamvm_resources::vm_settings::install(None);
@@ -3153,15 +3106,29 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         dead_pid: RawWord,
         reason: &DetachedTerm,
     ) -> Vec<dreamvm_core_actor::io_port_driver::PortNotice> {
-        self.port_host.close_ports_of_exited(dead_pid, reason)
+        #[cfg(feature = "ports")]
+        {
+            self.port_host.close_ports_of_exited(dead_pid, reason)
+        }
+        #[cfg(not(feature = "ports"))]
+        {
+            let _ = (dead_pid, reason);
+            Vec::new()
+        }
     }
 
     fn deliver_port_notices(&self, notices: Vec<dreamvm_core_actor::io_port_driver::PortNotice>) {
+        #[cfg(feature = "ports")]
         self.port_host.deliver_port_notices(notices);
+        #[cfg(not(feature = "ports"))]
+        let _ = notices;
     }
 
     fn on_exit_release_tables(&self, dead_pid: RawWord) {
+        #[cfg(feature = "ets")]
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
+        #[cfg(not(feature = "ets"))]
+        let _ = dead_pid;
     }
 
     fn drain_resource_finalizers(
@@ -3183,8 +3150,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         reason: &DetachedTerm,
         seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
     ) {
+        #[cfg(feature = "fs")]
         let _ = self.file_registry.on_process_exit(dead_pid);
+        #[cfg(feature = "net")]
         let _ = self.socket_registry.on_process_exit(dead_pid);
+        #[cfg(feature = "ports")]
         self.port_host.on_process_exit(dead_pid);
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
@@ -3196,6 +3166,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         });
     }
 
+    #[cfg(feature = "ports")]
     fn open_port(
         &self,
         sched_home: u16,
@@ -3215,6 +3186,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         res.map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_command(
         &self,
         port: RawWord,
@@ -3228,6 +3200,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_close(
         &self,
         port: RawWord,
@@ -3252,6 +3225,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         res
     }
 
+    #[cfg(feature = "ports")]
     fn port_exit(
         &self,
         port: RawWord,
@@ -3264,6 +3238,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_connect(
         &self,
         port: RawWord,
@@ -3283,6 +3258,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         }
     }
 
+    #[cfg(feature = "ports")]
     fn port_control(
         &self,
         port: RawWord,
@@ -3296,20 +3272,24 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_control_returns_binary(&self, port: RawWord) -> bool {
         self.port_host.port_control_returns_binary(port)
     }
 
+    #[cfg(feature = "ports")]
     fn port_supports_force(&self, port: RawWord) -> bool {
         self.port_host.port_supports_force(port)
     }
 
+    #[cfg(feature = "ports")]
     fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         self.port_host
             .port_call(port, cmd, data)
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_info(
         &self,
         port: RawWord,
@@ -3448,10 +3428,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         Ok(etf_to_raw_word_on_owner(heap, atoms, &all_items))
     }
 
+    #[cfg(feature = "ports")]
     fn live_ports(&self) -> Vec<RawWord> {
         self.port_host.live_ports()
     }
 
+    #[cfg(feature = "ports")]
     fn port_set_data(&self, port: RawWord, data: DetachedTerm) -> Result<(), u32> {
         if self.port_host.set_port_data(port, data) {
             Ok(())
@@ -3460,6 +3442,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         }
     }
 
+    #[cfg(feature = "ports")]
     fn port_get_data(&self, port: RawWord, heap: &mut RegionOwner) -> Result<RawWord, u32> {
         self.port_host
             .with_port_data(port, |cell| match cell {
@@ -3469,14 +3452,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .ok_or(dreamvm_core_word::ATOM_BADARG)
     }
 
+    #[cfg(feature = "ports")]
     fn is_port_alive(&self, port: RawWord) -> bool {
         self.port_host.port_info(port).is_some()
     }
 
+    #[cfg(feature = "ports")]
     fn port_connected_owner(&self, port: RawWord) -> Option<RawWord> {
         self.port_host.port_info(port).map(|i| i.connected_owner)
     }
 
+    #[cfg(feature = "ports")]
     fn link_port(
         &self,
         port: RawWord,
@@ -3488,6 +3474,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn unlink_port(
         &self,
         port: RawWord,
@@ -3499,6 +3486,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn set_port_tracing(
         &self,
         port: RawWord,
@@ -3510,14 +3498,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.port_host.set_tracing(port, session, on, mask, tracer)
     }
 
+    #[cfg(feature = "ports")]
     fn port_tracing(&self, port: RawWord) -> Option<Vec<PortTracer>> {
         self.port_host.tracing(port)
     }
 
+    #[cfg(feature = "ports")]
     fn clear_port_session_tracing(&self, session: i64) {
         self.port_host.clear_session_tracing(session);
     }
 
+    #[cfg(feature = "ports")]
     fn monitor_port(
         &self,
         port: RawWord,
@@ -3529,10 +3520,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             .monitor_port(port, watcher_pid, mon_ref_id, name)
     }
 
+    #[cfg(feature = "ports")]
     fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
         self.port_host.demonitor_port(port, watcher_pid, mon_ref_id)
     }
 
+    #[cfg(feature = "net")]
     fn monitor_socket(
         &self,
         sock_word: RawWord,
@@ -3565,6 +3558,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         Ok((id.slot_idx, id.generation))
     }
 
+    #[cfg(feature = "net")]
     fn demonitor_socket(&self, sock_handle: (u32, u32), mon_ref_id: u64) {
         let id = dreamvm_core_heap::cold_resources::ColdHandleId {
             kind: dreamvm_core_heap::cold_resources::ColdKind::Resource,
@@ -3595,21 +3589,31 @@ pub const OS_MON_NATIVE_CHILD_TYPES: [&str; 3] = [
 
 /// Builds the native `os_mon` worker for `type_name`.
 ///
-/// Returns `None` when `type_name` is not one of [`OS_MON_NATIVE_CHILD_TYPES`].
+/// Returns `None` when `type_name` is not one of [`OS_MON_NATIVE_CHILD_TYPES`]
+/// or when feature `os-mon` is disabled.
 #[must_use]
 pub fn os_mon_native_child(
     type_name: &str,
     atoms: &Arc<AtomTable>,
 ) -> Option<Box<dyn dreamvm_core_actor::ServiceHomeObj>> {
-    let kind = match type_name {
-        "dreamvm_os_mon_cpu_sup" => CoreOsMonKind::Cpu,
-        "dreamvm_os_mon_memsup" => CoreOsMonKind::Mem,
-        "dreamvm_os_mon_disksup" => CoreOsMonKind::Disk,
-        _ => return None,
-    };
-    Some(Box::new(CoreOsMonService::new(kind, Arc::clone(atoms))))
+    #[cfg(feature = "os-mon")]
+    {
+        let kind = match type_name {
+            "dreamvm_os_mon_cpu_sup" => CoreOsMonKind::Cpu,
+            "dreamvm_os_mon_memsup" => CoreOsMonKind::Mem,
+            "dreamvm_os_mon_disksup" => CoreOsMonKind::Disk,
+            _ => return None,
+        };
+        Some(Box::new(CoreOsMonService::new(kind, Arc::clone(atoms))))
+    }
+    #[cfg(not(feature = "os-mon"))]
+    {
+        let _ = (type_name, atoms);
+        None
+    }
 }
 
+#[cfg(feature = "os-mon")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoreOsMonKind {
     Cpu,
@@ -3617,12 +3621,14 @@ enum CoreOsMonKind {
     Disk,
 }
 
+#[cfg(feature = "os-mon")]
 struct CoreOsMonService {
     kind: CoreOsMonKind,
     atoms: Arc<AtomTable>,
     cpu_clients: std::collections::HashMap<u64, Arc<[dreamvm_bif_os_mon::CpuStat]>>,
 }
 
+#[cfg(feature = "os-mon")]
 impl CoreOsMonService {
     fn new(kind: CoreOsMonKind, atoms: Arc<AtomTable>) -> Self {
         Self {
@@ -3941,6 +3947,7 @@ impl CoreOsMonService {
     }
 }
 
+#[cfg(feature = "os-mon")]
 fn extract_gen_reply_alias_ref(read: &TurnRead<'_, '_>, raw_tag: RawWord) -> Option<u64> {
     let read_ref = |w: RawWord| -> Option<u64> {
         if w.tag() != TAG_BOXED {
@@ -3977,6 +3984,7 @@ fn extract_gen_reply_alias_ref(read: &TurnRead<'_, '_>, raw_tag: RawWord) -> Opt
     None
 }
 
+#[cfg(feature = "os-mon")]
 impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
     fn step_message(
         &mut self,
@@ -4106,6 +4114,7 @@ mod tests {
             .expect("run to halt")
     }
 
+    #[cfg(feature = "jit")]
     /// `erl -s elixir start_cli -extra -e Code`, as the `elixir` script runs it.
     fn elixir_cli_args(
         elixir: &dreamvm_test_toolchain::ElixirInstallation,
@@ -4129,6 +4138,7 @@ mod tests {
         args
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn core_vm_evals_otp29_expressions_and_io_across_interp_and_jit() {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -4164,6 +4174,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn core_vm_boots_elixir_1_20_3_and_compiles_defmodule_across_interp_and_jit() {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -4216,10 +4227,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jit")]
     struct TestSharedCraneliftJit {
         engine: dreamvm_core_jit::SharedJitEngine,
     }
 
+    #[cfg(feature = "jit")]
     impl CoreJitBackend for TestSharedCraneliftJit {
         fn run_cluster_until_quiescent(
             &mut self,
@@ -4253,6 +4266,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn core_vm_multi_os_thread_pool_runs_parallel_actors_and_elixir_jit() {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -4310,6 +4324,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn core_vm_boot_noshell_io_format_jit() {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()

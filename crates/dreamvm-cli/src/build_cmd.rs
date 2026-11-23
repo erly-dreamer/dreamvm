@@ -755,6 +755,10 @@ fn embedded_source_sha256(archive_bytes: &[u8]) -> String {
     sha256_hex(archive_bytes)
 }
 
+pub(crate) fn has_embedded_source() -> bool {
+    !EMBEDDED_SOURCE_ZIP.is_empty()
+}
+
 pub(crate) fn materialize_runtime_source(crate_dir: &Path) -> Result<(), String> {
     materialize_runtime_source_from(crate_dir, EMBEDDED_SOURCE_ZIP)
 }
@@ -948,8 +952,8 @@ fn materialize_runtime_archives(
     materialize_runtime_archives_from(
         crate_dir,
         profile,
-        crate::embedded_otp::embedded_otp_zip(),
-        crate::embedded_elixir::embedded_elixir_zip(),
+        dreamvm_runner::embedded_otp_zip(),
+        dreamvm_runner::embedded_elixir_zip(),
     )
 }
 
@@ -1077,8 +1081,8 @@ fn materialize_cached_runtime_archives(
         crate_dir,
         scratch_root,
         profile,
-        crate::embedded_otp::embedded_otp_zip(),
-        crate::embedded_elixir::embedded_elixir_zip(),
+        dreamvm_runner::embedded_otp_zip(),
+        dreamvm_runner::embedded_elixir_zip(),
     )
 }
 
@@ -1724,8 +1728,8 @@ fn generate_and_build(
         if let Err(error) = snapshot::emit_boot_snapshot_module(
             &effective_manifest,
             crate_dir.path(),
-            crate::embedded_otp::embedded_otp_zip(),
-            crate::embedded_elixir::embedded_elixir_zip(),
+            dreamvm_runner::embedded_otp_zip(),
+            dreamvm_runner::embedded_elixir_zip(),
         ) {
             eprintln!("dreamvm build: --snapshot capture failed: {error}");
             return Err(EXIT_BUILD_FAILED);
