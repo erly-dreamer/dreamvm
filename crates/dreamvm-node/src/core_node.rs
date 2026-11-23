@@ -1141,6 +1141,10 @@ struct CoreSharedState {
     auto_spawn_beam_actors: AtomicBool,
     /// The VM's local-closure resolver, handed to every connection's encoder.
     local_funs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver>>,
+    /// Snapshots the VM's global literal pool (`SPACE_LITERAL`) for inbound spawn owners.
+    literals: std::sync::RwLock<
+        Option<Arc<dyn Fn() -> dreamvm_core_heap::literal_pool::LiteralSnapshot + Send + Sync>>,
+    >,
     export_stubs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedExportStubMaker>>,
     cookie_resolver: RwLock<Option<Arc<dyn CoreCookieResolver>>>,
     /// Resolves a dial's peer address in place of this node's own EPMD lookup.
@@ -1173,6 +1177,23 @@ impl CoreSharedState {
             self.local_name().as_str(),
             self.local_creation(),
         )
+    }
+
+    fn scratch_owner(
+        &self,
+        young_cap: usize,
+        old_cap: usize,
+    ) -> dreamvm_core_heap::region::RegionOwner {
+        let lit = self
+            .literals
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(
+                dreamvm_core_heap::literal_pool::LiteralSnapshot::empty,
+                |resolve| resolve(),
+            );
+        dreamvm_core_heap::region::RegionOwner::with_literals(young_cap, old_cap, lit)
     }
 
     fn handshake_identity(&self, role: HandshakeRole) -> HandshakeIdentity {
@@ -1428,6 +1449,7 @@ impl CoreDreamNode {
             max_tx_queue_bytes: AtomicUsize::new(dist_buf_busy_limit),
             auto_spawn_beam_actors: AtomicBool::new(false),
             local_funs: std::sync::RwLock::new(None),
+            literals: std::sync::RwLock::new(None),
             export_stubs: std::sync::RwLock::new(None),
             cookie_resolver: RwLock::new(None),
             peer_resolver: RwLock::new(None),
@@ -1686,6 +1708,20 @@ impl CoreDreamNode {
         *self
             .shared
             .local_funs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    }
+
+    /// Attaches the VM's global literal-pool snapshot resolver (`CodeServer::global_literals`)
+    /// so temporary `RegionOwner`s on inbound `DOP_SPAWN_REQUEST` paths resolve `SPACE_LITERAL`
+    /// subterms and captured closure environments cleanly.
+    pub fn set_literal_resolver(
+        &self,
+        resolver: Arc<dyn Fn() -> dreamvm_core_heap::literal_pool::LiteralSnapshot + Send + Sync>,
+    ) {
+        *self
+            .shared
+            .literals
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
     }
@@ -1989,6 +2025,9 @@ impl CoreDreamNode {
         self.shared
             .creation
             .store(u64::from(creation), Ordering::Release);
+        self.shared
+            .nodes
+            .set_local(self.shared.local_name().as_str(), creation);
         *self.listen_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local_addr);
         *slot = Some(Arc::new(tcp_listener));
         Ok(local_addr)
@@ -2038,6 +2077,10 @@ impl CoreDreamNode {
                 .store(u64::from(assigned), Ordering::Release);
             *self.epmd_reg.lock().unwrap_or_else(|e| e.into_inner()) = Some(reg);
         }
+        self.shared.nodes.set_local(
+            self.shared.local_name().as_str(),
+            self.shared.local_creation(),
+        );
 
         *self.listen_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local_addr);
         *self.listener.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(tcp_listener));
@@ -2109,6 +2152,12 @@ impl CoreDreamNode {
     pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
         if *peer == self.shared.local_name() || self.is_connected(peer) {
             return Ok(true);
+        }
+        if !self.awaits_dynamic_name() && self.shared.nodes.local().is_none() {
+            self.shared.nodes.set_local(
+                self.shared.local_name().as_str(),
+                self.shared.local_creation(),
+            );
         }
         let attempt = Arc::clone(
             self.shared
@@ -3288,6 +3337,7 @@ async fn run_initiator_handshake(
                         shared
                             .creation
                             .store(u64::from(creation), Ordering::Release);
+                        shared.nodes.set_local(name.as_str(), creation);
                         let listener = shared
                             .name_assigned
                             .read()
@@ -4305,7 +4355,7 @@ fn handle_inbound_beam_spawn_request(
         refuse(core_peer, shared.atoms.intern("badopt"));
         return;
     }
-    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(256, 64);
+    let mut owner = shared.scratch_owner(256, 64);
     let list_w = arg_list.materialize_into(&mut owner);
     let raw_elems: Option<Vec<RawWord>> = owner
         .with_turn_read(list_w, |read, bw| {
@@ -4367,6 +4417,9 @@ fn handle_inbound_beam_spawn_request(
     );
     let peer_word = core_peer.peer_link_word(&shared.atoms);
     let initial_monitor = mon_tag.map(|tag| MonitorEntry::pid(tag, peer_word));
+    if let (Ok(arity_u8), Some(slot)) = (u8::try_from(arity), shared.dir.slot_for_pid(child_pid)) {
+        slot.set_initial_call(module_atom, function_atom, arity_u8);
+    }
     shared.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -4434,24 +4487,24 @@ fn traced_spawn_reply(
     status: &str,
     result: RawWord,
 ) -> DetachedTerm {
-    crate::vm_hooks::build_detached_tuple_on_fresh_owner(|owner| {
-        let request = seq.request.materialize_into(owner);
-        let ref_w = owner
-            .with_turn_read(request, |read, bw| {
-                read.tuple_element_1based(bw, 2).map(|w| w.raw())
-            })
-            .flatten()
-            .unwrap_or(RawWord::NIL);
-        crate::vm_hooks::alloc_tuple_on_owner(
-            owner,
-            &[
-                RawWord::atom(shared.atoms.intern("spawn_reply")),
-                ref_w,
-                RawWord::atom(shared.atoms.intern(status)),
-                result,
-            ],
-        )
-    })
+    let mut owner = shared.scratch_owner(128, 32);
+    let request = seq.request.materialize_into(&mut owner);
+    let ref_w = owner
+        .with_turn_read(request, |read, bw| {
+            read.tuple_element_1based(bw, 2).map(|w| w.raw())
+        })
+        .flatten()
+        .unwrap_or(RawWord::NIL);
+    let root = crate::vm_hooks::alloc_tuple_on_owner(
+        &mut owner,
+        &[
+            RawWord::atom(shared.atoms.intern("spawn_reply")),
+            ref_w,
+            RawWord::atom(shared.atoms.intern(status)),
+            result,
+        ],
+    );
+    DetachedTerm::from_owner(&mut owner, root)
 }
 
 /// A traced refusal (`dist.c`): the request is received by the node, which then
@@ -4578,7 +4631,7 @@ fn send_emulator_error_to_logger(
     let time_us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
-    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(512, 64);
+    let mut owner = shared.scratch_owner(512, 64);
     let charlist = |owner: &mut dreamvm_core_heap::region::RegionOwner, text: &str| {
         let mut list = RawWord::NIL;
         for b in text.bytes().rev() {

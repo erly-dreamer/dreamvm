@@ -765,6 +765,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // crossed a wire. Drives the two convergence_fun_gen generations above from
     // both ends of a two-node topology. Source: sources/convergence_fun_dist.erl.
     "convergence_fun_dist",
+    // Remote closure spawns (`DOP_SPAWN_REQUEST` with `NEW_FUN_EXT` carrying
+    // immediates, compound heap values, and module literals) and dynamic
+    // `net_kernel:start` cross-node PID ordering. Source:
+    // sources/dist_closure_spawn_probe.erl.
+    "dist_closure_spawn_probe",
     // Local-fun term order and entry identity: module names, indices, free
     // variables, two loads of the same code, a purged fun's wire form and an
     // on_load's funs. Drives the two convergence_fun_gen generations above and

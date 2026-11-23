@@ -120,3 +120,55 @@ async fn two_named_vms_form_a_mesh_and_deliver_across_it() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_named_vms_spawn_captured_closures_with_literals_across_the_mesh() {
+    let Some(otp) = dreamvm_test_toolchain::OtpInstallation::discover().ok() else {
+        return;
+    };
+    let otp_lib = otp.root().join("lib");
+    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("dist_closure_spawn_probe").to_vec();
+    let a = name("embedded_cls_a@127.0.0.1");
+    let b = name("embedded_cls_b@127.0.0.1");
+    let cluster = VmCluster::start(
+        VmClusterConfig::new("embedded-closure-cookie")
+            .node(
+                a.clone(),
+                VmConfig::new()
+                    .library_dir(&otp_lib)
+                    .with_beam_bytes(probe_bytes.clone()),
+            )
+            .node(
+                b.clone(),
+                VmConfig::new()
+                    .library_dir(&otp_lib)
+                    .with_beam_bytes(probe_bytes),
+            ),
+    )
+    .await
+    .expect("cluster starts");
+
+    let vm_a = cluster.member(&a).expect("member a");
+    let probe_ok: Atom = vm_a
+        .node()
+        .eval(
+            "dist_closure_spawn_probe",
+            "verify_outbound_probes",
+            vec![
+                OwnedTerm::encode(&b.as_atom()).expect("encode peer node atom"),
+                OwnedTerm::from_i64(53),
+            ],
+            TIMEOUT,
+        )
+        .await
+        .expect("verify_outbound_probes on embedded_cls_a -> embedded_cls_b");
+    assert_eq!(probe_ok.as_str(), "ok");
+
+    for (member, outcome) in cluster.stop().await {
+        assert_eq!(
+            outcome.expect("member stops"),
+            ShutdownOutcome::Drained,
+            "{member}"
+        );
+    }
+}

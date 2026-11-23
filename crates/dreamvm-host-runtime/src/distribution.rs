@@ -21,6 +21,10 @@ use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 /// Finds the process `erlang:system_logger/1` names.
 pub type SystemLoggerLookup = Arc<dyn Fn() -> Option<RawWord> + Send + Sync>;
 
+/// Returns the VM's current global literal-pool snapshot (`SPACE_LITERAL`).
+pub type SharedLiteralResolver =
+    Arc<dyn Fn() -> dreamvm_core_heap::literal_pool::LiteralSnapshot + Send + Sync>;
+
 /// What a distribution layer attaches to on one VM.
 pub struct DistributionParts {
     /// The VM's process directory.
@@ -33,6 +37,8 @@ pub struct DistributionParts {
     pub identity: VmIdentityCell,
     /// Describes a local fun for `NEW_FUN_EXT` on the wire.
     pub local_fun_resolver: SharedLocalFunResolver,
+    /// Snapshots the VM's global `SPACE_LITERAL` pool for temporary owners.
+    pub literal_resolver: SharedLiteralResolver,
     /// Records a received external fun in the VM's export table.
     pub export_stub_maker: SharedExportStubMaker,
     /// Finds the process `erlang:system_logger/1` names.
@@ -112,8 +118,19 @@ impl LocalFunEncoder for VmLocalFuns {
     }
 
     fn creator(&self) -> Option<RawWord> {
-        self.0.current().boot_init.get().copied()
+        self.0
+            .current()
+            .boot_init
+            .get()
+            .copied()
+            .or_else(|| Some(RawWord::pid(0, 0)))
     }
+}
+
+/// Snapshots the VM's current global literal pool (`CodeServer::global_literals`).
+#[must_use]
+pub fn literal_resolver(code: CodeServerView) -> SharedLiteralResolver {
+    Arc::new(move || code.current().global_literals())
 }
 
 /// The process `erlang:system_logger/1` names: the registered `logger` unless

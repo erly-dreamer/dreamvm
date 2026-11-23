@@ -6049,6 +6049,7 @@ impl CoreVm {
                 Arc::clone(&inner.creation_cell),
             ),
             local_fun_resolver: crate::distribution::local_fun_resolver(code.clone()),
+            literal_resolver: crate::distribution::literal_resolver(code.clone()),
             export_stub_maker: crate::distribution::export_stub_maker(
                 code.clone(),
                 Arc::clone(&inner.atoms),

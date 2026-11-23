@@ -203,6 +203,9 @@ impl DistBringup {
         }
         node.enable_auto_beam_spawn();
         node.set_local_fun_resolver(self.local_fun_resolver());
+        node.set_literal_resolver(dreamvm_host_runtime::distribution::literal_resolver(
+            self.code_server.clone(),
+        ));
         node.set_export_stub_maker(dreamvm_host_runtime::distribution::export_stub_maker(
             self.code_server.clone(),
             Arc::clone(&self.atoms),

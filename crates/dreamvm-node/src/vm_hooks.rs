@@ -313,12 +313,17 @@ impl NodeVmHooks {
         tokio: Option<tokio::runtime::Handle>,
     ) -> Self {
         let state = match boot {
-            Some(BootNode::Bound { bound, longnames }) => DistState {
-                node: Some(Arc::clone(&bound.node)),
-                longnames: Some(longnames),
-                boot_bound: Some(bound),
-                ..DistState::default()
-            },
+            Some(BootNode::Bound { bound, longnames }) => {
+                parts
+                    .nodes
+                    .set_local(bound.node.local_name().as_str(), bound.node.creation());
+                DistState {
+                    node: Some(Arc::clone(&bound.node)),
+                    longnames: Some(longnames),
+                    boot_bound: Some(bound),
+                    ..DistState::default()
+                }
+            }
             Some(BootNode::Prepared {
                 prepared,
                 longnames,
@@ -346,6 +351,7 @@ impl NodeVmHooks {
                 state: Mutex::new(state),
                 bringup,
                 dir: parts.dir,
+                nodes: Arc::clone(&parts.nodes),
                 identity: parts.identity,
                 atoms: parts.atoms,
                 net_kernel_requests,
@@ -368,6 +374,7 @@ struct DistSlot {
     state: Mutex<DistState>,
     bringup: Option<Arc<dyn NodeBringup>>,
     dir: Arc<PidSlotDirectory>,
+    nodes: Arc<NodeIdentityTable>,
     identity: Arc<dyn NodeVmIdentity>,
     atoms: Arc<AtomTable>,
     net_kernel_requests: Arc<NetKernelRequests>,
@@ -615,15 +622,19 @@ impl DistSlot {
             // `node()` stays as it is until the first peer names the node, as
             // `dist_util` calls `erlang:setnode/3` once the `named:` status arrives.
             let identity = Arc::clone(&self.identity);
+            let nodes = Arc::clone(&self.nodes);
             let atoms = Arc::clone(&self.atoms);
             started
                 .node
                 .set_name_assigned_listener(Arc::new(move |name, creation| {
+                    nodes.set_local(name.as_str(), creation);
                     identity.adopt(VmIdentity::new(&atoms, name.as_str(), creation));
                 }));
         } else {
+            let creation = started.node.creation();
+            self.nodes.set_local(&name, creation);
             self.identity
-                .adopt(VmIdentity::new(&self.atoms, &name, started.node.creation()));
+                .adopt(VmIdentity::new(&self.atoms, &name, creation));
         }
         started.node.set_cookie_resolver(
             Arc::clone(&self.net_kernel_requests) as Arc<dyn CoreCookieResolver>
@@ -1947,6 +1958,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
             (state.node.take(), runtime, state.replaced_identity.take())
         };
         if let Some(identity) = replaced {
+            self.dist
+                .nodes
+                .set_local(&identity.node_name, identity.creation);
             self.dist.identity.adopt(identity);
         }
         // Peers go down first; then the node itself, as OTP's `set_node_not_alive`.

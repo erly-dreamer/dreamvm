@@ -7,6 +7,7 @@ mod dream_cluster_probe;
 mod dream_ct_peer_diff;
 mod dream_diameter_peer_session_diff;
 mod dream_dist_busy_port_diff;
+mod dream_dist_closure_spawn_diff;
 mod dream_dist_fun_generation_diff;
 mod dream_dist_group_leader_diff;
 mod dream_dist_monitor_alias_diff;

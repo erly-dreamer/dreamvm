@@ -29,7 +29,11 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
 - **Identity and EPMD**: manages the local `NodeName`, incarnation `creation`
   (adopting EPMD's assigned creation on registration, or static creation `>= 4`
   in `with_erl_dist_port` fixed-port bypass mode), default and per-peer cookies,
-  and visible vs hidden node flags (`core_default_dflags`). A node made with
+  and visible vs hidden node flags (`core_default_dflags`). Activating a listener,
+  adopting a bound distribution port, dialing as an outbound-only node, or
+  receiving a `DFLAG_NAME_ME` dynamic name updates `NodeIdentityTable::set_local`
+  immediately so cross-node `(serial, number, node)` PID comparisons see the
+  live local node name before peer traffic runs. A node made with
   `with_dynamic_name` is hidden, starts as `undefined@Host` with creation 0, and
   adopts the name and creation its first peer assigns (`DFLAG_NAME_ME`), telling
   a `set_name_assigned_listener` callback before the connection carries traffic.
