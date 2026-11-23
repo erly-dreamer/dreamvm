@@ -63,6 +63,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -147,6 +159,19 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bcrypt"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b1866ecef4f2d06a0bb77880015fdf2b89e25a1c2e5addacb87e459c86dc67e"
+dependencies = [
+ "base64",
+ "blowfish",
+ "getrandom 0.2.17",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "bit-set"
@@ -609,6 +634,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-asn1"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "inventory",
+]
+
+[[package]]
 name = "dreamvm-bif-crypto"
 version = "0.8.0-dev"
 dependencies = [
@@ -717,6 +752,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-jiffy"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "inventory",
+ "num-bigint",
+]
+
+[[package]]
 name = "dreamvm-bif-lists"
 version = "0.8.0-dev"
 dependencies = [
@@ -744,6 +790,33 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "inventory",
+]
+
+[[package]]
+name = "dreamvm-bif-password"
+version = "0.8.0-dev"
+dependencies = [
+ "argon2",
+ "base64",
+ "bcrypt",
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "inventory",
+ "password-hash",
+ "scrypt",
+]
+
+[[package]]
+name = "dreamvm-bif-zstd"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-resources",
+ "inventory",
+ "zstd",
 ]
 
 [[package]]
@@ -893,13 +966,17 @@ dependencies = [
 name = "dreamvm-host-runtime"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
+ "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
  "dreamvm-bif-macro",
  "dreamvm-bif-maps",
+ "dreamvm-bif-password",
+ "dreamvm-bif-zstd",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
@@ -2142,6 +2219,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "pbkdf2"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2602,6 +2690,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "salsa20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97a22f5af31f73a954c10289c93e8a50cc23d971e80ee446f1f6f7137a088213"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2612,6 +2709,18 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "scrypt"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0516a385866c09368f0b5bcd1caff3366aace790fcd46e2bb032697bb172fd1f"
+dependencies = [
+ "password-hash",
+ "pbkdf2",
+ "salsa20",
+ "sha2",
+]
 
 [[package]]
 name = "sec1"
@@ -3538,3 +3647,31 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50adf04cf3ec914b0b9905c9dde90c80fe74bfd701e331fc80a39c512c525278"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "498d94ad68720c89b4fbe41b9090850651e68cb2dd9210ce7ffbff3a94653819"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.1.3+zstd.1.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

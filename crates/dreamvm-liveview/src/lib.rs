@@ -702,13 +702,7 @@ pub const ADAPTER_MODULE: &str = "Elixir.DreamVM.LiveView.Adapter";
 
 #[inline]
 fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {
-    atoms.with_read_slice(|slice| {
-        slice
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(idx, s)| (s == name).then_some(idx as u32))
-    })
+    atoms.lookup(name)
 }
 
 #[inline(always)]

@@ -12,12 +12,16 @@ default = ["beam"]
 native-processes = []
 beam = [
     "native-processes",
+    "dep:dreamvm-bif-asn1",
     "dep:dreamvm-bif-crypto",
     "dep:dreamvm-bif-erlang",
     "dep:dreamvm-bif-file",
     "dep:dreamvm-bif-inet",
+    "dep:dreamvm-bif-jiffy",
     "dep:dreamvm-bif-lists",
     "dep:dreamvm-bif-maps",
+    "dep:dreamvm-bif-password",
+    "dep:dreamvm-bif-zstd",
     "dep:dreamvm-core-code",
     "dep:dreamvm-core-exec",
     "dep:dreamvm-ets",
@@ -37,12 +41,16 @@ dreamvm-core-bif = { workspace = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
+dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1", optional = true }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", optional = true }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
 dreamvm-bif-file = { path = "../dreamvm-bif-file", optional = true }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
+dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy", optional = true }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists", optional = true }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps", optional = true }
+dreamvm-bif-password = { path = "../dreamvm-bif-password", optional = true }
+dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd", optional = true }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-port = { path = "../dreamvm-port", optional = true }

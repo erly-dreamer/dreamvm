@@ -964,6 +964,10 @@ pub struct BifTrap {
     args: dreamvm_core_heap::ProcWordVec,
 }
 
+/// Marker stored in [`dreamvm_core_actor::ParkedBif::work`] while an export
+/// trap waits for its target module to autoload or finish `on_load`.
+struct ParkedExportTrap;
+
 /// Continues a BIF call at `pc` as its trap: a call through the export, so
 /// call trace and `save_calls` see it, that returns to the BIF's caller.
 fn trap_to_export(
@@ -974,9 +978,30 @@ fn trap_to_export(
     is_tail: bool,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    let (m, f, a) = trap.mfa;
+    let mfa = trap.mfa;
+    let (m, f, a) = mfa;
+    env.reserve_x_regs(trap.args.len());
     env.regs[..trap.args.len()].copy_from_slice(&trap.args);
-    dispatch_mfa_dynamic_with_kernel(env, pc, reds, m, f, a, is_tail, kctx)
+    match dispatch_mfa_dynamic_with_kernel(env, pc, reds, m, f, a, is_tail, kctx) {
+        Err(out) if out.kind == dreamvm_core_actor::TurnKind::Trap => {
+            ensure_cold_state(env.cold_suspended).parked_bif =
+                Some(dreamvm_core_actor::ParkedBif {
+                    work: Box::new(ParkedExportTrap),
+                    args: trap.args,
+                    roots: dreamvm_core_heap::ProcWordVec::new_in(
+                        dreamvm_core_heap::OriginAlloc::new(),
+                    ),
+                    mfa,
+                    trap_mfa: mfa,
+                    call_pc: pc as u32,
+                    is_tail,
+                    charges_return: false,
+                    collect_first: false,
+                });
+            Err(out)
+        }
+        other => other,
+    }
 }
 
 impl core::fmt::Debug for CoreBifFailure {
@@ -4207,12 +4232,25 @@ pub(crate) fn resume_parked_bif(
         args,
         roots,
         mfa,
-        trap_mfa: _,
+        trap_mfa,
         call_pc,
         is_tail,
         charges_return: _,
         collect_first: _,
     } = env.cold_suspended.as_mut()?.parked_bif.take()?;
+    if work.is::<ParkedExportTrap>() {
+        return Some(trap_to_export(
+            env,
+            call_pc as usize,
+            reds,
+            BifTrap {
+                mfa: trap_mfa,
+                args,
+            },
+            is_tail,
+            kctx,
+        ));
+    }
     let work = *work
         .downcast::<Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>>()
         .expect("only core-exec parks a BIF call");

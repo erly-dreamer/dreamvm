@@ -60,7 +60,7 @@ Both HTTP and HTTPS use one ThousandIsland acceptor, sixteen connections and a
 1,000 ms connection shutdown grace. These are explicit loopback application
 limits. The existing supervisor escalates unfinished connections after that
 grace; normal write timeouts and Phoenix drainer defaults remain unchanged. The
-embedding VM retains its ordinary five-second shutdown bound. This profile does
+embedding VM retains its ordinary two-second shutdown bound. This profile does
 not establish performance recovery for the framework's default 100 acceptors.
 The endpoint also enables Phoenix's ordinary longpoll fallback.
 
@@ -163,7 +163,7 @@ server's TLS `close_notify` while retaining the client's write direction, withou
 answering WebSocket close frames. Pinned OTP's SSL application can then wait its
 five-second transport-close allowance for the peer. Stopping only the endpoint
 application would miss that wait: the stock counterpart explicitly stops SSL as
-well. DREAM's unchanged five-second VM deadline truthfully reports `TimedOut`
+well. DREAM's unchanged two-second VM deadline truthfully reports `TimedOut`
 for this retained-peer case; the test requires peer closure, listener retirement
 and process exit within its separate bounded observation window.
 
@@ -184,7 +184,7 @@ by the stock runner and DREAM. Regenerate it with the pinned tools after
 compiling the test endpoint:
 
 ```console
-(cd examples/tokenboard/beam && MIX_ENV=test mise exec -- mix run --no-start --no-compile -e 'source = File.read!("test_support/structural_live.ex"); for {module, bytes} <- Code.compile_string(source, "examples/tokenboard/beam/test_support/structural_live.ex"), module == Tokenboard.StockStructuralLive, do: File.write!("../fixtures/Elixir.Tokenboard.StockStructuralLive.beam", bytes)')
+(cd examples/tokenboard/beam && MIX_ENV=test mise exec -- mix run --no-start --no-compile -e 'source = File.read!("test_support/structural_live.ex"); for {module, bytes} <- Code.compile_string(source, "/workspace/examples/tokenboard/beam/test_support/structural_live.ex"), module == Tokenboard.StockStructuralLive, do: File.write!("../fixtures/Elixir.Tokenboard.StockStructuralLive.beam", bytes)')
 mise exec -- cargo xtask normalize-fixture-paths examples/tokenboard/fixtures/Elixir.Tokenboard.StockStructuralLive.beam examples/tokenboard/beam/test_support/structural_live.ex
 ```
 

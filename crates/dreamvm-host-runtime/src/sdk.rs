@@ -7528,12 +7528,15 @@ impl Vm {
             if graceful && self.booted_applications && self.node.core.inner.halted().is_none() {
                 let timeout = self.node.shutdown_track.drain_timeout;
                 let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
-                let _: Result<OwnedTerm, _> = self.node.eval_blocking(
+                let res: Result<Atom, _> = self.node.eval_blocking(
                     "dreamvm_host_init",
                     "shutdown",
                     &[OwnedTerm::from_i64(millis)],
                     timeout + Duration::from_secs(1),
                 );
+                if !matches!(res, Ok(ref tag) if tag.as_str() == "ok") {
+                    sup_timed_out = true;
+                }
             }
             let _ = init.exit("kill");
         }

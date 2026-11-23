@@ -128,3 +128,98 @@ fn an_unconfigured_vm_answers_like_erl_with_no_arguments() {
     assert!(plain.is_empty());
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn trapping_bif_autoloads_target_module_and_asn1_nifs_run_in_embedded_vm() {
+    let vm = boot(VmConfig::new());
+
+    // Calling `re:run/3` with `global` traps to `re:grun/3` while `re.beam` is
+    // still unloaded; autoloading must enter `re:grun/3` rather than re-running
+    // `re:run/3` with the trap's state tuple. Also exercise `asn1rt_nif` to
+    // keep OTP TLS/certificate NIF support covered on embedded VMs.
+    vm.node()
+        .compile_and_load_blocking(
+            r#"-module(host_trap_and_asn1_probe).
+-export([run/0]).
+run() ->
+    {ok, MP} = re:compile("(?<head>)\\$[a-z]+(?<tail>)"),
+    {match, Matches} = re:run(
+        <<"$time $level">>,
+        MP,
+        [global, {capture, [head, tail], binary}]
+    ),
+    Encoded = iolist_to_binary(asn1rt_nif:encode_ber_tlv({4, <<"ok">>})),
+    {{4, <<"ok">>}, <<>>} = asn1rt_nif:decode_ber_tlv(Encoded),
+    length(Matches).
+"#,
+            TIMEOUT,
+        )
+        .expect("compile probe");
+    let loaded_before: bool = vm
+        .node()
+        .eval_blocking("erlang", "module_loaded", &[atom("re")], TIMEOUT)
+        .expect("erlang:module_loaded(re)");
+    assert!(!loaded_before);
+    let match_count: i64 = vm
+        .node()
+        .eval_blocking::<i64, i64>("host_trap_and_asn1_probe", "run", &[], TIMEOUT)
+        .expect("run probe");
+    assert_eq!(match_count, 2);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn stalled_booted_application_shutdown_reports_timed_out() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .drain_timeout(Duration::from_millis(150))
+            .start_application("stdlib"),
+    )
+    .expect("boot stdlib");
+    vm.node()
+        .compile_and_load_blocking(
+            r#"-module(stalled_stop_app).
+-behaviour(application).
+-export([install_and_start/0, start/2, prep_stop/1, stop/1]).
+
+install_and_start() ->
+    Spec = {application, stalled_stop_app, [
+        {description, "stalled stop probe"},
+        {vsn, "0.1.0"},
+        {modules, [stalled_stop_app]},
+        {registered, []},
+        {applications, [kernel, stdlib]},
+        {mod, {stalled_stop_app, []}}
+    ]},
+    ok = application:load(Spec),
+    ok = application:start(stalled_stop_app).
+
+start(_Type, _Args) ->
+    Pid = spawn_link(fun() -> receive stop -> ok end end),
+    {ok, Pid}.
+
+prep_stop(State) ->
+    timer:sleep(2000),
+    State.
+
+stop(_State) ->
+    ok.
+"#,
+            TIMEOUT,
+        )
+        .expect("compile stalled_stop_app");
+    let started: Atom = vm
+        .node()
+        .eval_blocking::<i64, Atom>("stalled_stop_app", "install_and_start", &[], TIMEOUT)
+        .expect("start stalled_stop_app");
+    assert_eq!(started, atom("ok"));
+
+    let stop_started = Instant::now();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::TimedOut);
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(2),
+        "shutdown should bound at drain_timeout rather than waiting for prep_stop"
+    );
+}

@@ -50,7 +50,10 @@ execution across all five polyglot Rust process homes (`polyglot`) with
 - **BIFs that trap to Erlang code (`beam_ops::trap_to_export`).** A
   `CoreBifFailure::Trap` continues the call as a call to the named export with
   the BIF's trap arguments, tail or not as the BIF call was, so call trace and
-  the export's own reductions observe it cleanly. Every BIF call site charges
+  the export's own reductions observe it cleanly. When the target module must
+  autoload or finish `on_load` first, the trap arguments park on `ParkedBif`
+  so the next turn enters the export instead of re-running the calling BIF.
+  Every BIF call site charges
   its reductions through `charge_bif_call`: one base reduction plus any
   `O(1)` bulk work charge (`work >> K`).
   `binary_to_term/1,2` (`yielding_b2t`) decodes inputs up to `128 KiB` directly
