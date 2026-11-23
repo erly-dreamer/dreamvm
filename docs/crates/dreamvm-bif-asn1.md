@@ -15,9 +15,9 @@ handshakes in loaded OTP `public_key.beam` and `ssl.beam`:
 | `asn1rt_nif:encode_ber_tlv/1` | `ber_encode` |
 
 All three functions register on `dreamvm-core-bif` via `CoreBifRegistration` in
-`src/core_bifs.rs` using `CompatNativeCall` over the caller's `RegionOwner`
-heap, with `core_bif_link_anchor()` retaining the registrations in assembled
-VMs.
+`src/core_bifs.rs` over the caller's `RegionOwner` heap, borrowing `RefcBin`,
+`SubBin`, and `<= 64 B` `HeapBin` inputs without intermediate `.to_vec()` copies,
+with `core_bif_link_anchor()` retaining the registrations in assembled VMs.
 
 ## Codec design
 

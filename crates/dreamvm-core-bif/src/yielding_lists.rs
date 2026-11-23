@@ -25,8 +25,15 @@ const ACC: usize = 1;
 /// accumulated output at `roots[ACC]`.
 pub struct Reverse;
 
-/// Reverses up to `max_cells` cells from `list` onto `acc`; `None` for an
-/// improper list, otherwise `(remaining_list, new_acc, cells_taken)`.
+#[inline(always)]
+fn is_cons_word(w: RawWord) -> bool {
+    w.tag() == TAG_CONS || w.as_overflow_ref().is_some_and(|(t, _)| t == TAG_CONS)
+}
+
+/// Reverses up to `max_cells` cells from `list` onto `acc` in slice-batched
+/// 256-cell chunks (`2 * N` words reserved once on `young` per chunk rather
+/// than per-cell `alloc_cons` checks); returns `None` for an improper list,
+/// otherwise `(remaining_list, new_acc, cells_taken)`.
 #[inline]
 fn reverse_cells_step(
     ctx: &mut BifCtx<'_>,
@@ -34,16 +41,63 @@ fn reverse_cells_step(
     mut acc: RawWord,
     max_cells: u64,
 ) -> Option<(RawWord, RawWord, u64)> {
+    const BATCH: usize = 256;
+    let mut buf = [RawWord::nil(); BATCH];
     let mut taken = 0u64;
-    while taken < max_cells && list.tag() == TAG_CONS {
-        let &[head, tail] = ctx.heap.object_tail(list, TAG_CONS)?.get(..2)? else {
+    while taken < max_cells && is_cons_word(list) {
+        let limit = usize::try_from((max_cells - taken).min(BATCH as u64)).unwrap_or(BATCH);
+        let mut n = 0usize;
+        while n < limit && is_cons_word(list) {
+            let &[head, tail] = ctx.heap.object_tail(list, TAG_CONS)?.get(..2)? else {
+                return None;
+            };
+            buf[n] = head;
+            list = tail;
+            n += 1;
+        }
+        if !is_cons_word(list) && !list.is_nil() {
             return None;
-        };
-        acc = ctx.heap.alloc_cons(head, acc);
-        list = tail;
-        taken += 1;
+        }
+        if n > 0 {
+            let any_overflow = (acc.0 & dreamvm_core_word::TAG_MASK)
+                == dreamvm_core_word::TAG_OVERFLOW
+                || buf[..n].iter().any(|w| {
+                    (w.0 & dreamvm_core_word::TAG_MASK) == dreamvm_core_word::TAG_OVERFLOW
+                });
+            let need = n * 2;
+            let top = ctx.heap.young_top;
+            if !any_overflow
+                && let Some(end) = top.checked_add(need)
+                && let Some(dst) = ctx.heap.young.get_mut(top..end)
+            {
+                for (i, cell) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    cell[0] = buf[n - 1 - i];
+                    cell[1] = if i + 1 < n {
+                        RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
+                    } else {
+                        acc
+                    };
+                }
+                ctx.heap.young_top = end;
+                acc = RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
+            } else {
+                let ov = ctx.heap.overflow_mut();
+                let start = ov.words.len();
+                ov.words.reserve(need);
+                for i in 0..n {
+                    ov.words.push(buf[n - 1 - i]);
+                    ov.words.push(if i + 1 < n {
+                        RawWord::overflow_ref(TAG_CONS, start + (i + 1) * 2)
+                    } else {
+                        acc
+                    });
+                }
+                acc = RawWord::overflow_ref(TAG_CONS, start);
+            }
+            taken += n as u64;
+        }
     }
-    if list.tag() != TAG_CONS && !list.is_nil() {
+    if !is_cons_word(list) && !list.is_nil() {
         return None;
     }
     Some((list, acc, taken))
@@ -88,7 +142,7 @@ pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> 
     if list.is_nil() {
         return BifRet::ok(BifVal::from_raw_unchecked_call(tail));
     }
-    if list.tag() != TAG_CONS {
+    if !is_cons_word(list) {
         return BifRet::err(BifErr::BadArg);
     }
     let Some((rem, acc, taken)) = reverse_cells_step(ctx, list, tail, INLINE_LIST_CELLS) else {

@@ -1,5 +1,5 @@
 //! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `lists:keymember/3`,
-//! `lists:keysearch/3`, `lists:subtract/2`, and `lists:seq/2,3`.
+//! `lists:keysearch/3`, `lists:subtract/2`, `lists:reverse/1`, and `lists:seq/2,3`.
 
 use dreamvm_core_bif::compat_v1_shim::decline_call;
 use dreamvm_core_bif::registry::{
@@ -17,6 +17,11 @@ use std::collections::HashMap;
 /// Larger ranges (and invalid arguments) decline to `lists.beam` so huge
 /// sequences stay preemptible and `erl_stdlib_errors` `error_info` matches OTP.
 const SEQ_MAX_INLINE_LEN: usize = 65_536;
+
+/// Maximum `lists:reverse/1` length handled inline before declining to `lists.beam`
+/// (which delegates to yielding `lists:reverse/2`, preserving cooperative preemption
+/// and OTP `erl_stdlib_errors` `error_info` on improper lists).
+const REVERSE_MAX_INLINE_LEN: usize = 16_384;
 
 fn cbif_lists_keymember<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -195,6 +200,110 @@ fn cbif_lists_seq_3<'call>(
     build_seq_inline(env, first, inc, count)
 }
 
+#[inline(always)]
+fn is_cons_word(w: RawWord) -> bool {
+    w.tag() == TAG_CONS || w.as_overflow_ref().is_some_and(|(t, _)| t == TAG_CONS)
+}
+
+/// Slice-batched `lists:reverse/1` fast path: reverses proper lists up to `16_384`
+/// cells in 256-cell stack chunks, reserving `2 * N` words once on `young` per chunk
+/// and writing contiguous `[elem, next_cons]` pairs in reverse slice order (`0` `Vec`s).
+/// Declines to `lists.beam` on improper lists or `> 16_384` elements so `erl_stdlib_errors`
+/// `error_info` and cooperative yielding match OTP 29.
+fn cbif_lists_reverse_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [list_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let head_root = list_v.raw();
+    if head_root.is_nil() {
+        return BifRet::ok(BifVal::nil());
+    }
+    if !is_cons_word(head_root) {
+        return decline_call();
+    }
+
+    const BATCH: usize = 256;
+    let mut first_batch = [RawWord::nil(); BATCH];
+    let mut first_len = 0usize;
+    let mut total_len = 0usize;
+    {
+        let heap = &env.ctx.heap;
+        let mut cur = head_root;
+        while is_cons_word(cur) {
+            if total_len >= REVERSE_MAX_INLINE_LEN {
+                return decline_call();
+            }
+            let Some(&[h, t]) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+                return decline_call();
+            };
+            if first_len < BATCH {
+                first_batch[first_len] = h;
+                first_len += 1;
+            }
+            total_len += 1;
+            cur = t;
+        }
+        if !cur.is_nil() {
+            return decline_call();
+        }
+    }
+
+    if total_len == 1 {
+        return BifRet::ok(*list_v);
+    }
+
+    let extra = u32::try_from(total_len >> 6).unwrap_or(u32::MAX);
+    if extra > 0 {
+        charge_reductions(1u32.saturating_add(extra));
+    }
+
+    if total_len <= BATCH {
+        let any_overflow = first_batch[..total_len]
+            .iter()
+            .any(|w| (w.0 & dreamvm_core_word::TAG_MASK) == dreamvm_core_word::TAG_OVERFLOW);
+        let need = total_len * 2;
+        let top = env.ctx.heap.young_top;
+        if !any_overflow
+            && let Some(end) = top.checked_add(need)
+            && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
+        {
+            for (i, cell) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                cell[0] = first_batch[total_len - 1 - i];
+                cell[1] = if i + 1 < total_len {
+                    RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
+                } else {
+                    RawWord::nil()
+                };
+            }
+            env.ctx.heap.young_top = end;
+            return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
+                TAG_CONS,
+                SPACE_YOUNG,
+                top,
+            )));
+        }
+        let ov = env.ctx.heap.overflow_mut();
+        let start = ov.words.len();
+        ov.words.reserve(need);
+        for i in 0..total_len {
+            ov.words.push(first_batch[total_len - 1 - i]);
+            ov.words.push(if i + 1 < total_len {
+                RawWord::overflow_ref(TAG_CONS, start + (i + 1) * 2)
+            } else {
+                RawWord::nil()
+            });
+        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::overflow_ref(
+            TAG_CONS, start,
+        )));
+    }
+
+    dreamvm_core_bif::yielding_lists::reverse(env.ctx, head_root, RawWord::nil())
+}
+
 fn unpack_proper(env: &CoreBifEnv<'_, '_, '_>, mut cur: RawWord) -> Option<Vec<RawWord>> {
     let read = env.turn_read();
     let mut out = Vec::new();
@@ -254,19 +363,44 @@ fn cbif_lists_subtract<'call>(
         out
     };
 
-    let mut acc = RawWord::nil();
-    for item in kept.into_iter().rev() {
-        let top = env.ctx.heap.young_top;
-        acc = if let Some(dst) = env.ctx.heap.young.get_mut(top..top + 2) {
-            dst[0] = item;
-            dst[1] = acc;
-            env.ctx.heap.young_top = top + 2;
-            RawWord::direct(TAG_CONS, SPACE_YOUNG, top)
-        } else {
-            env.ctx.heap.overflow_mut().alloc_cons(item, acc)
-        };
+    if kept.is_empty() {
+        return BifRet::ok(BifVal::nil());
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    let count = kept.len();
+    let need = count * 2;
+    let top = env.ctx.heap.young_top;
+    if let Some(end) = top.checked_add(need)
+        && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
+    {
+        for (i, cell) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            cell[0] = kept[i];
+            cell[1] = if i + 1 < count {
+                RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
+            } else {
+                RawWord::nil()
+            };
+        }
+        env.ctx.heap.young_top = end;
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
+            TAG_CONS,
+            SPACE_YOUNG,
+            top,
+        )));
+    }
+    let ov = env.ctx.heap.overflow_mut();
+    let start = ov.words.len();
+    ov.words.reserve(need);
+    for (i, item) in kept.into_iter().enumerate() {
+        ov.words.push(item);
+        ov.words.push(if i + 1 < count {
+            RawWord::overflow_ref(TAG_CONS, start + (i + 1) * 2)
+        } else {
+            RawWord::nil()
+        });
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::overflow_ref(
+        TAG_CONS, start,
+    )))
 }
 
 inventory::submit! {
@@ -317,6 +451,21 @@ inventory::submit! {
 inventory::submit! {
     CoreBifRegistration {
         module: "lists",
+        function: "reverse",
+        arity: 1,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_lists_reverse_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_lists_reverse_1"),
+    }
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "lists",
         function: "seq",
         arity: 2,
         base_cost: 1,
@@ -352,6 +501,7 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_lists_keymember as *const (),
         cbif_lists_keysearch as *const (),
         cbif_lists_subtract as *const (),
+        cbif_lists_reverse_1 as *const (),
         cbif_lists_seq_2 as *const (),
         cbif_lists_seq_3 as *const (),
     ];
@@ -488,5 +638,49 @@ mod tests {
                 .as_deref(),
             Some(BifColdOutcome::NotHandled)
         ));
+    }
+
+    #[test]
+    fn reverse_1_slice_batched_fast_path_and_overflow_match_otp() {
+        assert!(CoreBifRegistry::declines_to_erlang("lists", "reverse", 1));
+
+        for young_words in [16usize, 2048] {
+            let mut owner = RegionOwner::with_capacity(young_words, 64);
+            let atoms = AtomTable::with_bootstrap();
+            let ets = EtsRegistry::new();
+            for len in [0usize, 1, 7, 300] {
+                let (res, ov) = owner
+                    .with_bif_ctx(|ctx| {
+                        let mut list = RawWord::nil();
+                        for v in (1..=len as i64).rev() {
+                            list = ctx.heap.alloc_cons(RawWord::small(v), list);
+                        }
+                        let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                        cbif_lists_reverse_1(&mut env, &[BifVal::from_raw_unchecked_call(list)])
+                            .into_result()
+                            .map(|v| v.raw())
+                    })
+                    .unwrap();
+                let mut root = res.unwrap();
+                if let Some(ov) = ov {
+                    let mut roots = [root];
+                    owner.absorb_overflow(ov, 0, &mut roots);
+                    root = roots[0];
+                }
+                let got = owner
+                    .with_turn_read(root, |read, mut cur| {
+                        let mut vals = Vec::new();
+                        while !cur.raw().is_nil() {
+                            let (h, t) = read.as_cons(cur).unwrap();
+                            vals.push(h.raw().as_small().unwrap());
+                            cur = t;
+                        }
+                        vals
+                    })
+                    .unwrap();
+                let expected: Vec<i64> = (1..=len as i64).rev().collect();
+                assert_eq!(got, expected);
+            }
+        }
     }
 }

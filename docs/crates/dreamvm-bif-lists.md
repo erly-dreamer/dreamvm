@@ -6,10 +6,11 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 
 `dreamvm-bif-lists` registers native `lists:*` BIF implementations on
 `dreamvm-core-bif` via `CoreBifRegistration`. Its `src/core_bifs.rs` entries
-cover `lists:keymember/3`, `lists:keysearch/3`, and `lists:subtract/2` (`--`),
-while fast inline list operations (`member/2`, `reverse/2`, `keyfind/3`, `keymember/3`,
-`keysearch/3`) execute directly in `dreamvm-core-bif` and `dreamvm-core-exec`,
-and higher-order functions run from loaded OTP `lists.beam`.
+cover `lists:keymember/3`, `lists:keysearch/3`, `lists:subtract/2` (`--`),
+`lists:reverse/1`, and `lists:seq/2,3`, while fast inline list operations
+(`member/2`, `reverse/2`, `keyfind/3`, `keymember/3`, `keysearch/3`) execute
+directly in `dreamvm-core-bif` and `dreamvm-core-exec`, and higher-order
+functions run from loaded OTP `lists.beam`.
 
 The crate is sans-I/O and `#![forbid(unsafe_code)]` (workspace lints).
 Application code calls Erlang's `lists` module rather than importing this crate
@@ -26,10 +27,11 @@ Behavior matches the OTP 29 release pinned in `mise.toml` (`erl_bif_lists.c` and
   each right-hand element from the left-hand list while preserving original
   element order. Improper lists on either side raise `badarg`.
 
-`lists:reverse/1`, `lists:suffix/2` and `lists:seq/2,3` remain ordinary BEAM
-functions in `lists.beam`, so tracing, stacktraces and a process's heap
-growth observe OTP's code: a native `seq` would build its whole result at once
-and change when the caller collects and how much it holds live.
+- `lists:reverse/1` and `lists:seq/2,3` build contiguous `2 * N` `young` cell
+  runs in stack-buffered slices with zero intermediate `Vec` allocations,
+  declining invalid arguments and huge inputs to `lists.beam` so cooperative
+  yielding and `erl_stdlib_errors` `error_info` match OTP 29.
+- `lists:suffix/2` remains an ordinary BEAM function in `lists.beam`.
 
 ## Dependencies
 

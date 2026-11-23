@@ -4,7 +4,7 @@
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_exec::programs::build_elixir_struct_loop_module;
 use dreamvm_core_exec::runtime::{RealDriver, SchedulerRuntime};
-use dreamvm_core_heap::ets::ShardedEtsSet;
+use dreamvm_core_heap::ets_full::{EtsTable, EtsTableType};
 use dreamvm_core_heap::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_word::RawWord;
 
@@ -22,7 +22,7 @@ fn all_four_origin_alloc_subsystems_account_exact_bytes_and_return_to_zero() {
         let _ = &mut code_server;
         assert!(Code::live_bytes() > 0);
 
-        let ets = ShardedEtsSet::new(1);
+        let ets = EtsTable::new(EtsTableType::Set, 1).unwrap();
         assert!(Ets::live_bytes() > 0);
 
         let mut rt = SchedulerRuntime::new(RealDriver::new());

@@ -59,9 +59,11 @@ Exception classes and reason shapes follow jiffy 2.0.1:
   precision integer promotion via `num-bigint`, `dedupe_keys` tracking, and
   deferred `{range, Raw}` reporting.
 - `src/core_bifs.rs` reads and constructs EJSON terms on the caller's
-  `RegionOwner` heap through `dreamvm-core-bif` (`CompatNativeCall`), using
-  `dreamvm_core_word::format_ryu_jiffy` for Ryu float formatting and canonical
-  sorted `FlatMap`/`HAMT` construction for `return_maps`.
+  `RegionOwner` heap through `dreamvm-core-bif` (`CoreBifRegistration`),
+  borrowing `RefcBin`, `SubBin`, and `<= 64 B` `HeapBin` inputs without
+  intermediate `.to_vec()` copies, using `dreamvm_core_word::format_float`
+  for Ryu float formatting, and building `<= 32`-pair `return_maps` objects on
+  fixed stack buffers.
 
 ## Dependencies
 

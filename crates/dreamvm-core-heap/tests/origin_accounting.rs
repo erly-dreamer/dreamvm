@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-use dreamvm_core_heap::ets::ShardedEtsSet;
+use dreamvm_core_heap::ets_full::{EtsTable, EtsTableType};
 use dreamvm_core_heap::{AllocCategory, Binary, Ets, Processes, RegionOwner};
 use dreamvm_core_word::RawWord;
 
@@ -26,7 +26,7 @@ fn process_binary_and_ets_origin_alloc_categories_return_to_zero_on_drop() {
         assert_eq!(stats.swept_offheap_bins, 1);
         assert_eq!(Binary::live_bytes(), 512);
 
-        let ets = ShardedEtsSet::new(1);
+        let ets = EtsTable::new(EtsTableType::Set, 1).unwrap();
         let ets_base = Ets::live_bytes();
         assert!(ets_base > 0);
 

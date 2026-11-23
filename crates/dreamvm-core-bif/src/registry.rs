@@ -917,6 +917,7 @@ impl CoreBifRegistry {
         matches!(
             (module, function, arity),
             ("lists", "seq", 2 | 3)
+                | ("lists", "reverse", 1)
                 | ("counters", "add" | "sub" | "put", 3)
                 | ("counters", "get", 2)
         )

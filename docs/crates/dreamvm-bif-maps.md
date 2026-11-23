@@ -34,7 +34,8 @@ OTP's 16-way `HDR_HAMT_NODE` hash tries above 32 pairs):
 - **`maps:take/2`**: removes a matching exact key, rebuilds the remaining map in
   canonical `map_key_cmp` order, and returns `{Value, MapWithoutKey}` (or the
   atom `error` when the key is absent).
-- **`maps:from_keys/2`**: walks a proper key list, deduplicates exact keys,
+- **`maps:from_keys/2`**: walks a proper key list (using a zero-`Vec` stack
+  buffer for `<= 32` keys), deduplicates exact keys,
   sorts keys with `map_key_cmp` (respecting `AtomTable` lexical ordering for
   flatmap/HAMT keys), and builds a `FlatMap` or `HAMT` associating every key
   with `Value`. Improper key lists raise `badarg`. A list of more than 32

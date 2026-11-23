@@ -7,10 +7,10 @@ use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{alloc_cold_handle_in_heap, read_cold_handle_in_heap};
 use dreamvm_core_heap::flatmap::{alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw};
-use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
+use dreamvm_core_heap::region::compute_flatmap_flags;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_CONS,
     TAG_TUPLE,
@@ -98,17 +98,47 @@ fn raise_param_err<'call>(
     }
 }
 
-fn flatten_iodata(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
-    if let Some(bv) = read_binary(read, read.brand(root)) {
-        return Some(bv.as_slice().to_vec());
+fn with_exact_bin<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    w: RawWord,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let read = env.turn_read();
+    let bv = read_binary(&read, read.brand(w))?;
+    Some(f(bv.as_slice()))
+}
+
+fn with_iodata_arg<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let read = env.turn_read();
+    if let Some(bv) = read_binary(&read, read.brand(root)) {
+        return Some(f(bv.as_slice()));
     }
     if root.is_nil() {
-        return Some(Vec::new());
+        return Some(f(&[]));
     }
     if root.tag() != TAG_CONS {
         return None;
     }
-    let mut out = Vec::new();
+    let mut inline = [0u8; ON_HEAP_BIN_LIMIT];
+    let mut inline_len = 0usize;
+    let mut spilled: Option<Vec<u8>> = None;
+    let mut push_slice = |chunk: &[u8]| {
+        if let Some(vec) = spilled.as_mut() {
+            vec.extend_from_slice(chunk);
+        } else if inline_len + chunk.len() <= ON_HEAP_BIN_LIMIT {
+            inline[inline_len..inline_len + chunk.len()].copy_from_slice(chunk);
+            inline_len += chunk.len();
+        } else {
+            let mut vec = Vec::with_capacity((inline_len + chunk.len()).max(128));
+            vec.extend_from_slice(&inline[..inline_len]);
+            vec.extend_from_slice(chunk);
+            spilled = Some(vec);
+        }
+    };
     let mut stack = vec![root];
     while let Some(mut cur) = stack.pop() {
         while cur.tag() == TAG_CONS {
@@ -120,10 +150,10 @@ fn flatten_iodata(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             }
             if let Some(b) = hw.as_small() {
                 let byte = u8::try_from(b).ok()?;
-                out.push(byte);
+                push_slice(&[byte]);
                 break;
-            } else if let Some(bv) = read_binary(read, h) {
-                out.extend_from_slice(bv.as_slice());
+            } else if let Some(bv) = read_binary(&read, h) {
+                push_slice(bv.as_slice());
                 break;
             } else if hw.is_nil() {
                 break;
@@ -134,11 +164,14 @@ fn flatten_iodata(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             }
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
-            let bv = read_binary(read, read.brand(cur))?;
-            out.extend_from_slice(bv.as_slice());
+            let bv = read_binary(&read, read.brand(cur))?;
+            push_slice(bv.as_slice());
         }
     }
-    Some(out)
+    Some(match spilled.as_deref() {
+        Some(slice) => f(slice),
+        None => f(&inline[..inline_len]),
+    })
 }
 
 fn read_u64(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<u64> {
@@ -155,16 +188,6 @@ fn read_u64(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<u64> {
         1 => Some(limbs[0]),
         _ => None,
     }
-}
-
-fn read_exact_bin(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<Vec<u8>> {
-    let read = env.turn_read();
-    read_binary(&read, read.brand(w)).map(|bv| bv.as_slice().to_vec())
-}
-
-fn read_iodata_arg(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<Vec<u8>> {
-    let read = env.turn_read();
-    flatten_iodata(&read, w)
 }
 
 fn decode_param_val(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<ParamValue> {
@@ -294,10 +317,12 @@ fn cbif_load_cdict<'call>(
     let [ctx_v, dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_iodata_arg(env, dict_v.raw()) else {
+    let Some(res) = with_iodata_arg(env, dict_v.raw(), |bytes| {
+        with_cctx(env, ctx_v.raw(), |c| c.load_dictionary(bytes))
+    }) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match with_cctx(env, ctx_v.raw(), |c| c.load_dictionary(&bytes)) {
+    match res {
         Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
@@ -311,10 +336,12 @@ fn cbif_load_ddict<'call>(
     let [ctx_v, dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_iodata_arg(env, dict_v.raw()) else {
+    let Some(res) = with_iodata_arg(env, dict_v.raw(), |bytes| {
+        with_dctx(env, ctx_v.raw(), |d| d.load_dictionary(bytes))
+    }) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match with_dctx(env, ctx_v.raw(), |d| d.load_dictionary(&bytes)) {
+    match res {
         Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
@@ -492,9 +519,9 @@ fn cbif_compress_stream<'call>(
     let [ctx_v, data_v, dir_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_exact_bin(env, data_v.raw()) else {
+    if with_exact_bin(env, data_v.raw(), |_| ()).is_none() {
         return BifRet::err(BifErr::BadArg);
-    };
+    }
     if let Err(re) = with_cctx(env, ctx_v.raw(), |_| ()) {
         return raise_res_err(env, re);
     }
@@ -502,7 +529,12 @@ fn cbif_compress_stream<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    match with_cctx(env, ctx_v.raw(), |c| c.stream(&bytes, dir)) {
+    let Some(res) = with_exact_bin(env, data_v.raw(), |bytes| {
+        with_cctx(env, ctx_v.raw(), |c| c.stream(bytes, dir))
+    }) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match res {
         Ok(Ok(out)) => encode_codec_outcome(env, out),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
@@ -516,9 +548,9 @@ fn cbif_decompress_stream<'call>(
     let [ctx_v, data_v, dir_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_exact_bin(env, data_v.raw()) else {
+    if with_exact_bin(env, data_v.raw(), |_| ()).is_none() {
         return BifRet::err(BifErr::BadArg);
-    };
+    }
     if let Err(re) = with_dctx(env, ctx_v.raw(), |_| ()) {
         return raise_res_err(env, re);
     }
@@ -526,7 +558,12 @@ fn cbif_decompress_stream<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    match with_dctx(env, ctx_v.raw(), |d| d.stream(&bytes, dir)) {
+    let Some(res) = with_exact_bin(env, data_v.raw(), |bytes| {
+        with_dctx(env, ctx_v.raw(), |d| d.stream(bytes, dir))
+    }) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match res {
         Ok(Ok(out)) => encode_codec_outcome(env, out),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
@@ -630,15 +667,20 @@ fn cbif_create_cdict<'call>(
     let [dict_v, level_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_exact_bin(env, dict_v.raw()) else {
+    if with_exact_bin(env, dict_v.raw(), |_| ()).is_none() {
         return BifRet::err(BifErr::BadArg);
-    };
+    }
     let Some(level) =
         to_i64_in_heap(&env.ctx.heap, level_v.raw()).and_then(|v| i32::try_from(v).ok())
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    match backend::create_cdict(&bytes, level) {
+    let Some(created) = with_exact_bin(env, dict_v.raw(), |bytes| {
+        backend::create_cdict(bytes, level)
+    }) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match created {
         Some(dict) => {
             let cold = env
                 .resources
@@ -661,10 +703,10 @@ fn cbif_create_ddict<'call>(
     let [dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_exact_bin(env, dict_v.raw()) else {
+    let Some(created) = with_exact_bin(env, dict_v.raw(), backend::create_ddict) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match backend::create_ddict(&bytes) {
+    match created {
         Some(dict) => {
             let cold = env
                 .resources
@@ -731,10 +773,9 @@ fn cbif_dict_id_raw<'call>(
     let [dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_iodata_arg(env, dict_v.raw()) else {
+    let Some(did) = with_iodata_arg(env, dict_v.raw(), backend::dict_id_from_dict) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let did = backend::dict_id_from_dict(&bytes);
     let w = from_u64(&mut env.ctx.heap, u64::from(did));
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
@@ -746,10 +787,9 @@ fn cbif_dict_id_frame<'call>(
     let [frame_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_iodata_arg(env, frame_v.raw()) else {
+    let Some(did) = with_iodata_arg(env, frame_v.raw(), backend::dict_id_from_frame) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let did = backend::dict_id_from_frame(&bytes);
     let w = from_u64(&mut env.ctx.heap, u64::from(did));
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
@@ -761,10 +801,10 @@ fn cbif_frame_header<'call>(
     let [frame_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_iodata_arg(env, frame_v.raw()) else {
+    let Some(hdr_res) = with_iodata_arg(env, frame_v.raw(), backend::get_frame_header) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let hdr = match backend::get_frame_header(&bytes) {
+    let hdr = match hdr_res {
         Ok(h) => h,
         Err(msg) => return raise_zstd_err(env, &msg),
     };
@@ -799,8 +839,12 @@ fn cbif_frame_header<'call>(
         (RawWord::atom(env.atoms.intern("checksumFlag")), checksum),
     ];
     pairs.sort_unstable_by_key(|(k, _)| k.0);
-    let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
-    let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
+    let mut keys = [RawWord::nil(); 7];
+    let mut vals = [RawWord::nil(); 7];
+    for (i, &(k, v)) in pairs.iter().enumerate() {
+        keys[i] = k;
+        vals[i] = v;
+    }
     let flags = compute_flatmap_flags(&keys);
     let kt_w = alloc_flatmap_keys(&mut env.ctx.heap, &keys);
     let Ok(map_w) = alloc_flatmap_with_descriptor_raw(&mut env.ctx.heap, flags, kt_w, &vals) else {

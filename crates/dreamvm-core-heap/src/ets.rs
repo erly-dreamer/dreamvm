@@ -1,4 +1,4 @@
-//! Thin compatibility facade (`ShardedEtsSet`, `EtsShard`) and `EtsRegistry` over
+//! Thin compatibility facade (`EtsShard`) and `EtsRegistry` over
 //! [`crate::ets_full`]'s canonical `SPACE_DETACHED` ETS engine.
 
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -9,58 +9,11 @@ use dreamvm_core_word::{HDR_SUBTAG_MASK, RawWord, TAG_BOXED};
 
 use crate::ets_full::{EtsTable, EtsTableType};
 use crate::origin_alloc::{Ets, OriginAlloc};
-use crate::region::{HeapErr, HeapMut, RegionOwner};
+use crate::region::{HeapErr, HeapMut};
 
 pub use crate::ets_full::SetShard as EtsShard;
 
 pub const ETS_TID_REF_FLAG: u64 = 1_u64 << 62;
-
-/// Compatibility `set` wrapper delegating directly to [`crate::ets_full::EtsTable`].
-pub struct ShardedEtsSet {
-    pub keypos_1based: usize,
-    table: EtsTable,
-}
-
-impl ShardedEtsSet {
-    #[must_use]
-    pub fn new(keypos_1based: usize) -> Self {
-        let kp = keypos_1based.max(1);
-        let table = EtsTable::new(EtsTableType::Set, kp).expect("non-zero keypos");
-        Self {
-            keypos_1based: kp,
-            table,
-        }
-    }
-
-    /// Inserts `tuple_root` from `owner` into the underlying `SPACE_DETACHED` `EtsTable`.
-    pub fn insert(&self, owner: &mut RegionOwner, tuple_root: RawWord) -> Result<(), HeapErr> {
-        self.table.insert(owner, tuple_root)
-    }
-
-    /// Inserts `tuple_root` directly from an active `HeapMut<'_>`.
-    pub fn insert_in_heap(
-        &self,
-        heap: &mut HeapMut<'_>,
-        tuple_root: RawWord,
-    ) -> Result<(), HeapErr> {
-        self.table.insert_in_heap(heap, tuple_root)
-    }
-
-    /// OTP `ets:lookup(Tab, Key)` — returns `[RowTuple]` or `[]` (`Nil`).
-    pub fn lookup_raw(&self, heap: &mut HeapMut<'_>, key: RawWord) -> RawWord {
-        self.table.lookup_in_heap(heap, key)
-    }
-
-    /// OTP `ets:lookup_element(Tab, Key, Pos)`.
-    pub fn lookup_element_raw(
-        &self,
-        heap: &mut HeapMut<'_>,
-        key: RawWord,
-        pos_1based: usize,
-    ) -> Result<RawWord, HeapErr> {
-        self.table.lookup_element_in_heap(heap, key, pos_1based)
-    }
-}
 
 /// Metadata + handle for a live 4-mode `ets_full::EtsTable` inside [`EtsRegistry`].
 #[derive(Clone)]
@@ -236,10 +189,11 @@ impl EtsRegistry {
 mod tests {
     use super::*;
     use crate::binary::alloc_binary_raw;
+    use crate::region::RegionOwner;
 
     #[test]
-    fn sharded_ets_zero_copy_lookup_element_on_immediate_and_sub_dag() {
-        let ets = ShardedEtsSet::new(1);
+    fn ets_table_zero_copy_lookup_element_on_immediate_and_sub_dag() {
+        let ets = EtsTable::new(EtsTableType::Set, 1).unwrap();
         let mut writer = RegionOwner::with_capacity(128, 128);
         let (row_tuple, _) = writer
             .with_heap_mut(|heap| {
@@ -254,13 +208,19 @@ mod tests {
         assert_eq!(reader.young_used(), 0);
 
         let (imm_val, _) = reader
-            .with_heap_mut(|heap| ets.lookup_element_raw(heap, RawWord::atom(42), 2).unwrap())
+            .with_heap_mut(|heap| {
+                ets.lookup_element_in_heap(heap, RawWord::atom(42), 2)
+                    .unwrap()
+            })
             .unwrap();
         assert_eq!(imm_val, RawWord::small(9999));
         assert_eq!(reader.young_used(), 0);
 
         let (sub_pair, _) = reader
-            .with_heap_mut(|heap| ets.lookup_element_raw(heap, RawWord::atom(42), 3).unwrap())
+            .with_heap_mut(|heap| {
+                ets.lookup_element_in_heap(heap, RawWord::atom(42), 3)
+                    .unwrap()
+            })
             .unwrap();
         assert_eq!(reader.young_used(), 3);
         reader

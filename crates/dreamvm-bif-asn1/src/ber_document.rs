@@ -20,23 +20,23 @@ const MAX_DEPTH: usize = 511;
 /// subtrees. Bytes after the first complete root are retained as the document's
 /// rest range, matching `asn1rt_nif:decode_ber_tlv/1`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BerDocument {
-    source: Vec<u8>,
+pub(crate) struct BerDocument<'a> {
+    source: &'a [u8],
     nodes: Vec<BerNode>,
     root: BerNodeId,
     rest_range: Range<usize>,
 }
 
-impl BerDocument {
-    /// Decode one BER element from owned source bytes.
+impl<'a> BerDocument<'a> {
+    /// Decode one BER element from borrowed source bytes (`0` byte copies).
     ///
     /// Acceptance, failure reasons, and failure positions match the BER parser
     /// used by DREAM's `asn1rt_nif:decode_ber_tlv/1` BIF. The parser uses an
     /// explicit heap-backed frame stack, so constructed nesting does not use
     /// the Rust call stack.
-    pub(crate) fn decode(source: Vec<u8>) -> Result<Self, BerDecodeFailure> {
+    pub(crate) fn decode(source: &'a [u8]) -> Result<Self, BerDecodeFailure> {
         let (nodes, root, rest_range) = {
-            let mut parser = Parser::new(&source);
+            let mut parser = Parser::new(source);
             let root = parser.parse_one()?;
             let rest_range = parser.cursor..source.len();
             (parser.nodes, root, rest_range)
@@ -65,7 +65,7 @@ impl BerDocument {
     }
 
     /// Return the source bytes after the decoded root element.
-    pub(crate) fn rest(&self) -> &[u8] {
+    pub(crate) fn rest(&self) -> &'a [u8] {
         &self.source[self.rest_range.clone()]
     }
 
@@ -74,7 +74,7 @@ impl BerDocument {
     /// For a constructed indefinite element this excludes its end-of-contents
     /// marker. For a constructed definite element it is the complete encoded
     /// child sequence. Primitive nodes return their payload bytes.
-    pub(crate) fn content(&self, id: BerNodeId) -> Option<&[u8]> {
+    pub(crate) fn content(&self, id: BerNodeId) -> Option<&'a [u8]> {
         let node = self.nodes.get(id.0)?;
         Some(&self.source[node.content_range.clone()])
     }
@@ -470,10 +470,9 @@ mod tests {
 
     #[test]
     fn definite_tree_retains_preorder_children_and_rest() {
-        let document = BerDocument::decode(vec![
-            0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0xde, 0xad,
-        ])
-        .expect("definite sequence must decode");
+        let document =
+            BerDocument::decode(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0xde, 0xad])
+                .expect("definite sequence must decode");
         let root = document.root();
         let nodes: Vec<_> = document.nodes().collect();
         let root_node = nodes[root.0].1;
@@ -497,7 +496,7 @@ mod tests {
 
     #[test]
     fn indefinite_tree_retains_content_and_rest() {
-        let document = BerDocument::decode(vec![0xa0, 0x80, 0x02, 0x01, 0x07, 0x00, 0x00, 0xaa])
+        let document = BerDocument::decode(&[0xa0, 0x80, 0x02, 0x01, 0x07, 0x00, 0x00, 0xaa])
             .expect("indefinite constructed element must decode");
         let nodes: Vec<_> = document.nodes().collect();
         let root = nodes[document.root().0].1;
@@ -513,7 +512,7 @@ mod tests {
 
     #[test]
     fn long_tag_and_long_length_forms_decode_expected_tags_and_content() {
-        let long_tag = BerDocument::decode(vec![0x9f, 0x81, 0x01, 0x01, 0xaa])
+        let long_tag = BerDocument::decode(&[0x9f, 0x81, 0x01, 0x01, 0xaa])
             .expect("two-octet long tag number must decode");
         let nodes: Vec<_> = long_tag.nodes().collect();
         let node = nodes[long_tag.root().0].1;
@@ -521,7 +520,7 @@ mod tests {
         assert_eq!(node.form(), BerForm::Primitive);
         assert_eq!(long_tag.content(long_tag.root()), Some(&[0xaa][..]));
 
-        let long_length = BerDocument::decode(vec![0x04, 0x81, 0x01, 0xff])
+        let long_length = BerDocument::decode(&[0x04, 0x81, 0x01, 0xff])
             .expect("long definite length must decode");
         let nodes: Vec<_> = long_length.nodes().collect();
         let node = nodes[long_length.root().0].1;
@@ -572,7 +571,7 @@ mod tests {
         ];
 
         for (bytes, expected_reason, expected_position, label) in cases {
-            let failure = BerDocument::decode(bytes).expect_err(label);
+            let failure = BerDocument::decode(&bytes).expect_err(label);
             assert_eq!(failure.reason(), expected_reason, "{label}");
             assert_eq!(failure.position(), expected_position, "{label}");
         }
@@ -580,9 +579,10 @@ mod tests {
 
     #[test]
     fn pinned_otp_decode_depth_boundary_is_exact() {
-        BerDocument::decode(nested_indefinite_ber(511))
-            .expect("pinned OTP accepts 511 constructed wrappers");
-        let failure = BerDocument::decode(nested_indefinite_ber(512))
+        let ok_bytes = nested_indefinite_ber(511);
+        BerDocument::decode(&ok_bytes).expect("pinned OTP accepts 511 constructed wrappers");
+        let bad_bytes = nested_indefinite_ber(512);
+        let failure = BerDocument::decode(&bad_bytes)
             .expect_err("pinned OTP rejects the next recursive child");
         assert_eq!(failure.reason(), BerFailureReason::Unknown);
         assert_eq!(failure.position(), 1_025);

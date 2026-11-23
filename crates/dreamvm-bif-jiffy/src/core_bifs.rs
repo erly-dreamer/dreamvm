@@ -3,21 +3,24 @@
 //! `Small` / `BigInt` / `Float` / `Atom`) and UTF-8 bytes without constructing intermediate AST trees.
 
 use std::io::Write as _;
+use std::sync::Arc;
 
 use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_sign_and_limbs, read_bigint_limbs};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw,
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::{BinBacking, TrackedBinBox};
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_TRUE, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK,
-    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE, format_float,
+    ATOM_FALSE, ATOM_TRUE, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    format_float,
 };
 use num_bigint::{BigInt as NumBigInt, Sign};
 
@@ -95,37 +98,58 @@ fn alloc_bigint_decimal(env: &mut CoreBifEnv<'_, '_, '_>, text: &[u8]) -> Option
     ))
 }
 
+fn sort_and_dedup_pairs(
+    read: &TurnRead<'_, '_>,
+    atoms: &dreamvm_core_word::AtomTable,
+    pairs: &mut [(RawWord, RawWord)],
+) -> usize {
+    if pairs.iter().all(|(k, _)| k.is_atom()) {
+        pairs.sort_unstable_by_key(|(k, _)| k.0);
+    } else {
+        pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(read, Some(atoms), *ka, *kb));
+    }
+    let mut write = 0usize;
+    for idx in 0..pairs.len() {
+        let (k, v) = pairs[idx];
+        if write > 0 && term_eq_exact(read, pairs[write - 1].0, k) {
+            pairs[write - 1].1 = v;
+        } else {
+            pairs[write] = (k, v);
+            write += 1;
+        }
+    }
+    write
+}
+
+fn build_flatmap_stack(
+    heap: &mut dreamvm_core_heap::HeapMut<'_>,
+    pairs: &[(RawWord, RawWord)],
+) -> Option<RawWord> {
+    let n = pairs.len();
+    let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
+    let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
+    for (i, &(k, v)) in pairs.iter().enumerate() {
+        keys[i] = k;
+        vals[i] = v;
+    }
+    let flags = compute_flatmap_flags(&keys[..n]);
+    let kt_w = alloc_flatmap_keys(heap, &keys[..n]);
+    alloc_flatmap_with_descriptor_raw(heap, flags, kt_w, &vals[..n]).ok()
+}
+
 fn build_map_from_pairs(
     env: &mut CoreBifEnv<'_, '_, '_>,
     mut pairs: Vec<(RawWord, RawWord)>,
 ) -> Option<RawWord> {
-    {
+    let unique_len = {
         let read = env.turn_read();
-        if pairs.iter().all(|(k, _)| k.is_atom()) {
-            pairs.sort_unstable_by_key(|(k, _)| k.0);
-        } else {
-            pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
-        }
-        let mut dedup: Vec<(RawWord, RawWord)> = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            if let Some(last) = dedup.last_mut()
-                && term_eq_exact(&read, last.0, k)
-            {
-                last.1 = v;
-            } else {
-                dedup.push((k, v));
-            }
-        }
-        pairs = dedup;
-    }
-    let heap = &mut env.ctx.heap;
+        sort_and_dedup_pairs(&read, env.atoms, &mut pairs)
+    };
+    pairs.truncate(unique_len);
     if pairs.len() <= MAX_FLATMAP_ARITY {
-        let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_flatmap_flags(&keys);
-        let kt_w = alloc_flatmap_keys(heap, &keys);
-        alloc_flatmap_with_descriptor_raw(heap, flags, kt_w, &vals).ok()
+        build_flatmap_stack(&mut env.ctx.heap, &pairs)
     } else {
+        let heap = &mut env.ctx.heap;
         let mut acc = alloc_empty_hamt_raw(heap);
         for (k, v) in pairs {
             acc = hamt_insert_raw(heap, acc, k, v).ok()?;
@@ -229,17 +253,133 @@ fn parse_decode_opts(
     Ok(opts)
 }
 
-fn flatten_iodata_jiffy(read: &TurnRead<'_, '_>, root: RawWord) -> Result<Vec<u8>, bool> {
-    if let Some(bv) = read_binary(read, read.brand(root)) {
-        return Ok(bv.as_slice().to_vec());
+enum InputBytes {
+    Empty,
+    Inline {
+        buf: [u8; ON_HEAP_BIN_LIMIT],
+        len: u8,
+    },
+    Shared {
+        arc: Arc<TrackedBinBox>,
+        start: usize,
+        end: usize,
+    },
+    Owned(Vec<u8>),
+}
+
+impl InputBytes {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Shared { arc, start, end } => &arc[*start..*end],
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn try_shared_refc_input(
+    heap: &dreamvm_core_heap::HeapMut<'_>,
+    root: RawWord,
+) -> Option<InputBytes> {
+    let tail = heap.object_tail(root, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            let bin_id = tail.get(1)?.0 as u32;
+            let BinBacking::Shared(arc) = heap.bins.slots.get(bin_id as usize)?.backing.as_ref()?
+            else {
+                return None;
+            };
+            if byte_len > arc.len() {
+                return None;
+            }
+            Some(InputBytes::Shared {
+                arc: Arc::clone(arc),
+                start: 0,
+                end: byte_len,
+            })
+        }
+        HDR_SUB_BIN => {
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            if bit_len_rem != 0 || bit_off_rem != 0 {
+                return None;
+            }
+            let orig = *tail.get(1)?;
+            let byte_off = tail.get(2)?.0 as usize;
+            let byte_len = tail.get(3)?.0 as usize;
+            let end = byte_off.checked_add(byte_len)?;
+            let orig_tail = heap.object_tail(orig, TAG_BOXED)?;
+            let orig_hdr = orig_tail.first()?.0;
+            if (orig_hdr & HDR_SUBTAG_MASK) != HDR_REFC_BIN {
+                return None;
+            }
+            let orig_len = RawWord::header_payload(orig_hdr);
+            let bin_id = orig_tail.get(1)?.0 as u32;
+            let BinBacking::Shared(arc) = heap.bins.slots.get(bin_id as usize)?.backing.as_ref()?
+            else {
+                return None;
+            };
+            if end > orig_len || end > arc.len() {
+                return None;
+            }
+            Some(InputBytes::Shared {
+                arc: Arc::clone(arc),
+                start: byte_off,
+                end,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn flatten_iodata_jiffy(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Result<InputBytes, bool> {
+    if let Some(shared) = try_shared_refc_input(&env.ctx.heap, root) {
+        return Ok(shared);
+    }
+    let read = env.turn_read();
+    if let Some(bv) = read_binary(&read, read.brand(root)) {
+        return Ok(match bv {
+            BinView::Inline { buf, len } => InputBytes::Inline { buf, len },
+            BinView::Borrowed(s) => {
+                if s.len() <= ON_HEAP_BIN_LIMIT {
+                    let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                    buf[..s.len()].copy_from_slice(s);
+                    InputBytes::Inline {
+                        buf,
+                        len: s.len() as u8,
+                    }
+                } else {
+                    InputBytes::Owned(s.to_vec())
+                }
+            }
+            BinView::Owned(v) => InputBytes::Owned(v),
+        });
     }
     if root.is_nil() {
-        return Ok(Vec::new());
+        return Ok(InputBytes::Empty);
     }
     if root.tag() != TAG_CONS {
         return Err(false); // top-level non-list/non-binary -> function_clause in jiffy
     }
-    let mut out = Vec::new();
+    let mut inline = [0u8; ON_HEAP_BIN_LIMIT];
+    let mut inline_len = 0usize;
+    let mut spilled: Option<Vec<u8>> = None;
+    let mut push_slice = |chunk: &[u8]| {
+        if let Some(vec) = spilled.as_mut() {
+            vec.extend_from_slice(chunk);
+        } else if inline_len + chunk.len() <= ON_HEAP_BIN_LIMIT {
+            inline[inline_len..inline_len + chunk.len()].copy_from_slice(chunk);
+            inline_len += chunk.len();
+        } else {
+            let mut vec = Vec::with_capacity((inline_len + chunk.len()).max(128));
+            vec.extend_from_slice(&inline[..inline_len]);
+            vec.extend_from_slice(chunk);
+            spilled = Some(vec);
+        }
+    };
     let mut stack = vec![root];
     while let Some(mut cur) = stack.pop() {
         while cur.tag() == TAG_CONS {
@@ -251,10 +391,10 @@ fn flatten_iodata_jiffy(read: &TurnRead<'_, '_>, root: RawWord) -> Result<Vec<u8
             }
             if let Some(b) = hw.as_small() {
                 let byte = u8::try_from(b).map_err(|_| true)?;
-                out.push(byte);
+                push_slice(&[byte]);
                 break;
-            } else if let Some(bv) = read_binary(read, h) {
-                out.extend_from_slice(bv.as_slice());
+            } else if let Some(bv) = read_binary(&read, h) {
+                push_slice(bv.as_slice());
                 break;
             } else if hw.is_nil() {
                 break;
@@ -265,14 +405,20 @@ fn flatten_iodata_jiffy(read: &TurnRead<'_, '_>, root: RawWord) -> Result<Vec<u8
             }
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
-            if let Some(bv) = read_binary(read, read.brand(cur)) {
-                out.extend_from_slice(bv.as_slice());
+            if let Some(bv) = read_binary(&read, read.brand(cur)) {
+                push_slice(bv.as_slice());
             } else {
                 return Err(true);
             }
         }
     }
-    Ok(out)
+    Ok(match spilled {
+        Some(vec) => InputBytes::Owned(vec),
+        None => InputBytes::Inline {
+            buf: inline,
+            len: inline_len as u8,
+        },
+    })
 }
 
 fn write_json_str(out: &mut Vec<u8>, opts: &CoreEncodeOpts, bytes: &[u8]) -> Result<(), ()> {
@@ -652,17 +798,15 @@ fn decode_impl<'call>(
     input_w: RawWord,
     opts: CoreDecodeOpts,
 ) -> BifRet<'call> {
-    let bytes = {
-        let read = env.turn_read();
-        match flatten_iodata_jiffy(&read, input_w) {
-            Ok(b) => b,
-            Err(false) => {
-                let fc = RawWord::atom(env.atoms.intern("function_clause"));
-                return raise_cold_raw(ExcClass::Error, fc);
-            }
-            Err(true) => return BifRet::err(BifErr::BadArg),
+    let input_buf = match flatten_iodata_jiffy(env, input_w) {
+        Ok(b) => b,
+        Err(false) => {
+            let fc = RawWord::atom(env.atoms.intern("function_clause"));
+            return raise_cold_raw(ExcClass::Error, fc);
         }
+        Err(true) => return BifRet::err(BifErr::BadArg),
     };
+    let bytes = input_buf.as_slice();
 
     let mut parser = Parser::new_arena(opts.dedupe_keys);
     let mut arena = Vec::new();
@@ -674,7 +818,7 @@ fn decode_impl<'call>(
     let mut out_of_range: Vec<(RawWord, Vec<u8>)> = Vec::new();
 
     loop {
-        match parser.step_arena(&bytes, &mut arena) {
+        match parser.step_arena(bytes, &mut arena) {
             Ok(ArenaStep::Finished) => break,
             Ok(ArenaStep::Event(ev)) => match ev {
                 ArenaEvent::Scalar(sc) => {
@@ -721,30 +865,62 @@ fn decode_impl<'call>(
                     let Some(start) = stack.len().checked_sub(count) else {
                         return BifRet::err(BifErr::BadArg);
                     };
-                    let mut kv = Vec::with_capacity(pairs);
-                    for i in 0..pairs {
-                        let kept = keep
-                            .as_ref()
-                            .is_none_or(|flags| flags.get(i).copied().unwrap_or(true));
-                        if kept {
-                            let k = stack[start + i * 2];
-                            let v = stack[start + i * 2 + 1];
-                            kv.push((k, v));
+                    let obj_w = if pairs <= MAX_FLATMAP_ARITY {
+                        let mut kv_buf = [(RawWord::nil(), RawWord::nil()); MAX_FLATMAP_ARITY];
+                        let mut n = 0usize;
+                        for i in 0..pairs {
+                            let kept = keep
+                                .as_ref()
+                                .is_none_or(|flags| flags.get(i).copied().unwrap_or(true));
+                            if kept {
+                                kv_buf[n] = (stack[start + i * 2], stack[start + i * 2 + 1]);
+                                n += 1;
+                            }
                         }
-                    }
-                    stack.truncate(start);
-                    let obj_w = if opts.return_maps {
-                        let Some(mw) = build_map_from_pairs(env, kv) else {
-                            return BifRet::err(BifErr::SystemLimit);
-                        };
-                        mw
+                        stack.truncate(start);
+                        if opts.return_maps {
+                            let unique_len = {
+                                let read = env.turn_read();
+                                sort_and_dedup_pairs(&read, env.atoms, &mut kv_buf[..n])
+                            };
+                            let Some(mw) =
+                                build_flatmap_stack(&mut env.ctx.heap, &kv_buf[..unique_len])
+                            else {
+                                return BifRet::err(BifErr::SystemLimit);
+                            };
+                            mw
+                        } else {
+                            let mut prop = RawWord::nil();
+                            for &(k, v) in kv_buf[..n].iter().rev() {
+                                let pair = alloc_tuple(env, &[k, v]);
+                                prop = alloc_cons(env, pair, prop);
+                            }
+                            alloc_tuple(env, &[prop])
+                        }
                     } else {
-                        let mut prop = RawWord::nil();
-                        for (k, v) in kv.into_iter().rev() {
-                            let pair = alloc_tuple(env, &[k, v]);
-                            prop = alloc_cons(env, pair, prop);
+                        let mut kv = Vec::with_capacity(pairs);
+                        for i in 0..pairs {
+                            let kept = keep
+                                .as_ref()
+                                .is_none_or(|flags| flags.get(i).copied().unwrap_or(true));
+                            if kept {
+                                kv.push((stack[start + i * 2], stack[start + i * 2 + 1]));
+                            }
                         }
-                        alloc_tuple(env, &[prop])
+                        stack.truncate(start);
+                        if opts.return_maps {
+                            let Some(mw) = build_map_from_pairs(env, kv) else {
+                                return BifRet::err(BifErr::SystemLimit);
+                            };
+                            mw
+                        } else {
+                            let mut prop = RawWord::nil();
+                            for (k, v) in kv.into_iter().rev() {
+                                let pair = alloc_tuple(env, &[k, v]);
+                                prop = alloc_cons(env, pair, prop);
+                            }
+                            alloc_tuple(env, &[prop])
+                        }
                     };
                     stack.push(obj_w);
                 }
@@ -759,7 +935,7 @@ fn decode_impl<'call>(
         }
     }
 
-    let trailer_pos = match parser.finish(&bytes, opts.return_trailer) {
+    let trailer_pos = match parser.finish(bytes, opts.return_trailer) {
         Ok(tp) => tp,
         Err(Failure::Syntax { position, kind }) => {
             let pos_w = from_i64(&mut env.ctx.heap, position as i64);

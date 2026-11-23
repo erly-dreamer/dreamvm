@@ -54,7 +54,6 @@ use dreamvm_core_heap::bs_match::{
     bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
     bs_start_match_raw, bs_test_tail_raw, extract_aligned_bytes_in_heap,
 };
-use dreamvm_core_heap::ets::ShardedEtsSet;
 use dreamvm_core_heap::flatmap::{
     alloc_flatmap_pairs_raw, flatmap_or_hamt_get_in_heap, update_map_exact_raw,
 };
@@ -650,29 +649,6 @@ pub fn bif_bs_test_tail(
     expected_rem_bits: u64,
 ) -> Option<bool> {
     bs_test_tail_raw(&ctx.heap, mctx.raw, expected_rem_bits)
-}
-
-// --- Sharded `SPACE_DETACHED` ETS BIF Wrappers ---
-
-#[inline(always)]
-pub fn bif_ets_lookup<'call>(
-    ets: &ShardedEtsSet,
-    ctx: &mut BifCtx<'call>,
-    key: BifVal<'call>,
-) -> BifRet<'call> {
-    BifRet::ok(BifVal::from_raw_unchecked_call(
-        ets.lookup_raw(&mut ctx.heap, key.raw),
-    ))
-}
-
-#[inline(always)]
-pub fn bif_ets_lookup_element<'call>(
-    ets: &ShardedEtsSet,
-    ctx: &mut BifCtx<'call>,
-    key: BifVal<'call>,
-    pos_1based: usize,
-) -> BifRet<'call> {
-    BifRet::from_heap_result(ets.lookup_element_raw(&mut ctx.heap, key.raw, pos_1based))
 }
 
 /// Bandit WebSocket RFC 6455 4-byte XOR frame masking (`bif_ws_mask_xor4`):

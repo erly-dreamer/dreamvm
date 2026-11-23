@@ -1,12 +1,18 @@
-//! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `asn1rt_nif`:
+//! Direct zero-copy Micro-Core `CoreBifRegistration` entries for `asn1rt_nif`:
 //! `decode_ber_tlv/1`, `encode_ber_tlv/1`, and `encode_per_complete/1`.
+
+use std::sync::Arc;
 
 use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::region::TurnRead;
-use dreamvm_core_word::{ATOM_ERROR, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_heap::{BinBacking, TrackedBinBox};
+use dreamvm_core_word::{
+    ATOM_ERROR, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_TUPLE,
+};
 
 use crate::ber::{encode_length, encode_tag, encoded_tlv_len};
 use crate::ber_document::{BerDocument, BerForm};
@@ -40,17 +46,133 @@ fn alloc_cons(env: &mut CoreBifEnv<'_, '_, '_>, head: RawWord, tail: RawWord) ->
     }
 }
 
-fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
-    if let Some(bv) = read_binary(read, read.brand(root)) {
-        return Some(bv.as_slice().to_vec());
+enum InputBytes {
+    Empty,
+    Inline {
+        buf: [u8; ON_HEAP_BIN_LIMIT],
+        len: u8,
+    },
+    Shared {
+        arc: Arc<TrackedBinBox>,
+        start: usize,
+        end: usize,
+    },
+    Owned(Vec<u8>),
+}
+
+impl InputBytes {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Shared { arc, start, end } => &arc[*start..*end],
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn try_shared_refc_input(
+    heap: &dreamvm_core_heap::HeapMut<'_>,
+    root: RawWord,
+) -> Option<InputBytes> {
+    let tail = heap.object_tail(root, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            let bin_id = tail.get(1)?.0 as u32;
+            let BinBacking::Shared(arc) = heap.bins.slots.get(bin_id as usize)?.backing.as_ref()?
+            else {
+                return None;
+            };
+            if byte_len > arc.len() {
+                return None;
+            }
+            Some(InputBytes::Shared {
+                arc: Arc::clone(arc),
+                start: 0,
+                end: byte_len,
+            })
+        }
+        HDR_SUB_BIN => {
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            if bit_len_rem != 0 || bit_off_rem != 0 {
+                return None;
+            }
+            let orig = *tail.get(1)?;
+            let byte_off = tail.get(2)?.0 as usize;
+            let byte_len = tail.get(3)?.0 as usize;
+            let end = byte_off.checked_add(byte_len)?;
+            let orig_tail = heap.object_tail(orig, TAG_BOXED)?;
+            let orig_hdr = orig_tail.first()?.0;
+            if (orig_hdr & HDR_SUBTAG_MASK) != HDR_REFC_BIN {
+                return None;
+            }
+            let orig_len = RawWord::header_payload(orig_hdr);
+            let bin_id = orig_tail.get(1)?.0 as u32;
+            let BinBacking::Shared(arc) = heap.bins.slots.get(bin_id as usize)?.backing.as_ref()?
+            else {
+                return None;
+            };
+            if end > orig_len || end > arc.len() {
+                return None;
+            }
+            Some(InputBytes::Shared {
+                arc: Arc::clone(arc),
+                start: byte_off,
+                end,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<InputBytes> {
+    if let Some(shared) = try_shared_refc_input(&env.ctx.heap, root) {
+        return Some(shared);
+    }
+    let read = env.turn_read();
+    if let Some(bv) = read_binary(&read, read.brand(root)) {
+        return Some(match bv {
+            BinView::Inline { buf, len } => InputBytes::Inline { buf, len },
+            BinView::Borrowed(s) => {
+                if s.len() <= ON_HEAP_BIN_LIMIT {
+                    let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                    buf[..s.len()].copy_from_slice(s);
+                    InputBytes::Inline {
+                        buf,
+                        len: s.len() as u8,
+                    }
+                } else {
+                    InputBytes::Owned(s.to_vec())
+                }
+            }
+            BinView::Owned(v) => InputBytes::Owned(v),
+        });
     }
     if root.is_nil() {
-        return Some(Vec::new());
+        return Some(InputBytes::Empty);
     }
     if root.tag() != TAG_CONS {
         return None;
     }
-    let mut out = Vec::new();
+    let mut inline = [0u8; ON_HEAP_BIN_LIMIT];
+    let mut inline_len = 0usize;
+    let mut spilled: Option<Vec<u8>> = None;
+    let mut push_slice = |chunk: &[u8]| {
+        if let Some(vec) = spilled.as_mut() {
+            vec.extend_from_slice(chunk);
+        } else if inline_len + chunk.len() <= ON_HEAP_BIN_LIMIT {
+            inline[inline_len..inline_len + chunk.len()].copy_from_slice(chunk);
+            inline_len += chunk.len();
+        } else {
+            let mut vec = Vec::with_capacity((inline_len + chunk.len()).max(128));
+            vec.extend_from_slice(&inline[..inline_len]);
+            vec.extend_from_slice(chunk);
+            spilled = Some(vec);
+        }
+    };
     let mut stack = vec![root];
     while let Some(mut cur) = stack.pop() {
         while cur.tag() == TAG_CONS {
@@ -62,10 +184,10 @@ fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             }
             if let Some(b) = hw.as_small() {
                 let byte = u8::try_from(b).ok()?;
-                out.push(byte);
+                push_slice(&[byte]);
                 break;
-            } else if let Some(bv) = read_binary(read, h) {
-                out.extend_from_slice(bv.as_slice());
+            } else if let Some(bv) = read_binary(&read, h) {
+                push_slice(bv.as_slice());
                 break;
             } else if hw.is_nil() {
                 break;
@@ -76,11 +198,17 @@ fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             }
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
-            let bv = read_binary(read, read.brand(cur))?;
-            out.extend_from_slice(bv.as_slice());
+            let bv = read_binary(&read, read.brand(cur))?;
+            push_slice(bv.as_slice());
         }
     }
-    Some(out)
+    Some(match spilled {
+        Some(vec) => InputBytes::Owned(vec),
+        None => InputBytes::Inline {
+            buf: inline,
+            len: inline_len as u8,
+        },
+    })
 }
 
 fn cbif_decode_ber_tlv<'call>(
@@ -90,15 +218,11 @@ fn cbif_decode_ber_tlv<'call>(
     let [arg0] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let bytes = {
-        let read = env.turn_read();
-        let Some(b) = flatten_iolist(&read, arg0.raw()) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        b
+    let Some(input) = extract_iolist_input(env, arg0.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
 
-    let doc = match BerDocument::decode(bytes) {
+    let doc = match BerDocument::decode(input.as_slice()) {
         Ok(doc) => doc,
         Err(failure) => {
             let Ok(pos) = i64::try_from(failure.position()) else {
@@ -140,14 +264,14 @@ fn cbif_decode_ber_tlv<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(res))
 }
 
-enum PlannedBerVal {
-    Primitive(Vec<u8>),
+enum PlannedBerVal<'a> {
+    Primitive(BinView<'a>),
     Constructed,
 }
 
-struct PlannedBerNode {
+struct PlannedBerNode<'a> {
     tag: u32,
-    value: PlannedBerVal,
+    value: PlannedBerVal<'a>,
     content_len: usize,
 }
 
@@ -159,8 +283,11 @@ enum PlanStack {
     },
 }
 
-fn plan_ber_encode(read: &TurnRead<'_, '_>, root: RawWord) -> Option<(Vec<PlannedBerNode>, usize)> {
-    let mut nodes: Vec<PlannedBerNode> = Vec::new();
+fn plan_ber_encode<'a>(
+    read: &'a TurnRead<'a, '_>,
+    root: RawWord,
+) -> Option<(Vec<PlannedBerNode<'a>>, usize)> {
+    let mut nodes: Vec<PlannedBerNode<'a>> = Vec::new();
     let mut size_stack: Vec<usize> = Vec::new();
     let mut stack = vec![PlanStack::Visit(root)];
 
@@ -205,12 +332,11 @@ fn plan_ber_encode(read: &TurnRead<'_, '_>, root: RawWord) -> Option<(Vec<Planne
                     }
                 } else {
                     let bv = read_binary(read, val_bw)?;
-                    let bytes = bv.as_slice().to_vec();
-                    let content_len = bytes.len();
+                    let content_len = bv.as_slice().len();
                     let total = encoded_tlv_len(tag, content_len).ok()?;
                     nodes.push(PlannedBerNode {
                         tag,
-                        value: PlannedBerVal::Primitive(bytes),
+                        value: PlannedBerVal::Primitive(bv),
                         content_len,
                     });
                     size_stack.push(total);
@@ -246,33 +372,49 @@ fn cbif_encode_ber_tlv<'call>(
     let [arg0] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let planned = {
-        let read = env.turn_read();
-        plan_ber_encode(&read, arg0.raw())
-    };
-    let Some((nodes, total_len)) = planned else {
-        let err_tup = alloc_tuple(env, &[RawWord::atom(ATOM_ERROR), RawWord::small(-1)]);
-        return BifRet::ok(BifVal::from_raw_unchecked_call(err_tup));
-    };
-    let mut out = Vec::new();
-    if out.try_reserve_exact(total_len).is_err() {
-        return BifRet::err(BifErr::SystemLimit);
+    enum BerEncodeOutcome {
+        Ok(Vec<u8>),
+        Invalid,
+        SystemLimit,
     }
-    for node in nodes {
-        match node.value {
-            PlannedBerVal::Primitive(bytes) => {
-                encode_tag(node.tag, 0, &mut out);
-                encode_length(node.content_len, &mut out);
-                out.extend_from_slice(&bytes);
-            }
-            PlannedBerVal::Constructed => {
-                encode_tag(node.tag, 0x20, &mut out);
-                encode_length(node.content_len, &mut out);
+    let outcome = {
+        let read = env.turn_read();
+        match plan_ber_encode(&read, arg0.raw()) {
+            None => BerEncodeOutcome::Invalid,
+            Some((nodes, total_len)) => {
+                let mut out = Vec::new();
+                if out.try_reserve_exact(total_len).is_err() {
+                    BerEncodeOutcome::SystemLimit
+                } else {
+                    for node in nodes {
+                        match node.value {
+                            PlannedBerVal::Primitive(bv) => {
+                                encode_tag(node.tag, 0, &mut out);
+                                encode_length(node.content_len, &mut out);
+                                out.extend_from_slice(bv.as_slice());
+                            }
+                            PlannedBerVal::Constructed => {
+                                encode_tag(node.tag, 0x20, &mut out);
+                                encode_length(node.content_len, &mut out);
+                            }
+                        }
+                    }
+                    BerEncodeOutcome::Ok(out)
+                }
             }
         }
+    };
+    match outcome {
+        BerEncodeOutcome::Ok(out) => {
+            let bin_w = alloc_binary_raw(&mut env.ctx.heap, &out);
+            BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
+        }
+        BerEncodeOutcome::Invalid => {
+            let err_tup = alloc_tuple(env, &[RawWord::atom(ATOM_ERROR), RawWord::small(-1)]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(err_tup))
+        }
+        BerEncodeOutcome::SystemLimit => BifRet::err(BifErr::SystemLimit),
     }
-    let bin_w = alloc_binary_raw(&mut env.ctx.heap, &out);
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
 }
 
 fn cbif_encode_per_complete<'call>(
@@ -292,11 +434,12 @@ fn cbif_encode_per_complete<'call>(
                 per_complete(s)
             })
         } else {
-            flatten_iolist(&read, arg0.raw()).map(|bytes| {
-                if bytes.is_empty() {
+            extract_iolist_input(env, arg0.raw()).map(|input| {
+                let s = input.as_slice();
+                if s.is_empty() {
                     Ok(Vec::new())
                 } else {
-                    per_complete(&bytes)
+                    per_complete(s)
                 }
             })
         }

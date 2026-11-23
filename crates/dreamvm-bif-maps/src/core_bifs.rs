@@ -18,31 +18,6 @@ use dreamvm_core_word::{
     HeaderWord, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
-fn build_sorted_map(
-    env: &mut CoreBifEnv<'_, '_, '_>,
-    pairs: &[(RawWord, RawWord)],
-) -> Result<RawWord, HeapErr> {
-    let heap = &mut env.ctx.heap;
-    if pairs.len() <= MAX_FLATMAP_ARITY {
-        let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
-        let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
-        for (i, &(k, v)) in pairs.iter().enumerate() {
-            keys[i] = k;
-            vals[i] = v;
-        }
-        let n = pairs.len();
-        let flags = compute_flatmap_flags(&keys[..n]);
-        let kt_word = alloc_flatmap_keys(heap, &keys[..n]);
-        alloc_flatmap_with_descriptor_raw(heap, flags, kt_word, &vals[..n])
-    } else {
-        let mut acc = alloc_empty_hamt_raw(heap);
-        for &(k, v) in pairs {
-            acc = hamt_insert_raw(heap, acc, k, v)?;
-        }
-        Ok(acc)
-    }
-}
-
 #[inline]
 fn find_flatmap_key_in_heap(
     heap: &dreamvm_core_heap::region::HeapMut<'_>,
@@ -311,38 +286,82 @@ fn cbif_maps_from_keys<'call>(
     if yielding_maps::list_builds_in_slices(&env.ctx.heap, keys_v.raw()) {
         return yielding_maps::FromList::start_keys(keys_v.raw(), val_w);
     }
-    let pairs = {
+
+    // Zero-`Vec` stack fast path for `<= MAX_FLATMAP_ARITY` (32) keys.
+    let mut stack_keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
+    let mut stack_len = 0usize;
+    let mut spilled: Option<Vec<RawWord>> = None;
+    {
         let read = env.turn_read();
         let mut cur = keys_v.raw();
-        let mut keys = Vec::new();
         while cur.tag() == TAG_CONS {
             let Some((h, t)) = read.as_cons(read.brand(cur)) else {
                 return BifRet::err(BifErr::BadArg);
             };
-            keys.push(h.raw());
+            if let Some(vec) = spilled.as_mut() {
+                vec.push(h.raw());
+            } else if stack_len < MAX_FLATMAP_ARITY {
+                stack_keys[stack_len] = h.raw();
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(MAX_FLATMAP_ARITY * 2);
+                vec.extend_from_slice(&stack_keys[..stack_len]);
+                vec.push(h.raw());
+                spilled = Some(vec);
+            }
             cur = t.raw();
         }
         if !cur.is_nil() {
             return BifRet::err(BifErr::BadArg);
         }
-        if keys.iter().all(|k| k.is_atom()) {
-            keys.sort_unstable_by_key(|k| k.0);
+        let slice = match spilled.as_mut() {
+            Some(vec) => vec.as_mut_slice(),
+            None => &mut stack_keys[..stack_len],
+        };
+        if slice.iter().all(|k| k.is_atom()) {
+            slice.sort_unstable_by_key(|k| k.0);
         } else {
-            keys.sort_by(|ka, kb| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            slice.sort_by(|ka, kb| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
         }
-        let mut deduped: Vec<(RawWord, RawWord)> = Vec::with_capacity(keys.len());
-        for k in keys {
-            if let Some(last) = deduped.last_mut()
-                && term_eq_exact(&read, last.0, k)
-            {
-                last.1 = val_w;
+        let mut write = 0usize;
+        for read_idx in 0..slice.len() {
+            let k = slice[read_idx];
+            if write > 0 && term_eq_exact(&read, slice[write - 1], k) {
+                slice[write - 1] = k;
             } else {
-                deduped.push((k, val_w));
+                slice[write] = k;
+                write += 1;
             }
         }
-        deduped
+        if let Some(vec) = spilled.as_mut() {
+            vec.truncate(write);
+        } else {
+            stack_len = write;
+        }
+    }
+
+    let unique_keys: &[RawWord] = match spilled.as_deref() {
+        Some(vec) => vec,
+        None => &stack_keys[..stack_len],
     };
-    match build_sorted_map(env, &pairs) {
+    let heap = &mut env.ctx.heap;
+    let res = if unique_keys.len() <= MAX_FLATMAP_ARITY {
+        let n = unique_keys.len();
+        let vals = [val_w; MAX_FLATMAP_ARITY];
+        let flags = compute_flatmap_flags(unique_keys);
+        let kt_word = alloc_flatmap_keys(heap, unique_keys);
+        alloc_flatmap_with_descriptor_raw(heap, flags, kt_word, &vals[..n])
+    } else {
+        let mut acc = alloc_empty_hamt_raw(heap);
+        for &k in unique_keys {
+            match hamt_insert_raw(heap, acc, k, val_w) {
+                Ok(next) => acc = next,
+                Err(_) => return BifRet::err(BifErr::SystemLimit),
+            }
+        }
+        Ok(acc)
+    };
+    match res {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }

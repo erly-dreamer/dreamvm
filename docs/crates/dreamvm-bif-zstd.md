@@ -20,9 +20,10 @@ false`).
 ## Surface
 
 - **One-shot and streaming codecs**: `compress_stream_nif` and
-  `decompress_stream_nif` process bounded output chunks (`ZSTD_CStreamOutSize`,
-  ~128 KiB) per call while `zstd.beam`'s `codec_loop` yields under normal BEAM
-  reduction accounting.
+  `decompress_stream_nif` borrow input binaries zero-copy via `TurnRead` /
+  `BinView` (`0` intermediate `.to_vec()` allocations) and process bounded
+  output chunks (`ZSTD_CStreamOutSize`, ~128 KiB) per call while `zstd.beam`'s
+  `codec_loop` yields under normal BEAM reduction accounting.
 - **Stateful contexts and dictionaries**: `CompressCtx`, `DecompressCtx`,
   `CDict`, and `DDict` live in `SharedColdResourceTable` (`HDR_COLD_HANDLE`
   magic references) and enforce OTP's creator-process ownership check
