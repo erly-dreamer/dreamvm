@@ -458,7 +458,9 @@ fn build_fast_clause_plan(head: &Pat, guards: &[Expr], body: &[Expr]) -> Option<
     };
     let fast_body = match single_body {
         Expr::Const(w) if *w == RawWord::atom(ATOM_TRUE) => FastBody::True,
-        Expr::Const(w) if !w.is_direct_ptr() && w.as_overflow_ref().is_none() => FastBody::Const(*w),
+        Expr::Const(w) if !w.is_direct_ptr() && w.as_overflow_ref().is_none() => {
+            FastBody::Const(*w)
+        }
         Expr::WholeRow => FastBody::WholeRow,
         Expr::Var(s) => FastBody::Var(u16::try_from(*s).ok()?),
         Expr::AllBindings => FastBody::AllBindings,

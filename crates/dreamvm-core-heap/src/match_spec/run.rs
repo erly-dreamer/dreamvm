@@ -1401,7 +1401,8 @@ fn tuple_head_matches_fast(words: &[RawWord], expected: &[u64], mask: &[u64]) ->
     let (w_pairs, w_rem) = w_rem4.as_chunks::<2>();
     let (e_pairs, e_rem) = e_rem4.as_chunks::<2>();
     let (m_pairs, m_rem) = m_rem4.as_chunks::<2>();
-    for ((&[w0, w1], &[e0, e1]), &[m0, m1]) in w_pairs.iter().zip(e_pairs.iter()).zip(m_pairs.iter())
+    for ((&[w0, w1], &[e0, e1]), &[m0, m1]) in
+        w_pairs.iter().zip(e_pairs.iter()).zip(m_pairs.iter())
     {
         if (((w0.0 ^ e0) & m0) | ((w1.0 ^ e1) & m1)) != 0 {
             return false;
@@ -1608,7 +1609,9 @@ fn eval_fast_guard(
                         || src
                             .object_tail(x, TAG_BOXED)
                             .and_then(|t| t.first())
-                            .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_BIG_INT | HDR_FLOAT))
+                            .is_some_and(|h| {
+                                matches!(h.0 & HDR_SUBTAG_MASK, HDR_BIG_INT | HDR_FLOAT)
+                            })
                 }
                 Bif::IsPid => {
                     x.as_pid().is_some()
@@ -1647,8 +1650,10 @@ fn eval_fast_guard(
                     .object_tail(x, TAG_BOXED)
                     .and_then(|t| t.first())
                     .is_some_and(|h| {
-                        matches!(h.0 & HDR_SUBTAG_MASK, HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN)
-                            && extract_bitstring(CmpSrc(src), x).is_some_and(|bs| bs.bit_len % 8 == 0)
+                        matches!(
+                            h.0 & HDR_SUBTAG_MASK,
+                            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN
+                        ) && extract_bitstring(CmpSrc(src), x).is_some_and(|bs| bs.bit_len % 8 == 0)
                     }),
                 _ => false,
             }
@@ -1674,6 +1679,7 @@ fn match_fast_clause<'a>(
     }
     for clause in &program.clauses {
         let plan = clause.fast.as_ref()?;
+        bindings[..program.slots].fill(RawWord::NON_VALUE);
         if !match_fast_tuple_head(&plan.head, row, bindings) {
             continue;
         }
@@ -1728,15 +1734,23 @@ pub(crate) fn try_fast_eval_to_heap(
         FastBody::True => RawWord::atom(ATOM_TRUE),
         FastBody::Const(w) => *w,
         FastBody::WholeRow => {
-            if row.root.0 == RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0 {
+            if row.root.0 == RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0
+                && row.shared_bins.is_empty()
+                && row.cold_refs.is_empty()
+            {
                 let words = row.words.as_slice();
-                let top = heap.young_top;
-                if let Some(end) = top.checked_add(words.len())
-                    && let Some(dst) = heap.young.get_mut(top..end)
+                if words
+                    .get(1..)
+                    .is_some_and(|elems| elems.iter().all(|w| !w.is_direct_ptr()))
                 {
-                    dst.copy_from_slice(words);
-                    heap.young_top = end;
-                    return Some(Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)));
+                    let top = heap.young_top;
+                    if let Some(end) = top.checked_add(words.len())
+                        && let Some(dst) = heap.young.get_mut(top..end)
+                    {
+                        dst.copy_from_slice(words);
+                        heap.young_top = end;
+                        return Some(Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)));
+                    }
                 }
             }
             copy_term_source_to_heap(row, row.root, heap)
@@ -1752,6 +1766,9 @@ pub(crate) fn try_fast_eval_to_heap(
         FastBody::AllBindings => {
             let mut acc = RawWord::nil();
             for &w in bindings[..program.slots].iter().rev() {
+                if w.is_non_value() {
+                    continue;
+                }
                 let copied = if !w.is_direct_ptr() {
                     w
                 } else {

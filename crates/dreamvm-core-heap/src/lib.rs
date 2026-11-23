@@ -115,6 +115,7 @@ pub mod term_cmp;
 #[forbid(unsafe_code)]
 pub mod term_size;
 
+#[forbid(unsafe_code)]
 pub mod term_printer;
 
 pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStats, Processes};

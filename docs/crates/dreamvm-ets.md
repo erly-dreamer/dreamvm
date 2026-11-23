@@ -24,8 +24,10 @@ before hitting a matching bucket. Uncontended `ordered_set` tables use a
 safe-Rust order-statistic B-tree in `OriginAlloc<Ets>`, while public/protected
 `ordered_set` tables with `write_concurrency` (`true` or `auto`) use a
 contention-adapting `DbTableCATree` combining lock-free `AtomicU32` route nodes
-with `128 B` cache-aligned B-tree base nodes that split under lock contention
-and join when uncontended. Tables with `decentralized_counters` or
+(storing self-contained key-only pivots with zero `ColdRef` or off-heap
+`RefcBin` retention) with `128 B` cache-aligned B-tree base nodes that split
+under lock contention, join when uncontended, and reset back to a fresh
+single-base-node topology on `delete_all_objects/1`. Tables with `decentralized_counters` or
 `DbTableCATree` track item and word deltas across `64` `128 B`-aligned
 per-scheduler atomic stripes. Flat tuples whose elements are all immediates use
 a zero-`HashMap`, zero-worklist fast path on `DetachedRow` construction,
@@ -98,7 +100,8 @@ and `internal_request_all`):
 - **Point and batch mutations**: `insert/2`, `insert_new/2`, `delete/2`,
   `delete_object/2`, `take/2`, `update_element/3,4`, `update_counter/3,4`, and
   `internal_delete_all/2`. Multi-object list insertions validate the entire
-  proper list and tuple key positions atomically before committing.
+  proper list and tuple key positions up front and acquire deduplicated target
+  stripe locks in strictly ascending index order before committing atomically.
 - **Navigation and slot cursors**: `first/1`, `last/1`, `next/2`, `prev/2`,
   `first_lookup/1`, `last_lookup/1`, `next_lookup/2`, `prev_lookup/2`,
   `member/2`, `lookup/2`, `lookup_element/3,4`, and `slot/2`. `ordered_set`

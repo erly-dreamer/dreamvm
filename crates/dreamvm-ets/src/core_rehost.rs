@@ -621,10 +621,7 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for row in rows {
-                self.table.insert_in_heap(heap, row)?;
-            }
-            return Ok(());
+            return self.table.insert_many_in_heap(heap, &rows);
         }
         Err(HeapErr::BadArg)
     }
@@ -648,10 +645,6 @@ impl CoreEtsTable {
         }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
             validate_tuple_arity(heap, obj_or_list, self.keypos_1based)?;
-            let _lock = self
-                .mutation_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             return self.table.insert_new_in_heap(heap, obj_or_list);
         }
         if heap.object_tail(obj_or_list, TAG_CONS).is_some() {
@@ -660,16 +653,7 @@ impl CoreEtsTable {
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for &row in &rows {
-                let key = tuple_element_1based(heap, row, self.keypos_1based)?;
-                if self.table.member_in_heap(heap, key) {
-                    return Ok(false);
-                }
-            }
-            for row in rows {
-                self.table.insert_in_heap(heap, row)?;
-            }
-            return Ok(true);
+            return self.table.insert_new_many_in_heap(heap, &rows);
         }
         Err(HeapErr::BadArg)
     }
@@ -5455,19 +5439,40 @@ struct LazyCoreEtsEntry {
     weak: Weak<CoreEtsRegistry>,
 }
 
-#[derive(Default)]
 struct FastTableSlot {
+    active_ptr: usize,
     reg_id: u64,
     bound_epoch: u64,
     is_named: bool,
     tab_key: u64,
-    weak: Weak<CoreEtsTable>,
+    weak: Option<Weak<CoreEtsTable>>,
 }
 
-#[derive(Default)]
+impl FastTableSlot {
+    const fn const_empty() -> Self {
+        Self {
+            active_ptr: 0,
+            reg_id: 0,
+            bound_epoch: 0,
+            is_named: false,
+            tab_key: 0,
+            weak: None,
+        }
+    }
+}
+
 struct FastEtsTls {
     slots: [FastTableSlot; 4],
     next_evict: usize,
+}
+
+impl FastEtsTls {
+    const fn const_new() -> Self {
+        Self {
+            slots: [const { FastTableSlot::const_empty() }; 4],
+            next_evict: 0,
+        }
+    }
 }
 
 static ACTIVE_CORE_ETS_DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -5475,7 +5480,7 @@ static ACTIVE_CORE_ETS_DEPTH: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static ACTIVE_CORE_ETS: RefCell<Option<Arc<CoreEtsRegistry>>> = const { RefCell::new(None) };
     static LAZY_CORE_ETS: RefCell<Option<LazyCoreEtsEntry>> = const { RefCell::new(None) };
-    static FAST_ETS_TLS: RefCell<FastEtsTls> = RefCell::new(FastEtsTls::default());
+    static FAST_ETS_TLS: RefCell<FastEtsTls> = const { RefCell::new(FastEtsTls::const_new()) };
 }
 
 static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<u64, Weak<CoreEtsRegistry>>>> =
@@ -5621,9 +5626,6 @@ fn resolve_fast_table(
     env: &CoreBifEnv<'_, '_, '_>,
     tab_word: RawWord,
 ) -> Option<Arc<CoreEtsTable>> {
-    if ACTIVE_CORE_ETS_DEPTH.load(AtomicOrdering::Relaxed) != 0 {
-        return None;
-    }
     let (is_named, tab_key) = if let Some(atom_id) = tab_word.as_atom() {
         (true, u64::from(atom_id))
     } else {
@@ -5633,16 +5635,39 @@ fn resolve_fast_table(
         }
         (false, ref_id & ETS_REF_ID_MASK)
     };
-    let reg_id = env.ets.instance_id();
-    let bound_epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
+    let (active_ptr, reg_id, bound_epoch) =
+        if ACTIVE_CORE_ETS_DEPTH.load(AtomicOrdering::Relaxed) != 0 {
+            let ptr = ACTIVE_CORE_ETS.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map_or(0usize, |arc| Arc::as_ptr(arc) as usize)
+            });
+            if ptr != 0 {
+                (ptr, 0, 0)
+            } else {
+                (
+                    0,
+                    env.ets.instance_id(),
+                    BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire),
+                )
+            }
+        } else {
+            (
+                0,
+                env.ets.instance_id(),
+                BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire),
+            )
+        };
     if let Some(table) = FAST_ETS_TLS.with(|cell| {
         let borrow = cell.borrow();
         for slot in &borrow.slots {
             if slot.tab_key == tab_key
                 && slot.is_named == is_named
+                && slot.active_ptr == active_ptr
                 && slot.reg_id == reg_id
                 && slot.bound_epoch == bound_epoch
-                && let Some(t) = slot.weak.upgrade()
+                && let Some(weak) = &slot.weak
+                && let Some(t) = weak.upgrade()
                 && t.alive_in_registry.load(AtomicOrdering::Acquire)
                 && (!is_named
                     || t.registered_name_atom.load(AtomicOrdering::Acquire) == tab_key as u32)
@@ -5659,13 +5684,22 @@ fn resolve_fast_table(
         }
         return None;
     }
-    resolve_fast_table_miss(env, reg_id, bound_epoch, is_named, tab_key, tab_word)
+    resolve_fast_table_miss(
+        env,
+        active_ptr,
+        reg_id,
+        bound_epoch,
+        is_named,
+        tab_key,
+        tab_word,
+    )
 }
 
 #[cold]
 #[inline(never)]
 fn resolve_fast_table_miss(
     env: &CoreBifEnv<'_, '_, '_>,
+    active_ptr: usize,
     reg_id: u64,
     bound_epoch: u64,
     is_named: bool,
@@ -5677,12 +5711,13 @@ fn resolve_fast_table_miss(
     if table.table_type == TableType::OrderedSet {
         core_ets.sync_atoms(env.atoms);
     }
-    let weak = Arc::downgrade(&table);
+    let weak = Some(Arc::downgrade(&table));
     FAST_ETS_TLS.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let idx = borrow.next_evict & 3;
         borrow.next_evict = borrow.next_evict.wrapping_add(1);
         borrow.slots[idx] = FastTableSlot {
+            active_ptr,
             reg_id,
             bound_epoch,
             is_named,

@@ -2196,13 +2196,15 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
                     let sub_atom = atom(&atoms, "sub");
                     let mut i = tid + 1;
                     while i <= 120 {
-                        let r1 = ctx
-                            .heap
-                            .alloc_tuple(&[RawWord::small(i), RawWord::small(i * 2), act]);
-                        table.insert_in_heap(&mut ctx.heap, p, r1).unwrap();
-                        let pk =
+                        let r1 =
                             ctx.heap
-                                .alloc_tuple(&[p_atom, RawWord::small(i % 4), RawWord::small(i)]);
+                                .alloc_tuple(&[RawWord::small(i), RawWord::small(i * 2), act]);
+                        table.insert_in_heap(&mut ctx.heap, p, r1).unwrap();
+                        let pk = ctx.heap.alloc_tuple(&[
+                            p_atom,
+                            RawWord::small(i % 4),
+                            RawWord::small(i),
+                        ]);
                         let sv = ctx.heap.alloc_tuple2(sub_atom, RawWord::small(i));
                         let r2 = ctx.heap.alloc_tuple(&[pk, RawWord::small(i), sv]);
                         table.insert_in_heap(&mut ctx.heap, p, r2).unwrap();
@@ -2289,4 +2291,402 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
         base_ets,
         "CATree ordered_set and match-spec cache must release 100% of OriginAlloc<Ets> bytes"
     );
+}
+
+#[test]
+fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
+    let _mem_guard = TEST_MEM_RWLOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base_ets = Ets::live_bytes();
+
+    let otp = OtpInstallation::discover().expect("discover pinned OTP 29.0.5 toolchain");
+    otp.require_canonical_beam()
+        .expect("OTP toolchain meets canonical BEAM requirement");
+    let erl = otp.executable("erl").expect("locate erl executable");
+
+    let erl_script = r#"
+        T = ets:new(cat_oob, [ordered_set, public, {write_concurrency, true}]),
+        ets:insert(T, {1, {10, 20}}),
+        Oob = (catch ets:update_counter(T, 1, {4, 1})),
+        AfterOob = ets:lookup(T, 1),
+        ets:delete(T),
+
+        S = ets:new(ms_reg, [ordered_set, public]),
+        BigBin = list_to_binary(lists:duplicate(80, $x)),
+        ets:insert(S, [{1, 100, alpha}, {2, 5, {nested, 77}}, {3, 9, BigBin}]),
+        MsStale = [
+            {{'$1', '$2', '$3'}, [{'>', '$2', 50}], ['$$']},
+            {{'$1', '_', '_'}, [{'<', '$1', 3}], ['$$']}
+        ],
+        SelStale = ets:select(S, MsStale),
+        MsSparse = [{{'$1', '_', '$3'}, [{'<', '$1', 2}], ['$$']}],
+        SelSparse = ets:select(S, MsSparse),
+        SelWhole = ets:select(S, [{{'$1', '$2', '$3'}, [{'<', '$1', 3}], ['$_']}]),
+        SelWholeBinSz = hd([byte_size(element(3, R)) || R <- ets:select(S, [{{3, '_', '_'}, [], ['$_']}])]),
+        ets:delete(S),
+
+        M = ets:new(multi_ins, [set, public, {write_concurrency, true}]),
+        InDup = ets:insert_new(M, [{k, 1}, {k, 2}]),
+        InDupLookup = ets:lookup(M, k),
+        InConflict = ets:insert_new(M, [{fresh_k, 7}, {k, 99}]),
+        FreshLookup = ets:lookup(M, fresh_k),
+        ets:delete(M),
+
+        io:format("oob_badarg=~p~nafter_oob=~0p~nsel_stale=~0p~nsel_sparse=~0p~nsel_whole=~0p~nsel_binsz=~0p~nin_dup=~0p~n", [
+            is_tuple(Oob) andalso element(1, Oob) =:= 'EXIT',
+            AfterOob,
+            SelStale,
+            SelSparse,
+            SelWhole,
+            SelWholeBinSz,
+            {InDup, InDupLookup, InConflict, FreshLookup}
+        ]),
+        halt(0).
+    "#;
+
+    let out = Command::new(&erl)
+        .args([
+            "-noshell",
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+            "-eval",
+            erl_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run erl");
+    assert!(
+        out.status.success(),
+        "erl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let otp_vals: std::collections::BTreeMap<&str, &str> =
+        stdout.lines().filter_map(|l| l.split_once('=')).collect();
+
+    {
+        let mut vm = TestVm::new_unlocked();
+        let owner = pid(1);
+
+        // 1. P0 #1: OrderedCatree out-of-bounds update_counter on nested tuple must raise badarg without corrupting nested tuple.
+        let t = vm
+            .call(owner, "new", 2, |h, a| {
+                let wc = h.alloc_tuple2(atom(a, "write_concurrency"), RawWord::atom(ATOM_TRUE));
+                vec![
+                    atom(a, "cat_oob"),
+                    list(h, &[atom(a, "ordered_set"), atom(a, "public"), wc]),
+                ]
+            })
+            .unwrap();
+        vm.call(owner, "insert", 2, |h, _| {
+            let inner = h.alloc_tuple2(RawWord::small(10), RawWord::small(20));
+            let row = h.alloc_tuple2(RawWord::small(1), inner);
+            vec![t, row]
+        })
+        .unwrap();
+        let oob_res = vm.call(owner, "update_counter", 3, |h, _| {
+            let op = h.alloc_tuple2(RawWord::small(4), RawWord::small(1));
+            vec![t, RawWord::small(1), op]
+        });
+        assert!(
+            oob_res.is_err(),
+            "out-of-bounds update_counter on OrderedCatree must fail"
+        );
+        assert_eq!(otp_vals["oob_badarg"], "true");
+        let after_oob = vm
+            .call(owner, "lookup", 2, |_, _| vec![t, RawWord::small(1)])
+            .unwrap();
+        assert_eq!(vm.decode(after_oob), otp_vals["after_oob"]);
+        vm.call(owner, "delete", 1, |_, _| vec![t]).unwrap();
+
+        // 2. P0 #2: Multi-clause `'$$'` stale binding reset, sparse `$1`+`$3` `'$$'` (`NON_VALUE` skip), and `WholeRow` `'$_'` on compound/refc-bin rows.
+        let s = vm
+            .call(owner, "new", 2, |h, a| {
+                vec![
+                    atom(a, "ms_reg"),
+                    list(h, &[atom(a, "ordered_set"), atom(a, "public")]),
+                ]
+            })
+            .unwrap();
+        vm.call(owner, "insert", 2, |h, a| {
+            let r1 = h.alloc_tuple(&[RawWord::small(1), RawWord::small(100), atom(a, "alpha")]);
+            let nested = h.alloc_tuple2(atom(a, "nested"), RawWord::small(77));
+            let r2 = h.alloc_tuple(&[RawWord::small(2), RawWord::small(5), nested]);
+            let big = dreamvm_core_heap::binary::alloc_binary_raw(h, &[b'x'; 80]);
+            let r3 = h.alloc_tuple(&[RawWord::small(3), RawWord::small(9), big]);
+            vec![s, list(h, &[r1, r2, r3])]
+        })
+        .unwrap();
+
+        let sel_stale = vm
+            .call(owner, "select", 2, |h, a| {
+                let h1 = h.alloc_tuple(&[atom(a, "$1"), atom(a, "$2"), atom(a, "$3")]);
+                let gt50 = h.alloc_tuple(&[atom(a, ">"), atom(a, "$2"), RawWord::small(50)]);
+                let g1 = list(h, &[gt50]);
+                let b_all = list(h, &[atom(a, "$$")]);
+                let c1 = h.alloc_tuple(&[h1, g1, b_all]);
+                let h2 = h.alloc_tuple(&[atom(a, "$1"), atom(a, "_"), atom(a, "_")]);
+                let lt3 = h.alloc_tuple(&[atom(a, "<"), atom(a, "$1"), RawWord::small(3)]);
+                let g2 = list(h, &[lt3]);
+                let c2 = h.alloc_tuple(&[h2, g2, b_all]);
+                vec![s, list(h, &[c1, c2])]
+            })
+            .unwrap();
+        assert_eq!(vm.decode(sel_stale), otp_vals["sel_stale"]);
+
+        let sel_sparse = vm
+            .call(owner, "select", 2, |h, a| {
+                let h1 = h.alloc_tuple(&[atom(a, "$1"), atom(a, "_"), atom(a, "$3")]);
+                let lt2 = h.alloc_tuple(&[atom(a, "<"), atom(a, "$1"), RawWord::small(2)]);
+                let g1 = list(h, &[lt2]);
+                let b_all = list(h, &[atom(a, "$$")]);
+                let c1 = h.alloc_tuple(&[h1, g1, b_all]);
+                vec![s, list(h, &[c1])]
+            })
+            .unwrap();
+        assert_eq!(vm.decode(sel_sparse), otp_vals["sel_sparse"]);
+
+        let sel_whole = vm
+            .call(owner, "select", 2, |h, a| {
+                let h1 = h.alloc_tuple(&[atom(a, "$1"), atom(a, "$2"), atom(a, "$3")]);
+                let lt3 = h.alloc_tuple(&[atom(a, "<"), atom(a, "$1"), RawWord::small(3)]);
+                let g1 = list(h, &[lt3]);
+                let b_whole = list(h, &[atom(a, "$_")]);
+                let c1 = h.alloc_tuple(&[h1, g1, b_whole]);
+                vec![s, list(h, &[c1])]
+            })
+            .unwrap();
+        assert_eq!(vm.decode(sel_whole), otp_vals["sel_whole"]);
+
+        let sel_whole_bin = vm
+            .call(owner, "select", 2, |h, a| {
+                let h1 = h.alloc_tuple(&[RawWord::small(3), atom(a, "_"), atom(a, "_")]);
+                let b_whole = list(h, &[atom(a, "$_")]);
+                let c1 = h.alloc_tuple(&[h1, RawWord::nil(), b_whole]);
+                vec![s, list(h, &[c1])]
+            })
+            .unwrap();
+        let bin_len = vm
+            .region
+            .with_heap_mut(|h| {
+                let rows = collect_list(h, sel_whole_bin);
+                assert_eq!(rows.len(), 1);
+                let elems = tuple_elems(h, rows[0]);
+                assert_eq!(elems.len(), 3);
+                assert_eq!(elems[2].ptr_space(), dreamvm_core_word::SPACE_YOUNG);
+                let bin_tail = h.object_tail(elems[2], TAG_BOXED).expect("refc bin");
+                RawWord::header_payload(bin_tail[0].0)
+            })
+            .unwrap()
+            .0;
+        assert_eq!(bin_len.to_string(), otp_vals["sel_binsz"]);
+        vm.call(owner, "delete", 1, |_, _| vec![s]).unwrap();
+
+        // 3. P1 #3: CATree key-only route pivot (zero RefcBin / ColdRef retention) & full topology reset on delete_all_objects.
+        {
+            use dreamvm_core_heap::ets_full::{
+                EtsTable, EtsTableOptions, EtsTableType, EtsWriteConcurrency,
+            };
+            let cat_tab = EtsTable::with_options(
+                EtsTableType::OrderedSet,
+                1,
+                Some(Arc::clone(&vm.atoms)),
+                EtsTableOptions {
+                    private: false,
+                    read_concurrency: true,
+                    write_concurrency: EtsWriteConcurrency::On,
+                    decentralized_counters: true,
+                    debug_random_split_join: true,
+                },
+            )
+            .unwrap();
+            let empty_catree_bytes = Ets::live_bytes();
+            let cold = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+            let mut key_bin_arcs = Vec::with_capacity(80);
+            let mut val_bin_arcs = Vec::with_capacity(80);
+            let mut tmp_owner = RegionOwner::with_capacity(8192, 1024);
+            for i in 0..80_i64 {
+                tmp_owner
+                    .with_heap_mut(|h| {
+                        let any = RawWord::atom(vm.atoms.intern("_"));
+                        let body =
+                            h.alloc_cons(RawWord::atom(vm.atoms.intern("$_")), RawWord::nil());
+                        let clause = h.alloc_tuple(&[any, RawWord::nil(), body]);
+                        let ms = h.alloc_cons(clause, RawWord::nil());
+                        let cold_term = vm
+                            .ets
+                            .compile_match_spec_in_heap(h, &vm.atoms, &cold, ms)
+                            .unwrap();
+                        let mut key_bytes = vec![b'k'; 96];
+                        key_bytes[0] = (i & 0xFF) as u8;
+                        let k_arc =
+                            Arc::new(dreamvm_core_heap::region::alloc_tracked_bin_box(&key_bytes));
+                        let v_arc = Arc::new(dreamvm_core_heap::region::alloc_tracked_bin_box(
+                            &[b'v'; 128],
+                        ));
+                        let key_bin = dreamvm_core_heap::binary::alloc_shared_refc_bin_raw(
+                            h,
+                            Arc::clone(&k_arc),
+                        );
+                        let val_bin = dreamvm_core_heap::binary::alloc_shared_refc_bin_raw(
+                            h,
+                            Arc::clone(&v_arc),
+                        );
+                        key_bin_arcs.push(k_arc);
+                        val_bin_arcs.push(v_arc);
+                        let row = h.alloc_tuple(&[key_bin, val_bin, cold_term]);
+                        cat_tab.insert_in_heap(h, row).unwrap();
+                    })
+                    .unwrap();
+            }
+            drop(tmp_owner);
+            assert_eq!(cold.live_count(), 80);
+
+            // Delete every row individually WITHOUT calling delete_all_objects yet:
+            // route nodes remain in topology, so any RefcBin or ColdRef retained in route pivots would leak here!
+            let mut del_owner = RegionOwner::with_capacity(4096, 512);
+            for i in 0..80_i64 {
+                del_owner
+                    .with_heap_mut(|h| {
+                        let mut key_bytes = vec![b'k'; 96];
+                        key_bytes[0] = (i & 0xFF) as u8;
+                        let key_bin = dreamvm_core_heap::binary::alloc_binary_raw(h, &key_bytes);
+                        let _ = cat_tab.delete_key_in_heap(h, key_bin);
+                    })
+                    .unwrap();
+            }
+            drop(del_owner);
+            assert_eq!(
+                cold.live_count(),
+                0,
+                "CATree route pivots must retain 0 ColdRefs after row deletion"
+            );
+            cold.drain_finalizers();
+            drop(cold);
+            assert!(
+                key_bin_arcs.iter().all(|a| Arc::strong_count(a) == 1)
+                    && val_bin_arcs.iter().all(|a| Arc::strong_count(a) == 1),
+                "CATree route pivots must retain 0 Arc<TrackedBinBox> handles after row deletion"
+            );
+            drop(key_bin_arcs);
+            drop(val_bin_arcs);
+
+            // Re-populate to force split chunks/route nodes, then call delete_all_objects_counted and verify full topology reset!
+            let mut pop_owner = RegionOwner::with_capacity(8192, 1024);
+            for i in 0..160_i64 {
+                pop_owner
+                    .with_heap_mut(|h| {
+                        let mut key_bytes = vec![b'z'; 96];
+                        key_bytes[0] = (i & 0xFF) as u8;
+                        let key_bin = dreamvm_core_heap::binary::alloc_binary_raw(h, &key_bytes);
+                        let row = h.alloc_tuple2(key_bin, RawWord::small(i));
+                        cat_tab.insert_in_heap(h, row).unwrap();
+                    })
+                    .unwrap();
+            }
+            drop(pop_owner);
+            assert!(Ets::live_bytes() > empty_catree_bytes);
+            assert_eq!(cat_tab.delete_all_objects_counted(), 160);
+            assert_eq!(
+                Ets::live_bytes(),
+                empty_catree_bytes,
+                "delete_all_objects on CATree must drop all split chunks/route/retired nodes back to fresh single-base-node baseline"
+            );
+        }
+
+        // 4. P2 #4: Multi-stripe insert / insert_new parity and concurrent atomicity.
+        let m = vm
+            .call(owner, "new", 2, |h, a| {
+                let wc = h.alloc_tuple2(atom(a, "write_concurrency"), RawWord::atom(ATOM_TRUE));
+                vec![
+                    atom(a, "multi_ins"),
+                    list(h, &[atom(a, "set"), atom(a, "public"), wc]),
+                ]
+            })
+            .unwrap();
+        let in_dup = vm
+            .call(owner, "insert_new", 2, |h, a| {
+                let r1 = h.alloc_tuple2(atom(a, "k"), RawWord::small(1));
+                let r2 = h.alloc_tuple2(atom(a, "k"), RawWord::small(2));
+                vec![m, list(h, &[r1, r2])]
+            })
+            .unwrap();
+        let in_dup_lookup = vm
+            .call(owner, "lookup", 2, |_, a| vec![m, atom(a, "k")])
+            .unwrap();
+        let in_conflict = vm
+            .call(owner, "insert_new", 2, |h, a| {
+                let r1 = h.alloc_tuple2(atom(a, "fresh_k"), RawWord::small(7));
+                let r2 = h.alloc_tuple2(atom(a, "k"), RawWord::small(99));
+                vec![m, list(h, &[r1, r2])]
+            })
+            .unwrap();
+        let fresh_lookup = vm
+            .call(owner, "lookup", 2, |_, a| vec![m, atom(a, "fresh_k")])
+            .unwrap();
+        let got_summary = vm
+            .region
+            .with_bif_ctx(|ctx| {
+                ctx.heap
+                    .alloc_tuple(&[in_dup, in_dup_lookup, in_conflict, fresh_lookup])
+            })
+            .unwrap()
+            .0;
+        assert_eq!(vm.decode(got_summary), otp_vals["in_dup"]);
+
+        // Concurrent race test: `insert_new(m, [{101, i}, {202, i}])` racing against single-tuple `insert(m, {202, -i})`.
+        let m_tab = vm
+            .region
+            .with_bif_ctx(|ctx| vm.ets.resolve_table(&ctx.heap, m).unwrap())
+            .unwrap()
+            .0;
+        let t1_tab = Arc::clone(&m_tab);
+        let t2_tab = Arc::clone(&m_tab);
+        let j1 =
+            thread::spawn(move || {
+                let mut reg = RegionOwner::with_capacity(4096, 512);
+                let p = pid(10);
+                for i in 1..=500_i64 {
+                    reg.with_bif_ctx(|ctx| {
+                    let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, RawWord::small(101));
+                    let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, RawWord::small(202));
+                    let a = ctx.heap.alloc_tuple2(RawWord::small(101), RawWord::small(i));
+                    let b = ctx.heap.alloc_tuple2(RawWord::small(202), RawWord::small(i));
+                    let tail = ctx.heap.alloc_cons(b, RawWord::nil());
+                    let lst = ctx.heap.alloc_cons(a, tail);
+                    let ok = t1_tab.insert_new_in_heap(&mut ctx.heap, p, lst).unwrap();
+                    if !ok {
+                        assert!(
+                            !t1_tab.inner().member_in_heap(&ctx.heap, RawWord::small(101)),
+                            "failed multi-stripe insert_new must never leave partial first tuple"
+                        );
+                    }
+                })
+                .unwrap();
+                }
+            });
+        let j2 = thread::spawn(move || {
+            let mut reg = RegionOwner::with_capacity(4096, 512);
+            let p = pid(11);
+            for i in 1..=500_i64 {
+                reg.with_bif_ctx(|ctx| {
+                    let b = ctx
+                        .heap
+                        .alloc_tuple2(RawWord::small(202), RawWord::small(-i));
+                    t2_tab.insert_in_heap(&mut ctx.heap, p, b).unwrap();
+                })
+                .unwrap();
+            }
+        });
+        j1.join().unwrap();
+        j2.join().unwrap();
+        drop(m_tab);
+        vm.call(owner, "delete", 1, |_, _| vec![m]).unwrap();
+    }
+
+    assert_eq!(Ets::live_bytes(), base_ets);
 }
