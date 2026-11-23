@@ -9628,6 +9628,8 @@ impl SchedulerShard {
                     {
                         actor.hot.status = ActorStatus::Runnable;
                         self.run_queue.push_back(slot_idx);
+                    } else if actor.is_clauseless_beam_wait() || actor.hot.total_reds <= 64 {
+                        actor.compact_parked_beam_slack();
                     }
                 }
                 if self.profile.is_some()

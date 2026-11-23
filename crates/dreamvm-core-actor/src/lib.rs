@@ -101,11 +101,19 @@ impl XRegFile {
         let Some(live) = self.0[INLINE_X_REGS..].get_mut(..window - INLINE_X_REGS) else {
             return;
         };
-        if ext.len() == live.len() {
-            ext.copy_from_slice(live);
+        let mut needed = live.len();
+        while needed > 0 && live[needed - 1] == RawWord::nil() {
+            needed -= 1;
+        }
+        if needed == 0 {
+            if !ext.is_empty() {
+                *ext = empty_x_ext();
+            }
+        } else if ext.len() == needed {
+            ext.copy_from_slice(&live[..needed]);
         } else {
-            let mut resized = Vec::with_capacity_in(live.len(), OriginAlloc::new());
-            resized.extend_from_slice(live);
+            let mut resized = Vec::with_capacity_in(needed, OriginAlloc::new());
+            resized.extend_from_slice(&live[..needed]);
             *ext = resized.into_boxed_slice();
         }
         live.fill(RawWord::nil());
@@ -2560,6 +2568,37 @@ impl Actor {
         self.exec.process_dict()
     }
 
+    /// Reclaims pre-reserved JIT frame/IC slack when an idle BEAM process parks in `WaitingRecv`.
+    #[cfg(feature = "beam")]
+    pub fn compact_parked_beam_slack(&mut self) {
+        if let ExecutionHome::Beam(beam) = &mut self.exec.home {
+            if beam.call_frames.is_empty() {
+                if beam.call_frames.capacity() > 0 {
+                    beam.call_frames = Vec::new_in(OriginAlloc::new());
+                }
+            } else if beam.call_frames.capacity() > beam.call_frames.len() + 2 {
+                beam.call_frames.shrink_to_fit();
+            }
+            if beam.catch_frames.is_empty() {
+                if beam.catch_frames.capacity() > 0 {
+                    beam.catch_frames = Vec::new_in(OriginAlloc::new());
+                }
+            } else if beam.catch_frames.capacity() > beam.catch_frames.len() + 2 {
+                beam.catch_frames.shrink_to_fit();
+            }
+            if beam.saved_words.is_empty() {
+                if beam.saved_words.capacity() > 0 {
+                    beam.saved_words = Vec::new_in(OriginAlloc::new());
+                }
+            } else if beam.saved_words.capacity() > beam.saved_words.len() + 4 {
+                beam.saved_words.shrink_to_fit();
+            }
+            if beam.ic_table.capacity() > 0 && beam.ic_table.iter().all(|&v| v == 0) {
+                beam.ic_table = Vec::new_in(OriginAlloc::new());
+            }
+        }
+    }
+
     /// The native kind and park state to publish for this actor, or `None` for a BEAM
     /// process. A native home parked under a same-pid BEAM apply is still native.
     #[must_use]
@@ -4001,5 +4040,29 @@ mod tests {
         );
         let [s0, s_far] = paged.get_disjoint_mut([3, 99_999]).unwrap();
         assert!(s0.is_none() && s_far.is_none());
+
+        // Verify `XRegFile::save_ext` trims trailing `nil`s (`0 B` `x_ext` on idle wait)
+        // and `compact_parked_beam_slack` reclaims pre-reserved JIT frame/IC slack.
+        let mut xregs = XRegFile::new();
+        xregs.save_ext(32, &mut actor.exec.x_ext);
+        assert!(actor.exec.x_ext.is_empty());
+        xregs.regs()[8] = RawWord::small(123);
+        xregs.save_ext(32, &mut actor.exec.x_ext);
+        assert_eq!(actor.exec.x_ext.len(), 3);
+        assert_eq!(actor.reg(8), RawWord::small(123));
+        xregs.save_ext(32, &mut actor.exec.x_ext);
+        assert!(actor.exec.x_ext.is_empty());
+
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.call_frames.reserve(64);
+            beam.catch_frames.reserve(32);
+            beam.ic_table.resize(32, 0);
+        }
+        actor.compact_parked_beam_slack();
+        if let ExecutionHome::Beam(beam) = &actor.exec.home {
+            assert_eq!(beam.call_frames.capacity(), 0);
+            assert_eq!(beam.catch_frames.capacity(), 0);
+            assert_eq!(beam.ic_table.capacity(), 0);
+        }
     }
 }

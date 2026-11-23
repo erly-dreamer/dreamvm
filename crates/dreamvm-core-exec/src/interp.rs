@@ -2524,15 +2524,23 @@ fn gc_turn_roots_impl(
         // `max(young_top + min_free_after, (young_top + old_top / 4) * 3)` so promoting
         // mature data to `Old` never collapses `young` back to `64`/`233` words on `gc_churn`.
         let required = (env.heap.young_top + min_free_after).max(min_heap);
+        let ov_words = overflow.map_or(0, |ov| ov.words.len());
         let desired = if full_gc {
             required.max(env.heap.young_top.saturating_mul(2))
         } else {
-            let floor =
-                if !check_max_heap && env.code_server.is_some() && env.heap.minor_gc_count >= 16 {
+            let floor = if !check_max_heap && !monitored && env.code_server.is_some() {
+                if ov_words > 0 && env.heap.minor_gc_count >= 32 {
+                    (env.heap.young_top + ov_words)
+                        .saturating_mul(8)
+                        .clamp(512, 262_144)
+                } else if env.heap.minor_gc_count >= 16 {
                     512
                 } else {
                     0
-                };
+                }
+            } else {
+                0
+            };
             required.max(floor).max(
                 env.heap
                     .young_top
