@@ -154,13 +154,18 @@ impl BeamChunk for Chunk {
     }
 }
 
+/// Hard upper bound (`64 MiB`) on decompressed bytes read from a gzip-wrapped
+/// `.beam` stream (`0x1f 0x8b`), bounding both the declared `FOR1` form size
+/// and any trailing gzip members against decompression bombs.
+pub const MAX_DECOMPRESSED_BEAM_BYTES: usize = 64 * 1024 * 1024;
+
 /// Transparently decompress a compiler-produced gzip `.beam` stream (`0x1f 0x8b`),
 /// or borrow plain `FOR1...BEAM` bytes verbatim without copying.
 ///
-/// Validates the inner `FOR1...BEAM` header and signed executable form length
-/// (`<= i32::MAX`) before allocating the form buffer, then drains any trailing
-/// gzip members so truncated or corrupt gzip trailers surface as
-/// [`BeamError::Decompress`].
+/// Enforces [`MAX_DECOMPRESSED_BEAM_BYTES`] (`64 MiB`) both up front on the
+/// declared `FOR1...BEAM` form length and across the underlying gzip stream
+/// (including trailing members) via `Read::take`, so a gzip bomb cannot cause
+/// unbounded allocation or an unbounded trailing-drain loop.
 pub fn decompress_beam(bytes: &[u8]) -> Result<Cow<'_, [u8]>, BeamError> {
     if !bytes.starts_with(b"\x1f\x8b") {
         return Ok(Cow::Borrowed(bytes));
@@ -169,7 +174,8 @@ pub fn decompress_beam(bytes: &[u8]) -> Result<Cow<'_, [u8]>, BeamError> {
         chunk: *b"BEAM",
         source: std::sync::Arc::new(e),
     };
-    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    let mut decoder =
+        flate2::read::MultiGzDecoder::new(bytes).take((MAX_DECOMPRESSED_BEAM_BYTES as u64) + 1);
     let mut header = [0u8; 12];
     decoder.read_exact(&mut header).map_err(map_gz)?;
     if &header[..4] != b"FOR1" || &header[8..] != b"BEAM" {
@@ -178,7 +184,7 @@ pub fn decompress_beam(bytes: &[u8]) -> Result<Cow<'_, [u8]>, BeamError> {
     let declared = be_u32(&header, 4) as usize;
     let length = declared
         .checked_add(8)
-        .filter(|len| *len >= header.len() && declared <= i32::MAX as usize)
+        .filter(|len| *len >= header.len() && *len <= MAX_DECOMPRESSED_BEAM_BYTES)
         .ok_or(BeamError::BadFormSize {
             declared,
             actual: header.len(),
@@ -203,7 +209,20 @@ pub fn decompress_beam(bytes: &[u8]) -> Result<Cow<'_, [u8]>, BeamError> {
         })?;
         form.extend_from_slice(&scratch[..count]);
     }
-    while decoder.read(&mut scratch).map_err(map_gz)? != 0 {}
+    let mut total_decompressed = form.len();
+    loop {
+        let n = decoder.read(&mut scratch).map_err(map_gz)?;
+        if n == 0 {
+            break;
+        }
+        total_decompressed = total_decompressed.saturating_add(n);
+        if total_decompressed > MAX_DECOMPRESSED_BEAM_BYTES {
+            return Err(map_gz(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed gzip BEAM stream exceeds MAX_DECOMPRESSED_BEAM_BYTES",
+            )));
+        }
+    }
     Ok(Cow::Owned(form))
 }
 

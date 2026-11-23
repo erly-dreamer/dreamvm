@@ -80,48 +80,83 @@ impl ServerCertVerifier for ServerSidePinVerifier {
 /// Verify that `cert`'s Subject Alternative Name (`DNSName` / `IPAddress`) or
 /// Subject Common Name matches `node`.
 ///
-/// Acceptance rules (applied in order), with `host = node.host()`:
-/// 1. Any `DNSName` SAN entry case-insensitively equals `host`.
-/// 2. Any `IPAddress` SAN entry whose canonical textual form equals `host`.
-/// 3. Any Subject `CommonName` case-insensitively equals `host` or the full
-///    `name@host` string (`node.as_str()`).
+/// Acceptance rules (RFC 6125 §6.4.4), with `host = node.host()` (and optional
+/// `[...]` brackets stripped on IPv6 literals such as `n1@[::1]`):
+/// 1. Malformed or duplicate `SubjectAlternativeName` extensions fail closed.
+/// 2. When the certificate carries any `DNSName` or `IPAddress` SAN entry:
+///    - A non-IP `host` must case-insensitively match a `DNSName` SAN entry.
+///    - An IPv4/IPv6 `host` must match an `IPAddress` SAN entry's raw 4- or
+///      16-byte octets (handling non-canonical IPv6 spellings with zero
+///      allocations).
+///    - Subject `CommonName` is **never** consulted when `DNSName` or
+///      `IPAddress` SAN entries are present.
+/// 3. Only when the certificate carries **zero** `DNSName` / `IPAddress` SAN
+///    entries, Subject `CommonName` is consulted as a fallback (matching `host`
+///    or the full `name@host` string case-insensitively).
 /// 4. All other certificates (including wildcard DNS names) are rejected with
 ///    a diagnostic [`VerifyError`].
 pub fn verify_node_name_pin(cert: &CertificateDer<'_>, node: &NodeName) -> Result<(), VerifyError> {
+    use std::net::IpAddr;
+
     let host = node.host();
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let parsed_host_ip = bare_host.parse::<IpAddr>().ok();
+
     let (_, x509) = X509Certificate::from_der(cert.as_ref()).map_err(|e| {
         VerifyError::new(format!("CN/SAN pin: failed to parse peer certificate: {e}"))
     })?;
 
-    if let Ok(Some(san_ext)) = x509.tbs_certificate.subject_alternative_name() {
+    let san_ext = x509
+        .tbs_certificate
+        .subject_alternative_name()
+        .map_err(|e| {
+            VerifyError::new(format!(
+                "CN/SAN pin: malformed or duplicate SubjectAlternativeName extension: {e}"
+            ))
+        })?;
+
+    let mut has_dns_or_ip_san = false;
+    if let Some(san_ext) = &san_ext {
         for gn in &san_ext.value.general_names {
             match gn {
-                GeneralName::DNSName(dns) if dns.eq_ignore_ascii_case(host) => {
-                    return Ok(());
+                GeneralName::DNSName(dns) => {
+                    has_dns_or_ip_san = true;
+                    if parsed_host_ip.is_none() && dns.eq_ignore_ascii_case(bare_host) {
+                        return Ok(());
+                    }
                 }
-                GeneralName::IPAddress(bytes)
-                    if ip_bytes_to_string(bytes).as_deref() == Some(host) =>
-                {
-                    return Ok(());
+                GeneralName::IPAddress(bytes) => {
+                    has_dns_or_ip_san = true;
+                    let matches_ip = match (parsed_host_ip, *bytes) {
+                        (Some(IpAddr::V4(ip)), b) => b == ip.octets(),
+                        (Some(IpAddr::V6(ip)), b) => b == ip.octets(),
+                        _ => false,
+                    };
+                    if matches_ip {
+                        return Ok(());
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    for cn_attr in x509.tbs_certificate.subject().iter_common_name() {
-        if let Ok(cn) = cn_attr.as_str()
-            && (cn.eq_ignore_ascii_case(host) || cn.eq_ignore_ascii_case(node.as_str()))
-        {
-            return Ok(());
+    if !has_dns_or_ip_san {
+        for cn_attr in x509.tbs_certificate.subject().iter_common_name() {
+            if let Ok(cn) = cn_attr.as_str()
+                && (cn.eq_ignore_ascii_case(host)
+                    || cn.eq_ignore_ascii_case(bare_host)
+                    || cn.eq_ignore_ascii_case(node.as_str()))
+            {
+                return Ok(());
+            }
         }
     }
 
-    let sans: Vec<String> = x509
-        .tbs_certificate
-        .subject_alternative_name()
-        .ok()
-        .flatten()
+    let sans: Vec<String> = san_ext
         .map(|ext| {
             ext.value
                 .general_names
@@ -211,12 +246,41 @@ mod tests {
     #[test]
     fn cn_host_and_full_node_name_rules() {
         let ca = TestCa::new();
-        let host_cert = leaf_cert_der("host.example.com", &["other.example.com"], &ca);
+        // RFC 6125 §6.4.4: Subject CN fallback applies only when no DNS/IP SANs exist.
+        let host_cert = leaf_cert_der("host.example.com", &[], &ca);
         assert!(verify_node_name_pin(&host_cert, &node("n1@host.example.com")).is_ok());
 
-        let node_cert = leaf_cert_der("node1@host.example.com", &["other.example.com"], &ca);
+        let node_cert = leaf_cert_der("node1@host.example.com", &[], &ca);
         assert!(verify_node_name_pin(&node_cert, &node("node1@host.example.com")).is_ok());
         assert!(verify_node_name_pin(&node_cert, &node("node2@host.example.com")).is_err());
+
+        // When SANs are present, a non-matching SAN MUST NOT fall back to a matching CN.
+        let san_suppresses_cn = leaf_cert_der("host.example.com", &["other.example.com"], &ca);
+        assert!(verify_node_name_pin(&san_suppresses_cn, &node("n1@host.example.com")).is_err());
+    }
+
+    #[test]
+    fn ipv6_bracketed_and_non_canonical_node_names_match_ip_san_octets() {
+        let ca = TestCa::new();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let mut params = CertificateParams::new(vec![]).expect("params");
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress("::1".parse().unwrap()));
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress("2001:db8::1".parse().unwrap()));
+        let ipv6_cert = CertificateDer::from(
+            params
+                .signed_by(&key, &ca.cert, &ca.key)
+                .expect("sign ipv6 cert")
+                .der()
+                .to_vec(),
+        );
+
+        assert!(verify_node_name_pin(&ipv6_cert, &node("n1@[::1]")).is_ok());
+        assert!(verify_node_name_pin(&ipv6_cert, &node("n1@[2001:0db8::1]")).is_ok());
+        assert!(verify_node_name_pin(&ipv6_cert, &node("n1@[2001:0db8::2]")).is_err());
     }
 
     #[test]

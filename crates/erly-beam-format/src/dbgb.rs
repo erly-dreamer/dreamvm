@@ -403,6 +403,12 @@ impl<'a> Cursor<'a> {
                 offset: start + 12,
             });
         }
+        // A nested unsigned word with `(b & 0x18) == 0x18` and `b >> 5 == 7`
+        // encodes at least 9 magnitude bytes, which cannot fit in `u64`.
+        // Rejecting it here avoids recursive `read_magnitude -> decode_nested_u`.
+        if (b & 0x18) == 0x18 && (b >> 5) == 7 {
+            return Err(DebugInfoChunkError::IntegerOutOfRange(start + 12));
+        }
         self.decode_u_magnitude(b)
     }
 
@@ -687,36 +693,45 @@ impl<'a> Cursor<'a> {
     }
 
     fn skip_operand(&mut self) -> Result<(), DebugInfoChunkError> {
-        let b = self.next_byte()?;
-        let tag = b & 0b111;
-        match tag {
-            0..=6 => {
-                let _ = self.read_magnitude(b)?;
-                Ok(())
-            }
-            7 => match b >> 4 {
-                1 => {
-                    let count = self.decode_nested_u()?;
-                    for _ in 0..count {
-                        self.skip_operand()?;
+        let mut pending: usize = 1;
+        let mut trailing_nested_u: Vec<usize> = Vec::new();
+        loop {
+            while pending > 0 {
+                pending -= 1;
+                let b = self.next_byte()?;
+                let tag = b & 0b111;
+                match tag {
+                    0..=6 => {
+                        let _ = self.read_magnitude(b)?;
                     }
-                    Ok(())
+                    7 => match b >> 4 {
+                        1 => {
+                            let count = usize::try_from(self.decode_nested_u()?)
+                                .map_err(|_| DebugInfoChunkError::Malformed(self.pos + 12))?;
+                            pending = pending
+                                .checked_add(count)
+                                .ok_or(DebugInfoChunkError::Malformed(self.pos + 12))?;
+                        }
+                        4 => {
+                            let _ = self.decode_nested_u()?;
+                        }
+                        5 => {
+                            trailing_nested_u.push(pending);
+                            pending = 1;
+                        }
+                        _ => {
+                            let _ = self.read_magnitude(b)?;
+                        }
+                    },
+                    _ => {}
                 }
-                4 => {
-                    let _ = self.decode_nested_u()?;
-                    Ok(())
-                }
-                5 => {
-                    self.skip_operand()?;
-                    let _ = self.decode_nested_u()?;
-                    Ok(())
-                }
-                _ => {
-                    let _ = self.read_magnitude(b)?;
-                    Ok(())
-                }
-            },
-            _ => Ok(()),
+            }
+            if let Some(saved_pending) = trailing_nested_u.pop() {
+                let _ = self.decode_nested_u()?;
+                pending = saved_pending;
+            } else {
+                return Ok(());
+            }
         }
     }
 }

@@ -251,6 +251,10 @@ fn i2e_shape(mut recs: &[CpuCoord], mut frst: bool, lvl: usize) -> CpuTermShape 
     CpuTermShape::List(out)
 }
 
+/// Maximum logical CPU identifier accepted from sysfs or external topology terms
+/// (`0..=65535`, matching OTP's `u16` logical processor id domain).
+pub const MAX_LOGICAL_CPU_ID: u32 = u16::MAX as u32;
+
 impl CpuTopology {
     /// Normalize raw logical CPU coordinates (`adjust_processor_nodes`,
     /// canonical sort, and `numerate_threads`) into a [`CpuTopology`].
@@ -264,22 +268,26 @@ impl CpuTopology {
 
     /// Construct a [`CpuTopology`] from pure parsed sysfs CPU entries and NUMA
     /// node count without performing filesystem I/O.
+    ///
+    /// Returns `None` when `entries` is empty or any entry's `logical` CPU id
+    /// exceeds [`MAX_LOGICAL_CPU_ID`] (`65535`).
     #[must_use]
     pub fn from_sysfs_entries(entries: &[SysfsCpuEntry], no_nodes: usize) -> Option<Self> {
         if entries.is_empty() {
             return None;
         }
-        let coords = entries
-            .iter()
-            .map(|e| CpuCoord {
+        let mut coords = Vec::with_capacity(entries.len());
+        for e in entries {
+            let logical = i32::from(u16::try_from(e.logical).ok()?);
+            coords.push(CpuCoord {
                 node: e.node.unwrap_or(-1),
                 processor: e.processor,
                 processor_node: -1,
                 core: e.core,
                 thread: 0,
-                logical: e.logical as i32,
-            })
-            .collect();
+                logical,
+            });
+        }
         Some(Self::from_raw(coords, no_nodes))
     }
 
@@ -336,7 +344,10 @@ impl CpuTopology {
 }
 
 /// Parse a Linux sysfs CPU range list (such as `"0-3,8,10-11"`) into sorted,
-/// deduplicated logical CPU ids.
+/// deduplicated logical CPU ids bounded to `0..=65535` ([`MAX_LOGICAL_CPU_ID`]).
+///
+/// Out-of-range tokens or inverted ranges (such as `"0-4294967295"` or `"8-3"`)
+/// are ignored without allocating unbounded vectors.
 #[must_use]
 pub fn parse_cpu_list(s: &str) -> Vec<u32> {
     let mut out = Vec::new();
@@ -347,12 +358,17 @@ pub fn parse_cpu_list(s: &str) -> Vec<u32> {
         }
         match part.split_once('-') {
             Some((lo, hi)) => {
-                if let (Ok(lo), Ok(hi)) = (lo.parse::<u32>(), hi.parse::<u32>()) {
+                if let (Ok(lo), Ok(hi)) = (lo.parse::<u32>(), hi.parse::<u32>())
+                    && lo <= hi
+                    && hi <= MAX_LOGICAL_CPU_ID
+                {
                     out.extend(lo..=hi);
                 }
             }
             None => {
-                if let Ok(id) = part.parse::<u32>() {
+                if let Ok(id) = part.parse::<u32>()
+                    && id <= MAX_LOGICAL_CPU_ID
+                {
                     out.push(id);
                 }
             }
@@ -1090,5 +1106,30 @@ mod tests {
             SchedulerBindType::from_index(4),
             Some(SchedulerBindType::Spread)
         );
+    }
+
+    #[test]
+    fn cpu_list_and_sysfs_entries_reject_logical_ids_past_u16_max() {
+        assert_eq!(parse_cpu_list("0-4294967295"), Vec::<u32>::new());
+        assert_eq!(
+            parse_cpu_list("0-3,65535,65536,10-5"),
+            vec![0, 1, 2, 3, 65535]
+        );
+
+        let ok_entry = [SysfsCpuEntry {
+            logical: 65535,
+            processor: 0,
+            core: 0,
+            node: None,
+        }];
+        assert!(CpuTopology::from_sysfs_entries(&ok_entry, 0).is_some());
+
+        let overflow_entry = [SysfsCpuEntry {
+            logical: u32::MAX,
+            processor: 0,
+            core: 0,
+            node: None,
+        }];
+        assert!(CpuTopology::from_sysfs_entries(&overflow_entry, 0).is_none());
     }
 }

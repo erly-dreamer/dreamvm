@@ -110,8 +110,8 @@ pub use dbgb::{
 };
 pub use error::{BeamError, EncodeError};
 pub use iff::{
-    AtomEncoding, Chunk, ChunkId, ParsedBeam, RawChunk, decompress_beam, encode_chunks,
-    module_md5_from_chunks,
+    AtomEncoding, Chunk, ChunkId, MAX_DECOMPRESSED_BEAM_BYTES, ParsedBeam, RawChunk,
+    decompress_beam, encode_chunks, module_md5_from_chunks,
 };
 pub use recs::{
     NativeRecordDef, NativeRecordDefault, NativeRecordField, RecsChunkError, decode_recs_chunk,

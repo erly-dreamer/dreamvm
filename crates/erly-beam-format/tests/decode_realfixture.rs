@@ -705,3 +705,86 @@ fn gzipped_beam_parses_transparently_and_rejects_corrupt_gzip() {
         Err(erly_beam_format::BeamError::Decompress { chunk, .. }) if &chunk == b"BEAM"
     ));
 }
+
+#[test]
+fn gzip_bomb_over_64_mib_is_rejected_without_unbounded_allocation_or_drain() {
+    use erly_beam_format::{BeamError, MAX_DECOMPRESSED_BEAM_BYTES, decompress_beam};
+    use std::io::Write;
+
+    let zeros_chunk = vec![0u8; 64 * 1024];
+
+    // Case 1: FOR1 header declares > 64 MiB followed by > 64 MiB of compressed zeros.
+    let oversized_declared = (MAX_DECOMPRESSED_BEAM_BYTES as u32) + 4096;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(b"FOR1").unwrap();
+    enc.write_all(&oversized_declared.to_be_bytes()).unwrap();
+    enc.write_all(b"BEAM").unwrap();
+    for _ in 0..1040 {
+        enc.write_all(&zeros_chunk).unwrap();
+    }
+    let bomb_header = enc.finish().unwrap();
+    assert!(bomb_header.len() < 256 * 1024);
+    assert!(matches!(
+        decompress_beam(&bomb_header),
+        Err(BeamError::BadFormSize { .. })
+    ));
+
+    // Case 2: Valid small FOR1...BEAM followed by > 64 MiB of trailing compressed zeros
+    // in a concatenated gzip member must hit the streaming 64 MiB cap immediately.
+    let mut member1 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    member1.write_all(OTP29_MD5_CHUNKS).unwrap();
+    let mut concat_bomb = member1.finish().unwrap();
+
+    let mut member2 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    for _ in 0..1040 {
+        member2.write_all(&zeros_chunk).unwrap();
+    }
+    concat_bomb.extend_from_slice(&member2.finish().unwrap());
+    assert!(concat_bomb.len() < 256 * 1024);
+    assert!(matches!(
+        decompress_beam(&concat_bomb),
+        Err(BeamError::Decompress { chunk, .. }) if &chunk == b"BEAM"
+    ));
+}
+
+#[test]
+fn deeply_nested_dbgb_skip_operand_is_stack_safe() {
+    use erly_beam_format::{BeamFrameSize, decode_dbgb_chunk};
+
+    std::thread::Builder::new()
+        .name("dbgb-deep-skip".into())
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let mut payload = Vec::with_capacity(60_000);
+            payload.extend_from_slice(&1u32.to_be_bytes()); // DEBUG_CHUNK_VERSION = 1
+            payload.extend_from_slice(&1u32.to_be_bytes()); // count = 1 item
+            payload.extend_from_slice(&2u32.to_be_bytes()); // total_num_terms = 2 skipped operands
+
+            // Item 0 header: opcode = 4, entry_type = 0 (TAG_u 0 -> 0x00), frame_size = None (atom 0 -> 0x02)
+            payload.extend_from_slice(&[4, 0x00, 0x02]);
+
+            // Forward-compat entry: opcode = 4, entry_type = 3 (0x30), extra_args = 2 (0x20)
+            payload.extend_from_slice(&[4, 0x30, 0x20]);
+
+            // Operand 1: 25,000 nested 1-element lists `[0x17, 0x10]` wrapping `0x00`.
+            for _ in 0..25_000 {
+                payload.extend_from_slice(&[0x17, 0x10]);
+            }
+            payload.push(0x00);
+
+            // Operand 2: 2,000 nested typed-register wrappers `0x57` wrapping `X(0)` (`0x03`)
+            // followed by 2,000 trailing `TAG_u` type indices (`0x00`).
+            payload.extend(std::iter::repeat_n(0x57, 2_000));
+            payload.push(0x03);
+            payload.extend(std::iter::repeat_n(0x00, 2_000));
+
+            let decoded = decode_dbgb_chunk(&payload, &[], &[])
+                .expect("valid forward-compatible DbgB chunk")
+                .expect("non-empty DbgB items");
+            assert_eq!(decoded.items.len(), 1);
+            assert_eq!(decoded.items[0].frame_size, BeamFrameSize::None);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -28,7 +28,11 @@ key enums, the typed reply shapes (`SystemInfo`,
 `SystemInfoValue`, `StatisticsValue`, `MemorySnapshot`,
 `NodeInfo`, `NodeTypeInfo`, `SchedulerWallTime`, `EmuFlavor`,
 `BuildKind`, `TimeOffset`, `TimeWarpMode`, etc.), and the
-codec error type `SystemInfoError`. Pure functions; no I/O.
+codec error type `SystemInfoError`. All BIF codecs, CPU range
+parsers, and topology validators are sans-io pure functions;
+the optional host-probe helpers (`detect_cpu_topology`,
+`detect_from_sysfs_root`, `detected_cpu_topology`) read Linux
+sysfs synchronously via `std::fs`.
 
 Two caller profiles compose against this surface:
 

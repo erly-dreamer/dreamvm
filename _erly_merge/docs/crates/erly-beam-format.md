@@ -36,7 +36,8 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
 - **IFF container.** `ParsedBeam::parse(&[u8]) -> Result<ParsedBeam,
   BeamError>` validates the `FOR1 / size / BEAM` header (transparently
   decompressing gzip-wrapped `0x1f 0x8b` `.beam` streams emitted by
-  `compile:file/2` with `compressed` via `decompress_beam`), walks
+  `compile:file/2` with `compressed` via `decompress_beam`, capped at
+  `MAX_DECOMPRESSED_BEAM_BYTES` = 64 MiB), walks
   chunks (4-byte ASCII id, big-endian `u32` size, payload, 0..3
   zero-byte pad to 4-byte alignment), and rejects malformed input
   with typed errors (truncation, invalid magic, non-ASCII chunk id,

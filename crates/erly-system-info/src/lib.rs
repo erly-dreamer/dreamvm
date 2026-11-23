@@ -102,8 +102,13 @@
 //!
 //! ## Runtime stance
 //!
-//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
-//! connection management, no threads, no logging.
+//! BIF codecs, `parse_cpu_list`, `CpuTopology::from_sysfs_entries`, and
+//! `validate_*_cpu_topology_term` are sans-io pure functions over
+//! [`erly_etf::Term`] and slices, with no connection management, no
+//! threads, and no logging. The optional host-discovery helpers
+//! ([`detect_cpu_topology`], [`detect_from_sysfs_root`], and
+//! [`detected_cpu_topology`]) read Linux sysfs files synchronously via
+//! `std::fs`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -116,10 +121,10 @@ mod keys;
 mod types;
 
 pub use cpu_topology::{
-    CpuCoord, CpuTermShape, CpuTopology, InvalidCpuTopology, SCHEDULER_BIND_TYPES,
-    SchedulerBindType, SysfsCpuEntry, detect_cpu_topology, detect_from_sysfs_root,
-    detected_cpu_topology, parse_cpu_list, scheduler_bind_type_index, validate_cpu_topology_term,
-    validate_internal_cpu_topology_term,
+    CpuCoord, CpuTermShape, CpuTopology, InvalidCpuTopology, MAX_LOGICAL_CPU_ID,
+    SCHEDULER_BIND_TYPES, SchedulerBindType, SysfsCpuEntry, detect_cpu_topology,
+    detect_from_sysfs_root, detected_cpu_topology, parse_cpu_list, scheduler_bind_type_index,
+    validate_cpu_topology_term, validate_internal_cpu_topology_term,
 };
 
 pub use decoding::{
