@@ -1,0 +1,3686 @@
+//! Unified `dream.toml` schema, `[profiles.<name>]` & `[targets.<target>]` overlays,
+//! deterministic 8-rung precedence resolution with per-field provenance, effective JSON/table
+//! formatting (`dreamvm config {check,effective}`), and starter generation (`dreamvm init`).
+//!
+//! Rust crate dependencies live exclusively in `Cargo.toml` and `Cargo.lock`; BEAM package
+//! dependencies live in `mix.exs`, `gleam.toml`, or `rebar.config`. The `[rust]` section of
+//! `dream.toml` configures only how DREAM invokes Cargo.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
+
+use crate::vm_config::{
+    BootConfig, BootMode, ClusterConfig, CookieMode, CrashdumpConfig, CrashdumpFormat, DistConfig,
+    DistTlsParams, DistTlsVerify, EpmdMode, HealthConfig, LogRotation, LoggingConfig, NativeConfig,
+    NodeNameMode, SchedulerConfig, SecurityConfig, VmConfig, VmFlags, substitute_env_vars,
+};
+
+// ---------------------------------------------------------------------------
+// Validation bounds & defaults
+// ---------------------------------------------------------------------------
+
+const MIN_PROCESS_LIMIT: usize = 1_024;
+const MAX_PROCESS_LIMIT: usize = 134_217_727;
+const DEFAULT_MAX_PROCESSES: usize = 1_048_576;
+
+const MIN_ATOM_LIMIT: usize = 8_192;
+const MAX_ATOM_LIMIT: usize = 2_147_483_647;
+const DEFAULT_MAX_ATOMS: usize = 1_048_576;
+
+const MAX_ETS_LIMIT: usize = 2_147_483_647;
+const DEFAULT_MAX_ETS_TABLES: usize = 65_536;
+
+const MIN_PORT_LIMIT: usize = 1_024;
+const MAX_PORT_LIMIT: usize = 134_217_727;
+const DEFAULT_MAX_PORTS: usize = 65_536;
+
+const MAX_SCHEDULER_THREADS: usize = 1_024;
+const DEFAULT_DIRTY_IO_SCHEDULERS: usize = 10;
+const DEFAULT_ASYNC_THREADS: usize = 4;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_NET_TICKTIME_MS: u64 = 60_000;
+const DEFAULT_LOG_RING_CAPACITY: usize = 1_024;
+const MAX_LOG_RING_CAPACITY: usize = 1 << 20;
+const DEFAULT_FLIGHT_RING_EVENTS: usize = 65_536;
+
+const VALID_LOG_LEVELS: &[&str] = &[
+    "emergency",
+    "alert",
+    "critical",
+    "error",
+    "warning",
+    "notice",
+    "info",
+    "debug",
+    "all",
+    "none",
+];
+
+// ---------------------------------------------------------------------------
+// Human-friendly ByteSize ("2GiB", "50MiB", 4096) & DurationSpec ("10s", "500ms")
+// ---------------------------------------------------------------------------
+
+/// Byte count parsed from either an unsigned integer or a human-unit string (`"2GiB"`, `"50MiB"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct ByteSize(pub u64);
+
+impl ByteSize {
+    /// Parse a human-friendly byte quantity (`"2GiB"`, `"50MiB"`, `"64KiB"`, `"10MB"`, `"4096"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when `raw` is empty, contains a malformed number or unknown unit,
+    /// or overflows `u64`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty byte size".to_owned());
+        }
+        let split_at = trimmed
+            .find(|c: char| !c.is_ascii_digit() && c != '_')
+            .unwrap_or(trimmed.len());
+        let num_part: String = trimmed[..split_at].chars().filter(|&c| c != '_').collect();
+        if num_part.is_empty() {
+            return Err(format!("invalid byte size `{raw}`"));
+        }
+        let base: u64 = num_part
+            .parse()
+            .map_err(|_| format!("invalid byte count in `{raw}`"))?;
+        let unit = trimmed[split_at..].trim();
+        let mult: u64 = match unit {
+            "" | "B" | "b" => 1,
+            "KiB" | "kib" => 1024,
+            "MiB" | "mib" => 1024_u64.pow(2),
+            "GiB" | "gib" => 1024_u64.pow(3),
+            "TiB" | "tib" => 1024_u64.pow(4),
+            "KB" | "kb" | "K" | "k" => 1_000,
+            "MB" | "mb" | "M" | "m" => 1_000_u64.pow(2),
+            "GB" | "gb" | "G" | "g" => 1_000_u64.pow(3),
+            "TB" | "tb" | "T" | "t" => 1_000_u64.pow(4),
+            _ => return Err(format!("unknown byte unit `{unit}` in `{raw}`")),
+        };
+        let bytes = base
+            .checked_mul(mult)
+            .ok_or_else(|| format!("byte size `{raw}` overflows u64"))?;
+        Ok(Self(bytes))
+    }
+
+    /// Return the exact byte count.
+    #[must_use]
+    pub const fn as_bytes(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for ByteSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let b = self.0;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        const KIB: u64 = 1024;
+        if b > 0 && b.is_multiple_of(GIB) {
+            write!(f, "{}GiB", b / GIB)
+        } else if b > 0 && b.is_multiple_of(MIB) {
+            write!(f, "{}MiB", b / MIB)
+        } else if b > 0 && b.is_multiple_of(KIB) {
+            write!(f, "{}KiB", b / KIB)
+        } else {
+            write!(f, "{b}")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteSize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ByteSizeVisitor;
+        impl Visitor<'_> for ByteSizeVisitor {
+            type Value = ByteSize;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-negative byte integer or human unit string such as \"2GiB\" or \"50MiB\"")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(ByteSize(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map(ByteSize)
+                    .map_err(|_| E::custom(format!("negative byte size `{v}`")))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                ByteSize::parse(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(ByteSizeVisitor)
+    }
+}
+
+/// Duration parsed from either integer seconds or a unit-suffixed string (`"10s"`, `"500ms"`, `"2m"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct DurationSpec(pub Duration);
+
+impl DurationSpec {
+    /// Construct from milliseconds.
+    #[must_use]
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(Duration::from_millis(ms))
+    }
+
+    /// Parse `"10s"`, `"500ms"`, `"2m"`, `"1h"`, or integer seconds `"30"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when `raw` is empty, malformed, uses an unknown unit, or overflows.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty duration".to_owned());
+        }
+        let split_at = trimmed
+            .find(|c: char| !c.is_ascii_digit() && c != '_')
+            .unwrap_or(trimmed.len());
+        let num_part: String = trimmed[..split_at].chars().filter(|&c| c != '_').collect();
+        if num_part.is_empty() {
+            return Err(format!("invalid duration `{raw}`"));
+        }
+        let n: u64 = num_part
+            .parse()
+            .map_err(|_| format!("invalid duration number in `{raw}`"))?;
+        let unit = trimmed[split_at..].trim();
+        let ms = match unit {
+            "ms" => n,
+            "" | "s" => n
+                .checked_mul(1_000)
+                .ok_or_else(|| format!("duration `{raw}` overflows"))?,
+            "m" => n
+                .checked_mul(60_000)
+                .ok_or_else(|| format!("duration `{raw}` overflows"))?,
+            "h" => n
+                .checked_mul(3_600_000)
+                .ok_or_else(|| format!("duration `{raw}` overflows"))?,
+            _ => return Err(format!("unknown duration unit `{unit}` in `{raw}`")),
+        };
+        Ok(Self(Duration::from_millis(ms)))
+    }
+
+    /// Underlying `std::time::Duration`.
+    #[must_use]
+    pub const fn as_duration(self) -> Duration {
+        self.0
+    }
+
+    /// Whole milliseconds.
+    #[must_use]
+    pub const fn as_millis(self) -> u64 {
+        self.0.as_millis() as u64
+    }
+}
+
+impl fmt::Display for DurationSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = self.as_millis();
+        if ms > 0 && ms.is_multiple_of(1_000) {
+            write!(f, "{}s", ms / 1_000)
+        } else {
+            write!(f, "{ms}ms")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DurationSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DurVisitor;
+        impl Visitor<'_> for DurVisitor {
+            type Value = DurationSpec;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("integer seconds or duration string such as \"10s\" or \"500ms\"")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                v.checked_mul(1_000)
+                    .map(DurationSpec::from_millis)
+                    .ok_or_else(|| E::custom("duration overflows"))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let secs =
+                    u64::try_from(v).map_err(|_| E::custom(format!("negative duration `{v}`")))?;
+                secs.checked_mul(1_000)
+                    .map(DurationSpec::from_millis)
+                    .ok_or_else(|| E::custom("duration overflows"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                DurationSpec::parse(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(DurVisitor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strongly-typed schema enums
+// ---------------------------------------------------------------------------
+
+/// Runtime boot level under `[project] runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProjectRuntime {
+    /// Pure Rust actor runtime without BEAM bytecode boot.
+    None,
+    /// Minimal `kernel` + `stdlib` BEAM boot.
+    Minimal,
+    /// Standard OTP application boot.
+    #[default]
+    Otp,
+    /// OTP + Elixir application boot.
+    Elixir,
+}
+
+impl ProjectRuntime {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Otp => "otp",
+            Self::Elixir => "elixir",
+        }
+    }
+}
+
+/// BEAM build-tool integration kind under `[project.beam] kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BeamProjectKind {
+    /// Elixir Mix (`mix.exs`).
+    Mix,
+    /// Gleam (`gleam.toml`).
+    Gleam,
+    /// Erlang rebar3 (`rebar.config`).
+    Rebar3,
+}
+
+impl BeamProjectKind {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mix => "mix",
+            Self::Gleam => "gleam",
+            Self::Rebar3 => "rebar3",
+        }
+    }
+}
+
+/// Cargo driver tool under `[rust] build_tool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RustBuildTool {
+    /// Standard `cargo`.
+    #[default]
+    Cargo,
+    /// `cargo-zigbuild` cross-linker.
+    Zigbuild,
+    /// Containerized `cross`.
+    Cross,
+}
+
+impl RustBuildTool {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Zigbuild => "zigbuild",
+            Self::Cross => "cross",
+        }
+    }
+}
+
+/// Code-generation policy under `[build] codegen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildCodegen {
+    /// Runtime Tier-1/Tier-2 Cranelift JIT.
+    #[default]
+    Jit,
+    /// Precompiled AOT `.text` plus open dynamic code reload.
+    Aot,
+    /// Precompiled AOT `.text` with zero runtime JIT/Cranelift/`PROT_EXEC` (iOS, tvOS, edge).
+    AotOnly,
+    /// Closed-world direct `call rel32` AOT (hot code reload disabled).
+    AotClosed,
+}
+
+impl BuildCodegen {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jit => "jit",
+            Self::Aot => "aot",
+            Self::AotOnly => "aot-only",
+            Self::AotClosed => "aot-closed",
+        }
+    }
+}
+
+/// Whole-program reachability pruning policy under `[build] shake`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TreeShakeMode {
+    /// Keep all bundled modules intact.
+    #[default]
+    None,
+    /// Prune unreachable modules.
+    Modules,
+    /// Prune unreachable `(M, F, A)` functions and `LitT` literals.
+    Deep,
+}
+
+impl TreeShakeMode {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Modules => "modules",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+/// Global backing allocator selected for assembled binaries under `[build] allocator`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildAllocator {
+    /// `jemalloc` (server default).
+    #[default]
+    Jemalloc,
+    /// `mimalloc` (compile-heavy opt-in).
+    Mimalloc,
+    /// Host OS `System` allocator (mobile, `wasm32`, minimal binaries).
+    System,
+}
+
+impl BuildAllocator {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jemalloc => "jemalloc",
+            Self::Mimalloc => "mimalloc",
+            Self::System => "system",
+        }
+    }
+}
+
+/// EPMD discovery policy under `[node] epmd_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnifiedEpmdMode {
+    /// Bind embedded EPMD when free, otherwise connect to running external EPMD.
+    #[default]
+    Auto,
+    /// Always bind embedded in-process EPMD.
+    Embedded,
+    /// Require an external EPMD daemon.
+    External,
+    /// Bind an isolated private EPMD instance.
+    Private,
+    /// EPMD-less static port / custom discovery.
+    None,
+}
+
+impl UnifiedEpmdMode {
+    /// Parse a string representation.
+    #[must_use]
+    pub fn parse_mode(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "embedded" => Some(Self::Embedded),
+            "external" => Some(Self::External),
+            "private" => Some(Self::Private),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Embedded => "embedded",
+            Self::External => "external",
+            Self::Private => "private",
+            Self::None => "none",
+        }
+    }
+
+    /// Project onto `VmConfig`'s legacy [`EpmdMode`].
+    #[must_use]
+    pub const fn to_legacy_epmd_mode(self) -> EpmdMode {
+        match self {
+            Self::Auto | Self::None => EpmdMode::Auto,
+            Self::Embedded | Self::Private => EpmdMode::Embedded,
+            Self::External => EpmdMode::External,
+        }
+    }
+}
+
+/// Distribution wire transport under `[node] transport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DistTransport {
+    /// Plaintext TCP Erlang distribution (`inet_tcp_dist`).
+    #[default]
+    Tcp,
+    /// Mutual/server TLS Erlang distribution (`inet_tls_dist`).
+    Tls,
+    /// Multi-stream QUIC Erlang distribution (`inet_quic_dist`).
+    Quic,
+}
+
+impl DistTransport {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Tls => "tls",
+            Self::Quic => "quic",
+        }
+    }
+}
+
+/// Cluster mesh topology under `[node] topology`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterTopology {
+    /// Standard full-mesh Erlang distribution.
+    #[default]
+    FullMesh,
+    /// Hub-and-worker tiered topology (`O(N)` worker sockets).
+    HubTier,
+}
+
+impl ClusterTopology {
+    /// Canonical TOML string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullMesh => "full_mesh",
+            Self::HubTier => "hub_tier",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw `#[serde(deny_unknown_fields)]` unified `dream.toml` tables
+// ---------------------------------------------------------------------------
+
+/// `[project.beam]` build-tool specification.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeamBuildSpec {
+    /// `"mix"`, `"gleam"`, or `"rebar3"`.
+    pub kind: BeamProjectKind,
+    /// Optional explicit manifest path when non-root.
+    #[serde(default)]
+    pub manifest: Option<PathBuf>,
+}
+
+/// Explicit `[[project.applications]]` entry when not using `mix`/`gleam`/`rebar3`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectApplicationSpec {
+    /// OTP application name.
+    pub name: String,
+    /// Application directory path.
+    pub path: PathBuf,
+}
+
+/// `[project]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectTable {
+    /// Project name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Runtime boot tier (`"none" | "minimal" | "otp" | "elixir"`).
+    #[serde(default)]
+    pub runtime: Option<ProjectRuntime>,
+    /// BEAM build-tool integration (`{ kind = "mix" | "gleam" | "rebar3" }`).
+    #[serde(default)]
+    pub beam: Option<BeamBuildSpec>,
+    /// Explicit OTP application list (`[[project.applications]]`).
+    #[serde(default)]
+    pub applications: Option<Vec<ProjectApplicationSpec>>,
+    /// Applications to start on boot.
+    #[serde(default)]
+    pub start_apps: Option<Vec<String>>,
+    /// Extra `ebin` directories prepended to the code path.
+    #[serde(default)]
+    pub code_paths: Option<Vec<PathBuf>>,
+}
+
+/// `[rust]` section of unified `dream.toml`: strictly Cargo invocation orchestration
+/// (`Cargo.toml` and `Cargo.lock` own 100% of Rust crate dependencies).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustTable {
+    /// Path to `Cargo.toml` (auto-discovered at `./Cargo.toml` or `./native/Cargo.toml` when unset).
+    #[serde(default)]
+    pub manifest: Option<PathBuf>,
+    /// Optional subset of Cargo workspace member packages to link.
+    #[serde(default)]
+    pub packages: Option<Vec<String>>,
+    /// Cargo `--features` list.
+    #[serde(default)]
+    pub features: Option<Vec<String>>,
+    /// Whether Cargo `--no-default-features` is omitted (`true` by default).
+    #[serde(default)]
+    pub default_features: Option<bool>,
+    /// Cargo `--profile` for `dreamvm build` (default `"release"`).
+    #[serde(default)]
+    pub cargo_profile: Option<String>,
+    /// Cargo driver (`"cargo" | "zigbuild" | "cross"`).
+    #[serde(default)]
+    pub build_tool: Option<RustBuildTool>,
+    /// Extra `RUSTFLAGS` tokens passed to Cargo.
+    #[serde(default)]
+    pub rustflags: Option<Vec<String>>,
+    /// Pure-Rust `#[bif]` module names for which `.beam` discovery stubs are synthesized.
+    #[serde(default)]
+    pub companion_modules: Option<Vec<String>>,
+}
+
+/// `[build]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildTable {
+    /// Codegen strategy (`"jit" | "aot" | "aot-only" | "aot-closed"`).
+    #[serde(default)]
+    pub codegen: Option<BuildCodegen>,
+    /// Emit prevalidated `.rodata` boot snapshot image (`true` by default).
+    #[serde(default)]
+    pub snapshot: Option<bool>,
+    /// Whole-program tree-shaking mode (`"none" | "modules" | "deep"`).
+    #[serde(default)]
+    pub shake: Option<TreeShakeMode>,
+    /// Dynamic `apply/3` module patterns retained when `shake != "none"`.
+    #[serde(default)]
+    pub keep_modules: Option<Vec<String>>,
+    /// Global backing allocator (`"jemalloc" | "mimalloc" | "system"`).
+    #[serde(default)]
+    pub allocator: Option<BuildAllocator>,
+    /// VM runtime feature presets or granular Cargo features (default `["server"]`).
+    #[serde(default)]
+    pub runtime_features: Option<Vec<String>>,
+    /// Default target triple when `--target` is not passed.
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// `[dev]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevTable {
+    /// Browser + terminal root-cause error overlay on failed edits.
+    #[serde(default)]
+    pub error_overlay: Option<bool>,
+    /// Live `config/*.exs` diffing without full VM restarts.
+    #[serde(default)]
+    pub reload_config: Option<bool>,
+    /// Background fetch/compile + live `CodeServer` mount on manifest edits.
+    #[serde(default)]
+    pub reload_deps: Option<bool>,
+    /// Automatic restart when struct/state layout changes incompatibly.
+    #[serde(default)]
+    pub restart_on_layout_change: Option<bool>,
+    /// Block reload instead of warning on cross-module signature drift.
+    #[serde(default)]
+    pub strict_reload_types: Option<bool>,
+}
+
+/// `[vm]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmRuntimeTable {
+    /// Normal scheduler thread count (`1..=1024`; unset = logical CPU count).
+    #[serde(default)]
+    pub schedulers: Option<usize>,
+    /// Dirty CPU scheduler thread count (`1..=1024`; unset = matches `schedulers`).
+    #[serde(default)]
+    pub dirty_cpu_schedulers: Option<usize>,
+    /// Dirty I/O scheduler thread count (`1..=1024`; default `10`).
+    #[serde(default)]
+    pub dirty_io_schedulers: Option<usize>,
+    /// Tokio worker thread count for `Async` process homes (`1..=1024`; default `4`).
+    #[serde(default)]
+    pub async_threads: Option<usize>,
+    /// Graceful supervisor drain deadline on `SIGTERM`/`SIGINT` (default `"10s"`).
+    #[serde(default)]
+    pub shutdown_timeout: Option<DurationSpec>,
+}
+
+/// `[limits]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsTable {
+    /// Hard `OriginAlloc` ceiling across heaps, binaries, ETS, atoms, and code (`0` = unlimited).
+    #[serde(default)]
+    pub max_memory: Option<ByteSize>,
+    /// Maximum concurrent processes (`1024..=134_217_727`, default `1_048_576`).
+    #[serde(default)]
+    pub max_processes: Option<usize>,
+    /// Maximum interned atoms (`8192..=2_147_483_647`, default `1_048_576`).
+    #[serde(default)]
+    pub max_atoms: Option<usize>,
+    /// Maximum ETS tables (`1..=2_147_483_647`, default `65_536`).
+    #[serde(default)]
+    pub max_ets_tables: Option<usize>,
+    /// Maximum ports (`1024..=134_217_727`, default `65_536`).
+    #[serde(default)]
+    pub max_ports: Option<usize>,
+    /// Default per-process `max_heap_size` in words (`0` = unbounded).
+    #[serde(default)]
+    pub default_max_heap_words: Option<usize>,
+}
+
+/// `[node.tls]` table for TLS/mTLS distribution material.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTlsTable {
+    /// PEM certificate chain path.
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    /// PEM private key path.
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// PEM CA bundle path.
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
+    /// `"mutual"` (default) or `"server"`.
+    #[serde(default)]
+    pub verify: Option<String>,
+}
+
+/// `[node]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTable {
+    /// Node name (`${VAR}` expanded from environment).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Distribution cookie (`${VAR}` expanded from environment).
+    #[serde(default)]
+    pub cookie: Option<String>,
+    /// Explicit cookie file path overriding `$HOME/.erlang.cookie`.
+    #[serde(default)]
+    pub cookie_file: Option<PathBuf>,
+    /// `"auto_mint" | "warn_if_missing" | "fail_if_missing"`.
+    #[serde(default)]
+    pub cookie_mode: Option<String>,
+    /// `"auto" | "embedded" | "external" | "private" | "none"`.
+    #[serde(default)]
+    pub epmd_mode: Option<UnifiedEpmdMode>,
+    /// EPMD `host:port` socket address.
+    #[serde(default)]
+    pub epmd: Option<String>,
+    /// `"tcp" | "tls" | "quic"`.
+    #[serde(default)]
+    pub transport: Option<DistTransport>,
+    /// `"full_mesh" | "hub_tier"`.
+    #[serde(default)]
+    pub topology: Option<ClusterTopology>,
+    /// Seed peer nodes dialed on boot.
+    #[serde(default)]
+    pub seed_nodes: Option<Vec<String>>,
+    /// Distribution net tick time (default `"60s"`).
+    #[serde(default)]
+    pub net_ticktime: Option<DurationSpec>,
+    /// Distribution listen port `[min, max]`.
+    #[serde(default)]
+    pub port_range: Option<[u16; 2]>,
+    /// Distribution TLS material.
+    #[serde(default)]
+    pub tls: Option<NodeTlsTable>,
+}
+
+/// `[logging]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedLoggingTable {
+    /// Primary log level (`"info"`, `"notice"`, `"debug"`, ...).
+    #[serde(default)]
+    pub level: Option<String>,
+    /// `"text"` or `"json"`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// In-memory recent log ring capacity (`1..=1_048_576`, default `1024`).
+    #[serde(default)]
+    pub ring_capacity: Option<usize>,
+    /// Optional file log target.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// Max bytes per rotated log file (`"50MiB"` or integer bytes).
+    #[serde(default)]
+    pub rotate_bytes: Option<ByteSize>,
+    /// Number of rotated log archives retained.
+    #[serde(default)]
+    pub rotate_files: Option<u32>,
+}
+
+/// `[observability.crashdump]` inline or sub-table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedCrashdumpTable {
+    /// Enable crashdumps on fatal VM fault (`true` by default).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// `"both" | "cbor" | "text"`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Output dump file path.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Dump write timeout (`"30s"` or integer seconds).
+    #[serde(default)]
+    pub timeout: Option<DurationSpec>,
+}
+
+/// `[observability]` section of unified `dream.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservabilityTable {
+    /// HTTP `/healthz` and `/readyz` bind address (enables listener when set).
+    #[serde(default)]
+    pub health_bind: Option<String>,
+    /// Per-scheduler flight-recorder ring events (`0` = disabled, else power of two; default `65536`).
+    #[serde(default)]
+    pub flight_ring_events: Option<usize>,
+    /// Auto-arm tail-call shadow stack on crash fingerprints (`true` by default).
+    #[serde(default)]
+    pub shadow_stack_on_crash: Option<bool>,
+    /// Crashdump configuration.
+    #[serde(default)]
+    pub crashdump: Option<UnifiedCrashdumpTable>,
+}
+
+/// Scoped configuration overlay used inside `[profiles.<name>]` and `[targets.<target>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigOverlay {
+    /// `[project]` overrides.
+    #[serde(default)]
+    pub project: ProjectTable,
+    /// `[rust]` overrides.
+    #[serde(default)]
+    pub rust: RustTable,
+    /// `[build]` overrides.
+    #[serde(default)]
+    pub build: BuildTable,
+    /// `[dev]` overrides.
+    #[serde(default)]
+    pub dev: DevTable,
+    /// `[vm]` overrides.
+    #[serde(default)]
+    pub vm: VmRuntimeTable,
+    /// `[limits]` overrides.
+    #[serde(default)]
+    pub limits: LimitsTable,
+    /// `[node]` overrides.
+    #[serde(default)]
+    pub node: NodeTable,
+    /// `[logging]` overrides.
+    #[serde(default)]
+    pub logging: UnifiedLoggingTable,
+    /// `[observability]` overrides.
+    #[serde(default)]
+    pub observability: ObservabilityTable,
+}
+
+/// Parsed unified `dream.toml` document (`#[serde(deny_unknown_fields)]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnifiedDreamToml {
+    /// `[project]` section.
+    #[serde(default)]
+    pub project: ProjectTable,
+    /// `[rust]` Cargo invocation section.
+    #[serde(default)]
+    pub rust: RustTable,
+    /// `[build]` section.
+    #[serde(default)]
+    pub build: BuildTable,
+    /// `[dev]` section.
+    #[serde(default)]
+    pub dev: DevTable,
+    /// `[vm]` section.
+    #[serde(default)]
+    pub vm: VmRuntimeTable,
+    /// `[limits]` section.
+    #[serde(default)]
+    pub limits: LimitsTable,
+    /// `[node]` section.
+    #[serde(default)]
+    pub node: NodeTable,
+    /// `[logging]` section.
+    #[serde(default)]
+    pub logging: UnifiedLoggingTable,
+    /// `[observability]` section.
+    #[serde(default)]
+    pub observability: ObservabilityTable,
+    /// Named deployment/environment profiles (`[profiles.<name>]`).
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ConfigOverlay>,
+    /// Target-triple or target-family overrides (`[targets.<triple_or_family>]`).
+    #[serde(default)]
+    pub targets: BTreeMap<String, ConfigOverlay>,
+}
+
+/// Typed errors produced while parsing, loading, initializing, or validating unified `dream.toml`.
+#[derive(Debug, thiserror::Error)]
+pub enum UnifiedConfigError {
+    /// Underlying TOML syntax or `deny_unknown_fields` schema error.
+    #[error("invalid dream.toml: {0}")]
+    Toml(#[from] toml::de::Error),
+    /// Explicitly configured `--config` / `DREAM_CONFIG` file is missing or unreadable.
+    #[error("explicit runtime config `{path}` could not be read: {source}")]
+    MissingExplicitConfig {
+        /// Configured path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// I/O failure reading or writing a config file.
+    #[error("config file I/O error at `{path}`: {source}")]
+    Io {
+        /// File path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// `dreamvm init` refused to overwrite an existing `dream.toml` without `--force`.
+    #[error("`{0}` already exists (pass `--force` to overwrite)")]
+    AlreadyExists(PathBuf),
+    /// `[project]` set both `beam` and `[[project.applications]]` simultaneously.
+    #[error("`[project]` cannot specify both `beam` and `[[project.applications]]`")]
+    ConflictingBeamApplications,
+    /// Validation failure on a concrete setting or environment variable.
+    #[error("invalid `{field}` value `{value}`: expected {expected}")]
+    InvalidSetting {
+        /// Dotted config field or env var name.
+        field: String,
+        /// Rejected value.
+        value: String,
+        /// Human-readable expectation.
+        expected: &'static str,
+    },
+    /// Incomplete TLS configuration (`cert`, `key`, and `ca` must all be supplied together).
+    #[error("incomplete `[node.tls]` configuration: `cert`, `key`, and `ca` are all required")]
+    IncompleteNodeTls,
+    /// Incomplete log rotation policy (`rotate_bytes` and `rotate_files` must both be `> 0`).
+    #[error(
+        "incomplete `[logging]` rotation policy: both `rotate_bytes` and `rotate_files` must be positive"
+    )]
+    IncompleteLogRotation,
+}
+
+impl UnifiedDreamToml {
+    /// Parse and validate a unified `dream.toml` text document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedConfigError`] if TOML syntax is invalid, an unknown key is present, or a
+    /// setting value violates schema invariants.
+    pub fn parse(src: &str) -> Result<Self, UnifiedConfigError> {
+        let doc: Self = toml::from_str(src)?;
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    /// Base tables viewed as a single [`ConfigOverlay`].
+    #[must_use]
+    pub fn base_overlay(&self) -> ConfigOverlay {
+        ConfigOverlay {
+            project: self.project.clone(),
+            rust: self.rust.clone(),
+            build: self.build.clone(),
+            dev: self.dev.clone(),
+            vm: self.vm.clone(),
+            limits: self.limits.clone(),
+            node: self.node.clone(),
+            logging: self.logging.clone(),
+            observability: self.observability.clone(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), UnifiedConfigError> {
+        validate_overlay(&self.base_overlay())?;
+        for overlay in self.profiles.values() {
+            validate_overlay(overlay)?;
+        }
+        for overlay in self.targets.values() {
+            validate_overlay(overlay)?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_dist_tls_verify(s: &str) -> Option<DistTlsVerify> {
+    match s {
+        "mutual" => Some(DistTlsVerify::MutualAuth),
+        "server" => Some(DistTlsVerify::ServerAuth),
+        _ => None,
+    }
+}
+
+fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
+    if let Some(name) = &ov.project.name
+        && name.trim().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "project.name".to_owned(),
+            value: name.clone(),
+            expected: "a non-empty project name",
+        });
+    }
+    if ov.project.beam.is_some()
+        && ov
+            .project
+            .applications
+            .as_ref()
+            .is_some_and(|apps| !apps.is_empty())
+    {
+        return Err(UnifiedConfigError::ConflictingBeamApplications);
+    }
+    if let Some(profile) = &ov.rust.cargo_profile
+        && profile.trim().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "rust.cargo_profile".to_owned(),
+            value: profile.clone(),
+            expected: "a non-empty Cargo profile name",
+        });
+    }
+    for (field, val) in [
+        ("vm.schedulers", ov.vm.schedulers),
+        ("vm.dirty_cpu_schedulers", ov.vm.dirty_cpu_schedulers),
+        ("vm.dirty_io_schedulers", ov.vm.dirty_io_schedulers),
+        ("vm.async_threads", ov.vm.async_threads),
+    ] {
+        if let Some(n) = val
+            && !(1..=MAX_SCHEDULER_THREADS).contains(&n)
+        {
+            return Err(UnifiedConfigError::InvalidSetting {
+                field: field.to_owned(),
+                value: n.to_string(),
+                expected: "1..=1024",
+            });
+        }
+    }
+    if let Some(n) = ov.limits.max_processes
+        && !(MIN_PROCESS_LIMIT..=MAX_PROCESS_LIMIT).contains(&n)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "limits.max_processes".to_owned(),
+            value: n.to_string(),
+            expected: "1024..=134217727",
+        });
+    }
+    if let Some(n) = ov.limits.max_atoms
+        && !(MIN_ATOM_LIMIT..=MAX_ATOM_LIMIT).contains(&n)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "limits.max_atoms".to_owned(),
+            value: n.to_string(),
+            expected: "8192..=2147483647",
+        });
+    }
+    if let Some(n) = ov.limits.max_ets_tables
+        && !(1..=MAX_ETS_LIMIT).contains(&n)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "limits.max_ets_tables".to_owned(),
+            value: n.to_string(),
+            expected: "1..=2147483647",
+        });
+    }
+    if let Some(n) = ov.limits.max_ports
+        && !(MIN_PORT_LIMIT..=MAX_PORT_LIMIT).contains(&n)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "limits.max_ports".to_owned(),
+            value: n.to_string(),
+            expected: "1024..=134217727",
+        });
+    }
+    if let Some(cm) = &ov.node.cookie_mode
+        && CookieMode::parse_mode(cm).is_none()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "node.cookie_mode".to_owned(),
+            value: cm.clone(),
+            expected: "\"auto_mint\", \"warn_if_missing\", or \"fail_if_missing\"",
+        });
+    }
+    if let Some(epmd) = &ov.node.epmd
+        && epmd.parse::<SocketAddr>().is_err()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "node.epmd".to_owned(),
+            value: epmd.clone(),
+            expected: "a host:port socket address",
+        });
+    }
+    if let Some([lo, hi]) = ov.node.port_range
+        && (lo == 0 || lo > hi)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "node.port_range".to_owned(),
+            value: format!("[{lo}, {hi}]"),
+            expected: "[min, max] with 1 <= min <= max",
+        });
+    }
+    if let Some(tls) = &ov.node.tls
+        && let Some(verify) = &tls.verify
+        && parse_dist_tls_verify(verify).is_none()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "node.tls.verify".to_owned(),
+            value: verify.clone(),
+            expected: "\"mutual\" or \"server\"",
+        });
+    }
+    if let Some(level) = &ov.logging.level
+        && !VALID_LOG_LEVELS.contains(&level.as_str())
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "logging.level".to_owned(),
+            value: level.clone(),
+            expected: "an OTP log level (emergency..debug, all, or none)",
+        });
+    }
+    if let Some(fmt_str) = &ov.logging.format
+        && !matches!(fmt_str.as_str(), "text" | "json")
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "logging.format".to_owned(),
+            value: fmt_str.clone(),
+            expected: "\"text\" or \"json\"",
+        });
+    }
+    if let Some(cap) = ov.logging.ring_capacity
+        && !(1..=MAX_LOG_RING_CAPACITY).contains(&cap)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "logging.ring_capacity".to_owned(),
+            value: cap.to_string(),
+            expected: "1..=1048576",
+        });
+    }
+    if let Some(bind) = &ov.observability.health_bind
+        && bind.parse::<SocketAddr>().is_err()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "observability.health_bind".to_owned(),
+            value: bind.clone(),
+            expected: "a host:port socket address",
+        });
+    }
+    if let Some(events) = ov.observability.flight_ring_events
+        && events != 0
+        && !events.is_power_of_two()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "observability.flight_ring_events".to_owned(),
+            value: events.to_string(),
+            expected: "0 or a power of two (e.g. 65536)",
+        });
+    }
+    if let Some(cd) = &ov.observability.crashdump
+        && let Some(fmt_str) = &cd.format
+        && CrashdumpFormat::parse(fmt_str).is_none()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "observability.crashdump.format".to_owned(),
+            value: fmt_str.clone(),
+            expected: "\"both\", \"cbor\", or \"text\"",
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand defaults, target-family matching, CLI & Env rungs
+// ---------------------------------------------------------------------------
+
+/// CLI workflow context determining the default profile and `dream.local.toml` eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubcommandKind {
+    /// `dreamvm dev`: defaults to `"dev"` profile, loads `dream.local.toml`.
+    #[default]
+    Dev,
+    /// `dreamvm run`: defaults to `"dev"` profile, loads `dream.local.toml`.
+    Run,
+    /// `dreamvm test`: defaults to `"test"` profile, loads `dream.local.toml`.
+    Test,
+    /// `dreamvm build`: defaults to `"prod"` profile, **never** loads `dream.local.toml`.
+    Build,
+    /// `dreamvm daemon`: defaults to `"prod"` profile, loads `dream.local.toml` unless `--locked`.
+    Daemon,
+}
+
+impl SubcommandKind {
+    /// Built-in profile name selected when neither `--profile` nor `DREAM_PROFILE` is set.
+    #[must_use]
+    pub const fn default_profile(self) -> &'static str {
+        match self {
+            Self::Dev | Self::Run => "dev",
+            Self::Test => "test",
+            Self::Build | Self::Daemon => "prod",
+        }
+    }
+
+    /// Whether `dream.local.toml` may participate (when `--locked` is false).
+    #[must_use]
+    pub const fn allows_local_override(self) -> bool {
+        !matches!(self, Self::Build)
+    }
+}
+
+/// Host target triple for the compiled binary.
+#[must_use]
+pub const fn host_target_triple() -> &'static str {
+    if cfg!(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        target_env = "musl"
+    )) {
+        "x86_64-unknown-linux-musl"
+    } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(
+        target_arch = "aarch64",
+        target_os = "linux",
+        target_env = "musl"
+    )) {
+        "aarch64-unknown-linux-musl"
+    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        "aarch64-unknown-linux-gnu"
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+        "x86_64-apple-darwin"
+    } else if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(target_arch = "wasm32") {
+        "wasm32-wasip2"
+    } else {
+        "unknown-target"
+    }
+}
+
+/// Specificity rank (`1..=4`) if `[targets.<key>]` applies to `active_target`, or `None` if disjoint.
+///
+/// Applied in ascending specificity order (`1 -> 4`) so exact target triples override family
+/// aliases (`[targets."aarch64-apple-ios"]` beats `[targets.ios]`, which beats `[targets.unix]`).
+#[must_use]
+pub fn target_key_specificity(key: &str, active_target: &str) -> Option<u8> {
+    if key == active_target {
+        return Some(4);
+    }
+    let is_ios = active_target.contains("-apple-ios") || active_target == "ios";
+    let is_tvos = active_target.contains("-apple-tvos") || active_target == "tvos";
+    let is_macos = active_target.contains("-apple-darwin") || active_target == "macos";
+    let is_wasm32 = active_target.starts_with("wasm32") || active_target == "wasm32";
+    let is_musl = active_target.contains("linux-musl") || active_target == "musl-pid1";
+    let is_linux = active_target.contains("-linux-") || is_musl || active_target == "linux";
+    let is_windows = active_target.contains("-windows-") || active_target == "windows";
+    let is_unix = is_linux || is_macos || is_ios || is_tvos || active_target.contains("bsd");
+
+    match key {
+        "linux-musl" if is_musl => Some(3),
+        "ios" if is_ios => Some(2),
+        "tvos" if is_tvos => Some(2),
+        "macos" if is_macos => Some(2),
+        "wasm32" if is_wasm32 => Some(2),
+        "linux" if is_linux => Some(2),
+        "windows" if is_windows => Some(2),
+        "unix" if is_unix => Some(1),
+        _ => None,
+    }
+}
+
+/// Winning provenance rung in the deterministic 8-rung precedence ladder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigRung {
+    /// Rung 1: CLI flags (`--schedulers`, `--log-level`, `--name`, ...).
+    Cli,
+    /// Rung 2: Specific environment variable (`DREAM_LOG_LEVEL`, `DREAM_MAX_MEMORY`, ...).
+    Env(&'static str),
+    /// Rung 3: External operator file (`--config <path>` or `DREAM_CONFIG=<path>`).
+    RuntimeFile(PathBuf),
+    /// Rung 4: Local developer override (`dream.local.toml`, skipped in `build` / `--locked`).
+    LocalFile,
+    /// Rung 5: Matching `[targets.<key>]` overlay in `dream.toml`.
+    Target(String),
+    /// Rung 6: Active `[profiles.<name>]` overlay in `dream.toml`.
+    Profile(String),
+    /// Rung 7: Base tables in `dream.toml`.
+    BaseFile,
+    /// Rung 8: Built-in VM default.
+    Default,
+}
+
+impl ConfigRung {
+    /// Canonical provenance tag printed by `dreamvm config effective`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Cli => "cli".to_owned(),
+            Self::Env(var) => format!("env:{var}"),
+            Self::RuntimeFile(p) => {
+                if p.as_os_str().is_empty() {
+                    "runtime-file".to_owned()
+                } else {
+                    format!("runtime-file:{}", p.display())
+                }
+            }
+            Self::LocalFile => "local:dream.local.toml".to_owned(),
+            Self::Target(t) => format!("target:{t}"),
+            Self::Profile(p) => format!("profile:{p}"),
+            Self::BaseFile => "base:dream.toml".to_owned(),
+            Self::Default => "default".to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigRung {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+/// Rung 1 (highest): CLI flags passed directly to `dreamvm`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnifiedCliOverrides {
+    /// `--profile <name>`.
+    pub profile: Option<String>,
+    /// `--target <triple>`.
+    pub target: Option<String>,
+    /// `--config <path>` external operator config path.
+    pub config_path: Option<PathBuf>,
+    /// `--locked` reproducible mode (ignores `dream.local.toml`).
+    pub locked: bool,
+    /// `--schedulers <n>`.
+    pub schedulers: Option<usize>,
+    /// `--dirty-cpu-schedulers <n>`.
+    pub dirty_cpu_schedulers: Option<usize>,
+    /// `--dirty-io-schedulers <n>`.
+    pub dirty_io_schedulers: Option<usize>,
+    /// `--async-threads <n>`.
+    pub async_threads: Option<usize>,
+    /// `--max-memory <bytes>`.
+    pub max_memory: Option<ByteSize>,
+    /// `--max-processes <n>`.
+    pub max_processes: Option<usize>,
+    /// `--name` / `--sname`.
+    pub node_name: Option<String>,
+    /// Qualification mode paired with `node_name`.
+    pub node_name_mode: Option<NodeNameMode>,
+    /// `--cookie <value>`.
+    pub cookie: Option<String>,
+    /// `--epmd-mode <mode>`.
+    pub epmd_mode: Option<UnifiedEpmdMode>,
+    /// `--epmd-address <host:port>`.
+    pub epmd: Option<SocketAddr>,
+    /// `--log-level <level>`.
+    pub log_level: Option<String>,
+    /// `--log-format <text|json>`.
+    pub log_format: Option<String>,
+    /// `--healthz-addr <host:port>`.
+    pub health_bind: Option<SocketAddr>,
+    /// `--crashdump-format <both|cbor|text>`.
+    pub crashdump_format: Option<CrashdumpFormat>,
+    /// `--codegen <jit|aot|aot-only|aot-closed>`.
+    pub codegen: Option<BuildCodegen>,
+    /// `--shake <none|modules|deep>`.
+    pub shake: Option<TreeShakeMode>,
+    /// `-mode interactive|embedded|minimal`.
+    pub boot_mode: Option<BootMode>,
+}
+
+/// Rung 2: Recognized `DREAM_*` / `ERL_*` / `RELEASE_*` environment variables with source var names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnifiedEnvOverrides {
+    /// `DREAM_PROFILE`.
+    pub profile: Option<String>,
+    /// `DREAM_TARGET`.
+    pub target: Option<String>,
+    /// `DREAM_CONFIG`.
+    pub config_path: Option<PathBuf>,
+    /// `DREAM_SCHEDULERS`.
+    pub schedulers: Option<(usize, &'static str)>,
+    /// `DREAM_DIRTY_CPU_SCHEDULERS`.
+    pub dirty_cpu_schedulers: Option<(usize, &'static str)>,
+    /// `DREAM_DIRTY_IO_SCHEDULERS`.
+    pub dirty_io_schedulers: Option<(usize, &'static str)>,
+    /// `DREAM_ASYNC_THREADS`.
+    pub async_threads: Option<(usize, &'static str)>,
+    /// `DREAM_MAX_MEMORY`.
+    pub max_memory: Option<(ByteSize, &'static str)>,
+    /// `DREAM_MAX_PROCESSES`.
+    pub max_processes: Option<(usize, &'static str)>,
+    /// `DREAM_MAX_ATOMS`.
+    pub max_atoms: Option<(usize, &'static str)>,
+    /// `DREAM_MAX_ETS_TABLES`.
+    pub max_ets_tables: Option<(usize, &'static str)>,
+    /// `DREAM_MAX_PORTS`.
+    pub max_ports: Option<(usize, &'static str)>,
+    /// `DREAM_NODE` / `RELEASE_NODE` (or disabled by `RELEASE_DISTRIBUTION=none`).
+    pub node_name: Option<(Option<String>, &'static str)>,
+    /// `DREAM_COOKIE` / `RELEASE_COOKIE`.
+    pub cookie: Option<(String, &'static str)>,
+    /// `DREAM_COOKIE_MODE`.
+    pub cookie_mode: Option<(CookieMode, &'static str)>,
+    /// `DREAM_EPMD_MODE`.
+    pub epmd_mode: Option<(UnifiedEpmdMode, &'static str)>,
+    /// `DREAM_EPMD_ADDRESS`.
+    pub epmd: Option<(SocketAddr, &'static str)>,
+    /// `ERL_DIST_PORT`.
+    pub erl_dist_port: Option<(u16, &'static str)>,
+    /// `DREAM_LOG_LEVEL` or `DREAM_LOG`.
+    pub log_level: Option<(String, &'static str)>,
+    /// `DREAM_LOG_FORMAT`.
+    pub log_format: Option<(String, &'static str)>,
+    /// `DREAM_LOG_FILE`.
+    pub log_file: Option<(PathBuf, &'static str)>,
+    /// `DREAM_HEALTH_BIND`.
+    pub health_bind: Option<(SocketAddr, &'static str)>,
+    /// `ERL_CRASH_DUMP`.
+    pub crashdump_path: Option<(PathBuf, &'static str)>,
+    /// `ERL_CRASH_DUMP_SECONDS`.
+    pub crashdump_timeout: Option<(DurationSpec, &'static str)>,
+}
+
+impl UnifiedEnvOverrides {
+    /// Read and validate recognized environment variables from the process environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedConfigError::InvalidSetting`] when a recognized variable has invalid UTF-8
+    /// or fails range/format validation.
+    pub fn from_process_env() -> Result<Self, UnifiedConfigError> {
+        Self::from_lookup(|k| std::env::var_os(k))
+    }
+
+    /// Read and validate recognized environment variables from a custom lookup closure (sans-I/O).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnifiedConfigError::InvalidSetting`] when a recognized variable has invalid UTF-8
+    /// or fails range/format validation.
+    pub fn from_lookup<F>(get: F) -> Result<Self, UnifiedConfigError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let text =
+            |var: &'static str| -> Result<Option<String>, UnifiedConfigError> {
+                match get(var) {
+                    None => Ok(None),
+                    Some(v) if v.is_empty() => Ok(None),
+                    Some(v) => v.into_string().map(Some).map_err(|bad| {
+                        UnifiedConfigError::InvalidSetting {
+                            field: var.to_owned(),
+                            value: bad.to_string_lossy().into_owned(),
+                            expected: "valid UTF-8 text",
+                        }
+                    }),
+                }
+            };
+
+        let parse_bounded_usize =
+            |var: &'static str,
+             min: usize,
+             max: usize,
+             expected: &'static str|
+             -> Result<Option<(usize, &'static str)>, UnifiedConfigError> {
+                let Some(raw) = text(var)? else {
+                    return Ok(None);
+                };
+                let n: usize = raw
+                    .parse()
+                    .ok()
+                    .filter(|&n| (min..=max).contains(&n))
+                    .ok_or_else(|| UnifiedConfigError::InvalidSetting {
+                        field: var.to_owned(),
+                        value: raw,
+                        expected,
+                    })?;
+                Ok(Some((n, var)))
+            };
+
+        let profile = text("DREAM_PROFILE")?;
+        let target = text("DREAM_TARGET")?;
+        let config_path = text("DREAM_CONFIG")?.map(PathBuf::from);
+
+        let schedulers =
+            parse_bounded_usize("DREAM_SCHEDULERS", 1, MAX_SCHEDULER_THREADS, "1..=1024")?;
+        let dirty_cpu_schedulers = parse_bounded_usize(
+            "DREAM_DIRTY_CPU_SCHEDULERS",
+            1,
+            MAX_SCHEDULER_THREADS,
+            "1..=1024",
+        )?;
+        let dirty_io_schedulers = parse_bounded_usize(
+            "DREAM_DIRTY_IO_SCHEDULERS",
+            1,
+            MAX_SCHEDULER_THREADS,
+            "1..=1024",
+        )?;
+        let async_threads =
+            parse_bounded_usize("DREAM_ASYNC_THREADS", 1, MAX_SCHEDULER_THREADS, "1..=1024")?;
+
+        let max_memory = if let Some(raw) = text("DREAM_MAX_MEMORY")? {
+            let bs = ByteSize::parse(&raw).map_err(|_| UnifiedConfigError::InvalidSetting {
+                field: "DREAM_MAX_MEMORY".to_owned(),
+                value: raw,
+                expected: "a byte integer or human unit such as \"2GiB\"",
+            })?;
+            Some((bs, "DREAM_MAX_MEMORY"))
+        } else {
+            None
+        };
+
+        let max_processes = parse_bounded_usize(
+            "DREAM_MAX_PROCESSES",
+            MIN_PROCESS_LIMIT,
+            MAX_PROCESS_LIMIT,
+            "1024..=134217727",
+        )?;
+        let max_atoms = parse_bounded_usize(
+            "DREAM_MAX_ATOMS",
+            MIN_ATOM_LIMIT,
+            MAX_ATOM_LIMIT,
+            "8192..=2147483647",
+        )?;
+        let max_ets_tables =
+            parse_bounded_usize("DREAM_MAX_ETS_TABLES", 1, MAX_ETS_LIMIT, "1..=2147483647")?;
+        let max_ports = parse_bounded_usize(
+            "DREAM_MAX_PORTS",
+            MIN_PORT_LIMIT,
+            MAX_PORT_LIMIT,
+            "1024..=134217727",
+        )?;
+
+        let release_dist = text("RELEASE_DISTRIBUTION")?;
+        let node_name = if release_dist.as_deref() == Some("none") {
+            Some((None, "RELEASE_DISTRIBUTION"))
+        } else if let Some(n) = text("DREAM_NODE")? {
+            Some((Some(substitute_env_vars(&n)), "DREAM_NODE"))
+        } else {
+            text("RELEASE_NODE")?.map(|n| (Some(substitute_env_vars(&n)), "RELEASE_NODE"))
+        };
+
+        let cookie = if let Some(c) = text("DREAM_COOKIE")? {
+            Some((substitute_env_vars(&c), "DREAM_COOKIE"))
+        } else {
+            text("RELEASE_COOKIE")?.map(|c| (substitute_env_vars(&c), "RELEASE_COOKIE"))
+        };
+
+        let cookie_mode = if let Some(raw) = text("DREAM_COOKIE_MODE")? {
+            let mode = CookieMode::parse_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
+                field: "DREAM_COOKIE_MODE".to_owned(),
+                value: raw,
+                expected: "auto_mint, warn_if_missing, or fail_if_missing",
+            })?;
+            Some((mode, "DREAM_COOKIE_MODE"))
+        } else {
+            None
+        };
+
+        let epmd_mode = if let Some(raw) = text("DREAM_EPMD_MODE")? {
+            let mode =
+                UnifiedEpmdMode::parse_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
+                    field: "DREAM_EPMD_MODE".to_owned(),
+                    value: raw,
+                    expected: "auto, embedded, external, private, or none",
+                })?;
+            Some((mode, "DREAM_EPMD_MODE"))
+        } else {
+            None
+        };
+
+        let epmd = if let Some(raw) = text("DREAM_EPMD_ADDRESS")? {
+            let addr =
+                raw.parse::<SocketAddr>()
+                    .map_err(|_| UnifiedConfigError::InvalidSetting {
+                        field: "DREAM_EPMD_ADDRESS".to_owned(),
+                        value: raw,
+                        expected: "a host:port socket address",
+                    })?;
+            Some((addr, "DREAM_EPMD_ADDRESS"))
+        } else {
+            None
+        };
+
+        let erl_dist_port = if let Some(raw) = text("ERL_DIST_PORT")? {
+            let p = raw.parse::<u16>().ok().filter(|&p| p > 0).ok_or(
+                UnifiedConfigError::InvalidSetting {
+                    field: "ERL_DIST_PORT".to_owned(),
+                    value: raw,
+                    expected: "a TCP port in 1..=65535",
+                },
+            )?;
+            Some((p, "ERL_DIST_PORT"))
+        } else {
+            None
+        };
+
+        let log_level = if let Some(raw) = text("DREAM_LOG_LEVEL")? {
+            if !VALID_LOG_LEVELS.contains(&raw.as_str()) {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "DREAM_LOG_LEVEL".to_owned(),
+                    value: raw,
+                    expected: "an OTP log level (emergency..debug, all, or none)",
+                });
+            }
+            Some((raw, "DREAM_LOG_LEVEL"))
+        } else if let Some(raw) = text("DREAM_LOG")? {
+            if !VALID_LOG_LEVELS.contains(&raw.as_str()) {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "DREAM_LOG".to_owned(),
+                    value: raw,
+                    expected: "an OTP log level (emergency..debug, all, or none)",
+                });
+            }
+            Some((raw, "DREAM_LOG"))
+        } else {
+            None
+        };
+
+        let log_format = if let Some(raw) = text("DREAM_LOG_FORMAT")? {
+            if !matches!(raw.as_str(), "text" | "json") {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "DREAM_LOG_FORMAT".to_owned(),
+                    value: raw,
+                    expected: "\"text\" or \"json\"",
+                });
+            }
+            Some((raw, "DREAM_LOG_FORMAT"))
+        } else {
+            None
+        };
+
+        let log_file = text("DREAM_LOG_FILE")?.map(|p| (PathBuf::from(p), "DREAM_LOG_FILE"));
+
+        let health_bind = if let Some(raw) = text("DREAM_HEALTH_BIND")? {
+            let addr =
+                raw.parse::<SocketAddr>()
+                    .map_err(|_| UnifiedConfigError::InvalidSetting {
+                        field: "DREAM_HEALTH_BIND".to_owned(),
+                        value: raw,
+                        expected: "a host:port socket address",
+                    })?;
+            Some((addr, "DREAM_HEALTH_BIND"))
+        } else {
+            None
+        };
+
+        let crashdump_path = text("ERL_CRASH_DUMP")?.map(|p| (PathBuf::from(p), "ERL_CRASH_DUMP"));
+        let crashdump_timeout = if let Some(raw) = text("ERL_CRASH_DUMP_SECONDS")? {
+            let secs: u64 = raw
+                .parse()
+                .map_err(|_| UnifiedConfigError::InvalidSetting {
+                    field: "ERL_CRASH_DUMP_SECONDS".to_owned(),
+                    value: raw,
+                    expected: "a non-negative integer number of seconds",
+                })?;
+            Some((
+                DurationSpec::from_millis(secs.saturating_mul(1_000)),
+                "ERL_CRASH_DUMP_SECONDS",
+            ))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            profile,
+            target,
+            config_path,
+            schedulers,
+            dirty_cpu_schedulers,
+            dirty_io_schedulers,
+            async_threads,
+            max_memory,
+            max_processes,
+            max_atoms,
+            max_ets_tables,
+            max_ports,
+            node_name,
+            cookie,
+            cookie_mode,
+            epmd_mode,
+            epmd,
+            erl_dist_port,
+            log_level,
+            log_format,
+            log_file,
+            health_bind,
+            crashdump_path,
+            crashdump_timeout,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Concrete resolved `EffectiveDreamConfig` + per-field provenance
+// ---------------------------------------------------------------------------
+
+/// Concrete post-precedence unified DREAM configuration across build, dev, and VM runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveDreamConfig {
+    // [project]
+    /// Project name (`None` when unnamed).
+    pub project_name: Option<String>,
+    /// Runtime boot tier (`"none" | "minimal" | "otp" | "elixir"`).
+    pub runtime: ProjectRuntime,
+    /// BEAM build-tool spec (`mix` / `gleam` / `rebar3`).
+    pub beam: Option<BeamBuildSpec>,
+    /// Explicit OTP application list (`[[project.applications]]`).
+    pub applications: Vec<ProjectApplicationSpec>,
+    /// Applications started automatically on boot.
+    pub start_apps: Vec<String>,
+    /// Extra `ebin` directories prepended at boot.
+    pub code_paths: Vec<PathBuf>,
+
+    // [rust]
+    /// Cargo manifest path (`None` = auto-discover).
+    pub rust_manifest: Option<PathBuf>,
+    /// Cargo package filter (`empty` = all SDK/Rustler workspace members).
+    pub rust_packages: Vec<String>,
+    /// Cargo `--features` list.
+    pub rust_features: Vec<String>,
+    /// Whether Cargo default features remain enabled.
+    pub rust_default_features: bool,
+    /// Cargo build profile (`"release"` by default).
+    pub rust_cargo_profile: String,
+    /// Cargo build driver (`cargo` / `zigbuild` / `cross`).
+    pub rust_build_tool: RustBuildTool,
+    /// Extra `RUSTFLAGS` tokens.
+    pub rust_rustflags: Vec<String>,
+    /// Synthesized `.beam` companion module stubs.
+    pub rust_companion_modules: Vec<String>,
+
+    // [build]
+    /// Codegen mode (`jit` / `aot` / `aot-only` / `aot-closed`).
+    pub codegen: BuildCodegen,
+    /// Emit `.rodata` prevalidated boot snapshot.
+    pub snapshot: bool,
+    /// Whole-program reachability tree-shaking mode.
+    pub shake: TreeShakeMode,
+    /// Dynamic modules preserved under tree-shaking.
+    pub keep_modules: Vec<String>,
+    /// Global backing allocator (`jemalloc` / `mimalloc` / `system`).
+    pub allocator: BuildAllocator,
+    /// VM runtime feature presets / flags.
+    pub runtime_features: Vec<String>,
+
+    // [dev]
+    /// Browser + terminal root-cause error overlay.
+    pub error_overlay: bool,
+    /// Live `config/*.exs` reload without VM restart.
+    pub reload_config: bool,
+    /// Background dependency fetch/compile + live mount.
+    pub reload_deps: bool,
+    /// Restart automatically on incompatible state layout change.
+    pub restart_on_layout_change: bool,
+    /// Block reload on cross-module type drift.
+    pub strict_reload_types: bool,
+
+    // [vm]
+    /// Normal scheduler thread count (`None` = logical CPU count).
+    pub schedulers: Option<usize>,
+    /// Dirty CPU scheduler thread count (`None` = matches `schedulers`).
+    pub dirty_cpu_schedulers: Option<usize>,
+    /// Dirty I/O scheduler thread count.
+    pub dirty_io_schedulers: usize,
+    /// Tokio worker thread count for `Async` process homes.
+    pub async_threads: usize,
+    /// Graceful shutdown drain timeout.
+    pub shutdown_timeout: DurationSpec,
+    /// Code-loading boot mode (`Interactive` by default).
+    pub boot_mode: BootMode,
+
+    // [limits]
+    /// Hard `OriginAlloc` memory ceiling (`None` = unlimited).
+    pub max_memory: Option<ByteSize>,
+    /// Maximum concurrent processes.
+    pub max_processes: usize,
+    /// Maximum interned atoms.
+    pub max_atoms: usize,
+    /// Maximum ETS tables.
+    pub max_ets_tables: usize,
+    /// Maximum open ports.
+    pub max_ports: usize,
+    /// Default per-process `max_heap_size` in words (`0` = unbounded).
+    pub default_max_heap_words: usize,
+
+    // [node]
+    /// Distributed node name (`None` = `nonode@nohost`).
+    pub node_name: Option<String>,
+    /// Short vs long node qualification mode.
+    pub node_name_mode: NodeNameMode,
+    /// Distribution cookie.
+    pub cookie: Option<String>,
+    /// Explicit cookie file path.
+    pub cookie_file: Option<PathBuf>,
+    /// Missing-cookie policy.
+    pub cookie_mode: CookieMode,
+    /// EPMD policy.
+    pub epmd_mode: UnifiedEpmdMode,
+    /// EPMD daemon address.
+    pub epmd: Option<SocketAddr>,
+    /// Fixed EPMD-less listen port (`ERL_DIST_PORT`).
+    pub erl_dist_port: Option<u16>,
+    /// Distribution wire transport (`tcp` / `tls` / `quic`).
+    pub transport: DistTransport,
+    /// Cluster topology (`full_mesh` / `hub_tier`).
+    pub topology: ClusterTopology,
+    /// Seed peer nodes dialed at startup.
+    pub seed_nodes: Vec<String>,
+    /// Distribution net tick time.
+    pub net_ticktime: DurationSpec,
+    /// Distribution listen port range.
+    pub port_range: Option<(u16, u16)>,
+    /// Distribution TLS material.
+    pub node_tls: Option<DistTlsParams>,
+
+    // [logging]
+    /// Primary log level.
+    pub log_level: String,
+    /// Log format (`"text"` or `"json"`).
+    pub log_format: String,
+    /// In-memory log ring capacity.
+    pub log_ring_capacity: usize,
+    /// Optional file log target.
+    pub log_file: Option<PathBuf>,
+    /// Optional size-based log rotation policy.
+    pub log_rotation: Option<LogRotation>,
+
+    // [observability]
+    /// HTTP `/healthz` and `/readyz` bind address (`None` = disabled).
+    pub health_bind: Option<SocketAddr>,
+    /// Per-scheduler flight-recorder ring events (`0` = disabled).
+    pub flight_ring_events: usize,
+    /// Auto-arm shadow stack on crash fingerprints.
+    pub shadow_stack_on_crash: bool,
+    /// Crashdump configuration.
+    pub crashdump: CrashdumpConfig,
+}
+
+/// JSON value representation for deterministic `dreamvm config effective --json` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveJsonValue {
+    /// JSON `null`.
+    Null,
+    /// JSON `true` / `false`.
+    Bool(bool),
+    /// JSON unsigned integer.
+    Uint(u64),
+    /// JSON string.
+    Str(String),
+    /// JSON array of strings.
+    StrArray(Vec<String>),
+    /// JSON 2-element port-range `[min, max]`.
+    PortRange(u16, u16),
+}
+
+impl EffectiveJsonValue {
+    fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Uint(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Str(s) => write_escaped_json_str(out, s),
+            Self::StrArray(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_escaped_json_str(out, item);
+                }
+                out.push(']');
+            }
+            Self::PortRange(lo, hi) => {
+                let _ = write!(out, "[{lo}, {hi}]");
+            }
+        }
+    }
+}
+
+fn write_escaped_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// One resolved setting and its winning 8-rung provenance entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveSettingEntry {
+    /// Canonical dotted key path (e.g. `"logging.level"`, `"limits.max_memory"`).
+    pub key: &'static str,
+    /// Human-readable display value for table output.
+    pub display: String,
+    /// Typed JSON value for `--json` output.
+    pub json: EffectiveJsonValue,
+    /// Winning precedence rung.
+    pub provenance: ConfigRung,
+}
+
+/// Result of resolving all 8 configuration rungs (`dreamvm config effective`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDreamConfig {
+    /// Active profile name (`--profile` > `DREAM_PROFILE` > subcommand default).
+    pub active_profile: String,
+    /// Active target triple (`--target` > `DREAM_TARGET` > `build.target` > host target).
+    pub active_target: String,
+    /// Concrete effective configuration.
+    pub effective: EffectiveDreamConfig,
+    /// Ordered per-field provenance ledger.
+    pub entries: Vec<EffectiveSettingEntry>,
+}
+
+impl ResolvedDreamConfig {
+    /// Look up the winning [`ConfigRung`] for a dotted setting key (e.g. `"logging.level"`).
+    #[must_use]
+    pub fn provenance_of(&self, key: &str) -> Option<&ConfigRung> {
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| &e.provenance)
+    }
+
+    /// Format a clean aligned table for `dreamvm config effective`.
+    #[must_use]
+    pub fn format_table(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# profile = {} | target = {}",
+            self.active_profile, self.active_target
+        );
+        let key_w = self
+            .entries
+            .iter()
+            .map(|e| e.key.len())
+            .max()
+            .unwrap_or(16)
+            .max(7);
+        let val_w = self
+            .entries
+            .iter()
+            .map(|e| e.display.len())
+            .max()
+            .unwrap_or(12)
+            .clamp(8, 40);
+        let _ = writeln!(out, "{:<key_w$}  {:<val_w$}  SOURCE", "SETTING", "VALUE");
+        for entry in &self.entries {
+            let _ = writeln!(
+                out,
+                "{:<key_w$}  {:<val_w$}  {}",
+                entry.key,
+                entry.display,
+                entry.provenance.label()
+            );
+        }
+        out
+    }
+
+    /// Format deterministic RFC-8259 JSON for `dreamvm config effective --json`.
+    #[must_use]
+    pub fn format_json(&self) -> String {
+        let mut out = String::from("{\n  \"profile\": ");
+        write_escaped_json_str(&mut out, &self.active_profile);
+        out.push_str(",\n  \"target\": ");
+        write_escaped_json_str(&mut out, &self.active_target);
+        out.push_str(",\n  \"settings\": {\n");
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    ");
+            write_escaped_json_str(&mut out, entry.key);
+            out.push_str(": { \"value\": ");
+            entry.json.write_json(&mut out);
+            out.push_str(", \"source\": ");
+            write_escaped_json_str(&mut out, &entry.provenance.label());
+            out.push_str(" }");
+        }
+        out.push_str("\n  }\n}\n");
+        out
+    }
+
+    /// Bridge [`EffectiveDreamConfig`] into [`VmConfig`] so existing VM boot consumers interoperate
+    /// seamlessly.
+    #[must_use]
+    pub fn to_vm_config(&self, vm_flags: &VmFlags) -> VmConfig {
+        let e = &self.effective;
+        let sched_count = vm_flags
+            .schedulers
+            .or_else(|| e.schedulers.and_then(|n| i32::try_from(n).ok()));
+        let dirty_cpu = vm_flags
+            .dirty_cpu_schedulers
+            .or_else(|| e.dirty_cpu_schedulers.and_then(|n| i32::try_from(n).ok()));
+        let max_procs = vm_flags.max_processes.unwrap_or(e.max_processes as u64);
+        let max_ets = vm_flags
+            .max_tables
+            .unwrap_or_else(|| u32::try_from(e.max_ets_tables).unwrap_or(u32::MAX));
+        let dirty_io = vm_flags
+            .dirty_io_schedulers
+            .unwrap_or(e.dirty_io_schedulers);
+
+        VmConfig {
+            node: e.node_name.clone(),
+            node_name_mode: e.node_name_mode,
+            cookie: e.cookie.clone(),
+            code_paths: e.code_paths.clone(),
+            logging: LoggingConfig {
+                level: e.log_level.clone(),
+                ring_capacity: e.log_ring_capacity,
+                format: e.log_format.clone(),
+                file: e.log_file.clone(),
+                rotation: e.log_rotation,
+            },
+            crashdump: e.crashdump.clone(),
+            scheduler: SchedulerConfig {
+                schedulers: e.schedulers,
+                max_processes: Some(max_procs),
+                max_ets_tables: Some(max_ets),
+                scheduler_count: sched_count,
+                scheduler_online_count: vm_flags.schedulers_online,
+                scheduler_percentages: vm_flags.scheduler_percentages,
+                dirty_cpu_schedulers: dirty_cpu,
+                dirty_cpu_schedulers_online: vm_flags.dirty_cpu_schedulers_online,
+                dirty_cpu_percentages: vm_flags.dirty_cpu_percentages,
+                kernel_poll: vm_flags.kernel_poll,
+                scheduler_bind_type: vm_flags.scheduler_bind_type.clone(),
+            },
+            dist: DistConfig {
+                port_range: e.port_range,
+                tls: e.node_tls.clone(),
+                epmd: e.epmd,
+                epmd_mode: e.epmd_mode.to_legacy_epmd_mode(),
+                erl_dist_port: e.erl_dist_port,
+                epmd_module: None,
+            },
+            cluster: ClusterConfig {
+                seed_nodes: e.seed_nodes.clone(),
+            },
+            boot: BootConfig {
+                start_apps: e.start_apps.clone(),
+                boot_mode: e.boot_mode,
+            },
+            heart_command: None,
+            health: HealthConfig {
+                enabled: e.health_bind.is_some(),
+                bind: e.health_bind,
+            },
+            security: SecurityConfig {
+                cookie_mode: e.cookie_mode,
+            },
+            release: Default::default(),
+            native: NativeConfig::default(),
+            dirty_io_schedulers: dirty_io,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic 8-Rung Resolver
+// ---------------------------------------------------------------------------
+
+/// Sans-I/O inputs to [`resolve_unified`].
+#[derive(Debug, Clone, Default)]
+pub struct UnifiedResolveInputs {
+    /// Subcommand workflow context (`dev`, `test`, `build`, `daemon`, `run`).
+    pub subcommand: SubcommandKind,
+    /// Rung 1: CLI flags.
+    pub cli: UnifiedCliOverrides,
+    /// Rung 2: Environment variables.
+    pub env: UnifiedEnvOverrides,
+    /// Rung 3: Optional external operator runtime config (`--config` / `DREAM_CONFIG`).
+    pub runtime_file: Option<(PathBuf, UnifiedDreamToml)>,
+    /// Rung 4: Optional local developer override (`dream.local.toml`).
+    pub local_file: Option<UnifiedDreamToml>,
+    /// Rungs 5–7: Base `dream.toml` (with its `[profiles.*]` and `[targets.*]` sections).
+    pub base_file: Option<UnifiedDreamToml>,
+    /// Host target triple fallback when no `--target` / `DREAM_TARGET` / `build.target` is set.
+    pub host_target: Option<String>,
+}
+
+struct ScopedLayer<'a> {
+    overlay: ConfigOverlay,
+    rung: ConfigRung,
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+fn pick_layered<T: Clone, F: Fn(&ConfigOverlay) -> Option<T>>(
+    cli_val: Option<T>,
+    env_val: Option<(T, &'static str)>,
+    layers: &[ScopedLayer<'_>],
+    extract: F,
+    default_val: T,
+) -> (T, ConfigRung) {
+    if let Some(v) = cli_val {
+        return (v, ConfigRung::Cli);
+    }
+    if let Some((v, var)) = env_val {
+        return (v, ConfigRung::Env(var));
+    }
+    for layer in layers {
+        if let Some(v) = extract(&layer.overlay) {
+            return (v, layer.rung.clone());
+        }
+    }
+    (default_val, ConfigRung::Default)
+}
+
+fn matching_target_layers(
+    doc: &UnifiedDreamToml,
+    active_target: &str,
+    make_rung: impl Fn(&str) -> ConfigRung,
+) -> Vec<(u8, String, ConfigOverlay, ConfigRung)> {
+    let mut matched: Vec<(u8, String, ConfigOverlay, ConfigRung)> = doc
+        .targets
+        .iter()
+        .filter_map(|(k, ov)| {
+            target_key_specificity(k, active_target)
+                .map(|spec| (spec, k.clone(), ov.clone(), make_rung(k)))
+        })
+        .collect();
+    // Sort by descending specificity (`4` exact triple first, `1` broad family last) because
+    // `layers` is searched highest-precedence first!
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    matched
+}
+
+/// Resolve all 8 configuration rungs deterministically into [`ResolvedDreamConfig`].
+///
+/// # Errors
+///
+/// Returns [`UnifiedConfigError`] if cross-layer TLS or log-rotation settings are incomplete.
+pub fn resolve_unified(
+    inputs: &UnifiedResolveInputs,
+) -> Result<ResolvedDreamConfig, UnifiedConfigError> {
+    let active_profile = inputs
+        .cli
+        .profile
+        .clone()
+        .or_else(|| inputs.env.profile.clone())
+        .unwrap_or_else(|| inputs.subcommand.default_profile().to_owned());
+
+    let base_build_target = inputs.base_file.as_ref().and_then(|b| {
+        b.profiles
+            .get(&active_profile)
+            .and_then(|p| p.build.target.clone())
+            .or_else(|| b.build.target.clone())
+    });
+
+    let active_target = inputs
+        .cli
+        .target
+        .clone()
+        .or_else(|| inputs.env.target.clone())
+        .or(base_build_target)
+        .or_else(|| inputs.host_target.clone())
+        .unwrap_or_else(|| host_target_triple().to_owned());
+
+    let allow_local = inputs.subcommand.allows_local_override() && !inputs.cli.locked;
+
+    // Build ordered file layers from highest precedence (Rung 3) down to lowest (Rung 7):
+    // 3. External runtime file: matching [targets] > active [profiles] > base tables
+    // 4. dream.local.toml (when allowed): matching [targets] > active [profiles] > base tables
+    // 5. Base dream.toml matching [targets.<target>]
+    // 6. Base dream.toml active [profiles.<profile>]
+    // 7. Base dream.toml base tables
+    let mut layers: Vec<ScopedLayer<'_>> = Vec::new();
+
+    if let Some((rt_path, rt_doc)) = &inputs.runtime_file {
+        let rt_rung = ConfigRung::RuntimeFile(rt_path.clone());
+        for (_, _, ov, _) in matching_target_layers(rt_doc, &active_target, |_| rt_rung.clone()) {
+            layers.push(ScopedLayer {
+                overlay: ov,
+                rung: rt_rung.clone(),
+                _marker: core::marker::PhantomData,
+            });
+        }
+        if let Some(prof_ov) = rt_doc.profiles.get(&active_profile) {
+            layers.push(ScopedLayer {
+                overlay: prof_ov.clone(),
+                rung: rt_rung.clone(),
+                _marker: core::marker::PhantomData,
+            });
+        }
+        layers.push(ScopedLayer {
+            overlay: rt_doc.base_overlay(),
+            rung: rt_rung,
+            _marker: core::marker::PhantomData,
+        });
+    }
+
+    if allow_local && let Some(local_doc) = &inputs.local_file {
+        for (_, _, ov, _) in
+            matching_target_layers(local_doc, &active_target, |_| ConfigRung::LocalFile)
+        {
+            layers.push(ScopedLayer {
+                overlay: ov,
+                rung: ConfigRung::LocalFile,
+                _marker: core::marker::PhantomData,
+            });
+        }
+        if let Some(prof_ov) = local_doc.profiles.get(&active_profile) {
+            layers.push(ScopedLayer {
+                overlay: prof_ov.clone(),
+                rung: ConfigRung::LocalFile,
+                _marker: core::marker::PhantomData,
+            });
+        }
+        layers.push(ScopedLayer {
+            overlay: local_doc.base_overlay(),
+            rung: ConfigRung::LocalFile,
+            _marker: core::marker::PhantomData,
+        });
+    }
+
+    if let Some(base_doc) = &inputs.base_file {
+        for (_, _, ov, rung) in matching_target_layers(base_doc, &active_target, |k| {
+            ConfigRung::Target(k.to_owned())
+        }) {
+            layers.push(ScopedLayer {
+                overlay: ov,
+                rung,
+                _marker: core::marker::PhantomData,
+            });
+        }
+        if let Some(prof_ov) = base_doc.profiles.get(&active_profile) {
+            layers.push(ScopedLayer {
+                overlay: prof_ov.clone(),
+                rung: ConfigRung::Profile(active_profile.clone()),
+                _marker: core::marker::PhantomData,
+            });
+        }
+        layers.push(ScopedLayer {
+            overlay: base_doc.base_overlay(),
+            rung: ConfigRung::BaseFile,
+            _marker: core::marker::PhantomData,
+        });
+    }
+
+    let cli = &inputs.cli;
+    let env = &inputs.env;
+
+    // -- [project] --
+    let (project_name, r_proj_name) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.name.clone().map(Some),
+        None,
+    );
+    let (runtime, r_runtime) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.runtime,
+        ProjectRuntime::Otp,
+    );
+    let (beam, r_beam) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.beam.clone().map(Some),
+        None,
+    );
+    let (applications, _) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.applications.clone(),
+        Vec::new(),
+    );
+    let (start_apps, r_start_apps) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.start_apps.clone(),
+        Vec::new(),
+    );
+    let (code_paths, r_code_paths) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.code_paths.clone(),
+        Vec::new(),
+    );
+
+    // -- [rust] --
+    let (rust_manifest, r_rust_manifest) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.rust.manifest.clone().map(Some),
+        None,
+    );
+    let (rust_packages, r_rust_packages) =
+        pick_layered(None, None, &layers, |o| o.rust.packages.clone(), Vec::new());
+    let (rust_features, r_rust_features) =
+        pick_layered(None, None, &layers, |o| o.rust.features.clone(), Vec::new());
+    let (rust_default_features, r_rust_def_feat) =
+        pick_layered(None, None, &layers, |o| o.rust.default_features, true);
+    let (rust_cargo_profile, r_rust_profile) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.rust.cargo_profile.clone(),
+        "release".to_owned(),
+    );
+    let (rust_build_tool, r_rust_tool) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.rust.build_tool,
+        RustBuildTool::Cargo,
+    );
+    let (rust_rustflags, r_rustflags) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.rust.rustflags.clone(),
+        Vec::new(),
+    );
+    let (rust_companion_modules, r_companions) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.rust.companion_modules.clone(),
+        Vec::new(),
+    );
+
+    // -- [build] --
+    let (codegen, r_codegen) = pick_layered(
+        cli.codegen,
+        None,
+        &layers,
+        |o| o.build.codegen,
+        BuildCodegen::Jit,
+    );
+    let (snapshot, r_snapshot) = pick_layered(None, None, &layers, |o| o.build.snapshot, true);
+    let (shake, r_shake) = pick_layered(
+        cli.shake,
+        None,
+        &layers,
+        |o| o.build.shake,
+        TreeShakeMode::None,
+    );
+    let (keep_modules, r_keep_mods) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.build.keep_modules.clone(),
+        Vec::new(),
+    );
+    let (allocator, r_allocator) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.build.allocator,
+        BuildAllocator::Jemalloc,
+    );
+    let (runtime_features, r_rt_features) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.build.runtime_features.clone(),
+        vec!["server".to_owned()],
+    );
+
+    // -- [dev] --
+    let (error_overlay, r_err_ov) =
+        pick_layered(None, None, &layers, |o| o.dev.error_overlay, true);
+    let (reload_config, r_rel_cfg) =
+        pick_layered(None, None, &layers, |o| o.dev.reload_config, true);
+    let (reload_deps, r_rel_deps) = pick_layered(None, None, &layers, |o| o.dev.reload_deps, true);
+    let (restart_on_layout_change, r_restart_layout) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.dev.restart_on_layout_change,
+        true,
+    );
+    let (strict_reload_types, r_strict_types) =
+        pick_layered(None, None, &layers, |o| o.dev.strict_reload_types, false);
+
+    // -- [vm] --
+    let (schedulers, r_schedulers) = pick_layered(
+        cli.schedulers.map(Some),
+        env.schedulers.map(|(n, v)| (Some(n), v)),
+        &layers,
+        |o| o.vm.schedulers.map(Some),
+        None,
+    );
+    let (dirty_cpu_schedulers, r_dirty_cpu) = pick_layered(
+        cli.dirty_cpu_schedulers.map(Some),
+        env.dirty_cpu_schedulers.map(|(n, v)| (Some(n), v)),
+        &layers,
+        |o| o.vm.dirty_cpu_schedulers.map(Some),
+        schedulers,
+    );
+    let (dirty_io_schedulers, r_dirty_io) = pick_layered(
+        cli.dirty_io_schedulers,
+        env.dirty_io_schedulers,
+        &layers,
+        |o| o.vm.dirty_io_schedulers,
+        DEFAULT_DIRTY_IO_SCHEDULERS,
+    );
+    let (async_threads, r_async_threads) = pick_layered(
+        cli.async_threads,
+        env.async_threads,
+        &layers,
+        |o| o.vm.async_threads,
+        DEFAULT_ASYNC_THREADS,
+    );
+    let (shutdown_timeout, r_shutdown) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.vm.shutdown_timeout,
+        DurationSpec::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+    );
+    let boot_mode = cli.boot_mode.unwrap_or_default();
+
+    // -- [limits] --
+    let (raw_max_mem, r_max_mem) = pick_layered(
+        cli.max_memory.map(Some),
+        env.max_memory.map(|(b, v)| (Some(b), v)),
+        &layers,
+        |o| o.limits.max_memory.map(Some),
+        None,
+    );
+    let max_memory = raw_max_mem.filter(|b| b.as_bytes() > 0);
+
+    let (max_processes, r_max_procs) = pick_layered(
+        cli.max_processes,
+        env.max_processes,
+        &layers,
+        |o| o.limits.max_processes,
+        DEFAULT_MAX_PROCESSES,
+    );
+    let (max_atoms, r_max_atoms) = pick_layered(
+        None,
+        env.max_atoms,
+        &layers,
+        |o| o.limits.max_atoms,
+        DEFAULT_MAX_ATOMS,
+    );
+    let (max_ets_tables, r_max_ets) = pick_layered(
+        None,
+        env.max_ets_tables,
+        &layers,
+        |o| o.limits.max_ets_tables,
+        DEFAULT_MAX_ETS_TABLES,
+    );
+    let (max_ports, r_max_ports) = pick_layered(
+        None,
+        env.max_ports,
+        &layers,
+        |o| o.limits.max_ports,
+        DEFAULT_MAX_PORTS,
+    );
+    let (default_max_heap_words, r_max_heap) =
+        pick_layered(None, None, &layers, |o| o.limits.default_max_heap_words, 0);
+
+    // -- [node] --
+    let (node_name, r_node_name) = if let Some(n) = &cli.node_name {
+        (Some(substitute_env_vars(n)), ConfigRung::Cli)
+    } else if let Some((opt_n, var)) = &env.node_name {
+        (opt_n.clone(), ConfigRung::Env(var))
+    } else {
+        pick_layered(
+            None,
+            None,
+            &layers,
+            |o| o.node.name.as_deref().map(|n| Some(substitute_env_vars(n))),
+            None,
+        )
+    };
+
+    let node_name_mode = cli.node_name_mode.unwrap_or_else(|| {
+        if let Some(n) = &node_name
+            && let Some((_, host)) = n.split_once('@')
+            && host.contains('.')
+        {
+            return NodeNameMode::Long;
+        }
+        NodeNameMode::Short
+    });
+
+    let (cookie, r_cookie) = pick_layered(
+        cli.cookie.as_deref().map(|c| Some(substitute_env_vars(c))),
+        env.cookie.as_ref().map(|(c, v)| (Some(c.clone()), *v)),
+        &layers,
+        |o| {
+            o.node
+                .cookie
+                .as_deref()
+                .map(|c| Some(substitute_env_vars(c)))
+        },
+        None,
+    );
+    let (cookie_file, r_cookie_file) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.cookie_file.clone().map(Some),
+        None,
+    );
+    let (cookie_mode, r_cookie_mode) = pick_layered(
+        None,
+        env.cookie_mode,
+        &layers,
+        |o| {
+            o.node
+                .cookie_mode
+                .as_deref()
+                .and_then(CookieMode::parse_mode)
+        },
+        CookieMode::AutoMint,
+    );
+    let (epmd_mode, r_epmd_mode) = pick_layered(
+        cli.epmd_mode,
+        env.epmd_mode,
+        &layers,
+        |o| o.node.epmd_mode,
+        UnifiedEpmdMode::Auto,
+    );
+    let (epmd, r_epmd) = pick_layered(
+        cli.epmd.map(Some),
+        env.epmd.map(|(a, v)| (Some(a), v)),
+        &layers,
+        |o| {
+            o.node
+                .epmd
+                .as_deref()
+                .and_then(|s| s.parse::<SocketAddr>().ok())
+                .map(Some)
+        },
+        None,
+    );
+    let erl_dist_port = env.erl_dist_port.map(|(p, _)| p);
+    let (transport, r_transport) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.transport,
+        DistTransport::Tcp,
+    );
+    let (topology, r_topology) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.topology,
+        ClusterTopology::FullMesh,
+    );
+    let (seed_nodes, r_seeds) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.seed_nodes.clone(),
+        Vec::new(),
+    );
+    let (net_ticktime, r_ticktime) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.net_ticktime,
+        DurationSpec::from_millis(DEFAULT_NET_TICKTIME_MS),
+    );
+    let (port_range, r_port_range) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.port_range.map(|[lo, hi]| Some((lo, hi))),
+        None,
+    );
+
+    let (tls_cert, _) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.tls.as_ref().and_then(|t| t.cert.clone()).map(Some),
+        None,
+    );
+    let (tls_key, _) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.tls.as_ref().and_then(|t| t.key.clone()).map(Some),
+        None,
+    );
+    let (tls_ca, _) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.node.tls.as_ref().and_then(|t| t.ca.clone()).map(Some),
+        None,
+    );
+    let (tls_verify, _) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| {
+            o.node
+                .tls
+                .as_ref()
+                .and_then(|t| t.verify.as_deref())
+                .and_then(parse_dist_tls_verify)
+        },
+        DistTlsVerify::MutualAuth,
+    );
+    let node_tls = match (tls_cert, tls_key, tls_ca) {
+        (Some(cert), Some(key), Some(ca)) => Some(DistTlsParams {
+            cert,
+            key,
+            ca,
+            verify: tls_verify,
+        }),
+        (None, None, None) => {
+            if transport == DistTransport::Tls {
+                return Err(UnifiedConfigError::IncompleteNodeTls);
+            }
+            None
+        }
+        _ => return Err(UnifiedConfigError::IncompleteNodeTls),
+    };
+
+    // -- [logging] --
+    let default_log_level =
+        if matches!(inputs.subcommand, SubcommandKind::Dev | SubcommandKind::Run) {
+            "info"
+        } else {
+            "notice"
+        };
+    let (log_level, r_log_level) = pick_layered(
+        cli.log_level.clone(),
+        env.log_level.clone(),
+        &layers,
+        |o| o.logging.level.clone(),
+        default_log_level.to_owned(),
+    );
+    let (log_format, r_log_format) = pick_layered(
+        cli.log_format.clone(),
+        env.log_format.clone(),
+        &layers,
+        |o| o.logging.format.clone(),
+        "text".to_owned(),
+    );
+    let (log_ring_capacity, r_log_ring) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.logging.ring_capacity,
+        DEFAULT_LOG_RING_CAPACITY,
+    );
+    let (log_file, r_log_file) = pick_layered(
+        None,
+        env.log_file.clone().map(|(p, v)| (Some(p), v)),
+        &layers,
+        |o| o.logging.file.clone().map(Some),
+        None,
+    );
+    let (rot_bytes, r_rot_bytes) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.logging.rotate_bytes.map(Some),
+        None,
+    );
+    let (rot_files, r_rot_files) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.logging.rotate_files.map(Some),
+        None,
+    );
+    let log_rotation = match (rot_bytes, rot_files) {
+        (None, None) => None,
+        (Some(b), Some(f)) if b.as_bytes() > 0 && f > 0 => Some(LogRotation {
+            max_no_bytes: b.as_bytes(),
+            max_no_files: f,
+        }),
+        _ => return Err(UnifiedConfigError::IncompleteLogRotation),
+    };
+
+    // -- [observability] --
+    let (health_bind, r_health) = pick_layered(
+        cli.health_bind.map(Some),
+        env.health_bind.map(|(a, v)| (Some(a), v)),
+        &layers,
+        |o| {
+            o.observability
+                .health_bind
+                .as_deref()
+                .and_then(|s| s.parse::<SocketAddr>().ok())
+                .map(Some)
+        },
+        None,
+    );
+    let (flight_ring_events, r_flight) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.observability.flight_ring_events,
+        DEFAULT_FLIGHT_RING_EVENTS,
+    );
+    let (shadow_stack_on_crash, r_shadow) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.observability.shadow_stack_on_crash,
+        true,
+    );
+    let (cd_enabled, r_cd_enabled) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.observability.crashdump.as_ref().and_then(|c| c.enabled),
+        true,
+    );
+    let (cd_format, r_cd_format) = pick_layered(
+        cli.crashdump_format,
+        None,
+        &layers,
+        |o| {
+            o.observability
+                .crashdump
+                .as_ref()
+                .and_then(|c| c.format.as_deref())
+                .and_then(CrashdumpFormat::parse)
+        },
+        CrashdumpFormat::Both,
+    );
+    let (cd_path, r_cd_path) = pick_layered(
+        None,
+        env.crashdump_path.clone().map(|(p, v)| (Some(p), v)),
+        &layers,
+        |o| {
+            o.observability
+                .crashdump
+                .as_ref()
+                .and_then(|c| c.path.clone())
+                .map(Some)
+        },
+        None,
+    );
+    let (cd_timeout, r_cd_timeout) = pick_layered(
+        None,
+        env.crashdump_timeout.map(|(d, v)| (Some(d), v)),
+        &layers,
+        |o| {
+            o.observability
+                .crashdump
+                .as_ref()
+                .and_then(|c| c.timeout)
+                .map(Some)
+        },
+        None,
+    );
+    let dump_seconds = cd_timeout.map(|d| d.as_millis() / 1_000);
+    let effective_cd_enabled = cd_enabled && dump_seconds != Some(0);
+
+    let effective = EffectiveDreamConfig {
+        project_name: project_name.clone(),
+        runtime,
+        beam: beam.clone(),
+        applications,
+        start_apps: start_apps.clone(),
+        code_paths: code_paths.clone(),
+        rust_manifest: rust_manifest.clone(),
+        rust_packages: rust_packages.clone(),
+        rust_features: rust_features.clone(),
+        rust_default_features,
+        rust_cargo_profile: rust_cargo_profile.clone(),
+        rust_build_tool,
+        rust_rustflags: rust_rustflags.clone(),
+        rust_companion_modules: rust_companion_modules.clone(),
+        codegen,
+        snapshot,
+        shake,
+        keep_modules: keep_modules.clone(),
+        allocator,
+        runtime_features: runtime_features.clone(),
+        error_overlay,
+        reload_config,
+        reload_deps,
+        restart_on_layout_change,
+        strict_reload_types,
+        schedulers,
+        dirty_cpu_schedulers,
+        dirty_io_schedulers,
+        async_threads,
+        shutdown_timeout,
+        boot_mode,
+        max_memory,
+        max_processes,
+        max_atoms,
+        max_ets_tables,
+        max_ports,
+        default_max_heap_words,
+        node_name: node_name.clone(),
+        node_name_mode,
+        cookie: cookie.clone(),
+        cookie_file: cookie_file.clone(),
+        cookie_mode,
+        epmd_mode,
+        epmd,
+        erl_dist_port,
+        transport,
+        topology,
+        seed_nodes: seed_nodes.clone(),
+        net_ticktime,
+        port_range,
+        node_tls,
+        log_level: log_level.clone(),
+        log_format: log_format.clone(),
+        log_ring_capacity,
+        log_file: log_file.clone(),
+        log_rotation,
+        health_bind,
+        flight_ring_events,
+        shadow_stack_on_crash,
+        crashdump: CrashdumpConfig {
+            enabled: effective_cd_enabled,
+            path: cd_path.clone(),
+            dump_seconds,
+            format: cd_format,
+        },
+    };
+
+    let opt_str_entry =
+        |key: &'static str, val: Option<String>, provenance: ConfigRung| EffectiveSettingEntry {
+            key,
+            display: val.clone().unwrap_or_else(|| "<unset>".to_owned()),
+            json: val.map_or(EffectiveJsonValue::Null, EffectiveJsonValue::Str),
+            provenance,
+        };
+    let str_entry = |key: &'static str, val: &str, provenance: ConfigRung| EffectiveSettingEntry {
+        key,
+        display: val.to_owned(),
+        json: EffectiveJsonValue::Str(val.to_owned()),
+        provenance,
+    };
+    let bool_entry = |key: &'static str, val: bool, provenance: ConfigRung| EffectiveSettingEntry {
+        key,
+        display: val.to_string(),
+        json: EffectiveJsonValue::Bool(val),
+        provenance,
+    };
+    let uint_entry = |key: &'static str, val: u64, provenance: ConfigRung| EffectiveSettingEntry {
+        key,
+        display: val.to_string(),
+        json: EffectiveJsonValue::Uint(val),
+        provenance,
+    };
+    let list_entry =
+        |key: &'static str, vals: Vec<String>, provenance: ConfigRung| EffectiveSettingEntry {
+            key,
+            display: format!("[{}]", vals.join(", ")),
+            json: EffectiveJsonValue::StrArray(vals),
+            provenance,
+        };
+
+    let entries = vec![
+        opt_str_entry("project.name", project_name, r_proj_name),
+        str_entry("project.runtime", runtime.as_str(), r_runtime),
+        opt_str_entry(
+            "project.beam.kind",
+            beam.map(|b| b.kind.as_str().to_owned()),
+            r_beam,
+        ),
+        list_entry("project.start_apps", start_apps, r_start_apps),
+        list_entry(
+            "project.code_paths",
+            code_paths.iter().map(|p| p.display().to_string()).collect(),
+            r_code_paths,
+        ),
+        opt_str_entry(
+            "rust.manifest",
+            rust_manifest.map(|p| p.display().to_string()),
+            r_rust_manifest,
+        ),
+        list_entry("rust.packages", rust_packages, r_rust_packages),
+        list_entry("rust.features", rust_features, r_rust_features),
+        bool_entry(
+            "rust.default_features",
+            rust_default_features,
+            r_rust_def_feat,
+        ),
+        str_entry("rust.cargo_profile", &rust_cargo_profile, r_rust_profile),
+        str_entry("rust.build_tool", rust_build_tool.as_str(), r_rust_tool),
+        list_entry("rust.rustflags", rust_rustflags, r_rustflags),
+        list_entry(
+            "rust.companion_modules",
+            rust_companion_modules,
+            r_companions,
+        ),
+        str_entry("build.codegen", codegen.as_str(), r_codegen),
+        bool_entry("build.snapshot", snapshot, r_snapshot),
+        str_entry("build.shake", shake.as_str(), r_shake),
+        list_entry("build.keep_modules", keep_modules, r_keep_mods),
+        str_entry("build.allocator", allocator.as_str(), r_allocator),
+        list_entry("build.runtime_features", runtime_features, r_rt_features),
+        bool_entry("dev.error_overlay", error_overlay, r_err_ov),
+        bool_entry("dev.reload_config", reload_config, r_rel_cfg),
+        bool_entry("dev.reload_deps", reload_deps, r_rel_deps),
+        bool_entry(
+            "dev.restart_on_layout_change",
+            restart_on_layout_change,
+            r_restart_layout,
+        ),
+        bool_entry(
+            "dev.strict_reload_types",
+            strict_reload_types,
+            r_strict_types,
+        ),
+        EffectiveSettingEntry {
+            key: "vm.schedulers",
+            display: schedulers.map_or_else(|| "auto".to_owned(), |n| n.to_string()),
+            json: schedulers.map_or(EffectiveJsonValue::Null, |n| {
+                EffectiveJsonValue::Uint(n as u64)
+            }),
+            provenance: r_schedulers,
+        },
+        EffectiveSettingEntry {
+            key: "vm.dirty_cpu_schedulers",
+            display: dirty_cpu_schedulers.map_or_else(|| "auto".to_owned(), |n| n.to_string()),
+            json: dirty_cpu_schedulers.map_or(EffectiveJsonValue::Null, |n| {
+                EffectiveJsonValue::Uint(n as u64)
+            }),
+            provenance: r_dirty_cpu,
+        },
+        uint_entry(
+            "vm.dirty_io_schedulers",
+            dirty_io_schedulers as u64,
+            r_dirty_io,
+        ),
+        uint_entry("vm.async_threads", async_threads as u64, r_async_threads),
+        str_entry(
+            "vm.shutdown_timeout",
+            &shutdown_timeout.to_string(),
+            r_shutdown,
+        ),
+        EffectiveSettingEntry {
+            key: "limits.max_memory",
+            display: max_memory.map_or_else(|| "unlimited".to_owned(), |b| b.to_string()),
+            json: max_memory.map_or(EffectiveJsonValue::Null, |b| {
+                EffectiveJsonValue::Uint(b.as_bytes())
+            }),
+            provenance: r_max_mem,
+        },
+        uint_entry("limits.max_processes", max_processes as u64, r_max_procs),
+        uint_entry("limits.max_atoms", max_atoms as u64, r_max_atoms),
+        uint_entry("limits.max_ets_tables", max_ets_tables as u64, r_max_ets),
+        uint_entry("limits.max_ports", max_ports as u64, r_max_ports),
+        uint_entry(
+            "limits.default_max_heap_words",
+            default_max_heap_words as u64,
+            r_max_heap,
+        ),
+        opt_str_entry("node.name", node_name, r_node_name),
+        opt_str_entry(
+            "node.cookie",
+            cookie.map(|_| "<redacted>".to_owned()),
+            r_cookie,
+        ),
+        opt_str_entry(
+            "node.cookie_file",
+            cookie_file.map(|p| p.display().to_string()),
+            r_cookie_file,
+        ),
+        str_entry("node.cookie_mode", cookie_mode.as_str(), r_cookie_mode),
+        str_entry("node.epmd_mode", epmd_mode.as_str(), r_epmd_mode),
+        opt_str_entry("node.epmd", epmd.map(|a| a.to_string()), r_epmd),
+        str_entry("node.transport", transport.as_str(), r_transport),
+        str_entry("node.topology", topology.as_str(), r_topology),
+        list_entry("node.seed_nodes", seed_nodes, r_seeds),
+        str_entry("node.net_ticktime", &net_ticktime.to_string(), r_ticktime),
+        EffectiveSettingEntry {
+            key: "node.port_range",
+            display: port_range.map_or_else(
+                || "<ephemeral>".to_owned(),
+                |(lo, hi)| format!("[{lo}, {hi}]"),
+            ),
+            json: port_range.map_or(EffectiveJsonValue::Null, |(lo, hi)| {
+                EffectiveJsonValue::PortRange(lo, hi)
+            }),
+            provenance: r_port_range,
+        },
+        str_entry("logging.level", &log_level, r_log_level),
+        str_entry("logging.format", &log_format, r_log_format),
+        uint_entry(
+            "logging.ring_capacity",
+            log_ring_capacity as u64,
+            r_log_ring,
+        ),
+        opt_str_entry(
+            "logging.file",
+            log_file.map(|p| p.display().to_string()),
+            r_log_file,
+        ),
+        EffectiveSettingEntry {
+            key: "logging.rotate_bytes",
+            display: rot_bytes.map_or_else(|| "<unset>".to_owned(), |b| b.to_string()),
+            json: rot_bytes.map_or(EffectiveJsonValue::Null, |b| {
+                EffectiveJsonValue::Uint(b.as_bytes())
+            }),
+            provenance: r_rot_bytes,
+        },
+        EffectiveSettingEntry {
+            key: "logging.rotate_files",
+            display: rot_files.map_or_else(|| "<unset>".to_owned(), |n| n.to_string()),
+            json: rot_files.map_or(EffectiveJsonValue::Null, |n| {
+                EffectiveJsonValue::Uint(n as u64)
+            }),
+            provenance: r_rot_files,
+        },
+        opt_str_entry(
+            "observability.health_bind",
+            health_bind.map(|a| a.to_string()),
+            r_health,
+        ),
+        uint_entry(
+            "observability.flight_ring_events",
+            flight_ring_events as u64,
+            r_flight,
+        ),
+        bool_entry(
+            "observability.shadow_stack_on_crash",
+            shadow_stack_on_crash,
+            r_shadow,
+        ),
+        bool_entry(
+            "observability.crashdump.enabled",
+            effective_cd_enabled,
+            r_cd_enabled,
+        ),
+        str_entry(
+            "observability.crashdump.format",
+            cd_format.as_str(),
+            r_cd_format,
+        ),
+        opt_str_entry(
+            "observability.crashdump.path",
+            cd_path.map(|p| p.display().to_string()),
+            r_cd_path,
+        ),
+        opt_str_entry(
+            "observability.crashdump.timeout",
+            cd_timeout.map(|d| d.to_string()),
+            r_cd_timeout,
+        ),
+    ];
+
+    Ok(ResolvedDreamConfig {
+        active_profile,
+        active_target,
+        effective,
+        entries,
+    })
+}
+
+/// Load `dream.toml`, optional `dream.local.toml`, and optional `--config` / `DREAM_CONFIG` from
+/// `project_dir`, failing loudly if an explicit runtime config is missing, then resolve all 8 rungs.
+///
+/// # Errors
+///
+/// Returns [`UnifiedConfigError`] if an explicitly configured runtime file is missing, any loaded
+/// TOML file fails validation, or cross-layer policies are incomplete.
+pub fn load_and_resolve_unified(
+    project_dir: &Path,
+    subcommand: SubcommandKind,
+    cli: &UnifiedCliOverrides,
+    env: &UnifiedEnvOverrides,
+) -> Result<ResolvedDreamConfig, UnifiedConfigError> {
+    let base_path = project_dir.join("dream.toml");
+    let base_file = if base_path.exists() {
+        let raw = std::fs::read_to_string(&base_path).map_err(|source| UnifiedConfigError::Io {
+            path: base_path,
+            source,
+        })?;
+        Some(UnifiedDreamToml::parse(&raw)?)
+    } else {
+        None
+    };
+
+    let local_file = if subcommand.allows_local_override() && !cli.locked {
+        let local_path = project_dir.join("dream.local.toml");
+        if local_path.exists() {
+            let raw =
+                std::fs::read_to_string(&local_path).map_err(|source| UnifiedConfigError::Io {
+                    path: local_path,
+                    source,
+                })?;
+            Some(UnifiedDreamToml::parse(&raw)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let explicit_cfg = cli.config_path.clone().or_else(|| env.config_path.clone());
+    let runtime_file = if let Some(rt_path) = explicit_cfg {
+        let raw = std::fs::read_to_string(&rt_path).map_err(|source| {
+            UnifiedConfigError::MissingExplicitConfig {
+                path: rt_path.clone(),
+                source,
+            }
+        })?;
+        Some((rt_path, UnifiedDreamToml::parse(&raw)?))
+    } else {
+        None
+    };
+
+    resolve_unified(&UnifiedResolveInputs {
+        subcommand,
+        cli: cli.clone(),
+        env: env.clone(),
+        runtime_file,
+        local_file,
+        base_file,
+        host_target: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `dreamvm init` Project Auto-Detection & Starter `dream.toml` Generator
+// ---------------------------------------------------------------------------
+
+/// Discovered project layout in an existing directory for `dreamvm init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedProjectLayout {
+    /// Discovered project/application name.
+    pub name: String,
+    /// Recommended `[project] runtime`.
+    pub runtime: ProjectRuntime,
+    /// Discovered BEAM build tool (`mix` / `gleam` / `rebar3`), when present.
+    pub beam_kind: Option<BeamProjectKind>,
+    /// Discovered `native/Cargo.toml` companion crate directory in a BEAM-first project.
+    pub has_native_cargo: bool,
+    /// Discovered root `Cargo.toml` in a Rust-first project.
+    pub has_root_cargo: bool,
+}
+
+fn extract_mix_app_name(src: &str) -> Option<String> {
+    let idx = src.find("app:")?;
+    let after = src[idx + 4..].trim_start();
+    let atom = after.strip_prefix(':')?;
+    let end = atom
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(atom.len());
+    let name = &atom[..end];
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn extract_toml_package_name(src: &str, section: Option<&str>) -> Option<String> {
+    let val: toml::Value = toml::from_str(src).ok()?;
+    match section {
+        Some(sec) => val.get(sec)?.get("name")?.as_str().map(str::to_owned),
+        None => val.get("name")?.as_str().map(str::to_owned),
+    }
+}
+
+/// Auto-detect Mix (`mix.exs`), Gleam (`gleam.toml`), rebar3 (`rebar.config`), and Cargo
+/// (`./Cargo.toml`, `./native/Cargo.toml`) manifests in `project_root`.
+#[must_use]
+pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
+    let fallback_name = project_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("my_app")
+        .replace('-', "_");
+
+    let mix_path = project_root.join("mix.exs");
+    let gleam_path = project_root.join("gleam.toml");
+    let rebar_path = project_root.join("rebar.config");
+    let root_cargo = project_root.join("Cargo.toml");
+    let native_cargo = project_root.join("native").join("Cargo.toml");
+
+    let has_native_cargo = native_cargo.is_file();
+    let has_root_cargo = root_cargo.is_file();
+
+    if mix_path.is_file() {
+        let name = std::fs::read_to_string(&mix_path)
+            .ok()
+            .and_then(|s| extract_mix_app_name(&s))
+            .unwrap_or(fallback_name);
+        return DetectedProjectLayout {
+            name,
+            runtime: ProjectRuntime::Elixir,
+            beam_kind: Some(BeamProjectKind::Mix),
+            has_native_cargo,
+            has_root_cargo,
+        };
+    }
+
+    if gleam_path.is_file() {
+        let name = std::fs::read_to_string(&gleam_path)
+            .ok()
+            .and_then(|s| extract_toml_package_name(&s, None))
+            .unwrap_or(fallback_name);
+        return DetectedProjectLayout {
+            name,
+            runtime: ProjectRuntime::Otp,
+            beam_kind: Some(BeamProjectKind::Gleam),
+            has_native_cargo,
+            has_root_cargo,
+        };
+    }
+
+    if rebar_path.is_file() {
+        return DetectedProjectLayout {
+            name: fallback_name,
+            runtime: ProjectRuntime::Otp,
+            beam_kind: Some(BeamProjectKind::Rebar3),
+            has_native_cargo,
+            has_root_cargo,
+        };
+    }
+
+    let name = if has_root_cargo {
+        std::fs::read_to_string(&root_cargo)
+            .ok()
+            .and_then(|s| extract_toml_package_name(&s, Some("package")))
+            .unwrap_or(fallback_name)
+    } else {
+        fallback_name
+    };
+
+    DetectedProjectLayout {
+        name,
+        runtime: ProjectRuntime::None,
+        beam_kind: None,
+        has_native_cargo,
+        has_root_cargo,
+    }
+}
+
+/// Render a clean, self-documenting unified `dream.toml` starter for `layout`.
+#[must_use]
+pub fn render_starter_dream_toml(layout: &DetectedProjectLayout) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# dream.toml — Project orchestration, dev workflow, profiles, and VM runtime configuration."
+    );
+    let _ = writeln!(
+        out,
+        "# Rust dependencies live in Cargo.toml + Cargo.lock; BEAM dependencies live in mix.exs / gleam.toml / rebar.config."
+    );
+    let _ = writeln!(
+        out,
+        "# Inspect resolved settings and winning sources anytime: `dreamvm config effective`\n"
+    );
+
+    let _ = writeln!(out, "[project]");
+    let _ = writeln!(out, "name = {:?}", layout.name);
+    let _ = writeln!(out, "runtime = {:?}", layout.runtime.as_str());
+    if let Some(beam_kind) = layout.beam_kind {
+        let _ = writeln!(out, "beam = {{ kind = {:?} }}", beam_kind.as_str());
+        let _ = writeln!(out, "start_apps = [{:?}]", layout.name);
+    }
+
+    let _ = writeln!(out, "\n[rust]");
+    let _ = writeln!(
+        out,
+        "# Auto-discovers ./Cargo.toml (Rust-first) or ./native/Cargo.toml (BEAM-first) via `cargo metadata`."
+    );
+    if layout.has_native_cargo {
+        let _ = writeln!(out, "manifest = \"native/Cargo.toml\"");
+    } else {
+        let _ = writeln!(out, "# manifest = \"Cargo.toml\"");
+    }
+    let _ = writeln!(out, "# features = []");
+    let _ = writeln!(
+        out,
+        "# build_tool = \"cargo\"          # \"cargo\" | \"zigbuild\" | \"cross\""
+    );
+
+    let _ = writeln!(out, "\n[build]");
+    let _ = writeln!(
+        out,
+        "codegen = \"jit\"                 # \"jit\" | \"aot\" | \"aot-only\" | \"aot-closed\""
+    );
+    let _ = writeln!(out, "snapshot = true");
+    let _ = writeln!(
+        out,
+        "shake = \"none\"                  # \"none\" | \"modules\" | \"deep\""
+    );
+    let _ = writeln!(
+        out,
+        "allocator = \"jemalloc\"          # \"jemalloc\" | \"mimalloc\" | \"system\""
+    );
+
+    let _ = writeln!(out, "\n[logging]");
+    let _ = writeln!(out, "level = \"info\"");
+    let _ = writeln!(out, "format = \"text\"");
+
+    let _ = writeln!(out, "\n[observability]");
+    let _ = writeln!(out, "crashdump = {{ enabled = true, format = \"both\" }}");
+
+    let _ = writeln!(out, "\n[profiles.prod]");
+    let _ = writeln!(out, "node = {{ cookie_mode = \"fail_if_missing\" }}");
+    let _ = writeln!(out, "logging = {{ format = \"json\" }}");
+    out
+}
+
+/// Auto-detect manifests in `project_root` and render a starter `dream.toml`.
+#[must_use]
+pub fn generate_starter_dream_toml(project_root: &Path) -> String {
+    let layout = detect_project_layout(project_root);
+    render_starter_dream_toml(&layout)
+}
+
+/// Non-destructively initialize `dream.toml` in `project_root` (refusing to overwrite an existing
+/// `dream.toml` unless `force == true`) and ensure `/dream.local.toml` is listed in `.gitignore`.
+///
+/// # Errors
+///
+/// Returns [`UnifiedConfigError::AlreadyExists`] if `dream.toml` already exists and `force` is
+/// `false`, or [`UnifiedConfigError::Io`] on filesystem errors.
+pub fn init_dream_toml_in_dir(
+    project_root: &Path,
+    force: bool,
+) -> Result<PathBuf, UnifiedConfigError> {
+    let target_path = project_root.join("dream.toml");
+    if target_path.exists() && !force {
+        return Err(UnifiedConfigError::AlreadyExists(target_path));
+    }
+    let starter = generate_starter_dream_toml(project_root);
+    UnifiedDreamToml::parse(&starter)?;
+    std::fs::write(&target_path, starter).map_err(|source| UnifiedConfigError::Io {
+        path: target_path.clone(),
+        source,
+    })?;
+
+    let gitignore_path = project_root.join(".gitignore");
+    let existing = if gitignore_path.exists() {
+        std::fs::read_to_string(&gitignore_path).map_err(|source| UnifiedConfigError::Io {
+            path: gitignore_path.clone(),
+            source,
+        })?
+    } else {
+        String::new()
+    };
+    let already_ignored = existing
+        .lines()
+        .any(|line| matches!(line.trim(), "/dream.local.toml" | "dream.local.toml"));
+    if !already_ignored {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str("/dream.local.toml\n");
+        std::fs::write(&gitignore_path, updated).map_err(|source| UnifiedConfigError::Io {
+            path: gitignore_path,
+            source,
+        })?;
+    }
+    Ok(target_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_size_and_duration_spec_parse_human_units_and_integers() {
+        assert_eq!(
+            ByteSize::parse("2GiB").unwrap().as_bytes(),
+            2 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            ByteSize::parse("50MiB").unwrap().as_bytes(),
+            50 * 1024 * 1024
+        );
+        assert_eq!(ByteSize::parse("64KiB").unwrap().as_bytes(), 64 * 1024);
+        assert_eq!(ByteSize::parse("10MB").unwrap().as_bytes(), 10_000_000);
+        assert_eq!(ByteSize::parse("4096").unwrap().as_bytes(), 4096);
+        assert!(ByteSize::parse("-5").is_err());
+        assert!(ByteSize::parse("12PiB").is_err());
+
+        assert_eq!(DurationSpec::parse("10s").unwrap().as_millis(), 10_000);
+        assert_eq!(DurationSpec::parse("500ms").unwrap().as_millis(), 500);
+        assert_eq!(DurationSpec::parse("2m").unwrap().as_millis(), 120_000);
+        assert_eq!(DurationSpec::parse("1h").unwrap().as_millis(), 3_600_000);
+        assert!(DurationSpec::parse("10days").is_err());
+    }
+
+    #[test]
+    fn unified_schema_rejects_unknown_keys_and_rust_dependencies_in_dream_toml() {
+        // Putting Cargo dependencies inside `[rust]` must fail loudly (`deny_unknown_fields`).
+        let bad_rust_deps = r#"
+            [rust]
+            dependencies = { serde = "1.0" }
+        "#;
+        assert!(matches!(
+            UnifiedDreamToml::parse(bad_rust_deps),
+            Err(UnifiedConfigError::Toml(_))
+        ));
+
+        // Non-power-of-two `flight_ring_events` must fail cleanly.
+        let bad_ring = r#"
+            [observability]
+            flight_ring_events = 1000
+        "#;
+        assert!(matches!(
+            UnifiedDreamToml::parse(bad_ring),
+            Err(UnifiedConfigError::InvalidSetting { field, .. })
+                if field == "observability.flight_ring_events"
+        ));
+    }
+
+    #[test]
+    fn eight_rung_precedence_ladder_and_provenance_resolve_independently() {
+        let base_toml = r#"
+            [project]
+            name = "my_app"
+            runtime = "elixir"
+            beam = { kind = "mix" }
+            start_apps = ["my_app"]
+
+            [rust]
+            manifest = "native/Cargo.toml"
+            build_tool = "cargo"
+
+            [build]
+            codegen = "jit"
+            allocator = "jemalloc"
+
+            [vm]
+            schedulers = 4
+            dirty_io_schedulers = 12
+            shutdown_timeout = "15s"
+
+            [limits]
+            max_memory = "1GiB"
+            max_processes = 262144
+
+            [logging]
+            level = "info"
+            format = "text"
+
+            [profiles.prod]
+            node = { cookie_mode = "fail_if_missing" }
+            logging = { format = "json", level = "warning" }
+
+            [targets.ios.build]
+            codegen = "aot-only"
+            allocator = "system"
+            runtime_features = ["mobile-aot"]
+
+            [targets."aarch64-apple-ios".rust]
+            rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
+        "#;
+
+        let local_toml = r#"
+            [vm]
+            async_threads = 6
+        "#;
+
+        let runtime_toml = r#"
+            [limits]
+            max_processes = 524288
+        "#;
+
+        let base = UnifiedDreamToml::parse(base_toml).unwrap();
+        let local = UnifiedDreamToml::parse(local_toml).unwrap();
+        let runtime = UnifiedDreamToml::parse(runtime_toml).unwrap();
+
+        let env = UnifiedEnvOverrides::from_lookup(|k| match k {
+            "DREAM_MAX_MEMORY" => Some(OsString::from("2GiB")),
+            _ => None,
+        })
+        .unwrap();
+
+        let cli = UnifiedCliOverrides {
+            schedulers: Some(16),
+            ..Default::default()
+        };
+
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Daemon, // default profile = "prod", allows local unless locked
+            cli,
+            env,
+            runtime_file: Some((PathBuf::from("/etc/dream/runtime.toml"), runtime)),
+            local_file: Some(local),
+            base_file: Some(base),
+            host_target: Some("aarch64-apple-ios".to_owned()),
+        })
+        .unwrap();
+
+        assert_eq!(resolved.active_profile, "prod");
+        assert_eq!(resolved.active_target, "aarch64-apple-ios");
+
+        // Rung 1: CLI
+        assert_eq!(resolved.effective.schedulers, Some(16));
+        assert_eq!(
+            resolved.provenance_of("vm.schedulers"),
+            Some(&ConfigRung::Cli)
+        );
+
+        // Rung 2: Env (`DREAM_MAX_MEMORY`)
+        assert_eq!(
+            resolved.effective.max_memory,
+            Some(ByteSize(2 * 1024 * 1024 * 1024))
+        );
+        assert_eq!(
+            resolved.provenance_of("limits.max_memory"),
+            Some(&ConfigRung::Env("DREAM_MAX_MEMORY"))
+        );
+
+        // Rung 3: RuntimeFile (`/etc/dream/runtime.toml`)
+        assert_eq!(resolved.effective.max_processes, 524_288);
+        assert_eq!(
+            resolved.provenance_of("limits.max_processes"),
+            Some(&ConfigRung::RuntimeFile(PathBuf::from(
+                "/etc/dream/runtime.toml"
+            )))
+        );
+
+        // Rung 4: LocalFile (`dream.local.toml`)
+        assert_eq!(resolved.effective.async_threads, 6);
+        assert_eq!(
+            resolved.provenance_of("vm.async_threads"),
+            Some(&ConfigRung::LocalFile)
+        );
+
+        // Rung 5: Target (`[targets.ios]` family + `[targets."aarch64-apple-ios"]` exact triple)
+        assert_eq!(resolved.effective.codegen, BuildCodegen::AotOnly);
+        assert_eq!(resolved.effective.allocator, BuildAllocator::System);
+        assert_eq!(
+            resolved.provenance_of("build.codegen"),
+            Some(&ConfigRung::Target("ios".to_owned()))
+        );
+        assert_eq!(
+            resolved.effective.rust_rustflags,
+            vec!["-C".to_owned(), "link-arg=-Wl,-dead_strip".to_owned()]
+        );
+        assert_eq!(
+            resolved.provenance_of("rust.rustflags"),
+            Some(&ConfigRung::Target("aarch64-apple-ios".to_owned()))
+        );
+
+        // Rung 6: Profile (`[profiles.prod]`)
+        assert_eq!(resolved.effective.cookie_mode, CookieMode::FailIfMissing);
+        assert_eq!(resolved.effective.log_format, "json");
+        assert_eq!(
+            resolved.provenance_of("logging.format"),
+            Some(&ConfigRung::Profile("prod".to_owned()))
+        );
+
+        // Rung 7: Base (`dream.toml`)
+        assert_eq!(resolved.effective.dirty_io_schedulers, 12);
+        assert_eq!(
+            resolved.provenance_of("vm.dirty_io_schedulers"),
+            Some(&ConfigRung::BaseFile)
+        );
+
+        // Rung 8: Default
+        assert_eq!(resolved.effective.max_ports, DEFAULT_MAX_PORTS);
+        assert_eq!(
+            resolved.provenance_of("limits.max_ports"),
+            Some(&ConfigRung::Default)
+        );
+
+        // Verify table, JSON, and `to_vm_config` bridge!
+        let table = resolved.format_table();
+        assert!(table.contains("env:DREAM_MAX_MEMORY"));
+        assert!(table.contains("target:ios"));
+        assert!(table.contains("profile:prod"));
+
+        let json = resolved.format_json();
+        assert!(json.contains("\"profile\": \"prod\""));
+        assert!(json.contains(
+            "\"limits.max_memory\": { \"value\": 2147483648, \"source\": \"env:DREAM_MAX_MEMORY\" }"
+        ));
+
+        let vm_cfg = resolved.to_vm_config(&VmFlags::default());
+        assert_eq!(vm_cfg.scheduler.schedulers, Some(16));
+        assert_eq!(vm_cfg.logging.format, "json");
+        assert_eq!(vm_cfg.security.cookie_mode, CookieMode::FailIfMissing);
+    }
+
+    #[test]
+    fn build_and_locked_modes_ignore_dream_local_toml_and_missing_dream_config_fails_loudly() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("dream.toml"), "[vm]\nasync_threads = 4\n").unwrap();
+        std::fs::write(
+            tmp.path().join("dream.local.toml"),
+            "[vm]\nasync_threads = 12\n",
+        )
+        .unwrap();
+
+        // `dev` loads `dream.local.toml`:
+        let dev = load_and_resolve_unified(
+            tmp.path(),
+            SubcommandKind::Dev,
+            &UnifiedCliOverrides::default(),
+            &UnifiedEnvOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(dev.effective.async_threads, 12);
+        assert_eq!(
+            dev.provenance_of("vm.async_threads"),
+            Some(&ConfigRung::LocalFile)
+        );
+
+        // `build` ignores `dream.local.toml`:
+        let build = load_and_resolve_unified(
+            tmp.path(),
+            SubcommandKind::Build,
+            &UnifiedCliOverrides::default(),
+            &UnifiedEnvOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(build.effective.async_threads, 4);
+        assert_eq!(
+            build.provenance_of("vm.async_threads"),
+            Some(&ConfigRung::BaseFile)
+        );
+
+        // Explicit missing `DREAM_CONFIG` fails loudly instead of silently falling back:
+        let missing_env = UnifiedEnvOverrides {
+            config_path: Some(tmp.path().join("does_not_exist.toml")),
+            ..Default::default()
+        };
+        let err = load_and_resolve_unified(
+            tmp.path(),
+            SubcommandKind::Daemon,
+            &UnifiedCliOverrides::default(),
+            &missing_env,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            UnifiedConfigError::MissingExplicitConfig { .. }
+        ));
+    }
+
+    #[test]
+    fn dreamvm_init_detects_manifests_generates_valid_starter_and_updates_gitignore() {
+        let mix_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mix_dir.path().join("mix.exs"),
+            "defmodule DemoWeb.MixProject do\n  def project, do: [app: :demo_web, version: \"0.1.0\"]\nend\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(mix_dir.path().join("native")).unwrap();
+        std::fs::write(
+            mix_dir.path().join("native").join("Cargo.toml"),
+            "[package]\nname = \"demo_native\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let created = init_dream_toml_in_dir(mix_dir.path(), false).unwrap();
+        assert_eq!(created, mix_dir.path().join("dream.toml"));
+
+        // Second `init` without `force` refuses to overwrite!
+        assert!(matches!(
+            init_dream_toml_in_dir(mix_dir.path(), false),
+            Err(UnifiedConfigError::AlreadyExists(_))
+        ));
+
+        let text = std::fs::read_to_string(&created).unwrap();
+        let parsed = UnifiedDreamToml::parse(&text).unwrap();
+        assert_eq!(parsed.project.name.as_deref(), Some("demo_web"));
+        assert_eq!(parsed.project.runtime, Some(ProjectRuntime::Elixir));
+        assert_eq!(
+            parsed.project.beam.as_ref().map(|b| b.kind),
+            Some(BeamProjectKind::Mix)
+        );
+        assert_eq!(
+            parsed.rust.manifest.as_deref(),
+            Some(Path::new("native/Cargo.toml"))
+        );
+
+        let gitignore = std::fs::read_to_string(mix_dir.path().join(".gitignore")).unwrap();
+        assert!(gitignore.contains("/dream.local.toml"));
+    }
+}

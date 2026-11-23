@@ -1,103 +1,89 @@
-//! Parse and combine the configuration that starts a DREAM VM.
+//! Parse and combine the configuration that builds, runs, and boots a DREAM VM.
 //!
-//! DREAM keeps two configuration jobs separate. `dream.toml` configures the
-//! VM itself (node identity, scheduler limits, code paths, logging, crash
-//! dumps, distribution, boot behavior). `sys.config` and `.app` files
-//! configure the OTP applications that run on that VM. This crate parses both,
-//! validates them, and folds them into a single resolved [`VmConfig`].
+//! DREAM separates VM and build orchestration from OTP application environment:
+//! - `dream.toml` (with `[profiles.<name>]`, `[targets.<target>]`, `dream.local.toml`, and
+//!   external `--config` / `DREAM_CONFIG`) configures project orchestration, Cargo invocation,
+//!   build codegen/tree-shaking, dev-loop behavior, VM schedulers, memory/table limits,
+//!   distribution, logging, and observability;
+//! - `sys.config` and `.app` files configure the OTP applications running on that VM;
+//! - `Cargo.toml` + `Cargo.lock` own Rust crate dependencies, and `mix.exs` / `gleam.toml` /
+//!   `rebar.config` own BEAM package dependencies.
 //!
 //! # Quick start
 //!
 //! ```
-//! use dreamvm_config::{CliOverrides, DreamToml, EnvOverrides, VmFlags, resolve};
+//! use dreamvm_config::{
+//!     SubcommandKind, UnifiedDreamToml, UnifiedResolveInputs, resolve_unified,
+//! };
 //!
-//! let file = DreamToml::parse(
+//! let base = UnifiedDreamToml::parse(
 //!     r#"
-//!     node = "demo@127.0.0.1"
-//!     [logging]
-//!     level = "info"
+//!     [project]
+//!     name = "demo"
+//!     runtime = "elixir"
+//!
+//!     [limits]
+//!     max_memory = "2GiB"
+//!
+//!     [profiles.prod]
+//!     logging = { format = "json" }
 //!     "#,
 //! )?;
-//! let config = resolve(
-//!     &CliOverrides::default(),
-//!     &EnvOverrides::default(),
-//!     &file,
-//!     &VmFlags::default(),
-//! );
 //!
-//! assert_eq!(config.node.as_deref(), Some("demo@127.0.0.1"));
-//! assert_eq!(config.logging.level, "info");
-//! # Ok::<(), dreamvm_config::ConfigError>(())
+//! let resolved = resolve_unified(&UnifiedResolveInputs {
+//!     subcommand: SubcommandKind::Daemon,
+//!     base_file: Some(base),
+//!     ..Default::default()
+//! })?;
+//!
+//! assert_eq!(resolved.effective.log_format, "json");
+//! # Ok::<(), dreamvm_config::UnifiedConfigError>(())
 //! ```
 //!
-//! # Background: configuration precedence
+//! # Configuration precedence
 //!
-//! Each field of [`VmConfig`] resolves independently from four layered
-//! sources, highest precedence first:
+//! [`resolve_unified`] resolves every field independently across eight deterministic rungs,
+//! highest precedence first:
 //!
-//! 1. CLI flags and `vm.args` values (the CLI rung, via [`CliOverrides`] and
-//!    [`VmFlags`]). A `+P` in `vm.args` is as authoritative as a CLI flag;
-//!    use [`CliOverrides::merge_over`] when an explicit CLI option and a
-//!    `vm.args` entry both set the same knob.
-//! 2. Recognized environment variables ([`EnvOverrides`], e.g. `DREAM_NODE`,
-//!    `ERL_CRASH_DUMP`).
-//! 3. `dream.toml` ([`DreamToml`]).
-//! 4. Built-in defaults that mirror OTP.
+//! 1. CLI flags (`--schedulers`, `--log-level`, `--name`, ...).
+//! 2. Recognized environment variables (`DREAM_LOG_LEVEL`, `DREAM_MAX_MEMORY`, `DREAM_NODE`, ...).
+//! 3. External runtime file (`--config <path>` or `DREAM_CONFIG=<path>`).
+//! 4. Local override (`dream.local.toml` in `dev` / `run`; ignored in `build` and `--locked`).
+//! 5. Matching `[targets.<triple_or_family>]` tables in `dream.toml`.
+//! 6. Active `[profiles.<profile>]` table in `dream.toml` (`--profile` > `DREAM_PROFILE` >
+//!    subcommand default).
+//! 7. Base tables in `dream.toml`.
+//! 8. Built-in VM defaults.
 //!
-//! [`DreamToml::parse`] rejects unknown keys, wrong types, and invalid values
-//! so an operator typo is a loud error rather than a silently ignored
-//! setting. [`EnvOverrides::from_env`] reports malformed recognized variables
-//! instead of quietly choosing a lower-precedence value.
-//!
-//! # OTP compatibility formats
-//!
-//! For releases already shaped around OTP's launcher, this crate consumes
-//! parsed `vm.args`, `sys.config` and `.app` resources. The CLI owns file
-//! loading and include expansion using `erly-config`'s parsers. The `collect_*` helpers turn
-//! `sys.config` and `.app` environment entries into the tuples the boot path
-//! inserts into `ac_tab`. OTP's `application_controller` owns that table and
-//! the application environment API; this crate only prepares the initial
-//! entries.
-//!
-//! # Main entry points
-//!
-//! - [`resolve`] folds the four sources into a concrete [`VmConfig`].
-//! - [`DreamToml::parse`] validates a `dream.toml` file body.
-//! - [`EnvOverrides::from_env`] reads and validates recognized environment
-//!   variables.
-//! - [`CliOverrides`] / [`VmFlags`] carry CLI and `vm.args` values.
-//! - [`collect_env_tuples_from_sys_config`] / [`collect_env_tuples_from_app`]
-//!   prepare the initial OTP application environment.
-//! - [`Releases::read`] reads the installed-release registry.
-//!
-//! # Related crates
-//!
-//! - `dreamvm-code-server` owns code-path search and module loading; this
-//!   crate carries `[code] paths` but does not resolve them.
-//! - `dreamvm-cli` is the composition root that calls `resolve` and threads
-//!   the result into the VM boot path.
-//! - `erly-config`, `erly-app-resource`, and `erly-erl-term` provide the
-//!   sans-io parsers for the OTP formats this crate consumes.
-//!
-//! # Runtime stance
-//!
-//! Synchronous and almost entirely sans-I/O. [`DreamToml::parse`] and the
-//! `collect_*` helpers perform no file I/O; callers read the bytes and pass
-//! them in. [`Releases::read`] provides synchronous filesystem
-//! discovery. The CLI owns configuration file
-//! and descriptor loading. No async runtime is used: parsing and resolution
-//! happen once during VM startup.
+//! Unknown keys, malformed human byte/duration strings, partial TLS or rotation policies, and
+//! missing explicit `DREAM_CONFIG` paths fail loudly rather than silently falling back.
 
 #![forbid(unsafe_code)]
 
-mod releases;
 mod seed;
+pub mod unified;
 mod vm_args;
 mod vm_config;
 
-pub use releases::{AppEntry, ReleaseEntry, ReleaseStatus, Releases, ReleasesError};
+pub use erly_release::{
+    LibEntry as AppEntry, ReleaseEntry, ReleaseError as ReleasesError, ReleaseStatus,
+    ensure_releases, parse_releases, print_releases, read_releases, write_releases,
+    write_releases_atomic,
+};
 pub use seed::{
     EnvTuple, collect_env_tuples_from_app, collect_env_tuples_from_sys_config, kernel_env_value,
+};
+pub use unified::{
+    BeamBuildSpec, BeamProjectKind, BuildAllocator, BuildCodegen, BuildTable, ByteSize,
+    ClusterTopology, ConfigOverlay, ConfigRung, DetectedProjectLayout, DevTable, DistTransport,
+    DurationSpec, EffectiveDreamConfig, EffectiveJsonValue, EffectiveSettingEntry, LimitsTable,
+    NodeTable, NodeTlsTable, ObservabilityTable, ProjectApplicationSpec, ProjectRuntime,
+    ProjectTable, ResolvedDreamConfig, RustBuildTool, RustTable, SubcommandKind, TreeShakeMode,
+    UnifiedCliOverrides, UnifiedConfigError, UnifiedCrashdumpTable, UnifiedDreamToml,
+    UnifiedEnvOverrides, UnifiedEpmdMode, UnifiedLoggingTable, UnifiedResolveInputs,
+    VmRuntimeTable, detect_project_layout, generate_starter_dream_toml, host_target_triple,
+    init_dream_toml_in_dir, load_and_resolve_unified, render_starter_dream_toml, resolve_unified,
+    target_key_specificity,
 };
 pub use vm_args::{
     parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags, parse_vm_flags_checked,
@@ -147,8 +133,6 @@ mod tests {
 
     #[test]
     fn re_exports_compose_end_to_end() {
-        // Smoke test that the public surface composes: parse a file and
-        // resolve, confirming the resolved level reflects the file.
         let file = DreamToml::parse("[logging]\nlevel = \"info\"\n").unwrap();
         let cfg = resolve(
             &CliOverrides::default(),

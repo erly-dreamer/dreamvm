@@ -1479,6 +1479,7 @@ dependencies = [
  "erly-config",
  "erly-erl-term",
  "erly-etf",
+ "erly-release",
  "erly-symbols",
  "serde",
  "tempfile",
@@ -1564,6 +1565,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
  "dreamvm-test-toolchain",
+ "erly-term-hash",
  "num-bigint",
  "num-traits",
 ]
