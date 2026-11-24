@@ -63,12 +63,12 @@ logging = ["beam-core", "dreamvm/logging", "dep:dreamvm-logging"]
 distribution = [
     "beam-core",
     "dreamvm/distribution",
-    "dep:dreamvm-node",
+    "dep:dreamvm-cluster",
     "dep:erly-dist",
     "erly-etf/ei",
 ]
-dist-tls = ["distribution", "tls", "dreamvm/dist-tls", "dreamvm-node?/dist-tls"]
-dist-quic = ["distribution", "tls", "dreamvm/dist-quic", "dreamvm-node?/dist-quic"]
+dist-tls = ["distribution", "tls", "dreamvm/dist-tls", "dreamvm-cluster?/tls"]
+dist-quic = ["distribution", "tls", "dreamvm/dist-quic", "dreamvm-cluster?/quic"]
 beam-std = [
     "beam-core",
     "dreamvm/beam-std",
@@ -128,7 +128,8 @@ dreamvm-embedded-bundles = { workspace = true, default-features = false, optiona
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["native-processes"] }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
-dreamvm-node = { path = "../dreamvm-node", optional = true }
+dreamvm-cluster = { path = "../dreamvm-cluster", default-features = false, features = ["distribution"], optional = true }
+dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
 erly-beam = { workspace = true, optional = true }

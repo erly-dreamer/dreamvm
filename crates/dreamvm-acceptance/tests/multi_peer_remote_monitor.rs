@@ -27,8 +27,8 @@ use dreamvm_core_word::{
     AtomTable, BrandWord, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HDR_SUBTAG_MASK, NodeIdentityTable,
     RawWord, TAG_BOXED,
 };
-use dreamvm_distribution::core_dist::{CoreDistPeer, CoreMonitorTarget};
-use dreamvm_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
+use dreamvm_cluster::core_dist::{CoreDistPeer, CoreMonitorTarget};
+use dreamvm_cluster::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
 use erly_symbols::NodeName;
 
 use harness::{EpmdGuard, epmd_available};

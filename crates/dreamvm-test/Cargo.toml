@@ -19,7 +19,7 @@ runtime = [
     "dep:dreamvm-resources",
     "dep:dreamvm-test-macro",
     "dep:dreamvm-host-runtime",
-    "dep:dreamvm-node",
+    "dep:dreamvm-cluster",
     "dep:dreamvm-logging",
     "dep:tracing",
     "dep:tracing-subscriber",
@@ -44,7 +44,7 @@ dreamvm-core-word = { workspace = true, optional = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", optional = true }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-nif = { path = "../dreamvm-nif", optional = true }
-dreamvm-node = { path = "../dreamvm-node", optional = true }
+dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources", optional = true }
 dreamvm-test-macro = { path = "../dreamvm-test-macro", optional = true }
 tracing = { workspace = true, optional = true }

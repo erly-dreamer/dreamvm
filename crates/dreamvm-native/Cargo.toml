@@ -20,16 +20,19 @@ beam = [
 ]
 distribution = [
     "beam",
-    "dep:dreamvm-node",
-    "dreamvm-node/distribution",
+    "dep:dreamvm-cluster",
+    "dreamvm-cluster/distribution",
+    "dreamvm-host-runtime/cluster",
 ]
 dist-tls = [
     "distribution",
-    "dreamvm-node/dist-tls",
+    "dreamvm-cluster/tls",
+    "dreamvm-host-runtime/tls",
 ]
 dist-quic = [
     "dist-tls",
-    "dreamvm-node/dist-quic",
+    "dreamvm-cluster/quic",
+    "dreamvm-host-runtime/quic",
 ]
 
 [dependencies]
@@ -51,7 +54,7 @@ dreamvm-dev-reload = { path = "../dreamvm-dev-reload", default-features = false,
 # The VM owner, process homes, typed services, and supervision.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
 # Named-node and local-cluster embedding over Erlang distribution.
-dreamvm-node = { path = "../dreamvm-node", default-features = false, optional = true }
+dreamvm-cluster = { path = "../dreamvm-cluster", default-features = false, optional = true }
 # The scheduler-fiber destination, deadline, and multi-call vocabulary.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade

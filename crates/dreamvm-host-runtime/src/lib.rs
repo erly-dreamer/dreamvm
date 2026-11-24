@@ -23,6 +23,16 @@ pub mod dev {
 mod dev_handoff;
 #[cfg(feature = "beam")]
 pub mod distribution;
+/// Run an embedded [`Vm`] as a distributed Erlang node (`NamedVm`, `VmCluster`).
+#[cfg(feature = "cluster")]
+pub mod embedded_node;
+/// Compatibility module alias for [`embedded_node`].
+#[cfg(feature = "cluster")]
+pub use embedded_node as embedded;
+#[cfg(feature = "cluster")]
+pub use embedded_node::{
+    NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
+};
 pub mod errors;
 #[cfg(feature = "beam")]
 mod native_children;

@@ -605,15 +605,15 @@ pub mod distribution {
     //! [`CoreNodeError`] from the listener or EPMD registration. A cluster
     //! failure is a [`VmClusterError`] that names the member or the pair of
     //! members that did not connect.
-    pub use dreamvm_node::embedded::{
+    pub use dreamvm_cluster::{CoreNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
+    #[cfg(feature = "dist-quic")]
+    pub use dreamvm_cluster::{CoreQuicConfig, NodeQuicConfig, QuicDistStats, QuicTransportTuning};
+    #[cfg(feature = "dist-tls")]
+    pub use dreamvm_cluster::{CoreTlsConfig, CoreTlsVerifyMode, NodeTlsConfig};
+    pub use dreamvm_host_runtime::embedded::{
         NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
         VmNodeExt,
     };
-    pub use dreamvm_node::{CoreNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
-    #[cfg(feature = "dist-quic")]
-    pub use dreamvm_node::{CoreQuicConfig, NodeQuicConfig, QuicDistStats, QuicTransportTuning};
-    #[cfg(feature = "dist-tls")]
-    pub use dreamvm_node::{CoreTlsConfig, CoreTlsVerifyMode, NodeTlsConfig};
 }
 
 pub mod process {

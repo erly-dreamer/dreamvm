@@ -357,12 +357,8 @@ pub fn gen_all_oracles() -> Result<(), String> {
     // Hand-curated / deferred oracles -- informational only.
     eprintln!("Hand-curated oracles (no spot-check generator; see ADR 0008):");
     eprintln!(
-        "  dreamvm-distribution  -- no static oracle; \
+        "  dreamvm-cluster       -- no static oracle; \
          conformance via live-node round-trip (C2+)"
-    );
-    eprintln!(
-        "  dreamvm-node          -- no static oracle; \
-         same rationale as dreamvm-distribution"
     );
     eprintln!(
         "  dreamvm-bif-jiffy     -- gen-jiffy-oracle is a full regenerator in the \

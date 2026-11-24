@@ -11,7 +11,7 @@ use dreamvm_core_code::{
     CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
 #[cfg(feature = "distribution")]
-use dreamvm_node::NodeStartOptions;
+use dreamvm_cluster::NodeStartOptions;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 

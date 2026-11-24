@@ -18,7 +18,7 @@ use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
 use dreamvm_core_heap::etf_wire::VmIdentity;
 use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
 #[cfg(feature = "distribution")]
-use dreamvm_node::{BootNode, NodeBringup, NodeVmHooks, NodeVmIdentity, NodeVmParts, PreparedNode};
+use dreamvm_cluster::{BootNode, NodeBringup, NodeVmHooks, NodeVmIdentity, NodeVmParts, PreparedNode};
 
 #[cfg(feature = "distribution")]
 use crate::daemon_cmd::DistBringup;

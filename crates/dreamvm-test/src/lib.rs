@@ -163,7 +163,7 @@ pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterErr
 pub use dreamvm_core_code::EmbeddedArchive;
 /// Cluster members and their configuration, as [`TestCluster`] exposes them.
 #[cfg(feature = "runtime")]
-pub use dreamvm_node::{CoreDreamNode, CoreNodesKind, LocalClusterNodeConfig};
+pub use dreamvm_cluster::{CoreDreamNode, CoreNodesKind, LocalClusterNodeConfig};
 #[cfg(feature = "runtime")]
 pub use live::{LiveVm, StubServerError, stub_server};
 #[cfg(feature = "runtime")]

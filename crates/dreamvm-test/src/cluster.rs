@@ -1,7 +1,7 @@
 //! Hermetic in-process test clusters.
 //!
 //! [`TestCluster`] is the Rust-facing per-test wrapper over
-//! [`dreamvm_node::LocalCluster`]. It boots a startup-verified in-process full
+//! [`dreamvm_cluster::LocalCluster`]. It boots a startup-verified in-process full
 //! mesh of independent distribution nodes, runs closures against individual
 //! members, kills and restarts members under a stable node identity, injects
 //! link and message faults, and tears the whole thing down on drop.
@@ -38,7 +38,7 @@
 
 use std::future::Future;
 
-use dreamvm_node::{
+use dreamvm_cluster::{
     CoreDreamNode, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
     LocalClusterNodeConfig, LocalClusterStartError,
 };

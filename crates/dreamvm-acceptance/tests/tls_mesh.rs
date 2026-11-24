@@ -12,7 +12,7 @@ use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, fold_signal_int
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
-use dreamvm_node::{
+use dreamvm_cluster::{
     CoreMonitorNodesOpts, CoreNodesKind, CoreTlsConfig, EpmdStrategy, LocalCluster,
     LocalClusterConfig, LocalClusterNodeConfig,
 };

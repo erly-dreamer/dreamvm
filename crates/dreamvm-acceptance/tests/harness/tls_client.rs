@@ -30,7 +30,7 @@ use std::time::Duration;
 pub use dreamvm_acceptance::ws::{https_client_config, open_tls};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_node::{CoreDreamNode, CoreTlsConfig};
+use dreamvm_cluster::{CoreDreamNode, CoreTlsConfig};
 use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 

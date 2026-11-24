@@ -30,7 +30,7 @@ members = [
     "crates/dreamvm-bif-stdlib",
     "crates/dreamvm-build",
     "crates/dreamvm-cli",
-    "crates/dreamvm-code-server-cluster",
+    "crates/dreamvm-cluster",
     "crates/dreamvm-config",
     "crates/dreamvm-core-actor",
     "crates/dreamvm-core-bif",
@@ -40,7 +40,6 @@ members = [
     "crates/dreamvm-core-jit",
     "crates/dreamvm-core-word",
     "crates/dreamvm-dev-reload",
-    "crates/dreamvm-distribution",
     "crates/dreamvm-embedded-bundles",
     "crates/dreamvm-etf",
     "crates/dreamvm-ets",
@@ -52,7 +51,8 @@ members = [
     "crates/dreamvm-native",
     "crates/dreamvm-nif",
     "crates/dreamvm-nif-derive",
-    "crates/dreamvm-node",
+    "crates/dreamvm-os-signal",
+    "crates/dreamvm-port",
     "crates/dreamvm-resources",
     "crates/dreamvm-runner",
     "crates/dreamvm-rustler-macros",
@@ -67,7 +67,7 @@ members = [
 # They are run explicitly via: cargo +nightly fuzz run <target>
 # from the respective fuzz/ subdirectory.
 exclude = [
-    "crates/dreamvm-distribution/fuzz",
+    "crates/dreamvm-cluster/fuzz",
     "tests/external-consumers/gleam-cache-oracle",
 ]
 

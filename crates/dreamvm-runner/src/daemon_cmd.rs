@@ -13,7 +13,7 @@ use dreamvm_config::{
 use dreamvm_config::{CookieMode, EpmdMode};
 use dreamvm_core_code::{EmbeddedArchive, RuntimeBundle};
 #[cfg(feature = "distribution")]
-use dreamvm_node::{EpmdLease, EpmdStrategy};
+use dreamvm_cluster::{EpmdLease, EpmdStrategy};
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};

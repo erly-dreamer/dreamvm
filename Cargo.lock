@@ -1254,11 +1254,10 @@ dependencies = [
 name = "dreamvm-acceptance"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-cluster",
  "dreamvm-core-actor",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-distribution",
- "dreamvm-node",
  "dreamvm-test",
  "dreamvm-test-support",
  "erly-dist",
@@ -1497,18 +1496,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-code-server-cluster"
+name = "dreamvm-cluster"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-core-actor",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-test",
  "dreamvm-test-support",
+ "erly-dist",
+ "erly-epmd",
  "erly-etf",
+ "erly-symbols",
  "num-bigint",
  "num-traits",
+ "rcgen",
+ "rustls",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -1669,21 +1678,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-distribution"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-actor",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-test",
- "erly-dist",
- "erly-epmd",
- "erly-etf",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
 name = "dreamvm-embedded-bundles"
 version = "0.1.0-dev"
 dependencies = [
@@ -1744,7 +1738,10 @@ dependencies = [
  "dreamvm-bif-crypto",
  "dreamvm-bif-io",
  "dreamvm-bif-macro",
- "dreamvm-bif-stdlib",
+ "dreamvm-bif-maps",
+ "dreamvm-bif-password",
+ "dreamvm-bif-zstd",
+ "dreamvm-cluster",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
@@ -1763,6 +1760,7 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "inventory",
+ "rcgen",
  "rustler",
  "sha2",
  "tempfile",
@@ -1826,6 +1824,7 @@ version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
  "dreamvm-bif-macro",
+ "dreamvm-cluster",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",
@@ -1835,7 +1834,6 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-nif",
  "dreamvm-nif-derive",
- "dreamvm-node",
  "dreamvm-resources",
  "dreamvm-test",
  "dreamvm-test-support",
@@ -1876,27 +1874,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-node"
+name = "dreamvm-os-signal"
 version = "0.1.0-dev"
 dependencies = [
+ "signal-hook",
+]
+
+[[package]]
+name = "dreamvm-port"
+version = "0.1.0-dev"
+dependencies = [
+ "command-fds",
+ "dreamvm-bif-inet",
  "dreamvm-core-actor",
+ "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-distribution",
- "dreamvm-host-runtime",
- "dreamvm-nif",
+ "dreamvm-etf",
+ "dreamvm-resources",
  "dreamvm-test",
- "dreamvm-test-support",
- "erly-dist",
- "erly-epmd",
- "erly-symbols",
- "rcgen",
- "rustls",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
+ "erly-etf",
+ "libc",
+ "rustix",
 ]
 
 [[package]]
@@ -1920,8 +1919,9 @@ dependencies = [
  "clap",
  "dreamvm",
  "dreamvm-alloc",
- "dreamvm-bif-io",
- "dreamvm-bif-stdlib",
+ "dreamvm-bif-erlang",
+ "dreamvm-bif-inet",
+ "dreamvm-cluster",
  "dreamvm-config",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
@@ -1934,7 +1934,8 @@ dependencies = [
  "dreamvm-ets",
  "dreamvm-host-runtime",
  "dreamvm-logging",
- "dreamvm-node",
+ "dreamvm-os-signal",
+ "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-test-support",
  "erly-beam",
@@ -1978,6 +1979,7 @@ name = "dreamvm-test"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm",
+ "dreamvm-cluster",
  "dreamvm-core-actor",
  "dreamvm-core-code",
  "dreamvm-core-heap",
@@ -1985,7 +1987,6 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-logging",
  "dreamvm-nif",
- "dreamvm-node",
  "dreamvm-resources",
  "dreamvm-test-macro",
  "dreamvm-test-support",

@@ -45,8 +45,7 @@ tokio = { workspace = true, features = ["process", "time", "rt-multi-thread", "m
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
-dreamvm-distribution = { path = "../dreamvm-distribution" }
-dreamvm-node = { path = "../dreamvm-node" }
+dreamvm-cluster = { path = "../dreamvm-cluster" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-dist = { workspace = true, features = ["tokio"] }

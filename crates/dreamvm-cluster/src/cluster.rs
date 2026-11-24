@@ -1,0 +1,1184 @@
+#![forbid(unsafe_code)]
+
+//! In-process full-mesh composition over [`CoreDreamNode`] and [`CoreDistributionRuntime`].
+//!
+//! [`LocalCluster`] starts an isolated full mesh of independent [`CoreDreamNode`]
+//! coordinators sharing one [`EpmdLease`] (embedded on an ephemeral loopback port
+//! by default) and one Tokio runtime. It supports per-member failover
+//! ([`LocalCluster::kill`] and [`LocalCluster::restart`] under the same
+//! `NodeName`), link-level network partitions ([`LocalCluster::sever`],
+//! [`LocalCluster::partition`], and [`LocalCluster::heal`]), and receiver-side
+//! message fault injection ([`LocalCluster::drop_messages`],
+//! [`LocalCluster::duplicate_messages`], [`LocalCluster::reorder_messages`], and
+//! [`LocalCluster::clear_link_fault`]).
+
+use std::collections::HashSet;
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dreamvm_core_actor::PidSlotDirectory;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use crate::topology::{TopologyPolicy, select_worker_core_uplinks};
+use erly_symbols::NodeName;
+
+#[cfg(feature = "quic")]
+use crate::core_node::CoreQuicConfig;
+#[cfg(feature = "tls")]
+use crate::core_node::CoreTlsConfig;
+use crate::core_node::{
+    CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreNodesKind, DEFAULT_NET_TICKTIME,
+};
+use crate::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
+use crate::link_fault::LinkFaultMode;
+
+const CLUSTER_RUNTIME_WORKERS: usize = 2;
+const TOPOLOGY_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Per-member configuration for [`LocalClusterConfig::node_with`].
+#[derive(Clone)]
+pub struct LocalClusterNodeConfig {
+    visible: bool,
+    net_ticktime: Duration,
+    #[cfg(feature = "tls")]
+    tls: Option<CoreTlsConfig>,
+    #[cfg(feature = "quic")]
+    quic: Option<CoreQuicConfig>,
+    topology: Option<TopologyPolicy>,
+    atoms: Option<Arc<AtomTable>>,
+    nodes: Option<Arc<NodeIdentityTable>>,
+    dir: Option<Arc<PidSlotDirectory>>,
+}
+
+impl fmt::Debug for LocalClusterNodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ds = f.debug_struct("LocalClusterNodeConfig");
+        ds.field("visible", &self.visible)
+            .field("net_ticktime", &self.net_ticktime);
+        #[cfg(feature = "tls")]
+        ds.field("tls", &self.tls.is_some());
+        #[cfg(feature = "quic")]
+        ds.field("quic", &self.quic.is_some());
+        ds.finish_non_exhaustive()
+    }
+}
+
+impl Default for LocalClusterNodeConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalClusterNodeConfig {
+    /// Construct a default visible cluster member configuration.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            visible: true,
+            net_ticktime: DEFAULT_NET_TICKTIME,
+            #[cfg(feature = "tls")]
+            tls: None,
+            #[cfg(feature = "quic")]
+            quic: None,
+            topology: None,
+            atoms: None,
+            nodes: None,
+            dir: None,
+        }
+    }
+
+    /// Override the [`TopologyPolicy`] for this member.
+    #[must_use]
+    pub fn topology(mut self, topology: TopologyPolicy) -> Self {
+        self.topology = Some(topology);
+        self
+    }
+
+    /// Configure visible (`true`) or hidden (`false`) distribution mode.
+    #[must_use]
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Configure `net_ticktime` for this member.
+    #[must_use]
+    pub fn net_ticktime(mut self, net_ticktime: Duration) -> Self {
+        self.net_ticktime = net_ticktime;
+        self
+    }
+
+    /// Enable TLS distribution on this member's listener and outbound dials.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn tls(mut self, tls: CoreTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Enable multi-stream QUIC distribution on this member's listener and outbound dials.
+    #[cfg(feature = "quic")]
+    #[must_use]
+    pub fn quic(mut self, quic: CoreQuicConfig) -> Self {
+        self.quic = Some(quic);
+        self
+    }
+
+    /// Bind an explicit VM [`AtomTable`], [`NodeIdentityTable`], and [`PidSlotDirectory`].
+    ///
+    /// When omitted, each booted incarnation allocates fresh isolated tables.
+    #[must_use]
+    pub fn tables(
+        mut self,
+        atoms: Arc<AtomTable>,
+        nodes: Arc<NodeIdentityTable>,
+        dir: Arc<PidSlotDirectory>,
+    ) -> Self {
+        self.atoms = Some(atoms);
+        self.nodes = Some(nodes);
+        self.dir = Some(dir);
+        self
+    }
+}
+
+#[derive(Clone)]
+struct MemberSpec {
+    name: NodeName,
+    config: LocalClusterNodeConfig,
+}
+
+struct Member {
+    name: NodeName,
+    base_config: LocalClusterNodeConfig,
+    state: MemberState,
+}
+
+enum MemberState {
+    Running { runtime: CoreDistributionRuntime },
+    Down,
+}
+
+impl Member {
+    fn running(&self) -> Option<&CoreDistributionRuntime> {
+        match &self.state {
+            MemberState::Running { runtime } => Some(runtime),
+            MemberState::Down => None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.state, MemberState::Running { .. })
+    }
+}
+
+/// Configuration for an in-process full-mesh [`LocalCluster`].
+///
+/// The default owns a private embedded EPMD on an OS-assigned loopback port and
+/// a two-worker Tokio runtime. Its [`fmt::Debug`] output redacts the shared
+/// distribution cookie.
+#[derive(Clone)]
+pub struct LocalClusterConfig {
+    cookie: String,
+    epmd_strategy: EpmdStrategy,
+    epmd_address: SocketAddr,
+    tokio_handle: Option<tokio::runtime::Handle>,
+    hub_tier: Option<(Vec<NodeName>, usize)>,
+    members: Vec<MemberSpec>,
+}
+
+impl fmt::Debug for LocalClusterConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalClusterConfig")
+            .field("cookie", &"[REDACTED]")
+            .field("epmd_strategy", &self.epmd_strategy)
+            .field("epmd_address", &self.epmd_address)
+            .field(
+                "tokio_runtime",
+                &if self.tokio_handle.is_some() {
+                    "borrowed"
+                } else {
+                    "owned"
+                },
+            )
+            .field(
+                "members",
+                &self.members.iter().map(|m| &m.name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl LocalClusterConfig {
+    /// Configure an empty full-mesh cluster using one shared cookie.
+    #[must_use]
+    pub fn new(cookie: impl Into<String>) -> Self {
+        Self {
+            cookie: cookie.into(),
+            epmd_strategy: EpmdStrategy::Embedded,
+            epmd_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            tokio_handle: None,
+            hub_tier: None,
+            members: Vec::new(),
+        }
+    }
+
+    /// Configure a tiered [`TopologyPolicy::HubTier`] cluster (`Core` full mesh + `Worker`
+    /// edge spokes dialing up to `worker_fanout_k` `Core` arbiters).
+    #[must_use]
+    pub fn hub_tier(
+        mut self,
+        core_nodes: impl IntoIterator<Item = NodeName>,
+        worker_fanout_k: usize,
+    ) -> Self {
+        let mut cores: Vec<NodeName> = core_nodes.into_iter().collect();
+        cores.sort();
+        cores.dedup();
+        self.hub_tier = Some((cores, worker_fanout_k.max(1)));
+        self
+    }
+
+    /// Select how the cluster acquires its shared EPMD service.
+    #[must_use]
+    pub fn epmd(mut self, strategy: EpmdStrategy, address: SocketAddr) -> Self {
+        self.epmd_strategy = strategy;
+        self.epmd_address = address;
+        self
+    }
+
+    /// Lend one host-owned Tokio runtime handle to the cluster.
+    #[must_use]
+    pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.tokio_handle = Some(handle);
+        self
+    }
+
+    /// Add one default-configured member to the declared full mesh.
+    #[must_use]
+    pub fn node(self, name: NodeName) -> Self {
+        self.node_with(name, LocalClusterNodeConfig::new())
+    }
+
+    /// Add one member with explicit [`LocalClusterNodeConfig`] settings.
+    #[must_use]
+    pub fn node_with(mut self, name: NodeName, config: LocalClusterNodeConfig) -> Self {
+        self.members.push(MemberSpec { name, config });
+        self
+    }
+}
+
+/// Why an in-process cluster could not establish its declared full mesh.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalClusterStartError {
+    /// A cluster must declare at least one member.
+    #[error("a local cluster requires at least one member")]
+    NoMembers,
+    /// Full-mesh membership is keyed by unique node names.
+    #[error("duplicate local-cluster member {node:?}")]
+    DuplicateNode {
+        /// The repeated name.
+        node: NodeName,
+    },
+    /// The cluster-owned Tokio runtime could not be constructed.
+    #[error("could not build the local-cluster Tokio runtime: {source}")]
+    TokioRuntime {
+        /// Tokio's runtime-construction failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Tokio cancelled the startup task.
+    #[error("Tokio cancelled DREAM's local-cluster startup task")]
+    StartTaskCancelled {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The startup task panicked.
+    #[error("DREAM's local-cluster startup task panicked")]
+    StartTaskPanicked {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The shared EPMD service could not be acquired.
+    #[error("could not acquire local-cluster EPMD: {source}")]
+    Epmd {
+        /// The EPMD acquisition failure.
+        #[source]
+        source: EpmdStartError,
+    },
+    /// One member failed to start or bind its listener.
+    #[error("local-cluster member {node:?} could not start: {source}")]
+    NodeBoot {
+        /// The member which failed.
+        node: NodeName,
+        /// The coordinator or listener failure.
+        #[source]
+        source: Box<CoreNodeError>,
+    },
+    /// One full-mesh connection could not be established.
+    #[error("local-cluster connection {from:?} -> {to:?} failed: {source}")]
+    Connect {
+        /// The dialing member.
+        from: NodeName,
+        /// The target member.
+        to: NodeName,
+        /// The coordinator or transport failure.
+        #[source]
+        source: Box<CoreNodeError>,
+    },
+    /// Physical dials completed but the peer views did not converge before the deadline.
+    #[error(
+        "local-cluster topology did not converge for {node:?}: expected {expected:?}, observed {observed:?}"
+    )]
+    TopologyTimeout {
+        /// The member whose view remained incomplete.
+        node: NodeName,
+        /// Expected peer list.
+        expected: Vec<NodeName>,
+        /// Last observed peer list.
+        observed: Vec<NodeName>,
+    },
+}
+
+/// Why a single-member lifecycle or link operation on [`LocalCluster`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalClusterMemberError {
+    /// The named node is not a declared member of this cluster.
+    #[error("{node:?} is not a member of this cluster")]
+    UnknownMember {
+        /// The unknown node name.
+        node: NodeName,
+    },
+    /// [`LocalCluster::kill`] was called on an already-down member.
+    #[error("cluster member {node:?} is already down")]
+    AlreadyDown {
+        /// The down member.
+        node: NodeName,
+    },
+    /// [`LocalCluster::restart`] was called on a still-running member.
+    #[error("cluster member {node:?} is already running")]
+    AlreadyRunning {
+        /// The running member.
+        node: NodeName,
+    },
+    /// Restarting a downed member failed.
+    #[error("cluster member could not be restarted: {source}")]
+    Restart {
+        /// Underlying boot, dial, or convergence failure.
+        #[source]
+        source: Box<LocalClusterStartError>,
+    },
+    /// A link operation targeted a member that is currently down.
+    #[error("cluster member {node:?} is currently down")]
+    MemberDown {
+        /// The down member.
+        node: NodeName,
+    },
+    /// Reconnecting severed links during [`LocalCluster::heal`] failed.
+    #[error("cluster links could not be healed: {source}")]
+    Heal {
+        /// Underlying dial or convergence failure.
+        #[source]
+        source: Box<LocalClusterStartError>,
+    },
+    /// Tokio cancelled a blocking cluster task.
+    #[error("Tokio cancelled DREAM's cluster member task")]
+    TaskCancelled {
+        /// Original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// A blocking cluster task panicked.
+    #[error("DREAM's cluster member task panicked")]
+    TaskPanicked {
+        /// Original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+}
+
+/// Running in-process full mesh of independent [`CoreDreamNode`] coordinators.
+pub struct LocalCluster {
+    cookie: String,
+    hub_tier: Option<(Vec<NodeName>, usize)>,
+    members: Vec<Member>,
+    severed: HashSet<(NodeName, NodeName)>,
+    epmd: Option<EpmdLease>,
+    runtime_handle: tokio::runtime::Handle,
+    owned_runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl fmt::Debug for LocalCluster {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalCluster")
+            .field(
+                "members",
+                &self
+                    .members
+                    .iter()
+                    .map(|m| (&m.name, m.is_running()))
+                    .collect::<Vec<_>>(),
+            )
+            .field("epmd_address", &self.epmd_address())
+            .field("epmd_ownership", &self.epmd_ownership())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalCluster {
+    /// Start every declared member and establish the full mesh asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalClusterStartError`] on invalid membership, runtime/EPMD
+    /// setup failure, listener bind failure, dial failure, or convergence timeout.
+    pub async fn start(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
+        validate_config(&config)?;
+
+        let (runtime_handle, owned_runtime) = match config.tokio_handle {
+            Some(handle) => (handle, None),
+            None => match tokio::runtime::Handle::try_current() {
+                Ok(handle) => (handle, None),
+                Err(_) => {
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(CLUSTER_RUNTIME_WORKERS)
+                        .enable_all()
+                        .build()
+                        .map_err(|source| LocalClusterStartError::TokioRuntime { source })?;
+                    (runtime.handle().clone(), Some(runtime))
+                }
+            },
+        };
+
+        let epmd = match EpmdLease::start(config.epmd_strategy, config.epmd_address).await {
+            Ok(epmd) => epmd,
+            Err(source) => {
+                release_owned_runtime(owned_runtime);
+                return Err(LocalClusterStartError::Epmd { source });
+            }
+        };
+        let epmd_address = epmd.address();
+
+        let mut cluster = Self {
+            cookie: config.cookie,
+            hub_tier: config.hub_tier.clone(),
+            members: Vec::with_capacity(config.members.len()),
+            severed: HashSet::new(),
+            epmd: Some(epmd),
+            runtime_handle,
+            owned_runtime,
+        };
+
+        for mut spec in config.members {
+            if spec.config.topology.is_none()
+                && let Some((ref cores, fanout_k)) = cluster.hub_tier
+            {
+                spec.config.topology = Some(if cores.iter().any(|c| c == &spec.name) {
+                    TopologyPolicy::hub_core(cores.iter().cloned())
+                } else {
+                    TopologyPolicy::hub_worker(cores.iter().cloned(), fanout_k)
+                });
+            }
+            match boot_member(&spec.name, &spec.config, &cluster.cookie, epmd_address).await {
+                Ok(runtime) => cluster.members.push(Member {
+                    name: spec.name,
+                    base_config: spec.config,
+                    state: MemberState::Running { runtime },
+                }),
+                Err(err) => {
+                    cluster.rollback_async().await;
+                    return Err(err);
+                }
+            }
+        }
+
+        let snapshot = cluster.running_nodes();
+        if let Err(err) = connect_cluster_topology(&snapshot, cluster.hub_tier.as_ref()).await {
+            cluster.rollback_async().await;
+            return Err(err);
+        }
+        if let Err(err) =
+            await_cluster_topology(&snapshot, &HashSet::new(), cluster.hub_tier.as_ref()).await
+        {
+            cluster.rollback_async().await;
+            return Err(err);
+        }
+        Ok(cluster)
+    }
+
+    /// Blocking twin of [`Self::start`] for callers outside an async context.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::start`].
+    pub fn start_blocking(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
+        validate_config(&config)?;
+        let (runtime_handle, owned_runtime) = match config.tokio_handle.clone() {
+            Some(handle) => (handle, None),
+            None => {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(CLUSTER_RUNTIME_WORKERS)
+                    .enable_all()
+                    .build()
+                    .map_err(|source| LocalClusterStartError::TokioRuntime { source })?;
+                (runtime.handle().clone(), Some(runtime))
+            }
+        };
+        let with_handle = LocalClusterConfig {
+            tokio_handle: Some(runtime_handle.clone()),
+            ..config
+        };
+        match runtime_handle.block_on(Self::start(with_handle)) {
+            Ok(mut cluster) => {
+                cluster.owned_runtime = owned_runtime;
+                Ok(cluster)
+            }
+            Err(err) => {
+                release_owned_runtime(owned_runtime);
+                Err(err)
+            }
+        }
+    }
+
+    /// Borrow the [`CoreDreamNode`] for one running member.
+    #[must_use]
+    pub fn node(&self, name: &NodeName) -> Option<&CoreDreamNode> {
+        self.members
+            .iter()
+            .find(|m| &m.name == name)
+            .and_then(Member::running)
+            .map(CoreDistributionRuntime::node)
+    }
+
+    /// Clone the [`Arc<CoreDreamNode>`] for one running member.
+    #[must_use]
+    pub fn node_arc(&self, name: &NodeName) -> Option<Arc<CoreDreamNode>> {
+        self.members
+            .iter()
+            .find(|m| &m.name == name)
+            .and_then(Member::running)
+            .map(CoreDistributionRuntime::node_arc)
+    }
+
+    /// Iterate declared member names in declaration order.
+    pub fn member_names(&self) -> impl ExactSizeIterator<Item = &NodeName> {
+        self.members.iter().map(|m| &m.name)
+    }
+
+    /// Returns `true` when `name` is a declared member and currently running.
+    #[must_use]
+    pub fn is_member_running(&self, name: &NodeName) -> bool {
+        self.members
+            .iter()
+            .any(|m| &m.name == name && m.is_running())
+    }
+
+    /// Returns the full cluster membership view observed by running member `name`
+    /// (`CoreDreamNode::cluster_members`).
+    #[must_use]
+    pub fn cluster_members(&self, name: &NodeName) -> Option<Vec<NodeName>> {
+        self.node(name).map(CoreDreamNode::cluster_members)
+    }
+
+    /// Shared EPMD address used by every cluster member.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if called after cluster consumption.
+    #[must_use]
+    pub fn epmd_address(&self) -> SocketAddr {
+        self.epmd
+            .as_ref()
+            .expect("a live cluster owns an EPMD lease")
+            .address()
+    }
+
+    /// Whether this cluster owns or borrows its shared EPMD service.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if called after cluster consumption.
+    #[must_use]
+    pub fn epmd_ownership(&self) -> EpmdOwnership {
+        self.epmd
+            .as_ref()
+            .expect("a live cluster owns an EPMD lease")
+            .ownership()
+    }
+
+    /// Gracefully stop one member while retaining its identity for a later [`Self::restart`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalClusterMemberError::UnknownMember`] or [`LocalClusterMemberError::AlreadyDown`].
+    pub async fn kill(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let mut runtime = self.take_member_runtime(name)?;
+        runtime.begin_shutdown().await;
+        runtime.finish_shutdown().await;
+        Ok(())
+    }
+
+    /// Blocking twin of [`Self::kill`].
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::kill`].
+    pub fn kill_blocking(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let mut runtime = self.take_member_runtime(name)?;
+        let handle = self.runtime_handle.clone();
+        handle.block_on(async move {
+            runtime.begin_shutdown().await;
+            runtime.finish_shutdown().await;
+        });
+        Ok(())
+    }
+
+    /// Restart a downed member under its original node name and re-establish full-mesh edges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalClusterMemberError::UnknownMember`], [`LocalClusterMemberError::AlreadyRunning`],
+    /// or [`LocalClusterMemberError::Restart`].
+    pub async fn restart(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let index = self.prepare_restart(name)?;
+        let boot_name = self.members[index].name.clone();
+        let base_config = self.members[index].base_config.clone();
+        let cookie = self.cookie.clone();
+        let epmd_addr = self.epmd_address();
+        let peers = self.running_nodes();
+
+        let mut runtime = boot_member(&boot_name, &base_config, &cookie, epmd_addr)
+            .await
+            .map_err(|source| LocalClusterMemberError::Restart {
+                source: Box::new(source),
+            })?;
+        let restarted_pair = (boot_name.clone(), runtime.node_arc(), base_config.visible);
+
+        for (peer_name, _, _) in &peers {
+            if should_connect_pair(&boot_name, peer_name, self.hub_tier.as_ref())
+                && !self.severed.contains(&link_key(&boot_name, peer_name))
+                && let Err(source) =
+                    connect_edge(&restarted_pair.0, &restarted_pair.1, peer_name).await
+            {
+                runtime.begin_shutdown().await;
+                runtime.finish_shutdown().await;
+                return Err(LocalClusterMemberError::Restart {
+                    source: Box::new(source),
+                });
+            }
+        }
+
+        let mut mesh = peers;
+        mesh.push(restarted_pair);
+        if let Err(source) =
+            await_cluster_topology(&mesh, &self.severed, self.hub_tier.as_ref()).await
+        {
+            runtime.begin_shutdown().await;
+            runtime.finish_shutdown().await;
+            return Err(LocalClusterMemberError::Restart {
+                source: Box::new(source),
+            });
+        }
+
+        self.members[index].state = MemberState::Running { runtime };
+        Ok(())
+    }
+
+    /// Blocking twin of [`Self::restart`].
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::restart`].
+    pub fn restart_blocking(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let handle = self.runtime_handle.clone();
+        handle.block_on(self.restart(name))
+    }
+
+    /// Sever the link between two running members without stopping either node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalClusterMemberError::UnknownMember`] or [`LocalClusterMemberError::MemberDown`].
+    pub async fn sever(
+        &mut self,
+        a: &NodeName,
+        b: &NodeName,
+    ) -> Result<(), LocalClusterMemberError> {
+        let node_a = self.require_running_arc(a)?;
+        let _node_b = self.require_running_arc(b)?;
+        let _ = node_a.disconnect_node(b).await;
+        self.severed.insert(link_key(a, b));
+        Ok(())
+    }
+
+    /// Sever every link crossing between `group_a` and `group_b`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sever`], for the first pair that fails.
+    pub async fn partition(
+        &mut self,
+        group_a: &[NodeName],
+        group_b: &[NodeName],
+    ) -> Result<(), LocalClusterMemberError> {
+        for a in group_a {
+            for b in group_b {
+                self.sever(a, b).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconnect all severed links between currently running members and await convergence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalClusterMemberError::Heal`] on dial or convergence failure.
+    pub async fn heal(&mut self) -> Result<(), LocalClusterMemberError> {
+        let pairs: Vec<(NodeName, NodeName)> = self.severed.iter().cloned().collect();
+        for (a, b) in &pairs {
+            if should_connect_pair(a, b, self.hub_tier.as_ref())
+                && let (Some(node_a), true) = (self.node_arc(a), self.is_member_running(b))
+            {
+                connect_edge(a, &node_a, b).await.map_err(|source| {
+                    LocalClusterMemberError::Heal {
+                        source: Box::new(source),
+                    }
+                })?;
+            }
+        }
+        let snapshot = self.running_nodes();
+        await_cluster_topology(&snapshot, &HashSet::new(), self.hub_tier.as_ref())
+            .await
+            .map_err(|source| LocalClusterMemberError::Heal {
+                source: Box::new(source),
+            })?;
+        self.severed.clear();
+        Ok(())
+    }
+
+    /// Links currently severed by [`Self::sever`] / [`Self::partition`], sorted as `(low, high)`.
+    #[must_use]
+    pub fn severed_links(&self) -> Vec<(NodeName, NodeName)> {
+        let mut links: Vec<(NodeName, NodeName)> = self.severed.iter().cloned().collect();
+        links.sort();
+        links
+    }
+
+    /// Drop the next `count` application messages arriving at `to` from `from`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalClusterMemberError::UnknownMember`] or [`LocalClusterMemberError::MemberDown`].
+    pub async fn drop_messages(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+        count: usize,
+    ) -> Result<(), LocalClusterMemberError> {
+        let receiver = self.require_running_arc(to)?;
+        receiver.drop_messages(from, count);
+        Ok(())
+    }
+
+    /// Deliver the next `count` application messages arriving at `to` from `from` twice.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn duplicate_messages(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+        count: usize,
+    ) -> Result<(), LocalClusterMemberError> {
+        let receiver = self.require_running_arc(to)?;
+        receiver.duplicate_messages(from, count);
+        Ok(())
+    }
+
+    /// Buffer inbound application messages at `to` from `from` in groups of `window` and release reversed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn reorder_messages(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+        window: usize,
+    ) -> Result<(), LocalClusterMemberError> {
+        let receiver = self.require_running_arc(to)?;
+        receiver.reorder_messages(from, window);
+        Ok(())
+    }
+
+    /// Remove any inbound message fault installed on `to` for frames from `from`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn clear_link_fault(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+    ) -> Result<(), LocalClusterMemberError> {
+        let receiver = self.require_running_arc(to)?;
+        receiver.set_link_fault(from.clone(), None as Option<LinkFaultMode>);
+        Ok(())
+    }
+
+    /// Gracefully stop every running member in reverse declaration order, then release EPMD.
+    pub async fn stop(mut self) {
+        self.stop_members_async().await;
+        if let Some(epmd) = self.epmd.take() {
+            epmd.shutdown().await;
+        }
+        release_owned_runtime(self.owned_runtime.take());
+    }
+
+    /// Blocking twin of [`Self::stop`].
+    pub fn stop_blocking(mut self) {
+        let handle = self.runtime_handle.clone();
+        handle.block_on(async {
+            self.stop_members_async().await;
+            if let Some(epmd) = self.epmd.take() {
+                epmd.shutdown().await;
+            }
+        });
+        release_owned_runtime(self.owned_runtime.take());
+    }
+
+    fn running_nodes(&self) -> Vec<(NodeName, Arc<CoreDreamNode>, bool)> {
+        self.members
+            .iter()
+            .filter_map(|m| {
+                m.running()
+                    .map(|rt| (m.name.clone(), rt.node_arc(), m.base_config.visible))
+            })
+            .collect()
+    }
+
+    fn require_running_arc(
+        &self,
+        name: &NodeName,
+    ) -> Result<Arc<CoreDreamNode>, LocalClusterMemberError> {
+        let member = self
+            .members
+            .iter()
+            .find(|m| &m.name == name)
+            .ok_or_else(|| LocalClusterMemberError::UnknownMember { node: name.clone() })?;
+        member
+            .running()
+            .map(CoreDistributionRuntime::node_arc)
+            .ok_or_else(|| LocalClusterMemberError::MemberDown { node: name.clone() })
+    }
+
+    fn prepare_restart(&self, name: &NodeName) -> Result<usize, LocalClusterMemberError> {
+        let idx = self
+            .members
+            .iter()
+            .position(|m| &m.name == name)
+            .ok_or_else(|| LocalClusterMemberError::UnknownMember { node: name.clone() })?;
+        if self.members[idx].is_running() {
+            return Err(LocalClusterMemberError::AlreadyRunning { node: name.clone() });
+        }
+        Ok(idx)
+    }
+
+    fn take_member_runtime(
+        &mut self,
+        name: &NodeName,
+    ) -> Result<CoreDistributionRuntime, LocalClusterMemberError> {
+        let member = self
+            .members
+            .iter_mut()
+            .find(|m| &m.name == name)
+            .ok_or_else(|| LocalClusterMemberError::UnknownMember { node: name.clone() })?;
+        match std::mem::replace(&mut member.state, MemberState::Down) {
+            MemberState::Running { runtime } => Ok(runtime),
+            MemberState::Down => Err(LocalClusterMemberError::AlreadyDown { node: name.clone() }),
+        }
+    }
+
+    async fn stop_members_async(&mut self) {
+        while let Some(mut member) = self.members.pop() {
+            if let MemberState::Running { mut runtime } =
+                std::mem::replace(&mut member.state, MemberState::Down)
+            {
+                runtime.begin_shutdown().await;
+                runtime.finish_shutdown().await;
+            }
+        }
+    }
+
+    async fn rollback_async(&mut self) {
+        self.stop_members_async().await;
+        if let Some(epmd) = self.epmd.take() {
+            epmd.shutdown().await;
+        }
+        release_owned_runtime(self.owned_runtime.take());
+    }
+}
+
+impl Drop for LocalCluster {
+    fn drop(&mut self) {
+        self.members.clear();
+        drop(self.epmd.take());
+        release_owned_runtime(self.owned_runtime.take());
+    }
+}
+
+async fn boot_member(
+    name: &NodeName,
+    cfg: &LocalClusterNodeConfig,
+    cookie: &str,
+    epmd_address: SocketAddr,
+) -> Result<CoreDistributionRuntime, LocalClusterStartError> {
+    let atoms = cfg
+        .atoms
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomTable::with_bootstrap()));
+    let nodes = cfg
+        .nodes
+        .clone()
+        .unwrap_or_else(|| Arc::new(NodeIdentityTable::new()));
+    let dir = cfg.dir.clone().unwrap_or_else(|| {
+        PidSlotDirectory::new(
+            2,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        )
+    });
+
+    let mut node = CoreDreamNode::start(name.clone(), cookie, atoms, nodes, dir)
+        .map_err(|source| LocalClusterStartError::NodeBoot {
+            node: name.clone(),
+            source: Box::new(source),
+        })?
+        .with_epmd(epmd_address)
+        .with_visibility(cfg.visible)
+        .with_net_ticktime(cfg.net_ticktime);
+
+    #[cfg(feature = "tls")]
+    if let Some(tls) = cfg.tls.clone() {
+        node = node.with_tls(tls);
+    }
+    #[cfg(feature = "quic")]
+    if let Some(quic) = cfg.quic.clone() {
+        node = node.with_quic(quic);
+    }
+    if let Some(topology) = cfg.topology.clone() {
+        node = node.with_topology(topology);
+    }
+
+    node.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .map_err(|source| LocalClusterStartError::NodeBoot {
+            node: name.clone(),
+            source: Box::new(source),
+        })?;
+
+    CoreDistributionRuntime::start(node, None).map_err(|source| LocalClusterStartError::NodeBoot {
+        node: name.clone(),
+        source: Box::new(source),
+    })
+}
+
+fn should_connect_pair(
+    a: &NodeName,
+    b: &NodeName,
+    hub_tier: Option<&(Vec<NodeName>, usize)>,
+) -> bool {
+    if a == b {
+        return false;
+    }
+    let Some((cores, fanout_k)) = hub_tier else {
+        return true;
+    };
+    let a_core = cores.iter().any(|c| c == a);
+    let b_core = cores.iter().any(|c| c == b);
+    if a_core && b_core {
+        return true;
+    }
+    if !a_core && b_core {
+        return select_worker_core_uplinks(a, cores, *fanout_k)
+            .iter()
+            .any(|c| c == b);
+    }
+    if a_core && !b_core {
+        return select_worker_core_uplinks(b, cores, *fanout_k)
+            .iter()
+            .any(|c| c == a);
+    }
+    false
+}
+
+async fn connect_cluster_topology(
+    members: &[(NodeName, Arc<CoreDreamNode>, bool)],
+    hub_tier: Option<&(Vec<NodeName>, usize)>,
+) -> Result<(), LocalClusterStartError> {
+    for (idx, (from_name, from_node, _)) in members.iter().enumerate() {
+        for (to_name, _, _) in &members[(idx + 1)..] {
+            if should_connect_pair(from_name, to_name, hub_tier) {
+                connect_edge(from_name, from_node, to_name).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn connect_edge(
+    from_name: &NodeName,
+    from_node: &CoreDreamNode,
+    to_name: &NodeName,
+) -> Result<(), LocalClusterStartError> {
+    let ok = from_node.connect_node(to_name).await.map_err(|source| {
+        LocalClusterStartError::Connect {
+            from: from_name.clone(),
+            to: to_name.clone(),
+            source: Box::new(source),
+        }
+    })?;
+    if !ok {
+        return Err(LocalClusterStartError::Connect {
+            from: from_name.clone(),
+            to: to_name.clone(),
+            source: Box::new(CoreNodeError::NotConnected {
+                peer: to_name.clone(),
+            }),
+        });
+    }
+    Ok(())
+}
+
+async fn await_cluster_topology(
+    members: &[(NodeName, Arc<CoreDreamNode>, bool)],
+    severed: &HashSet<(NodeName, NodeName)>,
+    hub_tier: Option<&(Vec<NodeName>, usize)>,
+) -> Result<(), LocalClusterStartError> {
+    let deadline = Instant::now() + TOPOLOGY_OPERATION_TIMEOUT;
+    let mut all_running: Vec<NodeName> = members.iter().map(|(n, _, _)| n.clone()).collect();
+    all_running.sort();
+
+    loop {
+        let mut incomplete = None;
+        for (name, node, _) in members {
+            let mut expected: Vec<NodeName> = members
+                .iter()
+                .filter(|(peer, _, _)| {
+                    peer != name
+                        && should_connect_pair(name, peer, hub_tier)
+                        && !severed.contains(&link_key(name, peer))
+                })
+                .map(|(peer, _, _)| peer.clone())
+                .collect();
+            expected.sort();
+
+            let mut observed = node.nodes(CoreNodesKind::Connected);
+            observed.retain(|peer| members.iter().any(|(m, _, _)| m == peer));
+            observed.sort();
+
+            if observed != expected {
+                incomplete = Some((name.clone(), expected, observed));
+                break;
+            }
+
+            if hub_tier.is_some() && severed.is_empty() {
+                let mut observed_cluster = node.cluster_members();
+                observed_cluster.retain(|peer| members.iter().any(|(m, _, _)| m == peer));
+                observed_cluster.sort();
+                if observed_cluster != all_running {
+                    incomplete = Some((name.clone(), all_running.clone(), observed_cluster));
+                    break;
+                }
+            }
+        }
+        if incomplete.is_none() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let (node, expected, observed) = incomplete.expect("checked as incomplete");
+            return Err(LocalClusterStartError::TopologyTimeout {
+                node,
+                expected,
+                observed,
+            });
+        }
+        tokio::time::sleep(TOPOLOGY_POLL_INTERVAL).await;
+    }
+}
+
+fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartError> {
+    if config.members.is_empty() {
+        return Err(LocalClusterStartError::NoMembers);
+    }
+    let mut names = HashSet::with_capacity(config.members.len());
+    for member in &config.members {
+        if !names.insert(&member.name) {
+            return Err(LocalClusterStartError::DuplicateNode {
+                node: member.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn release_owned_runtime(runtime: Option<tokio::runtime::Runtime>) {
+    if let Some(runtime) = runtime {
+        runtime.shutdown_background();
+    }
+}
+
+fn link_key(a: &NodeName, b: &NodeName) -> (NodeName, NodeName) {
+    if a <= b {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::{LocalClusterConfig, LocalClusterStartError};
+
+    fn classify_start_task_error(source: tokio::task::JoinError) -> LocalClusterStartError {
+        if source.is_cancelled() {
+            LocalClusterStartError::StartTaskCancelled { source }
+        } else {
+            LocalClusterStartError::StartTaskPanicked { source }
+        }
+    }
+
+    #[test]
+    fn config_debug_redacts_cookie() {
+        let cfg = LocalClusterConfig::new("super-secret-cookie");
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("super-secret-cookie"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn start_task_error_preserves_cancelled_and_panicked_sources() {
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        let cancelled = classify_start_task_error(cancelled.await.unwrap_err());
+        assert!(matches!(
+            &cancelled,
+            LocalClusterStartError::StartTaskCancelled { source } if source.is_cancelled()
+        ));
+        assert!(
+            cancelled
+                .source()
+                .and_then(|s| s.downcast_ref::<tokio::task::JoinError>())
+                .is_some_and(tokio::task::JoinError::is_cancelled)
+        );
+    }
+}

@@ -12,12 +12,12 @@
 //!
 //! This generator therefore runs the committed
 //! `dist_fragmentation_wire_format` integration test
-//! (`crates/dreamvm-distribution/tests/dist_fragmentation_wire_format.rs`),
+//! (`crates/dreamvm-cluster/tests/dist_fragmentation_wire_format.rs`),
 //! which asserts the wire framing and ETF encoding match OTP's layout. Live
 //! two-node handshake and control-opcode conformance are covered by
-//! `crates/dreamvm-distribution/tests/core_dist_e2e.rs`.
+//! `crates/dreamvm-cluster/tests/core_dist_e2e.rs`.
 //!
-//! See ADR 0008 and `docs/crates/dreamvm-distribution.md`.
+//! See ADR 0008 and `docs/crates/dreamvm-cluster.md`.
 
 use std::process::Command;
 
@@ -43,7 +43,7 @@ pub fn gen_distribution_oracle() -> Result<(), String> {
         .args([
             "test",
             "-p",
-            "dreamvm-distribution",
+            "dreamvm-cluster",
             "--test",
             ROUNDTRIP_TEST,
         ])

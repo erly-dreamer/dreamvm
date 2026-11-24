@@ -26,12 +26,18 @@ beam = [
     "dreamvm-core-actor/beam",
 ]
 test-observability = ["beam"]
+cluster = ["dep:dreamvm-cluster", "dreamvm-cluster/distribution"]
+tls = ["dreamvm-cluster?/tls"]
+quic = ["tls", "dreamvm-cluster?/quic"]
+dist-tls = ["cluster", "tls"]
+dist-quic = ["cluster", "quic"]
 
 [dependencies]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
+dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", default-features = false, optional = true }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
 dreamvm = { path = "../dreamvm", default-features = false, optional = true }
@@ -57,9 +63,11 @@ futures-util = { workspace = true }
 [dev-dependencies]
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
-dreamvm-test-support = { path = "../dreamvm-test-support" }
+dreamvm-test-support = { path = "../dreamvm-test-support", features = ["epmd"] }
+rcgen = { workspace = true }
 sha2 = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 zip = { workspace = true }
 trybuild = { workspace = true }
 

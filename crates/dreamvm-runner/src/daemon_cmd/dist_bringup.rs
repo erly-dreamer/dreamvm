@@ -17,8 +17,8 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::etf_wire::SharedLocalFunResolver;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_node::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
-use dreamvm_node::{
+use dreamvm_cluster::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
+use dreamvm_cluster::{
     EpmdLease, NodeBringup, NodeStartError, NodeStartOptions, PreparedNode, StartedNode,
 };
 use erly_symbols::NodeName;
