@@ -4,22 +4,24 @@
 //! parsing/formatting, zero-`Vec` `iolist_size/1` traversal, and zero-copy
 //! `BifCtx::split_young_for_write` list construction.
 
-use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-use dreamvm_core_heap::compare::{beam_cmp_in_heap_with_atom_table, beam_eq_exact_in_heap};
+use dreamvm_core_heap::compare::{
+    beam_cmp_in_heap_with_atom_table, beam_eq_exact_in_heap_with_atom_table,
+};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{
+    alloc_empty_hamt_raw, hamt_get_in_heap_with_atoms, hamt_insert_raw_with_atoms,
+};
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_slice};
 use dreamvm_core_word::{
-    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
-    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_BYTE_MASK,
-    IMM_PID_TAG, IMM_PORT_TAG, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
-    TAG_TUPLE,
+    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
+    HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderSubtag, HeaderWord, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use dreamvm_core_bif::registry::{CoreBifEntry, CoreBifEnv};
@@ -40,18 +42,6 @@ const fn is_immediate_word(w: RawWord) -> bool {
 const fn is_cons_word(w: RawWord) -> bool {
     (w.0 & TAG_MASK) == TAG_CONS
         || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
-}
-
-#[inline(always)]
-const fn is_tuple_word(w: RawWord) -> bool {
-    (w.0 & TAG_MASK) == TAG_TUPLE
-        || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_TUPLE)
-}
-
-#[inline(always)]
-const fn is_boxed_word(w: RawWord) -> bool {
-    (w.0 & TAG_MASK) == TAG_BOXED
-        || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_BOXED)
 }
 
 /// Static zero-`dyn` table of extended OTP 29 stdlib BIFs (`erlang`, `lists`, `maps`, `erts_internal`).
@@ -1419,7 +1409,7 @@ pub fn bif_maps_from_list<'call>(
 
     let mut hamt = alloc_empty_hamt_raw(&mut ctx.heap);
     for (k, v) in unique {
-        match hamt_insert_raw(&mut ctx.heap, hamt, k, v) {
+        match hamt_insert_raw_with_atoms(&mut ctx.heap, atoms, hamt, k, v) {
             Ok(next) => hamt = next,
             Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
         }
@@ -1499,7 +1489,7 @@ fn bif_erts_internal_map_next_with_atoms<'call>(
             cur = cell[1];
             // OTP raises `badarg` for an ordered iterator key the map lacks.
             let found = if is_trie {
-                dreamvm_core_heap::hamt::hamt_get_in_heap(&ctx.heap, map, key).ok()
+                hamt_get_in_heap_with_atoms(&ctx.heap, atoms, map, key).ok()
             } else {
                 pairs
                     .iter()
@@ -2576,370 +2566,12 @@ pub(crate) fn collect_map_pairs_in_heap(
     dreamvm_core_heap::etf_wire::collect_map_pairs_iter(heap, map).ok_or(BifErr::BadMap)
 }
 
-#[derive(Clone, Copy)]
-struct BitstringCursor {
-    root_bin: RawWord,
-    base_bit_off: usize,
-    total_bits: usize,
-}
-
-fn inspect_bitstring_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<BitstringCursor> {
-    let tail = heap.object_tail(raw, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => {
-            let bytes = validate_root_bin_len(heap, raw)?;
-            Some(BitstringCursor {
-                root_bin: raw,
-                base_bit_off: 0,
-                total_bits: bytes.checked_mul(8)?,
-            })
-        }
-        HDR_SUB_BIN => {
-            let sub = tail.first_chunk::<4>()?;
-            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-            let orig_bytes = validate_root_bin_len(heap, sub[1])?;
-            let orig_bits = orig_bytes.checked_mul(8)?;
-            let base_bit_off = (sub[2].0 as usize)
-                .checked_mul(8)?
-                .checked_add(bit_off_rem as usize)?;
-            let total_bits = (sub[3].0 as usize)
-                .checked_mul(8)?
-                .checked_add(bit_len_rem as usize)?;
-            if base_bit_off.checked_add(total_bits)? > orig_bits {
-                return None;
-            }
-            Some(BitstringCursor {
-                root_bin: sub[1],
-                base_bit_off,
-                total_bits,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn read_root_bit_chunk(
-    heap: &HeapMut<'_>,
-    root_bin: RawWord,
-    bit_off: usize,
-    n_bits: usize,
-) -> u64 {
-    let Some(tail) = heap.object_tail(root_bin, TAG_BOXED) else {
-        return 0;
-    };
-    let Some(&hdr_w) = tail.first() else {
-        return 0;
-    };
-    let hdr = hdr_w.0;
-    let total = RawWord::header_payload(hdr);
-    let read_byte = |b_idx: usize| -> u8 {
-        match hdr & HDR_SUBTAG_MASK {
-            HDR_REFC_BIN => tail
-                .get(1)
-                .and_then(|id| heap.bins.get_slice(id.0 as u32, total))
-                .and_then(|s| s.get(b_idx))
-                .copied()
-                .unwrap_or(0),
-            HDR_HEAP_BIN => {
-                let w = tail.get(1 + (b_idx >> 3)).map_or(0, |rw| rw.0);
-                ((w >> ((b_idx & 7) * 8)) & 0xFF) as u8
-            }
-            _ => 0,
-        }
-    };
-    let mut acc = 0u64;
-    let mut cur = bit_off;
-    let mut rem = n_bits;
-    while rem > 0 {
-        let b_idx = cur >> 3;
-        let b_off = cur & 7;
-        let avail = 8 - b_off;
-        let take = rem.min(avail);
-        let byte = read_byte(b_idx);
-        let shifted = (byte >> (avail - take)) & ((1u16 << take) - 1) as u8;
-        acc = (acc.unbounded_shl(take as u32)) | u64::from(shifted);
-        cur += take;
-        rem -= take;
-    }
-    acc
-}
-
-fn cmp_bitstrings_in_heap(heap: &HeapMut<'_>, a: BitstringCursor, b: BitstringCursor) -> Ordering {
-    let common = a.total_bits.min(b.total_bits);
-    let mut pos = 0usize;
-    while pos < common {
-        let take = (common - pos).min(64);
-        let wa = read_root_bit_chunk(heap, a.root_bin, a.base_bit_off + pos, take);
-        let wb = read_root_bit_chunk(heap, b.root_bin, b.base_bit_off + pos, take);
-        if wa != wb {
-            return wa.cmp(&wb);
-        }
-        pos += take;
-    }
-    a.total_bits.cmp(&b.total_bits)
-}
-
-fn read_float_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<f64> {
-    let tail = heap.object_tail(raw, TAG_BOXED)?;
-    let pair = tail.first_chunk::<2>()?;
-    if (pair[0].0 & HDR_SUBTAG_MASK) != HDR_FLOAT {
-        return None;
-    }
-    Some(f64::from_bits(pair[1].0))
-}
-
-#[derive(Clone, Copy)]
-enum IntKeyView<'a> {
-    Small(i64),
-    Big { neg: bool, limbs: &'a [RawWord] },
-}
-
-fn as_int_key<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<IntKeyView<'a>> {
-    if let Some(i) = raw.as_small() {
-        return Some(IntKeyView::Small(i));
-    }
-    let (neg, limbs) = read_bigint_in_heap(heap, raw)?;
-    Some(IntKeyView::Big { neg, limbs })
-}
-
-fn cmp_mag_slices(a: &[RawWord], b: &[RawWord]) -> Ordering {
-    let mut na = a.len();
-    while na > 0 && a.get(na - 1).is_some_and(|w| w.0 == 0) {
-        na -= 1;
-    }
-    let mut nb = b.len();
-    while nb > 0 && b.get(nb - 1).is_some_and(|w| w.0 == 0) {
-        nb -= 1;
-    }
-    if na != nb {
-        return na.cmp(&nb);
-    }
-    for i in (0..na).rev() {
-        let wa = a.get(i).map_or(0, |w| w.0);
-        let wb = b.get(i).map_or(0, |w| w.0);
-        if wa != wb {
-            return wa.cmp(&wb);
-        }
-    }
-    Ordering::Equal
-}
-
-fn cmp_int_keys(a: IntKeyView<'_>, b: IntKeyView<'_>) -> Ordering {
-    match (a, b) {
-        (IntKeyView::Small(ia), IntKeyView::Small(ib)) => ia.cmp(&ib),
-        (IntKeyView::Small(ia), IntKeyView::Big { neg, limbs }) => {
-            let sa = [RawWord(ia.unsigned_abs())];
-            let a_neg = ia < 0;
-            if a_neg != neg {
-                return if a_neg {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-            let mc = cmp_mag_slices(if ia == 0 { &[] } else { &sa }, limbs);
-            if a_neg { mc.reverse() } else { mc }
-        }
-        (IntKeyView::Big { neg, limbs }, IntKeyView::Small(ib)) => {
-            cmp_int_keys(IntKeyView::Small(ib), IntKeyView::Big { neg, limbs }).reverse()
-        }
-        (IntKeyView::Big { neg: na, limbs: la }, IntKeyView::Big { neg: nb, limbs: lb }) => {
-            if na != nb {
-                return if na {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-            let mc = cmp_mag_slices(la, lb);
-            if na { mc.reverse() } else { mc }
-        }
-    }
-}
-
-/// Exact structural equality (`=:=`) over `&HeapMut<'_>` supporting `TAG_OVERFLOW`, `+0.0 =/= -0.0`,
-/// `HDR_BIG_INT`, `SubBin` bitstrings, `Tuple`, `Cons`, `FlatMap`/`HAMT`, `Closure`, and `LocalRef`
-/// with an explicit work-stack (`0` Rust call-stack recursion).
+#[inline]
 fn heap_term_eq_exact(
     heap: &HeapMut<'_>,
     atoms: Option<&AtomTable>,
     a_root: RawWord,
     b_root: RawWord,
 ) -> bool {
-    if a_root == b_root {
-        return true;
-    }
-    let mut stack: Vec<(RawWord, RawWord)> = vec![(a_root, b_root)];
-    while let Some((mut a, mut b)) = stack.pop() {
-        while is_cons_word(a) && is_cons_word(b) {
-            if a == b {
-                break;
-            }
-            let (Some(pa), Some(pb)) = (
-                heap.object_tail(a, TAG_CONS).and_then(|s| s.get(..2)),
-                heap.object_tail(b, TAG_CONS).and_then(|s| s.get(..2)),
-            ) else {
-                return false;
-            };
-            if pa[0] != pb[0] {
-                stack.push((pa[0], pb[0]));
-            }
-            a = pa[1];
-            b = pb[1];
-        }
-        if a == b {
-            continue;
-        }
-        if is_tuple_word(a) && is_tuple_word(b) {
-            let (Some(ta), Some(tb)) = (
-                heap.object_tail(a, TAG_TUPLE),
-                heap.object_tail(b, TAG_TUPLE),
-            ) else {
-                return false;
-            };
-            let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
-                return false;
-            };
-            if (ha.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || ha != hb {
-                return false;
-            }
-            let arity = RawWord::header_payload(ha.0);
-            let (Some(ea), Some(eb)) = (ta.get(1..1 + arity), tb.get(1..1 + arity)) else {
-                return false;
-            };
-            for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
-                if x != y {
-                    stack.push((x, y));
-                }
-            }
-            continue;
-        }
-        if let (Some(fa), Some(fb)) = (read_float_in_heap(heap, a), read_float_in_heap(heap, b)) {
-            if fa.to_bits() != fb.to_bits() {
-                return false;
-            }
-            continue;
-        }
-        if let (Some(ia), Some(ib)) = (as_int_key(heap, a), as_int_key(heap, b)) {
-            if cmp_int_keys(ia, ib) != Ordering::Equal {
-                return false;
-            }
-            continue;
-        }
-        if let (Some(ba), Some(bb)) = (
-            inspect_bitstring_in_heap(heap, a),
-            inspect_bitstring_in_heap(heap, b),
-        ) {
-            if a.total_bits_eq_check(&ba, &bb)
-                && cmp_bitstrings_in_heap(heap, ba, bb) == Ordering::Equal
-            {
-                continue;
-            }
-            return false;
-        }
-        if is_boxed_word(a)
-            && is_boxed_word(b)
-            && let (Some(ta), Some(tb)) = (
-                heap.object_tail(a, TAG_BOXED),
-                heap.object_tail(b, TAG_BOXED),
-            )
-            && let (Some(&ha), Some(&hb)) = (ta.first(), tb.first())
-        {
-            let sa = ha.0 & HDR_SUBTAG_MASK;
-            let sb = hb.0 & HDR_SUBTAG_MASK;
-            if matches!(sa, HDR_FLATMAP | HDR_HAMT_NODE)
-                && matches!(sb, HDR_FLATMAP | HDR_HAMT_NODE)
-            {
-                let (Ok(mut pa), Ok(mut pb)) = (
-                    collect_map_pairs_in_heap(heap, a),
-                    collect_map_pairs_in_heap(heap, b),
-                ) else {
-                    return false;
-                };
-                if pa.len() != pb.len() {
-                    return false;
-                }
-                pa.sort_by(|(ka, _), (kb, _)| {
-                    beam_cmp_in_heap_with_atom_table(heap, atoms, *ka, *kb, true)
-                });
-                pb.sort_by(|(ka, _), (kb, _)| {
-                    beam_cmp_in_heap_with_atom_table(heap, atoms, *ka, *kb, true)
-                });
-                for ((ka_i, va_i), (kb_i, vb_i)) in pa.into_iter().zip(pb).rev() {
-                    stack.push((va_i, vb_i));
-                    stack.push((ka_i, kb_i));
-                }
-                continue;
-            }
-            if sa == sb && sa == HDR_LOCAL_REF {
-                if ta.get(1) == tb.get(1) {
-                    continue;
-                }
-                return false;
-            }
-            if sa == sb && sa == HDR_COLD_HANDLE {
-                if ha == hb && ta.get(1) == tb.get(1) {
-                    continue;
-                }
-                return false;
-            }
-            if sa == sb && sa == HDR_EXTERNAL_ID {
-                if beam_eq_exact_in_heap(heap, a, b) {
-                    continue;
-                }
-                return false;
-            }
-            if sa == sb && sa == HDR_NATIVE_REC {
-                if ha == hb && ta.get(1) == tb.get(1) {
-                    let len = RawWord::header_payload(ha.0);
-                    if len == 0 {
-                        continue;
-                    }
-                    if let (Some(ka), Some(kb), Some(va), Some(vb)) = (
-                        ta.get(2)
-                            .and_then(|&kw| heap.object_tail(kw, TAG_TUPLE))
-                            .and_then(|t| t.get(1..1 + len)),
-                        tb.get(2)
-                            .and_then(|&kw| heap.object_tail(kw, TAG_TUPLE))
-                            .and_then(|t| t.get(1..1 + len)),
-                        ta.get(3..3 + len),
-                        tb.get(3..3 + len),
-                    ) && ka == kb
-                    {
-                        for (&x, &y) in va.iter().zip(vb.iter()).rev() {
-                            stack.push((x, y));
-                        }
-                        continue;
-                    }
-                }
-                return false;
-            }
-            if sa == sb && sa == HDR_CLOSURE && ha == hb {
-                let env_len = RawWord::header_payload(ha.0);
-                if ta.get(1) == tb.get(1)
-                    && let (Some(ea), Some(eb)) = (ta.get(2..2 + env_len), tb.get(2..2 + env_len))
-                {
-                    for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
-                        stack.push((x, y));
-                    }
-                    continue;
-                }
-                return false;
-            }
-        }
-        return false;
-    }
-    true
-}
-
-trait BitLenEqExt {
-    fn total_bits_eq_check(self, a: &BitstringCursor, b: &BitstringCursor) -> bool;
-}
-
-impl BitLenEqExt for RawWord {
-    #[inline(always)]
-    fn total_bits_eq_check(self, a: &BitstringCursor, b: &BitstringCursor) -> bool {
-        a.total_bits == b.total_bits
-    }
+    beam_eq_exact_in_heap_with_atom_table(heap, atoms, a_root, b_root)
 }

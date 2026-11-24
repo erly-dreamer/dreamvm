@@ -4,23 +4,25 @@
 use crate::yielding_maps;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
+use dreamvm_core_heap::compare::beam_eq_exact_in_heap_with_atom_table;
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw, find_atom_key_fast,
 };
 use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_insert_raw, hamt_take_with_atoms_raw, hamt_update_existing_raw,
+    alloc_empty_hamt_raw, hamt_insert_raw_with_atoms, hamt_take_with_atoms_raw,
+    hamt_update_existing_raw_with_atoms,
 };
 use dreamvm_core_heap::region::{HeapErr, compute_flatmap_flags};
-use dreamvm_core_heap::term_cmp::{map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::term_cmp::{map_key_cmp, term_eq_exact_with_atoms};
 use dreamvm_core_word::{
-    ATOM_ERROR, FLATMAP_FLAG_ALL_ATOMS, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderWord, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_ERROR, AtomTable, FLATMAP_FLAG_ALL_ATOMS, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK,
+    HDR_TUPLE, HeaderWord, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 #[inline]
 fn find_flatmap_key_in_heap(
     heap: &dreamvm_core_heap::region::HeapMut<'_>,
+    atoms: Option<&AtomTable>,
     keys: &[RawWord],
     key: RawWord,
 ) -> Option<usize> {
@@ -30,7 +32,7 @@ fn find_flatmap_key_in_heap(
         keys.iter().position(|&k| k == key)
     } else {
         keys.iter()
-            .position(|&k| beam_eq_exact_in_heap(heap, k, key))
+            .position(|&k| beam_eq_exact_in_heap_with_atom_table(heap, atoms, k, key))
     }
 }
 
@@ -58,7 +60,13 @@ fn cbif_maps_update<'call>(
     };
 
     match hdr & HDR_SUBTAG_MASK {
-        HDR_HAMT_NODE => match hamt_update_existing_raw(&mut env.ctx.heap, map_w, key_w, val_w) {
+        HDR_HAMT_NODE => match hamt_update_existing_raw_with_atoms(
+            &mut env.ctx.heap,
+            Some(env.atoms),
+            map_w,
+            key_w,
+            val_w,
+        ) {
             Ok(Some(updated)) => BifRet::ok(BifVal::from_raw_unchecked_call(updated)),
             Ok(None) => {
                 env.bad_culprit = key_w;
@@ -110,7 +118,7 @@ fn cbif_maps_update<'call>(
                     env.bad_culprit = map_w;
                     return BifRet::err(BifErr::BadMap);
                 };
-                let Some(pos) = find_flatmap_key_in_heap(heap, keys, key_w) else {
+                let Some(pos) = find_flatmap_key_in_heap(heap, Some(env.atoms), keys, key_w) else {
                     env.bad_culprit = key_w;
                     return BifRet::err(BifErr::BadKey);
                 };
@@ -231,7 +239,7 @@ fn cbif_maps_take<'call>(
                     env.bad_culprit = map_w;
                     return BifRet::err(BifErr::BadMap);
                 };
-                let Some(pos) = find_flatmap_key_in_heap(heap, keys, key_w) else {
+                let Some(pos) = find_flatmap_key_in_heap(heap, Some(env.atoms), keys, key_w) else {
                     return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR)));
                 };
                 let vals = &map_words[2..2 + arity];
@@ -326,7 +334,7 @@ fn cbif_maps_from_keys<'call>(
         let mut write = 0usize;
         for read_idx in 0..slice.len() {
             let k = slice[read_idx];
-            if write > 0 && term_eq_exact(&read, slice[write - 1], k) {
+            if write > 0 && term_eq_exact_with_atoms(&read, Some(env.atoms), slice[write - 1], k) {
                 slice[write - 1] = k;
             } else {
                 slice[write] = k;
@@ -354,7 +362,7 @@ fn cbif_maps_from_keys<'call>(
     } else {
         let mut acc = alloc_empty_hamt_raw(heap);
         for &k in unique_keys {
-            match hamt_insert_raw(heap, acc, k, val_w) {
+            match hamt_insert_raw_with_atoms(heap, Some(env.atoms), acc, k, val_w) {
                 Ok(next) => acc = next,
                 Err(_) => return BifRet::err(BifErr::SystemLimit),
             }

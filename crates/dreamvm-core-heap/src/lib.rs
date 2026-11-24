@@ -447,6 +447,14 @@ pub mod term_size;
 #[forbid(unsafe_code)]
 pub mod term_printer;
 
+pub use compare::{beam_eq_exact_in_heap_with_atom_table, beam_eq_exact_with_atom_table};
+pub use ets_full::hash_term_exact_with_funs;
+pub use hamt::{
+    hamt_get_in_heap_with_atoms, hamt_get_with_atoms, hamt_insert_raw_with_atoms,
+    hamt_remove_raw_with_atoms,
+};
+pub use term_cmp::term_eq_exact_with_atoms;
+
 pub use match_spec::{
     CompiledMatchSpecAccel, MATCH_SPEC_JIT_HOT_THRESHOLD, MS_JIT_FALLBACK_INTERP,
     MS_JIT_MATCH_ALL_BINDINGS, MS_JIT_MATCH_TRUE, MS_JIT_MATCH_TUPLE, MS_JIT_MATCH_WHOLE_ROW,

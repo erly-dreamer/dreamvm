@@ -341,6 +341,16 @@ pub fn flatmap_or_hamt_get_in_heap(
     map_raw: RawWord,
     target_key: RawWord,
 ) -> Result<RawWord, HeapErr> {
+    flatmap_or_hamt_get_in_heap_with_atoms(heap, None, map_raw, target_key)
+}
+
+/// [`flatmap_or_hamt_get_in_heap`] resolving local closure keys via `AtomTable::fun_table()`.
+pub fn flatmap_or_hamt_get_in_heap_with_atoms(
+    heap: &HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    map_raw: RawWord,
+    target_key: RawWord,
+) -> Result<RawWord, HeapErr> {
     let Some(tail) = heap.object_tail(map_raw, TAG_BOXED) else {
         return Err(HeapErr::BadMap);
     };
@@ -348,7 +358,7 @@ pub fn flatmap_or_hamt_get_in_heap(
         return Err(HeapErr::BadMap);
     };
     if (hdr_word.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
-        return crate::hamt::hamt_get_in_heap(heap, map_raw, target_key);
+        return crate::hamt::hamt_get_in_heap_with_atoms(heap, atoms, map_raw, target_key);
     }
     if (hdr_word.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP {
         return Err(HeapErr::BadMap);
@@ -384,7 +394,9 @@ pub fn flatmap_or_hamt_get_in_heap(
             .ok_or(HeapErr::BadKey)?
     } else {
         keys.iter()
-            .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, k, target_key))
+            .position(|&k| {
+                crate::compare::beam_eq_exact_in_heap_with_atom_table(heap, atoms, k, target_key)
+            })
             .ok_or(HeapErr::BadKey)?
     };
     Ok(map_words[2 + val_idx])

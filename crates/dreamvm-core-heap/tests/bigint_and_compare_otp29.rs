@@ -27,9 +27,11 @@ use dreamvm_core_heap::ets_full::{
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, dream_map_hash64, dream_map_hash64_with_funs, hamt_get_in_heap,
-    hamt_insert_raw, map_put_raw,
+    hamt_get_in_heap_with_atoms, hamt_insert_raw, hamt_insert_raw_with_atoms,
+    hamt_remove_raw_with_atoms, map_put_raw,
 };
 use dreamvm_core_heap::portable_hash::phash2_turn_read;
+use dreamvm_core_heap::term_cmp::map_get_general_with_atoms;
 use dreamvm_core_heap::{HeapErr, HeapMut, RegionOwner};
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN,
@@ -1613,12 +1615,12 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
     );
     atoms.attach_fun_table(funs);
 
-    let mut owner = RegionOwner::with_capacity(256, 0);
+    let mut owner = RegionOwner::with_capacity(4096, 0);
     let mut loaded_fun = RawWord::nil();
     let mut wire_fun_a = RawWord::nil();
     let mut wire_fun_diff_creator = RawWord::nil();
     let mut wire_fun_diff_uniq = RawWord::nil();
-    let mut wire_fun_diff_env = RawWord::nil();
+    let mut hamt_with_loaded = RawWord::nil();
 
     owner
         .with_heap_mut(|heap| {
@@ -1652,7 +1654,8 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
             wire_fun_diff_creator =
                 alloc_wire(heap, 1, 9, &uniq1, RawWord::local_pid(0, 1, 99), env_a);
             wire_fun_diff_uniq = alloc_wire(heap, 1, 0, &uniq2, RawWord::local_pid(0, 1, 1), env_b);
-            wire_fun_diff_env = alloc_wire(heap, 1, 0, &uniq1, RawWord::local_pid(0, 1, 1), env_c);
+            let wire_fun_diff_env =
+                alloc_wire(heap, 1, 0, &uniq1, RawWord::local_pid(0, 1, 1), env_c);
 
             // 1. Two `WIRE_FUN`s differing only in `creator_pid` / `old_index` are `=:=` even without `AtomTable`.
             assert!(beam_eq_exact_in_heap(
@@ -1707,7 +1710,7 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
                 hash_term_exact_with_funs(&*heap, wire_fun_a, atoms.fun_table())
             );
 
-            // 4. HAMT lookup of `wire_fun_diff_creator` finds entry inserted under `wire_fun_a`.
+            // 4. HAMT lookup, update, & remove with `AtomTable`: `HAS_MOD_ID` <-> `WIRE_FUN`.
             let empty_hamt = alloc_empty_hamt_raw(heap);
             let h1 = hamt_insert_raw(heap, empty_hamt, wire_fun_a, RawWord::small(777)).unwrap();
             assert_eq!(
@@ -1715,6 +1718,55 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
                 Ok(RawWord::small(777))
             );
             assert!(hamt_get_in_heap(heap, h1, wire_fun_diff_uniq).is_err());
+
+            // Populate >32 keys so HAMT stays above `MAX_FLATMAP_ARITY` across `remove`.
+            let mut h_loaded = empty_hamt;
+            for k in 0..34i64 {
+                h_loaded = hamt_insert_raw_with_atoms(
+                    heap,
+                    Some(&atoms),
+                    h_loaded,
+                    RawWord::small(k),
+                    RawWord::small(k),
+                )
+                .unwrap();
+            }
+            h_loaded = hamt_insert_raw_with_atoms(
+                heap,
+                Some(&atoms),
+                h_loaded,
+                loaded_fun,
+                RawWord::small(888),
+            )
+            .unwrap();
+            assert_eq!(
+                hamt_get_in_heap_with_atoms(heap, Some(&atoms), h_loaded, wire_fun_a),
+                Ok(RawWord::small(888))
+            );
+            // Overwrite via `WIRE_FUN`, then read back via `HAS_MOD_ID`.
+            let h_overwritten = hamt_insert_raw_with_atoms(
+                heap,
+                Some(&atoms),
+                h_loaded,
+                wire_fun_diff_creator,
+                RawWord::small(999),
+            )
+            .unwrap();
+            assert_eq!(
+                hamt_get_in_heap_with_atoms(heap, Some(&atoms), h_overwritten, loaded_fun),
+                Ok(RawWord::small(999))
+            );
+            // Remove via `WIRE_FUN`, verify `HAS_MOD_ID` is absent.
+            let h_removed =
+                hamt_remove_raw_with_atoms(heap, Some(&atoms), h_overwritten, wire_fun_a)
+                    .unwrap()
+                    .expect("key must exist for removal");
+            assert!(
+                hamt_get_in_heap_with_atoms(heap, Some(&atoms), h_removed, loaded_fun).is_err()
+            );
+
+            // Retain `h_loaded` to verify `TurnRead` `map_get_general_with_atoms`.
+            hamt_with_loaded = h_loaded;
 
             // 5. ETS Set / Bag / OrderedSet find `wire_fun_a` when inserted as `loaded_fun`!
             for table_type in [
@@ -1758,6 +1810,10 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
                 loaded_fun,
                 wire_fun_a
             ));
+            assert_eq!(
+                map_get_general_with_atoms(read, Some(&atoms), hamt_with_loaded, wire_fun_a, None),
+                Ok(Some(RawWord::small(888)))
+            );
             let h_loaded = phash2_turn_read(read, &atoms, loaded_fun).unwrap();
             let h_wire = phash2_turn_read(read, &atoms, wire_fun_a).unwrap();
             let h_wire_diff = phash2_turn_read(read, &atoms, wire_fun_diff_creator).unwrap();

@@ -7,7 +7,7 @@
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
 use dreamvm_core_heap::hamt::{
-    HamtBulk, HamtMerge, HamtWalk, MergeSlice, alloc_hamt_from_pairs, map_put_raw,
+    HamtBulk, HamtMerge, HamtWalk, MergeSlice, alloc_hamt_from_pairs, map_put_raw_with_atoms,
 };
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
@@ -172,7 +172,7 @@ impl CoreYieldingBif for FromList {
     fn step(
         &mut self,
         ctx: &mut BifCtx<'_>,
-        _atoms: &AtomTable,
+        atoms: &AtomTable,
         _resources: &mut ColdResourceTable,
         roots: &mut ProcWordVec,
         reductions_budget: u32,
@@ -215,7 +215,11 @@ impl CoreYieldingBif for FromList {
                         failed = true;
                         break;
                     };
-                    if self.bulk.add(&ctx.heap, roots, PAIRS, k, v).is_err() {
+                    if self
+                        .bulk
+                        .add_with_atoms(&ctx.heap, Some(atoms), roots, PAIRS, k, v)
+                        .is_err()
+                    {
                         failed = true;
                         break;
                     }
@@ -233,7 +237,7 @@ impl CoreYieldingBif for FromList {
                     };
                 }
                 if self.bulk.len() <= MAX_FLATMAP_ARITY {
-                    return match small_map(&mut ctx.heap, &self.bulk, roots) {
+                    return match small_map(&mut ctx.heap, Some(atoms), &self.bulk, roots) {
                         Some(map) => CoreYieldStep::Complete {
                             result: map,
                             reductions,
@@ -245,7 +249,9 @@ impl CoreYieldingBif for FromList {
                 CoreYieldStep::Yielded { reductions }
             }
             FromListPhase::Build { built_leaves } => {
-                let built = self.bulk.build(&mut ctx.heap, roots, PAIRS, budget);
+                let built =
+                    self.bulk
+                        .build_with_atoms(&mut ctx.heap, Some(atoms), roots, PAIRS, budget);
                 let leaves = self.bulk.leaves_built();
                 self.phase = FromListPhase::Build {
                     built_leaves: leaves,
@@ -266,11 +272,16 @@ impl CoreYieldingBif for FromList {
     }
 }
 
-fn small_map(heap: &mut HeapMut<'_>, bulk: &HamtBulk, roots: &ProcWordVec) -> Option<RawWord> {
+fn small_map(
+    heap: &mut HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    bulk: &HamtBulk,
+    roots: &ProcWordVec,
+) -> Option<RawWord> {
     let pairs: Vec<(RawWord, RawWord)> = bulk.pairs(roots, PAIRS).collect();
     let mut map = alloc_flatmap_pairs_raw(heap, &[]).ok()?;
     for (k, v) in pairs {
-        map = map_put_raw(heap, map, k, v).ok()?;
+        map = map_put_raw_with_atoms(heap, atoms, map, k, v).ok()?;
     }
     Some(map)
 }
@@ -411,14 +422,17 @@ impl CoreYieldingBif for Merge {
     fn step(
         &mut self,
         ctx: &mut BifCtx<'_>,
-        _atoms: &AtomTable,
+        atoms: &AtomTable,
         _resources: &mut ColdResourceTable,
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
         self.merge.set_words(&roots[MERGE_WORDS..]);
         let iterations = u64::from(reductions_budget.max(1)) << MAP_ITEMS_PER_RED_SHIFT;
-        let (slice, used) = match self.merge.run(&mut ctx.heap, iterations) {
+        let (slice, used) = match self
+            .merge
+            .run_with_atoms(&mut ctx.heap, Some(atoms), iterations)
+        {
             Ok(done) => done,
             Err(_) => {
                 return CoreYieldStep::Failed {

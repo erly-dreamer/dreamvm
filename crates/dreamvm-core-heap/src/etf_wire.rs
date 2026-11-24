@@ -3001,8 +3001,12 @@ struct HeapMutArena<'a, 'h> {
 }
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
-pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
-    build_hamt_iter(
+pub(crate) fn build_hamt_in_heap_with_funs(
+    heap: &mut HeapMut<'_>,
+    pairs: &[(RawWord, RawWord)],
+    funs: Option<&FunIdentityTable>,
+) -> RawWord {
+    build_hamt_iter_with_funs(
         &mut HeapMutArena {
             heap,
             local_funs: None,
@@ -3010,6 +3014,7 @@ pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawW
             exports: None,
         },
         pairs,
+        funs,
     )
 }
 
@@ -4593,10 +4598,6 @@ enum HamtBuildTask {
 
 /// Builds DREAM's 32-way CHAMP large-map trie over `pairs` (unique keys) without recursion
 /// and with zero `TAG_CONS` leaf allocations.
-fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -> RawWord {
-    build_hamt_iter_with_funs(arena, pairs, None)
-}
-
 fn build_hamt_iter_with_funs(
     arena: &mut impl DecodeArena,
     pairs: &[(RawWord, RawWord)],

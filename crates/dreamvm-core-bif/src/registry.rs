@@ -24,12 +24,16 @@ use dreamvm_core_heap::ets_full::{CounterOp, EtsTableType};
 use dreamvm_core_heap::flatmap::{
     alloc_flatmap_keys, alloc_flatmap_sharing_keys, alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, hamt_head_size, map_put_raw};
+use dreamvm_core_heap::hamt::{
+    alloc_hamt_from_pairs_with_atoms, hamt_head_size, hamt_remove_raw_with_atoms,
+    map_put_raw_with_atoms,
+};
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
 use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{
-    collect_map_pairs, map_get_general, map_key_cmp, term_eq_arith, term_eq_exact,
+    collect_map_pairs, map_get_general_with_atoms, map_key_cmp, term_eq_arith,
+    term_eq_exact_with_atoms,
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
@@ -2361,7 +2365,7 @@ fn cbif_lists_member<'call>(
             return BifRet::err(BifErr::BadArg);
         };
         // OTP `lists:member/2` matches with exact equality (`=:=`)!
-        if term_eq_exact(&read, needle, h.raw()) {
+        if term_eq_exact_with_atoms(&read, Some(env.atoms), needle, h.raw()) {
             return BifRet::ok(BifVal::atom(ATOM_TRUE));
         }
         cur = t.raw();
@@ -2454,7 +2458,7 @@ fn cbif_erlang_is_map_key<'call>(
     let map = args[1].raw();
     let lookup = {
         let read = env.turn_read();
-        map_get_general(&read, map, key, None)
+        map_get_general_with_atoms(&read, Some(env.atoms), map, key, None)
     };
     match lookup {
         Ok(Some(_)) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
@@ -2474,7 +2478,7 @@ fn cbif_maps_get_2<'call>(
     let map = args[1].raw();
     let lookup = {
         let read = env.turn_read();
-        map_get_general(&read, map, key, None)
+        map_get_general_with_atoms(&read, Some(env.atoms), map, key, None)
     };
     match lookup {
         Ok(Some(val)) => BifRet::ok(BifVal::from_raw_unchecked_call(val)),
@@ -2498,7 +2502,7 @@ fn cbif_maps_get_3<'call>(
     let default_val = args[2];
     let lookup = {
         let read = env.turn_read();
-        map_get_general(&read, map, key, None)
+        map_get_general_with_atoms(&read, Some(env.atoms), map, key, None)
     };
     match lookup {
         Ok(Some(val)) => BifRet::ok(BifVal::from_raw_unchecked_call(val)),
@@ -2518,7 +2522,7 @@ fn cbif_maps_find<'call>(
     let map = args[1].raw();
     let lookup = {
         let read = env.turn_read();
-        map_get_general(&read, map, key, None)
+        map_get_general_with_atoms(&read, Some(env.atoms), map, key, None)
     };
     match lookup {
         Ok(Some(val)) => {
@@ -2552,7 +2556,13 @@ fn cbif_maps_put<'call>(
         .and_then(|t| t.first())
         .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE);
     if is_hamt {
-        return BifRet::from_heap_result(map_put_raw(&mut env.ctx.heap, map, key, val));
+        return BifRet::from_heap_result(map_put_raw_with_atoms(
+            &mut env.ctx.heap,
+            Some(env.atoms),
+            map,
+            key,
+            val,
+        ));
     }
     if !key.is_direct_ptr() {
         let all_imm = {
@@ -2562,7 +2572,13 @@ fn cbif_maps_put<'call>(
                 .all(|(k, _)| !k.is_direct_ptr())
         };
         if all_imm {
-            return BifRet::from_heap_result(map_put_raw(&mut env.ctx.heap, map, key, val));
+            return BifRet::from_heap_result(map_put_raw_with_atoms(
+                &mut env.ctx.heap,
+                Some(env.atoms),
+                map,
+                key,
+                val,
+            ));
         }
     }
     let (pairs, replaced) = {
@@ -2570,7 +2586,7 @@ fn cbif_maps_put<'call>(
         let mut pairs = collect_map_pairs(&read, map);
         if let Some(pos) = pairs
             .iter()
-            .position(|(k, _)| term_eq_exact(&read, *k, key))
+            .position(|(k, _)| term_eq_exact_with_atoms(&read, Some(env.atoms), *k, key))
         {
             if pairs[pos].1 == val {
                 // OTP returns the map itself when the key already holds this value.
@@ -2619,7 +2635,7 @@ fn cbif_maps_remove<'call>(
         .and_then(|t| t.get(1))
         .and_then(|w| w.as_small());
     if trie_size.is_some_and(|size| size > 33) {
-        return match dreamvm_core_heap::hamt::hamt_remove_raw(&mut env.ctx.heap, map, key) {
+        return match hamt_remove_raw_with_atoms(&mut env.ctx.heap, Some(env.atoms), map, key) {
             Ok(Some(new_map)) => BifRet::ok(BifVal::from_raw_unchecked_call(new_map)),
             Ok(None) => BifRet::ok(args[1]),
             Err(e) => BifRet::from_heap_result(Err(e)),
@@ -2629,7 +2645,7 @@ fn cbif_maps_remove<'call>(
         let read = env.turn_read();
         let mut pairs = collect_map_pairs(&read, map);
         let orig_len = pairs.len();
-        pairs.retain(|(k, _)| !term_eq_exact(&read, *k, key));
+        pairs.retain(|(k, _)| !term_eq_exact_with_atoms(&read, Some(env.atoms), *k, key));
         if pairs.len() == orig_len {
             None
         } else {
@@ -2691,7 +2707,10 @@ fn cbif_maps_merge<'call>(
         let mut p1 = collect_map_pairs(&read, m1);
         let p2 = collect_map_pairs(&read, m2);
         for (k2, v2) in p2 {
-            if let Some(pos) = p1.iter().position(|(k1, _)| term_eq_exact(&read, *k1, k2)) {
+            if let Some(pos) = p1
+                .iter()
+                .position(|(k1, _)| term_eq_exact_with_atoms(&read, Some(env.atoms), *k1, k2))
+            {
                 p1[pos].1 = v2;
             } else {
                 p1.push((k2, v2));
@@ -2734,7 +2753,7 @@ fn build_map_from_sorted_pairs<'call>(
             &vals,
         ))
     } else {
-        let map = alloc_hamt_from_pairs(&mut env.ctx.heap, pairs);
+        let map = alloc_hamt_from_pairs_with_atoms(&mut env.ctx.heap, Some(env.atoms), pairs);
         BifRet::ok(BifVal::from_raw_unchecked_call(map))
     }
 }
@@ -4512,8 +4531,14 @@ mod adaptive_cost_tests {
             let mut hamt =
                 dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
             for i in 0..40 {
-                hamt =
-                    map_put_raw(&mut ctx.heap, hamt, RawWord::small(i), RawWord::small(i)).unwrap();
+                hamt = map_put_raw_with_atoms(
+                    &mut ctx.heap,
+                    None,
+                    hamt,
+                    RawWord::small(i),
+                    RawWord::small(i),
+                )
+                .unwrap();
             }
             let cons = ctx.heap.alloc_cons(RawWord::small(1), RawWord::nil());
 

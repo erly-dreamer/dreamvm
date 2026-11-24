@@ -65,6 +65,17 @@ instrumentation and is differential-tested. Native `function`,
 counters in `dreamvm-core-exec` and `dreamvm-core-jit`. `planned_native_coverage_matches_pinned_otp`
 in `dream_code_coverage_diff` is the ignored acceptance test.
 
+### Record off-heap message queue data
+
+`process_flag(message_queue_data, off_heap)` is not recorded and
+`process_info(Pid, message_queue_data)` raises `badarg`
+(`off_heap_mailbox_matches_pinned_otp`, ignored as known-red).
+
+### Close the remaining port link and backend gaps
+
+`process_info(Pid, monitored_by)` and `monitors` for another process are
+still empty lists.
+
 ### Restore default `socket` backend and scale classic `tcp_inet` / `udp_inet` polling
 
 Restore `{kernel, inet_backend} = socket` as DREAM's default so standard
@@ -279,6 +290,14 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   local references onto OTP's layout on encode and back on decode; the decoder
   can then reject this node's oversized first word as `dec_term` does
   (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
+- **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
+  to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
+  kills the child, and the uncaught-exception report then panics the VM in
+  `copy_owner_to_slab_rec` ("valid header in DetachedTerm::from_owner").
+  The same fun sent as a message runs correctly.
+- **Local fun equality after `binary_to_term`.** For a local fun `F`, even one
+  with no free variables, `binary_to_term(term_to_binary(F)) =:= F` is `false`
+  where OTP answers `true`.
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.

@@ -13,9 +13,9 @@ use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, re
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw_with_atoms};
 use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
-use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact_with_atoms};
 use dreamvm_core_heap::{BinBacking, TrackedBinBox};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_REFC_BIN,
@@ -111,7 +111,7 @@ fn sort_and_dedup_pairs(
     let mut write = 0usize;
     for idx in 0..pairs.len() {
         let (k, v) = pairs[idx];
-        if write > 0 && term_eq_exact(read, pairs[write - 1].0, k) {
+        if write > 0 && term_eq_exact_with_atoms(read, Some(atoms), pairs[write - 1].0, k) {
             pairs[write - 1].1 = v;
         } else {
             pairs[write] = (k, v);
@@ -152,7 +152,7 @@ fn build_map_from_pairs(
         let heap = &mut env.ctx.heap;
         let mut acc = alloc_empty_hamt_raw(heap);
         for (k, v) in pairs {
-            acc = hamt_insert_raw(heap, acc, k, v).ok()?;
+            acc = hamt_insert_raw_with_atoms(heap, Some(env.atoms), acc, k, v).ok()?;
         }
         Some(acc)
     }
