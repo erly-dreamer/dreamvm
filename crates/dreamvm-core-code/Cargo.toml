@@ -3,7 +3,7 @@ name = "dreamvm-core-code"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "64-bit bytecode instruction stream, inline-cache descriptors, BEAM loader, and transactional code server"
 
@@ -25,7 +25,7 @@ loader = [
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-dreamvm-resources = { path = "../dreamvm-resources", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev", optional = true }
 erly-beam = { workspace = true, features = ["disasm"], optional = true }
 erly-etf = { workspace = true }
 erly-inspect = { workspace = true }

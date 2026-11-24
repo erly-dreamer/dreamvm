@@ -3,7 +3,7 @@ name = "dreamvm-ets"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Erlang Term Storage tables, match specifications, and ownership lifecycle for DREAM"
 
@@ -11,7 +11,7 @@ description = "Erlang Term Storage tables, match specifications, and ownership l
 default = []
 
 [dependencies]
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }

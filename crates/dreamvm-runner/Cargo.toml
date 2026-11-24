@@ -3,7 +3,7 @@ name = "dreamvm-runner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = false
 license.workspace = true
 description = "Lean deployed runtime entrypoint, OTP/Elixir launcher, config resolver, and daemon runner for assembled DREAM executables"
 

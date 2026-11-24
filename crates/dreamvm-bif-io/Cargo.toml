@@ -3,7 +3,7 @@ name = "dreamvm-bif-io"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Filesystem, networking, os_mon, and Erlang port BIF implementations for DREAM"
 
@@ -25,13 +25,13 @@ ports = [
 
 [dependencies]
 chrono = { workspace = true, optional = true }
-dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"], optional = true }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0-dev", default-features = false, features = ["native-processes"], optional = true }
 dreamvm-core-bif = { workspace = true, optional = true }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true, optional = true }
 dreamvm-core-word = { workspace = true, optional = true }
-dreamvm-etf = { path = "../dreamvm-etf", optional = true }
-dreamvm-resources = { path = "../dreamvm-resources", optional = true }
+dreamvm-etf = { path = "../dreamvm-etf", version = "0.1.0-dev", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev", optional = true }
 erly-etf = { workspace = true, features = ["packet"], optional = true }
 erly-inspect = { workspace = true, optional = true }
 erly-symbols = { workspace = true, optional = true }

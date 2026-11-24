@@ -29,7 +29,7 @@ runs source bookkeeping while the queue is locked, and publishes a present
 event only after that commit. Refusal preserves the option and skips the
 callback; an empty option still runs the bookkeeping callback.
 
-Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 5 (see `crates/xtask/src/check_layers.rs`)
 
 `dreamvm-resources` is the sans-I/O home for native resource lifecycles and
 small pieces of VM-owned coordination state that several higher layers share.

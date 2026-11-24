@@ -3,19 +3,19 @@ name = "dreamvm-fiber"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Stackful Rust process fibers integrated with DREAM's scheduler"
 
 [dependencies]
 corosensei = "0.3.4"
 erly-symbols = { workspace = true }
-dreamvm-core-word = { path = "../dreamvm-core-word" }
-dreamvm-core-heap = { path = "../dreamvm-core-heap" }
-dreamvm-core-bif = { path = "../dreamvm-core-bif" }
-dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
-dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-core-word = { path = "../dreamvm-core-word", version = "0.1.0-dev" }
+dreamvm-core-heap = { path = "../dreamvm-core-heap", version = "0.1.0-dev" }
+dreamvm-core-bif = { path = "../dreamvm-core-bif", version = "0.1.0-dev" }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0-dev", default-features = false, features = ["native-processes"] }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
+dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev" }
 thiserror = { workspace = true }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate carries ONE

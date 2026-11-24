@@ -3,7 +3,7 @@ name = "dreamvm-bif-stdlib"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Erlang, stdlib, lists, maps, binary, unicode, math, re, zlib, asn1, and JSON BIF implementations for DREAM"
 
@@ -22,12 +22,12 @@ json = ["dep:num-bigint"]
 adler = { workspace = true }
 chrono = { workspace = true }
 crc32fast = { workspace = true }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
-dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
 erly-beam = { workspace = true }
 erly-etf = { workspace = true, features = ["packet"] }
 erly-symbols = { workspace = true }
