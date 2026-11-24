@@ -30,9 +30,28 @@ use target_lexicon::Triple;
 use crate::compiler::{
     ClosedCalleeSpec, ClosedExtCalleeMap, ClosedPureLeaf, PureBaseClause, detect_closed_pure_leaf,
     detect_pure_base_clause, is_fast_callable_func, is_whole_mod_module_info_or_dead,
-    lower_pc_range, make_entry_call_sig, make_fast_call_sig,
+    lower_pc_range, make_entry_call_sig, make_fast_call_sig, target_call_conv,
 };
 use crate::runtime::{JitCompileError, SafeLoaderError};
+
+/// Target and preemption configuration for offline AOT `.o` object emission.
+#[derive(Clone, Debug)]
+pub struct AotCompileOptions {
+    /// Explicit cross-target triple (`None` selects the host ISA).
+    pub target_triple: Option<Triple>,
+    /// Whether generated AOT code emits loop/call reduction preemption checks (`true` by default;
+    /// `false` for [`dreamvm_core_actor::SlicePreemptionPolicy::Cooperative`]).
+    pub preemption_enabled: bool,
+}
+
+impl Default for AotCompileOptions {
+    fn default() -> Self {
+        Self {
+            target_triple: None,
+            preemption_enabled: true,
+        }
+    }
+}
 
 /// Portable metadata describing the symbols and `.beam` identity of an AOT `.o` object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,21 +335,37 @@ impl ClosedWorldAotContext {
 }
 
 /// Compiles every admitted module in `modules` as a closed-world set (`--codegen aot-closed`),
-/// emitting linker-resolved `Linkage::Import` direct `call rel32` cross-module calls and
+/// emitting linker-resolved `Linkage::Import` direct `call rel32` / `bl` cross-module calls and
 /// inlining `<= 8`-instruction pure leaf callees across module boundaries.
 pub fn compile_closed_world_aot_modules(
     modules: &[&CodeModule],
     frozen_atoms: &FrozenAtomBase,
     target_triple: Option<Triple>,
 ) -> Result<Vec<AotCompiledObject>, JitCompileError> {
+    compile_closed_world_aot_modules_with_options(
+        modules,
+        frozen_atoms,
+        &AotCompileOptions {
+            target_triple,
+            preemption_enabled: true,
+        },
+    )
+}
+
+/// Compiles every admitted module in `modules` as a closed-world set using explicit [`AotCompileOptions`].
+pub fn compile_closed_world_aot_modules_with_options(
+    modules: &[&CodeModule],
+    frozen_atoms: &FrozenAtomBase,
+    options: &AotCompileOptions,
+) -> Result<Vec<AotCompiledObject>, JitCompileError> {
     let world = ClosedWorldAotContext::from_modules(modules, frozen_atoms);
     let mut out = Vec::with_capacity(modules.len());
     for &m in modules {
-        out.push(compile_module_aot_object_with_world(
+        out.push(compile_module_aot_object_with_options(
             m,
             frozen_atoms,
-            target_triple.clone(),
             Some(&world),
+            options,
         )?);
     }
     Ok(out)
@@ -354,6 +389,24 @@ pub fn compile_module_aot_object_with_world(
     target_triple: Option<Triple>,
     closed_world: Option<&ClosedWorldAotContext>,
 ) -> Result<AotCompiledObject, JitCompileError> {
+    compile_module_aot_object_with_options(
+        code_mod,
+        frozen_atoms,
+        closed_world,
+        &AotCompileOptions {
+            target_triple,
+            preemption_enabled: true,
+        },
+    )
+}
+
+/// Compiles `code_mod` offline against `frozen_atoms` using explicit [`AotCompileOptions`].
+pub fn compile_module_aot_object_with_options(
+    code_mod: &CodeModule,
+    frozen_atoms: &FrozenAtomBase,
+    closed_world: Option<&ClosedWorldAotContext>,
+    options: &AotCompileOptions,
+) -> Result<AotCompiledObject, JitCompileError> {
     if code_mod.insns.is_empty()
         || code_mod.insns.len() > JIT_FUNC_INSN_LIMIT
         || !code_mod.debug_line_sites.is_empty()
@@ -367,7 +420,9 @@ pub fn compile_module_aot_object_with_world(
     let float_atom_id = frozen_atoms.lookup("float");
     let phash2_atom_id = frozen_atoms.lookup("phash2");
     let lit_words: &[dreamvm_core_word::RawWord] = &code_mod.literal_pool[..];
-    let isa = build_aot_isa(target_triple)?;
+    let isa = build_aot_isa(options.target_triple.clone())?;
+    let entry_call_conv = target_call_conv(isa.triple());
+    let preemption_enabled = options.preemption_enabled;
 
     let stem = sanitize_symbol_stem(&module_name, &code_mod.raw_sha256);
     let obj_builder = ObjectBuilder::new(
@@ -385,7 +440,7 @@ pub fn compile_module_aot_object_with_world(
         }
     }
 
-    let sig_entry = make_entry_call_sig();
+    let sig_entry = make_entry_call_sig(entry_call_conv);
     let sig_fast = make_fast_call_sig();
     let entry_symbol = format!("dreamvm_aot_entry_{stem}");
     let entry_func_id = obj_mod
@@ -504,6 +559,8 @@ pub fn compile_module_aot_object_with_world(
             phash2_atom_id,
             None,
             Some(lit_words),
+            entry_call_conv,
+            preemption_enabled,
         );
         bx.finalize();
         counts
@@ -535,6 +592,8 @@ pub fn compile_module_aot_object_with_world(
                 phash2_atom_id,
                 None,
                 Some(lit_words),
+                entry_call_conv,
+                preemption_enabled,
             );
             bx.finalize();
             counts

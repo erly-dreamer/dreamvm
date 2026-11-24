@@ -154,7 +154,13 @@ Format (`etf_wire`) wire encoding and decoding.
   `SPACE_DETACHED` `DetachedRow` slabs with `update_element`, `update_counter`,
   sharing-preserving `copy_shared_to_heap`, and resumable chunked select walks.
   `match_spec` is the single compiler and evaluator for ETS, tracing, and
-  `erlang:match_spec_test/3`, with `O(1)` `map_size` guard evaluation.
+  `erlang:match_spec_test/3`, combining `O(1)` `map_size` guard evaluation,
+  `#![forbid(unsafe_code)]` `[RawWord]::as_chunks::<4>()` tuple-header/arity/key
+  pre-filtering (`might_match_row`), and the layer-clean `CompiledMatchSpecAccel`
+  hook (`MsIrSpec`, `register_match_spec_jit_compiler`, eager `ensure_jit_compiled`,
+  and lazy hot tier-up at 64 row evaluations) so `dreamvm-core-jit` can execute
+  structured head/guard/projection specs in sealed RX native code and fall back
+  per row (`MS_JIT_FALLBACK_INTERP`) to the reference interpreter when needed.
 - **Term printer (`term_printer`).** `render_term` formats BEAM terms over any
   `TermSource` for `erlang:display/1`, `erts_internal:term_to_string/1,2`,
   `erlang:fun_to_list/1`, and match-spec `{display, _}` diagnostics.

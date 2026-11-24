@@ -2690,3 +2690,145 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
 
     assert_eq!(Ets::live_bytes(), base_ets);
 }
+
+#[test]
+fn s2b_compiled_match_spec_run_r_and_simd_prefilter_otp29_parity() {
+    let _write_guard = TEST_MEM_RWLOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dreamvm_core_bif::registry::fallback_resource_table().drain_finalizers();
+    let base_ets = Ets::live_bytes();
+    {
+        let mut vm = TestVm::new_unlocked();
+        let owner = pid(42);
+        let tab = vm
+            .call(owner, "new", 2, |h, a| {
+                let opts = list(h, &[atom(a, "ordered_set"), atom(a, "public")]);
+                vec![atom(a, "s2b_tab"), opts]
+            })
+            .unwrap();
+
+        // Populate mixed arities (2, 3, 4) and non-tuple terms in `match_spec_run_r/3` input list
+        // to exercise both `[RawWord]::as_chunks::<4>()` tuple-prefix rejection and direct
+        // `DetachedRow` `match_spec_run_r/3` evaluation against live OTP 29!
+        for i in 1..=25_i64 {
+            vm.call(owner, "insert", 2, |h, a| {
+                let row = if i % 3 == 0 {
+                    h.alloc_tuple2(RawWord::small(i), atom(a, "short"))
+                } else if i % 2 == 0 {
+                    h.alloc_tuple(&[
+                        RawWord::small(i),
+                        atom(a, "tag_ok"),
+                        RawWord::small(i * 10),
+                        RawWord::small(i + 1),
+                    ])
+                } else {
+                    h.alloc_tuple(&[
+                        RawWord::small(i),
+                        atom(a, "tag_skip"),
+                        RawWord::small(i * 10),
+                        RawWord::small(i + 1),
+                    ])
+                };
+                vec![tab, row]
+            })
+            .unwrap();
+        }
+
+        let compiled_ms = vm
+            .call(owner, "match_spec_compile", 1, |h, a| {
+                let v1 = atom(a, "$1");
+                let v2 = atom(a, "$2");
+                let wild = atom(a, "_");
+                let head = h.alloc_tuple(&[v1, atom(a, "tag_ok"), v2, wild]);
+                let guard = h.alloc_tuple(&[atom(a, ">"), v2, RawWord::small(50)]);
+                let guards = list(h, &[guard]);
+                let proj_inner = h.alloc_tuple2(v1, v2);
+                let proj = h.alloc_tuple(&[proj_inner]);
+                let body = list(h, &[proj]);
+                let clause = h.alloc_tuple(&[head, guards, body]);
+                vec![list(h, &[clause])]
+            })
+            .unwrap();
+
+        let sel_out = vm
+            .call(owner, "select", 2, |h, a| {
+                let v1 = atom(a, "$1");
+                let v2 = atom(a, "$2");
+                let wild = atom(a, "_");
+                let head = h.alloc_tuple(&[v1, atom(a, "tag_ok"), v2, wild]);
+                let guard = h.alloc_tuple(&[atom(a, ">"), v2, RawWord::small(50)]);
+                let proj_inner = h.alloc_tuple2(v1, v2);
+                let proj = h.alloc_tuple(&[proj_inner]);
+                let guards_l = list(h, &[guard]);
+                let body_l = list(h, &[proj]);
+                let clause = h.alloc_tuple(&[head, guards_l, body_l]);
+                vec![tab, list(h, &[clause])]
+            })
+            .unwrap();
+
+        let run_r_out = vm
+            .call(owner, "match_spec_run_r", 3, |h, a| {
+                let items = [
+                    RawWord::small(777),
+                    atom(a, "not_a_tuple"),
+                    h.alloc_tuple2(RawWord::small(2), atom(a, "short")),
+                    h.alloc_tuple(&[
+                        RawWord::small(4),
+                        atom(a, "tag_ok"),
+                        RawWord::small(40),
+                        RawWord::small(5),
+                    ]),
+                    h.alloc_tuple(&[
+                        RawWord::small(8),
+                        atom(a, "tag_ok"),
+                        RawWord::small(80),
+                        RawWord::small(9),
+                    ]),
+                    h.alloc_tuple(&[
+                        RawWord::small(12),
+                        atom(a, "tag_ok"),
+                        RawWord::small(120),
+                        RawWord::small(13),
+                    ]),
+                ];
+                vec![list(h, &items), compiled_ms, RawWord::nil()]
+            })
+            .unwrap();
+
+        let otp = OtpInstallation::discover().expect("OTP installation");
+        otp.require_canonical_beam().expect("canonical BEAM");
+        let erl = otp.executable("erl").expect("erl");
+        let erl_script = r#"
+            T = ets:new(s2b_tab, [ordered_set, public]),
+            [ets:insert(T, case I rem 3 of
+                0 -> {I, short};
+                _ -> case I rem 2 of
+                    0 -> {I, tag_ok, I * 10, I + 1};
+                    _ -> {I, tag_skip, I * 10, I + 1}
+                end
+            end) || I <- lists:seq(1, 25)],
+            Spec = [{{'$1', tag_ok, '$2', '_'}, [{'>', '$2', 50}], [{{'$1', '$2'}}]}],
+            Sel = ets:select(T, Spec),
+            C = ets:match_spec_compile(Spec),
+            RunR = ets:match_spec_run_r([777, not_a_tuple, {2, short}, {4, tag_ok, 40, 5}, {8, tag_ok, 80, 9}, {12, tag_ok, 120, 13}], C, []),
+            io:format("~w|~w", [Sel, RunR]),
+            halt(0).
+        "#;
+        let out = Command::new(erl)
+            .args(["-noshell", "-eval", erl_script])
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .stdin(Stdio::null())
+            .output()
+            .expect("erl must run");
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let (exp_sel, exp_run_r) = stdout.trim().split_once('|').unwrap();
+        assert_eq!(vm.decode(sel_out), exp_sel);
+        assert_eq!(vm.decode(run_r_out), exp_run_r);
+
+        vm.call(owner, "delete", 1, |_, _| vec![tab]).unwrap();
+    }
+    dreamvm_core_bif::registry::fallback_resource_table().drain_finalizers();
+    assert_eq!(Ets::live_bytes(), base_ets);
+}

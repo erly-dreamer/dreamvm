@@ -28,7 +28,7 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::compile::{
     Bif, Clause, Expr, FastBody, FastClausePlan, FastGuard, FastOperand, FastTupleHead, Form, Pat,
-    Program,
+    Program, ProgramSimdReject, SimdHeadPrefix,
 };
 use super::lint::Dialect;
 use super::list_items;
@@ -245,6 +245,11 @@ impl Run<'_> {
     ) -> Result<Option<Matched>, Stop> {
         bindings.resize(self.program.slots, RawWord::NON_VALUE);
         for clause in &self.program.clauses {
+            if let Some(prefix) = &clause.simd_prefix
+                && !row_matches_simd_prefix(self.row, prefix)
+            {
+                continue;
+            }
             bindings.fill(RawWord::NON_VALUE);
             if !match_pattern(
                 &clause.head,
@@ -1416,6 +1421,58 @@ fn tuple_head_matches_fast(words: &[RawWord], expected: &[u64], mask: &[u64]) ->
     true
 }
 
+/// Fast `#![forbid(unsafe_code)]` `[RawWord]::as_chunks::<4>()` tuple-header, arity-bitmask, and
+/// key/tag pre-filter rejecting non-matching ETS rows before per-clause `ScanState` setup.
+#[inline(always)]
+pub(crate) fn row_matches_simd_reject(row: &DetachedRow, rej: &ProgramSimdReject) -> bool {
+    if (row.root.0 & TAG_MASK) != TAG_TUPLE || row.root.ptr_space() != SPACE_DETACHED {
+        return false;
+    }
+    let idx = row.root.ptr_index();
+    let Some(words) = row.words.get(idx..) else {
+        return false;
+    };
+    if words.len() < rej.min_words {
+        return false;
+    }
+    let hdr = words[0].0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+        return false;
+    }
+    let arity = RawWord::header_payload(hdr);
+    if arity == 0 || arity >= 64 || ((rej.arity_bits >> arity) & 1) == 0 {
+        return false;
+    }
+    if let ([[w0, w1, w2, w3], ..], _) = words.as_chunks::<4>() {
+        let ce = rej.common_expected4;
+        let cm = rej.common_mask4;
+        let d01 = ((w0.0 ^ ce[0]) & cm[0]) | ((w1.0 ^ ce[1]) & cm[1]);
+        let d23 = ((w2.0 ^ ce[2]) & cm[2]) | ((w3.0 ^ ce[3]) & cm[3]);
+        return (d01 | d23) == 0;
+    }
+    let n = rej.min_words.min(3);
+    for i in 0..n {
+        if ((words[i].0 ^ rej.common_expected4[i]) & rej.common_mask4[i]) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Per-clause `#![forbid(unsafe_code)]` `[RawWord]::as_chunks::<4>()` tuple prefix check.
+#[inline(always)]
+pub(crate) fn row_matches_simd_prefix(row: &DetachedRow, prefix: &SimdHeadPrefix) -> bool {
+    if (row.root.0 & TAG_MASK) != TAG_TUPLE || row.root.ptr_space() != SPACE_DETACHED {
+        return false;
+    }
+    let idx = row.root.ptr_index();
+    let need = prefix.expected.len();
+    let Some(words) = row.words.get(idx..idx + need) else {
+        return false;
+    };
+    tuple_head_matches_fast(words, &prefix.expected, &prefix.mask)
+}
+
 #[inline(always)]
 fn match_fast_tuple_head(
     head: &FastTupleHead,
@@ -1613,6 +1670,7 @@ fn eval_fast_guard(
                                 matches!(h.0 & HDR_SUBTAG_MASK, HDR_BIG_INT | HDR_FLOAT)
                             })
                 }
+                Bif::IsList => x.is_nil() || (x.0 & TAG_MASK) == TAG_CONS,
                 Bif::IsPid => {
                     x.as_pid().is_some()
                         || src
@@ -1658,6 +1716,7 @@ fn eval_fast_guard(
                 _ => false,
             }
         }
+        FastGuard::Not(inner) => !eval_fast_guard(inner, row, consts, bindings, atoms),
         FastGuard::AndAlso(items) => items
             .iter()
             .all(|item| eval_fast_guard(item, row, consts, bindings, atoms)),

@@ -114,7 +114,10 @@ and `internal_request_all`):
 - **Pattern matching and match specifications**: `match/1,2,3`,
   `match_object/1,2,3`, `match_delete/2`, `select/1,2,3`, `select_count/2`,
   `select_replace/2`, `select_reverse/1,2,3`, `internal_select_delete/2`,
-  `match_spec_compile/1`, `is_compiled_ms/1`, and `match_spec_run_r/3`.
+  `match_spec_compile/1` (eagerly invoking `ensure_jit_compiled` when the
+  `dreamvm-core-jit` `MatchSpec` hook is installed), `is_compiled_ms/1`, and
+  `match_spec_run_r/3` (evaluating input terms directly as `DetachedRow`s
+  without intermediate `OrderedSet` allocation).
 - **`erts_internal` helpers**: `ets_raw_first/1`, `ets_raw_next/2`,
   `ets_super_user/1`, and `ets_lookup_binary_info/2`, which reports the
   `{Id, Size, Refc}` descriptors of the off-heap reference-counted binaries

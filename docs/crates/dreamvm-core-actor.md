@@ -33,9 +33,17 @@ heap, and one causal message/monitor/link/alias contract.
   rest in a right-sized `x_ext` that stays empty while the window fits inline.
   `XRegFile::load` / `save` move the window in and out; between turns every
   register from `X6` up is `nil`, so a turn widens its window without clearing.
-- **16-byte register-returned `TurnOutcome`.** `#[repr(C)]` `TurnOutcome`
-  (`TurnKind` + `u64` payload) fits `ScalarPair(u64, u64)` so turn returns
-  stay in `(rax, rdx)` without `sret` spills.
+- **16-byte register-returned `TurnOutcome` and controllable slice preemption (`SlicePreemptionPolicy`, `SliceBudgetHandle`).**
+  `#[repr(C)]` `TurnOutcome` (`TurnKind` + `u64` payload) fits
+  `ScalarPair(u64, u64)` so turn returns stay in `(rax, rdx)` without `sret`
+  spills. `SlicePreemptionPolicy` selects either `Preemptive(NonZeroU32)`
+  (default `4,000` reductions per turn) or fixed per-VM `Cooperative` mode
+  (`u32::MAX` turn budget with compile-time JIT reduction-check elision while
+  preserving explicit yields on `receive`, `erlang:yield/0`, traps, and exit).
+  `SliceBudgetHandle` wraps an `Arc<AtomicU32>` (`0` for immutable
+  `Cooperative`, `1..=u32::MAX` for `Preemptive`) so schedulers load the active
+  turn budget with a single `Relaxed` load and Preemptive VMs can adjust their
+  reduction budget at runtime via `set_reductions` without recompiling code.
 - **Unified BEAM and polyglot Rust process homes (`ExecutionHome`, `homes`).**
   Supports `BeamHome` (active `CodeModule`, lazy `ic_table` resized on demand,
   `CallFrame`, `CatchFrame`, and `Y` stack `saved_words`, all starting at zero

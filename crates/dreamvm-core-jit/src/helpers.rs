@@ -1347,7 +1347,8 @@ pub extern "C" fn rt_call_ext(
 
     match res {
         Ok(Some(next_pc)) => {
-            if (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+            if actor.reds == 0
+                || (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
                 || ctx
                     .rust_env
                     .code_server
@@ -1360,9 +1361,6 @@ pub extern "C" fn rt_call_ext(
                 ctx.set_exit(RAW_KIND_MODULE_SWITCH, next_pc as u64)
             } else if next_pc == pc + 1 && !is_tail {
                 0
-            } else if actor.reds == 0 {
-                actor.pc = next_pc as u32;
-                ctx.set_exit_outcome(TurnOutcome::YIELD)
             } else {
                 sentinel_jump_local(next_pc as u32)
             }
@@ -2415,7 +2413,8 @@ pub extern "C" fn rt_exec_complex(
 
     match step {
         Ok(next_pc) => {
-            if (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+            if actor.reds == 0
+                || (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
                 || ctx
                     .rust_env
                     .code_server
@@ -2428,9 +2427,6 @@ pub extern "C" fn rt_exec_complex(
                 ctx.set_exit(RAW_KIND_MODULE_SWITCH, next_pc as u64)
             } else if next_pc == pc + 1 {
                 0
-            } else if actor.reds == 0 {
-                actor.pc = next_pc as u32;
-                ctx.set_exit_outcome(TurnOutcome::YIELD)
             } else {
                 sentinel_jump_local(next_pc as u32)
             }

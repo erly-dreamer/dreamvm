@@ -5,7 +5,12 @@ use dreamvm_core_actor::ActorHot;
 use crate::helpers::{JitTurnCtx, RawOutcomePair};
 use crate::runtime::SafeLoaderError;
 
-/// System V `extern "C"` module entry signature returning `(kind, payload)` in `(rax, rdx)`.
+#[cfg(all(target_arch = "x86_64", windows))]
+pub type JitModuleEntryFn = for<'turn, 'code> unsafe extern "sysv64" fn(
+    *mut ActorHot,
+    *mut JitTurnCtx<'turn, 'code>,
+) -> RawOutcomePair;
+#[cfg(not(all(target_arch = "x86_64", windows)))]
 pub type JitModuleEntryFn = for<'turn, 'code> unsafe extern "C" fn(
     *mut ActorHot,
     *mut JitTurnCtx<'turn, 'code>,
@@ -18,15 +23,9 @@ pub struct StaticNativeArtifact {
 }
 
 impl StaticNativeArtifact {
-    /// Wraps linker-relocated `.text` AOT entry pointers emitted by `compile_module_aot_object`.
-    ///
     /// # Safety
-    /// 1. `entry_fn` and every non-zero address in `fast_rx_addrs` must point to immutable RX
-    ///    `.text` code emitted for the bound `CodeModule`'s exact `.beam` SHA-256 and
-    ///    `FrozenAtomBase`, with zero traps and zero stackmaps.
-    /// 2. `entry_fn` must obey `JitModuleEntryFn` (`CallConv::SystemV`) and each non-zero
-    ///    `fast_rx_addrs[i]` must obey DREAM's `CallConv::Tail` fast-entry signature, remaining
-    ///    mapped RX for the lifetime of this `StaticNativeArtifact`.
+    /// `entry_fn` and non-zero `fast_rx_addrs` must point to immutable RX `.text` code emitted for
+    /// the bound `CodeModule`'s SHA-256 and `FrozenAtomBase` with zero traps/stackmaps.
     #[allow(unsafe_code)]
     pub unsafe fn from_linked_text(
         entry_fn: JitModuleEntryFn,
@@ -66,9 +65,7 @@ impl StaticNativeArtifact {
         ctx.refresh_raw_views();
         let actor_ptr: *mut ActorHot = core::ptr::from_mut(actor_hot);
         let ctx_ptr: *mut JitTurnCtx<'_, '_> = core::ptr::from_mut(ctx);
-        // SAFETY: `Self::from_linked_text` caller invariants guarantee `self.entry_fn` points to
-        // immutable RX `.text` with zero traps/stackmaps matching `JitModuleEntryFn`, and
-        // `ctx.refresh_raw_views()` refreshed all `SharedRW` heap/stack pointers prior to entry.
+        // SAFETY: `from_linked_text` guarantees immutable RX `.text` matching `JitModuleEntryFn`.
         unsafe { (self.entry_fn)(actor_ptr, ctx_ptr) }
     }
 }

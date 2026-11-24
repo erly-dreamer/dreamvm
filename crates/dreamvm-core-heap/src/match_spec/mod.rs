@@ -12,14 +12,167 @@ mod compile;
 pub mod lint;
 mod run;
 
-use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord, TAG_CONS, TAG_TUPLE};
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use dreamvm_core_word::{
+    ATOM_FALSE, ATOM_TRUE, AtomTable, HDR_FLOAT, HDR_SUBTAG_MASK, RawWord, SPACE_DETACHED,
+    SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+};
 
 pub use lint::{Dialect, LintError, Permissions};
 
-use crate::ets_full::{DetachedRow, TermSource};
+use crate::ets_full::{DetachedRow, TermSource, copy_term_source_to_heap};
 use crate::region::{HeapErr, HeapMut};
-use compile::{Clause, Pat, Program};
+use compile::{Bif, Clause, Expr, Pat, Program};
 use run::{Matched, Mode, Run, Scratch, Stop};
+
+/// Maximum number of `$1..$N` binding slots supported by [`CompiledMatchSpecAccel`].
+pub const MS_JIT_MAX_SLOTS: usize = 32;
+/// Native `MatchSpec` return status: row did not match any clause (`0` allocations).
+pub const MS_JIT_NO_MATCH: u64 = 0;
+/// Native `MatchSpec` return status: row matched and body evaluated to `true`.
+pub const MS_JIT_MATCH_TRUE: u64 = 1;
+/// Native `MatchSpec` return status: row matched and body evaluated to `'$_'` (`WholeRow`).
+pub const MS_JIT_MATCH_WHOLE_ROW: u64 = 2;
+/// Native `MatchSpec` return status: row matched and body wrote a single `RawWord` into `out_slots[0]`.
+pub const MS_JIT_MATCH_WORD: u64 = 3;
+/// Native `MatchSpec` return status low byte: `'$$'` (`AllBindings`), `(slot_count << 8) | 4`.
+pub const MS_JIT_MATCH_ALL_BINDINGS: u64 = 4;
+/// Native `MatchSpec` return status low byte: flat tuple `{{E1..Ek}}`, `(arity << 8) | 5`.
+pub const MS_JIT_MATCH_TUPLE: u64 = 5;
+/// Native `MatchSpec` return status: row requires the full `match_spec` interpreter for exact semantics.
+pub const MS_JIT_FALLBACK_INTERP: u64 = u64::MAX;
+/// Row-evaluation threshold at which ad-hoc `ets:select` / `ets:select_count` specs lazily JIT-compile.
+pub const MATCH_SPEC_JIT_HOT_THRESHOLD: u64 = 64;
+
+/// Layer-clean native accelerator for a [`CompiledMatchSpec`], implemented in `dreamvm-core-jit`
+/// behind `SafeArtifactLoader` (`SAFE_SIG_MATCH_SPEC`).
+pub trait CompiledMatchSpecAccel: Send + Sync {
+    /// Evaluates `(root, row_words)` and returns an `MS_JIT_*` status code, populating `out_slots`
+    /// for projected word/binding/tuple bodies or returning [`MS_JIT_FALLBACK_INTERP`] to delegate
+    /// that matched row to the full `match_spec` interpreter.
+    fn eval_row(
+        &self,
+        root: RawWord,
+        row_words: &[RawWord],
+        out_slots: &mut [RawWord; MS_JIT_MAX_SLOTS],
+    ) -> u64;
+}
+
+/// Callback registered by `dreamvm-core-jit` to compile [`CompiledMatchSpec`] instances to native code.
+pub type MatchSpecJitCompilerFn = fn(&CompiledMatchSpec) -> Option<Arc<dyn CompiledMatchSpecAccel>>;
+
+static MATCH_SPEC_JIT_COMPILER: OnceLock<MatchSpecJitCompilerFn> = OnceLock::new();
+
+/// Registers the VM-wide `MatchSpec` native compiler hook (`dreamvm-core-jit`). Idempotent.
+pub fn register_match_spec_jit_compiler(f: MatchSpecJitCompilerFn) {
+    let _ = MATCH_SPEC_JIT_COMPILER.set(f);
+}
+
+/// Read-only `CompiledMatchSpec` IR exported for Cranelift native compilation in `dreamvm-core-jit`.
+#[derive(Clone, Debug)]
+pub struct MsIrSpec {
+    pub slots: usize,
+    pub clauses: Vec<MsIrClause>,
+}
+
+/// One clause in [`MsIrSpec`].
+#[derive(Clone, Debug)]
+pub struct MsIrClause {
+    pub head: MsIrPat,
+    pub guards: Vec<MsIrGuard>,
+    pub body: MsIrBody,
+}
+
+/// Head pattern IR for native `MatchSpec` lowering.
+#[derive(Clone, Debug)]
+pub enum MsIrPat {
+    Wildcard,
+    Var(u16),
+    Nil,
+    Imm(RawWord),
+    BoxedFloat(u64),
+    CompoundTagFallback(u64),
+    Tuple(Vec<MsIrPat>),
+    Cons(Box<MsIrPat>, Box<MsIrPat>),
+}
+
+/// Scalar/projected operand IR for native `MatchSpec` guards and bodies.
+#[derive(Clone, Debug)]
+pub enum MsIrOperand {
+    Var(u16),
+    Imm(RawWord),
+    ConstFloat(f64),
+    WholeRow,
+    TupleElem1Based {
+        tuple: Box<MsIrOperand>,
+        index_1based: usize,
+    },
+}
+
+/// Relational comparison operator in [`MsIrGuard::Cmp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsIrCmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    ExactEq,
+    ExactNe,
+    Eq,
+    Ne,
+}
+
+/// Type-test operator in [`MsIrGuard::IsType`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsIrTypeOp {
+    IsInteger,
+    IsAtom,
+    IsTuple,
+    IsBinary,
+    IsBitstring,
+    IsMap,
+    IsList,
+    IsFloat,
+    IsNumber,
+    IsBoolean,
+    IsPid,
+    IsPort,
+}
+
+/// Guard expression IR for native `MatchSpec` lowering.
+#[derive(Clone, Debug)]
+pub enum MsIrGuard {
+    BoolConst(bool),
+    OperandBool(MsIrOperand),
+    Cmp {
+        op: MsIrCmpOp,
+        lhs: MsIrOperand,
+        rhs: MsIrOperand,
+    },
+    IsType {
+        op: MsIrTypeOp,
+        arg: MsIrOperand,
+    },
+    Not(Box<MsIrGuard>),
+    AndAlso(Vec<MsIrGuard>),
+    OrElse(Vec<MsIrGuard>),
+    And(Vec<MsIrGuard>),
+    Or(Vec<MsIrGuard>),
+    FallbackInterp,
+}
+
+/// Body projection IR for native `MatchSpec` lowering.
+#[derive(Clone, Debug)]
+pub enum MsIrBody {
+    True,
+    WholeRow,
+    Operand(MsIrOperand),
+    AllBindings,
+    FlatTuple(Vec<MsIrOperand>),
+    FallbackInterp,
+}
 
 /// What a match spec reads from the process it runs in.
 pub trait Host {
@@ -120,6 +273,8 @@ impl Host for LocalProcess {
 /// A compiled `ets`/`dets` match specification.
 pub struct CompiledMatchSpec {
     program: Program,
+    eval_count: AtomicU64,
+    accel: OnceLock<Option<Arc<dyn CompiledMatchSpecAccel>>>,
 }
 
 /// Per-scan evaluation state of a [`CompiledMatchSpec`]: one bindings buffer,
@@ -152,6 +307,14 @@ pub struct RowMatch {
 }
 
 impl CompiledMatchSpec {
+    fn from_program(program: Program) -> Self {
+        Self {
+            program,
+            eval_count: AtomicU64::new(0),
+            accel: OnceLock::new(),
+        }
+    }
+
     /// Compiles an OTP match spec `[{Head, [Guard...], [Body...]}]` from `heap`.
     ///
     /// # Errors
@@ -164,9 +327,12 @@ impl CompiledMatchSpec {
     ) -> Result<Self, HeapErr> {
         let spec =
             lint::lint(heap, atoms, spec, Dialect::Table, Permissions::CALL).map_err(lint_error)?;
-        Ok(Self {
-            program: compile::compile(heap, atoms, spec, Dialect::Table)?,
-        })
+        Ok(Self::from_program(compile::compile(
+            heap,
+            atoms,
+            spec,
+            Dialect::Table,
+        )?))
     }
 
     /// Compiles `ets:match_object(Tab, Pattern)` as `[{Pattern, [], ['$_']}]`.
@@ -178,8 +344,90 @@ impl CompiledMatchSpec {
         atoms: &AtomTable,
         pattern: RawWord,
     ) -> Result<Self, HeapErr> {
-        Ok(Self {
-            program: compile::compile_match_object(heap, atoms, pattern)?,
+        Ok(Self::from_program(compile::compile_match_object(
+            heap, atoms, pattern,
+        )?))
+    }
+
+    /// Fast `#![forbid(unsafe_code)]` `[RawWord]::as_chunks::<4>()` tuple-header/arity/key-tag
+    /// rejection check: returns `false` when `row` is guaranteed not to match any clause.
+    #[inline(always)]
+    #[must_use]
+    pub fn might_match_row(&self, row: &DetachedRow) -> bool {
+        match &self.program.simd_reject {
+            Some(rej) => run::row_matches_simd_reject(row, rej),
+            None => true,
+        }
+    }
+
+    /// Explicitly attaches a pre-built [`CompiledMatchSpecAccel`] onto this specification.
+    pub fn set_accel(&self, accel: Arc<dyn CompiledMatchSpecAccel>) {
+        let _ = self.accel.set(Some(accel));
+    }
+
+    /// Eagerly compiles this specification via the registered `MatchSpec` JIT hook if available.
+    pub fn ensure_jit_compiled(&self) -> bool {
+        if let Some(opt) = self.accel.get() {
+            return opt.is_some();
+        }
+        let Some(&compile_fn) = MATCH_SPEC_JIT_COMPILER.get() else {
+            return false;
+        };
+        let compiled = compile_fn(self);
+        let ok = compiled.is_some();
+        let _ = self.accel.set(compiled);
+        ok
+    }
+
+    /// Returns `true` when a native [`CompiledMatchSpecAccel`] is attached to this specification.
+    #[inline]
+    #[must_use]
+    pub fn has_jit_accel(&self) -> bool {
+        self.accel.get().and_then(Option::as_ref).is_some()
+    }
+
+    #[inline(always)]
+    fn active_or_tierup_accel(&self) -> Option<&Arc<dyn CompiledMatchSpecAccel>> {
+        if let Some(opt) = self.accel.get() {
+            return opt.as_ref();
+        }
+        if MATCH_SPEC_JIT_COMPILER.get().is_some() {
+            let prev = self.eval_count.fetch_add(1, Ordering::Relaxed);
+            if prev + 1 >= MATCH_SPEC_JIT_HOT_THRESHOLD {
+                let _ = self.ensure_jit_compiled();
+                return self.accel.get().and_then(Option::as_ref);
+            }
+        }
+        None
+    }
+
+    /// Exports a read-only [`MsIrSpec`] for Cranelift lowering in `dreamvm-core-jit`.
+    #[must_use]
+    pub fn export_jit_ir(&self) -> Option<MsIrSpec> {
+        if self.program.slots > MS_JIT_MAX_SLOTS
+            || self.program.clauses.is_empty()
+            || self.program.clauses.len() > 32
+        {
+            return None;
+        }
+        let consts = &self.program.consts;
+        let mut clauses = Vec::with_capacity(self.program.clauses.len());
+        for cl in &self.program.clauses {
+            let mut head_vars = 0u32;
+            let head = lower_ir_pat(&cl.head, consts, &mut head_vars)?;
+            let mut guards = Vec::with_capacity(cl.guards.len());
+            for g in &cl.guards {
+                guards.push(lower_ir_guard(g, consts, head_vars));
+            }
+            let body = match &cl.body[..] {
+                [single] => lower_ir_body(single, consts, head_vars),
+                _ => MsIrBody::FallbackInterp,
+            };
+            clauses.push(MsIrClause { head, guards, body });
+        }
+        Some(MsIrSpec {
+            slots: self.program.slots,
+            clauses,
         })
     }
 
@@ -238,6 +486,31 @@ impl CompiledMatchSpec {
         m.value == RawWord::atom(ATOM_TRUE)
     }
 
+    /// Public entry evaluating whether `row` matches and produces `true` (using JIT/SIMD when active).
+    #[inline]
+    pub fn matches_true_row(
+        &self,
+        row: &DetachedRow,
+        state: &mut ScanState,
+        atoms: Option<&AtomTable>,
+        host: &dyn Host,
+    ) -> bool {
+        self.matches_true(row, state, atoms, host)
+    }
+
+    /// Evaluates whether `row` matches and produces `true` strictly through the reference interpreter
+    /// (bypassing native `CompiledMatchSpecAccel`, for 3-way differential verification).
+    pub fn matches_true_interp_only(
+        &self,
+        row: &DetachedRow,
+        state: &mut ScanState,
+        atoms: Option<&AtomTable>,
+        host: &dyn Host,
+    ) -> bool {
+        self.run_row(row, state, atoms, host)
+            .is_some_and(|m| Self::is_true(&m))
+    }
+
     /// Evaluates whether `row` matches and produces `true` (`0` heap/scratch words on structured specs).
     #[inline]
     pub(crate) fn matches_true(
@@ -247,11 +520,56 @@ impl CompiledMatchSpec {
         atoms: Option<&AtomTable>,
         host: &dyn Host,
     ) -> bool {
+        if !self.might_match_row(row) {
+            return false;
+        }
+        if let Some(accel) = self.active_or_tierup_accel() {
+            let mut out_slots = [RawWord::NON_VALUE; MS_JIT_MAX_SLOTS];
+            match accel.eval_row(row.root, &row.words, &mut out_slots) {
+                MS_JIT_NO_MATCH => return false,
+                MS_JIT_MATCH_TRUE => return true,
+                MS_JIT_MATCH_WORD => return out_slots[0] == RawWord::atom(ATOM_TRUE),
+                MS_JIT_MATCH_WHOLE_ROW => return row.root == RawWord::atom(ATOM_TRUE),
+                code if (code & 0xFF) == MS_JIT_MATCH_ALL_BINDINGS
+                    || (code & 0xFF) == MS_JIT_MATCH_TUPLE =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
         if let Some(res) = run::try_fast_matches_true(&self.program, row, atoms) {
             return res;
         }
         self.run_row(row, state, atoms, host)
             .is_some_and(|m| Self::is_true(&m))
+    }
+
+    /// Public entry evaluating `row` and materializing a matched body onto `heap`.
+    #[inline]
+    pub fn eval_row_to_heap(
+        &self,
+        row: &DetachedRow,
+        state: &mut ScanState,
+        atoms: Option<&AtomTable>,
+        host: &dyn Host,
+        heap: &mut HeapMut<'_>,
+    ) -> Option<RawWord> {
+        self.eval_to_heap(row, state, atoms, host, heap)
+    }
+
+    /// Evaluates `row` strictly through the reference interpreter (bypassing `CompiledMatchSpecAccel`,
+    /// for 3-way differential verification).
+    pub fn eval_to_heap_interp_only(
+        &self,
+        row: &DetachedRow,
+        state: &mut ScanState,
+        atoms: Option<&AtomTable>,
+        host: &dyn Host,
+        heap: &mut HeapMut<'_>,
+    ) -> Option<RawWord> {
+        let m = self.run_row(row, state, atoms, host)?;
+        Some(self.value_to_heap(row, state, &m, heap))
     }
 
     /// Evaluates `row` and materializes a matched body directly onto `heap` (`0` `Scratch` staging on structured specs).
@@ -264,6 +582,80 @@ impl CompiledMatchSpec {
         host: &dyn Host,
         heap: &mut HeapMut<'_>,
     ) -> Option<RawWord> {
+        if !self.might_match_row(row) {
+            return None;
+        }
+        if let Some(accel) = self.active_or_tierup_accel() {
+            let mut out_slots = [RawWord::NON_VALUE; MS_JIT_MAX_SLOTS];
+            let code = accel.eval_row(row.root, &row.words, &mut out_slots);
+            match code {
+                MS_JIT_NO_MATCH => return None,
+                MS_JIT_MATCH_TRUE => return Some(RawWord::atom(ATOM_TRUE)),
+                MS_JIT_MATCH_WHOLE_ROW => {
+                    if row.root.0 == RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0
+                        && row.shared_bins.is_empty()
+                        && row.cold_refs.is_empty()
+                    {
+                        let words = row.words.as_slice();
+                        if words
+                            .get(1..)
+                            .is_some_and(|elems| elems.iter().all(|w| !w.is_direct_ptr()))
+                        {
+                            let top = heap.young_top;
+                            if let Some(end) = top.checked_add(words.len())
+                                && let Some(dst) = heap.young.get_mut(top..end)
+                            {
+                                dst.copy_from_slice(words);
+                                heap.young_top = end;
+                                return Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top));
+                            }
+                        }
+                    }
+                    return Some(copy_term_source_to_heap(row, row.root, heap));
+                }
+                MS_JIT_MATCH_WORD => {
+                    let w = out_slots[0];
+                    let out = if !w.is_direct_ptr() {
+                        w
+                    } else {
+                        copy_term_source_to_heap(row, w, heap)
+                    };
+                    return Some(out);
+                }
+                _ if (code & 0xFF) == MS_JIT_MATCH_ALL_BINDINGS => {
+                    let count = ((code >> 8) as usize).min(MS_JIT_MAX_SLOTS);
+                    let mut acc = RawWord::nil();
+                    for &w in out_slots[..count].iter().rev() {
+                        if w.is_non_value() {
+                            continue;
+                        }
+                        let copied = if !w.is_direct_ptr() {
+                            w
+                        } else {
+                            copy_term_source_to_heap(row, w, heap)
+                        };
+                        acc = heap.alloc_cons(copied, acc);
+                    }
+                    return Some(acc);
+                }
+                _ if (code & 0xFF) == MS_JIT_MATCH_TUPLE => {
+                    let arity = ((code >> 8) as usize).min(MS_JIT_MAX_SLOTS);
+                    if arity == 0 {
+                        return Some(RawWord::EMPTY_TUPLE);
+                    }
+                    let mut elems = [RawWord::nil(); MS_JIT_MAX_SLOTS];
+                    for (dst, &w) in elems[..arity].iter_mut().zip(out_slots[..arity].iter()) {
+                        *dst = if !w.is_direct_ptr() {
+                            w
+                        } else {
+                            copy_term_source_to_heap(row, w, heap)
+                        };
+                    }
+                    return Some(heap.alloc_tuple(&elems[..arity]));
+                }
+                _ => {}
+            }
+        }
         if let Some(res) = run::try_fast_eval_to_heap(&self.program, row, atoms, heap) {
             return res;
         }
@@ -280,6 +672,248 @@ impl CompiledMatchSpec {
         heap: &mut HeapMut<'_>,
     ) -> RawWord {
         run::copy_out(row, &self.program, &state.scratch, m.value, heap)
+    }
+}
+
+fn extract_const_float(consts: &DetachedRow, w: RawWord) -> Option<f64> {
+    if (w.0 & TAG_MASK) != TAG_BOXED || w.ptr_space() != SPACE_LITERAL {
+        return None;
+    }
+    let idx = w.ptr_index();
+    let pair = consts.words.get(idx..idx + 2)?;
+    if (pair[0].0 & HDR_SUBTAG_MASK) == HDR_FLOAT {
+        Some(f64::from_bits(pair[1].0))
+    } else {
+        None
+    }
+}
+
+fn lower_ir_pat(pat: &Pat, consts: &DetachedRow, bound_mask: &mut u32) -> Option<MsIrPat> {
+    match pat {
+        Pat::Wildcard => Some(MsIrPat::Wildcard),
+        Pat::Nil => Some(MsIrPat::Nil),
+        Pat::Var(s) => {
+            let slot = u16::try_from(*s).ok()?;
+            if usize::from(slot) >= MS_JIT_MAX_SLOTS {
+                return None;
+            }
+            *bound_mask |= 1u32 << slot;
+            Some(MsIrPat::Var(slot))
+        }
+        Pat::Literal(w) => {
+            if !w.is_direct_ptr() && w.as_overflow_ref().is_none() {
+                Some(MsIrPat::Imm(*w))
+            } else if let Some(f) = extract_const_float(consts, *w) {
+                Some(MsIrPat::BoxedFloat(f.to_bits()))
+            } else {
+                Some(MsIrPat::CompoundTagFallback(w.0 & TAG_MASK))
+            }
+        }
+        Pat::Tuple(elems) => {
+            if elems.len() > 32 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(lower_ir_pat(e, consts, bound_mask)?);
+            }
+            Some(MsIrPat::Tuple(out))
+        }
+        Pat::List(items, tail) => {
+            if items.len() > 32 {
+                return None;
+            }
+            let mut cur = lower_ir_pat(tail, consts, bound_mask)?;
+            for item in items.iter().rev() {
+                let hd = lower_ir_pat(item, consts, bound_mask)?;
+                cur = MsIrPat::Cons(Box::new(hd), Box::new(cur));
+            }
+            Some(cur)
+        }
+        Pat::Map(_) => Some(MsIrPat::CompoundTagFallback(TAG_BOXED)),
+    }
+}
+
+fn lower_ir_operand(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> Option<MsIrOperand> {
+    match expr {
+        Expr::Var(s) => {
+            let slot = u16::try_from(*s).ok()?;
+            if usize::from(slot) >= MS_JIT_MAX_SLOTS || (bound_mask & (1u32 << slot)) == 0 {
+                return None;
+            }
+            Some(MsIrOperand::Var(slot))
+        }
+        Expr::WholeRow => Some(MsIrOperand::WholeRow),
+        Expr::Const(w) => {
+            if !w.is_direct_ptr() && w.as_overflow_ref().is_none() {
+                Some(MsIrOperand::Imm(*w))
+            } else {
+                extract_const_float(consts, *w).map(MsIrOperand::ConstFloat)
+            }
+        }
+        Expr::Call(Bif::Element, args) if args.len() == 2 => {
+            let Expr::Const(idx_w) = &args[0] else {
+                return None;
+            };
+            let idx = idx_w.as_small()?;
+            if !(1..=64).contains(&idx) {
+                return None;
+            }
+            let tup = lower_ir_operand(&args[1], consts, bound_mask)?;
+            Some(MsIrOperand::TupleElem1Based {
+                tuple: Box::new(tup),
+                index_1based: idx as usize,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGuard {
+    match expr {
+        Expr::Const(w) if *w == RawWord::atom(ATOM_TRUE) => MsIrGuard::BoolConst(true),
+        Expr::Const(w) if *w == RawWord::atom(ATOM_FALSE) => MsIrGuard::BoolConst(false),
+        Expr::Const(_) => MsIrGuard::BoolConst(false),
+        Expr::Var(_) => match lower_ir_operand(expr, consts, bound_mask) {
+            Some(op) => MsIrGuard::OperandBool(op),
+            None => MsIrGuard::BoolConst(false),
+        },
+        Expr::Call(bif, args) if args.len() == 2 => {
+            let cmp_op = match bif {
+                Bif::Lt => Some(MsIrCmpOp::Lt),
+                Bif::Le => Some(MsIrCmpOp::Le),
+                Bif::Gt => Some(MsIrCmpOp::Gt),
+                Bif::Ge => Some(MsIrCmpOp::Ge),
+                Bif::ExactEq => Some(MsIrCmpOp::ExactEq),
+                Bif::ExactNe => Some(MsIrCmpOp::ExactNe),
+                Bif::Eq => Some(MsIrCmpOp::Eq),
+                Bif::Ne => Some(MsIrCmpOp::Ne),
+                _ => None,
+            };
+            if let Some(op) = cmp_op
+                && let Some(lhs) = lower_ir_operand(&args[0], consts, bound_mask)
+                && let Some(rhs) = lower_ir_operand(&args[1], consts, bound_mask)
+            {
+                MsIrGuard::Cmp { op, lhs, rhs }
+            } else if *bif == Bif::Element
+                && let Some(op) = lower_ir_operand(expr, consts, bound_mask)
+            {
+                MsIrGuard::OperandBool(op)
+            } else {
+                MsIrGuard::FallbackInterp
+            }
+        }
+        Expr::Call(bif, args) if args.len() == 1 => {
+            if *bif == Bif::Not {
+                let inner = lower_ir_guard_strict(&args[0], consts, bound_mask);
+                return match inner {
+                    Some(g) => MsIrGuard::Not(Box::new(g)),
+                    None => MsIrGuard::FallbackInterp,
+                };
+            }
+            let ty_op = match bif {
+                Bif::IsInteger => Some(MsIrTypeOp::IsInteger),
+                Bif::IsAtom => Some(MsIrTypeOp::IsAtom),
+                Bif::IsTuple => Some(MsIrTypeOp::IsTuple),
+                Bif::IsBinary => Some(MsIrTypeOp::IsBinary),
+                Bif::IsBitstring => Some(MsIrTypeOp::IsBitstring),
+                Bif::IsMap => Some(MsIrTypeOp::IsMap),
+                Bif::IsList => Some(MsIrTypeOp::IsList),
+                Bif::IsFloat => Some(MsIrTypeOp::IsFloat),
+                Bif::IsNumber => Some(MsIrTypeOp::IsNumber),
+                Bif::IsBoolean => Some(MsIrTypeOp::IsBoolean),
+                Bif::IsPid => Some(MsIrTypeOp::IsPid),
+                Bif::IsPort => Some(MsIrTypeOp::IsPort),
+                _ => None,
+            };
+            if let Some(op) = ty_op
+                && let Some(arg) = lower_ir_operand(&args[0], consts, bound_mask)
+            {
+                MsIrGuard::IsType { op, arg }
+            } else {
+                MsIrGuard::FallbackInterp
+            }
+        }
+        Expr::AndAlso(items) if !items.is_empty() => {
+            match items
+                .iter()
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(gs) => MsIrGuard::AndAlso(gs),
+                None => MsIrGuard::FallbackInterp,
+            }
+        }
+        Expr::OrElse(items) if !items.is_empty() => {
+            match items
+                .iter()
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(gs) => MsIrGuard::OrElse(gs),
+                None => MsIrGuard::FallbackInterp,
+            }
+        }
+        Expr::And(items) if !items.is_empty() => {
+            match items
+                .iter()
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(gs) => MsIrGuard::And(gs),
+                None => MsIrGuard::FallbackInterp,
+            }
+        }
+        Expr::Or(items) if !items.is_empty() => {
+            match items
+                .iter()
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(gs) => MsIrGuard::Or(gs),
+                None => MsIrGuard::FallbackInterp,
+            }
+        }
+        _ => MsIrGuard::FallbackInterp,
+    }
+}
+
+fn lower_ir_guard_strict(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> Option<MsIrGuard> {
+    if let Expr::Const(w) = expr
+        && *w != RawWord::atom(ATOM_TRUE)
+        && *w != RawWord::atom(ATOM_FALSE)
+    {
+        // Non-boolean literal inside `not`/`andalso`/`orelse`/`and`/`or` raises `Fail`!
+        return Some(MsIrGuard::OperandBool(MsIrOperand::Imm(
+            RawWord::EMPTY_TUPLE,
+        )));
+    }
+    let g = lower_ir_guard(expr, consts, bound_mask);
+    (!matches!(g, MsIrGuard::FallbackInterp)).then_some(g)
+}
+
+fn lower_ir_body(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrBody {
+    match expr {
+        Expr::Const(w) if *w == RawWord::atom(ATOM_TRUE) => MsIrBody::True,
+        Expr::WholeRow => MsIrBody::WholeRow,
+        Expr::AllBindings => MsIrBody::AllBindings,
+        Expr::Tuple(elems) if elems.len() <= 16 => {
+            let mut ops = Vec::with_capacity(elems.len());
+            for e in elems {
+                let Some(op) = lower_ir_operand(e, consts, bound_mask) else {
+                    return MsIrBody::FallbackInterp;
+                };
+                if matches!(op, MsIrOperand::ConstFloat(_)) {
+                    return MsIrBody::FallbackInterp;
+                }
+                ops.push(op);
+            }
+            MsIrBody::FlatTuple(ops)
+        }
+        _ => match lower_ir_operand(expr, consts, bound_mask) {
+            Some(MsIrOperand::ConstFloat(_)) | None => MsIrBody::FallbackInterp,
+            Some(op) => MsIrBody::Operand(op),
+        },
     }
 }
 

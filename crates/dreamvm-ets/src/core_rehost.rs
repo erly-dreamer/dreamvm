@@ -2735,12 +2735,14 @@ impl CoreEtsRegistry {
     ) -> Result<RawWord, HeapErr> {
         self.sync_atoms(atoms);
         let table_ms = Arc::new(CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?);
+        let _ = table_ms.ensure_jit_compiled();
         let wrapped_ms_word = rewrite_ms_for_tuple1_eval(heap, atoms, ms_word)?;
         let runner_ms = Arc::new(CompiledMatchSpec::compile_from_heap(
             heap,
             atoms,
             wrapped_ms_word,
         )?);
+        let _ = runner_ms.ensure_jit_compiled();
         Ok(alloc_compiled_specs(
             heap,
             cold,
@@ -2788,21 +2790,15 @@ impl CoreEtsRegistry {
         }
         self.sync_atoms(atoms);
         let items = collect_proper_list(heap, list_word)?;
-        let eval_tab = EtsTable::with_atoms(EtsTableType::OrderedSet, 1, Arc::clone(&self.atoms))?;
+        let host = LocalProcess {
+            self_pid: caller,
+            node: atoms.intern("nonode@nohost"),
+        };
+        let mut scan = dreamvm_core_heap::match_spec::ScanState::new();
         for item in items {
             let wrapped = heap.alloc_tuple(&[item]);
-            eval_tab.delete_all_objects();
-            eval_tab.insert_in_heap(heap, wrapped)?;
-            let res_list = eval_tab.select_in_heap(
-                heap,
-                &runner_ms,
-                &LocalProcess {
-                    self_pid: caller,
-                    node: atoms.intern("nonode@nohost"),
-                },
-            );
-            if let Some(pair) = heap.object_tail(res_list, TAG_CONS)
-                && let Some(&val) = pair.first()
+            let row = DetachedRow::from_heap_mut(heap, wrapped)?;
+            if let Some(val) = runner_ms.eval_row_to_heap(&row, &mut scan, Some(atoms), &host, heap)
             {
                 acc_word = heap.alloc_cons(val, acc_word);
             }

@@ -41,7 +41,8 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 
 #[cfg(feature = "jit")]
 use dreamvm_core_actor::{
-    Actor, ExecutionHome, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
+    Actor, ExecutionHome, LocalTimerWheel, SliceBudgetHandle, TurnOutcome, TurnOutcomeView,
+    XRegFile,
 };
 use dreamvm_core_actor::{ActorHot, INLINE_X_REGS};
 use dreamvm_core_code::type_table::{NO_STRUCT_SHAPE, ParamTypeSummary, TypeTagBits};
@@ -67,6 +68,7 @@ use dreamvm_core_word::{
     RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK,
     TAG_SMALL, TAG_TUPLE,
 };
+use target_lexicon::{Architecture, Triple};
 
 const HAMT_HEAD_BIT: u64 = RawWord::hamt_head_header(0).0 ^ HDR_HAMT_NODE;
 /// Bounded OS C-stack recursion depth for direct native `CallConv::Tail` calls (`sieve_stack_overflow`).
@@ -209,12 +211,27 @@ const _: () = assert!(SIZE_EXPORT_IC == 24);
 
 const FAST_USER_NS: u32 = 1;
 
-pub(crate) fn make_entry_call_sig() -> Signature {
-    let mut sig_entry = Signature::new(CallConv::SystemV);
-    sig_entry.params.push(AbiParam::new(types::I64)); // rdi: *mut ActorHot
-    sig_entry.params.push(AbiParam::new(types::I64)); // rsi: *mut JitTurnCtx
-    sig_entry.returns.push(AbiParam::new(types::I64)); // rax: RawOutcomePair.kind
-    sig_entry.returns.push(AbiParam::new(types::I64)); // rdx: RawOutcomePair.payload
+/// Selects the canonical C/entry calling convention for `triple`:
+/// `CallConv::AppleAarch64` on Darwin `aarch64` (`macos`, `ios`, `tvos`, `watchos`, `visionos`)
+/// and `CallConv::SystemV` on Unix `x86_64` and Linux/BSD `aarch64`.
+#[inline]
+#[must_use]
+pub fn target_call_conv(triple: &Triple) -> CallConv {
+    if matches!(triple.architecture, Architecture::Aarch64(_))
+        && triple.operating_system.is_like_darwin()
+    {
+        CallConv::AppleAarch64
+    } else {
+        CallConv::SystemV
+    }
+}
+
+pub(crate) fn make_entry_call_sig(call_conv: CallConv) -> Signature {
+    let mut sig_entry = Signature::new(call_conv);
+    sig_entry.params.push(AbiParam::new(types::I64)); // rdi/x0: *mut ActorHot
+    sig_entry.params.push(AbiParam::new(types::I64)); // rsi/x1: *mut JitTurnCtx
+    sig_entry.returns.push(AbiParam::new(types::I64)); // rax/x0: RawOutcomePair.kind
+    sig_entry.returns.push(AbiParam::new(types::I64)); // rdx/x1: RawOutcomePair.payload
     sig_entry
 }
 
@@ -537,12 +554,24 @@ fn format_beam_perf_symbol(
 pub struct JitCompiler {
     isa: OwnedTargetIsa,
     want_disasm: bool,
+    preemption_enabled: bool,
     perf_profiler: Option<Arc<Mutex<crate::perf_jit::PerfJitProfiler>>>,
 }
 
 #[cfg(feature = "jit")]
 impl JitCompiler {
     pub fn new_host(want_disasm: bool) -> Result<Self, JitCompileError> {
+        Self::new_host_with_preemption(want_disasm, true)
+    }
+
+    /// Creates a host-ISA [`JitCompiler`] with explicit `preemption_enabled` (`false` elides all
+    /// loop backedge and call reduction checks for [`dreamvm_core_actor::SlicePreemptionPolicy::Cooperative`]).
+    pub fn new_host_with_preemption(
+        want_disasm: bool,
+        preemption_enabled: bool,
+    ) -> Result<Self, JitCompileError> {
+        #[cfg(feature = "jit")]
+        crate::match_spec_jit::install_match_spec_jit_hook();
         let mut flag_builder = settings::builder();
         let _ = flag_builder.set("opt_level", "speed");
         let _ = flag_builder.set("preserve_frame_pointers", "true");
@@ -556,8 +585,54 @@ impl JitCompiler {
         Ok(Self {
             isa,
             want_disasm,
+            preemption_enabled,
             perf_profiler: None,
         })
+    }
+
+    /// Creates a [`JitCompiler`] targeting an explicit [`Triple`] (e.g. `aarch64-unknown-linux-gnu`
+    /// or `aarch64-apple-darwin`) for cross-ISA machine-code, ABI, and relocation verification.
+    pub fn new_for_triple(
+        triple: Triple,
+        want_disasm: bool,
+        preemption_enabled: bool,
+    ) -> Result<Self, JitCompileError> {
+        #[cfg(feature = "jit")]
+        crate::match_spec_jit::install_match_spec_jit_hook();
+        let mut flag_builder = settings::builder();
+        let _ = flag_builder.set("opt_level", "speed");
+        let _ = flag_builder.set("preserve_frame_pointers", "true");
+        #[cfg(not(debug_assertions))]
+        let _ = flag_builder.set("enable_verifier", "false");
+        let isa_builder = cranelift_codegen::isa::lookup(triple)
+            .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+        Ok(Self {
+            isa,
+            want_disasm,
+            preemption_enabled,
+            perf_profiler: None,
+        })
+    }
+
+    #[must_use]
+    pub fn with_preemption(mut self, preemption_enabled: bool) -> Self {
+        self.preemption_enabled = preemption_enabled;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn preemption_enabled(&self) -> bool {
+        self.preemption_enabled
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn entry_call_conv(&self) -> CallConv {
+        target_call_conv(self.isa.triple())
     }
 
     /// Attaches an explicit [`crate::perf_jit::PerfJitProfiler`] sink for `perf.map` / `jitdump` records.
@@ -707,7 +782,9 @@ impl JitCompiler {
             }
         }
 
-        let sig_entry = make_entry_call_sig();
+        let entry_call_conv = target_call_conv(self.isa.triple());
+        let preemption_enabled = self.preemption_enabled;
+        let sig_entry = make_entry_call_sig(entry_call_conv);
 
         std::thread_local! {
             static TLS_FB_CTX: core::cell::RefCell<FunctionBuilderContext> =
@@ -855,6 +932,8 @@ impl JitCompiler {
                 phash2_atom_id,
                 atoms,
                 literal_words,
+                entry_call_conv,
+                preemption_enabled,
             );
             bx.finalize();
             counts
@@ -899,6 +978,8 @@ impl JitCompiler {
                     phash2_atom_id,
                     atoms,
                     literal_words,
+                    entry_call_conv,
+                    preemption_enabled,
                 );
                 bx.finalize();
                 counts
@@ -3801,6 +3882,7 @@ struct LowerState<'m> {
     range_start: usize,
     range_end: usize,
     pinned_x_count: usize,
+    preemption_enabled: bool,
     val_actor: Value,
     val_ctx: Value,
     val_self_mod32: Value,
@@ -5240,12 +5322,14 @@ pub(crate) fn lower_pc_range(
     phash2_atom_id: Option<u32>,
     atoms: Option<&AtomTable>,
     literal_words: Option<&[RawWord]>,
+    entry_call_conv: CallConv,
+    preemption_enabled: bool,
 ) -> (usize, usize) {
     let lit_words: &[RawWord] = literal_words.unwrap_or(&module.literal_pool[..]);
     let (pinned_x_count, uses_floats) =
         scan_unit_reg_needs(module, range_start, range_end, float_atom_id);
 
-    let mut sig_h = Signature::new(CallConv::SystemV);
+    let mut sig_h = Signature::new(entry_call_conv);
     sig_h.params.push(AbiParam::new(types::I64));
     sig_h.params.push(AbiParam::new(types::I64));
     sig_h.params.push(AbiParam::new(types::I64));
@@ -5253,11 +5337,7 @@ pub(crate) fn lower_pc_range(
     sig_h.returns.push(AbiParam::new(types::I64));
     let sig_helper = bx.import_signature(sig_h);
 
-    let mut sig_ent = Signature::new(CallConv::SystemV);
-    sig_ent.params.push(AbiParam::new(types::I64));
-    sig_ent.params.push(AbiParam::new(types::I64));
-    sig_ent.returns.push(AbiParam::new(types::I64));
-    sig_ent.returns.push(AbiParam::new(types::I64));
+    let sig_ent = make_entry_call_sig(entry_call_conv);
     let sig_entry_ref = bx.import_signature(sig_ent);
 
     let sig_fast_ref = bx.import_signature(make_fast_call_sig());
@@ -5624,15 +5704,19 @@ pub(crate) fn lower_pc_range(
             bx.def_var(vx, xw);
         }
 
-        let entry_yield_blk = bx.create_block();
-        let reds_zero = bx.ins().icmp_imm(IntCC::Equal, init_reds, 0);
-        bx.ins()
-            .brif(reds_zero, entry_yield_blk, &[], dispatch_blk, &[]);
+        if preemption_enabled {
+            let entry_yield_blk = bx.create_block();
+            let reds_zero = bx.ins().icmp_imm(IntCC::Equal, init_reds, 0);
+            bx.ins()
+                .brif(reds_zero, entry_yield_blk, &[], dispatch_blk, &[]);
 
-        bx.switch_to_block(entry_yield_blk);
-        let k_yield = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-        let z64 = bx.ins().iconst(types::I64, 0);
-        bx.ins().return_(&[k_yield, z64]);
+            bx.switch_to_block(entry_yield_blk);
+            let k_yield = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+            let z64 = bx.ins().iconst(types::I64, 0);
+            bx.ins().return_(&[k_yield, z64]);
+        } else {
+            bx.ins().jump(dispatch_blk, &[]);
+        }
 
         bx.switch_to_block(dispatch_blk);
         if range_len == 0 {
@@ -5721,6 +5805,7 @@ pub(crate) fn lower_pc_range(
         range_start,
         range_end,
         pinned_x_count,
+        preemption_enabled,
         val_actor,
         val_ctx,
         val_self_mod32,
@@ -7535,9 +7620,13 @@ impl<'m> LowerState<'m> {
             let ge_fl = bx
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, now_depth, cur_floor);
-            let has_r = bx.ins().icmp_imm(IntCC::SignedGreaterThan, now_reds, 0);
             let c12 = bx.ins().band(same_mod, ge_fl);
-            let can_disp = bx.ins().band(c12, has_r);
+            let can_disp = if self.preemption_enabled {
+                let has_r = bx.ins().icmp_imm(IntCC::NotEqual, now_reds, 0);
+                bx.ins().band(c12, has_r)
+            } else {
+                c12
+            };
             let disp_local_blk = bx.create_block();
             let switch_out_blk = bx.create_block();
             bx.ins()
@@ -7799,29 +7888,36 @@ impl<'m> LowerState<'m> {
         (slot_ptr, cur_ytop64)
     }
 
-    /// Decrements `var_reds` by 1 at a call or loop backedge; if `reds == 0`, syncs state
-    /// with `actor.pc = resume_pc` and returns `TurnOutcome::YIELD` in `(rax, rdx)`.
-    /// Otherwise jumps to `target_blk`.
+    /// Decrements unsigned `var_reds` by 1 at a call or loop backedge; if `reds <= 1` (exhausted
+    /// after this step), syncs state with `actor.pc = resume_pc` and returns `TurnOutcome::YIELD`.
+    /// When `!self.preemption_enabled` (`Cooperative` mode), elides all reduction instructions
+    /// and `yield_blk` slow paths at compile time!
     fn emit_reds_step_and_jump(
         &mut self,
         bx: &mut FunctionBuilder<'_>,
         resume_pc: u32,
         target_blk: Block,
     ) {
+        if !self.preemption_enabled {
+            bx.ins().jump(target_blk, &[]);
+            return;
+        }
         let cur_reds = bx.use_var(self.var_reds);
-        let next_reds = bx.ins().iadd_imm(cur_reds, -1);
-        bx.def_var(self.var_reds, next_reds);
         let exhausted = bx
             .ins()
-            .icmp_imm(IntCC::SignedLessThanOrEqual, next_reds, 0);
+            .icmp_imm(IntCC::UnsignedLessThanOrEqual, cur_reds, 1);
+        let step_ok_blk = bx.create_block();
         let yield_blk = bx.create_block();
-        bx.ins().brif(exhausted, yield_blk, &[], target_blk, &[]);
+        bx.ins().brif(exhausted, yield_blk, &[], step_ok_blk, &[]);
+
+        bx.switch_to_block(step_ok_blk);
+        let next_reds = bx.ins().iadd_imm(cur_reds, -1);
+        bx.def_var(self.var_reds, next_reds);
+        bx.ins().jump(target_blk, &[]);
 
         bx.switch_to_block(yield_blk);
-        // Never store a negative count into the actor's unsigned reductions.
         let zero = bx.ins().iconst(types::I32, 0);
-        let left = bx.ins().smax(next_reds, zero);
-        bx.def_var(self.var_reds, left);
+        bx.def_var(self.var_reds, zero);
         let saved_mat = self.active_tier2.as_ref().map(|t| t.materialized_mask);
         self.materialize_tier2_floats(bx, 0xFF);
         if let (Some(m), Some(t2)) = (saved_mat, &mut self.active_tier2) {
@@ -7842,7 +7938,7 @@ impl<'m> LowerState<'m> {
         fail_pc: u32,
     ) {
         let fail_blk = self.target_block(fail_pc);
-        if (fail_pc as usize) <= cur_pc {
+        if self.preemption_enabled && (fail_pc as usize) <= cur_pc {
             let step_blk = bx.create_block();
             bx.ins().brif(cond, pass_blk, &[], step_blk, &[]);
             bx.switch_to_block(step_blk);
@@ -8155,7 +8251,9 @@ impl<'m> LowerState<'m> {
         self.x_unboxed_fr = [None; 6];
 
         let cur_reds = bx.use_var(self.var_reds);
-        let reds_ok = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds, 1);
+        let reds_ok = self
+            .preemption_enabled
+            .then(|| bx.ins().icmp_imm(IntCC::UnsignedGreaterThan, cur_reds, 1));
         let cont_blk = bx.create_block();
 
         if let Some(base_clause) = callee_base {
@@ -8169,14 +8267,19 @@ impl<'m> LowerState<'m> {
                     bx.ins().icmp_imm(IntCC::Equal, masked, expected as i64)
                 }
             };
-            let peel_ok = bx.ins().band(reds_ok, base_hit);
+            let peel_ok = match reds_ok {
+                Some(ro) => bx.ins().band(ro, base_hit),
+                None => base_hit,
+            };
             let peel_blk = bx.create_block();
             let non_base_blk = bx.create_block();
             bx.ins().brif(peel_ok, peel_blk, &[], non_base_blk, &[]);
 
             bx.switch_to_block(peel_blk);
-            let next_r_peel = bx.ins().iadd_imm(cur_reds, -1);
-            bx.def_var(self.var_reds, next_r_peel);
+            if self.preemption_enabled {
+                let next_r_peel = bx.ins().iadd_imm(cur_reds, -1);
+                bx.def_var(self.var_reds, next_r_peel);
+            }
             if let Some(rc) = base_clause.ret_const {
                 let cv = bx.ins().iconst(types::I64, rc as i64);
                 bx.def_var(self.var_x[0], cv);
@@ -8209,7 +8312,10 @@ impl<'m> LowerState<'m> {
             OFF_CTX_CALL_FRAMES_CAP,
         );
         let cf_ok = bx.ins().icmp(IntCC::UnsignedLessThan, prev_depth, cf_cap);
-        let g12 = bx.ins().band(reds_ok, ncd_ok);
+        let g12 = match reds_ok {
+            Some(ro) => bx.ins().band(ro, ncd_ok),
+            None => ncd_ok,
+        };
         let all_ok = bx.ins().band(g12, cf_ok);
 
         let fast_blk = bx.create_block();
@@ -8224,7 +8330,11 @@ impl<'m> LowerState<'m> {
             OFF_CTX_ACTIVE_MOD_ID,
         );
         let _ = self.emit_store_packed_call_frame(bx, prev_depth, cur_mod32, (pc + 1) as u32);
-        let next_reds = bx.ins().iadd_imm(cur_reds, -1);
+        let next_reds = if self.preemption_enabled {
+            bx.ins().iadd_imm(cur_reds, -1)
+        } else {
+            cur_reds
+        };
         let next_ncd = bx.ins().iadd_imm(cur_ncd, 1);
         let call_args = self.emit_pack_fast_call_args(bx, next_reds, next_ncd, callee_arity);
         let call_inst = bx.ins().call(callee_fref, &call_args);
@@ -8269,44 +8379,55 @@ impl<'m> LowerState<'m> {
                 bx.def_var(vx, nil_v);
             }
         }
-        let out_of_reds = bx.ins().icmp_imm(IntCC::SignedLessThanOrEqual, ret_reds, 0);
-        let post_yield_blk = bx.create_block();
-        bx.ins()
-            .brif(out_of_reds, post_yield_blk, &[], cont_blk, &[]);
+        if self.preemption_enabled {
+            let out_of_reds = bx.ins().icmp_imm(IntCC::Equal, ret_reds, 0);
+            let post_yield_blk = bx.create_block();
+            bx.ins()
+                .brif(out_of_reds, post_yield_blk, &[], cont_blk, &[]);
 
-        bx.switch_to_block(post_yield_blk);
-        self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
-        let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-        let z0 = bx.ins().iconst(types::I64, 0);
-        self.emit_turn_exit(bx, ky, z0);
+            bx.switch_to_block(post_yield_blk);
+            self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+            let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+            let z0 = bx.ins().iconst(types::I64, 0);
+            self.emit_turn_exit(bx, ky, z0);
+        } else {
+            bx.ins().jump(cont_blk, &[]);
+        }
 
         bx.switch_to_block(slow_blk);
         if self.is_fast_func() {
             self.emit_push_beam_frame_inline(bx, (pc + 1) as u32);
-            let cur_r2 = bx.use_var(self.var_reds);
-            let dec_r = bx.ins().iadd_imm(cur_r2, -1);
             let z32 = bx.ins().iconst(types::I32, 0);
-            let clamped_r = bx.ins().smax(dec_r, z32);
-            bx.def_var(self.var_reds, clamped_r);
-            self.emit_sync_to_actor(bx, Some(target_pc));
-            let exhausted = bx
-                .ins()
-                .icmp_imm(IntCC::SignedLessThanOrEqual, clamped_r, 0);
-            let slow_yield_blk = bx.create_block();
-            let slow_jump_blk = bx.create_block();
-            bx.ins()
-                .brif(exhausted, slow_yield_blk, &[], slow_jump_blk, &[]);
+            if self.preemption_enabled {
+                let cur_r2 = bx.use_var(self.var_reds);
+                let is_z = bx.ins().icmp_imm(IntCC::Equal, cur_r2, 0);
+                let dec_r = bx.ins().iadd_imm(cur_r2, -1);
+                let clamped_r = bx.ins().select(is_z, z32, dec_r);
+                bx.def_var(self.var_reds, clamped_r);
+                self.emit_sync_to_actor(bx, Some(target_pc));
+                let exhausted = bx.ins().icmp_imm(IntCC::Equal, clamped_r, 0);
+                let slow_yield_blk = bx.create_block();
+                let slow_jump_blk = bx.create_block();
+                bx.ins()
+                    .brif(exhausted, slow_yield_blk, &[], slow_jump_blk, &[]);
 
-            bx.switch_to_block(slow_yield_blk);
-            let ky2 = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-            let z64 = bx.ins().iconst(types::I64, 0);
-            self.emit_turn_exit(bx, ky2, z64);
+                bx.switch_to_block(slow_yield_blk);
+                let ky2 = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                let z64 = bx.ins().iconst(types::I64, 0);
+                self.emit_turn_exit(bx, ky2, z64);
 
-            bx.switch_to_block(slow_jump_blk);
-            let j_sent = bx
-                .ins()
-                .iconst(types::I64, sentinel_jump_local(target_pc) as i64);
-            bx.ins().return_(&[j_sent, z32, z32, z32]);
+                bx.switch_to_block(slow_jump_blk);
+                let j_sent = bx
+                    .ins()
+                    .iconst(types::I64, sentinel_jump_local(target_pc) as i64);
+                bx.ins().return_(&[j_sent, z32, z32, z32]);
+            } else {
+                self.emit_sync_to_actor(bx, Some(target_pc));
+                let j_sent = bx
+                    .ins()
+                    .iconst(types::I64, sentinel_jump_local(target_pc) as i64);
+                bx.ins().return_(&[j_sent, z32, z32, z32]);
+            }
         } else {
             self.emit_push_beam_frame_inline(bx, (pc + 1) as u32);
             let tblk = self.target_block(target_pc);
@@ -8343,7 +8464,6 @@ impl<'m> LowerState<'m> {
         let cont_blk = (!is_tail).then(|| bx.create_block());
 
         let cur_reds = bx.use_var(self.var_reds);
-        let reds_ok = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds, 1);
         let prev_ncd = self.current_ncd(bx);
         let ncd_ok = bx
             .ins()
@@ -8354,7 +8474,12 @@ impl<'m> LowerState<'m> {
             self.val_ctx,
             OFF_CTX_CALL_DEPTH,
         );
-        let g_base = bx.ins().band(reds_ok, ncd_ok);
+        let g_base = if self.preemption_enabled {
+            let reds_ok = bx.ins().icmp_imm(IntCC::UnsignedGreaterThan, cur_reds, 1);
+            bx.ins().band(reds_ok, ncd_ok)
+        } else {
+            ncd_ok
+        };
         let guards_ok = if !is_tail {
             let cf_cap = bx.ins().load(
                 types::I32,
@@ -8401,7 +8526,11 @@ impl<'m> LowerState<'m> {
         if !is_tail {
             let _ = self.emit_store_packed_call_frame(bx, prev_depth, f_mod32, (pc + 1) as u32);
         }
-        let f_next_reds = bx.ins().iadd_imm(cur_reds, -1);
+        let f_next_reds = if self.preemption_enabled {
+            bx.ins().iadd_imm(cur_reds, -1)
+        } else {
+            cur_reds
+        };
         let f_next_ncd = bx.ins().iadd_imm(prev_ncd, 1);
         let f_args = self.emit_pack_fast_call_args(bx, f_next_reds, f_next_ncd, callee_arity);
         let f_call = bx.ins().call_indirect(self.sig_fast_ref, fast_rx, &f_args);
@@ -8447,16 +8576,18 @@ impl<'m> LowerState<'m> {
                 OFF_CTX_CALL_DEPTH,
             );
             self.emit_clamp_y_watermark(bx, prev_depth);
-            let out_of_reds = bx
-                .ins()
-                .icmp_imm(IntCC::SignedLessThanOrEqual, f_ret_reds, 0);
-            let f_yield_blk = bx.create_block();
-            bx.ins().brif(out_of_reds, f_yield_blk, &[], cblk, &[]);
-            bx.switch_to_block(f_yield_blk);
-            self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
-            let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-            let z0 = bx.ins().iconst(types::I64, 0);
-            self.emit_turn_exit(bx, ky, z0);
+            if self.preemption_enabled {
+                let out_of_reds = bx.ins().icmp_imm(IntCC::Equal, f_ret_reds, 0);
+                let f_yield_blk = bx.create_block();
+                bx.ins().brif(out_of_reds, f_yield_blk, &[], cblk, &[]);
+                bx.switch_to_block(f_yield_blk);
+                self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+                let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                let z0 = bx.ins().iconst(types::I64, 0);
+                self.emit_turn_exit(bx, ky, z0);
+            } else {
+                bx.ins().jump(cblk, &[]);
+            }
         } else if self.is_fast_func() {
             bx.ins()
                 .return_(&[f_ret_x0, f_ret_ytop, f_ret_ystack, f_ret_reds]);
@@ -8565,7 +8696,11 @@ impl<'m> LowerState<'m> {
             self.val_ctx,
             OFF_CTX_NATIVE_CALL_DEPTH,
         );
-        let next_reds = bx.ins().iadd_imm(cur_reds, -1);
+        let next_reds = if self.preemption_enabled {
+            bx.ins().iadd_imm(cur_reds, -1)
+        } else {
+            cur_reds
+        };
         bx.def_var(self.var_reds, next_reds);
         self.emit_sync_to_actor(bx, Some(target_pc));
 
@@ -8671,15 +8806,19 @@ impl<'m> LowerState<'m> {
                 OFF_CTX_CALL_DEPTH,
             );
             self.emit_clamp_y_watermark(bx, prev_depth);
-            let out_of_reds = bx.ins().icmp_imm(IntCC::SignedLessThanOrEqual, nreds, 0);
-            let post_yield_blk = bx.create_block();
-            bx.ins().brif(out_of_reds, post_yield_blk, &[], cblk, &[]);
+            if self.preemption_enabled {
+                let out_of_reds = bx.ins().icmp_imm(IntCC::Equal, nreds, 0);
+                let post_yield_blk = bx.create_block();
+                bx.ins().brif(out_of_reds, post_yield_blk, &[], cblk, &[]);
 
-            bx.switch_to_block(post_yield_blk);
-            self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
-            let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-            let z0 = bx.ins().iconst(types::I64, 0);
-            self.emit_turn_exit(bx, ky, z0);
+                bx.switch_to_block(post_yield_blk);
+                self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+                let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                let z0 = bx.ins().iconst(types::I64, 0);
+                self.emit_turn_exit(bx, ky, z0);
+            } else {
+                bx.ins().jump(cblk, &[]);
+            }
         } else if self.is_fast_func() {
             bx.ins().return_(&[ret_payload, nytop, ny_stack, nreds]);
         } else {
@@ -8742,9 +8881,13 @@ impl<'m> LowerState<'m> {
             let ge_floor =
                 bx.ins()
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, now_depth, prev_floor32);
-            let has_r = bx.ins().icmp_imm(IntCC::SignedGreaterThan, now_reds, 0);
             let c12 = bx.ins().band(same_mod, ge_floor);
-            let c34 = bx.ins().band(has_r, in_fn);
+            let c34 = if self.preemption_enabled {
+                let has_r = bx.ins().icmp_imm(IntCC::NotEqual, now_reds, 0);
+                bx.ins().band(has_r, in_fn)
+            } else {
+                in_fn
+            };
             let land_here = bx.ins().band(c12, c34);
             let land_blk = bx.create_block();
             bx.ins().brif(land_here, land_blk, &[], bubble_blk, &[]);
@@ -8859,9 +9002,13 @@ impl<'m> LowerState<'m> {
             let cur_reds = bx.use_var(self.var_reds);
             let en_ok = bx.ins().icmp_imm(IntCC::NotEqual, fast_en, 0);
             let gates_ok = bx.ins().icmp_imm(IntCC::Equal, gates, 0);
-            let reds_ok = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds, 1);
             let ok12 = bx.ins().band(en_ok, gates_ok);
-            let can_fast = bx.ins().band(ok12, reds_ok);
+            let can_fast = if self.preemption_enabled {
+                let reds_ok = bx.ins().icmp_imm(IntCC::UnsignedGreaterThan, cur_reds, 1);
+                bx.ins().band(ok12, reds_ok)
+            } else {
+                ok12
+            };
             let do_phash_blk = bx.create_block();
             bx.ins()
                 .brif(can_fast, do_phash_blk, &[], slow_phash_blk, &[]);
@@ -8883,11 +9030,17 @@ impl<'m> LowerState<'m> {
 
             bx.switch_to_block(hit_phash_blk);
             bx.def_var(self.var_x[0], res_v);
-            let r_after = bx.use_var(self.var_reds);
-            let r_dec = bx.ins().iadd_imm(r_after, -1);
-            let z32 = bx.ins().iconst(types::I32, 0);
-            let r_clamped = bx.ins().smax(r_dec, z32);
-            bx.def_var(self.var_reds, r_clamped);
+            let r_clamped_opt = if self.preemption_enabled {
+                let r_after = bx.use_var(self.var_reds);
+                let is_z = bx.ins().icmp_imm(IntCC::Equal, r_after, 0);
+                let r_dec = bx.ins().iadd_imm(r_after, -1);
+                let z32 = bx.ins().iconst(types::I32, 0);
+                let r_clamped = bx.ins().select(is_z, z32, r_dec);
+                bx.def_var(self.var_reds, r_clamped);
+                Some(r_clamped)
+            } else {
+                None
+            };
             if let Some(cblk) = cont_blk {
                 if self.pinned_x_count > 1 {
                     let nil_v = bx.ins().iconst(types::I64, NIL_RAW as i64);
@@ -8895,17 +9048,19 @@ impl<'m> LowerState<'m> {
                         bx.def_var(vx, nil_v);
                     }
                 }
-                let out_of_reds = bx
-                    .ins()
-                    .icmp_imm(IntCC::SignedLessThanOrEqual, r_clamped, 0);
-                let ph_yield_blk = bx.create_block();
-                bx.ins().brif(out_of_reds, ph_yield_blk, &[], cblk, &[]);
+                if let Some(r_clamped) = r_clamped_opt {
+                    let out_of_reds = bx.ins().icmp_imm(IntCC::Equal, r_clamped, 0);
+                    let ph_yield_blk = bx.create_block();
+                    bx.ins().brif(out_of_reds, ph_yield_blk, &[], cblk, &[]);
 
-                bx.switch_to_block(ph_yield_blk);
-                self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
-                let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-                let z0 = bx.ins().iconst(types::I64, 0);
-                self.emit_turn_exit(bx, ky, z0);
+                    bx.switch_to_block(ph_yield_blk);
+                    self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+                    let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                    let z0 = bx.ins().iconst(types::I64, 0);
+                    self.emit_turn_exit(bx, ky, z0);
+                } else {
+                    bx.ins().jump(cblk, &[]);
+                }
             } else {
                 self.emit_tail_return_value(bx, pc, res_v);
             }
@@ -8946,9 +9101,13 @@ impl<'m> LowerState<'m> {
             let cur_reds = bx.use_var(self.var_reds);
             let en_ok = bx.ins().icmp_imm(IntCC::NotEqual, fast_en, 0);
             let gates_ok = bx.ins().icmp_imm(IntCC::Equal, gates, 0);
-            let reds_ok = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds, 1);
             let ok12 = bx.ins().band(en_ok, gates_ok);
-            let can_fast = bx.ins().band(ok12, reds_ok);
+            let can_fast = if self.preemption_enabled {
+                let reds_ok = bx.ins().icmp_imm(IntCC::UnsignedGreaterThan, cur_reds, 1);
+                bx.ins().band(ok12, reds_ok)
+            } else {
+                ok12
+            };
             let chk_nil_blk = bx.create_block();
             bx.ins().brif(can_fast, chk_nil_blk, &[], slow_bif_blk, &[]);
 
@@ -9039,8 +9198,10 @@ impl<'m> LowerState<'m> {
             bx.switch_to_block(done_fast_blk);
             let fast_res = bx.block_params(done_fast_blk)[0];
             bx.def_var(self.var_x[0], fast_res);
-            let next_r = bx.ins().iadd_imm(cur_reds, -1);
-            bx.def_var(self.var_reds, next_r);
+            if self.preemption_enabled {
+                let next_r = bx.ins().iadd_imm(cur_reds, -1);
+                bx.def_var(self.var_reds, next_r);
+            }
             if let Some(cblk) = cont_blk {
                 if self.pinned_x_count > 1 {
                     let nil_v = bx.ins().iconst(types::I64, NIL_RAW as i64);
@@ -9133,8 +9294,12 @@ impl<'m> LowerState<'m> {
         let live_ep = bx.ins().load(types::I64, MemFlags::trusted(), ep_addr, 0);
         let ep_match = bx.ins().icmp(IntCC::Equal, live_ep, cached_ep);
         let cur_reds = bx.use_var(self.var_reds);
-        let reds_ok = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds, 1);
-        let ep_and_reds = bx.ins().band(ep_match, reds_ok);
+        let ep_and_reds = if self.preemption_enabled {
+            let reds_ok = bx.ins().icmp_imm(IntCC::UnsignedGreaterThan, cur_reds, 1);
+            bx.ins().band(ep_match, reds_ok)
+        } else {
+            ep_match
+        };
         let ep_ok_blk = bx.create_block();
         bx.ins().brif(ep_and_reds, ep_ok_blk, &[], slow_blk, &[]);
 
@@ -9203,8 +9368,10 @@ impl<'m> LowerState<'m> {
                     OFF_CTX_NATIVE_EXT_CALLS,
                 );
                 bx.def_var(self.var_x[0], leaf_res);
-                let next_r = bx.ins().iadd_imm(cur_reds, -1);
-                bx.def_var(self.var_reds, next_r);
+                if self.preemption_enabled {
+                    let next_r = bx.ins().iadd_imm(cur_reds, -1);
+                    bx.def_var(self.var_reds, next_r);
+                }
                 if let Some(cblk) = cont_blk {
                     if self.pinned_x_count > 1 {
                         let nil_v = bx.ins().iconst(types::I64, NIL_RAW as i64);
@@ -9253,8 +9420,10 @@ impl<'m> LowerState<'m> {
                     } else {
                         x0_pre
                     };
-                    let next_r = bx.ins().iadd_imm(cur_reds, -1);
-                    bx.def_var(self.var_reds, next_r);
+                    if self.preemption_enabled {
+                        let next_r = bx.ins().iadd_imm(cur_reds, -1);
+                        bx.def_var(self.var_reds, next_r);
+                    }
                     if let Some(cblk) = cont_blk {
                         if self.pinned_x_count > 1 {
                             let nil_v = bx.ins().iconst(types::I64, NIL_RAW as i64);
@@ -9657,15 +9826,19 @@ impl<'m> LowerState<'m> {
                 OFF_CTX_CALL_DEPTH,
             );
             self.emit_clamp_y_watermark(bx, prev_depth);
-            let out_of_reds = bx.ins().icmp_imm(IntCC::SignedLessThanOrEqual, nreds, 0);
-            let post_yield_blk = bx.create_block();
-            bx.ins().brif(out_of_reds, post_yield_blk, &[], cblk, &[]);
+            if self.preemption_enabled {
+                let out_of_reds = bx.ins().icmp_imm(IntCC::Equal, nreds, 0);
+                let post_yield_blk = bx.create_block();
+                bx.ins().brif(out_of_reds, post_yield_blk, &[], cblk, &[]);
 
-            bx.switch_to_block(post_yield_blk);
-            self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
-            let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-            let z0 = bx.ins().iconst(types::I64, 0);
-            self.emit_turn_exit(bx, ky, z0);
+                bx.switch_to_block(post_yield_blk);
+                self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+                let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                let z0 = bx.ins().iconst(types::I64, 0);
+                self.emit_turn_exit(bx, ky, z0);
+            } else {
+                bx.ins().jump(cblk, &[]);
+            }
         } else if self.is_fast_func() {
             bx.ins().return_(&[ret_payload, nytop, ny_stack, nreds]);
         } else {
@@ -9721,9 +9894,13 @@ impl<'m> LowerState<'m> {
             let ge_floor =
                 bx.ins()
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, now_depth, prev_floor32);
-            let has_r = bx.ins().icmp_imm(IntCC::SignedGreaterThan, now_reds, 0);
             let land_cond1 = bx.ins().band(same_mod, ge_floor);
-            let land_here = bx.ins().band(land_cond1, has_r);
+            let land_here = if self.preemption_enabled {
+                let has_r = bx.ins().icmp_imm(IntCC::NotEqual, now_reds, 0);
+                bx.ins().band(land_cond1, has_r)
+            } else {
+                land_cond1
+            };
             let land_blk = bx.create_block();
             bx.ins().brif(land_here, land_blk, &[], bubble_blk, &[]);
 
@@ -9938,7 +10115,11 @@ impl<'m> LowerState<'m> {
             self.val_ctx,
             OFF_CTX_FAST_FUNC_SLOTS_PTR,
         );
-        let f_next_reds = bx.ins().iadd_imm(cur_reds, -1);
+        let f_next_reds = if self.preemption_enabled {
+            bx.ins().iadd_imm(cur_reds, -1)
+        } else {
+            cur_reds
+        };
         let f_next_ncd = bx.ins().iadd_imm(prev_ncd, 1);
         let f_args = self.emit_pack_fast_call_args(bx, f_next_reds, f_next_ncd, callee_arity);
         let f_call = match callee {
@@ -10015,17 +10196,19 @@ impl<'m> LowerState<'m> {
                 OFF_CTX_CALL_DEPTH,
             );
             self.emit_clamp_y_watermark(bx, prev_depth);
-            let out_of_reds = bx
-                .ins()
-                .icmp_imm(IntCC::SignedLessThanOrEqual, f_ret_reds, 0);
-            let f_yield_blk = bx.create_block();
-            bx.ins().brif(out_of_reds, f_yield_blk, &[], cblk, &[]);
+            if self.preemption_enabled {
+                let out_of_reds = bx.ins().icmp_imm(IntCC::Equal, f_ret_reds, 0);
+                let f_yield_blk = bx.create_block();
+                bx.ins().brif(out_of_reds, f_yield_blk, &[], cblk, &[]);
 
-            bx.switch_to_block(f_yield_blk);
-            self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
-            let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
-            let z0 = bx.ins().iconst(types::I64, 0);
-            self.emit_turn_exit(bx, ky, z0);
+                bx.switch_to_block(f_yield_blk);
+                self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+                let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                let z0 = bx.ins().iconst(types::I64, 0);
+                self.emit_turn_exit(bx, ky, z0);
+            } else {
+                bx.ins().jump(cblk, &[]);
+            }
         } else if self.is_fast_func() {
             bx.ins()
                 .return_(&[f_ret_x0, f_ret_ytop, f_ret_ystack, f_ret_reds]);
@@ -10085,15 +10268,19 @@ impl<'m> LowerState<'m> {
                 j_now_depth,
                 f_prev_floor32,
             );
-            let j_reds = bx.ins().load(
-                types::I32,
-                MemFlags::trusted(),
-                self.val_actor,
-                OFF_ACTOR_REDS,
-            );
-            let j_hr = bx.ins().icmp_imm(IntCC::SignedGreaterThan, j_reds, 0);
             let c1 = bx.ins().band(j_same_mod, j_ge_prev);
-            let c2 = bx.ins().band(j_ge_fl, j_hr);
+            let c2 = if self.preemption_enabled {
+                let j_reds = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_actor,
+                    OFF_ACTOR_REDS,
+                );
+                let j_hr = bx.ins().icmp_imm(IntCC::NotEqual, j_reds, 0);
+                bx.ins().band(j_ge_fl, j_hr)
+            } else {
+                j_ge_fl
+            };
             bx.ins().band(c1, c2)
         };
         let j_same_blk = bx.create_block();
@@ -10243,9 +10430,13 @@ impl<'m> LowerState<'m> {
             let s_ge = bx
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, s_depth, f_prev_floor32);
-            let s_hr = bx.ins().icmp_imm(IntCC::SignedGreaterThan, s_reds, 0);
             let s_12 = bx.ins().band(s_same, s_ge);
-            let s_land = bx.ins().band(s_12, s_hr);
+            let s_land = if self.preemption_enabled {
+                let s_hr = bx.ins().icmp_imm(IntCC::NotEqual, s_reds, 0);
+                bx.ins().band(s_12, s_hr)
+            } else {
+                s_12
+            };
             let f_land_blk = bx.create_block();
             bx.ins().brif(s_land, f_land_blk, &[], f_bub, &[]);
 
@@ -10803,8 +10994,7 @@ impl<'m> LowerState<'m> {
                     let rem_u = bx.ins().band_imm(excess, i64::from(tc.unit - 1));
                     bx.ins().icmp_imm(IntCC::Equal, rem_u, 0)
                 } else {
-                    let u_val = bx.ins().iconst(types::I64, i64::from(tc.unit));
-                    let rem_u = bx.ins().urem(excess, u_val);
+                    let rem_u = bx.ins().urem_imm(excess, i64::from(tc.unit));
                     bx.ins().icmp_imm(IntCC::Equal, rem_u, 0)
                 };
                 all_bounds_ok = bx.ins().band(all_bounds_ok, unit_ok);
@@ -12263,7 +12453,7 @@ impl<'m> LowerState<'m> {
                 let target = insn.imm_u32();
                 let fall_blk = self.target_block((pc + 1) as u32);
                 let tblk = self.target_block(target);
-                if (target as usize) <= pc {
+                if self.preemption_enabled && (target as usize) <= pc {
                     let step_blk = bx.create_block();
                     bx.ins().brif(cmp, step_blk, &[], fall_blk, &[]);
                     bx.switch_to_block(step_blk);
@@ -12281,7 +12471,7 @@ impl<'m> LowerState<'m> {
                 let target = insn.imm_u32();
                 let fall_blk = self.target_block((pc + 1) as u32);
                 let tblk = self.target_block(target);
-                if (target as usize) <= pc {
+                if self.preemption_enabled && (target as usize) <= pc {
                     let step_blk = bx.create_block();
                     bx.ins().brif(cmp, step_blk, &[], fall_blk, &[]);
                     bx.switch_to_block(step_blk);
@@ -13847,11 +14037,16 @@ impl<'m> LowerState<'m> {
                     bx.ins().jump(check_nz_blk, &[]);
                 }
 
+                // Explicit software divisor-zero (`badarith`) and `SMALL_MIN / -1` (`BigInt`
+                // promotion) guards precede `sdiv`/`srem` on every ISA (ARM64 `sdiv` silently
+                // returns `0` on `/ 0` instead of trapping if unguarded!).
                 bx.switch_to_block(check_nz_blk);
-                let nz = bx.ins().icmp_imm(IntCC::NotEqual, rhs, 0);
+                let lhs_u = bx.ins().sshr_imm(lhs, 3);
+                let rhs_u = bx.ins().sshr_imm(rhs, 3);
+                let nz = bx.ins().icmp_imm(IntCC::NotEqual, rhs_u, 0);
                 if x == Opcode::BDiv as u8 {
                     let is_min = bx.ins().icmp_imm(IntCC::Equal, lhs, i64::MIN);
-                    let is_m1 = bx.ins().icmp_imm(IntCC::Equal, rhs, -8i64);
+                    let is_m1 = bx.ins().icmp_imm(IntCC::Equal, rhs_u, -1i64);
                     let ovf = bx.ins().band(is_min, is_m1);
                     let not_ovf = bx.ins().icmp_imm(IntCC::Equal, ovf, 0);
                     let ok_div = bx.ins().band(nz, not_ovf);
@@ -13861,8 +14056,6 @@ impl<'m> LowerState<'m> {
                 }
 
                 bx.switch_to_block(div_blk);
-                let lhs_u = bx.ins().sshr_imm(lhs, 3);
-                let rhs_u = bx.ins().sshr_imm(rhs, 3);
                 let res_u = if x == Opcode::BDiv as u8 {
                     bx.ins().sdiv(lhs_u, rhs_u)
                 } else {
@@ -16634,11 +16827,27 @@ pub struct JitEngine {
 #[cfg(feature = "jit")]
 impl JitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
+        Self::new_with_preemption(want_disasm, true)
+    }
+
+    pub fn new_with_preemption(
+        want_disasm: bool,
+        preemption_enabled: bool,
+    ) -> Result<Self, JitCompileError> {
         Ok(Self {
-            compiler: Arc::new(JitCompiler::new_host(want_disasm)?),
+            compiler: Arc::new(JitCompiler::new_host_with_preemption(
+                want_disasm,
+                preemption_enabled,
+            )?),
             compiled_by_id: HashMap::new(),
             compiled_funcs: HashMap::new(),
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn preemption_enabled(&self) -> bool {
+        self.compiler.preemption_enabled()
     }
 
     pub fn with_perf_profiler(
@@ -16998,8 +17207,9 @@ impl JitEngine {
         let mut xregs = XRegFile::new();
         let mut fregs = [0.0f64; NUM_F_REGS];
 
+        let preemp = self.preemption_enabled();
         for _ in 0..100_000 {
-            actor.hot.reds = 128;
+            actor.hot.reds = if preemp { 128 } else { u32::MAX };
             let outcome = loop {
                 let active_mod_id = match &actor.exec.home {
                     ExecutionHome::Beam(beam) => beam.active_mod_id,
@@ -17183,8 +17393,15 @@ impl JitEngine {
                             .artifact
                             .enter_jit_module(0, &mut actor.hot, &mut ctx)
                             .map_err(JitCompileError::LoaderError)?;
+                        if !preemp
+                            && p.kind == RAW_KIND_MODULE_SWITCH
+                            && actor.hot.reds == 0
+                            && !ctx.has_parked_bif()
+                        {
+                            actor.hot.reds = u32::MAX;
+                        }
                         if p.kind != RAW_KIND_MODULE_SWITCH
-                            || actor.hot.reds == 0
+                            || (preemp && actor.hot.reds == 0)
                             || ctx.has_parked_bif()
                             || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
                             || code_server.has_every_process_breakpoints()
@@ -17242,7 +17459,11 @@ impl JitEngine {
                 }
 
                 if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
-                    if actor.hot.reds == 0
+                    if !preemp && actor.hot.reds == 0 && actor.parked_bif_mfa().is_none() {
+                        actor.hot.reds = u32::MAX;
+                    }
+                    if (preemp && actor.hot.reds == 0)
+                        || actor.parked_bif_mfa().is_some()
                         || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
                         || code_server.has_every_process_breakpoints()
                     {
@@ -17556,8 +17777,16 @@ impl JitEngine {
                                     return TurnOutcome::fault(FAULT_BAD_PC);
                                 }
                             };
+                            let preemp = self.compiler.preemption_enabled();
+                            if !preemp
+                                && p.kind == RAW_KIND_MODULE_SWITCH
+                                && actor.hot.reds == 0
+                                && !ctx.has_parked_bif()
+                            {
+                                actor.hot.reds = u32::MAX;
+                            }
                             if p.kind != RAW_KIND_MODULE_SWITCH
-                                || actor.hot.reds == 0
+                                || (preemp && actor.hot.reds == 0)
                                 || ctx.has_parked_bif()
                                 || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
                                     != 0
@@ -17626,8 +17855,13 @@ impl JitEngine {
                     }
 
                     if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
+                        let preemp = self.compiler.preemption_enabled();
+                        if !preemp && actor.hot.reds == 0 && actor.parked_bif_mfa().is_none() {
+                            actor.hot.reds = u32::MAX;
+                        }
                         if terminate_self.is_some()
-                            || actor.hot.reds == 0
+                            || (preemp && actor.hot.reds == 0)
+                            || actor.parked_bif_mfa().is_some()
                             || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
                             || cs.has_every_process_breakpoints()
                         {
@@ -17908,7 +18142,16 @@ fn execute_background_compile_job(
 #[cfg(feature = "jit")]
 impl SharedJitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
-        let jit_engine = JitEngine::new(want_disasm)?;
+        Self::new_with_preemption(want_disasm, true)
+    }
+
+    /// Creates a [`SharedJitEngine`] with explicit `preemption_enabled` (`false` elides all
+    /// loop backedge and call reduction checks for [`dreamvm_core_actor::SlicePreemptionPolicy::Cooperative`]).
+    pub fn new_with_preemption(
+        want_disasm: bool,
+        preemption_enabled: bool,
+    ) -> Result<Self, JitCompileError> {
+        let jit_engine = JitEngine::new_with_preemption(want_disasm, preemption_enabled)?;
         let compiler = Arc::clone(&jit_engine.compiler);
         let inner = Arc::new(Mutex::new(jit_engine));
         let compiles = Arc::new(BackgroundCompiles {
@@ -17934,6 +18177,12 @@ impl SharedJitEngine {
             static_aot: Arc::new(HashMap::new()),
             _sender: sender,
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn preemption_enabled(&self) -> bool {
+        self.compiler.preemption_enabled()
     }
 
     /// Registers linked `.text` AOT module constructors keyed by `.beam` SHA-256 so demand-loaded
@@ -18095,6 +18344,23 @@ impl SharedJitEngine {
         ))
     }
 
+    /// Runs `cluster` until quiescence while dynamically loading the active per-turn reduction
+    /// budget from `budget` (`Ordering::Relaxed`) at the start of every turn.
+    pub fn run_sim_cluster_tiered_with_handle(
+        &self,
+        cluster: &mut SimCluster,
+        budget: &SliceBudgetHandle,
+        max_turns: usize,
+    ) -> Result<usize, JitCompileError> {
+        let mut runner = (self.custom_beam_factory_with_handle(budget.clone()))();
+        let outer_budget = budget.load_turn_budget();
+        Ok(cluster.run_until_quiescent_with(
+            outer_budget,
+            max_turns,
+            Some(&mut *runner as &mut dreamvm_core_exec::cluster::CustomBeamFn<'_>),
+        ))
+    }
+
     pub fn park_sim_cluster_until_halt_or_stop(
         &self,
         cluster: &mut SimCluster,
@@ -18109,13 +18375,49 @@ impl SharedJitEngine {
         )
     }
 
+    /// Parks `cluster` in daemon mode while dynamically loading per-turn reduction budgets from `budget`.
+    pub fn park_sim_cluster_with_handle(
+        &self,
+        cluster: &mut SimCluster,
+        budget: &SliceBudgetHandle,
+        stop_flag: &core::sync::atomic::AtomicBool,
+    ) -> Option<i32> {
+        let mut runner = (self.custom_beam_factory_with_handle(budget.clone()))();
+        let outer_budget = budget.load_turn_budget();
+        cluster.park_until_halt_or_stop(
+            outer_budget,
+            stop_flag,
+            Some(&mut *runner as &mut dreamvm_core_exec::cluster::CustomBeamFn<'_>),
+        )
+    }
+
     pub fn custom_beam_factory(
         &self,
         reduction_budget: u32,
     ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
+        self.build_custom_beam_factory(None, reduction_budget)
+    }
+
+    /// Builds a scheduler `CustomBeamFactory` whose turns read `budget.load_turn_budget()`
+    /// (`Ordering::Relaxed`, `0` inner-loop cost), supporting live `SliceBudgetHandle::set_reductions`
+    /// updates and fixed `Cooperative` (`u32::MAX`) execution.
+    pub fn custom_beam_factory_with_handle(
+        &self,
+        budget: SliceBudgetHandle,
+    ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
+        let init = budget.load_turn_budget();
+        self.build_custom_beam_factory(Some(budget), init)
+    }
+
+    fn build_custom_beam_factory(
+        &self,
+        budget_handle: Option<SliceBudgetHandle>,
+        fallback_budget: u32,
+    ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
         let shared = self.clone();
         Arc::new(move || {
             let shared_c = shared.clone();
+            let handle_c = budget_handle.clone();
             Box::new(
                 move |actor: &mut Actor,
                       cs: &CodeServer,
@@ -18130,13 +18432,22 @@ impl SharedJitEngine {
                       default_young_cap: usize,
                       default_old_cap: usize|
                       -> TurnOutcome {
-                    loop {
+                    let seeded_reds = actor.hot.reds;
+                    let reduction_budget = match &handle_c {
+                        Some(h) => {
+                            let dyn_b = h.load_turn_budget();
+                            actor.hot.reds = dyn_b;
+                            dyn_b
+                        }
+                        None => fallback_budget,
+                    };
+                    let outcome = loop {
                         let active_mod_id = match &actor.exec.home {
                             ExecutionHome::Beam(b) => b.active_mod_id,
-                            _ => return TurnOutcome::fault(FAULT_BAD_PC),
+                            _ => break TurnOutcome::fault(FAULT_BAD_PC),
                         };
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
-                            return TurnOutcome::fault(FAULT_BAD_PC);
+                            break TurnOutcome::fault(FAULT_BAD_PC);
                         };
                         if active_mod.jit_keepalive_ref().is_none() {
                             shared_c.try_bind_static_aot(active_mod);
@@ -18161,7 +18472,7 @@ impl SharedJitEngine {
                             let mut osr_yielded = false;
                             let out = {
                                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
-                                    return TurnOutcome::fault(FAULT_BAD_PC);
+                                    break TurnOutcome::fault(FAULT_BAD_PC);
                                 };
                                 let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
                                 let mut active_id = beam.active_mod_id;
@@ -18242,9 +18553,6 @@ impl SharedJitEngine {
                                     shared_c.compile_in_background(cs, active_mod_id, claim);
                                 }
                             }
-                            // Mid-turn OSR / claim: if a loop backedge yielded with remaining reds
-                            // to claim tier-up or enter a newly published native RX entry, continue
-                            // this actor's slice without dropping remaining reductions.
                             if out == TurnOutcome::YIELD
                                 && actor.hot.reds > 0
                                 && terminate_self.is_none()
@@ -18259,7 +18567,7 @@ impl SharedJitEngine {
                             {
                                 continue;
                             }
-                            return out;
+                            break out;
                         };
 
                         actor.hot.young_top = actor.exec.heap.young_top as u32;
@@ -18310,11 +18618,22 @@ impl SharedJitEngine {
                                     Ok(p) => p,
                                     Err(_) => {
                                         ctx.sync_native_depths_into_exec(&actor.hot);
-                                        return TurnOutcome::fault(FAULT_BAD_PC);
+                                        break crate::helpers::RawOutcomePair {
+                                            kind: crate::helpers::RAW_KIND_FAULT,
+                                            payload: FAULT_BAD_PC as u64,
+                                        };
                                     }
                                 };
+                                let preemp = shared_c.preemption_enabled();
+                                if !preemp
+                                    && p.kind == RAW_KIND_MODULE_SWITCH
+                                    && actor.hot.reds == 0
+                                    && !ctx.has_parked_bif()
+                                {
+                                    actor.hot.reds = u32::MAX;
+                                }
                                 if p.kind != RAW_KIND_MODULE_SWITCH
-                                    || actor.hot.reds == 0
+                                    || (preemp && actor.hot.reds == 0)
                                     || ctx.has_parked_bif()
                                     || (actor.hot.gates
                                         & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
@@ -18339,8 +18658,6 @@ impl SharedJitEngine {
                                     .jit_keepalive_for_pc(actor.hot.pc)
                                     .and_then(|any| any.downcast_ref::<CompiledModule>());
                                 let Some(next_c) = next_compiled else {
-                                    // Warm up straight-line or cold callees entered from native
-                                    // code so they tier up and become direct native calls.
                                     if !cs.boot_in_progress() {
                                         next_mod.note_warmup_call(actor.hot.pc);
                                         if let Some(claim) = next_mod.try_claim_tierup(actor.hot.pc)
@@ -18365,20 +18682,39 @@ impl SharedJitEngine {
                         }
 
                         if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
+                            let preemp = shared_c.preemption_enabled();
+                            if !preemp && actor.hot.reds == 0 && actor.parked_bif_mfa().is_none() {
+                                actor.hot.reds = u32::MAX;
+                            }
                             if terminate_self.is_some()
-                                || actor.hot.reds == 0
+                                || (preemp && actor.hot.reds == 0)
+                                || actor.parked_bif_mfa().is_some()
                                 || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
                                     != 0
                                 || cs.has_every_process_breakpoints()
                             {
-                                return TurnOutcome::YIELD;
+                                break TurnOutcome::YIELD;
                             }
                             continue;
                         }
-                        return raw_pair
+                        break raw_pair
                             .into_turn_outcome()
                             .unwrap_or(TurnOutcome::fault(FAULT_BAD_PC));
+                    };
+
+                    if handle_c.is_some() && reduction_budget != seeded_reds {
+                        let used = reduction_budget.saturating_sub(actor.hot.reds);
+                        if used <= seeded_reds {
+                            actor.hot.reds = seeded_reds - used;
+                        } else {
+                            actor.hot.reds = 0;
+                            let extra = u64::from(used - seeded_reds);
+                            let cold = actor.cold_mut();
+                            cold.reductions_overdraft =
+                                cold.reductions_overdraft.saturating_add(extra);
+                        }
                     }
+                    outcome
                 },
             )
         })

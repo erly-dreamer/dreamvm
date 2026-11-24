@@ -32,6 +32,7 @@ pub enum SafeLoaderError {
     UnexpectedTraps(usize),
     UnexpectedStackMaps(usize),
     EntryOutOfBounds { offset: usize, len: usize },
+    SignatureMismatch { expected: u8, actual: u8 },
     UnalignedStaticEntry(u64),
     MmapFailed(std::io::Error),
 }
@@ -62,6 +63,12 @@ impl core::fmt::Display for SafeLoaderError {
                 write!(
                     f,
                     "JIT entry offset {offset} out of bounds for {len} B RX region"
+                )
+            }
+            Self::SignatureMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "sealed native artifact ABI signature tag {actual} does not match expected {expected}"
                 )
             }
             Self::UnalignedStaticEntry(addr) => {
@@ -329,15 +336,35 @@ pub struct TieredExecStats {
 
 /// Cranelift-free, `memmap2`-free native `.text` AOT + interpreter execution engine
 /// for `aot-runtime` targets (`aarch64-apple-ios`, `musl-pid1`, W^X-locked sandboxes).
-#[derive(Default)]
 pub struct AotRuntimeEngine {
     bound_by_id: HashMap<u32, Arc<CompiledModule>>,
+    preemption_enabled: bool,
+}
+
+impl Default for AotRuntimeEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AotRuntimeEngine {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::new_with_preemption(true)
+    }
+
+    #[must_use]
+    pub fn new_with_preemption(preemption_enabled: bool) -> Self {
+        Self {
+            bound_by_id: HashMap::new(),
+            preemption_enabled,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn preemption_enabled(&self) -> bool {
+        self.preemption_enabled
     }
 
     pub fn register_static_aot(
@@ -405,7 +432,11 @@ impl AotRuntimeEngine {
         let mut fregs = [0.0f64; NUM_F_REGS];
 
         for _ in 0..100_000 {
-            actor.hot.reds = 128;
+            actor.hot.reds = if self.preemption_enabled {
+                128
+            } else {
+                u32::MAX
+            };
             let outcome = loop {
                 let active_mod_id = match &actor.exec.home {
                     ExecutionHome::Beam(beam) => beam.active_mod_id,
@@ -515,8 +546,15 @@ impl AotRuntimeEngine {
                             .artifact
                             .enter_jit_module(0, &mut actor.hot, &mut ctx)
                             .map_err(JitCompileError::LoaderError)?;
+                        if !self.preemption_enabled
+                            && p.kind == RAW_KIND_MODULE_SWITCH
+                            && actor.hot.reds == 0
+                            && !ctx.has_parked_bif()
+                        {
+                            actor.hot.reds = u32::MAX;
+                        }
                         if p.kind != RAW_KIND_MODULE_SWITCH
-                            || actor.hot.reds == 0
+                            || (self.preemption_enabled && actor.hot.reds == 0)
                             || ctx.has_parked_bif()
                             || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
                             || code_server.has_every_process_breakpoints()
@@ -550,7 +588,13 @@ impl AotRuntimeEngine {
                 }
 
                 if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
-                    if actor.hot.reds == 0
+                    if !self.preemption_enabled
+                        && actor.hot.reds == 0
+                        && actor.parked_bif_mfa().is_none()
+                    {
+                        actor.hot.reds = u32::MAX;
+                    }
+                    if (self.preemption_enabled && actor.hot.reds == 0)
                         || actor.parked_bif_mfa().is_some()
                         || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
                         || code_server.has_every_process_breakpoints()

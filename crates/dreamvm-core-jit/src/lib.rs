@@ -18,6 +18,8 @@ pub mod aot;
 pub mod compiler;
 pub mod helpers;
 #[cfg(feature = "jit")]
+pub mod match_spec_jit;
+#[cfg(feature = "jit")]
 pub mod perf_jit;
 pub mod runtime;
 pub mod safe_aot_entry;
@@ -25,14 +27,20 @@ pub mod safe_loader;
 
 #[cfg(feature = "aot-emit")]
 pub use aot::{
-    AotCompiledObject, AotModuleMeta, ClosedWorldAotContext, compile_closed_world_aot_modules,
-    compile_module_aot_object, compile_module_aot_object_with_world,
+    AotCompileOptions, AotCompiledObject, AotModuleMeta, ClosedWorldAotContext,
+    compile_closed_world_aot_modules, compile_closed_world_aot_modules_with_options,
+    compile_module_aot_object, compile_module_aot_object_with_options,
+    compile_module_aot_object_with_world,
 };
+#[cfg(any(feature = "jit", feature = "aot-emit"))]
+pub use compiler::target_call_conv;
 #[cfg(feature = "jit")]
 pub use compiler::{JitCompiler, JitEngine, SharedJitEngine, StaticAotArtifactMap};
 #[cfg(feature = "aot-emit")]
 pub use cranelift_object::object as aot_object_format;
 pub use helpers::BifHelperTable;
+#[cfg(feature = "jit")]
+pub use match_spec_jit::{JitCompiledMatchSpec, MatchSpecJitCompiler, install_match_spec_jit_hook};
 #[cfg(feature = "jit")]
 pub use perf_jit::{
     JIT_CODE_CLOSE, JIT_CODE_DEBUG_INFO, JIT_CODE_LOAD, JITDUMP_MAGIC, JITDUMP_VERSION,
@@ -47,5 +55,6 @@ pub use runtime::{
 pub use safe_aot_entry::{JitModuleEntryFn, StaticNativeArtifact};
 #[cfg(feature = "jit")]
 pub use safe_loader::SealedNativeArtifact;
-#[cfg(feature = "aot-emit")]
+pub use safe_loader::{SAFE_SIG_BEAM_MODULE, SAFE_SIG_MATCH_SPEC};
+#[cfg(any(feature = "jit", feature = "aot-emit"))]
 pub use target_lexicon::{Architecture as AotArchitecture, Triple as AotTargetTriple};

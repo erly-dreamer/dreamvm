@@ -447,6 +447,12 @@ pub mod term_size;
 #[forbid(unsafe_code)]
 pub mod term_printer;
 
+pub use match_spec::{
+    CompiledMatchSpecAccel, MATCH_SPEC_JIT_HOT_THRESHOLD, MS_JIT_FALLBACK_INTERP,
+    MS_JIT_MATCH_ALL_BINDINGS, MS_JIT_MATCH_TRUE, MS_JIT_MATCH_TUPLE, MS_JIT_MATCH_WHOLE_ROW,
+    MS_JIT_MATCH_WORD, MS_JIT_MAX_SLOTS, MS_JIT_NO_MATCH, MatchSpecJitCompilerFn,
+    register_match_spec_jit_compiler,
+};
 pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStats, Processes};
 pub use quota::{
     ExhaustionPolicy, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateQuotaAccount,

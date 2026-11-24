@@ -6356,6 +6356,9 @@ impl EtsTable {
         let atoms = self.atoms.as_deref();
 
         self.for_each_row_with_key_hint(ms, |row| {
+            if !ms.might_match_row(row) {
+                return;
+            }
             if let Some(val) = ms.eval_to_heap(row, &mut scan, atoms, host, heap) {
                 out_words.push(val);
             }
@@ -6373,7 +6376,7 @@ impl EtsTable {
         let mut count = 0usize;
         let atoms = self.atoms.as_deref();
         self.for_each_row_with_key_hint(ms, |row| {
-            if ms.matches_true(row, &mut scan, atoms, host) {
+            if ms.might_match_row(row) && ms.matches_true(row, &mut scan, atoms, host) {
                 count += 1;
             }
         });

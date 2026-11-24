@@ -35,12 +35,15 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
 - **Register-pinned Tier-1 and Tier-2 Cranelift compiler (`compiler`).**
   `JitCompiler` lowers whole small modules or individual BEAM functions
   (`compile_module` / `compile_function`) into multi-function native artifacts
-  containing a System V `extern "C"` dispatcher (`entry_fn` at offset `0`,
-  `fn(*mut ActorHot, *mut JitTurnCtx) -> RawOutcomePair`) plus colocated
+  containing a target-native `extern "C"` dispatcher (`entry_fn` at offset `0`,
+  `fn(*mut ActorHot, *mut JitTurnCtx) -> RawOutcomePair`, selecting
+  `CallConv::AppleAarch64` on Apple Silicon Darwin/iOS and `CallConv::SystemV`
+  on Unix `x86_64` and Linux/BSD `aarch64` via `target_call_conv`) plus colocated
   single-entry `CallConv::Tail` fast native functions (`fast_F_k`, passing
   `(actor, ctx, packed_tops, packed_reds_ncd, x0, x1)` and returning
   `(ret_x0, young_top, y_top, reds)` in registers), linked in memory via
-  PC-relative internal call relocation (`link_internal_relocs`) with zero
+  PC-relative internal call relocation (`link_internal_relocs`, supporting both
+  `x86_64` `Rel32` and `aarch64` `Arm64Call` `BL imm26` branches) with zero
   unresolved external relocations. Intra-unit `BCall` sites invoke `fast_F_k`
   with direct native `call` / `ret` instructions (preserving CPU Return Address
   Stack prediction and pushing packed 16-byte `CallFrame` records into
@@ -94,8 +97,29 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   (`BMakeFun3`, `BCallFun`), position-independent compound `SPACE_LITERAL` loads
   via `ctx.root_lits_ptr`, `Catch`/`Try` exception landing paths, intra-module
   `BCallOnly` tail loops, and `DenseInt` `br_table` plus `SortedWord` /
-  `BSelectTupleArity` binary-search jump trees. Reductions are charged at calls
-  and loop backedges, never at `BReturn`.
+  `BSelectTupleArity` binary-search jump trees. Inline `BDiv`/`BRem` guard both
+  `rhs == 0` (`badarith`) and `SMALL_MIN / -1` (`BigInt` promotion) in software
+  before `sdiv`/`srem` on all architectures, and non-power-of-two `BsMatch`
+  tail-unit checks use constant `urem_imm` lowering. Reductions use unsigned
+  `u32` comparisons (`1..=u32::MAX`) at calls and loop backedges, never at
+  `BReturn`; when `preemption_enabled` is `false` (`SlicePreemptionPolicy::Cooperative`),
+  `JitCompiler`, `JitEngine`, `SharedJitEngine`, `AotRuntimeEngine`, and
+  `AotCompileOptions` elide all backedge and call reduction-yield checks and
+  float-materialization yield slow paths at compile time while preserving
+  explicit yields (`receive` wait, `erlang:yield/0`, traps, and exit), and
+  `SharedJitEngine::custom_beam_factory_with_handle` reads `SliceBudgetHandle`
+  per turn (`Relaxed`) for live Preemptive budget tuning.
+- **Native `MatchSpec` leaf JIT (`match_spec_jit`).** `MatchSpecJitCompiler`
+  (`#![forbid(unsafe_code)]`) lowers `dreamvm-core-heap` `MsIrSpec` programs
+  (multi-clause tuple/list heads, repeated `$1..$N` bindings, relational and
+  IEEE `+0.0`/`-0.0` exact vs lossless `i61 -> f64` arithmetic guards, type
+  predicates, boolean short-circuiting, `{element, K, Tuple}`, and `'$_'`/`'$$'`/
+  `$N`/`true`/flat-tuple projections) into pure bounds-checked leaf machine code
+  with zero relocations, zero traps, and zero stackmaps, sealed via
+  `SealedNativeArtifact::seal_wx_with_sig` (`SAFE_SIG_MATCH_SPEC`) and returning
+  `MS_JIT_FALLBACK_INTERP` (`u64::MAX`) on complex compound comparisons or
+  non-flat body constructors so `dreamvm-core-heap`'s interpreter finishes with
+  exact OTP parity.
 - **Standard `perf-<pid>.map` and Linux `jitdump` profiling (`perf_jit`).**
   `PerfJitProfiler` (`#![forbid(unsafe_code)]`, activated on demand via
   `DREAMVM_PERF_MAP` / `DREAMVM_JITDUMP` or `JitEngine::with_perf_profiler` with
@@ -202,13 +226,14 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
 
 ## Runtime stance
 
-`#![deny(unsafe_code)]`. `compiler.rs`, `helpers.rs`, `runtime.rs`,
-`perf_jit.rs`, and `aot.rs` carry `#![forbid(unsafe_code)]`; `unsafe` is
-confined exclusively to `safe_aot_entry.rs` (under 80 lines) and `safe_loader.rs`
-(under 250 lines combined) for `memmap2` RX sealing, static `.text` pointer
-validation, and the bounds-checked `extern "C"` function-pointer call seam.
-Generated code runs synchronously on the scheduler thread; runtime JIT compiling
-happens on the engine's `dream-jit` threads.
+`#![deny(unsafe_code)]`. `compiler.rs`, `helpers.rs`, `match_spec_jit.rs`,
+`runtime.rs`, `perf_jit.rs`, and `aot.rs` carry `#![forbid(unsafe_code)]`;
+`unsafe` is confined exclusively to `safe_aot_entry.rs` (under 80 lines) and
+`safe_loader.rs` (under 250 lines combined) for `memmap2` RX sealing,
+ABI-signature tagging (`SAFE_SIG_BEAM_MODULE` vs `SAFE_SIG_MATCH_SPEC`), static
+`.text` pointer validation, and the bounds-checked `extern "C"` function-pointer
+call seam. Generated code runs synchronously on the scheduler thread; runtime
+JIT compiling happens on the engine's `dream-jit` threads.
 
 ## Verification
 
@@ -242,7 +267,11 @@ happens on the engine's `dream-jit` threads.
   fuzzing and AST delta-minimization across `dreamvm-core-jit`,
   `dreamvm-core-exec`, and `erl`.
 - `tests/i61_interval_boundary_proofs.rs`,
-  `tests/jit_beam_differential_parity.rs`, and
-  `tests/jit_wave3b_bsmatch_export_ic_tierup.rs`: verify `SMALL_MIN..=SMALL_MAX`
-  `BigInt` promotion and real OTP 29 `.beam` fixture parity across `JitEngine`,
-  `dreamvm-core-exec`, and `erl`.
+  `tests/jit_beam_differential_parity.rs`,
+  `tests/jit_wave3b_bsmatch_export_ic_tierup.rs`, and
+  `tests/s2b_coop_aarch64_and_match_spec_jit.rs`: verify `SMALL_MIN..=SMALL_MAX`
+  `BigInt` promotion, real OTP 29 `.beam` fixture parity across `JitEngine`,
+  `dreamvm-core-exec`, and `erl`, `SlicePreemptionPolicy::Cooperative` and
+  dynamic `SliceBudgetHandle` tuning, `aarch64` (`AppleAarch64` and `SystemV`)
+  codegen/relocation/division-guard parity, and 3-way `MatchSpec` JIT vs
+  interpreter vs OTP 29 differential parity.

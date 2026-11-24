@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use dreamvm_core_word::{
     ATOM_TRUE, AtomTable, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, SPACE_LITERAL,
-    TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 
 use super::lint::{Dialect, variable_of};
@@ -266,6 +266,28 @@ pub(crate) struct FastVarBinding {
     pub repeat: bool,
 }
 
+/// Precompiled safe-SIMD (`[RawWord]::as_chunks::<4>()`) prefix filter for any `Pat::Tuple`
+/// clause head, rejecting mismatched arities, immediate literals, and element pointer tags before
+/// per-clause binding initialization or recursive pattern matching.
+#[derive(Clone, Debug)]
+pub(crate) struct SimdHeadPrefix {
+    pub expected: Vec<u64>,
+    pub mask: Vec<u64>,
+}
+
+/// Whole-program safe-SIMD tuple rejection summary across all clauses of a [`Program`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProgramSimdReject {
+    /// Bit `k` (`1..=63`) is `1` when at least one clause accepts a `k`-tuple.
+    pub arity_bits: u64,
+    /// Minimum `1 + arity` word length across all clauses (`>= 2`).
+    pub min_words: usize,
+    /// Common bitwise expected values for the first `min(4, min_words)` tuple words.
+    pub common_expected4: [u64; 4],
+    /// Common bitwise mask across all clauses for the first `min(4, min_words)` tuple words.
+    pub common_mask4: [u64; 4],
+}
+
 /// Precompiled SIMD-friendly mask & expected words for a flat `Pat::Tuple` head.
 #[derive(Clone, Debug)]
 pub(crate) struct FastTupleHead {
@@ -295,6 +317,7 @@ pub(crate) enum FastGuard {
         op: Bif,
         arg: FastOperand,
     },
+    Not(Box<FastGuard>),
     AndAlso(Vec<FastGuard>),
     OrElse(Vec<FastGuard>),
 }
@@ -324,11 +347,17 @@ pub(crate) struct Clause {
     pub head: Pat,
     pub guards: Vec<Expr>,
     pub body: Vec<Expr>,
+    pub simd_prefix: Option<SimdHeadPrefix>,
     pub fast: Option<FastClausePlan>,
 }
 
 impl Clause {
     pub(crate) fn new(head: Pat, guards: Vec<Expr>, body: Vec<Expr>, dialect: Dialect) -> Self {
+        let simd_prefix = if dialect == Dialect::Table {
+            build_simd_head_prefix(&head)
+        } else {
+            None
+        };
         let fast = if dialect == Dialect::Table {
             build_fast_clause_plan(&head, &guards, &body)
         } else {
@@ -338,9 +367,84 @@ impl Clause {
             head,
             guards,
             body,
+            simd_prefix,
             fast,
         }
     }
+}
+
+fn build_simd_head_prefix(head: &Pat) -> Option<SimdHeadPrefix> {
+    let Pat::Tuple(pats) = head else {
+        return None;
+    };
+    if pats.is_empty() || pats.len() >= 64 {
+        return None;
+    }
+    let mut expected = Vec::with_capacity(1 + pats.len());
+    let mut mask = Vec::with_capacity(1 + pats.len());
+    expected.push(RawWord::tuple_header(pats.len()).0);
+    mask.push(u64::MAX);
+    for p in pats {
+        let (exp, msk) = match p {
+            Pat::Wildcard | Pat::Var(_) => (0, 0),
+            Pat::Nil => (RawWord::nil().0, u64::MAX),
+            Pat::Literal(w) if !w.is_direct_ptr() && w.as_overflow_ref().is_none() => {
+                (w.0, u64::MAX)
+            }
+            Pat::Literal(w) if w.is_direct_ptr() => (w.0 & TAG_MASK, TAG_MASK),
+            Pat::Tuple(sub) if sub.is_empty() => (RawWord::EMPTY_TUPLE.0, u64::MAX),
+            Pat::Tuple(_) => (TAG_TUPLE, TAG_MASK),
+            Pat::List(items, _) if !items.is_empty() => (TAG_CONS, TAG_MASK),
+            Pat::Map(_) => (TAG_BOXED, TAG_MASK),
+            _ => (0, 0),
+        };
+        expected.push(exp);
+        mask.push(msk);
+    }
+    Some(SimdHeadPrefix { expected, mask })
+}
+
+fn build_program_simd_reject(clauses: &[Clause]) -> Option<ProgramSimdReject> {
+    if clauses.is_empty() {
+        return None;
+    }
+    let mut arity_bits = 0u64;
+    let mut min_words = usize::MAX;
+    for c in clauses {
+        let prefix = c.simd_prefix.as_ref()?;
+        let words_len = prefix.expected.len();
+        let arity = words_len.checked_sub(1)?;
+        if arity == 0 || arity >= 64 {
+            return None;
+        }
+        arity_bits |= 1u64 << arity;
+        min_words = min_words.min(words_len);
+    }
+    let mut common_expected4 = [0u64; 4];
+    let mut common_mask4 = [0u64; 4];
+    let first = clauses[0].simd_prefix.as_ref()?;
+    for k in 0..min_words.min(4) {
+        let mut m_and = first.mask[k];
+        for c in &clauses[1..] {
+            let p = c.simd_prefix.as_ref()?;
+            m_and &= p.mask[k];
+        }
+        let e0 = first.expected[k] & m_and;
+        let mut diff_or = 0u64;
+        for c in &clauses[1..] {
+            let p = c.simd_prefix.as_ref()?;
+            diff_or |= (p.expected[k] & m_and) ^ e0;
+        }
+        let m_common = m_and & !diff_or;
+        common_mask4[k] = m_common;
+        common_expected4[k] = e0 & m_common;
+    }
+    Some(ProgramSimdReject {
+        arity_bits,
+        min_words,
+        common_expected4,
+        common_mask4,
+    })
 }
 
 fn build_fast_operand(expr: &Expr) -> Option<FastOperand> {
@@ -373,6 +477,7 @@ fn build_fast_guard(expr: &Expr) -> Option<FastGuard> {
             | Bif::IsInteger
             | Bif::IsFloat
             | Bif::IsNumber
+            | Bif::IsList
             | Bif::IsPid
             | Bif::IsPort
             | Bif::IsTuple
@@ -384,6 +489,9 @@ fn build_fast_guard(expr: &Expr) -> Option<FastGuard> {
             op: *op,
             arg: build_fast_operand(&args[0])?,
         }),
+        Expr::Call(Bif::Not, args) if args.len() == 1 => {
+            Some(FastGuard::Not(Box::new(build_fast_guard(&args[0])?)))
+        }
         Expr::AndAlso(items) if !items.is_empty() => Some(FastGuard::AndAlso(
             items
                 .iter()
@@ -490,6 +598,7 @@ pub(crate) struct Program {
     pub clauses: Vec<Clause>,
     pub slots: usize,
     pub consts: DetachedRow,
+    pub simd_reject: Option<ProgramSimdReject>,
 }
 
 impl Program {
@@ -497,6 +606,7 @@ impl Program {
     pub(crate) fn without_constants(clauses: Vec<Clause>, slots: usize) -> Self {
         let mut words: EtsWordVec = Vec::with_capacity_in(1, OriginAlloc::new());
         words.push(RawWord::nil());
+        let simd_reject = build_program_simd_reject(&clauses);
         Self {
             clauses,
             slots,
@@ -506,6 +616,7 @@ impl Program {
                 Vec::new_in(OriginAlloc::new()),
                 RawWord::nil(),
             ),
+            simd_reject,
         }
     }
 }
@@ -567,10 +678,12 @@ pub(crate) fn compile(
     } = compiler;
     words.shrink_to_fit();
     bins.shrink_to_fit();
+    let simd_reject = build_program_simd_reject(&clauses);
     Ok(Program {
         clauses,
         slots: slots.len(),
         consts: DetachedRow::from_parts(words, bins, cold, RawWord::nil()),
+        simd_reject,
     })
 }
 
@@ -602,15 +715,18 @@ pub(crate) fn compile_match_object(
     let Compiler {
         words, bins, cold, ..
     } = compiler;
+    let clauses = vec![Clause::new(
+        head,
+        Vec::new(),
+        vec![Expr::WholeRow],
+        Dialect::Table,
+    )];
+    let simd_reject = build_program_simd_reject(&clauses);
     Ok(Program {
-        clauses: vec![Clause::new(
-            head,
-            Vec::new(),
-            vec![Expr::WholeRow],
-            Dialect::Table,
-        )],
+        clauses,
         slots: slots.len(),
         consts: DetachedRow::from_parts(words, bins, cold, RawWord::nil()),
+        simd_reject,
     })
 }
 

@@ -19,6 +19,7 @@ jit = [
     "cranelift-codegen/arm64",
     "dep:cranelift-frontend",
     "dep:cranelift-native",
+    "dep:target-lexicon",
     "dep:memmap2",
 ]
 # Offline relocatable ELF/Mach-O/COFF .o AOT emission for host or cross targets (no memmap2/cranelift-native).
@@ -153,4 +154,9 @@ required-features = ["jit"]
 [[test]]
 name = "wave4_peripheral_bifs_otp29"
 required-features = ["jit"]
+
+[[test]]
+name = "s2b_coop_aarch64_and_match_spec_jit"
+required-features = ["jit", "aot-emit"]
+
 

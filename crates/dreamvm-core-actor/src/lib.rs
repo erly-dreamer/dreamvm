@@ -17,8 +17,9 @@
 //!   and `Monitor`!
 
 use core::hint::select_unpredictable;
+use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::{HashMap, VecDeque};
-#[cfg(feature = "beam")]
 use std::sync::Arc;
 
 #[cfg(feature = "beam")]
@@ -30,6 +31,146 @@ use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 /// A process's reductions per time slice (`CONTEXT_REDS`, erl_vm.h): the
 /// budget every scheduler turn starts from.
 pub const CONTEXT_REDS: u32 = 4000;
+
+/// Per-VM scheduling slice policy governing reduction preemption and JIT loop/call checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlicePreemptionPolicy {
+    /// Preemptive scheduling with a positive per-turn reduction budget (`4_000` by default).
+    /// Can be tuned dynamically at runtime via [`SliceBudgetHandle::set_reductions`].
+    Preemptive(NonZeroU32),
+    /// Fixed per-VM cooperative execution mode: elides JIT call/backedge reduction checks at
+    /// compile time and seeds actor turns with `u32::MAX` reductions while preserving explicit
+    /// yields (`receive` wait, `erlang:yield/0`, BIF traps, and process exit).
+    Cooperative,
+}
+
+impl Default for SlicePreemptionPolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::Preemptive(const { NonZeroU32::new(CONTEXT_REDS).unwrap() })
+    }
+}
+
+impl SlicePreemptionPolicy {
+    /// Whether this policy disables implicit reduction-exhaustion yields.
+    #[inline]
+    #[must_use]
+    pub const fn is_cooperative(self) -> bool {
+        matches!(self, Self::Cooperative)
+    }
+
+    /// Initial per-turn reduction budget (`u32::MAX` for [`Self::Cooperative`]).
+    #[inline]
+    #[must_use]
+    pub const fn turn_budget(self) -> u32 {
+        match self {
+            Self::Preemptive(n) => n.get(),
+            Self::Cooperative => u32::MAX,
+        }
+    }
+}
+
+/// Error returned when [`SliceBudgetHandle::set_reductions`] is called on a handle created
+/// with immutable [`SlicePreemptionPolicy::Cooperative`] codegen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CooperativePolicyImmutableError;
+
+impl core::fmt::Display for CooperativePolicyImmutableError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("cannot dynamically set reductions on an immutable Cooperative VM policy")
+    }
+}
+
+impl core::error::Error for CooperativePolicyImmutableError {}
+
+/// Shared, zero-hot-loop-overhead atomic handle for a VM's [`SlicePreemptionPolicy`].
+///
+/// Encoding in `AtomicU32`:
+/// - `0`: immutable [`SlicePreemptionPolicy::Cooperative`] (`load_turn_budget() -> u32::MAX`)
+/// - `1..=u32::MAX`: [`SlicePreemptionPolicy::Preemptive`] (`load_turn_budget() -> n`)
+#[derive(Clone, Debug)]
+pub struct SliceBudgetHandle {
+    raw: Arc<AtomicU32>,
+}
+
+impl Default for SliceBudgetHandle {
+    #[inline]
+    fn default() -> Self {
+        Self::default_preemptive()
+    }
+}
+
+impl SliceBudgetHandle {
+    /// Creates a handle initialized to `policy`.
+    #[must_use]
+    pub fn new(policy: SlicePreemptionPolicy) -> Self {
+        let encoded = match policy {
+            SlicePreemptionPolicy::Cooperative => 0,
+            SlicePreemptionPolicy::Preemptive(n) => n.get(),
+        };
+        Self {
+            raw: Arc::new(AtomicU32::new(encoded)),
+        }
+    }
+
+    /// Creates a default preemptive handle (`4_000` reductions per turn).
+    #[must_use]
+    pub fn default_preemptive() -> Self {
+        Self::new(SlicePreemptionPolicy::default())
+    }
+
+    /// Creates an immutable cooperative handle (`0` internal encoding -> `u32::MAX` turn budget).
+    #[must_use]
+    pub fn cooperative() -> Self {
+        Self::new(SlicePreemptionPolicy::Cooperative)
+    }
+
+    /// Returns `true` when this handle was created with [`SlicePreemptionPolicy::Cooperative`].
+    #[inline(always)]
+    #[must_use]
+    pub fn is_cooperative(&self) -> bool {
+        self.raw.load(Ordering::Relaxed) == 0
+    }
+
+    /// Loads the active per-turn reduction budget with `Ordering::Relaxed` (`0` inner-loop cost).
+    #[inline(always)]
+    #[must_use]
+    pub fn load_turn_budget(&self) -> u32 {
+        let v = self.raw.load(Ordering::Relaxed);
+        if v == 0 { u32::MAX } else { v }
+    }
+
+    /// Alias returning the active context reduction budget (`u32::MAX` when cooperative).
+    #[inline(always)]
+    #[must_use]
+    pub fn context_reductions(&self) -> u32 {
+        self.load_turn_budget()
+    }
+
+    /// Reads the current [`SlicePreemptionPolicy`] snapshot.
+    #[inline]
+    #[must_use]
+    pub fn policy(&self) -> SlicePreemptionPolicy {
+        match NonZeroU32::new(self.raw.load(Ordering::Relaxed)) {
+            Some(n) => SlicePreemptionPolicy::Preemptive(n),
+            None => SlicePreemptionPolicy::Cooperative,
+        }
+    }
+
+    /// Atomically updates the preemptive slice reduction budget while the VM is running.
+    ///
+    /// Returns `Err(CooperativePolicyImmutableError)` if this handle was created with
+    /// [`SlicePreemptionPolicy::Cooperative`] (since cooperative JIT artifacts elide reduction
+    /// checks at compile time).
+    #[inline]
+    pub fn set_reductions(&self, reds: NonZeroU32) -> Result<(), CooperativePolicyImmutableError> {
+        if self.raw.load(Ordering::Relaxed) == 0 {
+            return Err(CooperativePolicyImmutableError);
+        }
+        self.raw.store(reds.get(), Ordering::Relaxed);
+        Ok(())
+    }
+}
 
 /// X registers BEAM code may address (OTP `MAX_REG`): the size of a scheduler's [`XRegFile`].
 pub const MAX_X_REGS: usize = 1024;
@@ -5229,5 +5370,38 @@ mod tests {
                 .as_slice(),
             &[0xABCD_EF01]
         );
+    }
+
+    #[test]
+    fn slice_budget_handle_encodes_preemptive_updates_and_immutable_cooperative() {
+        let h = SliceBudgetHandle::default_preemptive();
+        assert!(!h.is_cooperative());
+        assert_eq!(h.load_turn_budget(), CONTEXT_REDS);
+        assert_eq!(h.context_reductions(), CONTEXT_REDS);
+        assert_eq!(
+            h.policy(),
+            SlicePreemptionPolicy::Preemptive(NonZeroU32::new(CONTEXT_REDS).unwrap())
+        );
+
+        let r500 = NonZeroU32::new(500).unwrap();
+        h.set_reductions(r500).expect("preemptive update 500");
+        assert_eq!(h.load_turn_budget(), 500);
+        assert_eq!(h.policy(), SlicePreemptionPolicy::Preemptive(r500));
+
+        h.set_reductions(NonZeroU32::MAX)
+            .expect("preemptive update MAX");
+        assert_eq!(h.load_turn_budget(), u32::MAX);
+        assert!(!h.is_cooperative());
+
+        let coop = SliceBudgetHandle::cooperative();
+        assert!(coop.is_cooperative());
+        assert_eq!(coop.load_turn_budget(), u32::MAX);
+        assert_eq!(coop.context_reductions(), u32::MAX);
+        assert_eq!(coop.policy(), SlicePreemptionPolicy::Cooperative);
+        assert_eq!(
+            coop.set_reductions(r500),
+            Err(CooperativePolicyImmutableError)
+        );
+        assert!(coop.is_cooperative());
     }
 }
