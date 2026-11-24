@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use erly_etf::{BigInt, Sign, Term, decode_string, encode_with_prefix};
+use erly_etf::{BigInt, Sign, Term, encode_with_prefix};
 use erly_symbols::Atom;
 use md5::{Digest, Md5};
 
@@ -603,7 +603,6 @@ fn etf_proper_list(elements: Vec<Term>) -> Term {
 
 fn etf_charlist(s: &str) -> Term {
     let elements: Vec<Term> = s.bytes().map(Term::SmallInteger).collect();
-    let _ = decode_string;
     etf_proper_list(elements)
 }
 

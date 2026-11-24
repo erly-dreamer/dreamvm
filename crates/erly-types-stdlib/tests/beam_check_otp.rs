@@ -269,3 +269,81 @@ end
             && d.kind == SpecDiagnosticKind::MissingCallback
     }));
 }
+
+#[test]
+fn overloaded_callback_catches_omitted_clause_allows_union_collapse_and_resolves_opaque() {
+    let dir = TempDirGuard::new("overloaded_and_opaque");
+    let beh_beam = compile_erlang(
+        &dir.0,
+        "ov_beh.erl",
+        r#"
+-module(ov_beh).
+-opaque token() :: binary().
+-export_type([token/0]).
+-callback parse(integer()) -> ok;
+               (binary()) -> error.
+-callback auth(token()) -> ok.
+"#,
+    );
+
+    // Implementation omits the `(binary()) -> error` clause on parse/1!
+    let omitted_impl = compile_erlang(
+        &dir.0,
+        "ov_omitted.erl",
+        r#"
+-module(ov_omitted).
+-behaviour(ov_beh).
+-export([parse/1, auth/1]).
+-spec parse(integer()) -> ok.
+parse(N) when is_integer(N) -> ok.
+-spec auth(ov_beh:token()) -> ok.
+auth(_Tok) -> ok.
+"#,
+    );
+
+    let omit_summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("ov_beh"), &beh_beam),
+        BeamModuleInput::new(Atom::known("ov_omitted"), &omitted_impl),
+    ])
+    .expect("check omitted clause");
+    assert!(omit_summary.diagnostics.iter().any(|d| {
+        d.module.as_str() == "ov_omitted"
+            && d.function.as_str() == "parse"
+            && d.arity == 1
+            && d.kind == SpecDiagnosticKind::CallbackSpecMismatch
+    }));
+    // Opaque remote type `ov_beh:token()` must resolve cleanly without UnresolvedRemoteType!
+    assert!(
+        !omit_summary
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == SpecDiagnosticKind::UnresolvedRemoteType)
+    );
+
+    // Implementation collapsing both clauses into one union spec passes cleanly.
+    let collapsed_impl = compile_erlang(
+        &dir.0,
+        "ov_collapsed.erl",
+        r#"
+-module(ov_collapsed).
+-behaviour(ov_beh).
+-export([parse/1, auth/1]).
+-spec parse(integer() | binary()) -> ok | error.
+parse(N) when is_integer(N) -> ok;
+parse(_) -> error.
+-spec auth(ov_beh:token()) -> ok.
+auth(_Tok) -> ok.
+"#,
+    );
+
+    let clean_summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("ov_beh"), &beh_beam),
+        BeamModuleInput::new(Atom::known("ov_collapsed"), &collapsed_impl),
+    ])
+    .expect("check union-collapsed clause");
+    assert!(
+        clean_summary.is_clean(),
+        "union-collapsed impl should satisfy overloaded callback: {:?}",
+        clean_summary.diagnostics
+    );
+}

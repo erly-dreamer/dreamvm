@@ -929,15 +929,81 @@ fn specs_compatible(
     if impl_spec.clauses.is_empty() || cb_spec.clauses.is_empty() {
         return false;
     }
-    impl_spec.clauses.iter().all(|impl_clause| {
+
+    // Both directions must hold:
+    // 1. Every implementation clause must satisfy at least one callback clause.
+    // 2. Every callback clause must be covered by at least one implementation clause
+    //    (catching omitted clauses in overloaded `-callback` declarations).
+    let per_clause_ok = impl_spec.clauses.iter().all(|impl_clause| {
         cb_spec
             .clauses
             .iter()
             .any(|cb_clause| clauses_compatible(ctx, impl_mod, impl_clause, cb_clause))
-    })
+    }) && cb_spec.clauses.iter().all(|cb_clause| {
+        impl_spec
+            .clauses
+            .iter()
+            .any(|impl_clause| clauses_compatible(ctx, impl_mod, impl_clause, cb_clause))
+    });
+    if per_clause_ok {
+        return true;
+    }
+
+    // Also allow a single union-collapsed implementation clause such as
+    // `-spec parse(integer() | binary()) -> ok | error.` covering an overloaded
+    // `-callback parse(integer()) -> ok; (binary()) -> error.`: every callback
+    // clause must overlap at least one implementation clause in both args and
+    // return, and each implementation clause's return must stay within the
+    // union of returns of all callback clauses whose domains overlap it.
+    let cb_covered = cb_spec.clauses.iter().all(|cb_clause| {
+        impl_spec.clauses.iter().any(|impl_clause| {
+            args_overlap(ctx, impl_mod, impl_clause, cb_clause)
+                && returns_overlap(ctx, impl_mod, impl_clause, cb_clause)
+        })
+    });
+    let impl_within_union = impl_spec.clauses.iter().all(|impl_clause| {
+        let matching_rets: Vec<Type> = cb_spec
+            .clauses
+            .iter()
+            .filter(|cb_clause| args_overlap(ctx, impl_mod, impl_clause, cb_clause))
+            .map(|cb_clause| widen_params_to_any(ctx, cb_clause.ret, 0))
+            .collect();
+        if matching_rets.is_empty() {
+            return false;
+        }
+        let impl_ret = widen_params_to_any(ctx, impl_clause.ret, 0);
+        let union_ret = ctx.union(matching_rets);
+        ops::is_subtype_in(ctx, impl_ret, union_ret, Some(impl_mod))
+    });
+    cb_covered && impl_within_union
 }
 
+/// Gradual domain-overlap compatibility check between one implementation `-spec`
+/// clause and one behaviour `-callback` clause.
+///
+/// Argument positions use non-disjointness (`ops::inf(impl_arg, cb_arg) != empty`)
+/// rather than strict contravariance (`cb_arg <: impl_arg`) because idiomatic OTP
+/// behaviour implementations routinely specialize `term()` callback parameters
+/// to concrete local types (for example `-callback init(term()) -> ...` paired
+/// with `-spec init(my_opts()) -> ...`), while genuinely incompatible argument
+/// types (`integer()` vs `binary()`) remain disjoint and fail. Return types still
+/// require covariance (`impl_ret <: cb_ret`) so an implementation cannot return
+/// unexpected error or value shapes omitted by the behaviour contract.
 fn clauses_compatible(
+    ctx: &TypeCtx,
+    impl_mod: &ModuleRef,
+    impl_clause: &LoweredClause,
+    cb_clause: &LoweredClause,
+) -> bool {
+    if !args_overlap(ctx, impl_mod, impl_clause, cb_clause) {
+        return false;
+    }
+    let impl_ret = widen_params_to_any(ctx, impl_clause.ret, 0);
+    let cb_ret = widen_params_to_any(ctx, cb_clause.ret, 0);
+    ops::is_subtype_in(ctx, impl_ret, cb_ret, Some(impl_mod))
+}
+
+fn args_overlap(
     ctx: &TypeCtx,
     impl_mod: &ModuleRef,
     impl_clause: &LoweredClause,
@@ -953,9 +1019,18 @@ fn clauses_compatible(
             return false;
         }
     }
+    true
+}
+
+fn returns_overlap(
+    ctx: &TypeCtx,
+    impl_mod: &ModuleRef,
+    impl_clause: &LoweredClause,
+    cb_clause: &LoweredClause,
+) -> bool {
     let impl_ret = widen_params_to_any(ctx, impl_clause.ret, 0);
     let cb_ret = widen_params_to_any(ctx, cb_clause.ret, 0);
-    ops::is_subtype_in(ctx, impl_ret, cb_ret, Some(impl_mod))
+    !ops::is_empty_in(ctx, ops::inf(ctx, impl_ret, cb_ret), Some(impl_mod))
 }
 
 fn widen_params_to_any(ctx: &TypeCtx, ty: Type, depth: usize) -> Type {

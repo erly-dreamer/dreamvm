@@ -8,8 +8,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use erly_beam::{
-    Atom, CompanionFnStub, CompanionStubSpec, ParsedBeam, Term, is_spec_verified,
-    stamp_spec_verified, synthesize_companion_stub,
+    Atom, CompanionFnStub, CompanionStubSpec, CompanionSynthError, ParsedBeam, Term,
+    is_spec_verified, stamp_spec_verified, synthesize_companion_stub,
 };
 
 struct TempDirGuard(PathBuf);
@@ -97,8 +97,11 @@ fn synthesized_companion_stub_loads_and_executes_on_pinned_otp() {
     );
     assert!(parsed.chunk(b"DrmT").is_some());
 
-    let dis = erly_beam::disasm::disassemble(&parsed).expect("disassemble synthesized stub");
-    assert_eq!(dis.module.as_str(), "my_rust_math");
+    #[cfg(feature = "disasm")]
+    {
+        let dis = erly_beam::disasm::disassemble(&parsed).expect("disassemble synthesized stub");
+        assert_eq!(dis.module.as_str(), "my_rust_math");
+    }
 
     // Write .beam to temp dir and load + invoke directly inside pinned OTP BEAM!
     let dir = TempDirGuard::new("otp_load");
@@ -204,4 +207,72 @@ fn stamp_spec_verified_preserves_erlc_beam_execution_on_otp() {
         String::from_utf8_lossy(&run_out.stderr)
     );
     assert!(String::from_utf8_lossy(&run_out.stdout).contains("OTP_STAMP_OK"));
+}
+
+#[test]
+fn stub_synth_handles_high_arity_compact_encoding_and_rejects_duplicate_exports() {
+    let dup_spec = CompanionStubSpec {
+        module: Atom::known("dup_mod"),
+        exports: vec![
+            CompanionFnStub {
+                name: Atom::known("foo"),
+                arity: 2,
+                drmt_spec: None,
+            },
+            CompanionFnStub {
+                name: Atom::known("foo"),
+                arity: 2,
+                drmt_spec: None,
+            },
+        ],
+        vsn: None,
+        spec_verified: false,
+        extra_attributes: Vec::new(),
+    };
+    let err = synthesize_companion_stub(&dup_spec).expect_err("duplicate export must error");
+    assert!(matches!(
+        err,
+        CompanionSynthError::DuplicateExport { ref name, arity: 2 } if name.as_str() == "foo"
+    ));
+
+    // Arity >= 16 exercises 2-byte BEAM compact operand encoding (`val >= 16`).
+    let wide_spec = CompanionStubSpec {
+        module: Atom::known("wide_arity_stub"),
+        exports: vec![CompanionFnStub {
+            name: Atom::known("call_twenty"),
+            arity: 20,
+            drmt_spec: None,
+        }],
+        vsn: Some(7),
+        spec_verified: true,
+        extra_attributes: Vec::new(),
+    };
+    let bytes = synthesize_companion_stub(&wide_spec).expect("synthesize arity-20 stub");
+    let dir = TempDirGuard::new("wide_arity");
+    let beam_path = dir.0.join("wide_arity_stub.beam");
+    fs::write(&beam_path, &bytes).expect("write wide stub");
+
+    let eval = r#"
+        {ok, Bin} = file:read_file(os:getenv("WIDE_BEAM")),
+        {module, wide_arity_stub} = code:load_binary(wide_arity_stub, "wide_arity_stub.beam", Bin),
+        true = erlang:function_exported(wide_arity_stub, call_twenty, 20),
+        Args = lists:seq(1, 20),
+        {'EXIT', {companion_stub, _}} = (catch apply(wide_arity_stub, call_twenty, Args)),
+        io:format("OTP_WIDE_OK~n"),
+        halt().
+    "#;
+    let out = erl_cmd()
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(eval)
+        .env("WIDE_BEAM", &beam_path)
+        .output()
+        .expect("spawn erl");
+    assert!(
+        out.status.success(),
+        "erl failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("OTP_WIDE_OK"));
 }
