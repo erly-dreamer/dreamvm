@@ -15,12 +15,12 @@ use core::fmt;
 use std::collections::{HashMap, HashSet};
 
 use dreamvm_core_word::{
-    AtomTable, AtomTableFull, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
-    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_MATCH_CTX, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG,
-    IMM_PORT_TAG, NodeIdentityTable, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_HEADER, TAG_IMM, TAG_SMALL, TAG_TUPLE,
+    AtomTable, AtomTableFull, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG,
+    IMM_PID_TAG, IMM_PORT_TAG, NodeIdentityTable, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_IMM, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::binary::ON_HEAP_BIN_LIMIT;
@@ -737,8 +737,7 @@ struct VerifiedFastLane<'a> {
     delta_atoms: Vec<(u32, &'a str)>,
     refc_bins: Vec<&'a [u8]>,
     refc_slots: Vec<usize>,
-    flatmap_offsets: Vec<usize>,
-    hamt_head_offsets: Vec<usize>,
+    has_maps: bool,
 }
 
 fn verify_traced_word(
@@ -794,7 +793,6 @@ fn verify_traced_word(
             TAG_BOXED,
             ObjKind::FlatMap(_)
             | ObjKind::HamtHead
-            | ObjKind::HamtInner
             | ObjKind::Float
             | ObjKind::BigInt
             | ObjKind::HeapBin(_)
@@ -1093,8 +1091,7 @@ fn parse_and_verify_fast_lane<'a>(
     // Pass 1: validate linear object boundaries and header invariants across `words[0..word_count]`.
     let mut obj_kinds = vec![ObjKind::Interior; word_count];
     let mut refc_slots = Vec::new();
-    let mut flatmap_offsets = Vec::new();
-    let mut hamt_head_offsets = Vec::new();
+    let mut has_maps = false;
     let mut pos = 0usize;
     while pos < word_count {
         let w = words[pos];
@@ -1126,7 +1123,7 @@ fn parse_and_verify_fast_lane<'a>(
                     return Err(GrainSnapError::CorruptSnapshot("flatmap arity exceeds 32"));
                 }
                 obj_kinds[pos] = ObjKind::FlatMap(arity);
-                flatmap_offsets.push(pos);
+                has_maps = true;
             }
             HDR_HAMT_NODE => {
                 let view = decode_hamt_node(&words[pos..pos + layout.total_words])
@@ -1139,7 +1136,7 @@ fn parse_and_verify_fast_lane<'a>(
                         return Err(GrainSnapError::CorruptSnapshot("negative hamt size"));
                     }
                     obj_kinds[pos] = ObjKind::HamtHead;
-                    hamt_head_offsets.push(pos);
+                    has_maps = true;
                 } else {
                     obj_kinds[pos] = ObjKind::HamtInner;
                 }
@@ -1158,6 +1155,11 @@ fn parse_and_verify_fast_lane<'a>(
             }
             HDR_HEAP_BIN => {
                 let byte_len = RawWord::header_payload(hdr);
+                if byte_len > ON_HEAP_BIN_LIMIT {
+                    return Err(GrainSnapError::CorruptSnapshot(
+                        "heap_bin exceeds 64-byte inline limit",
+                    ));
+                }
                 obj_kinds[pos] = ObjKind::HeapBin(byte_len);
             }
             HDR_REFC_BIN => {
@@ -1218,6 +1220,7 @@ fn parse_and_verify_fast_lane<'a>(
                 pos += 1 + arity;
             }
             ObjKind::FlatMap(arity) => {
+                let flags = HeaderWord(words[pos].0).flags();
                 let kt = words[pos + 1];
                 if arity == 0 {
                     if kt.0 != EMPTY_TUPLE_RAW {
@@ -1237,6 +1240,16 @@ fn parse_and_verify_fast_lane<'a>(
                         return Err(GrainSnapError::CorruptSnapshot(
                             "flatmap keys arity mismatch",
                         ));
+                    }
+                    if (flags & FLATMAP_FLAG_ALL_ATOMS) != 0 {
+                        let kt_base = kt.ptr_index() + 1;
+                        for i in 0..arity {
+                            if !words[kt_base + i].is_atom() {
+                                return Err(GrainSnapError::CorruptSnapshot(
+                                    "flatmap ALL_ATOMS flag set on non-atom key",
+                                ));
+                            }
+                        }
                     }
                 }
                 for i in 0..arity {
@@ -1293,8 +1306,7 @@ fn parse_and_verify_fast_lane<'a>(
         delta_atoms,
         refc_bins,
         refc_slots,
-        flatmap_offsets,
-        hamt_head_offsets,
+        has_maps,
     })
 }
 
@@ -1348,34 +1360,149 @@ fn patch_restored_words(slice: &mut [RawWord], base_idx: usize, atom_remap: &Has
     }
 }
 
-fn rewrite_hamt_pointers_in_range(
-    young: &mut [RawWord],
-    start: usize,
-    end: usize,
-    hamt_remap: &HashMap<RawWord, RawWord>,
+fn push_snap_child(
+    stack: &mut Vec<(usize, bool)>,
+    color: &[u8],
+    child: RawWord,
+    base_idx: usize,
+    snap_end: usize,
 ) {
-    let mut pos = start;
-    while pos < end {
-        let w = young[pos];
-        if w.tag() != TAG_HEADER {
-            for off in 0..2 {
-                if let Some(&new_ptr) = hamt_remap.get(&young[pos + off]) {
-                    young[pos + off] = new_ptr;
+    if !child.is_direct_ptr() {
+        return;
+    }
+    let idx = child.ptr_index();
+    if idx < base_idx || idx >= snap_end {
+        return;
+    }
+    if color[idx - base_idx] == 0 {
+        stack.push((idx, false));
+    }
+}
+
+fn collect_snap_post_order(
+    target: &RegionOwner,
+    root: RawWord,
+    base_idx: usize,
+    word_len: usize,
+) -> Result<Vec<usize>, GrainSnapError> {
+    let snap_end = base_idx + word_len;
+    let young_ro = target
+        .young
+        .get(..snap_end)
+        .ok_or(GrainSnapError::HeapInvalid)?;
+    let old_ro = target
+        .old
+        .get(..target.old_top)
+        .ok_or(GrainSnapError::HeapInvalid)?;
+    let read = TurnRead::new([young_ro, old_ro, &target.lit, &[]], &target.bins);
+
+    let mut color = vec![0u8; word_len];
+    let mut stack = Vec::new();
+    let mut post_order = Vec::new();
+
+    let mut visit_root = |start_idx: usize| -> Result<(), GrainSnapError> {
+        if start_idx < base_idx || start_idx >= snap_end || color[start_idx - base_idx] != 0 {
+            return Ok(());
+        }
+        stack.push((start_idx, false));
+        while let Some((idx, exiting)) = stack.pop() {
+            let rel = idx - base_idx;
+            let w = young_ro[idx];
+            if exiting {
+                color[rel] = 2;
+                let keep = if w.tag() != TAG_HEADER {
+                    true
+                } else {
+                    matches!(
+                        w.0 & HDR_SUBTAG_MASK,
+                        HDR_TUPLE | HDR_FLATMAP | HDR_HAMT_NODE
+                    )
+                };
+                if keep {
+                    post_order.push(idx);
                 }
+                continue;
             }
+            if color[rel] != 0 {
+                continue;
+            }
+            color[rel] = 1;
+            stack.push((idx, true));
+
+            if w.tag() != TAG_HEADER {
+                push_snap_child(&mut stack, &color, young_ro[idx], base_idx, snap_end);
+                push_snap_child(&mut stack, &color, young_ro[idx + 1], base_idx, snap_end);
+                continue;
+            }
+            let hdr = w.0;
+            match hdr & HDR_SUBTAG_MASK {
+                HDR_TUPLE => {
+                    let arity = RawWord::header_payload(hdr);
+                    for i in 0..arity {
+                        push_snap_child(
+                            &mut stack,
+                            &color,
+                            young_ro[idx + 1 + i],
+                            base_idx,
+                            snap_end,
+                        );
+                    }
+                }
+                HDR_FLATMAP => {
+                    let arity = RawWord::header_payload(hdr);
+                    push_snap_child(&mut stack, &color, young_ro[idx + 1], base_idx, snap_end);
+                    for i in 0..arity {
+                        push_snap_child(
+                            &mut stack,
+                            &color,
+                            young_ro[idx + 2 + i],
+                            base_idx,
+                            snap_end,
+                        );
+                    }
+                }
+                HDR_HAMT_NODE => {
+                    let view =
+                        decode_hamt_node(&young_ro[idx..]).ok_or(GrainSnapError::HeapInvalid)?;
+                    if matches!(view, HamtNodeView::Champ { is_head: true, .. }) {
+                        let ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+                        crate::hamt::for_each_hamt_pair_raw(&read, ptr, |k, v| {
+                            push_snap_child(&mut stack, &color, k, base_idx, snap_end);
+                            push_snap_child(&mut stack, &color, v, base_idx, snap_end);
+                        })
+                        .ok_or(GrainSnapError::HeapInvalid)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+
+    if root.is_direct_ptr() {
+        visit_root(root.ptr_index())?;
+    }
+    let mut pos = base_idx;
+    while pos < snap_end {
+        let w = young_ro[pos];
+        if w.tag() != TAG_HEADER {
+            visit_root(pos)?;
             pos += 2;
             continue;
         }
-        let Some(layout) = decode_header_layout(w.0) else {
-            break;
-        };
-        for off in layout.traced_start..layout.traced_end {
-            if let Some(&new_ptr) = hamt_remap.get(&young[pos + off]) {
-                young[pos + off] = new_ptr;
-            }
+        let layout = decode_header_layout(w.0).ok_or(GrainSnapError::HeapInvalid)?;
+        let is_hamt_inner = (w.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE
+            && !matches!(
+                decode_hamt_node(&young_ro[pos..pos + layout.total_words]),
+                Some(HamtNodeView::Champ { is_head: true, .. })
+            );
+        if !is_hamt_inner {
+            visit_root(pos)?;
         }
         pos += layout.total_words;
     }
+
+    Ok(post_order)
 }
 
 fn rekey_remapped_maps_in_young(
@@ -1383,108 +1510,130 @@ fn rekey_remapped_maps_in_young(
     atoms: &AtomTable,
     root: &mut RawWord,
     base_idx: usize,
-    flatmap_offsets: &[usize],
-    hamt_head_offsets: &[usize],
+    word_len: usize,
 ) -> Result<(), GrainSnapError> {
-    if flatmap_offsets.is_empty() && hamt_head_offsets.is_empty() {
-        return Ok(());
-    }
+    let post_order = collect_snap_post_order(target, *root, base_idx, word_len)?;
+    let mut hamt_remap: HashMap<RawWord, RawWord> = HashMap::new();
 
-    // 1. Re-sort each `FlatMap` in place (allocating a fresh keys tuple so shared
-    //    keys tuples never alias across distinct flatmaps).
-    for &f_off in flatmap_offsets {
-        let f_idx = base_idx + f_off;
-        let hdr = target.young[f_idx].0;
-        let arity = RawWord::header_payload(hdr);
-        if arity <= 1 {
+    for idx in post_order {
+        let w = target.young[idx];
+        if w.tag() != TAG_HEADER {
+            for slot in 0..2 {
+                if let Some(&new_ptr) = hamt_remap.get(&target.young[idx + slot]) {
+                    target.young[idx + slot] = new_ptr;
+                }
+            }
             continue;
         }
-        let kt_word = target.young[f_idx + 1];
-        let kt_idx = kt_word.ptr_index();
-        let mut pairs = Vec::with_capacity(arity);
-        for i in 0..arity {
-            pairs.push((target.young[kt_idx + 1 + i], target.young[f_idx + 2 + i]));
-        }
 
-        let ((), overflow) = target
-            .with_heap_mut(|heap| {
-                if pairs.iter().all(|(k, _)| k.is_atom()) {
-                    pairs.sort_unstable_by_key(|(k, _)| k.0);
-                } else {
-                    pairs.sort_by(|(ka, _), (kb, _)| {
-                        beam_cmp_in_heap_with_atom_table(heap, Some(atoms), *ka, *kb, true)
-                    });
+        let hdr = w.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_TUPLE => {
+                let arity = RawWord::header_payload(hdr);
+                for i in 0..arity {
+                    if let Some(&new_ptr) = hamt_remap.get(&target.young[idx + 1 + i]) {
+                        target.young[idx + 1 + i] = new_ptr;
+                    }
                 }
-                let sorted_keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
-                let new_flags = compute_flatmap_flags(&sorted_keys);
-                let new_kt = alloc_flatmap_keys(heap, &sorted_keys);
-                heap.young[f_idx] = RawWord::flatmap_header(arity, new_flags);
-                heap.young[f_idx + 1] = new_kt;
-                for (i, &(_, v)) in pairs.iter().enumerate() {
-                    heap.young[f_idx + 2 + i] = v;
+            }
+            HDR_FLATMAP => {
+                let arity = RawWord::header_payload(hdr);
+                if arity == 0 {
+                    continue;
                 }
-            })
-            .ok_or(GrainSnapError::HeapInvalid)?;
-        if overflow.is_some() {
-            target.collect_minor(core::slice::from_mut(root), overflow.as_ref());
+                let kt_idx = target.young[idx + 1].ptr_index();
+                let mut pairs = Vec::with_capacity(arity);
+                for i in 0..arity {
+                    let k = target.young[kt_idx + 1 + i];
+                    let v = target.young[idx + 2 + i];
+                    let k_mapped = hamt_remap.get(&k).copied().unwrap_or(k);
+                    let v_mapped = hamt_remap.get(&v).copied().unwrap_or(v);
+                    pairs.push((k_mapped, v_mapped));
+                }
+
+                // Reserve up front so `alloc_flatmap_keys` never spills or runs `collect_minor`.
+                target.reserve_young(1 + arity);
+                let ((), overflow) = target
+                    .with_heap_mut(|heap| {
+                        if arity > 1 {
+                            if pairs.iter().all(|(k, _)| k.is_atom()) {
+                                pairs.sort_unstable_by_key(|(k, _)| k.0);
+                            } else {
+                                pairs.sort_by(|(ka, _), (kb, _)| {
+                                    beam_cmp_in_heap_with_atom_table(
+                                        heap,
+                                        Some(atoms),
+                                        *ka,
+                                        *kb,
+                                        true,
+                                    )
+                                });
+                            }
+                        }
+                        let sorted_keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
+                        let new_flags = compute_flatmap_flags(&sorted_keys);
+                        let new_kt = alloc_flatmap_keys(heap, &sorted_keys);
+                        heap.young[idx] = RawWord::flatmap_header(arity, new_flags);
+                        heap.young[idx + 1] = new_kt;
+                        for (i, &(_, v)) in pairs.iter().enumerate() {
+                            heap.young[idx + 2 + i] = v;
+                        }
+                    })
+                    .ok_or(GrainSnapError::HeapInvalid)?;
+                if overflow.is_some() {
+                    return Err(GrainSnapError::HeapInvalid);
+                }
+            }
+            HDR_HAMT_NODE => {
+                let old_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+                let mut pairs = Vec::new();
+                {
+                    let young_ro = target
+                        .young
+                        .get(..target.young_top)
+                        .ok_or(GrainSnapError::HeapInvalid)?;
+                    let old_ro = target
+                        .old
+                        .get(..target.old_top)
+                        .ok_or(GrainSnapError::HeapInvalid)?;
+                    let read = TurnRead::new([young_ro, old_ro, &target.lit, &[]], &target.bins);
+                    crate::hamt::for_each_hamt_pair_raw(&read, old_ptr, |k, v| {
+                        let k_mapped = hamt_remap.get(&k).copied().unwrap_or(k);
+                        let v_mapped = hamt_remap.get(&v).copied().unwrap_or(v);
+                        pairs.push((k_mapped, v_mapped));
+                    })
+                    .ok_or(GrainSnapError::HeapInvalid)?;
+                }
+
+                pairs.sort_by(|(ka, _), (kb, _)| {
+                    let young_ro = &target.young[..target.young_top];
+                    let old_ro = &target.old[..target.old_top];
+                    let read = TurnRead::new([young_ro, old_ro, &target.lit, &[]], &target.bins);
+                    crate::compare::beam_cmp_with_atom_table(read, Some(atoms), *ka, *kb, true)
+                        .then(Ordering::Equal)
+                });
+
+                // Reserve worst-case CHAMP trie capacity so `alloc_hamt_from_pairs_with_atoms`
+                // never overflows or triggers `collect_minor` mid-rekey.
+                let est_words = pairs.len().saturating_mul(64).saturating_add(128);
+                target.reserve_young(est_words);
+                let (new_ptr, overflow) = target
+                    .with_heap_mut(|heap| {
+                        alloc_hamt_from_pairs_with_atoms(heap, Some(atoms), &pairs)
+                    })
+                    .ok_or(GrainSnapError::HeapInvalid)?;
+                if overflow.is_some() {
+                    return Err(GrainSnapError::HeapInvalid);
+                }
+                hamt_remap.insert(old_ptr, new_ptr);
+            }
+            _ => {}
         }
-    }
-
-    if hamt_head_offsets.is_empty() {
-        return Ok(());
-    }
-
-    // 2. Rebuild every `HAMT` root bottom-up (reverse discovery order) with updated atom hashes.
-    let mut hamt_remap: HashMap<RawWord, RawWord> = HashMap::with_capacity(hamt_head_offsets.len());
-    for &h_off in hamt_head_offsets.iter().rev() {
-        let h_idx = base_idx + h_off;
-        let old_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, h_idx);
-        let mut pairs = Vec::new();
-        {
-            let young_ro = target
-                .young
-                .get(..target.young_top)
-                .ok_or(GrainSnapError::HeapInvalid)?;
-            let old_ro = target
-                .old
-                .get(..target.old_top)
-                .ok_or(GrainSnapError::HeapInvalid)?;
-            let read = TurnRead::new([young_ro, old_ro, &target.lit, &[]], &target.bins);
-            crate::hamt::for_each_hamt_pair_raw(&read, old_ptr, |k, v| {
-                let k_mapped = hamt_remap.get(&k).copied().unwrap_or(k);
-                let v_mapped = hamt_remap.get(&v).copied().unwrap_or(v);
-                pairs.push((k_mapped, v_mapped));
-            })
-            .ok_or(GrainSnapError::HeapInvalid)?;
-        }
-
-        // Canonical CHAMP leaf order is deterministic, and any key ordering in collision nodes
-        // sorts via `beam_cmp_in_heap_with_atom_table`.
-        pairs.sort_by(|(ka, _), (kb, _)| {
-            let young_ro = &target.young[..target.young_top];
-            let old_ro = &target.old[..target.old_top];
-            let read = TurnRead::new([young_ro, old_ro, &target.lit, &[]], &target.bins);
-            crate::compare::beam_cmp_with_atom_table(read, Some(atoms), *ka, *kb, true)
-                .then(Ordering::Equal)
-        });
-
-        let (new_ptr, overflow) = target
-            .with_heap_mut(|heap| alloc_hamt_from_pairs_with_atoms(heap, Some(atoms), &pairs))
-            .ok_or(GrainSnapError::HeapInvalid)?;
-        let mut final_ptr = new_ptr;
-        if overflow.is_some() {
-            let mut roots_vec = [final_ptr];
-            target.collect_minor(&mut roots_vec, overflow.as_ref());
-            final_ptr = roots_vec[0];
-        }
-        hamt_remap.insert(old_ptr, final_ptr);
     }
 
     if let Some(&new_root) = hamt_remap.get(root) {
         *root = new_root;
     }
-    let end = target.young_top;
-    rewrite_hamt_pointers_in_range(&mut target.young, base_idx, end, &hamt_remap);
     Ok(())
 }
 
@@ -1499,8 +1648,7 @@ fn materialize_fast_lane(
         delta_atoms,
         refc_bins,
         refc_slots,
-        flatmap_offsets,
-        hamt_head_offsets,
+        has_maps,
     } = verified;
 
     // 1. Intern all dynamic atoms atomically before mutating `target`.
@@ -1551,15 +1699,8 @@ fn materialize_fast_lane(
         }
     }
 
-    if any_atom_remapped {
-        rekey_remapped_maps_in_young(
-            target,
-            atoms,
-            &mut root,
-            base_idx,
-            &flatmap_offsets,
-            &hamt_head_offsets,
-        )?;
+    if any_atom_remapped && has_maps {
+        rekey_remapped_maps_in_young(target, atoms, &mut root, base_idx, word_len)?;
     }
 
     Ok(root)

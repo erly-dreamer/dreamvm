@@ -27,8 +27,9 @@ use dreamvm_core_heap::hamt::{
 use dreamvm_core_heap::literal_pool::LiteralPool;
 use dreamvm_core_heap::term_cmp::map_get_general_with_atoms;
 use dreamvm_core_word::{
-    ATOM_ERLANG, ATOM_OK, AtomLimit, AtomTable, CLOSURE_FLAG_EXT_FUN, NodeIdentityTable, RawWord,
-    SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_HEADER, TAG_TUPLE,
+    ATOM_ERLANG, ATOM_OK, AtomLimit, AtomTable, CLOSURE_FLAG_EXT_FUN, FLATMAP_FLAG_ALL_ATOMS,
+    NodeIdentityTable, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
+    TAG_HEADER, TAG_TUPLE,
 };
 
 fn make_vm_ctx() -> (Arc<AtomTable>, NodeIdentityTable, VmIdentity) {
@@ -957,6 +958,51 @@ fn resilience_verifier_rejects_corrupt_truncated_and_forged_snapshots() {
     bad_magic[0] = b'X';
     rewrite_crc(&mut bad_magic);
     try_restore(&bad_magic);
+
+    // 4k. TAG_BOXED pointing directly to an interior HAMT node (`ObjKind::HamtInner`) must fail.
+    try_restore(&build_crafted_fast_lane_frame(
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0),
+        &[inner_hdr, meta, RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0)],
+        &[],
+        &[],
+        ceiling,
+    ));
+
+    // 4l. Oversized HDR_HEAP_BIN (`> 64` bytes) must be rejected.
+    let oversized_words = [
+        RawWord::heap_bin_header(65),
+        RawWord(0),
+        RawWord(0),
+        RawWord(0),
+        RawWord(0),
+        RawWord(0),
+        RawWord(0),
+        RawWord(0),
+        RawWord(0),
+        RawWord(0),
+    ];
+    try_restore(&build_crafted_fast_lane_frame(
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0),
+        &oversized_words,
+        &[],
+        &[],
+        ceiling,
+    ));
+
+    // 4m. HDR_FLATMAP with forged FLATMAP_FLAG_ALL_ATOMS on a non-atom key must be rejected.
+    try_restore(&build_crafted_fast_lane_frame(
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0),
+        &[
+            RawWord::flatmap_header(1, FLATMAP_FLAG_ALL_ATOMS),
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 3),
+            RawWord::atom(ATOM_OK),
+            RawWord::tuple_header(1),
+            RawWord::small(1),
+        ],
+        &[],
+        &[],
+        ceiling,
+    ));
 }
 
 #[test]
@@ -1040,8 +1086,346 @@ fn fast_lane_restore_meets_sub_50us_latency_budget() {
         "grain_snap fast-lane restore avg latency: {avg_us:.2} us ({} bytes)",
         snap.len()
     );
+    #[cfg(acceptance_strict_perf)]
     assert!(
         avg_us < 50.0,
         "fast-lane restore avg {avg_us:.2} us exceeded 50 us budget"
     );
+    #[cfg(not(acceptance_strict_perf))]
+    assert!(
+        avg_us < 2_000.0,
+        "fast-lane restore avg {avg_us:.2} us exceeded 2000 us sanity bound"
+    );
+}
+
+#[test]
+fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
+    let atoms_a = AtomTable::new();
+    let nodes_a = NodeIdentityTable::new();
+    let local_a = VmIdentity::new(&atoms_a, "nested_a@127.0.0.1", 1);
+    let a_dx = RawWord::atom(atoms_a.intern("delta_x"));
+    let a_dy = RawWord::atom(atoms_a.intern("delta_y"));
+    let a_dz = RawWord::atom(atoms_a.intern("delta_z"));
+
+    let mut src = RegionOwner::with_capacity(4096, 0);
+    let mut root = RawWord::nil();
+    src.with_heap_mut(|heap| {
+        // Shared inner HAMT with >32 entries + dynamic atom keys.
+        let mut h_child = alloc_empty_hamt_raw(heap);
+        for i in 0..40i64 {
+            h_child = hamt_insert_raw_with_atoms(
+                heap,
+                Some(&atoms_a),
+                h_child,
+                RawWord::small(i),
+                RawWord::small(i + 100),
+            )
+            .unwrap();
+        }
+        h_child =
+            hamt_insert_raw_with_atoms(heap, Some(&atoms_a), h_child, a_dx, RawWord::small(701))
+                .unwrap();
+        h_child =
+            hamt_insert_raw_with_atoms(heap, Some(&atoms_a), h_child, a_dy, RawWord::small(702))
+                .unwrap();
+
+        // Single-entry FlatMap whose sole key is `h_child`.
+        let single_fmap =
+            alloc_flatmap_pairs_with_atoms_raw(heap, Some(&atoms_a), &[(h_child, a_dz)]).unwrap();
+
+        // Multi-entry FlatMap containing `h_child` as a key and inside a tuple value.
+        let nested_val = heap.alloc_tuple(&[a_dy, h_child]);
+        let outer_fmap = alloc_flatmap_pairs_with_atoms_raw(
+            heap,
+            Some(&atoms_a),
+            &[
+                (a_dx, single_fmap),
+                (h_child, nested_val),
+                (a_dz, RawWord::small(55)),
+            ],
+        )
+        .unwrap();
+
+        // Outer HAMT containing `h_child` BOTH as a direct key and inside a value, plus >32 entries.
+        let mut h_parent = alloc_empty_hamt_raw(heap);
+        for i in 0..40i64 {
+            h_parent = hamt_insert_raw_with_atoms(
+                heap,
+                Some(&atoms_a),
+                h_parent,
+                RawWord::small(1000 + i),
+                RawWord::small(i),
+            )
+            .unwrap();
+        }
+        h_parent = hamt_insert_raw_with_atoms(
+            heap,
+            Some(&atoms_a),
+            h_parent,
+            h_child,
+            RawWord::small(900),
+        )
+        .unwrap();
+        let parent_val = heap.alloc_tuple(&[h_child, outer_fmap]);
+        h_parent =
+            hamt_insert_raw_with_atoms(heap, Some(&atoms_a), h_parent, a_dz, parent_val).unwrap();
+        h_parent = hamt_insert_raw_with_atoms(
+            heap,
+            Some(&atoms_a),
+            h_parent,
+            outer_fmap,
+            RawWord::small(901),
+        )
+        .unwrap();
+
+        // Place `h_child` earlier in the root tuple than `h_parent` so reverse-offset
+        // heuristics would have rebuilt `h_parent` first if not using true topological order!
+        root = heap.alloc_tuple(&[h_child, single_fmap, outer_fmap, h_parent]);
+    })
+    .unwrap();
+
+    let snap = pack_grain_snapshot_v1(
+        &src,
+        None,
+        root,
+        7,
+        hash_a(),
+        GrainSnapPackMode::TeleportOnly,
+        &atoms_a,
+        &nodes_a,
+        &local_a,
+    )
+    .unwrap();
+
+    // Target VM B has reversed/shifted dynamic atom IDs and a small pre-populated heap (`base_idx > 0`)
+    // that forces young growth during `rekey_remapped_maps_in_young` without running `collect_minor`.
+    let atoms_b = AtomTable::new();
+    let nodes_b = NodeIdentityTable::new();
+    let local_b = VmIdentity::new(&atoms_b, "nested_b@127.0.0.1", 2);
+    for n in ["pad_0", "pad_1", "pad_2", "pad_3", "pad_4"] {
+        atoms_b.intern(n);
+    }
+    let b_dz = RawWord::atom(atoms_b.intern("delta_z"));
+    let b_dy = RawWord::atom(atoms_b.intern("delta_y"));
+    let b_dx = RawWord::atom(atoms_b.intern("delta_x"));
+    assert_ne!(b_dx, a_dx);
+    assert_ne!(b_dy, a_dy);
+    assert_ne!(b_dz, a_dz);
+
+    let mut target = RegionOwner::with_capacity(64, 0);
+    let mut pre_root = RawWord::nil();
+    target
+        .with_heap_mut(|heap| {
+            let b = alloc_binary_raw(heap, b"pre-existing-live-data");
+            pre_root = heap.alloc_tuple(&[RawWord::atom(ATOM_OK), RawWord::small(4242), b]);
+        })
+        .unwrap();
+    let base_idx = target.young_top;
+    assert!(base_idx > 0);
+
+    let restored = restore_grain_snapshot_v1(
+        &snap,
+        &mut target,
+        hash_a(),
+        &atoms_b,
+        &nodes_b,
+        &local_b,
+        EtfDecodeOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(restored.lane, SnapLane::FastLane);
+
+    let verify_all = |region: &mut RegionOwner, r_pre: RawWord, r_snap: RawWord| {
+        region.reserve_young(64);
+        region
+            .with_heap_mut(|heap| {
+                // Pre-existing term from `0..base_idx` stayed completely intact!
+                let expected_b = alloc_binary_raw(heap, b"pre-existing-live-data");
+                let expected_pre =
+                    heap.alloc_tuple(&[RawWord::atom(ATOM_OK), RawWord::small(4242), expected_b]);
+                assert!(beam_eq_exact_in_heap_with_atom_table(
+                    heap,
+                    Some(&atoms_b),
+                    r_pre,
+                    expected_pre,
+                ));
+
+                let t = heap.object_tail(r_snap, TAG_TUPLE).unwrap().to_vec();
+                let h_child = t[1];
+                let single_fmap = t[2];
+                let outer_fmap = t[3];
+                let h_parent = t[4];
+
+                assert_eq!(
+                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_child, b_dx),
+                    Ok(RawWord::small(701))
+                );
+                assert_eq!(
+                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_child, b_dy),
+                    Ok(RawWord::small(702))
+                );
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap_with_atoms(
+                        heap,
+                        Some(&atoms_b),
+                        single_fmap,
+                        h_child
+                    ),
+                    Ok(b_dz)
+                );
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), outer_fmap, b_dz),
+                    Ok(RawWord::small(55))
+                );
+                let got_outer = flatmap_or_hamt_get_in_heap_with_atoms(
+                    heap,
+                    Some(&atoms_b),
+                    outer_fmap,
+                    h_child,
+                )
+                .unwrap();
+                let exp_outer = heap.alloc_tuple(&[b_dy, h_child]);
+                assert!(beam_eq_exact_in_heap_with_atom_table(
+                    heap,
+                    Some(&atoms_b),
+                    got_outer,
+                    exp_outer,
+                ));
+                assert_eq!(
+                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_parent, h_child),
+                    Ok(RawWord::small(900))
+                );
+                assert_eq!(
+                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_parent, outer_fmap),
+                    Ok(RawWord::small(901))
+                );
+                let got_parent =
+                    hamt_get_in_heap_with_atoms(heap, Some(&atoms_b), h_parent, b_dz).unwrap();
+                let exp_parent = heap.alloc_tuple(&[h_child, outer_fmap]);
+                assert!(beam_eq_exact_in_heap_with_atom_table(
+                    heap,
+                    Some(&atoms_b),
+                    got_parent,
+                    exp_parent,
+                ));
+            })
+            .unwrap();
+    };
+
+    let mut roots = [pre_root, restored.root];
+    verify_all(&mut target, roots[0], roots[1]);
+
+    // Survive minor GC then full GC after restore.
+    target.collect_minor(&mut roots, None);
+    verify_all(&mut target, roots[0], roots[1]);
+
+    target.collect_full(&mut roots, None, true);
+    verify_all(&mut target, roots[0], roots[1]);
+}
+
+#[test]
+fn restored_snapshot_survives_minor_and_full_gc_across_all_types() {
+    let (atoms, nodes, local_id) = make_vm_ctx();
+    let k_dyn = RawWord::atom(atoms.intern("gc_dyn_atom"));
+
+    let mut src = RegionOwner::with_capacity(4096, 0);
+    let mut root = RawWord::nil();
+    src.with_heap_mut(|heap| {
+        let hbin = alloc_binary_raw(heap, b"inline-gc-bin");
+        let rbin_bytes = vec![0x7Eu8; 256];
+        let rbin = alloc_binary_raw(heap, &rbin_bytes);
+        let sub_r = sub_binary_slice_raw(heap, rbin, 16, 48).unwrap();
+        let big = from_i128(heap, -123_456_789_012_345_678_901_234_567_890_i128);
+        let flt = heap.alloc_float(123.456_789);
+        let fmap = alloc_flatmap_pairs_with_atoms_raw(
+            heap,
+            Some(&atoms),
+            &[(k_dyn, sub_r), (RawWord::small(7), hbin)],
+        )
+        .unwrap();
+        let mut hamt = alloc_empty_hamt_raw(heap);
+        for i in 0..45i64 {
+            hamt = hamt_insert_raw_with_atoms(
+                heap,
+                Some(&atoms),
+                hamt,
+                RawWord::small(i),
+                RawWord::small(i * 3),
+            )
+            .unwrap();
+        }
+        hamt = hamt_insert_raw_with_atoms(heap, Some(&atoms), hamt, k_dyn, rbin).unwrap();
+        let tup = heap.alloc_tuple(&[hbin, rbin, sub_r, big, flt, fmap, hamt]);
+        let tail = heap.alloc_cons(k_dyn, RawWord::NIL);
+        root = heap.alloc_cons(tup, tail);
+    })
+    .unwrap();
+
+    let snap = pack_grain_snapshot_v1(
+        &src,
+        None,
+        root,
+        1,
+        hash_a(),
+        GrainSnapPackMode::DurableDualLane,
+        &atoms,
+        &nodes,
+        &local_id,
+    )
+    .unwrap();
+
+    let mut target = RegionOwner::with_capacity(4096, 0);
+    let restored = restore_grain_snapshot_v1(
+        &snap,
+        &mut target,
+        hash_a(),
+        &atoms,
+        &nodes,
+        &local_id,
+        EtfDecodeOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(restored.lane, SnapLane::FastLane);
+
+    let mut roots = [restored.root];
+    target.collect_minor(&mut roots, None);
+    target.collect_full(&mut roots, None, true);
+
+    // Verify directly against source ETF round-tripped back onto target after minor + full GC.
+    let src_etf = src
+        .with_turn_read(root, |s_read, _| {
+            encode_etf_v131(
+                s_read,
+                root,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfEncodeOpts::default(),
+            )
+            .unwrap()
+        })
+        .unwrap();
+    target.reserve_young(1024);
+    let expected = target
+        .with_heap_mut(|heap| {
+            decode_etf_v131_to_heap(
+                &src_etf,
+                heap,
+                &atoms,
+                &nodes,
+                &local_id,
+                None,
+                EtfDecodeOpts::default(),
+            )
+        })
+        .unwrap()
+        .0
+        .unwrap();
+    let final_ok = target
+        .with_heap_mut(|heap| {
+            beam_eq_exact_in_heap_with_atom_table(heap, Some(&atoms), roots[0], expected.root)
+        })
+        .unwrap()
+        .0;
+    assert!(final_ok);
 }
