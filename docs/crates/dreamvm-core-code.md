@@ -146,12 +146,15 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `(module, line)` breakpoints sit beside the function breakpoints and are
   forgotten with them when the module is reloaded or deleted.
 - **Four-language `ModuleTypeTable`, hot-reload signature contracts, narrow `-callback` checks, and cold EEP-54 diagnostics (`type_table`, `eep54`).**
-  `distill_beam_type_table` and `CodeModule::attach_gleam_cache[_with_deps]`
-  populate `CodeModule::type_table` (`ModuleTypeTable`, allocated inside
-  `OriginAlloc<Code>` and serialized through `snapshot_codec`) from four static
-  and gradual type channels plus the optional ancillary `"DrmT"` (`DreamType`
-  v1) `.beam` chunk (`encode_drmt_v1`, `append_drmt_chunk`, skipped harmlessly
-  if absent or malformed without altering `beamfile_module_md5`):
+  `build_lazy_beam_type_table`, `distill_beam_type_table`, and
+  `CodeModule::attach_gleam_cache[_with_deps]` populate `CodeModule::type_table`
+  (`LazyTypeTable` dereferencing to `ModuleTypeTable`, allocated inside
+  `OriginAlloc<Code>`, lazily distilling `"Dbgi"` on first query so cold boot
+  touches zero `-spec`/`@spec` ASTs or BDDs, and serialized through
+  `snapshot_codec`) from four static and gradual type channels plus the optional
+  ancillary `"DrmT"` (`DreamType` v1) `.beam` chunk (`encode_drmt_v1`,
+  `append_drmt_chunk`, skipped harmlessly if absent or malformed without altering
+  `beamfile_module_md5`):
   1. OTP 29 `.beam` `"Type"` chunk (`beam_ssa_type` parameter/register bounds),
   2. Erlang `Dbgi` `abstract_code` (`erly-erl-ast` + `erly-spec` +
      `erly-spec-lower` + `erly-types` `-spec`/`-type`/`-opaque` parameter/return

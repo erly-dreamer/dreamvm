@@ -1753,7 +1753,7 @@ pub fn decode_module_meta(
     let fjs_len = raw_fjs_len.max(1);
     let ic_count = r.u32()? as usize;
     let x_regs_needed = r.u32()?;
-    let type_table = decode_type_table(&mut r)?;
+    let type_table = crate::type_table::LazyTypeTable::ready(decode_type_table(&mut r)?);
 
     Ok(CodeModule {
         name_atom,

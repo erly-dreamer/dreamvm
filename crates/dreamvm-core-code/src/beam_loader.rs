@@ -356,13 +356,8 @@ pub fn load_beam_module_with(
     };
     let has_debug_table = debug_info.is_some();
     let cinf_source = extract_cinf_source(compile_info_etf.as_ref());
-    let parsed_dbgi = match parsed.chunk(b"Dbgi") {
-        Some(raw_dbgi) => crate::type_table::decode_slim_dbgi(raw_dbgi.data, cinf_source.is_none())
-            .or_else(|| parsed.dbgi().and_then(Result::ok)),
-        None => None,
-    };
     let default_source =
-        extract_non_erl_primary_source(&parsed, cinf_source.as_deref(), parsed_dbgi.as_ref())
+        resolve_primary_source(&parsed, cinf_source.as_deref(), line_table.as_ref())
             .unwrap_or_else(|| format!("{}.erl", disasm.module.as_str()));
     let named_files: std::collections::HashSet<&str> = line_table
         .as_ref()
@@ -512,11 +507,13 @@ pub fn load_beam_module_with(
     let drmt_raw = parsed
         .chunk(crate::type_table::DRMT_CHUNK_ID)
         .map(|c| c.data);
-    let type_table = crate::type_table::distill_beam_type_table(
+    let dbgi_raw = parsed.chunk(b"Dbgi").map(|c| c.data);
+    let type_table = crate::type_table::build_lazy_beam_type_table(
         mod_atom,
         disasm.module.as_str(),
         atoms,
-        parsed_dbgi.as_ref(),
+        parsed.atoms(),
+        dbgi_raw,
         attributes_etf.as_ref(),
         drmt_raw,
         &exports_raw,
@@ -633,15 +630,29 @@ fn extract_cinf_source(compile_info: Option<&Term>) -> Option<String> {
     None
 }
 
-fn extract_non_erl_primary_source(
+fn resolve_primary_source(
     parsed: &ParsedBeam<'_>,
     cinf_source: Option<&str>,
-    parsed_dbgi: Option<&erly_beam_format::DebugInfo>,
+    line_table: Option<&erly_beam_format::LineTable>,
 ) -> Option<String> {
     if let Some(src) = cinf_source
         && is_non_erl_source_path(src)
     {
         return Some(src.to_owned());
+    }
+    if let Some(lt) = line_table {
+        for f in &lt.files {
+            if is_non_erl_source_path(f) {
+                return Some(f.clone());
+            }
+        }
+    }
+    // Ordinary `.erl` modules (`CInf` has `{source, "...erl"}` and is not a Gleam build artifact)
+    // never need `Abst` or `Dbgi` ETF decoding!
+    if let Some(src) = cinf_source
+        && !src.contains("_gleam_artefacts")
+    {
+        return None;
     }
     if let Some(abst_chunk) = parsed.chunk(b"Abst")
         && let Ok(Term::Tuple(ref abst)) = erly_etf::decode_with_prefix(abst_chunk.data)
@@ -650,12 +661,14 @@ fn extract_non_erl_primary_source(
     {
         return Some(found);
     }
-    match parsed_dbgi {
-        Some(erly_beam_format::DebugInfo::Erlang { abstract_code, .. }) => {
-            find_file_attr_in_forms(abstract_code)
-        }
-        _ => None,
+    if let Some(raw_dbgi) = parsed.chunk(b"Dbgi")
+        && let Some(erly_beam_format::DebugInfo::Erlang { abstract_code, .. }) =
+            crate::type_table::decode_slim_dbgi(raw_dbgi.data, true)
+                .or_else(|| parsed.dbgi().and_then(Result::ok))
+    {
+        return find_file_attr_in_forms(&abstract_code);
     }
+    None
 }
 
 /// Whether a `debug_line` is a line marker rather than a function entry.
@@ -780,7 +793,7 @@ struct BeamLoadedMeta {
     disasm_functions: Vec<DisasmFunDesc>,
     line_files: Vec<String>,
     line_spans: Vec<LineSpanEntry>,
-    type_table: crate::type_table::ModuleTypeTable,
+    type_table: crate::type_table::LazyTypeTable,
 }
 
 struct LowerCtx<'a> {

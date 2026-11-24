@@ -448,27 +448,26 @@ pub fn diagnose_call_type_mismatch(
     let mut callee_spec_text: Option<String> = None;
 
     let callee_mod_opt = code_server.and_then(|cs| cs.get_active(callee_mod_atom));
-    if let Some(cm) = callee_mod_opt
-        && let Some(fn_sum) = cm.type_table.find_function(callee_fun_atom, arity_u8)
-    {
-        callee_spec_text = cm
-            .type_table
-            .spec_text_for(fn_sum)
-            .map(std::borrow::ToOwned::to_owned);
-        let params = cm.type_table.params_of(fn_sum);
-        for (i, (param, actual)) in params.iter().zip(actuals.iter()).enumerate() {
-            let exp_str = cm
-                .type_table
-                .arg_type_string(fn_sum, i)
-                .map(std::borrow::ToOwned::to_owned)
-                .unwrap_or_else(|| param.expected_type_label());
-            if !value_satisfies_param(actual, param, Some(&cm.type_table)) {
-                mismatches.push(ArgTypeMismatch {
-                    arg_index_1based: i + 1,
-                    expected_type: exp_str,
-                    actual_type: actual.type_name.clone(),
-                    actual_preview: actual.preview.clone(),
-                });
+    if let Some(cm) = callee_mod_opt {
+        let cm_tt = cm.type_table.get_with_atoms(atoms);
+        if let Some(fn_sum) = cm_tt.find_function(callee_fun_atom, arity_u8) {
+            callee_spec_text = cm_tt
+                .spec_text_for(fn_sum)
+                .map(std::borrow::ToOwned::to_owned);
+            let params = cm_tt.params_of(fn_sum);
+            for (i, (param, actual)) in params.iter().zip(actuals.iter()).enumerate() {
+                let exp_str = cm_tt
+                    .arg_type_string(fn_sum, i)
+                    .map(std::borrow::ToOwned::to_owned)
+                    .unwrap_or_else(|| param.expected_type_label());
+                if !value_satisfies_param(actual, param, Some(cm_tt)) {
+                    mismatches.push(ArgTypeMismatch {
+                        arg_index_1based: i + 1,
+                        expected_type: exp_str,
+                        actual_type: actual.type_name.clone(),
+                        actual_preview: actual.preview.clone(),
+                    });
+                }
             }
         }
     }

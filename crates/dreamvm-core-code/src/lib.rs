@@ -2341,7 +2341,7 @@ pub struct CodeModule {
     pub disasm_functions: Box<[DisasmFunDesc], OriginAlloc<Code>>,
     pub line_files: Box<[CodeBytes], OriginAlloc<Code>>,
     pub line_spans: Box<[LineSpanEntry], OriginAlloc<Code>>,
-    pub type_table: type_table::ModuleTypeTable,
+    pub type_table: type_table::LazyTypeTable,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
     pub func_fast_rx_ptrs: Box<[AtomicU64], OriginAlloc<Code>>,
     pub func_jit_keepalives:
@@ -2439,7 +2439,7 @@ impl CodeModule {
             disasm_functions: alloc_code_slice(&[]),
             line_files: alloc_code_vec_with(0, |_| unreachable!()),
             line_spans: alloc_code_slice(&[]),
-            type_table: type_table::ModuleTypeTable::empty(),
+            type_table: type_table::LazyTypeTable::empty(),
             func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
             func_fast_rx_ptrs: alloc_code_vec_with(1, |_| AtomicU64::new(0)),
             func_jit_keepalives: alloc_code_vec_with(1, |_| std::sync::OnceLock::new()),
@@ -5426,62 +5426,94 @@ impl CodeServer {
 
         // Check cross-module hot-reload type contracts (`type-directed-jit-and-languages.md` §3.2)
         // BEFORE mutating `slots` or `modules_by_id` so incompatible reloads fail atomically when
-        // `strict_reload_types = true`!
-        let sig_mismatches = self.collect_reload_signature_mismatches(&module);
-        if !sig_mismatches.is_empty() {
-            if self.strict_reload_types() {
-                return Err(CodeLoadError::IncompatibleSignature(
-                    sig_mismatches.into_iter().next().unwrap(),
-                ));
+        // `strict_reload_types = true`, while cold first-loads skip `Dbgi` distillation completely!
+        let prev_curr_opt = self
+            .slots
+            .get(&name_atom)
+            .and_then(|s| s.curr.as_ref())
+            .map(|(_, m)| Arc::clone(m));
+        if let Some(prev_curr) = &prev_curr_opt {
+            self.ensure_reverse_imports_bound_for_target(name_atom, prev_curr);
+        }
+        if prev_curr_opt.is_some()
+            || self.strict_reload_types()
+            || module.type_table.has_explicit_import_specs_fast()
+        {
+            let sig_mismatches = self.collect_reload_signature_mismatches(&module);
+            if !sig_mismatches.is_empty() {
+                if self.strict_reload_types() {
+                    return Err(CodeLoadError::IncompatibleSignature(
+                        sig_mismatches.into_iter().next().unwrap(),
+                    ));
+                }
+                for mismatch in &sig_mismatches {
+                    tracing::warn!(
+                        target: "dreamvm::reload",
+                        caller_mfa = %mismatch.caller_mfa,
+                        callee_mfa = %mismatch.callee_mfa,
+                        expected = %mismatch.expected,
+                        actual = %mismatch.actual,
+                        "hot-reload export signature conflicts with active caller import contract; invalidating ExportIC targets"
+                    );
+                }
+                self.invalidate_caller_export_ics_for_target(name_atom);
+                self.shared
+                    .reload_signature_warnings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(sig_mismatches);
             }
-            for mismatch in &sig_mismatches {
-                tracing::warn!(
-                    target: "dreamvm::reload",
-                    caller_mfa = %mismatch.caller_mfa,
-                    callee_mfa = %mismatch.callee_mfa,
-                    expected = %mismatch.expected,
-                    actual = %mismatch.actual,
-                    "hot-reload export signature conflicts with active caller import contract; invalidating ExportIC targets"
-                );
-            }
-            self.invalidate_caller_export_ics_for_target(name_atom);
-            self.shared
-                .reload_signature_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(sig_mismatches);
         }
 
-        // Run narrow load-time `-behaviour` / `@behaviour` callback verification (`<= 50 µs`).
-        let beh_warnings = type_table::validate_module_behaviours(
-            &module,
-            |beh_atom| self.get_active(beh_atom).map(Arc::as_ref),
-            None,
-        );
-        if !beh_warnings.is_empty() {
-            for w in &beh_warnings {
-                tracing::warn!(
-                    target: "dreamvm::behaviour",
-                    module = %w.module,
-                    behaviour = %w.behaviour,
-                    missing_required = ?w.missing_required,
-                    incompatible_returns = ?w.incompatible_returns,
-                    "module behaviour callback check reported missing or incompatible callbacks"
+        // Run narrow load-time `-behaviour` / `@behaviour` callback verification (`<= 50 µs`)
+        // outside `init:boot/1` whenever `"Attr"` declares at least one behaviour!
+        if !self.boot_in_progress() {
+            if module.type_table.has_declared_behaviours_fast() {
+                let beh_warnings = type_table::validate_module_behaviours(
+                    &module,
+                    |beh_atom| self.get_active(beh_atom).map(Arc::as_ref),
+                    None,
                 );
+                if !beh_warnings.is_empty() {
+                    for w in &beh_warnings {
+                        tracing::warn!(
+                            target: "dreamvm::behaviour",
+                            module = %w.module,
+                            behaviour = %w.behaviour,
+                            missing_required = ?w.missing_required,
+                            incompatible_returns = ?w.incompatible_returns,
+                            "module behaviour callback check reported missing or incompatible callbacks"
+                        );
+                    }
+                    let mut guard = self
+                        .shared
+                        .behaviour_warnings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.retain(|old| old.module != beh_warnings[0].module);
+                    guard.extend(beh_warnings);
+                } else if let Some(mname) = module.type_table.module_name_fast() {
+                    let mut guard = self
+                        .shared
+                        .behaviour_warnings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !guard.is_empty() {
+                        guard.retain(|old| old.module != mname);
+                    }
+                }
+            } else if prev_curr_opt.is_some()
+                && let Some(mname) = module.type_table.module_name_fast()
+            {
+                let mut guard = self
+                    .shared
+                    .behaviour_warnings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !guard.is_empty() {
+                    guard.retain(|old| old.module != mname);
+                }
             }
-            let mut guard = self
-                .shared
-                .behaviour_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.retain(|old| old.module != beh_warnings[0].module);
-            guard.extend(beh_warnings);
-        } else if let Some(mname) = module.type_table.module_name_str() {
-            self.shared
-                .behaviour_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|old| old.module != mname);
         }
 
         // Breakpoints belong to the code they were set on: new code starts with
@@ -5621,8 +5653,14 @@ impl CodeServer {
         }
         slot.epoch.bump();
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
+        let was_hot_reload = slot.old.is_some();
         self.epoch = self.epoch.wrapping_add(1);
-        self.bind_reverse_import_contracts_for_module(&pend_arc);
+        if was_hot_reload
+            || self.strict_reload_types()
+            || pend_arc.type_table.has_explicit_import_specs_fast()
+        {
+            self.bind_reverse_import_contracts_for_module(&pend_arc);
+        }
         // The module is current, so each session's on-load request arms it with
         // module scope; an `on_load` hook ran before this, unarmed
         // (`staging_epilogue` and `finish_after_on_load`, beam_bif_load.c).
@@ -5666,6 +5704,16 @@ impl CodeServer {
         module: CodeModule,
     ) -> Result<Arc<CodeModule>, CodeLoadError> {
         let name_atom = module.name_atom;
+        if self.strict_reload_types() {
+            if let Some((_, prev_curr)) = self.slots.get(&name_atom).and_then(|s| s.curr.as_ref()) {
+                let prev_arc = Arc::clone(prev_curr);
+                self.ensure_reverse_imports_bound_for_target(name_atom, &prev_arc);
+            }
+            let mismatches = self.collect_reload_signature_mismatches(&module);
+            if let Some(first) = mismatches.into_iter().next() {
+                return Err(CodeLoadError::IncompatibleSignature(first));
+            }
+        }
         if self
             .slots
             .get(&name_atom)
@@ -5752,7 +5800,8 @@ impl CodeServer {
         let cand_mod_name = candidate.type_table.module_name_str().unwrap_or("<module>");
 
         // 1. Reverse checks: active callers (`curr` != `target_atom`) calling exports of `candidate`.
-        // 1a. Explicit `TypedImportContract`s on active caller modules.
+        // 1a. Explicit `TypedImportContract`s on active caller modules (only inspect callers that
+        //     have explicit contracts or actually import `target_atom` so unrelated modules stay lazy!).
         for (&caller_mod_atom, slot) in &self.slots {
             if caller_mod_atom == target_atom {
                 continue;
@@ -5760,6 +5809,14 @@ impl CodeServer {
             let Some((_, caller_mod)) = &slot.curr else {
                 continue;
             };
+            let calls_target = caller_mod.type_table.has_explicit_import_specs_fast()
+                || caller_mod
+                    .imports_table
+                    .iter()
+                    .any(|imp| imp.mod_atom == target_atom);
+            if !calls_target {
+                continue;
+            }
             let caller_mod_str = caller_mod
                 .type_table
                 .module_name_str()
@@ -5931,6 +5988,122 @@ impl CodeServer {
                         ic.target_mod_and_pc.store(0, Ordering::Release);
                     }
                 }
+            }
+        }
+    }
+
+    /// Lazily snapshots bound reverse-import contracts from active callers into `target_atom`
+    /// right before `prev_curr` is replaced on a hot reload!
+    fn ensure_reverse_imports_bound_for_target(&self, target_atom: u32, prev_curr: &CodeModule) {
+        let prev_mod_name = prev_curr
+            .type_table
+            .module_name_fast()
+            .unwrap_or("<callee>");
+        let mut rev = self
+            .shared
+            .reverse_import_contracts
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&caller_atom, slot) in &self.slots {
+            if caller_atom == target_atom {
+                continue;
+            }
+            let Some((_, caller_mod)) = &slot.curr else {
+                continue;
+            };
+            if !caller_mod
+                .ext_calls
+                .iter()
+                .any(|ec| ec.mod_atom == target_atom)
+            {
+                continue;
+            }
+            let mut first_caller_of_ext: HashMap<u32, (u32, u8)> = HashMap::new();
+            for (pc_idx, &insn) in caller_mod.insns.iter().enumerate() {
+                let op = insn.op_byte();
+                if (op == Opcode::BCallExt as u8 || op == Opcode::BCallExtOnly as u8)
+                    && let std::collections::hash_map::Entry::Vacant(v) =
+                        first_caller_of_ext.entry(insn.imm_u32())
+                    && let Some(fd) = caller_mod.function_containing_pc(pc_idx as u32)
+                {
+                    v.insert((fd.fun_atom, fd.arity));
+                }
+            }
+            let caller_mod_name = caller_mod
+                .type_table
+                .module_name_fast()
+                .unwrap_or("<caller>");
+            for (ext_idx, ec) in caller_mod.ext_calls.iter().enumerate() {
+                if ec.mod_atom != target_atom {
+                    continue;
+                }
+                let key = (target_atom, ec.fun_atom, ec.arity);
+                if rev
+                    .get(&key)
+                    .is_some_and(|v| v.iter().any(|b| b.caller_mod_atom == caller_atom))
+                {
+                    continue;
+                }
+                let Some(callee_fn) = prev_curr.type_table.find_function(ec.fun_atom, ec.arity)
+                else {
+                    continue;
+                };
+                if !callee_fn.is_exported
+                    || callee_fn.sig_fingerprint == type_table::UNTYPED_SIG_FINGERPRINT
+                {
+                    continue;
+                }
+                let callee_fn_name = prev_curr
+                    .type_table
+                    .string_at(callee_fn.fun_name_idx)
+                    .unwrap_or("<fun>");
+                let callee_mfa = format!("{prev_mod_name}:{callee_fn_name}/{}", ec.arity);
+                let expected_sig = prev_curr
+                    .type_table
+                    .compact_sig_for(callee_fn)
+                    .unwrap_or("<typed>")
+                    .to_owned();
+                let caller_mfa = if let Some(&(cf_atom, cf_arity)) =
+                    first_caller_of_ext.get(&(ext_idx as u32))
+                {
+                    let cf_name_opt = caller_mod
+                        .type_table
+                        .find_function(cf_atom, cf_arity)
+                        .and_then(|fs| caller_mod.type_table.string_at(fs.fun_name_idx))
+                        .or_else(|| {
+                            caller_mod.exports_table.iter().find_map(|ex| {
+                                (ex.fun_atom == cf_atom && ex.arity == u32::from(cf_arity))
+                                    .then(|| {
+                                        caller_mod
+                                            .type_table
+                                            .functions
+                                            .iter()
+                                            .find(|f| f.fun_atom == cf_atom)
+                                            .and_then(|f| {
+                                                caller_mod.type_table.string_at(f.fun_name_idx)
+                                            })
+                                    })
+                                    .flatten()
+                            })
+                        });
+                    if let Some(cf_name) = cf_name_opt {
+                        format!("{caller_mod_name}:{cf_name}/{cf_arity}")
+                    } else {
+                        format!("{caller_mod_name}:<fn>/{cf_arity}")
+                    }
+                } else {
+                    caller_mod_name.to_owned()
+                };
+                rev.entry(key)
+                    .or_default()
+                    .push(type_table::BoundReverseImport {
+                        caller_mod_atom: caller_atom,
+                        caller_mfa,
+                        callee_mfa,
+                        sig_fingerprint: callee_fn.sig_fingerprint,
+                        expected_sig,
+                        explicit_contract: false,
+                    });
             }
         }
     }

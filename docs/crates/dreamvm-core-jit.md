@@ -163,12 +163,13 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   in the interpreter, so it stays interpreted. Likewise, no process runs JIT
   code while a breakpoint that acts on every process's calls exists (`meta`,
   `call_count`, or an `erts_debug:breakpoint/2` mark): the interpreter's call
-  seams hit those breakpoints. `SharedJitEngine` compiles every claimed module
-  or function lock-free on its parallel background `dream-jit` worker pool and
-  dedicated `dream-jit-fast` (`<= 512`-instruction fast-lane) thread, reusing
-  thread-local Cranelift `FunctionBuilderContext` and codegen `Context` state
-  and never blocking a scheduler thread, keeping turns interpreting until the
-  native entry pointer is published into `module_rx_entry_ptr` or
+  seams hit those breakpoints. `SharedJitEngine` spawns zero OS threads at
+  construction and lazily spawns its dedicated `dream-jit-fast` (`<= 512`-
+  instruction fast-lane) thread and up to four parallel `dream-jit` worker
+  threads on demand when hot units claim tier-up, reusing thread-local Cranelift
+  `FunctionBuilderContext` and codegen `Context` state and never blocking a
+  scheduler thread, keeping turns interpreting until the native entry pointer is
+  published into `module_rx_entry_ptr` or
   `func_jit_slots[func_idx].rx_entry_ptr`.
 
 ## Out of scope

@@ -962,6 +962,204 @@ impl ModuleTypeTable {
     }
 }
 
+/// Deferred `"Dbgi"` payload held inside [`LazyTypeTable`] until a Tier-2 JIT compile,
+/// hot-reload signature check, behaviour return check, snapshot export, or cold EEP-54
+/// formatter first queries `CodeModule::type_table`. All buffers live in `OriginAlloc<Code>`
+/// and are freed the instant `OnceLock<ModuleTypeTable>` initializes!
+struct LazyDbgiSeed {
+    mod_atom: u32,
+    module_spec_verified: bool,
+    raw_dbgi: CodeBytes,
+    sorted_mod_atoms: Box<[(CodeBytes, u32)], OriginAlloc<Code>>,
+    exports_meta: Box<[(CodeBytes, u32)], OriginAlloc<Code>>,
+    base_table: ModuleTypeTable,
+}
+
+impl Clone for LazyDbgiSeed {
+    fn clone(&self) -> Self {
+        Self {
+            mod_atom: self.mod_atom,
+            module_spec_verified: self.module_spec_verified,
+            raw_dbgi: alloc_code_slice(&self.raw_dbgi),
+            sorted_mod_atoms: alloc_code_vec_with(self.sorted_mod_atoms.len(), |i| {
+                (
+                    alloc_code_slice(&self.sorted_mod_atoms[i].0),
+                    self.sorted_mod_atoms[i].1,
+                )
+            }),
+            exports_meta: alloc_code_vec_with(self.exports_meta.len(), |i| {
+                (
+                    alloc_code_slice(&self.exports_meta[i].0),
+                    self.exports_meta[i].1,
+                )
+            }),
+            base_table: self.base_table.clone(),
+        }
+    }
+}
+
+/// Lazily distilled `CodeModule::type_table` wrapper (`Deref<Target = ModuleTypeTable>`):
+/// - Cold boot (`load_beam_module_with`) eagerly builds only the binary `"Type"` chunk, `"Attr"`
+///   behaviour/import attributes, optional `"DrmT"` chunk, and (when `"__struct__"` is present)
+///   Elixir `defstruct` `SPACE_LITERAL` key tuples — touching zero `-spec`/`@spec` ASTs or BDDs!
+/// - First dereference (`&*module.type_table` or `get_with_atoms`) distills `"Dbgi"` once into
+///   `OnceLock<ModuleTypeTable>` and drops the raw seed immediately.
+pub struct LazyTypeTable {
+    module_name: CodeBytes,
+    has_declared_behaviours: bool,
+    has_explicit_import_specs: bool,
+    cell: std::sync::OnceLock<ModuleTypeTable>,
+    seed: std::sync::Mutex<Option<Box<LazyDbgiSeed, OriginAlloc<Code>>>>,
+}
+
+impl core::fmt::Debug for LazyTypeTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LazyTypeTable")
+            .field("module_name", &self.module_name_fast())
+            .field("ready", &self.cell.get().is_some())
+            .finish()
+    }
+}
+
+impl Default for LazyTypeTable {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Clone for LazyTypeTable {
+    fn clone(&self) -> Self {
+        if let Some(tbl) = self.cell.get() {
+            return Self::ready(tbl.clone());
+        }
+        let cloned_seed = self
+            .seed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| Box::new_in((**b).clone(), OriginAlloc::new()));
+        Self {
+            module_name: alloc_code_slice(&self.module_name),
+            has_declared_behaviours: self.has_declared_behaviours,
+            has_explicit_import_specs: self.has_explicit_import_specs,
+            cell: std::sync::OnceLock::new(),
+            seed: std::sync::Mutex::new(cloned_seed),
+        }
+    }
+}
+
+impl core::ops::Deref for LazyTypeTable {
+    type Target = ModuleTypeTable;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.get()
+    }
+}
+
+impl LazyTypeTable {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            module_name: alloc_code_slice(&[]),
+            has_declared_behaviours: false,
+            has_explicit_import_specs: false,
+            cell: {
+                let c = std::sync::OnceLock::new();
+                let _ = c.set(ModuleTypeTable::empty());
+                c
+            },
+            seed: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[must_use]
+    pub fn ready(tbl: ModuleTypeTable) -> Self {
+        let module_name = alloc_code_slice(&tbl.module_name);
+        let has_declared_behaviours = !tbl.declared_behaviours.is_empty();
+        let has_explicit_import_specs = !tbl.typed_imports.is_empty();
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(tbl);
+        Self {
+            module_name,
+            has_declared_behaviours,
+            has_explicit_import_specs,
+            cell,
+            seed: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// `O(1)` non-forcing module name query for cold-boot `CodeServer` registration.
+    #[inline]
+    #[must_use]
+    pub fn module_name_fast(&self) -> Option<&str> {
+        if self.module_name.is_empty() {
+            None
+        } else {
+            core::str::from_utf8(&self.module_name).ok()
+        }
+    }
+
+    /// `O(1)` non-forcing check for `-behaviour` / `@behaviour` attributes.
+    #[inline]
+    #[must_use]
+    pub const fn has_declared_behaviours_fast(&self) -> bool {
+        self.has_declared_behaviours
+    }
+
+    /// `O(1)` non-forcing check for `-dreamvm_import_spec` attributes.
+    #[inline]
+    #[must_use]
+    pub const fn has_explicit_import_specs_fast(&self) -> bool {
+        self.has_explicit_import_specs
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self) -> &ModuleTypeTable {
+        if let Some(tbl) = self.cell.get() {
+            return tbl;
+        }
+        self.init_slow(None)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_with_atoms(&self, atoms: &AtomTable) -> &ModuleTypeTable {
+        if let Some(tbl) = self.cell.get() {
+            return tbl;
+        }
+        self.init_slow(Some(atoms))
+    }
+
+    #[cold]
+    fn init_slow(&self, live_atoms: Option<&AtomTable>) -> &ModuleTypeTable {
+        self.cell.get_or_init(|| {
+            let taken = self.seed.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match taken {
+                Some(seed) => distill_from_lazy_seed(*seed, live_atoms),
+                None => ModuleTypeTable::empty(),
+            }
+        })
+    }
+
+    /// Attaches a decoded Gleam `1.19.2+` `.cache` [`ModuleInterface`] onto `self`.
+    pub fn attach_gleam_interface(
+        &mut self,
+        iface: &ModuleInterface,
+        dep_interfaces: &[&ModuleInterface],
+        exports_map: &HashMap<(u32, u8), u32>,
+        atoms: &AtomTable,
+    ) {
+        let _ = self.get_with_atoms(atoms);
+        if let Some(tbl_mut) = self.cell.get_mut() {
+            tbl_mut.attach_gleam_interface(iface, dep_interfaces, exports_map, atoms);
+            self.has_declared_behaviours = !tbl_mut.declared_behaviours.is_empty();
+            self.has_explicit_import_specs = !tbl_mut.typed_imports.is_empty();
+        }
+    }
+}
+
 // ============================================================================
 // Mutable Builder Used During Load-Time Distillation & Gleam Attachment
 // ============================================================================
@@ -1302,18 +1500,26 @@ pub fn decode_slim_dbgi(raw: &[u8], need_file_attr: bool) -> Option<DebugInfo> {
     if raw[0] == 0 || raw[0] != 131 {
         return None;
     }
+    const MAX_DBGI_UNCOMPRESSED: usize = 32 * 1024 * 1024;
     let decompressed_buf: Vec<u8>;
     let body: &[u8] = if raw.get(1) == Some(&80) {
         if raw.len() < 6 {
-            return None;
-        }
-        let uncomp_len = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
-        if uncomp_len > 32 * 1024 * 1024 {
             return Some(DebugInfo::Empty);
         }
-        let mut out = Vec::with_capacity(uncomp_len);
-        let mut z = flate2::read::ZlibDecoder::new(&raw[6..]);
-        z.read_to_end(&mut out).ok()?;
+        let uncomp_len = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
+        if uncomp_len > MAX_DBGI_UNCOMPRESSED {
+            return Some(DebugInfo::Empty);
+        }
+        let init_cap = uncomp_len.min(raw.len().saturating_mul(8)).min(1024 * 1024);
+        let mut out = Vec::with_capacity(init_cap);
+        let z = flate2::read::ZlibDecoder::new(&raw[6..]);
+        if z.take((MAX_DBGI_UNCOMPRESSED + 1) as u64)
+            .read_to_end(&mut out)
+            .is_err()
+            || out.len() > MAX_DBGI_UNCOMPRESSED
+        {
+            return Some(DebugInfo::Empty);
+        }
         decompressed_buf = out;
         &decompressed_buf
     } else {
@@ -1548,6 +1754,9 @@ fn etf_skip_term(buf: &[u8], pos: &mut usize) -> Option<()> {
                 *pos += 4;
                 todo = todo.checked_add(len)?.checked_add(1)?;
             }
+            113 => {
+                todo = todo.checked_add(3)?;
+            }
             116 => {
                 let h = buf.get(*pos..*pos + 4)?;
                 let pairs = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
@@ -1570,6 +1779,342 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Extracts ONLY `defstruct` sorted field names from an Elixir `"Dbgi"` chunk (skipping both
+/// `:definitions` and `SpecsTerm` at the raw ETF byte level so `SPACE_LITERAL` struct key tuples
+/// are interned in `< 15 µs` without running `@spec` / `erly-types` BDD distillation at boot!).
+fn extract_elixir_struct_field_names_slim(raw: &[u8]) -> Option<Vec<String>> {
+    use std::io::Read;
+
+    if raw.len() < 2 || raw[0] != 131 {
+        return None;
+    }
+    const MAX_DBGI_UNCOMPRESSED: usize = 32 * 1024 * 1024;
+    let decompressed_buf: Vec<u8>;
+    let body: &[u8] = if raw[1] == 80 {
+        if raw.len() < 6 {
+            return None;
+        }
+        let uncomp_len = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
+        if uncomp_len > MAX_DBGI_UNCOMPRESSED {
+            return None;
+        }
+        let init_cap = uncomp_len.min(raw.len().saturating_mul(8)).min(1024 * 1024);
+        let mut out = Vec::with_capacity(init_cap);
+        let z = flate2::read::ZlibDecoder::new(&raw[6..]);
+        if z.take((MAX_DBGI_UNCOMPRESSED + 1) as u64)
+            .read_to_end(&mut out)
+            .is_err()
+            || out.len() > MAX_DBGI_UNCOMPRESSED
+        {
+            return None;
+        }
+        decompressed_buf = out;
+        &decompressed_buf
+    } else {
+        &raw[1..]
+    };
+    let mut pos = 0usize;
+    if etf_read_small_tuple_arity(body, &mut pos)? != 3 {
+        return None;
+    }
+    if etf_read_atom_str(body, &mut pos)? != "debug_info_v1" {
+        return None;
+    }
+    if etf_read_atom_str(body, &mut pos)? != "elixir_erl" {
+        return None;
+    }
+    if etf_read_small_tuple_arity(body, &mut pos)? != 3 {
+        return None;
+    }
+    let ver_str = etf_read_atom_str(body, &mut pos)?;
+    if ver_str != "elixir_v1" {
+        return None;
+    }
+    if *body.get(pos)? != 116 || pos + 5 > body.len() {
+        return None;
+    }
+    let map_len =
+        u32::from_be_bytes([body[pos + 1], body[pos + 2], body[pos + 3], body[pos + 4]]) as usize;
+    pos += 5;
+    for _ in 0..map_len {
+        let mut k_peek = pos;
+        let key_atom = etf_read_atom_str(body, &mut k_peek);
+        etf_skip_term(body, &mut pos)?;
+        let v_start = pos;
+        etf_skip_term(body, &mut pos)?;
+        let v_end = pos;
+        if matches!(key_atom, Some("struct")) {
+            let mut raw_val = Vec::with_capacity(1 + (v_end - v_start));
+            raw_val.push(131);
+            raw_val.extend_from_slice(&body[v_start..v_end]);
+            let decoded = erly_etf::decode_with_prefix(&raw_val).ok()?;
+            let Term::List { elements, .. } = &decoded else {
+                return None;
+            };
+            let mut key_names = Vec::with_capacity(1 + elements.len());
+            key_names.push("__struct__".to_owned());
+            for entry in elements {
+                if let Term::Map(pairs) = entry {
+                    for (k, v) in pairs {
+                        if matches!(k, Term::Atom(ka) if ka.as_str() == "field")
+                            && let Term::Atom(fa) = v
+                        {
+                            key_names.push(fa.as_str().to_owned());
+                        }
+                    }
+                }
+            }
+            key_names.sort();
+            key_names.dedup();
+            return Some(key_names);
+        }
+    }
+    None
+}
+
+#[inline]
+fn fnv1a_synthetic_atom_id(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in s.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    0x8000_0000 | (h & 0x7FFF_FFFF)
+}
+
+/// Builds a [`LazyTypeTable`] at `.beam` load time:
+/// 1. Eagerly distills only the binary `"Type"` chunk, `"Attr"` behaviour/import attributes,
+///    optional `"DrmT"` chunk, and (when `"__struct__"` is present in `AtU8`) Elixir `defstruct`
+///    `SPACE_LITERAL` key tuples.
+/// 2. Defers `"Dbgi"` decompression and `-spec`/`@spec` AST/BDD lowering until first dereference!
+#[allow(clippy::too_many_arguments)]
+pub fn build_lazy_beam_type_table(
+    mod_atom: u32,
+    mod_name: &str,
+    atoms: &AtomTable,
+    beam_atoms: &[Atom],
+    raw_dbgi: Option<&[u8]>,
+    attributes_etf: Option<&Term>,
+    drmt_chunk: Option<&[u8]>,
+    exports_raw: &[Export],
+    disasm_functions: &[DisasmFunction],
+    intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
+) -> LazyTypeTable {
+    let mut builder = TableBuilder::new(mod_name.to_owned());
+    let export_set: HashSet<(u32, u8)> = exports_raw
+        .iter()
+        .filter_map(|e| {
+            u8::try_from(e.arity)
+                .ok()
+                .map(|ar| (atoms.intern(e.name.as_str()), ar))
+        })
+        .collect();
+
+    // 1. Source 1: OTP 29 `.beam` `"Type"` chunk (`0` extra parse).
+    distill_otp_type_chunk(&mut builder, disasm_functions, &export_set, atoms);
+
+    // 2. `"Attr"` chunk (`-behaviour` / `-dreamvm_spec_verified` / `-dreamvm_import_spec`).
+    let mut module_spec_verified = false;
+    if let Some(attrs) = attributes_etf {
+        extract_attributes_chunk(
+            &mut builder,
+            mod_name,
+            attrs,
+            &|s| atoms.intern(s),
+            &mut module_spec_verified,
+        );
+    }
+    let has_explicit_import_specs = !builder.typed_imports.is_empty();
+
+    // 3. If `"__struct__"` is in `AtU8`, pre-intern the `defstruct` key tuple into `SPACE_LITERAL`
+    //    in `< 15 µs` without parsing `@spec`s!
+    let mut extra_interned_atoms: Vec<(String, u32)> = Vec::new();
+    if let Some(dbgi_bytes) = raw_dbgi
+        && beam_atoms.iter().any(|a| a.as_str() == "__struct__")
+        && let Some(key_names) = extract_elixir_struct_field_names_slim(dbgi_bytes)
+    {
+        let mut sorted_atoms: Vec<u32> = Vec::with_capacity(key_names.len());
+        for s in &key_names {
+            let aid = atoms.intern(s);
+            sorted_atoms.push(aid);
+            extra_interned_atoms.push((s.clone(), aid));
+        }
+        if let Some(shape_idx) =
+            builder.upsert_struct_shape(mod_atom, sorted_atoms, intern_struct_key_tuple)
+        {
+            let mut ret_struct = ParamTypeSummary::from_tags(TypeTagBits::FLAT_MAP);
+            ret_struct.source = TypeSourceFlags::ELIXIR_STRUCT | TypeSourceFlags::SPEC_VERIFIED;
+            ret_struct.struct_shape_idx = shape_idx;
+            for arity in [0u8, 1u8] {
+                let fn_atom = atoms.intern("__struct__");
+                if export_set.contains(&(fn_atom, arity)) {
+                    let params = if arity == 1 {
+                        vec![ParamTypeSummary::any()]
+                    } else {
+                        Vec::new()
+                    };
+                    builder.merge_func(PendingFunc {
+                        fun_atom: fn_atom,
+                        fun_name: "__struct__".to_owned(),
+                        arity,
+                        is_exported: true,
+                        source: TypeSourceFlags::ELIXIR_STRUCT | TypeSourceFlags::SPEC_VERIFIED,
+                        params,
+                        ret: ret_struct,
+                        sig_fingerprint: UNTYPED_SIG_FINGERPRINT,
+                        spec_text: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Optional ancillary `"DrmT"` (`DreamType`) `.beam` IFF chunk.
+    if let Some(drmt_bytes) = drmt_chunk {
+        distill_drmt_chunk(
+            &mut builder,
+            mod_name,
+            drmt_bytes,
+            &export_set,
+            atoms,
+            intern_struct_key_tuple,
+        );
+    }
+
+    let has_declared_behaviours = !builder.declared_behaviours.is_empty();
+    if has_declared_behaviours {
+        builder.behaviour_exports = exports_raw
+            .iter()
+            .map(|e| (e.name.as_str().to_owned(), e.arity))
+            .collect();
+    }
+    let base_table = builder.finish();
+
+    let Some(dbgi_bytes) = raw_dbgi.filter(|b| !b.is_empty()) else {
+        return LazyTypeTable::ready(base_table);
+    };
+
+    let mut atom_pairs: Vec<(&[u8], u32)> = beam_atoms
+        .iter()
+        .map(|a| (a.as_str().as_bytes(), atoms.intern(a.as_str())))
+        .chain(
+            extra_interned_atoms
+                .iter()
+                .map(|(s, id)| (s.as_bytes(), *id)),
+        )
+        .collect();
+    atom_pairs.sort_unstable_by_key(|&(b, _)| b);
+    atom_pairs.dedup_by_key(|p| p.0);
+    let sorted_mod_atoms = alloc_code_vec_with(atom_pairs.len(), |i| {
+        (alloc_code_slice(atom_pairs[i].0), atom_pairs[i].1)
+    });
+    let exports_meta = alloc_code_vec_with(exports_raw.len(), |i| {
+        (
+            alloc_code_slice(exports_raw[i].name.as_str().as_bytes()),
+            exports_raw[i].arity,
+        )
+    });
+    let module_name = alloc_code_slice(mod_name.as_bytes());
+    let seed = LazyDbgiSeed {
+        mod_atom,
+        module_spec_verified,
+        raw_dbgi: alloc_code_slice(dbgi_bytes),
+        sorted_mod_atoms,
+        exports_meta,
+        base_table,
+    };
+    LazyTypeTable {
+        module_name,
+        has_declared_behaviours,
+        has_explicit_import_specs,
+        cell: std::sync::OnceLock::new(),
+        seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),
+    }
+}
+
+fn distill_from_lazy_seed(seed: LazyDbgiSeed, live_atoms: Option<&AtomTable>) -> ModuleTypeTable {
+    let Some(dbgi) = decode_slim_dbgi(&seed.raw_dbgi, false) else {
+        return seed.base_table;
+    };
+    if matches!(dbgi, DebugInfo::Empty | DebugInfo::Encrypted { .. }) {
+        return seed.base_table;
+    }
+    let resolve_atom = |s: &str| -> u32 {
+        if let Some(at) = live_atoms {
+            return at.intern(s);
+        }
+        if let Ok(idx) = seed
+            .sorted_mod_atoms
+            .binary_search_by_key(&s.as_bytes(), |(b, _)| b.as_ref())
+        {
+            return seed.sorted_mod_atoms[idx].1;
+        }
+        if let Some(fid) = dreamvm_core_word::FrozenAtomBase::bootstrap().lookup(s) {
+            return fid;
+        }
+        fnv1a_synthetic_atom_id(s)
+    };
+    let mut builder = TableBuilder::from_existing(&seed.base_table);
+    let mod_name = builder.module_name.clone();
+    let mut exports_raw_rebuilt: Vec<Export> = Vec::with_capacity(seed.exports_meta.len());
+    let mut export_set: HashSet<(u32, u8)> = HashSet::with_capacity(seed.exports_meta.len());
+    for (name_bytes, arity) in &seed.exports_meta {
+        if let Ok(name_str) = core::str::from_utf8(name_bytes) {
+            if let Ok(ar_u8) = u8::try_from(*arity) {
+                export_set.insert((resolve_atom(name_str), ar_u8));
+            }
+            if let Ok(sym) = name_str.parse::<Atom>() {
+                exports_raw_rebuilt.push(Export {
+                    name: sym,
+                    arity: *arity,
+                    label: 0,
+                });
+            }
+        }
+    }
+    let mut no_lit_intern = |_: &[u32]| -> Option<u32> { None };
+    match &dbgi {
+        DebugInfo::Erlang { abstract_code, .. } => {
+            distill_erlang_dbgi(
+                &mut builder,
+                &mod_name,
+                abstract_code,
+                &exports_raw_rebuilt,
+                &export_set,
+                &resolve_atom,
+                seed.module_spec_verified,
+                &mut no_lit_intern,
+            );
+        }
+        DebugInfo::Elixir {
+            version,
+            metadata,
+            specs,
+        } => {
+            distill_elixir_dbgi(
+                &mut builder,
+                seed.mod_atom,
+                &mod_name,
+                version,
+                metadata,
+                specs,
+                &export_set,
+                &resolve_atom,
+                seed.module_spec_verified,
+                &mut no_lit_intern,
+            );
+        }
+        _ => {}
+    }
+    if !builder.declared_behaviours.is_empty() && builder.behaviour_exports.is_empty() {
+        builder.behaviour_exports = exports_raw_rebuilt
+            .iter()
+            .map(|e| (e.name.as_str().to_owned(), e.arity))
+            .collect();
+    }
+    builder.finish()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn distill_beam_type_table(
     mod_atom: u32,
@@ -1583,6 +2128,7 @@ pub fn distill_beam_type_table(
     intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
 ) -> ModuleTypeTable {
     let mut builder = TableBuilder::new(mod_name.to_owned());
+    let intern_fn = |s: &str| atoms.intern(s);
     let export_set: HashSet<(u32, u8)> = exports_raw
         .iter()
         .filter_map(|e| {
@@ -1603,7 +2149,7 @@ pub fn distill_beam_type_table(
             &mut builder,
             mod_name,
             attrs,
-            atoms,
+            &intern_fn,
             &mut module_spec_verified,
         );
     }
@@ -1617,7 +2163,7 @@ pub fn distill_beam_type_table(
                 abstract_code,
                 exports_raw,
                 &export_set,
-                atoms,
+                &intern_fn,
                 module_spec_verified,
                 intern_struct_key_tuple,
             );
@@ -1635,7 +2181,7 @@ pub fn distill_beam_type_table(
                 metadata,
                 specs,
                 &export_set,
-                atoms,
+                &intern_fn,
                 module_spec_verified,
                 intern_struct_key_tuple,
             );
@@ -1842,7 +2388,7 @@ fn extract_attributes_chunk(
     builder: &mut TableBuilder,
     caller_mod_name: &str,
     attrs: &Term,
-    atoms: &AtomTable,
+    intern_atom: &dyn Fn(&str) -> u32,
     spec_verified: &mut bool,
 ) {
     let Term::List { elements, .. } = attrs else {
@@ -1860,7 +2406,7 @@ fn extract_attributes_chunk(
         };
         match key.as_str() {
             "behaviour" | "behavior" => {
-                collect_behaviour_atoms(builder, &pair[1], atoms);
+                collect_behaviour_atoms(builder, &pair[1], intern_atom);
             }
             "dreamvm_spec_verified" => {
                 if is_truthy_attr(&pair[1]) {
@@ -1868,22 +2414,26 @@ fn extract_attributes_chunk(
                 }
             }
             "dreamvm_import_spec" => {
-                collect_import_spec_attr(builder, caller_mod_name, &pair[1], atoms);
+                collect_import_spec_attr(builder, caller_mod_name, &pair[1], intern_atom);
             }
             _ => {}
         }
     }
 }
 
-fn collect_behaviour_atoms(builder: &mut TableBuilder, val: &Term, atoms: &AtomTable) {
+fn collect_behaviour_atoms(
+    builder: &mut TableBuilder,
+    val: &Term,
+    intern_atom: &dyn Fn(&str) -> u32,
+) {
     match val {
         Term::Atom(b) => {
-            let aid = atoms.intern(b.as_str());
+            let aid = intern_atom(b.as_str());
             builder.add_declared_behaviour(aid, b.as_str().to_owned());
         }
         Term::List { elements, .. } => {
             for el in elements {
-                collect_behaviour_atoms(builder, el, atoms);
+                collect_behaviour_atoms(builder, el, intern_atom);
             }
         }
         _ => {}
@@ -1902,7 +2452,7 @@ fn collect_import_spec_attr(
     builder: &mut TableBuilder,
     caller_mod_name: &str,
     val: &Term,
-    atoms: &AtomTable,
+    intern_atom: &dyn Fn(&str) -> u32,
 ) {
     match val {
         Term::Tuple(elems) if elems.len() == 4 => {
@@ -1919,10 +2469,10 @@ fn collect_import_spec_attr(
             };
             let fp = hash_canonical_sig_bytes(b"explicit-sig:", sig_str.as_bytes());
             builder.typed_imports.push(TypedImportContract {
-                mod_atom: atoms.intern(m.as_str()),
-                fun_atom: atoms.intern(f.as_str()),
+                mod_atom: intern_atom(m.as_str()),
+                fun_atom: intern_atom(f.as_str()),
                 arity,
-                caller_fun_atom: atoms.intern(caller_mod_name),
+                caller_fun_atom: intern_atom(caller_mod_name),
                 caller_arity: 0,
                 sig_fingerprint: fp,
                 mod_name: alloc_code_slice(m.as_str().as_bytes()),
@@ -1933,7 +2483,7 @@ fn collect_import_spec_attr(
         }
         Term::List { elements, .. } => {
             for el in elements {
-                collect_import_spec_attr(builder, caller_mod_name, el, atoms);
+                collect_import_spec_attr(builder, caller_mod_name, el, intern_atom);
             }
         }
         _ => {}
@@ -1947,7 +2497,7 @@ fn distill_erlang_dbgi(
     abstract_code: &Term,
     exports_raw: &[Export],
     export_set: &HashSet<(u32, u8)>,
-    atoms: &AtomTable,
+    intern_atom: &dyn Fn(&str) -> u32,
     module_spec_verified: bool,
     intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
 ) {
@@ -2002,7 +2552,7 @@ fn distill_erlang_dbgi(
     }
 
     for decl in erly_behaviours::discover_behaviours(&ast_mod) {
-        let aid = atoms.intern(decl.name.as_str());
+        let aid = intern_atom(decl.name.as_str());
         builder.add_declared_behaviour(aid, decl.name.as_str().to_owned());
     }
     let cb_surface = erly_behaviours::extract_callback_surface(&ast_mod);
@@ -2013,7 +2563,7 @@ fn distill_erlang_dbgi(
         .collect();
     for cb in &cb_surface.callbacks {
         if let Ok(ar_u8) = u8::try_from(cb.arity) {
-            let fa = atoms.intern(cb.name.as_str());
+            let fa = intern_atom(cb.name.as_str());
             let is_opt = opt_set.contains(&(cb.name.as_str(), cb.arity));
             builder.upsert_callback(
                 fa,
@@ -2043,7 +2593,7 @@ fn distill_erlang_dbgi(
         &mod_ref,
         &spec_db,
         export_set,
-        atoms,
+        intern_atom,
         src_flags,
         false,
         intern_struct_key_tuple,
@@ -2101,7 +2651,7 @@ fn distill_elixir_dbgi(
     metadata: &Term,
     specs: &Term,
     export_set: &HashSet<(u32, u8)>,
-    atoms: &AtomTable,
+    intern_atom: &dyn Fn(&str) -> u32,
     mut module_spec_verified: bool,
     intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
 ) {
@@ -2132,7 +2682,7 @@ fn distill_elixir_dbgi(
     for attr in &dbgi.attributes {
         match attr.name.as_str() {
             "behaviour" | "behavior" => {
-                collect_behaviour_atoms(builder, &attr.value, atoms);
+                collect_behaviour_atoms(builder, &attr.value, intern_atom);
             }
             "dreamvm_spec_verified" => {
                 if is_truthy_attr(&attr.value) {
@@ -2140,7 +2690,7 @@ fn distill_elixir_dbgi(
                 }
             }
             "dreamvm_import_spec" => {
-                collect_import_spec_attr(builder, mod_name, &attr.value, atoms);
+                collect_import_spec_attr(builder, mod_name, &attr.value, intern_atom);
             }
             _ => {}
         }
@@ -2155,7 +2705,7 @@ fn distill_elixir_dbgi(
         }
         key_names.sort();
         key_names.dedup();
-        let sorted_atoms: Vec<u32> = key_names.iter().map(|s| atoms.intern(s)).collect();
+        let sorted_atoms: Vec<u32> = key_names.iter().map(|s| intern_atom(s)).collect();
         if let Some(shape_idx) =
             builder.upsert_struct_shape(mod_atom, sorted_atoms, intern_struct_key_tuple)
         {
@@ -2163,7 +2713,7 @@ fn distill_elixir_dbgi(
             ret_struct.source = TypeSourceFlags::ELIXIR_STRUCT | TypeSourceFlags::SPEC_VERIFIED;
             ret_struct.struct_shape_idx = shape_idx;
             for arity in [0u8, 1u8] {
-                let fn_atom = atoms.intern("__struct__");
+                let fn_atom = intern_atom("__struct__");
                 if export_set.contains(&(fn_atom, arity)) {
                     let params = if arity == 1 {
                         vec![ParamTypeSummary::any()]
@@ -2188,7 +2738,7 @@ fn distill_elixir_dbgi(
 
     for cb in &dbgi.callbacks {
         if let Ok(ar_u8) = u8::try_from(cb.arity) {
-            let fa = atoms.intern(cb.name.as_str());
+            let fa = intern_atom(cb.name.as_str());
             builder.upsert_callback(
                 fa,
                 cb.name.as_str().to_owned(),
@@ -2216,7 +2766,7 @@ fn distill_elixir_dbgi(
         &mod_ref,
         &spec_db,
         export_set,
-        atoms,
+        intern_atom,
         src_flags,
         true,
         intern_struct_key_tuple,
@@ -2230,7 +2780,7 @@ fn distill_spec_db(
     enclosing_mod: &ModuleRef,
     spec_db: &SpecDb,
     export_set: &HashSet<(u32, u8)>,
-    atoms: &AtomTable,
+    intern_atom: &dyn Fn(&str) -> u32,
     src_flags: TypeSourceFlags,
     is_elixir: bool,
     intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
@@ -2255,10 +2805,10 @@ fn distill_spec_db(
             };
             let rem_mod_str = rem_mod_atom.as_str();
             builder.typed_imports.push(TypedImportContract {
-                mod_atom: atoms.intern(rem_mod_str),
-                fun_atom: atoms.intern(fref.name().as_str()),
+                mod_atom: intern_atom(rem_mod_str),
+                fun_atom: intern_atom(fref.name().as_str()),
                 arity: arity_u8,
-                caller_fun_atom: atoms.intern(mod_name),
+                caller_fun_atom: intern_atom(mod_name),
                 caller_arity: 0,
                 sig_fingerprint: fp,
                 mod_name: alloc_code_slice(rem_mod_str.as_bytes()),
@@ -2288,7 +2838,7 @@ fn distill_spec_db(
                     arg_ty,
                     src_flags,
                     builder,
-                    atoms,
+                    intern_atom,
                     intern_struct_key_tuple,
                     0,
                 );
@@ -2299,7 +2849,7 @@ fn distill_spec_db(
                 clause.ret,
                 src_flags,
                 builder,
-                atoms,
+                intern_atom,
                 intern_struct_key_tuple,
                 0,
             );
@@ -2332,7 +2882,7 @@ fn distill_spec_db(
             )
         };
 
-        let fun_atom = atoms.intern(fref.name().as_str());
+        let fun_atom = intern_atom(fref.name().as_str());
         builder.merge_func(PendingFunc {
             fun_atom,
             fun_name: fref.name().as_str().to_owned(),
@@ -2360,14 +2910,14 @@ fn distill_spec_db(
                 cl.ret,
                 src_flags,
                 builder,
-                atoms,
+                intern_atom,
                 intern_struct_key_tuple,
                 0,
             );
             ret_union = ret_union.union(r);
         }
         if ret_union.tags != TypeTagBits::NONE {
-            let fa = atoms.intern(fref.name().as_str());
+            let fa = intern_atom(fref.name().as_str());
             let is_opt = spec_db.optional_callbacks.contains(fref);
             builder.upsert_callback(
                 fa,
@@ -2476,7 +3026,7 @@ fn summarize_erly_type(
     ty: ErlyType,
     src_flags: TypeSourceFlags,
     builder: &mut TableBuilder,
-    atoms: &AtomTable,
+    intern_atom: &dyn Fn(&str) -> u32,
     intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
     depth: u32,
 ) -> ParamTypeSummary {
@@ -2526,7 +3076,7 @@ fn summarize_erly_type(
                     m,
                     src_flags,
                     builder,
-                    atoms,
+                    intern_atom,
                     intern_struct_key_tuple,
                     depth + 1,
                 );
@@ -2542,7 +3092,7 @@ fn summarize_erly_type(
             &ak,
             src_flags,
             builder,
-            atoms,
+            intern_atom,
             intern_struct_key_tuple,
             depth,
         ),
@@ -2554,14 +3104,14 @@ fn summarize_atom_kind(
     ak: &AtomKind,
     src_flags: TypeSourceFlags,
     builder: &mut TableBuilder,
-    atoms: &AtomTable,
+    intern_atom: &dyn Fn(&str) -> u32,
     intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
     depth: u32,
 ) -> ParamTypeSummary {
     match ak {
         AtomKind::AtomLit(a) => {
             let is_bool = a.as_str() == "true" || a.as_str() == "false";
-            let aid = atoms.intern(a.as_str());
+            let aid = intern_atom(a.as_str());
             ParamTypeSummary {
                 tags: if is_bool {
                     TypeTagBits::BOOLEAN
@@ -2641,7 +3191,7 @@ fn summarize_atom_kind(
             }
             let ar = u16::try_from(elems.len()).unwrap_or(u16::MAX);
             let tag_atom = match ctx.kind(elems[0]) {
-                TypeKind::Atom(AtomKind::AtomLit(a)) => atoms.intern(a.as_str()),
+                TypeKind::Atom(AtomKind::AtomLit(a)) => intern_atom(a.as_str()),
                 _ => NO_ADT_TAG,
             };
             ParamTypeSummary {
@@ -2696,7 +3246,7 @@ fn summarize_atom_kind(
                             if ka.as_str() == "__struct__"
                                 && let TypeKind::Atom(AtomKind::AtomLit(va)) = ctx.kind(*v_ty)
                             {
-                                struct_name_atom = atoms.intern(va.as_str());
+                                struct_name_atom = intern_atom(va.as_str());
                             }
                             key_names.push(ka.as_str().to_owned());
                         }
@@ -2709,8 +3259,7 @@ fn summarize_atom_kind(
                 if all_atom_lits {
                     key_names.sort();
                     key_names.dedup();
-                    let sorted_atoms: Vec<u32> =
-                        key_names.iter().map(|s| atoms.intern(s)).collect();
+                    let sorted_atoms: Vec<u32> = key_names.iter().map(|s| intern_atom(s)).collect();
                     let shape_idx = builder
                         .upsert_struct_shape(
                             struct_name_atom,
@@ -2769,7 +3318,7 @@ fn summarize_atom_kind(
                     instantiated,
                     src_flags,
                     builder,
-                    atoms,
+                    intern_atom,
                     intern_struct_key_tuple,
                     depth + 1,
                 );

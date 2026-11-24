@@ -223,7 +223,13 @@ fn tier2_four_languages_zero_alloc_loops_struct_shapes_and_lying_spec_parity() {
     pkt_metrics/3,
     entry_pkt_ok/0,
     entry_lying_pkt_small_tuple/0,
-    entry_lying_pkt_odd_bits/0
+    entry_lying_pkt_odd_bits/0,
+    evicted_temp_loop/3,
+    entry_evicted_temp_float/0,
+    entry_evicted_temp_lying_tuple/0,
+    overflow_temp_loop/3,
+    entry_temp_float_overflow/0,
+    entry_temp_float_overflow_caught/0
 ]).
 
 %% Idiomatic countdown loop with NO `when is_integer(N), N > 0` guard in bytecode:
@@ -255,6 +261,38 @@ entry_lying_pkt_small_tuple() ->
 
 entry_lying_pkt_odd_bits() ->
     apply(?MODULE, pkt_metrics, [{{pkt, 1, 2, 3}}, <<7:5>>, [3]]).
+
+-spec evicted_temp_loop(non_neg_integer(), float(), float()) -> term().
+evicted_temp_loop(0, Acc, _Step) -> Acc;
+evicted_temp_loop(N, Acc, Step) ->
+    case is_tuple(Step) of
+        true -> tuple_size(Step);
+        false ->
+            Tmp = Step * 2.0,
+            evicted_temp_loop(N - 1, Acc + Tmp, Step)
+    end.
+
+entry_evicted_temp_float() ->
+    evicted_temp_loop(5, 1.0, 2.5).
+
+entry_evicted_temp_lying_tuple() ->
+    apply(?MODULE, evicted_temp_loop, [3, 1.0, {{a, b, c}}]).
+
+-spec overflow_temp_loop(non_neg_integer(), float(), float()) -> float().
+overflow_temp_loop(0, Acc, _Step) -> Acc;
+overflow_temp_loop(N, Acc, Step) ->
+    Tmp = Step * 10.0,
+    overflow_temp_loop(N - 1, Acc + Tmp, Step).
+
+entry_temp_float_overflow() ->
+    overflow_temp_loop(2, 1.79e308, 1.0e307).
+
+entry_temp_float_overflow_caught() ->
+    try overflow_temp_loop(2, 1.79e308, 1.0e307) of
+        V -> {{unexpected_ok, V}}
+    catch
+        error:badarith -> caught_badarith
+    end.
 "#
     );
     let erl_beam = compile_erl(tmp.path(), "t2_erl_spec", &erl_src, &["+debug_info"]);
@@ -295,6 +333,10 @@ entry_lying_pkt_odd_bits() ->
         "entry_pkt_ok",
         "entry_lying_pkt_small_tuple",
         "entry_lying_pkt_odd_bits",
+        "entry_evicted_temp_float",
+        "entry_evicted_temp_lying_tuple",
+        "entry_temp_float_overflow",
+        "entry_temp_float_overflow_caught",
     ] {
         let jit_r = jit
             .execute_beam_mfa(&server, &atoms, "t2_erl_spec", entry, &[], 4096, 256)
@@ -651,6 +693,12 @@ compile_loop(I, Count, TotalBytes) ->
 
     let _anchor = std::hint::black_box(retain_core_bifs());
     let shared_jit = SharedJitEngine::new(false).expect("SharedJitEngine");
+    assert_eq!(
+        shared_jit.live_worker_count(),
+        0,
+        "SharedJitEngine::new must spawn 0 OS threads before background claims arrive"
+    );
+    assert_eq!(shared_jit.compiled_module_count(), 0);
     let server_arc = Arc::new(server);
     let atoms_arc = Arc::new(atoms);
     let mut cluster = SimCluster::with_code_and_atoms(
@@ -671,6 +719,10 @@ compile_loop(I, Count, TotalBytes) ->
         .expect("run self-hosted compile:forms/2");
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1_000.0;
     let jit_units = shared_jit.compiled_module_count();
+    assert!(
+        shared_jit.live_worker_count() >= 1,
+        "SharedJitEngine must lazily spawn background worker(s) once hot units claim tier-up"
+    );
 
     let rec = cluster
         .completed_record(worker_pid)

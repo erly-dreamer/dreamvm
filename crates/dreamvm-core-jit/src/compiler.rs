@@ -633,6 +633,9 @@ impl JitCompiler {
         literal_words: Option<&[RawWord]>,
     ) -> Result<CompiledModule, JitCompileError> {
         let is_whole_mod = range_start == 0 && range_end == module.insns.len();
+        if let Some(at) = atoms {
+            let _ = module.type_table.get_with_atoms(at);
+        }
         let float_atom_id = atoms.and_then(|a| a.lookup("float"));
         let want_perf =
             self.perf_profiler.is_some() || crate::perf_jit::global_perf_profiler().is_some();
@@ -2190,81 +2193,131 @@ fn discover_tier2_self_loop(
         }
     };
 
-    // Identify temporary float X-registers (`arity..6`) written ONLY by `BFstore` (or `BAdd`/`BSub`/`BMul`
-    // over `spec_float_param_mask` operands) and read ONLY by `BMove(X[k], X[tmp])`, `BFload(_, X[tmp])`,
-    // or float `BAdd`/`BSub`/`BMul`.
-    let mut temp_float_mask: u8 = 0;
-    for tmp in arity..pinned_x_count.min(6) {
-        let mut saw_fstore = false;
-        let mut ok_tmp = true;
-        let cand_fmask = spec_float_param_mask | temp_float_mask | (1u8 << tmp);
-        for pc in ep..fe {
-            if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
-                continue;
-            }
-            let insn = module.insns[pc];
-            let op = insn.op_byte();
-            if op == Opcode::BFstore as u8 {
-                let d = insn.reg_a16();
-                if !d.is_y() && d.index() == tmp {
-                    saw_fstore = true;
+    // Joint fixed-point over loop-carried `float_mask` (`0..arity`) and temporary float slots
+    // `temp_float_mask` (`arity..6`):
+    // - A temporary `tmp` stays in `temp_float_mask` ONLY if at least one instruction writes it
+    //   via `BFstore` or an unboxed float `BAdd`/`BSub`/`BMul`, at least one instruction consumes
+    //   it into `float_mask` (directly or via another `temp_float_mask` op / `BFload`), AND every
+    //   instruction touching `tmp` in `ep..fe` has all X operands/destinations inside
+    //   `float_mask | temp_float_mask` (with `BAdd`/`BSub`/`BMul` operands restricted to
+    //   `(float_mask & spec_float_param_mask) | temp_float_mask`).
+    let param_all_mask: u8 = (1u8 << arity) - 1;
+    let temp_all_mask: u8 = ((1u8 << pinned_x_count.min(6)) - 1) & !param_all_mask;
+    let mut cand_param_fmask: u8 = param_all_mask;
+    let mut cand_temp_fmask: u8 = temp_all_mask;
+    let (float_mask, temp_float_mask): (u8, u8) = loop {
+        // 1. Prune `cand_temp_fmask` against current `(cand_param_fmask, cand_temp_fmask)`.
+        let mut next_temp: u8 = 0;
+        let cur_all_fmask = cand_param_fmask | cand_temp_fmask;
+        let cur_spec_src_fmask = (cand_param_fmask & spec_float_param_mask) | cand_temp_fmask;
+        if cand_param_fmask != 0 && cand_temp_fmask != 0 {
+            for tmp in arity..pinned_x_count.min(6) {
+                if (cand_temp_fmask & (1u8 << tmp)) == 0 {
                     continue;
                 }
-            }
-            if (op == Opcode::BAdd as u8 || op == Opcode::BSub as u8 || op == Opcode::BMul as u8)
-                && spec_float_param_mask != 0
-            {
-                let d = insn.reg_a16();
-                let b_ok = is_unboxed_float_binop_src(insn.op_b16(), cand_fmask);
-                let c_ok = is_unboxed_float_binop_src(insn.op_c16(), cand_fmask);
-                if b_ok && c_ok && !d.is_y() && d.index() < 6 {
-                    if d.index() == tmp {
-                        saw_fstore = true;
+                let mut saw_producer = false;
+                let mut saw_consumer = false;
+                let mut ok_tmp = true;
+                for pc in ep..fe {
+                    if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
+                        let site = &module.bif_sites[module.insns[if fused_bfload_pcs.contains(&pc)
+                        {
+                            pc - 1
+                        } else {
+                            pc
+                        }]
+                        .imm_u32() as usize];
+                        if (!site.dst.is_y() && site.dst.index() == tmp)
+                            || (site.args[0].kind() == Op16::KIND_X
+                                && ((site.args[0].payload_u16() as usize) & (MAX_X_REGS - 1))
+                                    == tmp)
+                        {
+                            ok_tmp = false;
+                            break;
+                        }
                         continue;
                     }
-                    if (cand_fmask & (1u8 << d.index())) != 0 {
-                        continue;
+                    let insn = module.insns[pc];
+                    let op = insn.op_byte();
+                    if op == Opcode::BFstore as u8 {
+                        let d = insn.reg_a16();
+                        if !d.is_y() && d.index() == tmp {
+                            saw_producer = true;
+                            continue;
+                        }
+                    } else if op == Opcode::BAdd as u8
+                        || op == Opcode::BSub as u8
+                        || op == Opcode::BMul as u8
+                    {
+                        let d = insn.reg_a16();
+                        let b = insn.op_b16();
+                        let c = insn.op_c16();
+                        let uses_tmp = (!d.is_y() && d.index() == tmp)
+                            || (b.kind() == Op16::KIND_X
+                                && ((b.payload_u16() as usize) & (MAX_X_REGS - 1)) == tmp)
+                            || (c.kind() == Op16::KIND_X
+                                && ((c.payload_u16() as usize) & (MAX_X_REGS - 1)) == tmp);
+                        if uses_tmp {
+                            let dst_ok = spec_float_param_mask != 0
+                                && !d.is_y()
+                                && d.index() < 6
+                                && (cur_all_fmask & (1u8 << d.index())) != 0
+                                && (d.index() >= arity
+                                    || (spec_float_param_mask & (1u8 << d.index())) != 0);
+                            let b_ok = is_unboxed_float_binop_src(b, cur_spec_src_fmask);
+                            let c_ok = is_unboxed_float_binop_src(c, cur_spec_src_fmask);
+                            if dst_ok && b_ok && c_ok {
+                                if d.index() == tmp {
+                                    saw_producer = true;
+                                }
+                                if (b.kind() == Op16::KIND_X
+                                    && ((b.payload_u16() as usize) & (MAX_X_REGS - 1)) == tmp)
+                                    || (c.kind() == Op16::KIND_X
+                                        && ((c.payload_u16() as usize) & (MAX_X_REGS - 1)) == tmp)
+                                {
+                                    saw_consumer = true;
+                                }
+                                continue;
+                            }
+                            ok_tmp = false;
+                            break;
+                        }
+                    } else if let Some((dst_x, src_x)) = move_x_to_x(insn) {
+                        if dst_x == tmp {
+                            ok_tmp = false;
+                            break;
+                        }
+                        if src_x == tmp {
+                            if dst_x < arity && (cand_param_fmask & (1u8 << dst_x)) != 0 {
+                                saw_consumer = true;
+                                continue;
+                            }
+                            ok_tmp = false;
+                            break;
+                        }
+                    } else if op == Opcode::BFload as u8 || op == Opcode::BFconv as u8 {
+                        let s = insn.op_b16();
+                        if s.kind() == Op16::KIND_X
+                            && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == tmp
+                        {
+                            saw_consumer = true;
+                            continue;
+                        }
                     }
-                }
-            }
-            if let Some((dst_x, src_x)) = move_x_to_x(insn) {
-                if dst_x == tmp {
-                    ok_tmp = false;
-                    break;
-                }
-                if src_x == tmp {
-                    if dst_x >= arity {
+                    if touches_x_reg(module, insn, tmp) {
                         ok_tmp = false;
                         break;
                     }
-                    continue;
+                }
+                if ok_tmp && saw_producer && saw_consumer {
+                    next_temp |= 1u8 << tmp;
                 }
             }
-            if op == Opcode::BFload as u8 || op == Opcode::BFconv as u8 {
-                let s = insn.op_b16();
-                if s.kind() == Op16::KIND_X
-                    && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == tmp
-                {
-                    continue;
-                }
-            }
-            // Reject if any other instruction touches `X[tmp]`.
-            if touches_x_reg(module, insn, tmp) {
-                ok_tmp = false;
-                break;
-            }
         }
-        if saw_fstore && ok_tmp {
-            temp_float_mask |= 1u8 << tmp;
-        }
-    }
 
-    // Identify loop-carried unboxed `f64` parameters (`0..arity`), iterating to fixed point so
-    // coupled `-spec`/`@spec` `FINITE_FLOAT` parameters (`Acc + Step`) confirm one another!
-    let mut cand_param_fmask: u8 = (1u8 << arity) - 1;
-    let float_mask: u8 = loop {
-        let mut next_mask: u8 = 0;
-        let combined_cand = cand_param_fmask | temp_float_mask;
+        // 2. Prune `cand_param_fmask` against `(cand_param_fmask, next_temp)`.
+        let mut next_param: u8 = 0;
+        let combined_cand = cand_param_fmask | next_temp;
         for k in 0..arity {
             if (cand_param_fmask & (1u8 << k)) == 0 {
                 continue;
@@ -2329,11 +2382,11 @@ fn discover_tier2_self_loop(
                                 || (spec_float_param_mask & (1u8 << d.index())) != 0);
                         let b_spec_ok = is_unboxed_float_binop_src(
                             b,
-                            (cand_param_fmask & spec_float_param_mask) | temp_float_mask,
+                            (cand_param_fmask & spec_float_param_mask) | next_temp,
                         );
                         let c_spec_ok = is_unboxed_float_binop_src(
                             c,
-                            (cand_param_fmask & spec_float_param_mask) | temp_float_mask,
+                            (cand_param_fmask & spec_float_param_mask) | next_temp,
                         );
                         if dst_ok && b_spec_ok && c_spec_ok {
                             saw_float_use = true;
@@ -2360,7 +2413,6 @@ fn discover_tier2_self_loop(
                     let reads_k = src_x == k;
                     let writes_k = dst_x == k;
                     if reads_k {
-                        // Allow exit return move `Move/BMove X0, X[k]; BReturn`!
                         if dst_x == 0
                             && pc + 1 < fe
                             && module.insns[pc + 1].op_byte() == Opcode::BReturn as u8
@@ -2371,7 +2423,7 @@ fn discover_tier2_self_loop(
                         break;
                     }
                     if writes_k {
-                        if src_x < 6 && (temp_float_mask & (1u8 << src_x)) != 0 {
+                        if src_x < 6 && (next_temp & (1u8 << src_x)) != 0 {
                             saw_float_use = true;
                             continue;
                         }
@@ -2387,45 +2439,18 @@ fn discover_tier2_self_loop(
                 }
             }
             if saw_float_use && ok_float {
-                next_mask |= 1u8 << k;
+                next_param |= 1u8 << k;
             }
         }
-        if next_mask == cand_param_fmask {
-            break next_mask;
+        if next_param == 0 {
+            next_temp = 0;
         }
-        cand_param_fmask = next_mask;
+        if next_param == cand_param_fmask && next_temp == cand_temp_fmask {
+            break (next_param, next_temp);
+        }
+        cand_param_fmask = next_param;
+        cand_temp_fmask = next_temp;
     };
-
-    // Re-filter `temp_float_mask`: keep only temps that actually copy into `float_mask` (or feed a float op into `float_mask`).
-    if temp_float_mask != 0 {
-        for tmp in arity..6 {
-            if (temp_float_mask & (1u8 << tmp)) == 0 {
-                continue;
-            }
-            let feeds_float = (ep..fe).any(|pc| {
-                let insn = module.insns[pc];
-                move_x_to_x(insn).is_some_and(|(dst_x, src_x)| {
-                    dst_x < 6 && (float_mask & (1u8 << dst_x)) != 0 && src_x == tmp
-                }) || ({
-                    let op = insn.op_byte();
-                    (op == Opcode::BAdd as u8
-                        || op == Opcode::BSub as u8
-                        || op == Opcode::BMul as u8)
-                        && {
-                            let d = insn.reg_a16();
-                            !d.is_y()
-                                && d.index() < 6
-                                && (float_mask & (1u8 << d.index())) != 0
-                                && (is_unboxed_float_binop_src(insn.op_b16(), 1u8 << tmp)
-                                    || is_unboxed_float_binop_src(insn.op_c16(), 1u8 << tmp))
-                        }
-                })
-            });
-            if !feeds_float {
-                temp_float_mask &= !(1u8 << tmp);
-            }
-        }
-    }
 
     // Check whether ANY `BFstore` remains boxed inside `ep..fe` (excluding exit `X0; BReturn`).
     let mut any_inner_boxed_fstore = false;
@@ -12420,7 +12445,37 @@ impl<'m> LowerState<'m> {
 
                         let saved_x = self.known_x;
                         let saved_y = self.known_y;
+                        let saved_slack = self.block_verified_slack;
+                        let temp_fmask = self
+                            .active_tier2
+                            .as_ref()
+                            .map_or(0, |t2| t2.plan.temp_float_mask);
                         bx.switch_to_block(err_f_blk);
+                        // Materialize any `temp_float_mask` source operand (`X[arity..6]`) onto `Young`
+                        // before calling `OFF_H_BODY_BINOP` so `rt_body_binop` sees the exact `HDR_FLOAT`
+                        // operand and raises `error:badarith` cleanly instead of reading stale `X[tmp]`!
+                        let mut mat_tmp_mask: u8 = 0;
+                        for src_op in [op_b, op_c] {
+                            if src_op.kind() == Op16::KIND_X {
+                                let xi = (src_op.payload_u16() as usize) & (MAX_X_REGS - 1);
+                                if xi < 6
+                                    && (temp_fmask & (1u8 << xi)) != 0
+                                    && (mat_tmp_mask & (1u8 << xi)) == 0
+                                {
+                                    mat_tmp_mask |= 1u8 << xi;
+                                    let fv = bx.use_var(self.var_loop_f64[xi]);
+                                    let (slot_ptr, old_top) = self.emit_young_bump_alloc(bx, 2);
+                                    let hdr = bx
+                                        .ins()
+                                        .iconst(types::I64, RawWord::float_header().0 as i64);
+                                    bx.ins().store(MemFlags::trusted(), hdr, slot_ptr, 0);
+                                    bx.ins().store(MemFlags::trusted(), fv, slot_ptr, 8);
+                                    let shifted = bx.ins().ishl_imm(old_top, 5);
+                                    let tagged = bx.ins().bor_imm(shifted, TAG_BOXED as i64);
+                                    self.write_x(bx, xi, tagged);
+                                }
+                            }
+                        }
                         let packed = bx
                             .ins()
                             .iconst(types::I64, ((pc as i64) << 32) | (x as i64));
@@ -12432,6 +12487,7 @@ impl<'m> LowerState<'m> {
                         bx.switch_to_block(ok_f_blk);
                         self.known_x = saved_x;
                         self.known_y = saved_y;
+                        self.block_verified_slack = saved_slack;
                         let didx = dst.index();
                         bx.def_var(self.var_loop_f64[didx], res);
                         if let Some(t2) = &mut self.active_tier2 {
@@ -16178,7 +16234,9 @@ impl JitEngine {
 #[derive(Clone)]
 pub struct SharedJitEngine {
     inner: Arc<Mutex<JitEngine>>,
+    compiler: Arc<JitCompiler>,
     compiles: Arc<BackgroundCompiles>,
+    max_general_workers: usize,
     _sender: Arc<CompileSenderGuard>,
 }
 
@@ -16196,6 +16254,8 @@ struct CompileQueueState {
     jobs: std::collections::VecDeque<CompileJob>,
     in_flight: usize,
     live_workers: usize,
+    spawned_general: usize,
+    spawned_fast: bool,
     closed: bool,
 }
 
@@ -16276,20 +16336,36 @@ impl Drop for FinishOnDrop<'_> {
     }
 }
 
-/// Marks the queue closed and wakes any `compiled_module_count` waiter once all workers exit.
+/// Tracks live worker threads and wakes any `compiled_module_count` waiter if all workers exit.
 #[cfg(feature = "jit")]
-struct WorkerExitGuard<'a>(&'a BackgroundCompiles);
+struct WorkerExitGuard<'a> {
+    compiles: &'a BackgroundCompiles,
+    fast_lane_only: bool,
+}
 
 #[cfg(feature = "jit")]
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
-        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .compiles
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         st.live_workers = st.live_workers.saturating_sub(1);
+        if !st.closed {
+            if self.fast_lane_only {
+                st.spawned_fast = false;
+            } else {
+                st.spawned_general = st.spawned_general.saturating_sub(1);
+            }
+        }
         if st.live_workers == 0 {
-            st.closed = true;
-            st.jobs.clear();
+            if !st.jobs.is_empty() {
+                st.closed = true;
+                st.jobs.clear();
+            }
             if st.in_flight == 0 {
-                self.0.settled.notify_all();
+                self.compiles.settled.notify_all();
             }
         }
     }
@@ -16409,59 +16485,76 @@ impl SharedJitEngine {
                 jobs: std::collections::VecDeque::new(),
                 in_flight: 0,
                 live_workers: 0,
+                spawned_general: 0,
+                spawned_fast: false,
                 closed: false,
             }),
             work_ready: std::sync::Condvar::new(),
             settled: std::sync::Condvar::new(),
         });
         let sender = Arc::new(CompileSenderGuard(Arc::clone(&compiles)));
-        let general_workers =
+        let max_general_workers =
             std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4));
-        let mut worker_specs: Vec<(String, bool)> = Vec::with_capacity(general_workers + 1);
-        worker_specs.push(("dream-jit".to_owned(), false));
-        for wi in 1..general_workers {
-            worker_specs.push((format!("dream-jit-{wi}"), false));
-        }
-        worker_specs.push(("dream-jit-fast".to_owned(), true));
-        let mut spawned_general = 0usize;
-        for (name, fast_lane_only) in worker_specs {
-            compiles
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .live_workers += 1;
-            let engine = Arc::clone(&inner);
-            let worker_compiler = Arc::clone(&compiler);
-            let worker_compiles = Arc::clone(&compiles);
-            if let Err(e) = std::thread::Builder::new()
-                .name(name.clone())
-                .spawn(move || {
-                    let _worker_exit = WorkerExitGuard(&worker_compiles);
-                    while let Some(job) = worker_compiles.pop_next(fast_lane_only) {
-                        let _finished = FinishOnDrop(&worker_compiles);
-                        execute_background_compile_job(&engine, &worker_compiler, job);
-                    }
-                })
-            {
-                let mut st = compiles.state.lock().unwrap_or_else(|err| err.into_inner());
-                st.live_workers = st.live_workers.saturating_sub(1);
-                drop(st);
-                if !fast_lane_only && spawned_general == 0 {
-                    return Err(JitCompileError::CodegenError(format!("spawn {name}: {e}")));
-                }
-            } else if !fast_lane_only {
-                spawned_general += 1;
-            }
-        }
         Ok(Self {
             inner,
+            compiler,
             compiles,
+            max_general_workers,
             _sender: sender,
         })
     }
 
-    /// Queues `(mod_id, claim)` for the `dream-jit` workers; the caller has already won
-    /// the tier-up claim.
+    /// Number of OS background `dream-jit` worker threads currently alive (`0` until a tier-up
+    /// claim is queued).
+    #[must_use]
+    pub fn live_worker_count(&self) -> usize {
+        self.compiles
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_workers
+    }
+
+    fn spawn_worker_thread(&self, name: String, fast_lane_only: bool) {
+        let engine = Arc::clone(&self.inner);
+        let worker_compiler = Arc::clone(&self.compiler);
+        let worker_compiles = Arc::clone(&self.compiles);
+        if std::thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                let _worker_exit = WorkerExitGuard {
+                    compiles: &worker_compiles,
+                    fast_lane_only,
+                };
+                while let Some(job) = worker_compiles.pop_next(fast_lane_only) {
+                    let _finished = FinishOnDrop(&worker_compiles);
+                    execute_background_compile_job(&engine, &worker_compiler, job);
+                }
+            })
+            .is_err()
+        {
+            let mut st = self
+                .compiles
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.live_workers = st.live_workers.saturating_sub(1);
+            if fast_lane_only {
+                st.spawned_fast = false;
+            } else {
+                st.spawned_general = st.spawned_general.saturating_sub(1);
+            }
+            if st.live_workers == 0 {
+                st.jobs.clear();
+                if st.in_flight == 0 {
+                    self.compiles.settled.notify_all();
+                }
+            }
+        }
+    }
+
+    /// Queues `(mod_id, claim)` for the `dream-jit` workers (spawning worker threads lazily on
+    /// demand and scaling general workers up to `max_general_workers` on backlog).
     fn compile_in_background(&self, cs: &CodeServer, mod_id: u32, claim: JitTierClaim) {
         let Some(module) = cs.get_arc_by_id(mod_id) else {
             return;
@@ -16472,23 +16565,49 @@ impl SharedJitEngine {
                 .function_pc_range(fi)
                 .map_or(usize::MAX, |(s, e)| e.saturating_sub(s)),
         };
+        let is_fast_job = unit_insns <= JIT_WHOLE_MODULE_LIMIT;
         let literals = cs.global_literals();
-        let mut st = self
-            .compiles
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if st.closed {
-            return;
+        let mut to_spawn: Vec<(String, bool)> = Vec::new();
+        {
+            let mut st = self
+                .compiles
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return;
+            }
+            st.jobs.push_back(CompileJob {
+                mod_id,
+                module: Arc::clone(module),
+                claim,
+                unit_insns,
+                literals,
+            });
+            if is_fast_job && !st.spawned_fast {
+                st.spawned_fast = true;
+                st.live_workers += 1;
+                to_spawn.push(("dream-jit-fast".to_owned(), true));
+            }
+            let pending_load = st.jobs.len() + st.in_flight;
+            let active_cap = st.spawned_general + usize::from(st.spawned_fast && is_fast_job);
+            if (!is_fast_job && st.spawned_general == 0)
+                || (st.spawned_general < self.max_general_workers && pending_load > active_cap)
+            {
+                let idx = st.spawned_general;
+                st.spawned_general += 1;
+                st.live_workers += 1;
+                let tname = if idx == 0 {
+                    "dream-jit".to_owned()
+                } else {
+                    format!("dream-jit-{idx}")
+                };
+                to_spawn.push((tname, false));
+            }
         }
-        st.jobs.push_back(CompileJob {
-            mod_id,
-            module: Arc::clone(module),
-            claim,
-            unit_insns,
-            literals,
-        });
-        drop(st);
+        for (name, fast_only) in to_spawn {
+            self.spawn_worker_thread(name, fast_only);
+        }
         self.compiles.work_ready.notify_all();
     }
 
