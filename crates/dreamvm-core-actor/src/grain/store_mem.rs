@@ -1,0 +1,361 @@
+//! Cache-line-padded 64-stripe in-memory [`GrainStorageAdapter`] with fault injection.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use erly_symbols::Atom;
+
+use super::storage::{
+    BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord, ListKeysPage,
+    LoadedGrainRecord, ReminderRecord, SnapshotRecord,
+};
+use super::types::{BranchId, GrainKey, ReminderId, StorageError};
+
+pub const IN_MEMORY_SHARDS: usize = 64;
+
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct CachePadded<T>(pub T);
+
+/// Storage operation kind targeted by [`MemFaultInjector`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultOp {
+    FenceBumpAndLoad,
+    PutSnapshot,
+    AppendJournal,
+    PutReminder,
+    AckReminder,
+    PutBranch,
+}
+
+/// Fault action triggered when a matching operation executes on [`InMemoryGrainStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FaultAction {
+    FailIo(String),
+    Delay(Duration),
+    /// Drop the write silently while returning `Ok(())` (simulates lost un-fsynced write).
+    DropWrite,
+}
+
+#[derive(Clone, Debug)]
+struct FaultRule {
+    op: Option<FaultOp>,
+    key_filter: Option<GrainKey>,
+    remaining: usize,
+    action: FaultAction,
+}
+
+/// Deterministic fault-injection controller for [`InMemoryGrainStore`].
+#[derive(Debug, Default)]
+pub struct MemFaultInjector {
+    rules: Mutex<Vec<FaultRule>>,
+}
+
+impl MemFaultInjector {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arm a fault for the next `count` matching operations.
+    pub fn inject(
+        &self,
+        op: Option<FaultOp>,
+        key_filter: Option<GrainKey>,
+        count: usize,
+        action: FaultAction,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let mut rules = self.rules.lock().expect("fault injector lock poisoned");
+        rules.push(FaultRule {
+            op,
+            key_filter,
+            remaining: count,
+            action,
+        });
+    }
+
+    /// Clear all armed faults.
+    pub fn clear(&self) {
+        self.rules
+            .lock()
+            .expect("fault injector lock poisoned")
+            .clear();
+    }
+
+    fn take_action(&self, op: FaultOp, key: &GrainKey) -> Option<FaultAction> {
+        let mut rules = self.rules.lock().expect("fault injector lock poisoned");
+        for idx in 0..rules.len() {
+            let matches_op = rules[idx].op.is_none_or(|target| target == op);
+            let matches_key = rules[idx]
+                .key_filter
+                .as_ref()
+                .is_none_or(|target| target == key);
+            if matches_op && matches_key && rules[idx].remaining > 0 {
+                rules[idx].remaining -= 1;
+                let action = rules[idx].action.clone();
+                if rules[idx].remaining == 0 {
+                    rules.remove(idx);
+                }
+                return Some(action);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+struct MemShard {
+    records: BTreeMap<GrainKey, GrainRecordState>,
+}
+
+/// `64`-stripe `128 B` cache-padded in-memory [`GrainStorageAdapter`] with fault injection.
+#[derive(Debug)]
+pub struct InMemoryGrainStore {
+    shards: Box<[CachePadded<Mutex<MemShard>>]>,
+    faults: MemFaultInjector,
+}
+
+impl Default for InMemoryGrainStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemoryGrainStore {
+    /// Construct a `64`-stripe in-memory grain store.
+    #[must_use]
+    pub fn new() -> Self {
+        let shards: Vec<_> = (0..IN_MEMORY_SHARDS)
+            .map(|_| CachePadded(Mutex::new(MemShard::default())))
+            .collect();
+        Self {
+            shards: shards.into_boxed_slice(),
+            faults: MemFaultInjector::new(),
+        }
+    }
+
+    /// Access the fault-injection controller for deterministic unit and `SimCluster` tests.
+    #[must_use]
+    pub fn faults(&self) -> &MemFaultInjector {
+        &self.faults
+    }
+
+    /// Inspect current `max_epoch` for `key` (returns `0` if never bumped).
+    #[must_use]
+    pub fn current_epoch(&self, key: &GrainKey) -> u64 {
+        let idx = key.shard_index(self.shards.len());
+        let shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        shard.records.get(key).map_or(0, |rec| rec.max_epoch)
+    }
+
+    fn apply_fault(&self, op: FaultOp, key: &GrainKey) -> Result<bool, StorageError> {
+        match self.faults.take_action(op, key) {
+            Some(FaultAction::FailIo(msg)) => Err(StorageError::InjectedFault(msg)),
+            Some(FaultAction::Delay(dur)) => {
+                std::thread::sleep(dur);
+                Ok(false)
+            }
+            Some(FaultAction::DropWrite) => Ok(true),
+            None => Ok(false),
+        }
+    }
+}
+
+impl GrainStorageAdapter for InMemoryGrainStore {
+    fn fence_bump_and_load(
+        &self,
+        key: &GrainKey,
+        min_next_epoch: u64,
+    ) -> Result<LoadedGrainRecord, StorageError> {
+        let _ = self.apply_fault(FaultOp::FenceBumpAndLoad, key)?;
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let rec = shard.records.entry(key.clone()).or_default();
+        Ok(rec.fence_bump_and_load(min_next_epoch))
+    }
+
+    fn put_snapshot(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: &SnapshotRecord,
+        prune_journal_through: u64,
+    ) -> Result<(), StorageError> {
+        if self.apply_fault(FaultOp::PutSnapshot, key)? {
+            return Ok(());
+        }
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let rec = shard.records.entry(key.clone()).or_default();
+        rec.apply_put_snapshot(epoch, snapshot, prune_journal_through)?;
+        Ok(())
+    }
+
+    fn append_journal(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        records: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        if self.apply_fault(FaultOp::AppendJournal, key)? {
+            return Ok(());
+        }
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let rec = shard.records.entry(key.clone()).or_default();
+        rec.apply_append_journal(epoch, records)
+    }
+
+    fn put_reminder(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        reminder: &ReminderRecord,
+    ) -> Result<(), StorageError> {
+        if self.apply_fault(FaultOp::PutReminder, key)? {
+            return Ok(());
+        }
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let rec = shard.records.entry(key.clone()).or_default();
+        rec.apply_put_reminder(epoch, reminder)
+    }
+
+    fn ack_or_advance_reminder(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        reminder_id: ReminderId,
+        next_due_ms: Option<u64>,
+    ) -> Result<bool, StorageError> {
+        if self.apply_fault(FaultOp::AckReminder, key)? {
+            return Ok(true);
+        }
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let rec = shard.records.entry(key.clone()).or_default();
+        rec.apply_ack_or_advance_reminder(epoch, reminder_id, next_due_ms)
+    }
+
+    fn list_shard_reminders(
+        &self,
+        shard_idx: usize,
+        shard_count: usize,
+    ) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError> {
+        if shard_count == 0 || shard_idx >= shard_count {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for stripe in &self.shards {
+            let shard = stripe.0.lock().expect("in-memory grain shard poisoned");
+            for (key, rec) in &shard.records {
+                if key.shard_index(shard_count) == shard_idx {
+                    for rem in rec.reminders.values() {
+                        out.push((key.clone(), rem.clone()));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Result<(), StorageError> {
+        if self.apply_fault(FaultOp::PutBranch, key)? {
+            return Ok(());
+        }
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let rec = shard.records.entry(key.clone()).or_default();
+        rec.branches.insert(branch.branch_id, branch.clone());
+        Ok(())
+    }
+
+    fn list_branches(&self, key: &GrainKey) -> Result<Vec<BranchRecord>, StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        Ok(shard
+            .records
+            .get(key)
+            .map(|rec| rec.branches.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let Some(rec) = shard.records.get_mut(key) else {
+            return Ok(false);
+        };
+        Ok(rec.branches.remove(&branch_id).is_some())
+    }
+
+    fn list_keys_by_type(
+        &self,
+        grain_type: &Atom,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<ListKeysPage, StorageError> {
+        if limit == 0 {
+            return Ok(ListKeysPage {
+                keys: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let mut matching = Vec::new();
+        for stripe in &self.shards {
+            let shard = stripe.0.lock().expect("in-memory grain shard poisoned");
+            for key in shard.records.keys() {
+                if &key.grain_type == grain_type {
+                    matching.push(key.clone());
+                }
+            }
+        }
+        matching.sort();
+        let start = usize::try_from(cursor).unwrap_or(matching.len());
+        if start >= matching.len() {
+            return Ok(ListKeysPage {
+                keys: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let end = start.saturating_add(limit).min(matching.len());
+        let keys = matching[start..end].to_vec();
+        let next_cursor = if end < matching.len() {
+            Some(end as u64)
+        } else {
+            None
+        };
+        Ok(ListKeysPage { keys, next_cursor })
+    }
+}

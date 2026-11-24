@@ -271,6 +271,8 @@ impl Default for XRegFile {
     }
 }
 
+#[cfg(feature = "native-processes")]
+pub mod grain;
 pub mod homes;
 #[forbid(unsafe_code)]
 pub mod io_port_driver;
@@ -2629,6 +2631,8 @@ pub struct ColdSuspendedState {
     pub causal_token: Option<Box<observability::CausalToken>>,
     /// Bounded 16-slot `StateLineageRing` (`gate_bits::STATE_LINEAGE`), `None` (`0 B` heap) when unarmed.
     pub state_lineage: Option<Box<observability::StateLineageRing>>,
+    /// Active causal grain call-tree `ChainId` propagated across reentrant grain calls.
+    pub grain_chain_id: Option<u128>,
 }
 
 /// A link to a process on another node: the remote pid's node slot and packed
@@ -2716,6 +2720,7 @@ impl ColdSuspendedState {
                 pending_async_fun_resume: None,
                 causal_token: None,
                 state_lineage: None,
+                grain_chain_id: None,
             },
             OriginAlloc::new(),
         )
@@ -2818,6 +2823,7 @@ impl ColdSuspendedState {
                 pending_async_fun_resume: None,
                 causal_token: self.causal_token.clone(),
                 state_lineage: self.state_lineage.clone(),
+                grain_chain_id: self.grain_chain_id,
             },
             OriginAlloc::new(),
         ))

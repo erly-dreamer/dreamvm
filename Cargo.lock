@@ -1529,12 +1529,14 @@ dependencies = [
 name = "dreamvm-core-actor"
 version = "0.1.0-dev"
 dependencies = [
+ "crc32fast",
  "dreamvm-alloc",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
  "dreamvm-test",
+ "erly-symbols",
 ]
 
 [[package]]

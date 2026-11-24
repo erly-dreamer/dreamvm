@@ -1,0 +1,844 @@
+#![cfg(feature = "native-processes")]
+#![allow(missing_docs)]
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
+
+use dreamvm_core_actor::grain::{
+    ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId, DedupAdmission,
+    DurabilityMode, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer, FsWalConfig,
+    FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions,
+    GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore, JournalFilter,
+    JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy, PassivationOutcome,
+    QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule,
+    ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord,
+    StaleEpoch, StatelessWorkerPool, StorageError, SyncDedupWaiter, build_snapshot_record,
+    filter_should_journal, wake_with_schema_upcast,
+};
+use dreamvm_core_word::RawWord;
+use erly_symbols::Atom;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm_grain_test_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn assert_epoch_fencing_contract(store: &dyn GrainStorageAdapter) {
+    let key = GrainKey::from_type_str("ledger", b"acct-1").expect("valid key");
+
+    let loaded1 = store.fence_bump_and_load(&key, 0).expect("first wake");
+    assert_eq!(loaded1.epoch, 1);
+
+    // Epoch 2 activation steals fence ownership.
+    let loaded2 = store.fence_bump_and_load(&key, 0).expect("second wake");
+    assert_eq!(loaded2.epoch, 2);
+
+    // Every write attempted by stale zombie Epoch 1 must immediately fail with StaleEpoch.
+    let stale_snap = SnapshotRecord {
+        epoch: 1,
+        last_turn_seq: 1,
+        schema: 1,
+        payload_kind: SnapshotPayloadKind::OpaqueBytes,
+        bytes: b"zombie".to_vec(),
+        dedup_entries: Vec::new(),
+    };
+    let err = store
+        .put_snapshot(&key, 1, &stale_snap, 1)
+        .expect_err("stale put_snapshot must fail");
+    assert_eq!(
+        err,
+        StorageError::StaleEpoch(StaleEpoch {
+            attempted_epoch: 1,
+            current_epoch: 2,
+        })
+    );
+
+    let err = store
+        .append_journal(
+            &key,
+            1,
+            &[JournalRecord::TurnStart {
+                turn_seq: 1,
+                schema: 1,
+                request_id: None,
+                kind: JournalTurnKind::Call,
+                payload: b"zombie_call".to_vec(),
+            }],
+        )
+        .expect_err("stale append_journal must fail");
+    assert!(matches!(err, StorageError::StaleEpoch(_)));
+
+    let rem_id = ReminderId(99);
+    let rem = ReminderRecord {
+        reminder_id: rem_id,
+        name: "stale".into(),
+        schedule: ReminderSchedule::OneShot { due_epoch_ms: 500 },
+        payload: b"p".to_vec(),
+    };
+    let err = store
+        .put_reminder(&key, 1, &rem)
+        .expect_err("stale put_reminder must fail");
+    assert!(matches!(err, StorageError::StaleEpoch(_)));
+
+    // Current Epoch 2 succeeds cleanly.
+    store
+        .put_reminder(&key, 2, &rem)
+        .expect("epoch 2 put_reminder");
+    let err = store
+        .ack_or_advance_reminder(&key, 1, rem_id, None)
+        .expect_err("stale ack_or_advance_reminder must fail");
+    assert!(matches!(err, StorageError::StaleEpoch(_)));
+    assert!(
+        store
+            .ack_or_advance_reminder(&key, 2, rem_id, None)
+            .expect("epoch 2 ack_or_advance_reminder")
+    );
+}
+
+#[test]
+fn stale_epoch_zombie_kill_on_in_memory_and_fs_wal() {
+    let mem_store = InMemoryGrainStore::new();
+    assert_epoch_fencing_contract(&mem_store);
+
+    // Verify fault injection on InMemoryGrainStore.
+    let key = GrainKey::from_static("faulted", b"k1");
+    let loaded = mem_store.fence_bump_and_load(&key, 0).expect("load");
+    mem_store.faults().inject(
+        Some(FaultOp::PutSnapshot),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("disk full".into()),
+    );
+    let snap = SnapshotRecord {
+        epoch: loaded.epoch,
+        last_turn_seq: 0,
+        schema: 1,
+        payload_kind: SnapshotPayloadKind::OpaqueBytes,
+        bytes: b"v1".to_vec(),
+        dedup_entries: Vec::new(),
+    };
+    assert_eq!(
+        mem_store.put_snapshot(&key, loaded.epoch, &snap, 0),
+        Err(StorageError::InjectedFault("disk full".into()))
+    );
+
+    let dir = TempDirGuard::new("fencing");
+    let fs_store = FsWalGrainStore::open(&dir.0).expect("open fs wal");
+    assert_epoch_fencing_contract(&fs_store);
+}
+
+#[test]
+fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
+    let dir = TempDirGuard::new("torn_tail");
+    let key = GrainKey::from_static("workflow", b"wf-42");
+
+    {
+        let store = FsWalGrainStore::open_with_config(
+            &dir.0,
+            FsWalConfig {
+                compact_pruned_threshold: 1,
+                fsync_on_write: false,
+            },
+        )
+        .expect("open store");
+        let loaded = store.fence_bump_and_load(&key, 0).expect("bump");
+        assert_eq!(loaded.epoch, 1);
+
+        store
+            .append_journal(
+                &key,
+                1,
+                &[
+                    JournalRecord::TurnStart {
+                        turn_seq: 1,
+                        schema: 1,
+                        request_id: Some(RequestId(1001)),
+                        kind: JournalTurnKind::Call,
+                        payload: b"step-1".to_vec(),
+                    },
+                    JournalRecord::TurnCommit {
+                        turn_seq: 1,
+                        reply_bytes: b"ok-1".to_vec(),
+                    },
+                    JournalRecord::TurnStart {
+                        turn_seq: 2,
+                        schema: 1,
+                        request_id: Some(RequestId(1002)),
+                        kind: JournalTurnKind::Call,
+                        payload: b"step-2".to_vec(),
+                    },
+                    JournalRecord::TurnCommit {
+                        turn_seq: 2,
+                        reply_bytes: b"ok-2".to_vec(),
+                    },
+                ],
+            )
+            .expect("append turns");
+
+        // Append partial/corrupt torn frame at tail of this shard's wal.log.
+        let shard_idx = key.shard_index(64);
+        let wal_path = dir.0.join(format!("shard_{shard_idx:02}")).join("wal.log");
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("open wal");
+        f.write_all(b"GWAL\x10\x00\x00\x00\xde\xad\xbe\xeftruncated")
+            .expect("append torn tail");
+    }
+
+    // Reopen recovers valid frames cleanly and truncates torn tail.
+    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen after torn tail");
+    let loaded = reopened.fence_bump_and_load(&key, 0).expect("reload");
+    assert_eq!(loaded.epoch, 2);
+    assert_eq!(loaded.journal.len(), 4);
+
+    // Append turn 3, then snapshot and prune through turn 2 -> triggers WAL compaction.
+    reopened
+        .append_journal(
+            &key,
+            2,
+            &[
+                JournalRecord::TurnStart {
+                    turn_seq: 3,
+                    schema: 1,
+                    request_id: Some(RequestId(1003)),
+                    kind: JournalTurnKind::Cast,
+                    payload: b"step-3".to_vec(),
+                },
+                JournalRecord::TurnCommit {
+                    turn_seq: 3,
+                    reply_bytes: b"ok-3".to_vec(),
+                },
+            ],
+        )
+        .expect("append turn 3");
+
+    let mut ring = RequestDedupRing::new(16);
+    ring.record(RequestId(1001), Arc::from(&b"ok-1"[..]));
+    ring.record(RequestId(1002), Arc::from(&b"ok-2"[..]));
+    let snap = build_snapshot_record(
+        GrainEpoch(2),
+        2,
+        1,
+        SnapshotPayloadKind::OpaqueBytes,
+        b"state-at-2".to_vec(),
+        &ring,
+    );
+    reopened
+        .put_snapshot(&key, 2, &snap, 2)
+        .expect("put_snapshot compacts wal");
+
+    drop(reopened);
+    let after_compact = FsWalGrainStore::open(&dir.0).expect("reopen compacted");
+    let reloaded = after_compact.fence_bump_and_load(&key, 0).expect("load");
+    assert_eq!(reloaded.epoch, 3);
+    assert_eq!(reloaded.snapshot.expect("snap").bytes, b"state-at-2");
+    assert_eq!(reloaded.journal.len(), 2);
+    assert_eq!(reloaded.journal[0].turn_seq(), 3);
+}
+
+#[test]
+fn deterministic_effect_completion_replay_resumes_at_step_k_plus_1() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("saga", b"order-77");
+    let loaded1 = store.fence_bump_and_load(&key, 0).expect("wake 1");
+    let epoch1 = loaded1.epoch;
+
+    // Simulate turn 1 running effects 0 and 1, then crashing before effect 2 and TurnCommit.
+    store
+        .append_journal(
+            &key,
+            epoch1,
+            &[
+                JournalRecord::TurnStart {
+                    turn_seq: 1,
+                    schema: 1,
+                    request_id: Some(RequestId(777)),
+                    kind: JournalTurnKind::Call,
+                    payload: b"checkout".to_vec(),
+                },
+                JournalRecord::EffectCompletion {
+                    turn_seq: 1,
+                    effect_idx: 0,
+                    result_bytes: b"reserved_inventory".to_vec(),
+                },
+                JournalRecord::EffectCompletion {
+                    turn_seq: 1,
+                    effect_idx: 1,
+                    result_bytes: b"authorized_card".to_vec(),
+                },
+            ],
+        )
+        .expect("append partial turn");
+
+    // Crash and wake on Epoch 2.
+    let loaded2 = store.fence_bump_and_load(&key, 0).expect("wake 2");
+    let epoch2 = GrainEpoch(loaded2.epoch);
+    assert_eq!(epoch2.as_u64(), 2);
+
+    let (mut cursor, mut dedup_ring) =
+        JournalReplayCursor::from_loaded(&loaded2, 64).expect("cursor");
+    assert!(cursor.is_replaying());
+    let turn = cursor.begin_next_replay_turn().expect("interrupted turn");
+    assert_eq!(turn.turn_seq, 1);
+
+    let live_invocations = AtomicUsize::new(0);
+    // Effect 0 replays deterministically without calling live closure.
+    let r0 = cursor
+        .run_or_replay_effect(&key, epoch2, DurabilityMode::Journal, &store, || {
+            live_invocations.fetch_add(1, Ordering::Relaxed);
+            Ok(b"WRONG".to_vec())
+        })
+        .expect("effect 0");
+    assert_eq!(r0, b"reserved_inventory");
+    assert!(cursor.is_replaying());
+
+    // Effect 1 replays deterministically; right after k=1 is consumed, is_replaying() flips false!
+    let r1 = cursor
+        .run_or_replay_effect(&key, epoch2, DurabilityMode::Journal, &store, || {
+            live_invocations.fetch_add(1, Ordering::Relaxed);
+            Ok(b"WRONG".to_vec())
+        })
+        .expect("effect 1");
+    assert_eq!(r1, b"authorized_card");
+    assert!(
+        !cursor.is_replaying(),
+        "is_replaying must flip false right before step k + 1"
+    );
+
+    // Step k + 1 (effect_idx = 2) runs live and writes EffectCompletion to storage!
+    let r2 = cursor
+        .run_or_replay_effect(&key, epoch2, DurabilityMode::Journal, &store, || {
+            live_invocations.fetch_add(1, Ordering::Relaxed);
+            Ok(b"shipped_label_9".to_vec())
+        })
+        .expect("effect 2 live");
+    assert_eq!(r2, b"shipped_label_9");
+    assert_eq!(live_invocations.load(Ordering::Relaxed), 1);
+
+    cursor
+        .finish_turn(
+            &key,
+            epoch2,
+            DurabilityMode::Journal,
+            filter_should_journal(
+                DurabilityMode::Journal,
+                JournalFilter::CallsAndRemindersOnly,
+                turn.kind,
+            ),
+            &store,
+            b"checkout_done",
+        )
+        .expect("commit resumed turn");
+    if let Some(req_id) = turn.request_id {
+        dedup_ring.record(req_id, Arc::from(&b"checkout_done"[..]));
+    }
+
+    // Wake 3 sees turn 1 committed and RequestId(777) deduplicated!
+    let loaded3 = store.fence_bump_and_load(&key, 0).expect("wake 3");
+    let (_, dedup3) = JournalReplayCursor::from_loaded(&loaded3, 64).expect("wake 3 cursor");
+    assert_eq!(
+        dedup3.peek(RequestId(777)).map(|a| a.as_ref()),
+        Some(&b"checkout_done"[..])
+    );
+
+    // JournalFilter::CallsAndRemindersOnly skips volatile casts while journaling calls & reminders.
+    assert!(filter_should_journal(
+        DurabilityMode::Journal,
+        JournalFilter::CallsAndRemindersOnly,
+        JournalTurnKind::Call
+    ));
+    assert!(filter_should_journal(
+        DurabilityMode::Journal,
+        JournalFilter::CallsAndRemindersOnly,
+        JournalTurnKind::Reminder
+    ));
+    assert!(!filter_should_journal(
+        DurabilityMode::Journal,
+        JournalFilter::CallsAndRemindersOnly,
+        JournalTurnKind::Cast
+    ));
+}
+
+#[test]
+fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
+    let dir = TempDirGuard::new("dedup");
+    let store = FsWalGrainStore::open(&dir.0).expect("open");
+    let key = GrainKey::from_static("payments", b"p-1");
+    let loaded = store.fence_bump_and_load(&key, 0).expect("wake");
+    let req_id = RequestId(4242);
+
+    let ring = Arc::new(Mutex::new(RequestDedupRing::new(256)));
+    let inflight = Arc::new(Mutex::new(InFlightDedup::<SyncDedupWaiter>::new()));
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let start_barrier = Arc::new(Barrier::new(4));
+
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let ring = Arc::clone(&ring);
+            let inflight = Arc::clone(&inflight);
+            let exec_count = Arc::clone(&exec_count);
+            let start_barrier = Arc::clone(&start_barrier);
+            s.spawn(move || {
+                let waiter = SyncDedupWaiter::new();
+                let admission = {
+                    let mut r = ring.lock().expect("ring");
+                    let mut inf = inflight.lock().expect("inflight");
+                    inf.admit_or_coalesce(&mut r, req_id, waiter.clone())
+                };
+                start_barrier.wait();
+                match admission {
+                    DedupAdmission::ExecutePrimary => {
+                        exec_count.fetch_add(1, Ordering::SeqCst);
+                        let outcome = Ok(Arc::<[u8]>::from(&b"tx_ok"[..]));
+                        let waiters = {
+                            let mut r = ring.lock().expect("ring");
+                            let mut inf = inflight.lock().expect("inflight");
+                            inf.complete(&mut r, req_id, &outcome)
+                        };
+                        for w in waiters {
+                            w.resolve(outcome.clone());
+                        }
+                        assert_eq!(waiter.wait().expect("primary").as_ref(), b"tx_ok");
+                    }
+                    DedupAdmission::CoalescedInFlight => {
+                        assert_eq!(waiter.wait().expect("coalesced").as_ref(), b"tx_ok");
+                    }
+                    DedupAdmission::CachedHit(hit) => {
+                        assert_eq!(hit.as_ref(), b"tx_ok");
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        1,
+        "concurrent RequestId retries must coalesce onto 1 execution"
+    );
+
+    // Persist snapshot + prune journal completely, then reload across restart.
+    let snap = {
+        let r = ring.lock().expect("ring");
+        build_snapshot_record(
+            GrainEpoch(loaded.epoch),
+            10,
+            1,
+            SnapshotPayloadKind::OpaqueBytes,
+            b"snap".to_vec(),
+            &r,
+        )
+    };
+    store
+        .put_snapshot(&key, loaded.epoch, &snap, 10)
+        .expect("snapshot");
+
+    drop(store);
+    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen");
+    let reloaded = reopened.fence_bump_and_load(&key, 0).expect("reload");
+    let (_, mut post_ring) = JournalReplayCursor::from_loaded(&reloaded, 256).expect("replay");
+    let mut inf = InFlightDedup::<SyncDedupWaiter>::new();
+    assert_eq!(
+        inf.admit_or_coalesce(&mut post_ring, req_id, SyncDedupWaiter::new()),
+        DedupAdmission::CachedHit(Arc::from(&b"tx_ok"[..]))
+    );
+}
+
+#[test]
+fn reentrancy_none_call_chain_interleave_and_state_rev_guard() {
+    // 1. ReentrancyPolicy::None queues even matching ChainId calls FIFO.
+    let mut none_gate = ReentrancyGate::new(ReentrancyPolicy::None);
+    let c1 = Some(ChainId(1));
+    assert_eq!(none_gate.try_admit(c1, "turn1"), Some("turn1"));
+    assert_eq!(none_gate.begin_suspend(c1), None);
+    assert_eq!(none_gate.try_admit(c1, "reentrant_blocked"), None);
+    none_gate.end_suspend(c1);
+    assert_eq!(none_gate.complete_turn(), Some("reentrant_blocked"));
+
+    // 2. CallChain: A(c1) -> B -> A(c1) bypasses external c2 while c2 waits FIFO.
+    let mut cc_gate = ReentrancyGate::new(ReentrancyPolicy::CallChain);
+    let c2 = Some(ChainId(2));
+    assert_eq!(cc_gate.try_admit(c1, "A_outer"), Some("A_outer"));
+    assert_eq!(cc_gate.begin_suspend(c1), None);
+    assert_eq!(cc_gate.try_admit(c2, "external_c2"), None);
+    assert_eq!(
+        cc_gate.try_admit(c1, "B_to_A_callback"),
+        Some("B_to_A_callback")
+    );
+    // Nested suspension inside callback (A -> B -> C -> A on same chain).
+    assert_eq!(cc_gate.begin_suspend(c1), None);
+    assert_eq!(
+        cc_gate.try_admit(c1, "C_to_A_nested"),
+        Some("C_to_A_nested")
+    );
+    cc_gate.bump_state_rev();
+    assert_eq!(cc_gate.complete_turn(), None);
+    cc_gate.end_suspend(c1);
+    assert_eq!(cc_gate.complete_turn(), None);
+    cc_gate.end_suspend(c1);
+    // Once A_outer didn't reload state_rev after callback mutated state:
+    assert_eq!(
+        cc_gate.check_reentrant_conflict(0),
+        Err(GrainError::ReentrantStateConflict {
+            start_rev: 0,
+            current_rev: 1,
+        })
+    );
+    assert_eq!(cc_gate.complete_turn(), Some("external_c2"));
+    assert_eq!(cc_gate.complete_turn(), None);
+
+    // 3. Interleave admits queued envelopes once active turn suspends.
+    let mut int_gate = ReentrancyGate::new(ReentrancyPolicy::Interleave);
+    assert_eq!(int_gate.try_admit(None, "t1"), Some("t1"));
+    assert_eq!(int_gate.try_admit(None, "t2"), None);
+    assert_eq!(int_gate.begin_suspend(None), Some("t2"));
+}
+
+#[test]
+fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
+    let dir = TempDirGuard::new("reminders");
+    let store = FsWalGrainStore::open(&dir.0).expect("open");
+    let key = GrainKey::from_static("billing", b"sub-9");
+    let loaded = store.fence_bump_and_load(&key, 0).expect("wake 1");
+    let epoch1 = GrainEpoch(loaded.epoch);
+
+    let r_once = ReminderId(10);
+    let r_rep = ReminderId(20);
+    let mut sched = ReminderScheduler::new(100);
+    sched
+        .register_and_persist(
+            &store,
+            key.clone(),
+            epoch1,
+            ReminderRecord {
+                reminder_id: r_once,
+                name: "trial_end".into(),
+                schedule: ReminderSchedule::OneShot { due_epoch_ms: 500 },
+                payload: b"end".to_vec(),
+            },
+        )
+        .expect("register once");
+    sched
+        .register_and_persist(
+            &store,
+            key.clone(),
+            epoch1,
+            ReminderRecord {
+                reminder_id: r_rep,
+                name: "invoice".into(),
+                schedule: ReminderSchedule::Repeating {
+                    next_due_epoch_ms: 300,
+                    interval_ms: 250,
+                },
+                payload: b"bill".to_vec(),
+            },
+        )
+        .expect("register repeating");
+
+    // Advance before due -> none.
+    assert!(sched.poll_due(250).is_empty());
+
+    // Simulate arbiter failover before r_rep fires: fresh scheduler rehydrates shard!
+    let mut sched2 = ReminderScheduler::new(250);
+    let rehydrated = sched2
+        .rehydrate_shard(&store, key.shard_index(64), 64, |_| epoch1)
+        .expect("rehydrate");
+    assert_eq!(rehydrated, 2);
+    assert_eq!(sched2.peek_next_due_ms(), Some(300));
+
+    let due1 = sched2.poll_due(300);
+    assert_eq!(due1.len(), 1);
+    assert_eq!(due1[0].reminder.reminder_id, r_rep);
+
+    // Ack repeating -> advances next_due_epoch_ms to 300 + 250 = 550.
+    sched2
+        .ack_delivery(&store, &key, epoch1, r_rep)
+        .expect("ack repeating");
+    let due2 = sched2.poll_due(550);
+    assert_eq!(due2.len(), 2); // r_once (500) and r_rep (550)
+
+    // Ack oneshot -> deleted from storage.
+    sched2
+        .ack_delivery(&store, &key, epoch1, r_once)
+        .expect("ack oneshot");
+
+    // Bump epoch to 2 -> stale epoch1 ack must fail with StaleEpoch!
+    let loaded2 = store.fence_bump_and_load(&key, 0).expect("wake 2");
+    assert_eq!(loaded2.epoch, 2);
+    assert_eq!(loaded2.reminders.len(), 1);
+    assert_eq!(loaded2.reminders[0].reminder_id, r_rep);
+    let err = sched2
+        .ack_delivery(&store, &key, epoch1, r_rep)
+        .expect_err("stale reminder ack must fail");
+    assert!(matches!(err, GrainError::StaleEpoch(_)));
+}
+
+#[test]
+fn schema_upcast_newer_schema_refusal_pagination_and_availability_branches() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("doc", b"d-1");
+    let loaded = store.fence_bump_and_load(&key, 0).expect("wake");
+    let epoch = loaded.epoch;
+
+    // Schema 1 snapshot + Schema 2 trailing journal entry -> wake under code schema 3.
+    let snap = SnapshotRecord {
+        epoch,
+        last_turn_seq: 1,
+        schema: 1,
+        payload_kind: SnapshotPayloadKind::OpaqueBytes,
+        bytes: b"v1:root".to_vec(),
+        dedup_entries: Vec::new(),
+    };
+    store.put_snapshot(&key, epoch, &snap, 1).expect("put snap");
+    store
+        .append_journal(
+            &key,
+            epoch,
+            &[JournalRecord::TurnStart {
+                turn_seq: 2,
+                schema: 2,
+                request_id: None,
+                kind: JournalTurnKind::Call,
+                payload: b"v2:cmd".to_vec(),
+            }],
+        )
+        .expect("append v2 entry");
+
+    let loaded2 = store.fence_bump_and_load(&key, 0).expect("reload");
+
+    // Older code (schema 1) refuses schema 1+ / newer snapshot:
+    let older_err = wake_with_schema_upcast(
+        &loaded2,
+        0,
+        16,
+        |_, _| unreachable!(),
+        |_| Ok(Vec::<u8>::new()),
+        |_, _| unreachable!(),
+    )
+    .expect_err("older code must reject newer schema");
+    assert_eq!(older_err, GrainError::NewerSchema { stored: 1, code: 0 });
+
+    // Missing upcast_entry fails loudly:
+    let missing_entry_err = wake_with_schema_upcast(
+        &loaded2,
+        3,
+        16,
+        |s, b| Ok([b, format!("->v{}", s + 1).as_bytes()].concat()),
+        |opt| Ok(opt.expect("snap").0),
+        |from, _| {
+            Err(GrainError::MissingJournalUpcast {
+                from_schema: from,
+                target_schema: 3,
+            })
+        },
+    )
+    .expect_err("missing upcast_entry");
+    assert_eq!(
+        missing_entry_err,
+        GrainError::MissingJournalUpcast {
+            from_schema: 2,
+            target_schema: 3
+        }
+    );
+
+    // Full multi-step upcast chain succeeds for both snapshot and trailing journal.
+    let mut hydrated = wake_with_schema_upcast(
+        &loaded2,
+        3,
+        16,
+        |s, b| Ok([b, format!("->v{}", s + 1).as_bytes()].concat()),
+        |opt| Ok(opt.expect("snap").0),
+        |s, b| Ok([b, format!("->j{}", s + 1).as_bytes()].concat()),
+    )
+    .expect("upcast wake");
+    assert_eq!(hydrated.state, b"v1:root->v2->v3");
+    let j_turn = hydrated.cursor.begin_next_replay_turn().expect("turn 2");
+    assert_eq!(j_turn.schema, 3);
+    assert_eq!(j_turn.payload, b"v2:cmd->j3");
+
+    // Pagination + Availability branches.
+    let g_type = Atom::from_static("doc");
+    let key2 = GrainKey::new(g_type.clone(), b"d-2".to_vec());
+    let key3 = GrainKey::new(g_type.clone(), b"d-3".to_vec());
+    store.fence_bump_and_load(&key2, 0).expect("k2");
+    store.fence_bump_and_load(&key3, 0).expect("k3");
+
+    let page1 = store.list_keys_by_type(&g_type, 0, 2).expect("p1");
+    assert_eq!(page1.keys.len(), 2);
+    assert_eq!(page1.next_cursor, Some(2));
+    let page2 = store.list_keys_by_type(&g_type, 2, 2).expect("p2");
+    assert_eq!(page2.keys.len(), 1);
+    assert_eq!(page2.next_cursor, None);
+
+    let b_id = BranchId(555);
+    store
+        .put_branch(
+            &key,
+            &BranchRecord {
+                branch_id: b_id,
+                schema: 3,
+                snapshot: Some(snap),
+                journal_entries: Vec::new(),
+                meta: BranchMeta {
+                    branch_id: b_id,
+                    created_epoch_ms: 1234,
+                    node_name: "minority@n2".into(),
+                    creation: 7,
+                },
+            },
+        )
+        .expect("put_branch");
+    assert_eq!(store.list_branches(&key).expect("list").len(), 1);
+    assert!(store.delete_branch(&key, b_id).expect("delete"));
+    assert!(store.list_branches(&key).expect("empty").is_empty());
+}
+
+#[test]
+fn handoff_freeze_buffer_barrier_arbiter_quorum_and_stateless_pool() {
+    let key = GrainKey::from_static("room", b"lobby");
+
+    // 1. Freeze-before-snapshot capturing inbound mail triggers ReactivateLocal.
+    let mut buf = ForwardingBuffer::new();
+    buf.begin_freeze();
+    assert!(buf.route_incoming("msg_during_snap_1").is_ok());
+    assert!(buf.route_incoming("msg_during_snap_2").is_ok());
+    assert_eq!(
+        buf.finish_passivation_snapshot(key.clone(), GrainEpoch(1), 1_000, Duration::from_secs(2)),
+        PassivationOutcome::ReactivateLocal {
+            drained: vec!["msg_during_snap_1", "msg_during_snap_2"],
+        }
+    );
+
+    // 2. Clean passivation enters PassivatedStub and expires after drain_window.
+    buf.begin_freeze();
+    assert_eq!(
+        buf.finish_passivation_snapshot(key.clone(), GrainEpoch(2), 1_000, Duration::from_secs(2)),
+        PassivationOutcome::Passivated {
+            key: key.clone(),
+            epoch: GrainEpoch(2),
+            expires_at_ms: 3_000,
+        }
+    );
+    assert_eq!(
+        buf.stub_reply(),
+        Some(ForwarderReply::GrainPassivated {
+            key: key.clone(),
+            epoch: GrainEpoch(2),
+        })
+    );
+    assert!(!buf.is_expired_stub(2_999));
+    assert!(buf.is_expired_stub(3_000));
+
+    // 3. Live handoff HandoffFlushed barrier guarantees zero-drop FIFO ordering across epochs.
+    let mut src = ForwardingBuffer::new();
+    src.begin_freeze();
+    src.route_incoming("pre_1").expect("buffer");
+    src.route_incoming("pre_2").expect("buffer");
+    let pre_batch =
+        src.finish_live_handoff_snapshot(key.clone(), 2, RawWord::small(42), GrainEpoch(3));
+    assert_eq!(
+        src.stub_reply(),
+        Some(ForwarderReply::GrainMoved {
+            key: key.clone(),
+            to_node_slot: 2,
+            new_pid: RawWord::small(42),
+            new_epoch: GrainEpoch(3),
+        })
+    );
+
+    let mut target = HandoffTargetBuffer::new();
+    // Direct Epoch 3 messages arrive early while pre_1..pre_2 are still streaming!
+    assert_eq!(target.receive_direct_epoch_next("post_1"), None);
+    assert_eq!(target.receive_direct_epoch_next("post_2"), None);
+    for m in pre_batch {
+        target.receive_pre_handoff(m);
+    }
+    assert_eq!(
+        target.mark_handoff_flushed(),
+        vec!["pre_1", "pre_2", "post_1", "post_2"]
+    );
+    assert_eq!(target.receive_direct_epoch_next("post_3"), Some("post_3"));
+
+    // 4. ArbiterShard + QuorumLease + ActivationSemaphore + StatelessWorkerPool.
+    let dir = Arc::new(GrainDirectory::new());
+    let quorum = Arc::new(QuorumLease::new(3, 3, 1_000));
+    let sem = Arc::new(ActivationSemaphore::new(2));
+    let arbiter = ArbiterShard::new(5, Arc::clone(&dir), Arc::clone(&quorum), Arc::clone(&sem));
+    let store = InMemoryGrainStore::new();
+
+    let opts = GrainOptions::single()
+        .durability(DurabilityMode::None)
+        .partition(PartitionPolicy::Consistency {
+            lease_ttl: Duration::from_secs(5),
+        });
+    let act1 = arbiter
+        .locate_or_activate(&key, opts, &store, 2_000, |_| (RawWord::small(1), 1, 1))
+        .expect("quorum valid");
+    assert_eq!(act1.residence.epoch.ring_view_epoch(), 5);
+    assert_eq!(act1.residence.epoch.arbiter_seq(), 1);
+
+    // Directory invalidate + Lease expiration -> LeaseExpired.
+    dir.invalidate(&key);
+    assert_eq!(
+        arbiter
+            .locate_or_activate(&key, opts, &store, 6_001, |_| (RawWord::small(2), 1, 1))
+            .expect_err("lease expired"),
+        GrainError::LeaseExpired
+    );
+
+    // Renew lease, then drop to minority (1 of 3) -> MinorityPartition.
+    quorum.renew(3, 6_000);
+    quorum.set_voters(3, 1);
+    assert_eq!(
+        arbiter
+            .locate_or_activate(&key, opts, &store, 6_500, |_| (RawWord::small(2), 1, 1))
+            .expect_err("minority partition"),
+        GrainError::MinorityPartition
+    );
+
+    // ActivationSemaphore backpressure.
+    let _p1 = sem.try_acquire().expect("slot 1");
+    let _p2 = sem.try_acquire().expect("slot 2");
+    assert_eq!(
+        sem.try_acquire().unwrap_err(),
+        GrainError::ActivationQueueFull
+    );
+
+    // StatelessWorkerPool round-robin without directory entries.
+    let pool = StatelessWorkerPool::new(3);
+    let picks: Vec<RawWord> = (0..6)
+        .map(|_| pool.select_or_spawn(3, |idx| RawWord::small((idx + 100) as i64)))
+        .collect();
+    assert_eq!(
+        picks,
+        vec![
+            RawWord::small(100),
+            RawWord::small(101),
+            RawWord::small(102),
+            RawWord::small(100),
+            RawWord::small(101),
+            RawWord::small(102),
+        ]
+    );
+}

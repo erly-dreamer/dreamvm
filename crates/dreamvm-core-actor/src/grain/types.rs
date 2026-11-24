@@ -1,0 +1,550 @@
+//! Core identity, option, monotonic epoch, and error types for virtual actors ("grains").
+
+use core::fmt;
+use core::time::Duration;
+
+use erly_symbols::{Atom, AtomError};
+
+/// Default bounded concurrent activations per node for `ActivationMode::Single`.
+pub const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: u32 = 256;
+
+/// Default quorum lease TTL for `PartitionPolicy::Consistency`.
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(5);
+
+/// Default drain window for post-passivation forwarding stubs.
+pub const DEFAULT_DRAIN_WINDOW: Duration = Duration::from_secs(2);
+
+/// Default bounded `RequestId` deduplication ring capacity.
+pub const DEFAULT_DEDUP_CAPACITY: usize = 256;
+
+/// Identity key for a virtual actor (`{GrainType, GrainId}`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GrainKey {
+    /// Registered grain type name.
+    pub grain_type: Atom,
+    /// Arbitrary binary, UTF-8, or ETF-encoded instance identifier.
+    pub grain_id: Box<[u8]>,
+}
+
+impl GrainKey {
+    /// Construct a [`GrainKey`] from an interned [`Atom`] type and raw identifier bytes.
+    #[must_use]
+    pub fn new(grain_type: Atom, grain_id: impl Into<Box<[u8]>>) -> Self {
+        Self {
+            grain_type,
+            grain_id: grain_id.into(),
+        }
+    }
+
+    /// Construct a [`GrainKey`] by validating and parsing `grain_type`.
+    pub fn from_type_str(grain_type: &str, grain_id: impl AsRef<[u8]>) -> Result<Self, AtomError> {
+        Ok(Self {
+            grain_type: Atom::from_utf8(grain_type.as_bytes())?,
+            grain_id: grain_id.as_ref().to_vec().into_boxed_slice(),
+        })
+    }
+
+    /// Construct a [`GrainKey`] from a static compile-time-known grain type name.
+    #[must_use]
+    pub fn from_static(grain_type: &'static str, grain_id: impl AsRef<[u8]>) -> Self {
+        Self {
+            grain_type: Atom::from_static(grain_type),
+            grain_id: grain_id.as_ref().to_vec().into_boxed_slice(),
+        }
+    }
+
+    /// Deterministic 64-bit FNV-1a hash used for lock striping and shard placement.
+    #[must_use]
+    pub fn stable_hash(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0100_0000_01b3;
+        let mut h = FNV_OFFSET;
+        for &b in self.grain_type.as_str().as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(FNV_PRIME);
+        for &b in &self.grain_id {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h
+    }
+
+    /// Map this key deterministically onto `[0, shard_count)`.
+    #[must_use]
+    pub fn shard_index(&self, shard_count: usize) -> usize {
+        if shard_count <= 1 {
+            0
+        } else {
+            (self.stable_hash() as usize) % shard_count
+        }
+    }
+}
+
+/// Monotonic incarnation epoch fencing a grain activation.
+///
+/// For volatile (`DurabilityMode::None`) grains, packs `(ring_view_epoch, arbiter_seq)`
+/// so even rapid node restarts under the same `NodeName` remain strictly monotonic.
+/// For durable grains, minted atomically by `GrainStorageAdapter::fence_bump_and_load`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GrainEpoch(pub u64);
+
+impl GrainEpoch {
+    /// Epoch `0`, strictly below every minted incarnation epoch (`>= 1`).
+    pub const ZERO: Self = Self(0);
+
+    /// Pack `(ring_view_epoch, arbiter_seq)` into a monotonic 64-bit volatile epoch.
+    #[must_use]
+    pub const fn volatile(ring_view_epoch: u32, arbiter_seq: u32) -> Self {
+        Self(((ring_view_epoch as u64) << 32) | (arbiter_seq as u64))
+    }
+
+    /// Extract the upper 32-bit `ring_view_epoch` component.
+    #[must_use]
+    pub const fn ring_view_epoch(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    /// Extract the lower 32-bit `arbiter_seq` component.
+    #[must_use]
+    pub const fn arbiter_seq(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// Raw 64-bit numeric epoch.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for GrainEpoch {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+/// 128-bit causal call-tree token enabling deadlock-free `CallChain` reentrancy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChainId(pub u128);
+
+impl ChainId {
+    #[must_use]
+    pub const fn as_u128(self) -> u128 {
+        self.0
+    }
+}
+
+impl From<u128> for ChainId {
+    fn from(value: u128) -> Self {
+        Self(value)
+    }
+}
+
+/// 128-bit idempotency token for at-most-once delivery and in-flight coalescing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(pub u128);
+
+impl RequestId {
+    #[must_use]
+    pub const fn as_u128(self) -> u128 {
+        self.0
+    }
+}
+
+impl From<u128> for RequestId {
+    fn from(value: u128) -> Self {
+        Self(value)
+    }
+}
+
+/// Unique 128-bit durable reminder identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ReminderId(pub u128);
+
+impl ReminderId {
+    #[must_use]
+    pub const fn as_u128(self) -> u128 {
+        self.0
+    }
+}
+
+impl From<u128> for ReminderId {
+    fn from(value: u128) -> Self {
+        Self(value)
+    }
+}
+
+/// Unique 128-bit minority-partition branch identifier for `PartitionPolicy::Availability`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BranchId(pub u128);
+
+impl BranchId {
+    #[must_use]
+    pub const fn as_u128(self) -> u128 {
+        self.0
+    }
+}
+
+impl From<u128> for BranchId {
+    fn from(value: u128) -> Self {
+        Self(value)
+    }
+}
+
+/// Activation topology for a registered grain type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationMode {
+    /// Cluster-wide single activation per [`GrainKey`], bounded per node by
+    /// `max_concurrent_activations`.
+    Single {
+        /// Maximum simultaneous activation wakes allowed on one node.
+        max_concurrent_activations: u32,
+    },
+    /// Node-local stateless worker pool bypassing the arbiter ring, epochs, and directory.
+    StatelessWorker {
+        /// Maximum local workers spawned per node.
+        max_local_workers: u32,
+    },
+}
+
+impl Default for ActivationMode {
+    fn default() -> Self {
+        Self::Single {
+            max_concurrent_activations: DEFAULT_MAX_CONCURRENT_ACTIVATIONS,
+        }
+    }
+}
+
+/// Durability guarantees for a grain type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DurabilityMode {
+    /// Volatile in-memory state only; crash restarts fresh.
+    #[default]
+    None,
+    /// Explicit fenced state snapshots on `persist` and clean passivation.
+    Snapshot,
+    /// Message- and effect-sourced durable journal backed by fenced snapshots.
+    Journal,
+}
+
+/// Controls which inbound envelopes are appended to the WAL in `DurabilityMode::Journal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JournalFilter {
+    /// Journal every call, cast, and reminder turn.
+    #[default]
+    All,
+    /// Journal calls and reminders while allowing volatile casts without disk writes.
+    CallsAndRemindersOnly,
+}
+
+/// CAP partition behavior for single-activation grains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionPolicy {
+    /// Majority quorum required for activation/reads, bounded by `lease_ttl`.
+    Consistency {
+        /// Maximum lease window without majority contact before halting local grains.
+        lease_ttl: Duration,
+    },
+    /// Minority partitions activate under isolated branch records and reconcile via `merge`.
+    Availability,
+}
+
+impl Default for PartitionPolicy {
+    fn default() -> Self {
+        Self::Consistency {
+            lease_ttl: DEFAULT_LEASE_TTL,
+        }
+    }
+}
+
+/// Concurrency and reentrancy mode for inbound messages while a turn is suspended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReentrancyPolicy {
+    /// Strictly one active turn at a time; all other envelopes wait FIFO.
+    #[default]
+    None,
+    /// Allow only calls carrying the active `ChainId` while awaiting outbound calls.
+    CallChain,
+    /// Allow arbitrary envelopes to interleave at async suspension points.
+    Interleave,
+}
+
+/// Configuration for a registered grain type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrainOptions {
+    pub activation: ActivationMode,
+    pub durability: DurabilityMode,
+    pub journal_filter: JournalFilter,
+    pub partition: PartitionPolicy,
+    pub reentrancy: ReentrancyPolicy,
+    pub idle_timeout: Option<Duration>,
+    pub drain_window: Duration,
+    pub schema: u32,
+    pub dedup_capacity: usize,
+}
+
+impl Default for GrainOptions {
+    fn default() -> Self {
+        Self::single()
+    }
+}
+
+impl GrainOptions {
+    /// Default single-activation grain options.
+    #[must_use]
+    pub const fn single() -> Self {
+        Self {
+            activation: ActivationMode::Single {
+                max_concurrent_activations: DEFAULT_MAX_CONCURRENT_ACTIVATIONS,
+            },
+            durability: DurabilityMode::None,
+            journal_filter: JournalFilter::All,
+            partition: PartitionPolicy::Consistency {
+                lease_ttl: DEFAULT_LEASE_TTL,
+            },
+            reentrancy: ReentrancyPolicy::None,
+            idle_timeout: None,
+            drain_window: DEFAULT_DRAIN_WINDOW,
+            schema: 1,
+            dedup_capacity: DEFAULT_DEDUP_CAPACITY,
+        }
+    }
+
+    /// Stateless local worker pool options bypassing the arbiter ring and directory.
+    #[must_use]
+    pub const fn stateless_worker(max_local_workers: u32) -> Self {
+        Self {
+            activation: ActivationMode::StatelessWorker { max_local_workers },
+            durability: DurabilityMode::None,
+            journal_filter: JournalFilter::All,
+            partition: PartitionPolicy::Consistency {
+                lease_ttl: DEFAULT_LEASE_TTL,
+            },
+            reentrancy: ReentrancyPolicy::None,
+            idle_timeout: None,
+            drain_window: DEFAULT_DRAIN_WINDOW,
+            schema: 1,
+            dedup_capacity: DEFAULT_DEDUP_CAPACITY,
+        }
+    }
+
+    #[must_use]
+    pub const fn durability(mut self, durability: DurabilityMode) -> Self {
+        self.durability = durability;
+        self
+    }
+
+    #[must_use]
+    pub const fn journal_filter(mut self, filter: JournalFilter) -> Self {
+        self.journal_filter = filter;
+        self
+    }
+
+    #[must_use]
+    pub const fn partition(mut self, partition: PartitionPolicy) -> Self {
+        self.partition = partition;
+        self
+    }
+
+    #[must_use]
+    pub const fn reentrancy(mut self, reentrancy: ReentrancyPolicy) -> Self {
+        self.reentrancy = reentrancy;
+        self
+    }
+
+    #[must_use]
+    pub const fn idle_timeout(mut self, idle_timeout: Option<Duration>) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn drain_window(mut self, drain_window: Duration) -> Self {
+        self.drain_window = drain_window;
+        self
+    }
+
+    #[must_use]
+    pub const fn schema(mut self, schema: u32) -> Self {
+        self.schema = schema;
+        self
+    }
+
+    #[must_use]
+    pub const fn dedup_capacity(mut self, capacity: usize) -> Self {
+        self.dedup_capacity = capacity;
+        self
+    }
+
+    #[must_use]
+    pub const fn max_concurrent_activations(mut self, max_concurrent: u32) -> Self {
+        if let ActivationMode::Single {
+            max_concurrent_activations,
+        } = &mut self.activation
+        {
+            *max_concurrent_activations = max_concurrent;
+        }
+        self
+    }
+}
+
+/// Error returned when a storage operation presents a superseded incarnation epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaleEpoch {
+    pub attempted_epoch: u64,
+    pub current_epoch: u64,
+}
+
+impl fmt::Display for StaleEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "stale grain epoch: attempted {}, current {}",
+            self.attempted_epoch, self.current_epoch
+        )
+    }
+}
+
+impl core::error::Error for StaleEpoch {}
+
+/// Typed error surface for the grain storage contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    StaleEpoch(StaleEpoch),
+    NonMonotonicJournal {
+        last_seq: u64,
+        last_step: u32,
+        attempted_seq: u64,
+        attempted_step: u32,
+    },
+    CorruptData(String),
+    Io(String),
+    NotFound,
+    InjectedFault(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleEpoch(s) => s.fmt(f),
+            Self::NonMonotonicJournal {
+                last_seq,
+                last_step,
+                attempted_seq,
+                attempted_step,
+            } => write!(
+                f,
+                "non-monotonic journal append: last=({last_seq}, {last_step}), attempted=({attempted_seq}, {attempted_step})"
+            ),
+            Self::CorruptData(msg) => write!(f, "corrupt grain storage data: {msg}"),
+            Self::Io(msg) => write!(f, "grain storage I/O error: {msg}"),
+            Self::NotFound => f.write_str("grain record not found"),
+            Self::InjectedFault(msg) => write!(f, "injected storage fault: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for StorageError {}
+
+impl From<StaleEpoch> for StorageError {
+    fn from(value: StaleEpoch) -> Self {
+        Self::StaleEpoch(value)
+    }
+}
+
+/// Unified typed error surface for core grain operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrainError {
+    StaleEpoch(StaleEpoch),
+    Storage(StorageError),
+    MinorityPartition,
+    LeaseExpired,
+    ReentrantStateConflict {
+        start_rev: u64,
+        current_rev: u64,
+    },
+    NewerSchema {
+        stored: u32,
+        code: u32,
+    },
+    MissingUpcast {
+        from_schema: u32,
+        target_schema: u32,
+    },
+    MissingJournalUpcast {
+        from_schema: u32,
+        target_schema: u32,
+    },
+    MissingMergeHandler,
+    CorruptSnapshot(String),
+    ActivationQueueFull,
+    GrainNotFound,
+    ReminderNotFound(ReminderId),
+    HandoffFailed(String),
+    InvalidKey(String),
+}
+
+impl fmt::Display for GrainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleEpoch(s) => s.fmt(f),
+            Self::Storage(e) => e.fmt(f),
+            Self::MinorityPartition => f.write_str("minority partition"),
+            Self::LeaseExpired => f.write_str("consistency quorum lease expired"),
+            Self::ReentrantStateConflict {
+                start_rev,
+                current_rev,
+            } => write!(
+                f,
+                "reentrant state conflict: start_rev={start_rev}, current_rev={current_rev}"
+            ),
+            Self::NewerSchema { stored, code } => write!(
+                f,
+                "stored grain schema {stored} is newer than running code schema {code}"
+            ),
+            Self::MissingUpcast {
+                from_schema,
+                target_schema,
+            } => write!(
+                f,
+                "missing snapshot upcast step from schema {from_schema} toward {target_schema}"
+            ),
+            Self::MissingJournalUpcast {
+                from_schema,
+                target_schema,
+            } => write!(
+                f,
+                "missing journal upcast_entry step from schema {from_schema} toward {target_schema}"
+            ),
+            Self::MissingMergeHandler => {
+                f.write_str("availability partition policy requires a merge handler")
+            }
+            Self::CorruptSnapshot(msg) => write!(f, "corrupt grain snapshot: {msg}"),
+            Self::ActivationQueueFull => f.write_str("activation concurrency queue is full"),
+            Self::GrainNotFound => f.write_str("grain not found"),
+            Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
+            Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),
+            Self::InvalidKey(msg) => write!(f, "invalid grain key: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for GrainError {}
+
+impl From<StaleEpoch> for GrainError {
+    fn from(value: StaleEpoch) -> Self {
+        Self::StaleEpoch(value)
+    }
+}
+
+impl From<StorageError> for GrainError {
+    fn from(value: StorageError) -> Self {
+        match value {
+            StorageError::StaleEpoch(s) => Self::StaleEpoch(s),
+            other => Self::Storage(other),
+        }
+    }
+}
