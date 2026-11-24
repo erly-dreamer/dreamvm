@@ -169,12 +169,16 @@ pub(crate) const fn default_engine_mode() -> CoreEngineMode {
 struct CraneliftCoreJitBackend {
     engine: Arc<OnceLock<Result<dreamvm_core_jit::SharedJitEngine, String>>>,
     startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
+    preemption_enabled: bool,
 }
 
 #[cfg(feature = "jit")]
 impl CraneliftCoreJitBackend {
-    fn build_shared_engine() -> Result<dreamvm_core_jit::SharedJitEngine, String> {
-        let eng = dreamvm_core_jit::SharedJitEngine::new(false).map_err(|e| e.to_string())?;
+    fn build_shared_engine(
+        preemption_enabled: bool,
+    ) -> Result<dreamvm_core_jit::SharedJitEngine, String> {
+        let eng = dreamvm_core_jit::SharedJitEngine::new_with_preemption(false, preemption_enabled)
+            .map_err(|e| e.to_string())?;
         #[cfg(feature = "aot")]
         let eng = {
             let map = static_aot_artifact_map();
@@ -187,22 +191,27 @@ impl CraneliftCoreJitBackend {
         Ok(eng)
     }
 
-    fn new(startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>) -> Result<Self, String> {
+    fn new(
+        startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
+        preemption_enabled: bool,
+    ) -> Result<Self, String> {
         let cell = Arc::new(OnceLock::new());
         if startup_grace.is_none() {
-            let eng = Self::build_shared_engine()?;
+            let eng = Self::build_shared_engine(preemption_enabled)?;
             let _ = cell.set(Ok(eng));
         }
         Ok(Self {
             engine: cell,
             startup_grace,
+            preemption_enabled,
         })
     }
 
     fn get_or_init_engine(
         cell: &OnceLock<Result<dreamvm_core_jit::SharedJitEngine, String>>,
+        preemption_enabled: bool,
     ) -> Result<&dreamvm_core_jit::SharedJitEngine, String> {
-        cell.get_or_init(Self::build_shared_engine)
+        cell.get_or_init(|| Self::build_shared_engine(preemption_enabled))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -223,7 +232,7 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
         {
             return Ok(cluster.run_until_quiescent(reduction_budget, max_turns));
         }
-        Self::get_or_init_engine(&self.engine)?
+        Self::get_or_init_engine(&self.engine, self.preemption_enabled)?
             .run_sim_cluster_tiered_until_quiescent(cluster, reduction_budget, max_turns)
             .map_err(|e| e.to_string())
     }
@@ -235,11 +244,8 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
         stop_flag: &core::sync::atomic::AtomicBool,
     ) -> Result<Option<i32>, String> {
         Ok(
-            Self::get_or_init_engine(&self.engine)?.park_sim_cluster_until_halt_or_stop(
-                cluster,
-                reduction_budget,
-                stop_flag,
-            ),
+            Self::get_or_init_engine(&self.engine, self.preemption_enabled)?
+                .park_sim_cluster_until_halt_or_stop(cluster, reduction_budget, stop_flag),
         )
     }
 
@@ -262,8 +268,9 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
         let initial_pool_budget = slice_budget.load_turn_budget();
         let grace = self.startup_grace.clone();
         let cell = Arc::clone(&self.engine);
+        let preemption_enabled = self.preemption_enabled;
         if grace.is_none() {
-            let _ = Self::get_or_init_engine(&cell).ok()?;
+            let _ = Self::get_or_init_engine(&cell, preemption_enabled).ok()?;
         }
         Some(Arc::new(move || {
             use dreamvm_core_actor::{
@@ -305,7 +312,7 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
 
                     let out = if !init_failed && !in_grace {
                         if jit_runner.is_none() || cached_jit_budget != current_budget {
-                            match Self::get_or_init_engine(&cell) {
+                            match Self::get_or_init_engine(&cell, preemption_enabled) {
                                 Ok(eng) => {
                                     let f = eng.custom_beam_factory(current_budget);
                                     jit_runner = Some(f());
@@ -939,33 +946,36 @@ fn finish_core_vm_setup(
     {
         (hooks.install_on_core_vm)(&vm);
     }
+    let preemption_enabled = !vm.slice_policy().is_cooperative();
     match mode {
         CoreEngineMode::Interp => {
-            let _ = jit_startup_grace;
+            let _ = (jit_startup_grace, preemption_enabled);
         }
         CoreEngineMode::Jit => {
             #[cfg(feature = "jit")]
             {
-                let backend = CraneliftCoreJitBackend::new(jit_startup_grace)
-                    .map_err(|e| format!("failed to initialize Cranelift JIT backend: {e}"))?;
+                let backend =
+                    CraneliftCoreJitBackend::new(jit_startup_grace, preemption_enabled)
+                        .map_err(|e| format!("failed to initialize Cranelift JIT backend: {e}"))?;
                 vm.set_jit_backend(Some(Box::new(backend)));
             }
             #[cfg(all(feature = "aot", not(feature = "jit")))]
             {
-                let _ = jit_startup_grace;
+                let _ = (jit_startup_grace, preemption_enabled);
                 vm.set_jit_backend(Some(Box::new(AotOnlyCoreBackend::new())));
             }
         }
         CoreEngineMode::Aot => {
             #[cfg(all(feature = "aot", not(feature = "jit")))]
             {
-                let _ = jit_startup_grace;
+                let _ = (jit_startup_grace, preemption_enabled);
                 vm.set_jit_backend(Some(Box::new(AotOnlyCoreBackend::new())));
             }
             #[cfg(feature = "jit")]
             {
-                let backend = CraneliftCoreJitBackend::new(jit_startup_grace)
-                    .map_err(|e| format!("failed to initialize Cranelift JIT backend: {e}"))?;
+                let backend =
+                    CraneliftCoreJitBackend::new(jit_startup_grace, preemption_enabled)
+                        .map_err(|e| format!("failed to initialize Cranelift JIT backend: {e}"))?;
                 vm.set_jit_backend(Some(Box::new(backend)));
             }
         }

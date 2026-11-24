@@ -590,6 +590,33 @@ impl JitCompiler {
         })
     }
 
+    /// Creates a host-ISA [`JitCompiler`] using Cranelift's linear `single_pass` register
+    /// allocator for fast background compilation of large (`> 1,024`-insn) functions.
+    pub fn new_host_single_pass_with_preemption(
+        want_disasm: bool,
+        preemption_enabled: bool,
+    ) -> Result<Self, JitCompileError> {
+        #[cfg(feature = "jit")]
+        crate::match_spec_jit::install_match_spec_jit_hook();
+        let mut flag_builder = settings::builder();
+        let _ = flag_builder.set("opt_level", "speed");
+        let _ = flag_builder.set("regalloc_algorithm", "single_pass");
+        let _ = flag_builder.set("preserve_frame_pointers", "true");
+        #[cfg(not(debug_assertions))]
+        let _ = flag_builder.set("enable_verifier", "false");
+        let isa_builder =
+            cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+        Ok(Self {
+            isa,
+            want_disasm,
+            preemption_enabled,
+            perf_profiler: None,
+        })
+    }
+
     /// Creates a [`JitCompiler`] targeting an explicit [`Triple`] (e.g. `aarch64-unknown-linux-gnu`
     /// or `aarch64-apple-darwin`) for cross-ISA machine-code, ABI, and relocation verification.
     pub fn new_for_triple(
@@ -9712,8 +9739,10 @@ impl<'m> LowerState<'m> {
             OFF_CTX_NATIVE_CALL_DEPTH,
         );
 
-        let next_reds = bx.ins().iadd_imm(cur_reds, -1);
-        bx.def_var(self.var_reds, next_reds);
+        if self.preemption_enabled {
+            let next_reds = bx.ins().iadd_imm(cur_reds, -1);
+            bx.def_var(self.var_reds, next_reds);
+        }
         self.emit_sync_to_actor(bx, None);
         bx.ins().store(
             MemFlags::trusted(),
@@ -17899,6 +17928,7 @@ pub type StaticAotArtifactMap =
 pub struct SharedJitEngine {
     inner: Arc<Mutex<JitEngine>>,
     compiler: Arc<JitCompiler>,
+    large_unit_compiler: Arc<JitCompiler>,
     compiles: Arc<BackgroundCompiles>,
     max_general_workers: usize,
     static_aot: Arc<StaticAotArtifactMap>,
@@ -18153,6 +18183,9 @@ impl SharedJitEngine {
     ) -> Result<Self, JitCompileError> {
         let jit_engine = JitEngine::new_with_preemption(want_disasm, preemption_enabled)?;
         let compiler = Arc::clone(&jit_engine.compiler);
+        let large_unit_compiler =
+            JitCompiler::new_host_single_pass_with_preemption(want_disasm, preemption_enabled)
+                .map_or_else(|_| Arc::clone(&compiler), Arc::new);
         let inner = Arc::new(Mutex::new(jit_engine));
         let compiles = Arc::new(BackgroundCompiles {
             state: Mutex::new(CompileQueueState {
@@ -18172,6 +18205,7 @@ impl SharedJitEngine {
         Ok(Self {
             inner,
             compiler,
+            large_unit_compiler,
             compiles,
             max_general_workers,
             static_aot: Arc::new(HashMap::new()),
@@ -18218,6 +18252,7 @@ impl SharedJitEngine {
     fn spawn_worker_thread(&self, name: String, fast_lane_only: bool) {
         let engine = Arc::clone(&self.inner);
         let worker_compiler = Arc::clone(&self.compiler);
+        let worker_large_compiler = Arc::clone(&self.large_unit_compiler);
         let worker_compiles = Arc::clone(&self.compiles);
         if std::thread::Builder::new()
             .name(name)
@@ -18228,7 +18263,12 @@ impl SharedJitEngine {
                 };
                 while let Some(job) = worker_compiles.pop_next(fast_lane_only) {
                     let _finished = FinishOnDrop(&worker_compiles);
-                    execute_background_compile_job(&engine, &worker_compiler, job);
+                    let chosen = if job.unit_insns > 1024 {
+                        &*worker_large_compiler
+                    } else {
+                        &*worker_compiler
+                    };
+                    execute_background_compile_job(&engine, chosen, job);
                 }
             })
             .is_err()

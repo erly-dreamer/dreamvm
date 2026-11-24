@@ -3572,6 +3572,8 @@ pub struct PidSlotDirectory {
     /// Reserved local process ids, including native Rust processes.
     pub live_actors: AtomicUsize,
     process_limit: AtomicU32,
+    /// Active scheduler context-reduction budget (`CONTEXT_REDS = 4_000` by default; `u32::MAX` when cooperative).
+    pub context_reductions: AtomicU32,
     /// `+zdbbl` in bytes: the queued output at which a distribution connection is busy.
     dist_buf_busy_limit: AtomicUsize,
     /// Registered type atoms of native children started from BEAM, keyed by the full
@@ -3660,6 +3662,7 @@ impl PidSlotDirectory {
             rr_cursor: AtomicUsize::new(0),
             live_actors: AtomicUsize::new(0),
             process_limit: AtomicU32::new(ProcessLimit::DEFAULT.table_size()),
+            context_reductions: AtomicU32::new(crate::CONTEXT_REDS),
             dist_buf_busy_limit: AtomicUsize::new(DEFAULT_DIST_BUF_BUSY_LIMIT),
             native_type_names: Mutex::new(HashMap::new()),
             atom_kill,

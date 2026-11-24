@@ -823,6 +823,8 @@ impl CoreVm {
             (CoreClusterBackend::Single(sim), d)
         };
         dir.set_process_limit(config.process_limit);
+        dir.context_reductions
+            .store(initial_multi_slice_budget, Ordering::Relaxed);
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
@@ -1049,6 +1051,8 @@ impl CoreVm {
 
         let slice_budget = CoreSliceBudgetHandle::new(config.slice_policy);
         let initial_multi_slice_budget = slice_budget.load_turn_budget();
+        dir.context_reductions
+            .store(initial_multi_slice_budget, Ordering::Relaxed);
         Self {
             cluster,
             dir,
@@ -1307,6 +1311,9 @@ impl CoreVm {
             return Err(CoreSlicePolicyError::CooperativeUnsupportedInIsolate);
         }
         self.slice_budget.store_policy(policy);
+        self.dir
+            .context_reductions
+            .store(self.slice_budget.load_turn_budget(), Ordering::Relaxed);
         if let CoreClusterBackend::Multi(pool) = &self.cluster
             && self.jit_backend.is_none()
         {

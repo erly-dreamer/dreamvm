@@ -11128,7 +11128,14 @@ fn eval_system_info(
         ));
     };
     let val = match key_str.as_str() {
-        "context_reductions" => RawWord::small(4000),
+        "context_reductions" => RawWord::small(i64::from(kctx.map_or(
+            dreamvm_core_actor::CONTEXT_REDS,
+            |k| {
+                k.dir
+                    .context_reductions
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            },
+        ))),
         "wordsize" => RawWord::small(8),
         "otp_release" => alloc_ascii_charlist_gc(env, "29"),
         "version" => alloc_ascii_charlist_gc(env, "17.1.1"),
