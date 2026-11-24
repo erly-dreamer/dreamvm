@@ -3,27 +3,14 @@
 DREAM is built from source. Crates are not published to crates.io yet and there
 are no prebuilt archives, so the first step is always a checkout.
 
-The one thing to get right up front: **DREAM needs a second repository, `erly`,
-checked out beside it.** DREAM's workspace refers to erly's crates by relative
-path, so a checkout in the wrong place produces a build failure that does not
-obviously point at the cause.
+All `erly-*` BEAM format, wire, and syntax crates live alongside the
+`dreamvm-*` runtime crates inside `crates/` in a single Cargo workspace.
 
-## Clone both repositories
+## Clone the repository
 
 ```console
-git clone https://github.com/dreamvm/dreamvm.git
-git clone https://github.com/dreamvm/erly.git
+git clone https://github.com/erly-dreamer/dreamvm.git
 ```
-
-They must end up as siblings:
-
-```text
-parent/
-├── dreamvm/     <- you build here
-└── erly/        <- referenced as ../erly/
-```
-
-Cloning erly *inside* `dreamvm/` does not work.
 
 ## Install the toolchains
 

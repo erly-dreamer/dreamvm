@@ -304,6 +304,7 @@ pub(crate) fn main() {
         Some("gen-companion-beams") => exit_on_err(companion_beams::gen_companion_beams()),
         Some("check-companion-beams") => exit_on_err(companion_beams::check_companion_beams()),
         Some("test-companion-beams") => exit_on_err(companion_beams::test_companion_beams()),
+        Some("check-gleam-cache-oracle") => exit_on_err(cmd_check_gleam_cache_oracle()),
         Some("regen-canonical") => exit_on_err(regen_canonical::regen()),
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
@@ -422,6 +423,32 @@ fn exit_on_err(result: Result<(), String>) {
         eprintln!("error: {e}");
         process::exit(1);
     }
+}
+
+fn cmd_check_gleam_cache_oracle() -> Result<(), String> {
+    let root = workspace::workspace_root()?;
+    let manifest = root.join("tests/external-consumers/gleam-cache-oracle/Cargo.toml");
+    let isolated_target = target_dir(&root).join("gleam-cache-oracle");
+    let status = Command::new("cargo")
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", &isolated_target)
+        .args([
+            "test",
+            "--frozen",
+            "--manifest-path",
+            manifest
+                .to_str()
+                .ok_or("non-UTF-8 gleam-cache-oracle manifest path")?,
+        ])
+        .status()
+        .map_err(|e| format!("failed to spawn cargo test for gleam-cache-oracle: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "gleam-cache-oracle failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn usage() {
@@ -820,6 +847,26 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-sdk-consumer"],
             None,
         ),
+        (
+            "isolated Gleam .cache differential oracle",
+            &["xtask", "check-gleam-cache-oracle"],
+            None,
+        ),
+        (
+            "OTP stdlib lowered signature corpus drift & coverage",
+            &["xtask", "check-types-stdlib"],
+            None,
+        ),
+        (
+            "OTP stdlib documented spec coverage",
+            &["xtask", "check-types-stdlib-coverage"],
+            None,
+        ),
+        (
+            "multi-OTP companion .beam EUnit suite",
+            &["xtask", "test-companion-beams"],
+            None,
+        ),
         ("stock BEAM Rustler NIF oracle", &stock_oracle_args, None),
         // The same Rustler source linked into a `dreamvm build` executable is the
         // only exercise of the CLI VM's Rustler runtime, so it runs against the
@@ -969,6 +1016,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-trace-oracle",
             &["xtask", "check-trace-oracle"],
+            None,
+        ),
+        (
+            "xtask check-companion-beams",
+            &["xtask", "check-companion-beams"],
             None,
         ),
         // LAST: expected to fail until every corpus suite has a baseline, and

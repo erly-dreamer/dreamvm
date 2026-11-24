@@ -30,7 +30,11 @@ const COMPANION_SRC_REL: &str = "../erly-companion-beams/companion/erly_companio
 const BEAMS_DIR_REL: &str = "../erly-companion-beams/beams";
 const OTP_MATRIX_REL: &str = "../../otp-matrix.toml";
 const MISE_TOML_REL: &str = "../../mise.toml";
-const CACHE_FILE_REL: &str = "../../target/xtask-cache/check-companion-beams.digest";
+
+fn cache_file_path() -> Result<PathBuf, String> {
+    let root = workspace_root()?;
+    Ok(crate::target_dir(&root).join("xtask-cache/check-companion-beams.digest"))
+}
 
 /// Expected wire-protocol version of the companion. Must equal
 /// `erly_companion_beams::COMPANION_PROTOCOL_VSN` and the
@@ -116,7 +120,7 @@ pub fn check_companion_beams() -> Result<(), String> {
         return Err(format!("companion source not found: {}", src.display()));
     }
 
-    let cache_path = dir.join(CACHE_FILE_REL);
+    let cache_path = cache_file_path()?;
     let current_digest = compute_inputs_digest(&dir, &src, &beams_dir)?;
     if let Some(cached) = read_cached_digest(&cache_path)
         && cached == current_digest

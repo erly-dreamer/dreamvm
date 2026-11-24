@@ -430,7 +430,8 @@ Changing these boundaries requires a fresh ADR and a concrete trigger.
 - On every OTP bump, run `cargo xtask bif-gap-sweep`, update BIF dispatch
   tables if intercepts changed, and recheck `process_info`, `statistics`,
   `port_info`, and `system_info` keys.
-- Watch `../erly` for drift and fix `erly`-owned issues in `erly`.
+- Keep `erly-*` sans-I/O format/protocol crates cleanly layered below
+  `dreamvm-*` runtime crates (`cargo xtask check-layers`).
 - Periodically exercise first-day Mix (`mix new`, `deps.get`, IEx, releases),
   `rebar3`, `observer_cli`/`dbg`/`recon`/`fprof`, Phoenix Channels/Ecto/Presence,
   Dialyzer PLTs, and `+S {8,16,32}` stress runs.

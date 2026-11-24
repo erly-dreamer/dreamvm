@@ -39,8 +39,9 @@ the most people, so check them against your plans first.
 
 - DREAM is built from source. Crates are not published to crates.io and there
   are no supported prebuilt archives.
-- The source workspace expects [erly](https://github.com/dreamvm/erly) at `../erly/` and uses `mise.toml` for the
-  tested Rust, Erlang, Elixir, and Gleam toolchains.
+- The source workspace includes both `erly-*` and `dreamvm-*` crates under
+  `crates/` and uses `mise.toml` for the tested Rust, Erlang, Elixir, and Gleam
+  toolchains.
 
 See [Installing DREAM](../guides/install.md) for the current supported path.
 

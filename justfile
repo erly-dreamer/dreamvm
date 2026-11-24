@@ -104,6 +104,7 @@ integrity-core: _guard-cargo-target
     sweep_step "surface inventory"     'cargo xtask surface-inventory'
     sweep_step "fixture provenance"    'cargo xtask check-fixture-provenance'
     sweep_step "trace oracle"          'cargo xtask check-trace-oracle'
+    sweep_step "companion beams"       'cargo xtask check-companion-beams'
     sweep_report "integrity-core"
 
 # The conformance corpus tier: does DREAM behave the way the upstream project's
@@ -181,6 +182,7 @@ gate: _guard-cargo-target
     sweep_step "rustler nif_ui" 'cargo test -p rustler --test nif_ui --no-fail-fast'
     sweep_step "rustler serde tests" 's=0; cargo nextest run -p rustler --features serde --no-fail-fast || s=$?; cargo test --doc -p rustler --features serde --no-fail-fast || s=$?; exit $s'
     sweep_step "SDK consumers" 'cargo xtask check-sdk-consumer'
+    sweep_step "gleam-cache oracle" 'cargo xtask check-gleam-cache-oracle'
     sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm-native --no-fail-fast'
     sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/gleam-service/src examples/gleam-service/tests examples/native-event-handler/src examples/native-event-handler/tests examples/tokenboard/src examples/tokenboard/tests crates/dreamvm-liveview/src crates/dreamvm-liveview/tests examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
     # Last because that is the honest reading order. It is expected to fail

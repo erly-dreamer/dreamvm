@@ -81,19 +81,17 @@ when another approach is simpler.
 
 ## Get the source
 
-DREAM is built from source, and it needs a second repository, `erly`, checked
-out beside it:
+DREAM is built from source as a single self-contained Cargo workspace (`erly-*`
+foundations and `dreamvm-*` runtime crates together under `crates/`):
 
 ```console
-git clone https://github.com/dreamvm/dreamvm.git
-git clone https://github.com/dreamvm/erly.git
+git clone https://github.com/erly-dreamer/dreamvm.git
 cd dreamvm
 mise install
 ```
 
-The two must be siblings: DREAM's workspace refers to erly's crates as
-`../erly/`. [Getting the source](docs/guides/getting-the-source.md) covers the
-toolchains and what to do when a build fails.
+[Getting the source](docs/guides/getting-the-source.md) covers the toolchains
+and what to do when a build fails.
 
 ## Run a typed Rust service
 

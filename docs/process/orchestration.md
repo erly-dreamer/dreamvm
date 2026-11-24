@@ -96,20 +96,15 @@ uncommitted changes and preserving another author's work. Do not retain backup
 or evidence branches for published or rejected work. Reuse pool caches
 independently of task branch lifetime.
 
-Fetch DREAM and erly upstreams after integrations and rebase promptly when
-either has changed. When the session authorizes publication, push coherent,
-reviewed batches after appropriate integrated checks; do not wait for a line
-count or a large backlog. Never force push main. Retire completed task branches
-and worktrees as part of integration.
+Fetch origin after integrations and rebase promptly when upstream has changed.
+When the session authorizes publication, push coherent, reviewed batches after
+appropriate integrated checks; do not wait for a line count or a large backlog.
+Never force push main. Retire completed task branches and worktrees as part of
+integration.
 
-## Cross-repository work
+## Layer boundary between `erly-*` and `dreamvm-*`
 
-DREAM consumes erly from ../erly. Change erly in its own repository under its
-instructions. Coordinate dependency changes with active DREAM builds, then
-rebuild consumers against the selected revision. The
-[erly boundary](../stewardship/erly-boundary.md) keeps general BEAM primitives in
-erly and DREAM-specific VM policy here.
-
-Publish coupled changes close together in a compatible order, and verify both
-repositories at final acceptance. Independent changes can publish separately
-when their compatibility is established.
+Both `erly-*` and `dreamvm-*` crates live in `crates/` within this workspace.
+The [erly boundary](../stewardship/erly-boundary.md) keeps general sans-I/O BEAM
+primitives in `erly-*` and DREAM-specific VM scheduling and process policy in
+`dreamvm-*`, enforced mechanically by `cargo xtask check-layers`.

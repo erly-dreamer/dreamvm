@@ -4,37 +4,18 @@ use std::collections::{HashMap, HashSet};
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
-/// The DREAM layer map.
+/// The unified monorepo layer map.
 ///
-/// Layer numbers follow `docs/design/architecture.md`. A crate at layer N
-/// may depend on workspace crates at layer <= N (same-layer DAGs allowed, no
-/// upward dependencies). See ADR 0001.
+/// A crate at layer N may depend on workspace crates at layer <= N (same-layer
+/// DAGs allowed, no upward dependencies). See ADR 0001.
 ///
-/// Layer 4: foundation: allocation-origin provider (`dreamvm-alloc`),
-///          tagged immediate/header vocabulary (`dreamvm-core-word`), and
-///          process-wide OS signal ownership (`dreamvm-os-signal`).
-/// Layer 5: process/off-heap/ETS/persistent-term memory (`dreamvm-core-heap`),
-///          single-register BIF ABI (`dreamvm-core-bif`), cold resources
-///          (`dreamvm-resources`), typed NIF codec (`dreamvm-nif`), and
-///          zero-AST ETF wire codec (`dreamvm-etf`).
-/// Layer 6: 64-bit bytecode loader, code server, and runtime/application
-///          bundles (`dreamvm-core-code`), build-time embedded OTP and Elixir
-///          archives (`dreamvm-embedded-bundles`), plus stdlib/OTP BIF crates.
-/// Layer 7: actor kernel and substrate (`dreamvm-core-actor`), stackful fiber
-///          home (`dreamvm-fiber`), bytecode interpreter and multi-scheduler
-///          cluster (`dreamvm-core-exec`), ETS (`dreamvm-ets`), ports
-///          (`dreamvm-port`), config (`dreamvm-config`), and logging
-///          (`dreamvm-logging`).
-/// Layer 8: Cranelift JIT and W^X loader (`dreamvm-core-jit`), distribution
-///          wire engine (`dreamvm-distribution`), and live dev reload
-///          (`dreamvm-dev-reload`).
-/// Layer 9: VM facade (`dreamvm`), polyglot host runtime
-///          (`dreamvm-host-runtime`), application builder (`dreamvm-build`),
-///          distributed node coordinator (`dreamvm-node`), cluster reload
-///          coordinator (`dreamvm-code-server-cluster`), deployed binary
-///          runner (`dreamvm-runner`), and developer CLI (`dreamvm-cli`).
-/// Layer 10: external Rust SDK (`dreamvm-native`) and LiveView surface
-///           (`dreamvm-liveview`).
+/// Layers 1..8: `erly-*` sans-I/O identity, wire, `.beam`, syntax, source,
+///              gradual-type, offline forensics, EPMD, distribution, and
+///              inspection crates (consolidating to `L0..L3` during `S3-B`).
+/// Layers 10..16: `dreamvm-*` allocator, tagged words, heap, BIF ABI/stdlib/
+///                crypto/I/O, bytecode loader, actor kernel, interpreter,
+///                Cranelift JIT, cluster, host runtime, CLI, and Rust SDK
+///                crates (snapping to `L4..L10` once `S3-B`/`S3-C` complete).
 pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layers 1..8: erly foundation, format, syntax, type, forensics, and wire crates.

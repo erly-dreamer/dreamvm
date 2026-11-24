@@ -11,9 +11,8 @@ binaries yet.
 [Getting the source](getting-the-source.md) walks through the clone and
 first build. A source checkout needs:
 
-- the DREAM repository and its sibling [erly](https://github.com/dreamvm/erly)
-  checkout at `../erly/` (erly provides the foundational BEAM primitives that
-  DREAM builds on);
+- the DREAM repository checkout (which contains both the `erly-*` foundational
+  BEAM crates and `dreamvm-*` runtime crates under `crates/`);
 - the Rust toolchain pinned in `mise.toml` and `rust-toolchain.toml` (currently
   Rust 1.100.0);
 - `mise` for the Erlang and Elixir versions pinned in `mise.toml`;

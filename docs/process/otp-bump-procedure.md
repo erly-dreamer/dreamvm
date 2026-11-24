@@ -144,12 +144,12 @@ Update `docs/reference/beam-compat-matrix.md` to reflect the new OTP surface.
 New BIFs that DREAM does not yet implement should be added as
 `unimplemented` rows.
 
-### 5. Opcode table in erly-beam-disasm (major bumps only)
+### 5. Opcode table in erly-beam (major bumps only)
 
-The opcode table lives at
-`../erly/crates/erly-beam-disasm/src/opcodes.rs`.  The table
+The opcode table lives in `crates/erly-beam-disasm/src/opcodes.rs` (moving into
+`crates/erly-beam` during crate consolidation). The table
 is hand-derived from `lib/compiler/src/genop.tab` in the OTP source
-tree.  On a major OTP bump (e.g. 29.x -> 30.x), diff the new
+tree. On a major OTP bump (e.g. 29.x -> 30.x), diff the new
 `genop.tab` against the old one. From the OTP source checkout:
 
 ```
@@ -161,9 +161,6 @@ New opcodes appended to the table must be added to `opcodes.rs`.
 Changed arities are breaking and need DREAM IR / interpreter updates.
 Removed opcodes: mark `deprecated: true` in the table (they still
 appear in pre-bump `.beam` files).
-
-This change lives in the erly workspace, not DREAM.  Coordinate with
-the erly bump before landing the DREAM bump.
 
 ### 6. Distribution wire flags (major bumps only)
 
@@ -304,11 +301,12 @@ Then run the per-surface key parity re-checks (section 7 under
 "What changes when OTP bumps") on any bump, not just major ones;
 `bif-gap-sweep` does not cover new keys on existing BIFs.
 
-### Step 6: Check the opcode table (major bumps only)
+### Step 6: Check the opcode table and stdlib corpus (major bumps only)
 
-Diff `genop.tab` between old and new OTP.  If opcodes were added,
-update `../erly/crates/erly-beam-disasm/src/opcodes.rs`.  Land
-the erly change before this DREAM PR.
+Diff `genop.tab` between old and new OTP. If opcodes were added, update
+`opcodes.rs`, and regenerate `erly-types-stdlib` (`cargo xtask gen-types-stdlib`)
+and companion `.beam` modules (`cargo xtask gen-companion-beams`) in the same
+working branch.
 
 ### Step 7: Run preflight
 
@@ -408,20 +406,13 @@ If the issue is in erly's opcode table (major bump): the erly change
 also lives on its own branch.  Revert both independently.
 
 
-## Coordination with erly
+## Coordination across `erly-*` and `dreamvm-*` crates
 
-DREAM consumes erly via path dependency (`../erly/`).  The mise.toml
-pin in DREAM and erly must agree: both must pin the same OTP major
-version (the `-otp-NN` suffix on the Elixir pin).
-
-On a major OTP bump that requires opcode table changes:
-
-1. Land the opcode table update in erly first (its own PR).
-2. Pull the erly bump into DREAM's working branch.
-3. Proceed with this procedure.
-
-On a minor OTP bump: erly's opcode table is unchanged; no
-coordination beyond keeping the pins in sync.
+Both `erly-*` and `dreamvm-*` crates live in this workspace and share root
+`mise.toml` and `otp-matrix.toml`. On a major OTP bump, update any `erly-*`
+opcode, ETF, or distribution wire tables first within the bump branch, regenerate
+`gen-types-stdlib` and `gen-companion-beams`, and then update the downstream
+`dreamvm-*` runtime crates.
 
 
 ## Quick-reference command sequence
