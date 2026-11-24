@@ -3,7 +3,7 @@
 //! Next-Gen `dreamvm-core-bif` host for OTP `prim_file`, `erl_prim_loader`, and `file`
 //! (`#![forbid(unsafe_code)]`).
 //!
-//! Bridges `erly_file_host_core::fs_ops`, `std::fs`, and `rustix::fs` directly onto
+//! Bridges `crate::fs_ops`, `std::fs`, and `rustix::fs` directly onto
 //! [`BifCtx<'call>`], [`CoreBifEnv`], [`BifRet<'call>`], and [`SharedColdResourceTable`] with:
 //! - Zero `TermDocument` or `OwnedTerm` intermediate staging,
 //! - `<= 64 B` inline `HeapBin` and `> 64 B` zero-copy `RefcBin` via `alloc_binary_raw`,
@@ -43,10 +43,10 @@ use dreamvm_core_word::{
     TAG_TUPLE,
 };
 use erly_file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
-use erly_file_host_core::fs_ops;
-use erly_file_host_core::posix::io_error_to_posix;
 
 use crate::encoding::FilenameWarningMode;
+use crate::fs_ops;
+use crate::posix::io_error_to_posix;
 
 /// Hard cap on decoded filename path byte length (`64 KiB`).
 pub const MAX_FILE_PATH_BYTES: usize = 64 * 1024;

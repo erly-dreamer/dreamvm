@@ -1,8 +1,8 @@
-//! `std::fs` handlers for each `FileRequest` variant.
+//! `std::fs` handlers for file operations.
 //!
-//! Each function operates on an already-resolved (sandbox-relative)
-//! [`std::path::Path`] and returns a typed result or a [`PosixError`].
-//! Filesystem errors are mapped via [`crate::posix::io_error_to_posix`].
+//! Each function operates on a [`std::path::Path`] and returns a typed result or
+//! a [`PosixError`]. Filesystem errors are mapped via
+//! [`crate::posix::io_error_to_posix`].
 //!
 //! Unix-specific metadata (`mode`, `nlink`, `dev`, `ino`, `uid`, `gid`,
 //! `ctime`) is gated with `#[cfg(unix)]`; a `#[cfg(not(unix))]` fallback
@@ -12,16 +12,57 @@
 //! ## No-sandbox escape hatch
 //!
 //! [`cwd_raw`] returns the raw process CWD without sandbox-rooting.
-//! Sandboxed callers should use the `FileHost`/`FileRoot` path; `cwd_raw`
-//! is the escape hatch for callers (e.g. DREAM's boot daemon) that have no
-//! configured sandbox and need an unsandboxed CWD.
 
 use std::path::{Path, PathBuf};
 
 use erly_file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 
 use crate::posix::io_error_to_posix;
-use crate::request::{RawFileTime, WriteFileInfoArgs};
+
+/// A single `atime` / `mtime` / `ctime` value for [`write_file_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawFileTime {
+    /// Leave unchanged; the host substitutes a default at apply time.
+    Undefined,
+    /// A POSIX epoch-seconds integer (only under `{time, posix}`).
+    Posix(i64),
+    /// A `{{Y,Mo,D},{H,Mi,S}}` calendar tuple (only under `{time, local}` /
+    /// `{time, universal}`).
+    Calendar {
+        /// Year (e.g. 2024).
+        year: i64,
+        /// Month (1-12).
+        month: i64,
+        /// Day (1-31).
+        day: i64,
+        /// Hour (0-23).
+        hour: i64,
+        /// Minute (0-59).
+        minute: i64,
+        /// Second (0-60).
+        second: i64,
+    },
+}
+
+/// Arguments for [`write_file_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteFileInfoArgs {
+    /// The resolved `{time, T}` option (default `Local`), governing how a
+    /// calendar tuple is interpreted at apply time.
+    pub time_type: FileTimeFormat,
+    /// New permission bits (`chmod`), or `None` for `undefined` (unchanged).
+    pub mode: Option<u32>,
+    /// New owner uid (`chown`), or `None` for `undefined` (unchanged).
+    pub uid: Option<u32>,
+    /// New owner gid (`chown`), or `None` for `undefined` (unchanged).
+    pub gid: Option<u32>,
+    /// Access time.
+    pub atime: RawFileTime,
+    /// Modification time.
+    pub mtime: RawFileTime,
+    /// Status-change / creation time.
+    pub ctime: RawFileTime,
+}
 
 // ---------------------------------------------------------------------------
 // Read surface
@@ -136,11 +177,6 @@ pub fn list_dir(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
 // ---------------------------------------------------------------------------
 
 /// Return the raw process working directory without sandbox-rooting.
-///
-/// This is the escape hatch for callers (e.g. DREAM's boot daemon) that have
-/// no configured [`crate::config::FileRoot`] and therefore cannot go through
-/// the normal `FileHost`/`FileRoot` path. Sandboxed callers should resolve
-/// CWD via their `FileRoot`; this function intentionally bypasses that.
 ///
 /// Maps directly to `std::env::current_dir()` -- same semantics as POSIX
 /// `getcwd(3)`, which is what `prim_file_nif.c` calls on the C BEAM side.

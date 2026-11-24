@@ -1,6 +1,6 @@
 [package]
 name = "erly-node-substrate-conformance"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,18 +8,14 @@ repository.workspace = true
 publish.workspace = true
 description = "NodeSubstrate conformance suite and StubSubstrate test double."
 
-# Test-only support crate; not in `crates/xtask/src/main.rs::layer_map`.
-# Excluded in `cmd_check_layers`'s exclusion set alongside `xtask` and
-# `erly-otp-harness`. Consumers depend on this crate via
-# `[dev-dependencies]` only.
+# Test-only support crate; excluded in `cmd_check_layers`'s exclusion set
+# alongside `xtask` and `dreamvm-test-support`. Consumers depend on this crate
+# via `[dev-dependencies]` only.
 
 [dependencies]
-erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-node-substrate = { workspace = true }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 
-[dev-dependencies]
-erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
-erly-epmd = { path = "../erly-epmd", default-features = false, features = ["blocking"] }
-
 [lints]
+workspace = true

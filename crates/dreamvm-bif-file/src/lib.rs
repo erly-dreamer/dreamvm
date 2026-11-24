@@ -9,7 +9,7 @@
 //! ```
 //!
 //! `core_file` registers those native leaves in `CoreBifRegistration` backed
-//! by `SharedColdResourceTable` handles and `erly-file-host-core`, while
+//! by `SharedColdResourceTable` handles, `fs_ops`, and `posix`, while
 //! `encoding` exposes the per-VM `+fn{l,u,a}{w,i,e}` filename encoding policy.
 
 #![deny(unsafe_code)]
@@ -19,6 +19,8 @@ mod adopt_fd;
 pub mod core_file;
 mod encoding;
 mod errno;
+pub mod fs_ops;
+pub mod posix;
 
 pub use core_file::*;
 pub use encoding::{

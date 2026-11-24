@@ -13,9 +13,9 @@ dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-file = { workspace = true }
-erly-file-host-core = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+libc = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]

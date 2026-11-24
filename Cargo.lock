@@ -1529,9 +1529,9 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-test-toolchain",
  "erly-file",
- "erly-file-host-core",
  "erly-symbols",
  "inventory",
+ "libc",
  "rustix",
  "tempfile",
  "tokio",
@@ -2569,33 +2569,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-cluster-mutate"
-version = "0.1.0"
-dependencies = [
- "erly-cluster",
- "erly-code",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-supervisor",
- "erly-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-cluster-strategy"
-version = "0.1.0"
-dependencies = [
- "erly-epmd",
- "erly-epmd-blocking",
- "erly-net-kernel",
- "erly-symbols",
-]
-
-[[package]]
 name = "erly-cluster-tokio"
 version = "0.1.0"
 dependencies = [
@@ -2639,41 +2612,6 @@ dependencies = [
  "erly-rpc-blocking",
  "erly-symbols",
  "thiserror",
-]
-
-[[package]]
-name = "erly-code-host-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-code-host-core",
- "erly-epmd-blocking",
- "erly-etf",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-code-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-code-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-code-host-core",
- "erly-etf",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-symbols",
- "tokio",
 ]
 
 [[package]]
@@ -3097,51 +3035,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-erpc-host-blocking"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "erly-epmd-blocking",
- "erly-erldist-blocking",
- "erly-erpc-host-core",
- "erly-etf",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-erpc-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-erpc-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist-blocking",
- "erly-erpc-host-core",
- "erly-etf",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-node-tokio",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "futures-util",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-etf"
 version = "0.1.0-dev"
 dependencies = [
@@ -3198,48 +3091,6 @@ dependencies = [
  "erly-symbols",
  "tempfile",
  "thiserror",
-]
-
-[[package]]
-name = "erly-file-host-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-epmd-blocking",
- "erly-etf",
- "erly-file-host-core",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-symbols",
- "tempfile",
-]
-
-[[package]]
-name = "erly-file-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-file",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-symbols",
- "libc",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "erly-file-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-file",
- "erly-file-host-core",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-symbols",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3305,20 +3156,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-genserver-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-epmd-blocking",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-genserver-core",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-symbols",
-]
-
-[[package]]
 name = "erly-genserver-core"
 version = "0.1.0"
 dependencies = [
@@ -3330,15 +3167,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-genserver-tokio"
+name = "erly-gleam-cache"
 version = "0.1.0"
 dependencies = [
- "erly-etf",
- "erly-genserver-core",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-symbols",
- "tokio",
+ "bimap",
+ "bitcode",
+ "imbl",
+ "proptest",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -3368,41 +3205,6 @@ dependencies = [
  "erly-rpc-blocking",
  "erly-symbols",
  "thiserror",
-]
-
-[[package]]
-name = "erly-global-host-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-epmd-blocking",
- "erly-etf",
- "erly-global-host-core",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-global-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-global-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-global-host-core",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-symbols",
- "tokio",
 ]
 
 [[package]]
@@ -3476,43 +3278,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-io-host-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-epmd-blocking",
- "erly-erldist",
- "erly-etf",
- "erly-io-host-core",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-io-host-core"
+name = "erly-io-lib"
 version = "0.1.0"
 dependencies = [
  "erly-etf",
- "erly-node-substrate",
  "erly-symbols",
+ "serde",
  "thiserror",
-]
-
-[[package]]
-name = "erly-io-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist-blocking",
- "erly-etf",
- "erly-io-host-core",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -3620,42 +3393,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-node-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-app-runtime-blocking",
- "erly-code-blocking",
- "erly-cprof-blocking",
- "erly-epmd-blocking",
- "erly-eprof-blocking",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-erldist-tls-blocking",
- "erly-etf",
- "erly-file-blocking",
- "erly-fprof-blocking",
- "erly-global-blocking",
- "erly-instrument-blocking",
- "erly-msacc-blocking",
- "erly-net-kernel-blocking",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-otp-harness",
- "erly-pg-blocking",
- "erly-port-info-blocking",
- "erly-process-info-blocking",
- "erly-rpc",
- "erly-supervisor-blocking",
- "erly-symbols",
- "erly-sys-blocking",
- "erly-system-info-blocking",
- "erly-trace-blocking",
- "rcgen",
- "rustls",
- "thiserror",
-]
-
-[[package]]
 name = "erly-node-substrate"
 version = "0.1.0"
 dependencies = [
@@ -3670,47 +3407,8 @@ version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
- "erly-node-blocking",
  "erly-node-substrate",
  "erly-symbols",
-]
-
-[[package]]
-name = "erly-node-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-anchor-tokio",
- "erly-app-runtime-tokio",
- "erly-cluster-tokio",
- "erly-code-tokio",
- "erly-cover-tokio",
- "erly-cprof-tokio",
- "erly-eprof-tokio",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-file-tokio",
- "erly-fprof-tokio",
- "erly-global-tokio",
- "erly-instrument-tokio",
- "erly-msacc-tokio",
- "erly-net-kernel-tokio",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-otp-harness",
- "erly-persistent-term-tokio",
- "erly-pg-tokio",
- "erly-port-info-tokio",
- "erly-process-info-tokio",
- "erly-rpc",
- "erly-supervisor-tokio",
- "erly-symbols",
- "erly-sys-tokio",
- "erly-system-info-tokio",
- "erly-trace-tokio",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3806,43 +3504,6 @@ dependencies = [
  "erly-rpc-blocking",
  "erly-symbols",
  "thiserror",
-]
-
-[[package]]
-name = "erly-pg-host-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-epmd-blocking",
- "erly-etf",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-pg-host-core",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-pg-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-pg-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-pg-host-core",
- "erly-symbols",
- "tokio",
 ]
 
 [[package]]
@@ -4047,18 +3708,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-supervisor-host-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-epmd-blocking",
- "erly-etf",
- "erly-node-blocking",
- "erly-node-substrate",
- "erly-supervisor-host-core",
- "erly-symbols",
-]
-
-[[package]]
 name = "erly-supervisor-host-core"
 version = "0.1.0"
 dependencies = [
@@ -4067,18 +3716,6 @@ dependencies = [
  "erly-node-substrate-conformance",
  "erly-symbols",
  "thiserror",
-]
-
-[[package]]
-name = "erly-supervisor-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-supervisor-host-core",
- "erly-symbols",
- "tokio",
 ]
 
 [[package]]
