@@ -2827,28 +2827,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-dets"
+name = "erly-dialect"
 version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
- "md-5",
- "proptest",
+ "num-bigint",
  "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-disk-log"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "md-5",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
+ "serde_json",
 ]
 
 [[package]]
@@ -3148,17 +3134,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-ets-snapshot"
+name = "erly-exdoc"
 version = "0.1.0"
 dependencies = [
- "erly-disk-log",
- "erly-etf",
- "erly-symbols",
- "md-5",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
+ "erly-source",
+ "tree-sitter",
+ "tree-sitter-elixir",
 ]
 
 [[package]]
@@ -3506,16 +3487,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-mnesia"
+name = "erly-io-lib"
 version = "0.1.0"
 dependencies = [
- "erly-dets",
- "erly-disk-log",
  "erly-etf",
  "erly-symbols",
- "proptest",
  "serde",
- "tempfile",
  "thiserror",
  "toml 0.8.23",
 ]
@@ -4005,6 +3982,46 @@ dependencies = [
  "tree-sitter-elixir",
  "tree-sitter-erlang",
  "tree-sitter-gleam",
+]
+
+[[package]]
+name = "erly-spec"
+version = "0.1.0"
+dependencies = [
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-spec-lower"
+version = "0.1.0"
+dependencies = [
+ "criterion 0.8.2",
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-spec",
+ "erly-symbols",
+ "erly-types",
+ "proptest",
+]
+
+[[package]]
+name = "erly-storage"
+version = "0.1.0-dev"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "md-5",
+ "proptest",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]

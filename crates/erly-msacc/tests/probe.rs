@@ -108,9 +108,10 @@ fn probe_false_for_boot_script_no_dot_erlang() {
 // ---------------------------------------------------------------------------
 
 // Proprietary binary formats added in the ADR 0018 sweep.
-const DETS_BYTES: &[u8] = include_bytes!("../../erly-dets/tests/fixtures/set-typical.dets");
-const DISK_LOG_BYTES: &[u8] = include_bytes!("../../erly-disk-log/tests/fixtures/halt-typical.log");
-const GLEAM_BYTES: &[u8] = include_bytes!("../../erly-syntax/tests/fixtures/gleam_external.cache");
+const DETS_BYTES: &[u8] = include_bytes!("../../erly-storage/tests/fixtures/dets/set-typical.dets");
+const DISK_LOG_BYTES: &[u8] = include_bytes!("../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
+const GLEAM_BYTES: &[u8] =
+    include_bytes!("../../erly-gleam-cache/tests/fixtures/gleam_external.cache");
 
 #[test]
 fn probe_false_for_dets() {
