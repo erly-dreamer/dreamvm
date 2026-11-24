@@ -67,7 +67,8 @@ fn probe_true_for_dbgi_etf() {
 
 const CPROF_TYPICAL: &[u8] =
     include_bytes!("../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
-const MSACC_DATA: &[u8] = include_bytes!("../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
+const MSACC_DATA: &[u8] =
+    include_bytes!("../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
 const BOOT_START: &[u8] = include_bytes!("../../erly-boot-script/tests/fixtures/start.boot");
 
 #[test]
@@ -101,7 +102,8 @@ fn probe_true_for_boot_script_bytes() {
 
 // Proprietary binary formats added in the ADR 0018 sweep.
 const DETS_BYTES: &[u8] = include_bytes!("../../erly-storage/tests/fixtures/dets/set-typical.dets");
-const DISK_LOG_BYTES: &[u8] = include_bytes!("../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
+const DISK_LOG_BYTES: &[u8] =
+    include_bytes!("../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
 const GLEAM_BYTES: &[u8] =
     include_bytes!("../../../erly-syntax/tests/fixtures/gleam_external.cache");
 

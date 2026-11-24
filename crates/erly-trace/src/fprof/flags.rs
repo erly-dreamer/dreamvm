@@ -82,9 +82,9 @@ impl ObservedFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{ExceptionClass, Timestamp};
     use erly_etf::Term;
     use erly_symbols::{Atom, Mfa, Pid};
-    use crate::events::{ExceptionClass, Timestamp};
 
     use crate::fprof::event::{FprofMfaArgs, GcKind};
 

@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
+use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
 use erly_etf::Term;
 use erly_otp_harness::mock::extract_alias;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};

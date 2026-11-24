@@ -19,13 +19,13 @@
 //! shapes such as `monitors` choose typed enum variants, so unknown tags are
 //! typed decode errors instead of silently discarded.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{
     Term, decode_string as etf_decode_string, describe_term, expect_atom as etf_expect_atom,
     expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
     expect_tuple_ref as etf_expect_tuple_ref,
 };
-use erly_rpc::take_badrpc_reason;
 use erly_symbols::{Atom, Pid};
 
 use crate::types::{

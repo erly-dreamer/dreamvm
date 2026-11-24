@@ -103,7 +103,7 @@ mod error;
 mod options;
 
 pub use client::InstrumentClient;
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::InstrumentClientError;
 pub use options::{AllocationFlags, AllocationsOptions, CarriersOptions};
 
@@ -115,8 +115,8 @@ pub use erly_trace::instrument::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_dist::blocking::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the term, identity, and rpc-marker types carried by public
 // fields and error variants (`UnexpectedReply { term }`,
@@ -124,18 +124,18 @@ pub use erly_erldist_blocking::ConnectOptions;
 // `AllocationsOptions::allocator_types`, `SpawnNotNegotiated`,
 // `ZeroCreation`) so callers need no direct `erly-etf` / `erly-symbols` /
 // `erly-rpc` dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Pid, Port};
 
 // The connection machinery a caller composes with, plus the codec error
 // `InstrumentClientError::Decode` sources: `DistConnection` is
 // `InstrumentClient`'s default adapter, `with_adapter` takes an `Rpc`,
 // and `connect` a `NodeName`.
-pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
-pub use erly_trace::instrument::InstrumentError;
-pub use erly_rpc::Rpc;
+pub use erly_dist::blocking::{DistBlockingError, DistConnection};
+pub use erly_dist::rpc::Rpc;
 pub use erly_symbols::NodeName;
+pub use erly_trace::instrument::InstrumentError;
 
 /// Internal option-encoding helpers, exposed for tests only.
 ///

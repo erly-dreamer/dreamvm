@@ -1,7 +1,7 @@
 //! Typed [`RpcCall`] descriptors for OTP `pg` process-groups operations.
 
+use erly_dist::rpc::{RpcCall, RpcEnvelope};
 use erly_etf::Term;
-use erly_rpc::{RpcCall, RpcEnvelope};
 use erly_symbols::{Atom, Pid};
 
 use crate::{

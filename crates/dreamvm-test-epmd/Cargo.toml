@@ -9,7 +9,7 @@ description = "Shared private-EPMD test harness for the distribution / node inte
 
 [dependencies]
 erly-epmd = { workspace = true, default-features = false, features = ["host", "tokio"] }
-erly-erldist-tokio = { workspace = true }
+erly-dist = { workspace = true, features = ["tokio"] }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
 

@@ -18,7 +18,7 @@ use erly_symbols::{Atom, Pid};
 
 use crate::Item;
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points

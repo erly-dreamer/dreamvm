@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use erly_erldist::DFlags;
+use erly_dist::DFlags;
 use erly_symbols::{Atom, NodeName};
 
 use crate::conn::PeerConn;

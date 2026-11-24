@@ -95,7 +95,7 @@ mod procs;
 mod wire;
 
 pub use client::{FPROF_RPC_TIMEOUT, FprofClient, FprofStartOutcome};
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::{FprofClientError, FprofServerIdentity};
 pub use procs::FprofProcs;
 
@@ -104,8 +104,8 @@ pub use procs::FprofProcs;
 pub use erly_trace::fprof::{FprofError, FprofEvent, FprofMfaArgs, FprofProfile, GcKind, Mfa};
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_dist::blocking::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export identity types that appear in public variant fields and
 // method return types (`probe` -> `Atom`) so callers can name them
@@ -116,15 +116,15 @@ pub use erly_symbols::{Atom, Pid};
 // variants (`BadRpc { reason }`, `UnexpectedReply { term }`,
 // `FprofError::Etf`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
 // need no direct `erly-etf` / `erly-rpc` dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
 // The connection machinery a caller composes with: `DistConnection` is
 // `FprofClient`'s default adapter, `with_adapter` takes an `Rpc`,
 // `connect` a `NodeName`, and `FprofClientError::Connect` carries the
 // dist error.
-pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
-pub use erly_rpc::Rpc;
+pub use erly_dist::blocking::{DistBlockingError, DistConnection};
+pub use erly_dist::rpc::Rpc;
 pub use erly_symbols::NodeName;
 
 /// Internal encoding helpers and probe seams, exposed for tests only.

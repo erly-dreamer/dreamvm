@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_cprof_blocking::{CprofClient, CprofClientError, CprofScope};
-use erly_erldist::{Adapter, DistEvent, DistMessage};
+use erly_dist::{Adapter, DistEvent, DistMessage};
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, MockWaker, atom_term, mock_peer_info, mock_rpc};
 
@@ -52,8 +52,8 @@ impl Adapter for PollFailsAfterSend {
         MockWaker
     }
 
-    fn negotiated_flags(&self) -> erly_erldist::DFlags {
-        erly_erldist::DFlags::default()
+    fn negotiated_flags(&self) -> erly_dist::DFlags {
+        erly_dist::DFlags::default()
     }
 
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {

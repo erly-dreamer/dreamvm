@@ -26,7 +26,7 @@ pub enum PeerDirection {
 ///
 /// Caller-facing node-level disconnect reason.
 ///
-/// Distinct from `erly_erldist::NodeDownReason` (the wire-level enum whose
+/// Distinct from `erly_dist::NodeDownReason` (the wire-level enum whose
 /// variant names mirror OTP's `nodedown_reason` atom vocabulary). The wire
 /// type maps onto this type at the node boundary via `From`.
 #[derive(Debug, Clone)]
@@ -43,13 +43,13 @@ pub enum NodeDownCause {
     Error(Arc<dyn std::error::Error + Send + Sync + 'static>),
 }
 
-impl From<erly_erldist::NodeDownReason> for NodeDownCause {
+impl From<erly_dist::NodeDownReason> for NodeDownCause {
     /// Map the wire-level (`erly-erldist`) disconnect reason onto the
     /// caller-facing event reason, preserving OTP's `nodedown_reason`
     /// at the node boundary rather than coarsening every disconnect to
     /// `Closed`.
-    fn from(reason: erly_erldist::NodeDownReason) -> Self {
-        use erly_erldist::NodeDownReason as Wire;
+    fn from(reason: erly_dist::NodeDownReason) -> Self {
+        use erly_dist::NodeDownReason as Wire;
         match reason {
             Wire::ConnectionClosed => NodeDownCause::Closed,
             Wire::NetTickTimeout => NodeDownCause::TickTimeout,
@@ -87,7 +87,7 @@ mod node_down_reason_tests {
 
     #[test]
     fn maps_wire_reason_faithfully() {
-        use erly_erldist::NodeDownReason as Wire;
+        use erly_dist::NodeDownReason as Wire;
         assert!(matches!(
             NodeDownCause::from(Wire::ConnectionClosed),
             NodeDownCause::Closed

@@ -7,13 +7,13 @@
 
 use std::time::{Duration, Instant};
 
-use erly_beam::companion::COMPANION_PROTOCOL_VSN;
-use erly_erldist::{DistEvent, DistMessage};
+use erly_companion_beams::COMPANION_PROTOCOL_VSN;
+use erly_dist::rpc::{PendingId, Rpc, Status};
+use erly_dist::{DistEvent, DistMessage};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc, Status};
 use erly_symbols::{NodeName, Pid};
 
-use erly_erldist::Adapter;
+use erly_dist::Adapter;
 
 use crate::decoding::{
     decode_cleanup_anchor, decode_dismiss_anchor, decode_install_anchor, decode_load_binary,
@@ -28,7 +28,7 @@ use crate::types::CleanupAction;
 
 /// Compile-time minimum acceptable companion protocol version.
 ///
-/// Equals [`erly_beam::companion::COMPANION_PROTOCOL_VSN`]; the bundled
+/// Equals [`erly_companion_beams::COMPANION_PROTOCOL_VSN`]; the bundled
 /// blobs must speak this version or higher.
 pub const MIN_COMPANION_VERSION: u32 = COMPANION_PROTOCOL_VSN;
 
@@ -142,13 +142,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             "erlang:system_info(otp_release)",
         )?;
 
-        let beams = erly_beam::companion::all();
+        let beams = erly_companion_beams::all();
         let supported_range = otp_range(beams);
         let otp_major = decode_otp_release(release_reply, supported_range)?;
 
         // Step 2: pick matching .beam (eagerly, so a missing OTP version
         // surfaces before we waste an RPC on the version probe).
-        let companion_beam = erly_beam::companion::for_otp_major(otp_major).ok_or_else(|| {
+        let companion_beam = erly_companion_beams::for_otp_major(otp_major).ok_or_else(|| {
             AnchorError::Companion(CompanionError::PeerOtpUnsupported {
                 saw: otp_major,
                 range: supported_range,
@@ -405,10 +405,10 @@ fn drive_pending<A: Adapter>(
     timeout: Duration,
     call: &'static str,
 ) -> Result<Term, AnchorError<A::Error>> {
-    erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        erly_rpc_blocking::DriveError::Timeout => AnchorError::Timeout { call },
-        erly_rpc_blocking::DriveError::NodeDown => AnchorError::Rpc(Status::Unknown),
-        erly_rpc_blocking::DriveError::Adapter(e) => AnchorError::Adapter(e),
+    erly_dist::blocking::rpc::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        erly_dist::blocking::rpc::DriveError::Timeout => AnchorError::Timeout { call },
+        erly_dist::blocking::rpc::DriveError::NodeDown => AnchorError::Rpc(Status::Unknown),
+        erly_dist::blocking::rpc::DriveError::Adapter(e) => AnchorError::Adapter(e),
     })
 }
 
@@ -425,7 +425,7 @@ fn drive_pending<A: Adapter>(
 /// swallowed alongside the timeout path.
 ///
 /// Both deadline checks route through [`finalize_install_on_deadline`], which
-/// mirrors `erly_rpc_blocking::drive::finalize_on_deadline`: one non-blocking
+/// mirrors `erly_dist::blocking::rpc::drive::finalize_on_deadline`: one non-blocking
 /// `poll(ZERO)` drains a reply the peer already sent but that is still sitting
 /// in the adapter's inbound buffer when the deadline fires (the race window is
 /// the `take_outbound` / `adapter.send` drain, which runs after the loop's last
@@ -526,7 +526,7 @@ fn drive_install_pending<A: Adapter>(
 /// and the disconnect paths take precedence over the timeout for the same
 /// reason as the in-loop match: a reply we already received is observable
 /// data, not the race the deadline check is for. Mirrors
-/// `erly_rpc_blocking::drive::finalize_on_deadline`.
+/// `erly_dist::blocking::rpc::drive::finalize_on_deadline`.
 fn finalize_install_on_deadline<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -655,7 +655,7 @@ fn is_badrpc_undef(reason: &Term) -> bool {
 }
 
 /// Compute the (min, max) OTP major range from the bundled beams slice.
-fn otp_range(beams: &[erly_beam::companion::CompanionBeam]) -> (u32, u32) {
+fn otp_range(beams: &[erly_companion_beams::CompanionBeam]) -> (u32, u32) {
     let min = beams.iter().map(|b| b.otp_major).min().unwrap_or(0);
     let max = beams.iter().map(|b| b.otp_major).max().unwrap_or(0);
     (min, max)

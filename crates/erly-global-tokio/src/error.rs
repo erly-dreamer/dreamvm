@@ -6,10 +6,10 @@
 
 use std::error::Error as StdError;
 
+use erly_dist::rpc::SpawnNotNegotiated;
+use erly_dist::tokio::rpc::{ClosedReason, DriveError};
 use erly_etf::Term;
 use erly_global::GlobalError;
-use erly_rpc::SpawnNotNegotiated;
-use erly_rpc_tokio::{ClosedReason, DriveError};
 
 // ---------------------------------------------------------------------------
 // GlobalClientError
@@ -21,11 +21,11 @@ pub enum GlobalClientError {
     /// Connect / dist-handshake failure during
     /// [`GlobalClient::connect`](crate::GlobalClient::connect).
     #[error("dist connect failed: {0}")]
-    Connect(#[source] erly_erldist_tokio::DistTokioError),
+    Connect(#[source] erly_dist::tokio::DistTokioError),
 
     /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
     ///
-    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    /// [`AsyncAdapter`]: erly_dist::AsyncAdapter
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -88,9 +88,9 @@ pub enum GlobalClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 
     /// The async driver task exited unexpectedly while the call was in flight.
     #[error("async driver task ended unexpectedly during {call}")]
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn from_drive_error_node_down_maps_to_node_down() {
-        use erly_rpc_tokio::ClosedReason;
+        use erly_dist::tokio::rpc::ClosedReason;
         let err: GlobalClientError =
             DriveError::<erly_otp_harness::mock_async::MockAsyncError>::NodeDown {
                 label: "test",
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn connect_error_displays_source_message() {
-        use erly_erldist_tokio::DistTokioError;
+        use erly_dist::tokio::DistTokioError;
         let err = GlobalClientError::Connect(DistTokioError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");

@@ -10,10 +10,10 @@
 //! - [`parse_get_key_reply`]: decodes the `undefined | {ok, Value}` reply from
 //!   `get_key(App, Key)`.
 
+use erly_dist::rpc::is_badrpc;
 use erly_etf::{
     Term, decode_string, describe_term, expect_atom, expect_list_ref, expect_tuple_ref, term_to_u64,
 };
-use erly_rpc::is_badrpc;
 use erly_symbols::Atom;
 
 use crate::error::{AppRuntimeError, ErrorKey};

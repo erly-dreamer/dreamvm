@@ -46,14 +46,14 @@ use std::time::{Duration, Instant};
 use erly_cover_blocking::{
     AnchorPolicy, ClusterCoverSession, CoverConfig, CoverPath, CoverageMode, ModuleFilter,
 };
-use erly_dist_pool_blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
-use erly_erldist_blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
+use erly_dist::blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
+use erly_dist::pool::blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, epmd_available, erl_available, expected_otp_major, otp_command,
     selected_otp_version,
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
 /// Serialise tests in this binary: at most one three-node test runs at a time.
@@ -115,7 +115,7 @@ fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
 struct PeerConnectInfo {
     peer: NodeName,
     cookie: String,
-    opts: erly_erldist_blocking::ConnectOptions,
+    opts: erly_dist::blocking::ConnectOptions,
     identity_short: String,
 }
 
@@ -138,7 +138,7 @@ impl PeerConnectInfo {
         // the result before declaring the peer `Up` -- the recommended,
         // enforced form of the "connector must return a live connection"
         // contract.
-        erly_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
+        erly_dist::blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
             .map_err(ConnectError::new)
     }
 }
@@ -228,7 +228,7 @@ fn make_pool(
     // first RPC eats the full net_ticktime.
     let local_caller = {
         let ln = NodeName::parse(&format!("{local_short}@127.0.0.1")).unwrap();
-        erly_rpc::LocalCaller::try_from_raw(ln, 1).expect("nonzero creation")
+        erly_dist::rpc::LocalCaller::try_from_raw(ln, 1).expect("nonzero creation")
     };
     let mut pool = Pool::with_connector(config, local_caller, connector).with_liveness_probe(
         |conn: &mut DistConnection| {
@@ -252,12 +252,12 @@ fn make_pool(
 ///
 /// Uses the same connection path as the single-peer realotp tests: builds a
 /// `HandshakeIdentity` via `fixture.local_identity` and calls
-/// `erly_erldist_blocking::connect` directly.
+/// `erly_dist::blocking::connect` directly.
 fn aux_connect(fixture: &OtpFixture, local_short: &str) -> Result<(DistConnection, Rpc), String> {
     let local = fixture.local_identity(local_short);
     let peer = fixture.peer_node_name();
     let conn =
-        erly_erldist_blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
+        erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
             .map_err(|e| format!("aux_connect {peer}: {e}"))?;
     let lc = LocalCaller::try_from(&local).map_err(|e| format!("local_caller: {e}"))?;
     let rpc = Rpc::new(lc, false);
@@ -269,7 +269,7 @@ fn aux_connect(fixture: &OtpFixture, local_short: &str) -> Result<(DistConnectio
 fn recv_reply_or_closed(
     rpc: &mut Rpc,
     conn: &mut DistConnection,
-    pending_id: erly_rpc::PendingId,
+    pending_id: erly_dist::rpc::PendingId,
 ) -> Result<Option<Term>, String> {
     let deadline = Instant::now() + TIMEOUT;
     loop {

@@ -13,7 +13,7 @@
 //! This crate exposes the purge primitives only. Deciding whether purging is
 //! safe under hot code reload is the caller's responsibility.
 
-use erly_rpc::{PendingId, Rpc};
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_symbols::Atom;
 
 use crate::error::{MutateError, ReplyParseError};
@@ -89,8 +89,8 @@ pub fn soft_purge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_dist::rpc::LocalCaller;
     use erly_etf::Term;
-    use erly_rpc::LocalCaller;
     use erly_symbols::NodeName;
 
     fn test_rpc() -> Rpc {

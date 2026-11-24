@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list};
 
@@ -145,7 +145,7 @@ fn drop_does_not_send_any_envelope() {
 fn decode_error_connection_remains_usable() {
     // First reply: a non-list atom -- triggers UnexpectedReply for
     // which_children. Avoid the `{badrpc, _}` shape so the upstream
-    // `erly_rpc::is_badrpc` detection does not intercept this as a
+    // `erly_dist::rpc::is_badrpc` detection does not intercept this as a
     // remote crash; the contract under test is "decoder rejects wrong
     // shape and connection survives," not "BadRpc envelope routing."
     let bad = atom_term("not_a_list");

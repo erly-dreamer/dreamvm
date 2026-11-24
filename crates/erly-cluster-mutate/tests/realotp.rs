@@ -17,10 +17,10 @@ use std::time::Duration;
 use erly_cluster::Session as ClusterSession;
 use erly_cluster_mutate::MutateSession;
 use erly_cluster_mutate::process::ExitOpts;
-use erly_erldist_blocking::connect;
+use erly_dist::blocking::connect;
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
@@ -31,7 +31,7 @@ fn warmed_conn(
     fixture: &OtpFixture,
     local_short: &str,
     budget: Duration,
-) -> (erly_erldist_blocking::DistConnection, Rpc) {
+) -> (erly_dist::blocking::DistConnection, Rpc) {
     fixture
         .connect_live_with_retry(
             local_short,
@@ -56,7 +56,7 @@ fn warmed_conn(
         .expect("warmed connection within budget")
 }
 
-fn spawn_sleeping_process(conn: &mut erly_erldist_blocking::DistConnection, rpc: &mut Rpc) -> Pid {
+fn spawn_sleeping_process(conn: &mut erly_dist::blocking::DistConnection, rpc: &mut Rpc) -> Pid {
     let args = Term::List {
         elements: vec![
             Term::Atom(Atom::known("timer")),
@@ -79,12 +79,12 @@ fn spawn_sleeping_process(conn: &mut erly_erldist_blocking::DistConnection, rpc:
             rpc.on_event(event);
         }
         match rpc.poll(pending_id) {
-            erly_rpc::Status::Ready(reply) => match &reply {
+            erly_dist::rpc::Status::Ready(reply) => match &reply {
                 Term::Pid(pid) => break pid.clone(),
                 other => panic!("expected pid from spawn, got {other:?}"),
             },
-            erly_rpc::Status::Pending => continue,
-            erly_rpc::Status::Unknown => panic!("unknown status on spawn reply"),
+            erly_dist::rpc::Status::Pending => continue,
+            erly_dist::rpc::Status::Unknown => panic!("unknown status on spawn reply"),
         }
     }
 }
@@ -232,12 +232,12 @@ fn register_and_unregister_name() {
             rpc.on_event(ev);
         }
         match rpc.poll(spawn_id) {
-            erly_rpc::Status::Ready(reply) => match &reply {
+            erly_dist::rpc::Status::Ready(reply) => match &reply {
                 erly_etf::Term::Pid(p) => break p.clone(),
                 other => panic!("unexpected spawn reply: {other:?}"),
             },
-            erly_rpc::Status::Pending => continue,
-            erly_rpc::Status::Unknown => panic!("unknown on spawn"),
+            erly_dist::rpc::Status::Pending => continue,
+            erly_dist::rpc::Status::Unknown => panic!("unknown on spawn"),
         }
     };
     let rex_pid = fresh_pid;

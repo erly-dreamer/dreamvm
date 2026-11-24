@@ -1,6 +1,6 @@
 #![no_main]
 
-use erly_erldist::{Connection, DFlags};
+use erly_dist::{Connection, DFlags};
 use libfuzzer_sys::fuzz_target;
 
 // Contract (resilience.md): the post-handshake distribution frame parser must

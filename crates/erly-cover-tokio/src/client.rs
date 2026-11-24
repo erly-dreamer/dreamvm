@@ -11,10 +11,10 @@ use erly_cover_blocking::_internals::native::{
     parse_set_coverage_mode,
 };
 use erly_cover_blocking::_internals::path::resolve_path;
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope, take_badrpc_reason};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, take_badrpc_reason};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use futures_util::{StreamExt, stream};
 
@@ -37,7 +37,7 @@ const MAX_IN_FLIGHT_MODULE_RPCS: usize = 64;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed coverage session surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`CoverTokioClient::connect`].
 ///
 /// ## Lifecycle
@@ -77,19 +77,19 @@ pub struct CoverTokioClient<A: AsyncAdapter + Send + 'static> {
     instrumented: Vec<Atom>,
 }
 
-impl CoverTokioClient<erly_erldist_tokio::DistConnection> {
+impl CoverTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for coverage collection.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local caller
+    /// [`erly_dist::tokio::connect`], then synthesises the local caller
     /// identity.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, CoverTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(CoverTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

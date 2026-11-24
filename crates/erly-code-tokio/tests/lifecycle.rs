@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use erly_code_tokio::{CodeTokioClient, CodeTokioClientError};
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom_term, mock_rpc};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};

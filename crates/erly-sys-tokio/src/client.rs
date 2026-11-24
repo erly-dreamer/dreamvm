@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use erly_sys::{
     LogFlag, StatisticsFlag, SysTimeout, TraceFlag, encode_change_code_call, encode_get_log_call,
@@ -29,27 +29,27 @@ use crate::error::SysTokioClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed `sys` query and mutation surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`erly_erldist_tokio::DistConnection`] adapter via
+/// default [`erly_dist::tokio::DistConnection`] adapter via
 /// [`SysTokioClient::connect`].
 pub struct SysTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, SysTokioClientError>,
     PeerInfo,
 );
 
-impl SysTokioClient<erly_erldist_tokio::DistConnection> {
+impl SysTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `sys` queries.
     ///
     /// Validates the local caller identity before network I/O, then performs
     /// the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`].
+    /// [`erly_dist::tokio::connect`].
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, SysTokioClientError> {
         let lc = LocalCaller::try_from(local).map_err(SysTokioClientError::ZeroCreation)?;
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(SysTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

@@ -26,7 +26,7 @@ use erly_app_runtime_tokio::{
     AppRuntimeClient, AppRuntimeClientError, AppTimeout, ApplicationKey, ApplicationKeyValue,
     ConnectOptions, IntegerOrInfinity, PidOrModule,
 };
-use erly_erldist_tokio::DistConnection;
+use erly_dist::tokio::DistConnection;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec};
 use erly_symbols::{Atom, Pid};
 

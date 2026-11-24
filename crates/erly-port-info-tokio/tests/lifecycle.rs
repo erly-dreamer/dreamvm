@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term, mock_rpc, proper_list};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};

@@ -7,8 +7,8 @@
 
 use std::time::Duration;
 
+use erly_dist::rpc::is_badrpc;
 use erly_etf::{Term, describe_term};
-use erly_rpc::is_badrpc;
 use erly_symbols::Pid;
 
 use crate::error::{ActionFailure, AnchorError, CompanionError};

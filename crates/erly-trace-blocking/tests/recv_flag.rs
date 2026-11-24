@@ -26,16 +26,16 @@ fn build_with_replies(
     replies: Vec<Term>,
 ) -> (
     TraceClient<MockAdapter>,
-    std::sync::Arc<std::sync::Mutex<Vec<erly_erldist::DistMessage>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<erly_dist::DistMessage>>>,
 ) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn extract_mf(msg: &erly_erldist::DistMessage) -> (String, String) {
+fn extract_mf(msg: &erly_dist::DistMessage) -> (String, String) {
     // RegSend { to_name: "rex", message: {'$gen_call', From, {call, M, F, A, GL}} }
-    let erly_erldist::DistMessage::RegSend { message, .. } = msg else {
+    let erly_dist::DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend, got {msg:?}");
     };
     let Term::Tuple(envelope) = message else {

@@ -4,10 +4,10 @@ use std::io::{BufReader, Read};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc, take_badrpc_reason};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc, take_badrpc_reason};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 use erly_trace_blocking::{_recipe_internals as recipe, Recipe, TraceClientError};
 use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
@@ -167,22 +167,22 @@ fn map_recipe_error(e: TraceClientError) -> TraceTokioClientError {
 ///
 /// Generic over the control-plane adapter so tests can substitute a
 /// recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`TraceTokioClient::connect`].
 pub struct TraceTokioClient<A: AsyncAdapter + Send + 'static> {
     inner: AsyncClient<A, TraceTokioClientError>,
     peer_info: PeerInfo,
 }
 
-impl TraceTokioClient<erly_erldist_tokio::DistConnection> {
+impl TraceTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for tracing.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, TraceTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(TraceTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
@@ -1117,7 +1117,7 @@ mod tests {
 
     #[test]
     fn drop_queues_cleanup_outside_a_tokio_runtime() {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
         use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
         use erly_trace_blocking::Limits;
 

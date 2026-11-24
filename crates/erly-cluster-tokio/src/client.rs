@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use erly_cluster::{ClusterError, ReplyParser, SessionError, app, code, ets, process, system};
-use erly_erldist::{
+use erly_dist::rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, take_badrpc_reason};
+use erly_dist::{
     AsyncAdapter, DistEvent, DistMessage, HandshakeIdentity, NodeDownReason, PeerInfo,
 };
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, take_badrpc_reason};
 use erly_symbols::{Atom, NodeName, Pid};
 use tokio::sync::Mutex;
 
@@ -70,29 +70,28 @@ impl Drop for PendingCall<'_> {
 /// state.
 ///
 /// Generic over the dist-adapter `A` so tests can substitute a mock.
-/// Production code uses [`erly_erldist_tokio::DistConnection`] via
+/// Production code uses [`erly_dist::tokio::DistConnection`] via
 /// [`ClusterTokioClient::connect`].
-pub struct ClusterTokioClient<A: AsyncAdapter + Send + 'static = erly_erldist_tokio::DistConnection>
-{
+pub struct ClusterTokioClient<A: AsyncAdapter + Send + 'static = erly_dist::tokio::DistConnection> {
     inner: Mutex<Inner<A>>,
     peer_info: PeerInfo,
     timeout_ns: AtomicU64,
 }
 
-impl ClusterTokioClient<erly_erldist_tokio::DistConnection> {
+impl ClusterTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for cluster queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], synthesises the local-caller
+    /// [`erly_dist::tokio::connect`], synthesises the local-caller
     /// identity for the [`Rpc`] state machine, and sets the default per-call
     /// timeout to [`DEFAULT_TIMEOUT`] (5s).
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, ClusterTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(ClusterTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
@@ -105,7 +104,7 @@ impl ClusterTokioClient<erly_erldist_tokio::DistConnection> {
     /// connection.
     ///
     /// Drains any outbound messages queued in the `Rpc` state machine
-    /// before calling [`erly_erldist_tokio::DistConnection::close`], which
+    /// before calling [`erly_dist::tokio::DistConnection::close`], which
     /// flushes the socket write buffer and issues a TCP half-close. Errors
     /// from `DistConnection::close` are ignored; the connection is going away
     /// regardless.
@@ -157,7 +156,7 @@ where
     /// sent best-effort before the adapter is dropped; send errors on close
     /// are silently ignored since the connection is going away regardless.
     ///
-    /// For the concrete [`erly_erldist_tokio::DistConnection`] adapter, the
+    /// For the concrete [`erly_dist::tokio::DistConnection`] adapter, the
     /// adapter's own `Drop` impl performs a synchronous OS-level close. A
     /// `close_graceful()` that flushes the TCP write buffer and performs a
     /// half-close is available on `ClusterTokioClient<DistConnection>`.

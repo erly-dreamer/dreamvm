@@ -11,11 +11,11 @@
 //! Any unexpected shape returns a typed error carrying a `TermDescription`
 //! of the bad term; the decoder never substitutes a default value.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{
     Term, expect_atom as etf_expect_atom, expect_bool as etf_expect_bool,
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
 };
-use erly_rpc::take_badrpc_reason;
 use erly_symbols::{Atom, Pid, Port};
 
 use crate::error::{PortInfoError, describe_term};

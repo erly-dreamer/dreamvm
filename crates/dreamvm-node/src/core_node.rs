@@ -51,13 +51,13 @@ use dreamvm_distribution::topology::{
     encode_hub_membership_body, encode_hub_routed_body, hub_node_hash, select_hub_relay,
     select_worker_core_uplinks,
 };
+use erly_dist::{
+    AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
+    HandshakeIdentity, HandshakeRole, MAX_HANDSHAKE_FRAME_LEN, NodeDownReason, PeerInfo,
+};
 use erly_epmd::tokio::{
     EpmdClient, EpmdRegistration, EpmdTokioError, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW,
     PortResponse, Protocol, RegisterRequest,
-};
-use erly_erldist::{
-    AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, HandshakeRole, MAX_HANDSHAKE_FRAME_LEN, NodeDownReason, PeerInfo,
 };
 use erly_symbols::NodeName;
 #[cfg(feature = "dist-tls")]
@@ -165,7 +165,7 @@ pub enum CoreTlsVerifyMode {
 #[cfg(feature = "dist-tls")]
 #[derive(Debug, Clone)]
 pub struct CoreTlsConfig {
-    inner: erly_erldist_tls_tokio::DistTlsConfig,
+    inner: erly_dist::tokio::tls::DistTlsConfig,
 }
 
 /// Public SDK alias for [`CoreTlsConfig`].
@@ -183,7 +183,7 @@ impl CoreTlsConfig {
         ca_pem: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            inner: erly_erldist_tls_tokio::DistTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem),
+            inner: erly_dist::tokio::tls::DistTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem),
         }
     }
 
@@ -196,7 +196,7 @@ impl CoreTlsConfig {
         ca_pem: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            inner: erly_erldist_tls_tokio::DistTlsConfig::server_auth(cert_pem, key_pem, ca_pem),
+            inner: erly_dist::tokio::tls::DistTlsConfig::server_auth(cert_pem, key_pem, ca_pem),
         }
     }
 
@@ -217,8 +217,8 @@ impl CoreTlsConfig {
     #[must_use]
     pub fn mode(&self) -> CoreTlsVerifyMode {
         match self.inner.mode() {
-            erly_erldist_tls_tokio::PeerVerifyMode::MutualAuth => CoreTlsVerifyMode::MutualAuth,
-            erly_erldist_tls_tokio::PeerVerifyMode::ServerAuth => CoreTlsVerifyMode::ServerAuth,
+            erly_dist::tokio::tls::PeerVerifyMode::MutualAuth => CoreTlsVerifyMode::MutualAuth,
+            erly_dist::tokio::tls::PeerVerifyMode::ServerAuth => CoreTlsVerifyMode::ServerAuth,
         }
     }
 
@@ -240,9 +240,9 @@ impl CoreTlsConfig {
         self.inner.ca_pem()
     }
 
-    /// Borrows the underlying `erly_erldist_tls_tokio::DistTlsConfig`.
+    /// Borrows the underlying `erly_dist::tokio::tls::DistTlsConfig`.
     #[must_use]
-    pub fn as_dist_tls(&self) -> &erly_erldist_tls_tokio::DistTlsConfig {
+    pub fn as_dist_tls(&self) -> &erly_dist::tokio::tls::DistTlsConfig {
         &self.inner
     }
 
@@ -263,9 +263,9 @@ impl CoreTlsConfig {
 }
 
 #[cfg(feature = "dist-tls")]
-fn map_tls_config_err(err: erly_erldist_tls_tokio::TlsDistTokioError) -> CoreNodeError {
+fn map_tls_config_err(err: erly_dist::tokio::tls::TlsDistTokioError) -> CoreNodeError {
     match err {
-        erly_erldist_tls_tokio::TlsDistTokioError::TlsConfiguration(cfg_err) => {
+        erly_dist::tokio::tls::TlsDistTokioError::TlsConfiguration(cfg_err) => {
             map_erly_cfg_err(cfg_err)
         }
         other => CoreNodeError::TlsConfig {
@@ -276,19 +276,19 @@ fn map_tls_config_err(err: erly_erldist_tls_tokio::TlsDistTokioError) -> CoreNod
 }
 
 #[cfg(feature = "dist-tls")]
-fn map_erly_cfg_err(cfg_err: erly_erldist_tls_tokio::ConfigError) -> CoreNodeError {
+fn map_erly_cfg_err(cfg_err: erly_dist::tokio::tls::ConfigError) -> CoreNodeError {
     match cfg_err {
-        erly_erldist_tls_tokio::ConfigError::Io { path, source } => CoreNodeError::TlsConfig {
+        erly_dist::tokio::tls::ConfigError::Io { path, source } => CoreNodeError::TlsConfig {
             path: path.display().to_string(),
             reason: source.to_string(),
         },
-        erly_erldist_tls_tokio::ConfigError::InvalidPem { path, reason } => {
+        erly_dist::tokio::tls::ConfigError::InvalidPem { path, reason } => {
             CoreNodeError::TlsConfig {
                 path: path.display().to_string(),
                 reason,
             }
         }
-        erly_erldist_tls_tokio::ConfigError::NoCertsInChain { path } => CoreNodeError::TlsConfig {
+        erly_dist::tokio::tls::ConfigError::NoCertsInChain { path } => CoreNodeError::TlsConfig {
             path: path.display().to_string(),
             reason: "no certificate found in PEM".to_owned(),
         },
@@ -301,7 +301,7 @@ fn map_erly_cfg_err(cfg_err: erly_erldist_tls_tokio::ConfigError) -> CoreNodeErr
 
 /// Multi-stream QUIC distribution transport statistics and tuning parameters.
 #[cfg(feature = "dist-quic")]
-pub use erly_erldist_quic::{QuicDistStats, QuicTransportTuning};
+pub use erly_dist::tokio::quic::{QuicDistStats, QuicTransportTuning};
 
 /// Multi-stream QUIC (`inet_quic_dist`) configuration for [`CoreDreamNode`],
 /// combining [`CoreTlsConfig`] TLS 1.3 credentials and CN/SAN pinning with
@@ -510,7 +510,7 @@ impl CoreNodeError {
 pub trait CoreCookieResolver: Send + Sync {
     /// The cookie for a handshake with `peer`; `Ok(None)` uses the node's cookie
     /// table, and an error fails the handshake.
-    fn cookie_for(&self, peer: &NodeName) -> erly_erldist::AcceptCookieFuture;
+    fn cookie_for(&self, peer: &NodeName) -> erly_dist::AcceptCookieFuture;
 }
 
 /// Where a dial to a peer connects, as the node's `epmd_module` answers it
@@ -1361,7 +1361,7 @@ impl CoreSharedState {
         &self,
         peer: &NodeName,
         budget: Duration,
-    ) -> Result<String, erly_erldist::CookieResolverError> {
+    ) -> Result<String, erly_dist::CookieResolverError> {
         let resolver = self
             .cookie_resolver
             .read()
@@ -1370,7 +1370,7 @@ impl CoreSharedState {
         let selected = match resolver {
             Some(resolver) => time::timeout(budget, resolver.cookie_for(peer))
                 .await
-                .unwrap_or(Err(erly_erldist::CookieResolverError::Unavailable))?,
+                .unwrap_or(Err(erly_dist::CookieResolverError::Unavailable))?,
             None => None,
         };
         Ok(selected.unwrap_or_else(|| {
@@ -2016,9 +2016,9 @@ pub struct CoreDreamNode {
     listener: RwLock<Option<Arc<TcpListener>>>,
     #[cfg(feature = "dist-quic")]
     quic_listener:
-        RwLock<Option<Arc<tokio::sync::Mutex<erly_erldist_quic::QuicDistListenerNoEpmd>>>>,
+        RwLock<Option<Arc<tokio::sync::Mutex<erly_dist::tokio::quic::QuicDistListenerNoEpmd>>>>,
     #[cfg(feature = "dist-quic")]
-    quic_client_endpoint: Mutex<Option<erly_erldist_quic::QuicClientEndpoint>>,
+    quic_client_endpoint: Mutex<Option<erly_dist::tokio::quic::QuicClientEndpoint>>,
     listen_addr: RwLock<Option<SocketAddr>>,
     epmd_reg: Mutex<Option<EpmdRegistration>>,
 }
@@ -2860,7 +2860,7 @@ impl CoreDreamNode {
         quic_cfg: &CoreQuicConfig,
     ) -> Result<SocketAddr, CoreNodeError> {
         let mut accept_opts =
-            erly_erldist_quic::QuicAcceptOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
+            erly_dist::tokio::quic::QuicAcceptOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
                 .map_err(map_erly_cfg_err)?;
         accept_opts.transport = quic_cfg.tuning.clone();
         accept_opts.epmd_address = self.epmd_addr;
@@ -2878,7 +2878,7 @@ impl CoreDreamNode {
 
         let local_id = self.shared.handshake_identity(HandshakeRole::Acceptor);
         let default_cookie = self.default_cookie();
-        let mut quic_listener = erly_erldist_quic::bind_without_epmd(
+        let mut quic_listener = erly_dist::tokio::quic::bind_without_epmd(
             &local_id,
             &default_cookie,
             target_addr,
@@ -3172,15 +3172,16 @@ impl CoreDreamNode {
                 } else {
                     std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
                 };
-                let ep = erly_erldist_quic::QuicClientEndpoint::bind(SocketAddr::new(bind_ip, 0))
-                    .map_err(map_quic_err)?;
+                let ep =
+                    erly_dist::tokio::quic::QuicClientEndpoint::bind(SocketAddr::new(bind_ip, 0))
+                        .map_err(map_quic_err)?;
                 *guard = Some(ep.clone());
                 ep
             }
         };
 
         let mut connect_opts =
-            erly_erldist_quic::QuicConnectOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
+            erly_dist::tokio::quic::QuicConnectOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
                 .map_err(map_erly_cfg_err)?;
         connect_opts.transport = quic_cfg.tuning.clone();
         connect_opts.epmd_address = self.epmd_addr;
@@ -3198,9 +3199,9 @@ impl CoreDreamNode {
             .get(peer)
             == Some(&dial_token);
         connect_opts.alive_resolution = if dial_still_pending {
-            erly_erldist_quic::AliveResolution::Replace
+            erly_dist::tokio::quic::AliveResolution::Replace
         } else {
-            erly_erldist_quic::AliveResolution::Decline
+            erly_dist::tokio::quic::AliveResolution::Decline
         };
 
         let cookie = self
@@ -3215,10 +3216,10 @@ impl CoreDreamNode {
             .await
         {
             Ok(conn) => Ok(QuicDialOutcome::Connected(Box::new(conn))),
-            Err(erly_erldist_quic::QuicDistError::ConnectionAliveDeclined) => {
+            Err(erly_dist::tokio::quic::QuicDistError::ConnectionAliveDeclined) => {
                 Ok(QuicDialOutcome::SimultaneousHandover)
             }
-            Err(erly_erldist_quic::QuicDistError::ClosedDuringHandshake {
+            Err(erly_dist::tokio::quic::QuicDistError::ClosedDuringHandshake {
                 reason: CloseReason::ProtocolError(ref err),
             }) if matches!(**err, DistError::PeerStatusNok) && self.shared.local_name() < *peer => {
                 Ok(QuicDialOutcome::SimultaneousHandover)
@@ -4424,7 +4425,7 @@ impl CoreDistributionRuntime {
                                     }
                                     let _ = admit_quic_peer(&shared, conn, CorePeerDirection::Inbound);
                                 }
-                                Err(erly_erldist_quic::QuicDistError::Closed) => break,
+                                Err(erly_dist::tokio::quic::QuicDistError::Closed) => break,
                                 Err(_) => {
                                     if shared.shutting_down.load(Ordering::Acquire) {
                                         break;
@@ -4598,32 +4599,36 @@ enum InitiatorDialOutcome {
 
 #[cfg(feature = "dist-quic")]
 enum QuicDialOutcome {
-    Connected(Box<erly_erldist_quic::QuicDistConnection>),
+    Connected(Box<erly_dist::tokio::quic::QuicDistConnection>),
     SimultaneousHandover,
 }
 
 #[cfg(feature = "dist-quic")]
-fn map_quic_err(err: erly_erldist_quic::QuicDistError) -> CoreNodeError {
+fn map_quic_err(err: erly_dist::tokio::quic::QuicDistError) -> CoreNodeError {
     match err {
-        erly_erldist_quic::QuicDistError::EpmdLookup(e)
-        | erly_erldist_quic::QuicDistError::EpmdRegister(e) => CoreNodeError::Epmd(e),
-        erly_erldist_quic::QuicDistError::PeerNotRegistered { name } => NodeName::parse(&name)
+        erly_dist::tokio::quic::QuicDistError::EpmdLookup(e)
+        | erly_dist::tokio::quic::QuicDistError::EpmdRegister(e) => CoreNodeError::Epmd(e),
+        erly_dist::tokio::quic::QuicDistError::PeerNotRegistered { name } => NodeName::parse(&name)
             .map_or_else(
                 |_| CoreNodeError::HandshakeFailed(format!("peer '{name}' not registered")),
                 |peer| CoreNodeError::PeerNotRegistered { peer },
             ),
-        erly_erldist_quic::QuicDistError::TlsConfiguration(cfg_err) => map_erly_cfg_err(cfg_err),
-        erly_erldist_quic::QuicDistError::AuthFailed { stage } => {
+        erly_dist::tokio::quic::QuicDistError::TlsConfiguration(cfg_err) => {
+            map_erly_cfg_err(cfg_err)
+        }
+        erly_dist::tokio::quic::QuicDistError::AuthFailed { stage } => {
             CoreNodeError::AuthFailed { stage }
         }
-        erly_erldist_quic::QuicDistError::MissingMandatoryFlags { missing } => {
+        erly_dist::tokio::quic::QuicDistError::MissingMandatoryFlags { missing } => {
             CoreNodeError::MissingMandatoryFlags { missing }
         }
-        erly_erldist_quic::QuicDistError::InvalidConfig { reason } => {
+        erly_dist::tokio::quic::QuicDistError::InvalidConfig { reason } => {
             CoreNodeError::InvalidConfig(reason.to_owned())
         }
-        erly_erldist_quic::QuicDistError::EndpointBind { source, .. }
-        | erly_erldist_quic::QuicDistError::EndpointRebind(source) => CoreNodeError::Io(source),
+        erly_dist::tokio::quic::QuicDistError::EndpointBind { source, .. }
+        | erly_dist::tokio::quic::QuicDistError::EndpointRebind(source) => {
+            CoreNodeError::Io(source)
+        }
         other => CoreNodeError::HandshakeFailed(other.to_string()),
     }
 }
@@ -4742,7 +4747,7 @@ async fn accept_socket_and_admit(
                 "mutual TLS acceptor missing client certificate".to_owned(),
             )
         })?;
-        erly_erldist_tls_tokio::verify_node_name_pin(leaf, &peer_info.name)
+        erly_dist::tokio::tls::verify_node_name_pin(leaf, &peer_info.name)
             .map_err(|err| CoreNodeError::HandshakeFailed(err.to_string()))?;
     }
 
@@ -5608,7 +5613,7 @@ async fn finalize_peer_exit(
 #[cfg(feature = "dist-quic")]
 fn admit_quic_peer(
     shared: &Arc<CoreSharedState>,
-    conn: erly_erldist_quic::QuicDistConnection,
+    conn: erly_dist::tokio::quic::QuicDistConnection,
     direction: CorePeerDirection,
 ) -> bool {
     if shared.shutting_down.load(Ordering::Acquire) {
@@ -5785,7 +5790,7 @@ async fn run_quic_peer_task(
     peer_name: NodeName,
     connection_id: u64,
     visible: bool,
-    mut conn: erly_erldist_quic::QuicDistConnection,
+    mut conn: erly_dist::tokio::quic::QuicDistConnection,
     mut core_peer: CoreDistPeer,
     mut cmd_rx: mpsc::Receiver<QueuedPeerCmd>,
     mut shutdown_rx: oneshot::Receiver<PeerShutdownReq>,
@@ -5796,7 +5801,7 @@ async fn run_quic_peer_task(
     quic_stats: Arc<RwLock<QuicDistStats>>,
 ) {
     use dreamvm_distribution::quic_bridge::QuicWireBridge;
-    use erly_erldist_quic::AsyncAdapter;
+    use erly_dist::tokio::quic::AsyncAdapter;
 
     let resume_senders = |all: bool| {
         let mut waiters = busy_senders.lock().unwrap_or_else(|e| e.into_inner());
@@ -5814,7 +5819,7 @@ async fn run_quic_peer_task(
         }
     };
 
-    let flush_outbound = |conn: &mut erly_erldist_quic::QuicDistConnection,
+    let flush_outbound = |conn: &mut erly_dist::tokio::quic::QuicDistConnection,
                           bridge: &mut QuicWireBridge,
                           core_peer: &mut CoreDistPeer,
                           wire_tx_bytes: &AtomicUsize,
@@ -5898,7 +5903,7 @@ async fn run_quic_peer_task(
                         let mut fatal_cause = None;
                         for ev in events {
                             match ev {
-                                erly_erldist::DistEvent::Message(msg) => {
+                                erly_dist::DistEvent::Message(msg) => {
                                     if bridge.encode_inbound_message(*msg, &mut rx_buf).is_err() {
                                         fatal_cause = Some(CoreNodeDownCause::BadFrame);
                                         break;
@@ -5908,11 +5913,11 @@ async fn run_quic_peer_task(
                                         break;
                                     }
                                 }
-                                erly_erldist::DistEvent::BadFrame { .. } => {
+                                erly_dist::DistEvent::BadFrame { .. } => {
                                     fatal_cause = Some(CoreNodeDownCause::BadFrame);
                                     break;
                                 }
-                                erly_erldist::DistEvent::Closed { reason } => {
+                                erly_dist::DistEvent::Closed { reason } => {
                                     fatal_cause = Some(match reason {
                                         NodeDownReason::NetTickTimeout => CoreNodeDownCause::NetTickTimeout,
                                         NodeDownReason::SendNetTickFailed { .. } => CoreNodeDownCause::SendNetTickFailed,
@@ -5920,8 +5925,8 @@ async fn run_quic_peer_task(
                                     });
                                     break;
                                 }
-                                erly_erldist::DistEvent::Tick
-                                | erly_erldist::DistEvent::FragmentFrame { .. } => {}
+                                erly_dist::DistEvent::Tick
+                                | erly_dist::DistEvent::FragmentFrame { .. } => {}
                             }
                         }
                         if fatal_cause.is_none()

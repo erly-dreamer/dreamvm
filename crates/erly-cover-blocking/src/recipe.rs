@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use erly_erldist::Adapter;
+use erly_dist::Adapter;
 
 use crate::error::CoverClientError;
 use crate::session::CoverSession;
@@ -28,7 +28,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// borrows. Callers that need adapter access during the measured
     /// window should use `begin` + `end` directly.
     pub fn between<F, R>(
-        rpc: &'a mut erly_rpc::Rpc,
+        rpc: &'a mut erly_dist::rpc::Rpc,
         adapter: &'a mut A,
         config: CoverConfig,
         timeout: Duration,

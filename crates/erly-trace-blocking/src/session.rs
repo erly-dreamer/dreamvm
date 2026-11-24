@@ -4,15 +4,15 @@ use std::io::BufReader;
 use std::net::TcpStream;
 use std::time::Duration;
 
-use erly_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
-use erly_erldist_blocking::{ConnectOptions, DistConnection};
+use erly_dist::blocking::rpc::DEFAULT_RPC_TIMEOUT;
+use erly_dist::blocking::{ConnectOptions, DistConnection};
+use erly_dist::rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
+use erly_dist::{DistMessage, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
-use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_symbols::{Atom, NodeName};
 use erly_tracer_client::{TraceEvent, TracerClient, TracerError, is_idle_timeout};
 
-use erly_erldist_blocking::Adapter;
+use erly_dist::blocking::Adapter;
 
 use crate::error::TraceClientError;
 use crate::limits::{LimitDecision, LimitTracker};
@@ -43,7 +43,7 @@ impl TraceClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for tracing.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the [`Rpc`] state machine.
     pub fn connect(
         local: &HandshakeIdentity,
@@ -51,7 +51,7 @@ impl TraceClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, TraceClientError> {
-        let conn = erly_erldist_blocking::connect(local, peer, cookie, options)
+        let conn = erly_dist::blocking::connect(local, peer, cookie, options)
             .map_err(TraceClientError::Connect)?;
         let peer_info = conn.peer().clone();
         let lc = LocalCaller::try_from(local).map_err(TraceClientError::ZeroCreation)?;
@@ -617,10 +617,14 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     timeout: Duration,
 ) -> Result<Term, TraceClientError> {
-    erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        erly_rpc_blocking::DriveError::Timeout => TraceClientError::RpcTimeout { call: label },
-        erly_rpc_blocking::DriveError::NodeDown => TraceClientError::NodeDown { call: label },
-        erly_rpc_blocking::DriveError::Adapter(e) => TraceClientError::Adapter(Box::new(e)),
+    erly_dist::blocking::rpc::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        erly_dist::blocking::rpc::DriveError::Timeout => {
+            TraceClientError::RpcTimeout { call: label }
+        }
+        erly_dist::blocking::rpc::DriveError::NodeDown => {
+            TraceClientError::NodeDown { call: label }
+        }
+        erly_dist::blocking::rpc::DriveError::Adapter(e) => TraceClientError::Adapter(Box::new(e)),
     })
 }
 

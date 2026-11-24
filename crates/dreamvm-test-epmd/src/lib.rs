@@ -19,8 +19,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
+use erly_dist::tokio::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_epmd::tokio::{EpmdClient, EpmdHost};
-use erly_erldist_tokio::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
 use tokio::sync::oneshot;
 

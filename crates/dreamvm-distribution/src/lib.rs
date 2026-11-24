@@ -17,7 +17,7 @@
 //! use dreamvm_core_heap::etf_wire::VmIdentity;
 //! use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 //! use dreamvm_distribution::CoreDistPeer;
-//! use erly_erldist::DFlags;
+//! use erly_dist::DFlags;
 //!
 //! let atoms = AtomTable::with_bootstrap();
 //! let nodes = NodeIdentityTable::new();
@@ -58,12 +58,12 @@ pub mod topology;
 
 /// X.509 CN and SAN DNS/IP node-name pinning re-exported from `erly-erldist-tls-tokio`.
 #[cfg(feature = "dist-tls")]
-pub use erly_erldist_tls_tokio::cn_san_verifier;
+pub use erly_dist::tokio::tls::cn_san_verifier;
 
 /// PEM-file TLS configuration and verification modes re-exported from `erly-erldist-tls-tokio`.
 #[cfg(feature = "dist-tls")]
 pub mod tls_config {
-    pub use erly_erldist_tls_tokio::{ConfigError, DistTlsConfig, PeerVerifyMode};
+    pub use erly_dist::tokio::tls::{ConfigError, DistTlsConfig, PeerVerifyMode};
 }
 
 pub use core_dist::*;

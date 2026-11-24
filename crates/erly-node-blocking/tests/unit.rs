@@ -79,14 +79,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use erly_erldist::SpawnResult;
-use erly_erldist::{AltactTarget, DistMessage};
-use erly_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_blocking::{DFlag, connect_at};
-use erly_erldist_tls_blocking::{
+use erly_dist::SpawnResult;
+use erly_dist::blocking::tls::{
     TlsAcceptOptions, TlsClientMode, TlsConfig, TlsConnectOptions, TlsListener, TlsServerConfig,
     TlsServerMode, connect_at as tls_connect_at,
 };
+use erly_dist::blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_dist::blocking::{DFlag, connect_at};
+use erly_dist::{AltactTarget, DistMessage};
 use erly_etf::Term;
 use erly_node_blocking::identity::ProcessRegistry;
 use erly_node_blocking::names::NamedProcessRegistry;
@@ -514,11 +514,11 @@ fn connect_at_addr_registers_peer_and_emits_event() {
         HandshakeRole::Acceptor,
         DFlags::default().clear(DFlag::Published),
     );
-    let mut acceptor_listener = erly_erldist_blocking::bind_without_epmd(
+    let mut acceptor_listener = erly_dist::blocking::bind_without_epmd(
         bind_addr(),
         acceptor_identity,
         cookie.to_string(),
-        erly_erldist_blocking::AcceptOptions::default(),
+        erly_dist::blocking::AcceptOptions::default(),
     )
     .expect("bind_without_epmd for acceptor");
     let acceptor_addr = acceptor_listener.local_addr();
@@ -581,11 +581,11 @@ fn disconnect_removes_peer_and_emits_event() {
         HandshakeRole::Acceptor,
         DFlags::default().clear(DFlag::Published),
     );
-    let mut acceptor_listener = erly_erldist_blocking::bind_without_epmd(
+    let mut acceptor_listener = erly_dist::blocking::bind_without_epmd(
         bind_addr(),
         acceptor_identity,
         cookie.to_string(),
-        erly_erldist_blocking::AcceptOptions::default(),
+        erly_dist::blocking::AcceptOptions::default(),
     )
     .expect("bind_without_epmd");
     let acceptor_addr = acceptor_listener.local_addr();
@@ -880,7 +880,7 @@ fn is_process_alive_true_for_stale_creation_pid() {
 /// `erts_proc_sig_send_monitor_down(..., am_noconnection)`.
 #[test]
 fn monitor_of_pid_on_unconnected_peer_fires_noconnection() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
 
@@ -979,7 +979,7 @@ fn monitor_named_on_unconnected_peer_fires_noconnection() {
 /// fire.
 #[test]
 fn monitor_of_stale_creation_self_pid_fires_noproc() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(5)).unwrap();
     let watcher = node.local_pid();
@@ -1386,7 +1386,7 @@ fn system_message_no_handler_drops_silently() {
 
 #[test]
 fn system_message_suspend_replies_bare_ok() {
-    use erly_erldist::DistEvent;
+    use erly_dist::DistEvent;
     use erly_node_blocking::{SystemMessage, SystemMessageHandler};
 
     // Handler that answers `suspend` with the OTP-correct bare `ok`.
@@ -1780,7 +1780,7 @@ fn server_tls_accept_opts(certs: &TestCerts) -> TlsAcceptOptions {
             ocsp_response: None,
         },
         check_ip: false,
-        iface_provider: erly_erldist_blocking::system_iface_provider(),
+        iface_provider: erly_dist::blocking::system_iface_provider(),
         dynamic_name_assigner: None,
     }
 }
@@ -1794,7 +1794,7 @@ fn client_tls_connect_opts(certs: &TestCerts) -> TlsConnectOptions {
     TlsConnectOptions {
         epmd: Default::default(),
         connect_timeout: Duration::from_secs(10),
-        address_family: erly_erldist_tls_blocking::AddressFamily::V4,
+        address_family: erly_dist::blocking::tls::AddressFamily::V4,
         address: None,
         tick: Default::default(),
         tls: TlsConfig {
@@ -2245,7 +2245,7 @@ fn normal_link_exit_does_not_kill_non_trapping_process() {
 /// the peer-down prune the entry would live forever.)
 #[test]
 fn unanswered_spawn_request_is_pruned_on_peer_disconnect() {
-    use erly_erldist::SpawnOption;
+    use erly_dist::SpawnOption;
 
     let cookie = "spawn_prune_cookie";
     let node_name_str = "spawnprune@127.0.0.1";
@@ -2307,7 +2307,7 @@ fn unanswered_spawn_request_is_pruned_on_peer_disconnect() {
 /// options, which the node stashes when it surfaces the event.
 #[test]
 fn inbound_spawn_request_event_reply_carries_flags() {
-    use erly_erldist::{DistEvent, SpawnOption};
+    use erly_dist::{DistEvent, SpawnOption};
 
     let cookie = "spawn_defer_cookie";
     let node_name_str = "spawndefer@127.0.0.1";
@@ -2435,7 +2435,7 @@ fn inbound_spawn_request_event_reply_carries_flags() {
 // (core.rs:463-475 record, 725-755 fire, 781-808 send_remote_monitor_down).
 #[test]
 fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
-    use erly_erldist::{DistEvent, MonitorTarget, SpawnOption};
+    use erly_dist::{DistEvent, MonitorTarget, SpawnOption};
 
     let cookie = "spawn_mon_cookie";
     let node_name_str = "spawnmon@127.0.0.1";
@@ -2584,7 +2584,7 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
 /// in a `Vec`.
 #[test]
 fn spawn_request_args_is_single_term() {
-    use erly_erldist::SpawnOption;
+    use erly_dist::SpawnOption;
 
     let cookie = "spawn_args_cookie";
     let node_name_str = "spawn_args_node@127.0.0.1";
@@ -2704,7 +2704,7 @@ fn process_info_registered_name_uses_registered_atom() {
 /// (erl_bif_info.c:1810-1814).
 #[test]
 fn process_info_monitors_named_target_includes_node() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
     let watcher = node.local_pid();
@@ -2894,7 +2894,7 @@ fn process_info_on_unsubscribed_but_linked_pid_returns_data() {
 /// and a monitor on it must NOT fire MonitorDown.
 #[test]
 fn exit_normal_to_non_trapping_is_ignored() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
 
@@ -3004,7 +3004,7 @@ fn exit_normal_to_trapping_delivers_exit_message() {
 /// (erl_proc_sig_queue.c:4767-4768).
 #[test]
 fn exit_kill_to_non_trapping_propagates_as_killed() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
 
@@ -3077,7 +3077,7 @@ fn exit_kill_to_trapping_bypasses_trap() {
 /// pid kills it; a watcher's MonitorDown carries the exact reason.
 #[test]
 fn exit_arbitrary_reason_kills_non_trapping_and_monitor_down_carries_reason() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
 
@@ -3135,7 +3135,7 @@ fn exit_arbitrary_reason_kills_non_trapping_and_monitor_down_carries_reason() {
 /// source itself calls this out as "very old and *very strange* behaviour".
 #[test]
 fn exit_self_normal_to_non_trapping_kills() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
 
@@ -3311,7 +3311,7 @@ fn inbound_exit2_normal_to_non_trapping_local_pid_is_ignored() {
 /// outstanding monitors to remote pids were silently abandoned.
 #[test]
 fn disconnect_fires_monitor_down_for_remote_pid() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let cookie = "disc_mon_cookie";
     let node_name_str = "mon_node@127.0.0.1";
@@ -3537,7 +3537,7 @@ fn disconnect_fires_monitor_down_for_remote_named_process() {
 /// inherited the gap.
 #[test]
 fn demonitor_named_remote_sends_demonitor_p_to_peer() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let cookie = "demon_named_cookie";
     let node_name_str = "demonnamed@127.0.0.1";
@@ -3575,7 +3575,7 @@ fn demonitor_named_remote_sends_demonitor_p_to_peer() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev
+            if let erly_dist::DistEvent::Message(boxed) = ev
                 && let DistMessage::DemonitorP { from, to, ref_ } = *boxed
             {
                 assert_eq!(from, local_pid, "DEMONITOR_P watcher must be the local pid");
@@ -3617,7 +3617,7 @@ fn demonitor_named_remote_sends_demonitor_p_to_peer() {
 /// `PeerDisconnected` event was emitted and monitors were never cleaned up.
 #[test]
 fn accept_pending_overwrite_fires_peer_disconnected_and_cleans_monitors() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let cookie = "overwrite_cookie";
     let node_name_str = "ow_node@127.0.0.1";
@@ -3747,7 +3747,7 @@ fn accept_pending_overwrite_fires_peer_disconnected_and_cleans_monitors() {
 ///    (regression guard: the thiserror `{reason}` format is intact).
 #[test]
 fn dispatch_failed_preserves_typed_peer_conn_error_source_chain() {
-    use erly_erldist_blocking::DistBlockingError;
+    use erly_dist::blocking::DistBlockingError;
     use erly_node_blocking::{NodeError, PeerConnError};
     use std::error::Error as StdError;
 
@@ -4237,7 +4237,7 @@ fn altact_sig_send_pid_target_exit_delivers_exit_signal() {
 /// index and invisible to `monitored_by`.
 #[test]
 fn monitored_by_lists_name_targeted_inbound_monitor() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let cookie = "mon_by_name_cookie";
     let node_name_str = "monbyname@127.0.0.1";
@@ -4320,7 +4320,7 @@ fn monitored_by_lists_name_targeted_inbound_monitor() {
 /// but each request leaked one HashMap slot.
 #[test]
 fn inbound_monitor_p_unresolvable_name_records_nothing() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let cookie = "noproc_mon_cookie";
     let node_name_str = "noprocnode@127.0.0.1";
@@ -4450,7 +4450,7 @@ fn honest_stub_sends_init_connect_ack_then_in_sync() {
     let reg_sends: Vec<Term> = all_events
         .into_iter()
         .filter_map(|ev| {
-            if let erly_erldist::DistEvent::Message(boxed) = ev
+            if let erly_dist::DistEvent::Message(boxed) = ev
                 && let DistMessage::RegSend {
                     to_name, message, ..
                 } = *boxed
@@ -4593,7 +4593,7 @@ fn custom_strategy_in_sync_on_init_connect_sends_ack_first() {
     let reg_sends: Vec<Term> = all_events
         .into_iter()
         .filter_map(|ev| {
-            if let erly_erldist::DistEvent::Message(boxed) = ev
+            if let erly_dist::DistEvent::Message(boxed) = ev
                 && let DistMessage::RegSend {
                     to_name, message, ..
                 } = *boxed
@@ -4699,7 +4699,7 @@ fn rex_unsupported_mfa_replies_badrpc_undef() {
         let _ = peer_conn.poll(Duration::from_millis(5));
         let _ = node.poll(Duration::from_millis(5));
         for ev in peer_conn.poll(Duration::from_millis(5)).unwrap_or_default() {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } => {
                         // {Mref, Reply}
@@ -4809,7 +4809,7 @@ fn node_peer_handle_drop_fires_exit_to_remote_linked_pid() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::Exit { from, to, .. }
                     | DistMessage::PayloadExit { from, to, .. }
@@ -4942,7 +4942,7 @@ fn link_exit_outbound_uses_payload_exit_when_dflag_set() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::PayloadExit { from, to, .. }
                         if from == client_pid && to == remote_pid =>
@@ -5027,7 +5027,7 @@ fn link_exit_outbound_uses_plain_exit_when_dflag_unset() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::Exit { from, to, .. }
                         if from == client_pid && to == remote_pid =>
@@ -5110,7 +5110,7 @@ fn direct_exit2_outbound_uses_payload_exit2_when_dflag_set() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::PayloadExit2 { to, .. } if to == remote_pid => {
                         got_payload_exit2 = true;
@@ -5177,7 +5177,7 @@ fn direct_exit2_outbound_uses_legacy_exit2_when_dflag_unset() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::Exit2 { to, .. } if to == remote_pid => {
                         got_legacy_exit2 = true;
@@ -5350,7 +5350,7 @@ fn net_kernel_get_state_reply_shape_shortnames() {
         let _ = node.poll(Duration::from_millis(5));
         let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in peer_events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev
+            if let erly_dist::DistEvent::Message(boxed) = ev
                 && let DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } =
                     *boxed
                 && let Term::Tuple(parts) = &message
@@ -5439,7 +5439,7 @@ fn net_kernel_get_state_reply_shape_longnames() {
         let _ = node.poll(Duration::from_millis(5));
         let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in peer_events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev
+            if let erly_dist::DistEvent::Message(boxed) = ev
                 && let DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } =
                     *boxed
                 && let Term::Tuple(parts) = &message
@@ -5491,7 +5491,7 @@ fn net_kernel_get_state_reply_shape_longnames() {
 /// immediately and records nothing.
 #[test]
 fn monitor_of_never_subscribed_local_pid_fires_noproc() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
 
@@ -5540,7 +5540,7 @@ fn monitor_of_never_subscribed_local_pid_fires_noproc() {
 /// `noproc` immediately and records nothing.
 #[test]
 fn monitor_of_terminated_local_pid_fires_noproc() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
 
@@ -5649,7 +5649,7 @@ fn inbound_link_to_dead_pid_emits_noproc_exit_and_does_not_add() {
         let _ = node.poll(Duration::from_millis(5));
         let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in peer_events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::PayloadExit {
                         from, to, reason, ..
@@ -5714,7 +5714,7 @@ fn inbound_link_to_dead_pid_emits_noproc_exit_and_does_not_add() {
 /// envelope and a reply term sends back an `AliasSend` carrying the reply.
 #[test]
 fn inbound_gen_call_reply_round_trips_through_node() {
-    use erly_erldist::DistEvent;
+    use erly_dist::DistEvent;
 
     let cookie = "gencall_rt_cookie";
     let node_name_str = "gencall_rt_node@127.0.0.1";
@@ -5863,7 +5863,7 @@ fn inbound_gen_call_reply_round_trips_through_node() {
 /// `propagate_exit_from_kill`, which fires to both monitors and links.
 #[test]
 fn inbound_exit2_to_unsubscribed_pid_fires_down_to_watcher() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_node_blocking::LinkTarget;
 
     let cookie = "exit2_unsub_cookie";
@@ -5986,7 +5986,7 @@ fn inbound_exit2_to_unsubscribed_pid_fires_down_to_watcher() {
 /// from the inbound envelope.
 #[test]
 fn reply_gen_call_emits_aliassend_for_inbound_call() {
-    use erly_erldist::DistEvent;
+    use erly_dist::DistEvent;
 
     let cookie = "reply_alias_cookie";
     let node_name_str = "reply_alias_node@127.0.0.1";
@@ -6147,7 +6147,7 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
 /// pending after repeated polls; historic "hang the peer" behaviour preserved.
 #[test]
 fn spawn_defer_timeout_unset_preserves_stash() {
-    use erly_erldist::SpawnOption;
+    use erly_dist::SpawnOption;
 
     let cookie = "defer_none_cookie";
     let node_name_str = "defernone@127.0.0.1";
@@ -6211,7 +6211,7 @@ fn spawn_defer_timeout_unset_preserves_stash() {
 /// auto-refused after the deadline; peer receives `SpawnResult::Error`.
 #[test]
 fn spawn_defer_timeout_expires_stale_stash() {
-    use erly_erldist::{DistEvent, SpawnOption};
+    use erly_dist::{DistEvent, SpawnOption};
 
     let cookie = "defer_exp_cookie";
     let node_name_str = "deferexp@127.0.0.1";
@@ -6314,7 +6314,7 @@ fn spawn_defer_timeout_expires_stale_stash() {
 /// (the consumer's Accepted reply) must reach the peer.
 #[test]
 fn spawn_defer_timeout_fresh_stash_not_swept() {
-    use erly_erldist::{DistEvent, SpawnOption};
+    use erly_dist::{DistEvent, SpawnOption};
 
     let cookie = "defer_fresh_cookie";
     let node_name_str = "deferfresh@127.0.0.1";
@@ -6430,7 +6430,7 @@ fn spawn_defer_timeout_fresh_stash_not_swept() {
 /// the requester gets the exit signal it asked for.
 #[test]
 fn link_only_accepted_spawn_is_monitorable_without_a_fabricated_noproc() {
-    use erly_erldist::{MonitorTarget, SpawnOption};
+    use erly_dist::{MonitorTarget, SpawnOption};
 
     let cookie = "link_only_spawn_cookie";
     let node_name_str = "linkonlynode@127.0.0.1";

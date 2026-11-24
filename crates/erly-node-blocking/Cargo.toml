@@ -21,13 +21,10 @@ erly-etf = { workspace = true }
 # LinkTarget / GenCallEnvelope / GenCallTag value types this crate re-exports,
 # and the trait this crate implements (`impl NodeSubstrate for Node`).
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
-erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
+erly-dist = { path = "../erly-dist", features = ["blocking", "tls"] }
 erly-epmd = { path = "../erly-epmd", default-features = false, features = ["blocking"] }
 # Node-bound RPC client construction (`Node::start_rpc` returns `erly_rpc::Rpc`
 # bound to a Node-allocated pid via `Rpc::with_self_pid`). Layer 4, downward.
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 # Node-hosted `-blocking` families (`Node::start_X_blocking`, ADR 0025).
 # Layer 5, downward. Each `start_X_blocking` adds its family's dep here.
 erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking", version = "0.1.0" }
@@ -52,7 +49,7 @@ thiserror.workspace = true
 [dev-dependencies]
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0", features = ["test-helpers"] }
+erly-dist = { path = "../erly-dist", features = ["test-helpers"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 

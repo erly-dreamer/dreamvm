@@ -1,9 +1,9 @@
 //! Multi-stream QUIC distribution bridge (`inet_quic_dist`) between [`CoreDistPeer`]
-//! and [`erly_erldist_quic::QuicDistConnection`].
+//! and [`erly_dist::tokio::quic::QuicDistConnection`].
 //!
 //! Preserves 100% of [`CoreDistPeer`]'s link, monitor, `UNLINK_ID`, `spawn_request`,
 //! `seq_trace`, and `hub_tier` state machines while routing outbound and inbound
-//! traffic across [`erly_erldist_quic`]'s 3-class QUIC stream architecture:
+//! traffic across [`erly_dist::tokio::quic`]'s 3-class QUIC stream architecture:
 //! - **Stream Class 0:** Dedicated bidirectional control stream (`0x0000_0000` ticks,
 //!   `GOAWAY`, and `sync_epoch` barriers).
 //! - **Stream Class 1 (`64` causal lanes):** Persistent unidirectional streams keyed
@@ -15,13 +15,13 @@
 #![forbid(unsafe_code)]
 
 use dreamvm_core_heap::etf_wire::{EtfEncodeErr, FragmentFramer, MAX_ETF_BYTES};
-use erly_erldist::{Atom, Connection, DFlag, DFlags, DistEvent, DistMessage, Pid, Term};
+use erly_dist::{Atom, Connection, DFlag, DFlags, DistEvent, DistMessage, Pid, Term};
 use erly_symbols::NodeName;
 
 use crate::core_dist::{CoreDistErr, CoreDistPeer};
 use crate::topology::{DIST_HUB_META_TAG, DIST_HUB_ROUTE_TAG};
 
-pub use erly_erldist_quic::{
+pub use erly_dist::tokio::quic::{
     BULK_TICKET_FRAME_LEN, BulkTransferToken, DEFAULT_BULK_THRESHOLD_BYTES, DEFAULT_CAUSAL_LANES,
     DEFAULT_MAX_INFLIGHT_BULK_BYTES, MAX_CAUSAL_LANES, QUIC_DIST_ALPN, QuicAcceptOptions,
     QuicClientEndpoint, QuicConnectOptions, QuicDistConnection, QuicDistError, QuicDistListener,
@@ -34,7 +34,7 @@ pub use erly_erldist_quic::{
 const QUIC_HUB_RAW_REG_NAME: &str = "__dreamvm_quic_hub__";
 
 /// Per-connection codec adapter translating between [`CoreDistPeer`] uncached frames
-/// and [`erly_erldist_quic::QuicDistConnection`]'s multi-lane [`DistMessage`] engine.
+/// and [`erly_dist::tokio::quic::QuicDistConnection`]'s multi-lane [`DistMessage`] engine.
 #[derive(Debug)]
 pub struct QuicWireBridge {
     synthetic_local_pid: Pid,
@@ -79,7 +79,7 @@ impl QuicWireBridge {
     }
 
     /// Drains queued outbound frames from `core_peer` into typed `(DistMessage, wire_bytes)`
-    /// items ready for [`erly_erldist::AsyncAdapter::enqueue`] on [`QuicDistConnection`].
+    /// items ready for [`erly_dist::AsyncAdapter::enqueue`] on [`QuicDistConnection`].
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if an outbound frame fails protocol validation.

@@ -8,8 +8,8 @@
 //! no live peer. Revert that early guard and this test panics instead of
 //! returning the typed error.
 
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_blocking::ConnectOptions;
+use erly_dist::blocking::ConnectOptions;
+use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
 
 use erly_global_blocking::{GlobalClient, GlobalClientError};

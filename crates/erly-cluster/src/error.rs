@@ -8,10 +8,10 @@
 
 use std::fmt;
 
-use erly_erldist::NodeDownReason;
+use erly_dist::NodeDownReason;
+use erly_dist::rpc::SpawnNotNegotiated;
 use erly_global::GlobalError;
 use erly_net_kernel::NetKernelError;
-use erly_rpc::SpawnNotNegotiated;
 use erly_symbols::NodeNameError;
 
 /// A lightweight printable summary of an unexpected ETF term.
@@ -342,7 +342,7 @@ impl From<GlobalError> for ReplyParseError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_rpc::SpawnNotNegotiated;
+    use erly_dist::rpc::SpawnNotNegotiated;
 
     #[test]
     fn cluster_error_clone_and_eq() {
@@ -431,7 +431,7 @@ pub enum SessionError<E> {
     /// that should still be in flight; the underlying connection was lost.
     ///
     /// `reason` carries the coarse cause, in OTP's `nodedown_reason`
-    /// vocabulary, observed from the [`erly_erldist::DistEvent::Closed`]
+    /// vocabulary, observed from the [`erly_dist::DistEvent::Closed`]
     /// event that purged the pending entry. It is `None` when the drive
     /// loop sees `Status::Unknown` without a `Closed` event in the same
     /// poll batch, which the current state-machine invariants do not

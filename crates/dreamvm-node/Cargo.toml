@@ -13,14 +13,14 @@ distribution = ["dreamvm-distribution/distribution"]
 dist-tls = [
     "distribution",
     "dreamvm-distribution/dist-tls",
-    "dep:erly-erldist-tls-tokio",
+    "erly-dist/tls",
     "dep:rustls",
     "dep:tokio-rustls",
 ]
 dist-quic = [
     "dist-tls",
     "dreamvm-distribution/dist-quic",
-    "dep:erly-erldist-quic",
+    "erly-dist/quic",
 ]
 
 [dependencies]
@@ -30,9 +30,7 @@ dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false,
 dreamvm-distribution = { path = "../dreamvm-distribution", default-features = false }
 # The embedded VM a `NamedVm` runs as a node.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-erly-erldist = { workspace = true }
-erly-erldist-tls-tokio = { workspace = true, optional = true }
-erly-erldist-quic = { workspace = true, optional = true }
+erly-dist = { workspace = true, features = ["tokio"] }
 erly-epmd = { workspace = true, default-features = false, features = ["host", "tokio"] }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
@@ -46,7 +44,6 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-erly-erldist-tokio = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

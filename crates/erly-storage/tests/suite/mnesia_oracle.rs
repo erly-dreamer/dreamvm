@@ -366,7 +366,8 @@ fn oracle_matches_every_fixture() {
         };
         if !openers.contains_key(fixture) {
             let path = dirs.join(fixture);
-            let dir = erly_storage::mnesia::open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
+            let dir = erly_storage::mnesia::open(&path)
+                .unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
             openers.insert(fixture.clone(), dir);
         }
     }

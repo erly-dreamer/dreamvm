@@ -34,11 +34,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
-use erly_erldist_blocking::TickConfig;
-use erly_erldist_tls_blocking::{
+use erly_dist::blocking::TickConfig;
+use erly_dist::blocking::tls::{
     ClientCertVerifier, TlsAcceptOptions, VerifyError, tls_server_config_mutual_auth_from_pem_files,
 };
+use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
 use erly_node_blocking::{
     GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeEvent,
     NodeMode, PeerDirection,
@@ -63,7 +63,7 @@ fn fixtures_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates/")
-        .join("erly-erldist-tls-blocking")
+        .join("erly-dist")
         .join("tests")
         .join("fixtures")
         .join("tls")
@@ -103,7 +103,7 @@ fn otp_tls_node_dials_erly_tls_listener() {
         eprintln!(
             "hint: TLS fixture certs not found under {}; \
              regenerate via the gen_certs module (see \
-             crates/erly-erldist-tls-blocking/tests/fixtures/tls/README.md); \
+             crates/erly-dist/tests/fixtures/tls/README.md); \
              skipping",
             fixtures.display()
         );
@@ -129,7 +129,7 @@ fn otp_tls_node_dials_erly_tls_listener() {
         tick: TickConfig::default(),
         tls: server_cfg,
         check_ip: false,
-        iface_provider: erly_erldist_blocking::system_iface_provider(),
+        iface_provider: erly_dist::blocking::system_iface_provider(),
         dynamic_name_assigner: None,
     };
 

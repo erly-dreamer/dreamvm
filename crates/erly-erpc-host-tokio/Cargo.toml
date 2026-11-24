@@ -21,10 +21,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
-erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-dist = { path = "../erly-dist", features = ["blocking"] }
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]

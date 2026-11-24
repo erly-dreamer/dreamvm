@@ -27,13 +27,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_erpc_host_blocking::{ErpcCall, ErpcHost};
 use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeMode,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,13 +69,13 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture) -> NodeConfig
 fn connect_to_fixture(
     fixture: &OtpFixture,
     local_short: &str,
-) -> (erly_erldist_blocking::DistConnection, Rpc) {
+) -> (erly_dist::blocking::DistConnection, Rpc) {
     fixture
         .connect_live_with_retry(
             local_short,
             Duration::from_secs(15),
             |local, peer, cookie, opts| {
-                let conn = erly_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let conn = erly_dist::blocking::connect(local, peer, cookie, opts).ok()?;
                 let caller =
                     LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
                 Some((conn, Rpc::new(caller, false)))
@@ -115,7 +115,7 @@ fn connect_to_fixture(
 /// cannot complete `connect_node` until we accept).
 #[allow(clippy::too_many_arguments)]
 fn rpc_call(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     node: &mut Node,
     host: &mut ErpcHost,
@@ -163,7 +163,7 @@ fn pump_host(node: &mut Node, host: &mut ErpcHost) -> usize {
 /// Ask OTP to connect to our node, so a subsequent erpc:call lands as an
 /// inbound SPAWN_REQUEST on the connection OTP initiates to us.
 fn trigger_otp_connect_to_node(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     node: &mut Node,
     host: &mut ErpcHost,

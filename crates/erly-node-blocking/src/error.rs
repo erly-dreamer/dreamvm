@@ -1,4 +1,4 @@
-use erly_erldist_blocking::DistBlockingError;
+use erly_dist::blocking::DistBlockingError;
 use erly_symbols::{Atom, NodeName, Pid};
 use thiserror::Error;
 

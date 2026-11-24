@@ -20,15 +20,15 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_tls_blocking::{
+use erly_dist::blocking::tls::{
     AddressFamily, TlsConnectOptions, connect, tls_config_mutual_auth_from_pem_files,
 };
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
+use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec,
     otp_tls::{OtpTlsConfig, TlsVersion},
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::NodeName;
 
 /// Path to the committed TLS fixture directory, relative to the
@@ -44,7 +44,7 @@ fn fixtures_dir() -> std::path::PathBuf {
         .parent()
         .expect("workspace root")
         .join("crates")
-        .join("erly-erldist-tls-blocking")
+        .join("erly-dist")
         .join("tests")
         .join("fixtures")
         .join("tls")
@@ -57,7 +57,7 @@ fn with_tls_boots_node_and_rpc_returns_node_name() {
         eprintln!(
             "hint: TLS fixture certs not found under {}; \
              regenerate via the gen_certs module (see \
-             crates/erly-erldist-tls-blocking/tests/fixtures/tls/README.md); \
+             crates/erly-dist/tests/fixtures/tls/README.md); \
              skipping",
             fixtures.display()
         );

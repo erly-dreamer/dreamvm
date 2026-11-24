@@ -25,8 +25,8 @@
 //! `disc_only_copies` tables are stored as DETS v9 files (`schema.DAT`,
 //! `<tab>.DAT`); `disc_copies` tables are stored as `disk_log`
 //! halt-logs: a `<tab>.DCD` snapshot plus a `<tab>.DCL` redo log that
-//! is replayed on top. This crate composes [`erly_dets`] and
-//! [`erly_disk_log`] to read a whole directory, and also exposes the
+//! is replayed on top. This crate composes [`crate::dets`] and
+//! [`crate::disk_log`] to read a whole directory, and also exposes the
 //! per-file parsers for callers that already hold the bytes.
 //!
 //! If you are coming from Rust and have not worked with mnesia before:
@@ -53,9 +53,9 @@
 //!
 //! ## Related crates
 //!
-//! - [`erly_dets`] - DETS v9 parser, used for `schema.DAT` and
+//! - [`crate::dets`] - DETS v9 parser, used for `schema.DAT` and
 //!   `disc_only_copies` `.DAT` files.
-//! - [`erly_disk_log`] - `disk_log` parser, used for `.DCD` snapshots
+//! - [`crate::disk_log`] - `disk_log` parser, used for `.DCD` snapshots
 //!   and `.DCL` redo logs.
 //! - [`erly_etf`] - decodes the Erlang external term payloads inside
 //!   every mnesia file.
@@ -75,7 +75,6 @@
 //! Tables whose storage class is `ram_copies` or an external backend
 //! have no on-disk file; [`TableView::RamCopies`] and
 //! [`TableView::External`] surface those without fabricating data.
-
 
 mod cstruct;
 mod dcd;

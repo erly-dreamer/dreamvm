@@ -15,7 +15,7 @@ fn options(fixture: &OtpFixture) -> ConnectOptions {
     }
 }
 
-async fn connect(fixture: &OtpFixture) -> PortInfoTokioClient<erly_erldist_tokio::DistConnection> {
+async fn connect(fixture: &OtpFixture) -> PortInfoTokioClient<erly_dist::tokio::DistConnection> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let local = fixture.local_identity("port_info_tokio");
     let peer = fixture.peer_node_name();

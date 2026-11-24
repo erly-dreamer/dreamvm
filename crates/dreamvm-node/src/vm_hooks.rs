@@ -464,8 +464,8 @@ impl CorePeerResolver for NetKernelRequests {
 }
 
 impl CoreCookieResolver for NetKernelRequests {
-    fn cookie_for(&self, peer: &NodeName) -> erly_erldist::AcceptCookieFuture {
-        use erly_erldist::CookieResolverError;
+    fn cookie_for(&self, peer: &NodeName) -> erly_dist::AcceptCookieFuture {
+        use erly_dist::CookieResolverError;
         let (tx, rx) = tokio::sync::oneshot::channel();
         if !self.ask("dreamvm_cookie_request", peer, &self.cookies, tx) {
             return Box::pin(std::future::ready(Ok(None)));

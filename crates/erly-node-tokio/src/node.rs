@@ -19,12 +19,13 @@ use erly_cluster_tokio::ClusterTokioClient;
 use erly_code_tokio::CodeTokioClient;
 use erly_cover_tokio::CoverTokioClient;
 use erly_cprof_tokio::CprofTokioClient;
-use erly_eprof_tokio::EprofTokioClient;
-use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo};
-use erly_erldist_tokio::{
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::{
     AcceptDecision, AcceptOptions, ConnectOptions, DistConnection, DistListener,
     DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
 };
+use erly_dist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo};
+use erly_eprof_tokio::EprofTokioClient;
 use erly_etf::Term;
 use erly_file_tokio::FileTokioClient;
 use erly_fprof_tokio::FprofTokioClient;
@@ -36,7 +37,6 @@ use erly_persistent_term_tokio::PersistentTermTokioClient;
 use erly_pg_tokio::PgClient;
 use erly_port_info_tokio::PortInfoTokioClient;
 use erly_process_info_tokio::ProcessInfoTokioClient;
-use erly_rpc::{LocalCaller, Rpc};
 use erly_supervisor_tokio::SupervisorClient;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 use erly_sys_tokio::SysTokioClient;
@@ -1133,7 +1133,7 @@ impl Node {
 pub struct NodePeerHandle {
     /// The peer node name.
     pub peer_name: NodeName,
-    tx: tokio::sync::mpsc::Sender<erly_erldist::DistMessage>,
+    tx: tokio::sync::mpsc::Sender<erly_dist::DistMessage>,
 }
 
 impl NodePeerHandle {
@@ -1141,7 +1141,7 @@ impl NodePeerHandle {
     ///
     /// Returns `Err` if the peer's drive task has exited or its bounded
     /// outbound queue is full. Yield before retrying a full queue.
-    pub fn send_raw(&self, msg: erly_erldist::DistMessage) -> Result<(), PeerConnError> {
+    pub fn send_raw(&self, msg: erly_dist::DistMessage) -> Result<(), PeerConnError> {
         match self.tx.try_send(msg) {
             Ok(()) => Ok(()),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -1186,7 +1186,7 @@ impl AsyncNodeListener {
 
     async fn accept_handshake(
         &mut self,
-    ) -> Result<erly_erldist_tokio::AcceptedDistHandshake, erly_erldist_tokio::DistTokioError> {
+    ) -> Result<erly_dist::tokio::AcceptedDistHandshake, erly_dist::tokio::DistTokioError> {
         match self {
             Self::Epmd(listener) => listener.accept_handshake().await,
             Self::NoEpmd(listener) => listener.accept_handshake().await,
@@ -1253,7 +1253,7 @@ fn spawn_accept_loop(
                         }
                     });
                 }
-                Err(erly_erldist_tokio::DistTokioError::TooManyPendingHandshakes { .. }) => {
+                Err(erly_dist::tokio::DistTokioError::TooManyPendingHandshakes { .. }) => {
                     time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(error) => {
@@ -1273,9 +1273,9 @@ fn spawn_accept_loop(
     })
 }
 
-fn handshake_error_peer(error: &erly_erldist_tokio::DistTokioError) -> Option<NodeName> {
+fn handshake_error_peer(error: &erly_dist::tokio::DistTokioError) -> Option<NodeName> {
     match error {
-        erly_erldist_tokio::DistTokioError::AcceptRefused { peer, .. } => peer.clone(),
+        erly_dist::tokio::DistTokioError::AcceptRefused { peer, .. } => peer.clone(),
         _ => None,
     }
 }
@@ -1286,7 +1286,7 @@ async fn register_and_spawn_peer(
     conn: DistConnection,
     direction: PeerDirection,
     outbound_queue_capacity: usize,
-) -> tokio::sync::mpsc::Sender<erly_erldist::DistMessage> {
+) -> tokio::sync::mpsc::Sender<erly_dist::DistMessage> {
     let (tx, rx) = tokio::sync::mpsc::channel(outbound_queue_capacity);
     let token = next_peer_token();
     let live = Arc::new(AtomicBool::new(true));
@@ -1381,13 +1381,13 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicBool;
 
-    use erly_erldist::AsyncAdapter;
+    use erly_dist::AsyncAdapter;
 
     use super::*;
 
-    fn raw_message() -> erly_erldist::DistMessage {
+    fn raw_message() -> erly_dist::DistMessage {
         let pid = Pid::new(Atom::known("peer@127.0.0.1"), 1, 0, 1);
-        erly_erldist::DistMessage::GroupLeader {
+        erly_dist::DistMessage::GroupLeader {
             from: pid.clone(),
             to: pid,
         }
@@ -1396,7 +1396,7 @@ mod tests {
     #[test]
     fn handshake_error_peer_extracts_accept_refused_peer() {
         let peer = NodeName::parse("peer@127.0.0.1").expect("valid peer");
-        let error = erly_erldist_tokio::DistTokioError::AcceptRefused {
+        let error = erly_dist::tokio::DistTokioError::AcceptRefused {
             peer: Some(peer.clone()),
             decision: AcceptDecision::Refuse,
         };

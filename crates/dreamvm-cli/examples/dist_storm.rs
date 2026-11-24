@@ -87,10 +87,10 @@
 
 use std::time::{Duration, Instant};
 
-use erly_erldist_tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
+use erly_dist::tokio::rpc::{AsyncClient, DriveError};
+use erly_dist::tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
-use erly_rpc_tokio::{AsyncClient, DriveError};
 use erly_symbols::{Atom, NodeName};
 
 // ---------------------------------------------------------------------------
@@ -241,7 +241,7 @@ async fn run(args: Args) -> Result<(), String> {
         opts.epmd_address = resolved;
     }
 
-    let conn = match erly_erldist_tokio::connect(&identity, &peer_name, &args.cookie, &opts).await {
+    let conn = match erly_dist::tokio::connect(&identity, &peer_name, &args.cookie, &opts).await {
         Ok(c) => c,
         Err(e) => return Err(format!("could not connect to {}: {e}", args.peer)),
     };
@@ -252,7 +252,7 @@ async fn run(args: Args) -> Result<(), String> {
         .ok_or("could not build LocalCaller")?;
     let spawn_negotiated = conn.negotiated_flags().contains(DFlag::Spawn);
     let rpc = Rpc::new(local_for_rpc, spawn_negotiated);
-    let client: AsyncClient<erly_erldist_tokio::DistConnection, StormError> =
+    let client: AsyncClient<erly_dist::tokio::DistConnection, StormError> =
         AsyncClient::spawn(conn, rpc);
 
     // The workload payload: a binary of `--payload` bytes. byte_size/1 returns
@@ -319,7 +319,7 @@ async fn run(args: Args) -> Result<(), String> {
 }
 
 async fn one_call(
-    client: &AsyncClient<erly_erldist_tokio::DistConnection, StormError>,
+    client: &AsyncClient<erly_dist::tokio::DistConnection, StormError>,
     module: &Atom,
     function: &Atom,
     payload: &[u8],

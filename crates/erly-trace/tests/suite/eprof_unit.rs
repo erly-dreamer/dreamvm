@@ -392,8 +392,8 @@ fn out_of_range_hex_escape_surfaces_typed_error() {
 
 #[test]
 fn eprofpid_with_node_builds_pid() {
-    use erly_trace::eprof::EprofPid;
     use erly_symbols::Atom;
+    use erly_trace::eprof::EprofPid;
     let epid = EprofPid {
         node_index: 0,
         id: 84,

@@ -27,9 +27,5 @@ pub mod instrument;
 #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub mod msacc;
 #[cfg(feature = "profilers")]
-#[allow(
-    missing_docs,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc
-)]
+#[allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub mod ttb;

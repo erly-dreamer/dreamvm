@@ -154,7 +154,7 @@ pub use encoding::{
     encode_set_lock_retries_call, encode_sync_call, encode_sync_nodes_call,
     encode_unregister_name_call, encode_whereis_name_call,
 };
-pub use erly_rpc::RpcCall;
+pub use erly_dist::rpc::RpcCall;
 pub use error::GlobalError;
 pub use types::{LockId, LockRetries};
 

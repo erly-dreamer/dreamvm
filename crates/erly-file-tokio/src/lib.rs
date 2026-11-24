@@ -48,23 +48,23 @@ mod error;
 pub use client::{DEFAULT_MAX_BYTES, FileTokioClient};
 pub use error::FileTokioClientError;
 
-pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the workspace types this crate's own public surface hands
 // back, so a caller does not need a second dependency to name
 // something it was given.
+pub use erly_dist::rpc::Rpc;
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 pub use erly_file::{
     Access, FileDateTime, FileError, FileInfo, FileInfoOptions, FileTime, FileTimeFormat, FileType,
     PosixError, TermDescription, WriteFileOption,
 };
-pub use erly_rpc::Rpc;
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_symbols::NodeName;
 
 // Re-export the term and rpc-marker types carried by public error
 // variants (`BadRpc { reason }`, `ZeroCreation`, `SpawnNotNegotiated`) so
 // callers pattern-matching them need no direct `erly-etf` / `erly-rpc`
 // dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};

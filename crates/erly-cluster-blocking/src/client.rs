@@ -3,10 +3,10 @@
 use std::time::Duration;
 
 use erly_cluster::{Session, app, code, ets, process, system};
-use erly_erldist::{HandshakeIdentity, PeerInfo};
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::{HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::{ClusterClientError, map_session_error};
@@ -38,7 +38,7 @@ impl ClusterClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for cluster queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], synthesises the local-caller
+    /// [`erly_dist::blocking::connect`], synthesises the local-caller
     /// identity for the [`Rpc`] state machine, and sets the default per-call
     /// timeout to [`DEFAULT_TIMEOUT`] (5s).
     pub fn connect(
@@ -48,7 +48,7 @@ impl ClusterClient<DistConnection> {
         options: &ConnectOptions,
     ) -> Result<Self, ClusterClientError> {
         let lc = LocalCaller::try_from(local)?;
-        let conn = erly_erldist_blocking::connect(local, peer, cookie, options)?;
+        let conn = erly_dist::blocking::connect(local, peer, cookie, options)?;
         let peer_info = conn.peer().clone();
         Ok(Self::with_adapter(conn, Rpc::new(lc, false), peer_info))
     }

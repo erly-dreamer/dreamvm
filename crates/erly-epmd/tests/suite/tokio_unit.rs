@@ -8,8 +8,8 @@
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 
-use erly_epmd::{NamesEntry, NodeType, PortResponse, Protocol, RegisterRequest};
 use erly_epmd::tokio::{CloseStage, EpmdClient, EpmdTokioError, KillResponse};
+use erly_epmd::{NamesEntry, NodeType, PortResponse, Protocol, RegisterRequest};
 
 // ---------------------------------------------------------------------------
 // Harness helpers

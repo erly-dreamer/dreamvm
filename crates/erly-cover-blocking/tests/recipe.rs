@@ -17,7 +17,7 @@ use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_cover_blocking::{
     AnchorPolicy, CoverConfig, CoverPath, CoverSession, CoverageMode, ModuleFilter,
 };
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_reply, proper_list};
 use erly_symbols::{Atom, Pid};

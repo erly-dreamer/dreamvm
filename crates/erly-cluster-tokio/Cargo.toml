@@ -19,11 +19,9 @@ description = "Async tokio client over erly-cluster::Session for BEAM cluster in
 
 [dependencies]
 erly-cluster = { path = "../erly-cluster", version = "0.1.0" }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
-erly-etf = { workspace = true }
-erly-symbols = { workspace = true }
+erly-dist = { path = "../erly-dist", features = ["tokio"] }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-net-kernel = { path = "../erly-net-kernel", version = "0.1.0" }
 erly-global = { path = "../erly-global", version = "0.1.0" }
 thiserror = { workspace = true }

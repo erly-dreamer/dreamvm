@@ -11,9 +11,9 @@
 
 use std::error::Error as StdError;
 
+use erly_dist::rpc::SpawnNotNegotiated;
+use erly_dist::tokio::rpc::{ClosedReason, DriveError};
 use erly_etf::Term;
-use erly_rpc::SpawnNotNegotiated;
-use erly_rpc_tokio::{ClosedReason, DriveError};
 use erly_symbols::Atom;
 
 pub use erly_etf::TermDescription;
@@ -28,11 +28,11 @@ pub enum CoverTokioClientError {
     /// Connect / dist-handshake failure during
     /// [`CoverTokioClient::connect`](crate::CoverTokioClient::connect).
     #[error("dist connect failed: {0}")]
-    Connect(#[source] erly_erldist_tokio::DistTokioError),
+    Connect(#[source] erly_dist::tokio::DistTokioError),
 
     /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
     ///
-    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    /// [`AsyncAdapter`]: erly_dist::AsyncAdapter
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -146,9 +146,9 @@ pub enum CoverTokioClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 
     /// `code:coverage_support/0` is not exported on the peer, indicating the
     /// peer runs an OTP version older than 27. The native path requires OTP
@@ -211,9 +211,9 @@ impl From<SpawnNotNegotiated> for CoverTokioClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_dist::tokio::rpc::ClosedReason;
     use erly_etf::TermDescription;
     use erly_otp_harness::mock_async::MockAsyncError;
-    use erly_rpc_tokio::ClosedReason;
     use erly_symbols::Atom;
 
     #[test]

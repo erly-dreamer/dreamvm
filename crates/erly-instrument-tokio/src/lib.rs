@@ -97,7 +97,7 @@ mod client;
 mod error;
 
 pub use client::InstrumentTokioClient;
-pub use erly_erldist::AsyncAdapter;
+pub use erly_dist::AsyncAdapter;
 pub use error::InstrumentTokioClientError;
 
 // Re-export AllocationsOptions / CarriersOptions from the blocking sibling
@@ -112,13 +112,13 @@ pub use erly_trace::instrument::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_dist::tokio::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // Re-export the term, identity, and rpc-marker types carried by public
 // fields and error variants (`UnexpectedReply { term }`,
@@ -126,11 +126,11 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // `AllocationsOptions::allocator_types`, `SpawnNotNegotiated`,
 // `ZeroCreation`) so callers need no direct `erly-etf` / `erly-symbols` /
 // `erly-rpc` dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Pid, Port};
 
 // The connection machinery a caller composes with.
-pub use erly_erldist_tokio::DistTokioError;
-pub use erly_rpc::Rpc;
+pub use erly_dist::rpc::Rpc;
+pub use erly_dist::tokio::DistTokioError;
 pub use erly_symbols::NodeName;

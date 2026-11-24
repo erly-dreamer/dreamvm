@@ -10,8 +10,8 @@
 
 #![cfg(feature = "serde")]
 
-use erly_trace::cover::{Bump, CoverItem};
 use erly_symbols::Atom;
+use erly_trace::cover::{Bump, CoverItem};
 
 fn sample_bump() -> Bump {
     Bump {

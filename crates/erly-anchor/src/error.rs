@@ -4,8 +4,8 @@
 //! pattern-matching [`AnchorError::UnexpectedReply`] can name the type
 //! without adding `erly-etf` as a direct dependency.
 
+use erly_dist::rpc::SpawnNotNegotiated;
 use erly_etf::Term;
-use erly_rpc::SpawnNotNegotiated;
 
 // ---------------------------------------------------------------------------
 // ActionFailure
@@ -90,14 +90,14 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     },
 
     /// `erly-rpc` did not complete cleanly (badrpc or node-not-connected).
-    /// Carries the final [`erly_rpc::Status`] at the point the RPC was
+    /// Carries the final [`erly_dist::rpc::Status`] at the point the RPC was
     /// abandoned. `Status::Unknown` means the dist channel closed before
     /// the reply arrived.
     ///
     /// A timeout is represented by [`AnchorError::Timeout`] (with the
     /// call label attached), not by this variant.
     #[error("rpc did not complete: {0:?}")]
-    Rpc(erly_rpc::Status),
+    Rpc(erly_dist::rpc::Status),
 
     /// The caller-side deadline expired before the companion replied.
     ///

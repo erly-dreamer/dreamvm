@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use erly_erldist::HandshakeIdentity;
-use erly_erldist::PeerInfo;
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::HandshakeIdentity;
+use erly_dist::PeerInfo;
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::Rpc;
 use erly_etf::Term;
 use erly_persistent_term::{
     encode_erase_call, encode_get_all_call, encode_get_call, encode_get_default_call,
@@ -12,8 +14,6 @@ use erly_persistent_term::{
     parse_get_default_reply, parse_get_reply, parse_info_reply, parse_put_new_reply,
     parse_put_reply,
 };
-use erly_rpc::Rpc;
-use erly_rpc_blocking::BlockingClient;
 use erly_symbols::NodeName;
 
 use crate::error::PersistentTermClientError;
@@ -40,7 +40,7 @@ impl PersistentTermClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `persistent_term` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

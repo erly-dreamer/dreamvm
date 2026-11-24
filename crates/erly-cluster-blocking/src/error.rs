@@ -9,9 +9,9 @@
 //! connection loss ([`NodeDown`](ClusterClientError::NodeDown)).
 
 use erly_cluster::SessionError;
-use erly_erldist::NodeDownReason;
-use erly_erldist_blocking::DistBlockingError;
-use erly_rpc::ZeroCreation;
+use erly_dist::NodeDownReason;
+use erly_dist::blocking::DistBlockingError;
+use erly_dist::rpc::ZeroCreation;
 
 /// Errors returned by [`crate::ClusterClient`] methods.
 ///
@@ -71,7 +71,7 @@ pub enum ClusterClientError {
     /// not valid for distribution-tier RPC. Surfaced by
     /// [`ClusterClient::connect`] rather than panicking on user-supplied input.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     /// [`ClusterClient::connect`]: crate::ClusterClient::connect
     #[error("handshake identity has creation=0; not valid for distribution-tier RPC")]
     ZeroCreation(#[from] ZeroCreation),

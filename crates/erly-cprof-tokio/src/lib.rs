@@ -96,7 +96,7 @@ mod client;
 mod error;
 
 pub use client::CprofTokioClient;
-pub use erly_erldist::AsyncAdapter;
+pub use erly_dist::AsyncAdapter;
 pub use error::CprofTokioClientError;
 
 // Re-export CprofScope from the blocking sibling so callers need only
@@ -108,13 +108,13 @@ pub use erly_cprof_blocking::{CprofScope, WireEncodeError};
 pub use erly_trace::cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_dist::tokio::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // Re-export the term, identity, and rpc-marker types carried by public
 // fields and error variants (`BadRpc { reason }`, `UnexpectedReply
@@ -122,13 +122,13 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // `CprofFunction::mfa`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
 // pattern-matching them need no direct `erly-etf` / `erly-symbols` /
 // `erly-rpc` dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Mfa};
 
 // The connection machinery a caller composes with: `with_adapter` takes
 // an `Rpc`, `connect` a `NodeName`, and
 // `CprofTokioClientError::Connect` carries the dist error.
-pub use erly_erldist_tokio::DistTokioError;
-pub use erly_rpc::Rpc;
+pub use erly_dist::rpc::Rpc;
+pub use erly_dist::tokio::DistTokioError;
 pub use erly_symbols::NodeName;

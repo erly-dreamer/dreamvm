@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use erly_trace::eprof::{EprofAnalysis, parse};
+use erly_dist::rpc::{LocalCaller, PendingId, Rpc, Status, take_badrpc_reason};
+use erly_dist::tokio::rpc::{AsyncClient, ClosedReason, DEFAULT_RPC_TIMEOUT, ShutdownResult};
+use erly_dist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_eprof_blocking::_internals::{
     duration_to_ms, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
     encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
@@ -10,12 +12,10 @@ use erly_eprof_blocking::_internals::{
     encode_stop_profiling_call, sample_sleep_timeout,
 };
 use erly_eprof_blocking::{EprofPattern, EprofScope};
-use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_file::encode_read_file_call;
-use erly_rpc::{LocalCaller, PendingId, Rpc, Status, take_badrpc_reason};
-use erly_rpc_tokio::{AsyncClient, ClosedReason, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
+use erly_trace::eprof::{EprofAnalysis, parse};
 
 use crate::error::EprofTokioClientError;
 
@@ -75,7 +75,7 @@ fn sanitize_for_path(s: &str) -> String {
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed eprof query surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`EprofTokioClient::connect`].
 ///
 /// ## Lifecycle
@@ -111,11 +111,11 @@ pub struct EprofTokioClient<A: AsyncAdapter + Send + 'static>(
     PeerInfo,
 );
 
-impl EprofTokioClient<erly_erldist_tokio::DistConnection> {
+impl EprofTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], bootstraps the default group leader
+    /// [`erly_dist::tokio::connect`], bootstraps the default group leader
     /// (see struct-level doc), then synthesises the local caller identity.
     ///
     /// The bootstrap runs before the async driver task is spawned so the
@@ -125,9 +125,9 @@ impl EprofTokioClient<erly_erldist_tokio::DistConnection> {
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, EprofTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(EprofTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
@@ -214,7 +214,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ///
     /// Returns the peer's `node()` atom on success.
     pub async fn probe(&self) -> Result<Atom, EprofTokioClientError> {
-        use erly_rpc::RpcEnvelope;
+        use erly_dist::rpc::RpcEnvelope;
         let env = RpcEnvelope {
             module: Atom::from_utf8(b"erlang").expect("statically-known atom"),
             function: Atom::from_utf8(b"node").expect("statically-known atom"),
@@ -1004,7 +1004,7 @@ fn extract_analyze_reply(mut reply: Term) -> Result<bool, EprofTokioClientError>
 
 #[cfg(test)]
 mod tests {
-    use erly_erldist::PeerInfo;
+    use erly_dist::PeerInfo;
     use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
     use erly_symbols::NodeName;
 

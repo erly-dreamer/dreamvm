@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_instrument_blocking::{
     AllocationsOptions, CarriersOptions, InstrumentClient, InstrumentClientError,

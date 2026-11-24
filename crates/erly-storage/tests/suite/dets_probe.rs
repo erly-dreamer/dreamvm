@@ -54,21 +54,21 @@ const CPROF_BYTES: &[u8] =
     include_bytes!("../../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
 
 // ETF family: LIST_EXT outer
-const MSACC_BYTES: &[u8] = include_bytes!("../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
+const MSACC_BYTES: &[u8] =
+    include_bytes!("../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
 
 // ETF family: boot-script
-const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-boot-script/tests/fixtures/start.boot");
+const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-release/tests/fixtures/start.boot");
 
 // disk_log: LOGMAGIC at bytes[0..4]
 const DISK_LOG_BYTES: &[u8] = include_bytes!("../fixtures/disk_log/halt-typical.log");
 
 // ETS snapshot: same disk_log magic
-const ETS_BYTES: &[u8] =
-    include_bytes!("../fixtures/ets/set-typical/snapshot.ets");
+const ETS_BYTES: &[u8] = include_bytes!("../fixtures/ets/set-typical/snapshot.ets");
 
 // Gleam cache: Cap'n Proto packed
 const GLEAM_BYTES: &[u8] =
-    include_bytes!("../../../erly-gleam-cache/tests/fixtures/gleam_external.cache");
+    include_bytes!("../../../erly-syntax/tests/fixtures/gleam_external.cache");
 
 #[test]
 fn probe_false_for_beam_iff() {

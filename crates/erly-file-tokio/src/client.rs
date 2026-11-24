@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_file::{
     FileDateTime, FileInfo, FileInfoOptions, FileTimeFormat, WriteFileOption,
     encode_change_mode_call, encode_change_owner_call, encode_change_time_call,
@@ -14,8 +16,6 @@ use erly_file::{
     parse_list_dir_reply, parse_mutation_reply, parse_read_file_info_reply, parse_read_file_reply,
     parse_read_link_reply,
 };
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::NodeName;
 
 use crate::FileTokioClientError;
@@ -29,15 +29,15 @@ pub struct FileTokioClient<A: AsyncAdapter + Send + 'static>(
     PeerInfo,
 );
 
-impl FileTokioClient<erly_erldist_tokio::DistConnection> {
+impl FileTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, FileTokioClientError> {
-        let connection = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let connection = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(FileTokioClientError::Connect)?;
         let peer_info = connection.peer().clone();

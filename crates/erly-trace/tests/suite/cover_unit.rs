@@ -10,9 +10,9 @@
 //! stay in lockstep with whatever ETF-version compatibility the
 //! workspace pins.
 
-use erly_trace::cover::{Bump, CoverData, CoverError, CoverItem};
 use erly_etf::{Term, encode_with_prefix};
 use erly_symbols::Atom;
+use erly_trace::cover::{Bump, CoverData, CoverError, CoverItem};
 
 // ----- helpers --------------------------------------------------------
 

@@ -17,8 +17,8 @@
 //!
 //! All BIFs have distinct wire shapes; no decoder aliasing.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{Term, etf_map_get_atom_strict, term_to_u64};
-use erly_rpc::take_badrpc_reason;
 
 use crate::error::NetKernelError;
 use crate::types::{

@@ -14,9 +14,9 @@
 //! ("the Session wrapper has its own test file") honest.
 
 use erly_cluster::{Session, SessionError};
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term};
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::{Atom, NodeName};
 use std::time::Duration;
 

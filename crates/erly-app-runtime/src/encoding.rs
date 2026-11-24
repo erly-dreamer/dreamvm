@@ -16,7 +16,7 @@ use erly_symbols::Atom;
 use crate::keys::ApplicationKey;
 use crate::types::{AppEnv, AppTimeout, AppsArg, PidOrModule, RestartType, SetEnvOpts, StartMode};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -345,7 +345,7 @@ pub fn encode_ensure_all_started_with_type_call(
 /// envelope.
 ///
 /// OTP-26.0+. On an older peer this surfaces as a `{badrpc, {'EXIT',
-/// {undef, _}}}` envelope via [`is_badrpc`](erly_rpc::is_badrpc), not a
+/// {undef, _}}}` envelope via [`is_badrpc`](erly_dist::rpc::is_badrpc), not a
 /// decode error.
 ///
 /// Reply is `{ok, Started} | {error, {AppName, Reason}}`.

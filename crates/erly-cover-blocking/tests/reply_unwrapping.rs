@@ -21,7 +21,7 @@ use erly_cover_blocking::{
     AnchorPolicy, CoverClientError, CoverConfig, CoverPath, CoverSession, CoverageMode,
     ModuleFilter,
 };
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_reply, proper_list};
 use erly_symbols::{Atom, Pid};
@@ -478,9 +478,9 @@ fn cluster_error_variant_is_constructible() {
 
 #[test]
 fn spawn_not_negotiated_variant_is_constructible() {
-    // SpawnNotNegotiated wraps erly_rpc::SpawnNotNegotiated.
+    // SpawnNotNegotiated wraps erly_dist::rpc::SpawnNotNegotiated.
     // Verify the error chain round-trips without panicking.
-    let inner = erly_rpc::SpawnNotNegotiated;
+    let inner = erly_dist::rpc::SpawnNotNegotiated;
     let err = CoverClientError::SpawnNotNegotiated(inner);
     let s = err.to_string();
     assert!(s.contains("spawn flag not negotiated"), "{s}");

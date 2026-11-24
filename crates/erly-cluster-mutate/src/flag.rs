@@ -19,8 +19,8 @@
 //!
 //! The `error_handler` flag is not modeled in this crate.
 
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::{BigInt, Sign, Term};
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
@@ -606,7 +606,7 @@ pub fn set_save_calls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_rpc::LocalCaller;
+    use erly_dist::rpc::LocalCaller;
     use erly_symbols::NodeName;
 
     fn test_rpc() -> Rpc {

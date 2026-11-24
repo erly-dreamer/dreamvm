@@ -12,10 +12,10 @@
 //! use std::time::Duration;
 //!
 //! use erly_anchor::{Anchor, CleanupAction};
-//! use erly_rpc::Rpc;
+//! use erly_dist::rpc::Rpc;
 //! use erly_symbols::{Atom, NodeName};
 //!
-//! # fn example(rpc: &mut Rpc, adapter: &mut erly_erldist_blocking::DistConnection) {
+//! # fn example(rpc: &mut Rpc, adapter: &mut erly_dist::blocking::DistConnection) {
 //! let local_node = NodeName::parse("tool@127.0.0.1").unwrap();
 //! let actions = vec![CleanupAction::DeleteEtsTable(Atom::known("my_table"))];
 //!
@@ -94,7 +94,7 @@ pub use anchor::{Anchor, MIN_COMPANION_VERSION, min_cleanup_timeout};
 /// re-exporting the builders avoids duplicating the wire-shape
 /// construction in each one.
 pub use encoding::{args_cleanup_anchor, args_update_anchor};
-pub use erly_erldist::Adapter;
+pub use erly_dist::Adapter;
 pub use error::{
     ActionCountOverflow, ActionFailure, AnchorError, CompanionError, OrphanState, TermDescription,
 };
@@ -105,15 +105,15 @@ pub use types::CleanupAction;
 // `AnchorError::{UnexpectedReply, CleanupFailure, SpawnNotNegotiated}`,
 // `Anchor::anchor_pid`, `args_update_anchor`) so callers need no direct
 // `erly-etf` / `erly-symbols` / `erly-rpc` dependency.
+pub use erly_dist::rpc::SpawnNotNegotiated;
 pub use erly_etf::Term;
-pub use erly_rpc::SpawnNotNegotiated;
 pub use erly_symbols::{Atom, Pid};
 
 // Every `Anchor` entry point is driven by a caller-owned `Rpc`, keyed on
 // the local `NodeName`, and reports an incomplete round-trip as
 // `AnchorError::Rpc(Status)`. All three are spelled by anyone using the
 // handle at all.
-pub use erly_rpc::{Rpc, Status};
+pub use erly_dist::rpc::{Rpc, Status};
 pub use erly_symbols::NodeName;
 
 /// Internal codec helpers re-exported for `erly-anchor-tokio`.

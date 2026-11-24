@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use erly_trace::fprof::{FprofAnalysis, FprofEvent, GcKind, StreamItem, iter_events};
 use erly_symbols::{Mfa, Pid};
 use erly_trace::events::ExceptionClass;
+use erly_trace::fprof::{FprofAnalysis, FprofEvent, GcKind, StreamItem, iter_events};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]

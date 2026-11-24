@@ -20,8 +20,8 @@
 //! - `stop/1`: `ok | {error, Reason}`.
 //!   - `{error, {not_started, App}}` -- app is not running.
 
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::Atom;
 
 use crate::error::{MutateError, ReplyParseError};
@@ -317,7 +317,7 @@ fn parse_stop_reply(mut t: Term, call: &'static str) -> Result<AppStopResult, Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_rpc::LocalCaller;
+    use erly_dist::rpc::LocalCaller;
     use erly_symbols::NodeName;
 
     fn test_rpc() -> Rpc {

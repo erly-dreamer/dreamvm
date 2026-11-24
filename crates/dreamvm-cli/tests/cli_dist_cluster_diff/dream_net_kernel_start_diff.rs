@@ -1368,7 +1368,7 @@ fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
 /// Observe actual inbound frames with a wide separation from the default
 /// divisor, without requiring exact clock-phase or tick-count equality.
 fn assert_tick_intensity_reaches_wire(launch_args: &[&str], program: &str) {
-    use erly_erldist_tokio::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+    use erly_dist::tokio::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
     use erly_symbols::NodeName;
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
@@ -1442,7 +1442,7 @@ fn assert_tick_intensity_reaches_wire(launch_args: &[&str], program: &str) {
                 handshake_timeout: Duration::from_secs(5),
                 ..ConnectOptions::default()
             };
-            let mut connection = erly_erldist_tokio::connect(
+            let mut connection = erly_dist::tokio::connect(
                 &local,
                 &NodeName::parse("tick_subject@127.0.0.1").unwrap(),
                 "tick_cookie",

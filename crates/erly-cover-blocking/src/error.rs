@@ -80,7 +80,7 @@ pub enum CoverClientError {
     /// The underlying connection did not negotiate `DFLAG_SPAWN`; erpc methods
     /// require it.
     #[error("spawn flag not negotiated: {0}")]
-    SpawnNotNegotiated(#[source] erly_rpc::SpawnNotNegotiated),
+    SpawnNotNegotiated(#[source] erly_dist::rpc::SpawnNotNegotiated),
 
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope
     /// that does not map to a cover-specific outcome.

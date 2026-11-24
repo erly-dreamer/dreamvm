@@ -427,12 +427,10 @@ impl EpmdClient {
                 118 => 6usize, // ALIVE2_X_RESP: tag(1) + result(1) + creation(4)
                 121 => 4usize, // ALIVE2_RESP:   tag(1) + result(1) + creation(2)
                 got => {
-                    return Err(EpmdTokioError::Decode(
-                        crate::EpmdError::BadResponseTag {
-                            expected: &[118, 121],
-                            got,
-                        },
-                    ));
+                    return Err(EpmdTokioError::Decode(crate::EpmdError::BadResponseTag {
+                        expected: &[118, 121],
+                        got,
+                    }));
                 }
             };
 

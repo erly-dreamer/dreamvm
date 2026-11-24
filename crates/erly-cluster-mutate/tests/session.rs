@@ -8,9 +8,9 @@
 use std::time::Duration;
 
 use erly_cluster_mutate::{MutateSession, SessionError};
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term};
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::{Atom, NodeName, Pid};
 
 // ---------------------------------------------------------------------------

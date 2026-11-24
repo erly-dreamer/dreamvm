@@ -20,7 +20,7 @@ use dreamvm_distribution::core_dist::{
     core_dist_ctrl_opcode_probe,
 };
 use dreamvm_test_toolchain::OtpInstallation;
-use erly_erldist::{DFlag, DFlags, NodeDownReason};
+use erly_dist::{DFlag, DFlags, NodeDownReason};
 
 struct NoopBody;
 impl AsyncActorBody for NoopBody {

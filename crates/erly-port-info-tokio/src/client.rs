@@ -2,13 +2,13 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_port_info::{
     Item, PortInfo, PortInfoItem, encode_port_info_call_all, encode_port_info_call_item,
     encode_ports_call, parse_port_info_item_reply, parse_port_info_reply, parse_ports_reply,
 };
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{NodeName, Port};
 
 use crate::PortInfoTokioClientError;
@@ -22,7 +22,7 @@ pub struct PortInfoTokioClient<A: AsyncAdapter + Send + 'static>(
     PeerInfo,
 );
 
-impl PortInfoTokioClient<erly_erldist_tokio::DistConnection> {
+impl PortInfoTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and start the async RPC driver.
     ///
     /// A zero local creation is rejected before EPMD lookup or network I/O.
@@ -30,11 +30,11 @@ impl PortInfoTokioClient<erly_erldist_tokio::DistConnection> {
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, PortInfoTokioClientError> {
         let caller =
             LocalCaller::try_from(local).map_err(PortInfoTokioClientError::ZeroCreation)?;
-        let connection = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let connection = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(PortInfoTokioClientError::Connect)?;
         let peer_info = connection.peer().clone();

@@ -114,7 +114,7 @@ mod value_types;
 // a `SpawnOptList` of `SpawnOption`s, `SubstrateEvent::to_term` a `Term`,
 // `monitor` a `MonitorTarget`, `reply_spawn_request` a `Ref`, and the
 // events name peers and processes by `NodeName` / `Pid` / `Atom`.
-pub use erly_erldist::{SpawnOptList, SpawnOption};
+pub use erly_dist::{SpawnOptList, SpawnOption};
 pub use erly_etf::Term;
 pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 

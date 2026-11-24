@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use erly_symbols::{NodeName, Pid, Ref};
 
-use erly_erldist::MonitorTarget;
+use erly_dist::MonitorTarget;
 
 /// Registry of active links between processes.
 ///

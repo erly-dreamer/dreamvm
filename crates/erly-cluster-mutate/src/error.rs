@@ -8,8 +8,8 @@
 
 use std::fmt;
 
-use erly_erldist::NodeDownReason;
-use erly_rpc::SpawnNotNegotiated;
+use erly_dist::NodeDownReason;
+use erly_dist::rpc::SpawnNotNegotiated;
 
 /// A lightweight printable summary of an unexpected ETF term.
 ///
@@ -226,7 +226,7 @@ pub(crate) use erly_etf::describe_term;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_rpc::SpawnNotNegotiated;
+    use erly_dist::rpc::SpawnNotNegotiated;
 
     #[test]
     fn mutate_error_display_invalid_argument() {

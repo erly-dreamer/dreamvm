@@ -39,9 +39,9 @@ pub(crate) fn expect_bool(t: &Term, ctx: &'static str) -> Result<bool, ReplyPars
 /// Every reply parser in this crate owns its term and keeps the reason, so
 /// the consuming form is the only one the crate needs; there is no
 /// borrowing `is_badrpc` delegate. Delegates to the canonical
-/// `erly_rpc::take_badrpc_reason`.
+/// `erly_dist::rpc::take_badrpc_reason`.
 pub(crate) fn take_badrpc_reason(t: &mut Term) -> Option<Term> {
-    erly_rpc::take_badrpc_reason(t)
+    erly_dist::rpc::take_badrpc_reason(t)
 }
 
 /// Extract a `badarg` exception from an OTP `rpc:call` failure reason.

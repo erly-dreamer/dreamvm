@@ -12,8 +12,8 @@
 //! under the name `parse_get_local_members_reply` in `lib.rs`. The encoder
 //! distinguishes the two at the wire level (different function atoms).
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::Term;
-use erly_rpc::take_badrpc_reason;
 use erly_symbols::Pid;
 
 use crate::error::{PgError, describe_term};

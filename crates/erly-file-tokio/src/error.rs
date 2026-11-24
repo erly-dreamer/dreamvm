@@ -2,17 +2,17 @@
 
 use std::error::Error as StdError;
 
+use erly_dist::rpc::SpawnNotNegotiated;
+use erly_dist::tokio::rpc::{ClosedReason, DriveError};
 use erly_etf::Term;
 use erly_file::FileError;
-use erly_rpc::SpawnNotNegotiated;
-use erly_rpc_tokio::{ClosedReason, DriveError};
 
 /// Errors returned by [`FileTokioClient`](crate::FileTokioClient).
 #[derive(Debug, thiserror::Error)]
 pub enum FileTokioClientError {
     /// Distribution connection or handshake failed.
     #[error("dist connect failed: {0}")]
-    Connect(#[source] erly_erldist_tokio::DistTokioError),
+    Connect(#[source] erly_dist::tokio::DistTokioError),
     /// The async adapter failed while driving a call.
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
@@ -50,7 +50,7 @@ pub enum FileTokioClientError {
     },
     /// The handshake identity used creation zero.
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
     /// The background driver ended unexpectedly.
     #[error("async driver task ended unexpectedly during {call}")]
     DriverGone {

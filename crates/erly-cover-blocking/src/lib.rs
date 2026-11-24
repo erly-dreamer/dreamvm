@@ -11,14 +11,14 @@
 //! The session borrows a caller-owned transport (`Rpc` plus an
 //! `Adapter`), so the caller is responsible for opening it first.
 //! `CoverSession::begin` is generic over the adapter, so any
-//! `erly_erldist::Adapter` (blocking TCP, TLS, a pool worker, ...) plugs in.
+//! `erly_dist::Adapter` (blocking TCP, TLS, a pool worker, ...) plugs in.
 //!
 //! ```no_run
 //! use erly_cover_blocking::{
 //!     CoverClientError, CoverConfig, CoverPath, CoverageMode, CoverSession,
 //! };
-//! use erly_erldist::Adapter;
-//! use erly_rpc::{LocalCaller, Rpc};
+//! use erly_dist::Adapter;
+//! use erly_dist::rpc::{LocalCaller, Rpc};
 //! use erly_symbols::NodeName;
 //! use std::num::NonZeroU32;
 //! use std::time::Duration;
@@ -42,7 +42,7 @@
 //!
 //! // Construct the transport the same way you would for any other dist client:
 //! // a LocalCaller carrying the EPMD-negotiated node name + creation, plus an
-//! // Adapter opened against the peer (e.g. erly_erldist_blocking::DistConnection).
+//! // Adapter opened against the peer (e.g. erly_dist::blocking::DistConnection).
 //! # fn _wire(rpc: &mut Rpc) {
 //! let _local = LocalCaller::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
@@ -137,8 +137,8 @@ pub use session::CoverSession;
 // error variants (`InstrumentationFailed { module }`, `AlreadyCovered`,
 // `NotCovered`, `BadRpc { reason }`, `SpawnNotNegotiated`) so callers
 // need no direct `erly-etf` / `erly-symbols` / `erly-rpc` dependency.
+pub use erly_dist::rpc::SpawnNotNegotiated;
 pub use erly_etf::Term;
-pub use erly_rpc::SpawnNotNegotiated;
 pub use erly_symbols::Atom;
 
 // The adapter bound on `CoverSession`, the RPC handle its recipes take,
@@ -148,9 +148,9 @@ pub use erly_symbols::Atom;
 // anchor's overflow marker.
 pub use erly_anchor::ActionCountOverflow;
 pub use erly_cluster_fanout::FleetResult;
-pub use erly_dist_pool_blocking::Pool;
-pub use erly_erldist::Adapter;
-pub use erly_rpc::{LocalCaller, Rpc};
+pub use erly_dist::Adapter;
+pub use erly_dist::pool::blocking::Pool;
+pub use erly_dist::rpc::{LocalCaller, Rpc};
 pub use types::{
     AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig, CoverPath,
     CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage, ModuleFilter,

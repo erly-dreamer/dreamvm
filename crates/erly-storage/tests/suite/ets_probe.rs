@@ -60,8 +60,7 @@ fn probe_true_for_ordered_set() {
 
 // disk_log halt-logs share the magic; probe returns true for them too.
 const HALT_LOG: &[u8] = include_bytes!("../fixtures/disk_log/halt-typical.log");
-const MNESIA_DCL: &[u8] =
-    include_bytes!("../fixtures/disk_log/mnesia-dcl-typical.DCL");
+const MNESIA_DCL: &[u8] = include_bytes!("../fixtures/disk_log/mnesia-dcl-typical.DCL");
 
 #[test]
 fn probe_true_for_halt_log() {
@@ -87,11 +86,12 @@ fn probe_true_for_mnesia_dcl() {
 const BEAM_BYTES: &[u8] = include_bytes!("../../../erly-symbols/tests/fixtures/test_simple.beam");
 const CPROF_BYTES: &[u8] =
     include_bytes!("../../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
-const MSACC_BYTES: &[u8] = include_bytes!("../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
-const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-boot-script/tests/fixtures/start.boot");
+const MSACC_BYTES: &[u8] =
+    include_bytes!("../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
+const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-release/tests/fixtures/start.boot");
 const DETS_BYTES: &[u8] = include_bytes!("../fixtures/dets/set-typical.dets");
 const GLEAM_BYTES: &[u8] =
-    include_bytes!("../../../erly-gleam-cache/tests/fixtures/gleam_external.cache");
+    include_bytes!("../../../erly-syntax/tests/fixtures/gleam_external.cache");
 
 #[test]
 fn probe_false_for_beam_iff() {

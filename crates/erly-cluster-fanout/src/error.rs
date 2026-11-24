@@ -1,7 +1,7 @@
 use std::fmt;
 
 use erly_cluster::{ClusterError, ReplyParseError, SessionError};
-use erly_erldist::NodeDownReason;
+use erly_dist::NodeDownReason;
 use erly_etf::Term;
 
 /// An error that occurred while querying a single peer during a fleet
@@ -59,7 +59,7 @@ pub enum FleetError {
     /// carry a `NodeDownReason`). A caller chasing `PeerGone` by tuning
     /// per-peer timeouts is chasing the wrong signal: the peer was already
     /// gone before the call was sent. Mirrors
-    /// `erly_dist_pool_blocking::FanOutError::PeerGone`.
+    /// `erly_dist::pool::blocking::FanOutError::PeerGone`.
     PeerGone {
         /// The peer that had left the pool before dispatch.
         node: erly_symbols::NodeName,

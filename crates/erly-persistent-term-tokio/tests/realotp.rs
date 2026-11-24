@@ -19,7 +19,7 @@ fn connect_options(fixture: &OtpFixture) -> ConnectOptions {
 
 async fn connect_to_fixture(
     fixture: &OtpFixture,
-) -> PersistentTermTokioClient<erly_erldist_tokio::DistConnection> {
+) -> PersistentTermTokioClient<erly_dist::tokio::DistConnection> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let local = fixture.local_identity("persistent_term_tokio_client");
     let peer = fixture.peer_node_name();

@@ -32,8 +32,8 @@ use erly_cluster::{
         fixation, fixed, info,
     },
 };
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::{Term, decode_with_prefix};
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::NodeName;
 
 const ORACLE_TOML: &str = include_str!("fixtures/cluster_ets_oracle.toml");

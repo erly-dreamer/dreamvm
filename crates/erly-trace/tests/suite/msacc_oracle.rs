@@ -91,8 +91,8 @@ fn oracle_matches_every_fixture() {
 
         let path = fixtures_dir().join(fixture).join("msacc.etf");
         let bytes = fs::read(&path).expect("fixture readable");
-        let data =
-            erly_trace::msacc::parse_bytes(&bytes).unwrap_or_else(|e| panic!("parsing {fixture}: {e}"));
+        let data = erly_trace::msacc::parse_bytes(&bytes)
+            .unwrap_or_else(|e| panic!("parsing {fixture}: {e}"));
 
         // Kind.
         let our_kind = match data.kind() {

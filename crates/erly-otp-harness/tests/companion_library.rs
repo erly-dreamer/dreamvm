@@ -12,9 +12,9 @@
 
 use std::time::{Duration, Instant};
 
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,7 +32,7 @@ fn rpc_call(
     let peer = fixture.peer_node_name();
     let opts = fixture.connect_options();
 
-    let mut conn = erly_erldist_blocking::connect(&identity, &peer, fixture.cookie(), &opts)
+    let mut conn = erly_dist::blocking::connect(&identity, &peer, fixture.cookie(), &opts)
         .expect("dist connect");
     let caller = LocalCaller::try_from(&identity).expect("nonzero creation from local_identity");
     let mut rpc = Rpc::new(caller, false);

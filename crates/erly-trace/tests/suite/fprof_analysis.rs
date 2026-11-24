@@ -35,9 +35,9 @@
 //!   - foo/0: cnt=1, own=30µs, acc=30µs
 //!   - bar/0: cnt=1, own=50µs, acc=50µs
 
-use erly_trace::fprof::{FprofAnalysis, FprofEvent, FprofMfaArgs};
 use erly_symbols::{Atom, Mfa, Pid};
 use erly_trace::events::Timestamp;
+use erly_trace::fprof::{FprofAnalysis, FprofEvent, FprofMfaArgs};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------

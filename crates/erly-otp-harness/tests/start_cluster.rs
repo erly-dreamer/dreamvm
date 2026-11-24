@@ -13,9 +13,9 @@
 
 use std::time::{Duration, Instant};
 
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{OtpClusterSpec, OtpFixture, OtpNodeSpec};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,14 +28,14 @@ fn erlang_nodes(fixture: &OtpFixture) -> Vec<String> {
     let mut opts = fixture.connect_options();
     opts.connect_timeout = Duration::from_secs(5);
 
-    let mut conn = erly_erldist_blocking::connect(&identity, &peer, fixture.cookie(), &opts)
+    let mut conn = erly_dist::blocking::connect(&identity, &peer, fixture.cookie(), &opts)
         .expect("dist connect for erlang:nodes()");
     let caller = LocalCaller::try_from(&identity).expect("nonzero creation from local_identity");
     let mut rpc = Rpc::new(caller, false);
 
     // erlang:nodes() with no arguments.
     let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
-    erly_erldist_blocking::DistConnection::send(&mut conn, msg).expect("send erlang:nodes() RPC");
+    erly_dist::blocking::DistConnection::send(&mut conn, msg).expect("send erlang:nodes() RPC");
 
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -299,7 +299,7 @@ fn code_which(fixture: &OtpFixture, module: &str) -> Term {
     let peer = fixture.peer_node_name();
     let opts = fixture.connect_options();
 
-    let mut conn = erly_erldist_blocking::connect(&identity, &peer, fixture.cookie(), &opts)
+    let mut conn = erly_dist::blocking::connect(&identity, &peer, fixture.cookie(), &opts)
         .expect("dist connect for code:which/1");
     let caller = LocalCaller::try_from(&identity).expect("nonzero creation from local_identity");
     let mut rpc = Rpc::new(caller, false);
@@ -314,7 +314,7 @@ fn code_which(fixture: &OtpFixture, module: &str) -> Term {
             tail: Box::new(Term::Nil),
         },
     );
-    erly_erldist_blocking::DistConnection::send(&mut conn, msg).expect("send code:which/1 RPC");
+    erly_dist::blocking::DistConnection::send(&mut conn, msg).expect("send code:which/1 RPC");
 
     let deadline = Instant::now() + TIMEOUT;
     loop {

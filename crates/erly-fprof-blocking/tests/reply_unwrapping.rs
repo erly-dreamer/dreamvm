@@ -23,14 +23,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
+use erly_dist::blocking::rpc::BlockingClient;
 use erly_etf::Term;
 use erly_fprof_blocking::_internals::bootstrap_default_gleader;
 use erly_fprof_blocking::{
     FprofClient, FprofClientError, FprofProcs, FprofServerIdentity, FprofStartOutcome,
 };
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
-use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, Pid};
 
 fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {

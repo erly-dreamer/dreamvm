@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, take_badrpc_reason};
+use erly_dist::tokio::rpc::{AsyncClient, ClosedReason, ShutdownResult};
+use erly_dist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_fprof_blocking::_internals::{
     duration_to_ms, encode_profile0_call, encode_profile1_call, encode_sleep_call,
@@ -10,8 +12,6 @@ use erly_fprof_blocking::_internals::{
     sample_sleep_timeout,
 };
 use erly_fprof_blocking::{FprofProcs, FprofServerIdentity, FprofStartOutcome};
-use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, take_badrpc_reason};
-use erly_rpc_tokio::{AsyncClient, ClosedReason, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::FprofTokioClientError;
@@ -27,7 +27,7 @@ pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
 /// are well within this budget; the profile step is the one that can
 /// take meaningful time on large traces.
 ///
-/// Wider than the canonical [`erly_rpc_tokio::DEFAULT_RPC_TIMEOUT`]
+/// Wider than the canonical [`erly_dist::tokio::rpc::DEFAULT_RPC_TIMEOUT`]
 /// (5s); named distinctly so the canonical symbol is not shadowed.
 ///
 /// For `sample(filename, procs, duration)` the sleep leg uses
@@ -41,7 +41,7 @@ pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed fprof query surface. Generic over the control-plane adapter so tests
 /// can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`FprofTokioClient::connect`].
 ///
 /// ## Lifecycle
@@ -63,11 +63,11 @@ pub struct FprofTokioClient<A: AsyncAdapter + Send + 'static>(
     PeerInfo,
 );
 
-impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
+impl FprofTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then probes the peer for its
+    /// [`erly_dist::tokio::connect`], then probes the peer for its
     /// `user` group-leader pid and installs it as the default group
     /// leader for subsequent RPCs. fprof's `profile/0,1` writes progress
     /// output to the calling process's `group_leader()`; the synthesised
@@ -92,9 +92,9 @@ impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, FprofTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(FprofTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

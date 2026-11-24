@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use erly_cprof_tokio::{CprofScope, CprofTokioClient, CprofTokioClientError};
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::{BigInt, Sign, Term};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;

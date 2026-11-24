@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason};
+use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason};
 use erly_symbols::{NodeName, Pid};
 use tokio::sync::{Mutex, mpsc};
 
@@ -16,7 +16,7 @@ use crate::core::NodeCore;
 /// `Node::start_<family>_tokio` methods. Outbound messages share the peer
 /// task's ordered connection queue. Inbound replies arrive on a private route
 /// keyed by this adapter's real local pid, with alias replies correlated by
-/// the embedded [`erly_rpc::Rpc`] state machine.
+/// the embedded [`erly_dist::rpc::Rpc`] state machine.
 ///
 /// Dropping the adapter unregisters its pid route and tears down its mailbox
 /// as a normally exiting process. A peer disconnect delivers one typed

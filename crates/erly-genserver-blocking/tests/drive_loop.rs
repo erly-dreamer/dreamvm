@@ -10,10 +10,10 @@
 
 use std::time::Duration;
 
-use erly_erldist::{DistEvent, DistMessage};
-use erly_erldist_blocking::{
+use erly_dist::blocking::{
     ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole, connect_at,
 };
+use erly_dist::{DistEvent, DistMessage};
 use erly_etf::Term;
 use erly_genserver_blocking::{
     ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, SysReply, Timeout,

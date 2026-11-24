@@ -1,6 +1,6 @@
 //! Peer-free zero-creation guard test.
 
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
 use erly_sys_tokio::{ConnectOptions, SysTokioClient, SysTokioClientError};
 

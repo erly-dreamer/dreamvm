@@ -30,10 +30,10 @@ use erly_anchor::{
     CleanupAction, MIN_COMPANION_VERSION, args_cleanup_anchor, args_update_anchor,
     min_cleanup_timeout,
 };
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::decoding::{
@@ -53,7 +53,7 @@ use crate::error::AnchorTokioClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed anchor session surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`AsyncAnchorClient::connect`].
 ///
 /// ## Lifecycle
@@ -86,20 +86,20 @@ pub struct AsyncAnchorClient<A: AsyncAdapter + Send + 'static> {
     action_count: usize,
 }
 
-impl AsyncAnchorClient<erly_erldist_tokio::DistConnection> {
+impl AsyncAnchorClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for anchor management.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`] then synthesises the local caller
+    /// [`erly_dist::tokio::connect`] then synthesises the local caller
     /// identity. Call [`install`](Self::install) next to load the companion
     /// and spawn the peer-side anchor process.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, AnchorTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(AnchorTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
@@ -447,7 +447,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
         };
         // Check the `{badrpc, {'EXIT', {undef, _}}}` shape BEFORE calling
         // `decode_version`, so the outer-envelope detection uses the canonical
-        // `erly_rpc::is_badrpc` helper (composed inside `is_badrpc_undef`)
+        // `erly_dist::rpc::is_badrpc` helper (composed inside `is_badrpc_undef`)
         // rather than re-extracting `reason` from the `BadRpc` variant.
         if is_badrpc_undef(&reply) {
             return Ok(ProbeOutcome::NotLoaded);
@@ -644,7 +644,7 @@ fn otp_range(beams: &[erly_beam::companion::CompanionBeam]) -> (u32, u32) {
 /// it in `{'EXIT', {undef, _}}`, and the outer `{badrpc, _}` envelope
 /// comes from `execute_call/3`).
 ///
-/// Composes with [`erly_rpc::is_badrpc`] for the outer envelope check so
+/// Composes with [`erly_dist::rpc::is_badrpc`] for the outer envelope check so
 /// the outer-unwrap logic is not duplicated here.
 fn is_badrpc_undef(reply: &Term) -> bool {
     // Unwrap the outer {badrpc, Reason} envelope via the canonical helper.

@@ -17,7 +17,7 @@
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points

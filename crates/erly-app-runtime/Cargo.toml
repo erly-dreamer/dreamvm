@@ -15,9 +15,9 @@ description = "Sans-io codec over the application BIF family"
 # and open questions.
 
 [dependencies]
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-dist = { path = "../erly-dist" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

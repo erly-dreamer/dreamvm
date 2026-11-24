@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction};
 use erly_cluster_fanout::{FleetError, FleetResult};
-use erly_dist_pool_blocking::{
+use erly_dist::pool::blocking::{
     FanOutError, FanOutResult, PeerSnapshot, PeerState, Pool, PoolError,
 };
-use erly_erldist::{Adapter, DistMessage};
+use erly_dist::rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
+use erly_dist::{Adapter, DistMessage};
 use erly_etf::{Term, TermDescription};
-use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverClientError;
@@ -57,16 +57,16 @@ fn drive_pending<A: Adapter>(
     timeout: Duration,
     context: &'static str,
 ) -> Result<Term, CoverClientError> {
-    erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        erly_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
+    erly_dist::blocking::rpc::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        erly_dist::blocking::rpc::DriveError::Timeout => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::Atom("timeout".to_owned()),
         },
-        erly_rpc_blocking::DriveError::NodeDown => CoverClientError::UnexpectedReply {
+        erly_dist::blocking::rpc::DriveError::NodeDown => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::OtherShape,
         },
-        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
+        erly_dist::blocking::rpc::DriveError::Adapter(e) => CoverClientError::Adapter {
             source: Box::new(e),
         },
     })
@@ -735,7 +735,7 @@ fn fan_to_fleet<T>(fan: FanOutResult<Result<T, CoverClientError>, FanOutError>) 
 
 #[cfg(test)]
 mod tests {
-    use erly_dist_pool_blocking::{FanOutError, FanOutResult, PeerSnapshot, PeerState};
+    use erly_dist::pool::blocking::{FanOutError, FanOutResult, PeerSnapshot, PeerState};
     use erly_etf::Term;
     use erly_symbols::{Atom, NodeName};
 

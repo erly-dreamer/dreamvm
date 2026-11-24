@@ -47,7 +47,7 @@
 //! - `allow/1` extends the peer's allow-list (which nodes may connect).
 //! - `setopts/2` sets inet socket options on a connected node's
 //!   distribution socket, or on all future connections (target `new`).
-//!   The typed option list comes from [`erly_inet_opts::InetOpt`], whose
+//!   The typed option list comes from [`erly_dist::inet_opts::InetOpt`], whose
 //!   argument types are re-exported here for convenience.
 //!
 //! **Sans-io** means these are pure encode/decode functions. You call
@@ -124,7 +124,7 @@ pub use types::{
 // Re-export the `setopts` argument types so callers can name the inet
 // option model without adding `erly-inet-opts` as a direct dep. The
 // `net_kernel:setopts/2` codec (`encode_setopts_call`) takes `&[InetOpt]`.
-pub use erly_inet_opts::{Active, Deliver, InetOpt, Linger, Mode, Packet, SendTimeout};
+pub use erly_dist::inet_opts::{Active, Deliver, InetOpt, Linger, Mode, Packet, SendTimeout};
 
 // Re-export `Pid` from `erly-symbols` so callers of
 // `encode_dflag_unicode_io_call` can name its argument type without adding

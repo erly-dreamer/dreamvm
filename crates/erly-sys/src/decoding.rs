@@ -17,10 +17,10 @@
 //!   `sys:change_code/4`.
 //! - [`decode_datetime`]: decodes an OTP `calendar:datetime()` term.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{
     Term, TermDescription, describe_term, expect_nonneg_integer, expect_tuple_ref, term_to_u64,
 };
-use erly_rpc::take_badrpc_reason;
 
 use crate::error::SysError;
 use crate::types::{DateTime, LogReply, Statistics, StatisticsReply, SysState, SysStatus};

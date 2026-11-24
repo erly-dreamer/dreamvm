@@ -103,7 +103,7 @@ mod error;
 mod wire;
 
 pub use client::MsaccTokioClient;
-pub use erly_erldist::AsyncAdapter;
+pub use erly_dist::AsyncAdapter;
 pub use error::MsaccTokioClientError;
 
 // Re-export erly-msacc public types so callers get the full typed
@@ -113,25 +113,25 @@ pub use erly_trace::msacc::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_dist::tokio::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // Re-export Term and the rpc identity types that appear in public error
 // variants so callers can name them without adding direct deps.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
 // The connection machinery a caller composes with, plus the codec error
 // `MsaccTokioClientError::Decode` sources.
-pub use erly_erldist_tokio::DistTokioError;
-pub use erly_trace::msacc::MsaccError;
-pub use erly_rpc::Rpc;
+pub use erly_dist::rpc::Rpc;
+pub use erly_dist::tokio::DistTokioError;
 pub use erly_symbols::NodeName;
+pub use erly_trace::msacc::MsaccError;
 
 // `MsaccError::Etf` carries `DecodeError`; the sibling re-exports match.
 pub use erly_etf::DecodeError;
@@ -146,5 +146,5 @@ pub mod _internals {
     pub use crate::wire::{
         RpcEnvelope, encode_available_call, encode_start_call, encode_stats_call,
     };
-    pub use erly_rpc_tokio::DEFAULT_RPC_TIMEOUT;
+    pub use erly_dist::tokio::rpc::DEFAULT_RPC_TIMEOUT;
 }

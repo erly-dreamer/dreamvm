@@ -18,11 +18,11 @@ description = "The NodeSubstrate trait: a sans-io seam so OTP-service hosts work
 # `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-dist = { path = "../erly-dist" }
 
 [dev-dependencies]
-erly-erldist = { path = "../erly-erldist", version = "0.1.0", features = ["test-helpers"] }
+erly-dist = { path = "../erly-dist", features = ["test-helpers"] }
 
 [lints]

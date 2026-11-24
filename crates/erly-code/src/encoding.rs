@@ -60,7 +60,7 @@ use erly_symbols::Atom;
 
 use crate::types::{AtomicLoadItem, DocSource, PathCache, PathNameOrDir};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points

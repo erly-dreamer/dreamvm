@@ -1,7 +1,7 @@
 //! RPC envelope encoding for the cprof BIF calls.
 //!
 //! Each function returns an `RpcEnvelope` ready to feed to
-//! `erly_rpc::Rpc::call`. Args follow the OTP wire convention:
+//! `erly_dist::rpc::Rpc::call`. Args follow the OTP wire convention:
 //! a proper Erlang list of the positional arguments.
 //!
 //! Reference: `lib/tools/src/cprof.erl`.
@@ -34,7 +34,7 @@ use erly_symbols::Atom;
 
 use crate::scope::CprofScope;
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 /// Encode-side error from the wire layer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

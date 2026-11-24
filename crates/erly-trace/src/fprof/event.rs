@@ -3,9 +3,9 @@
 //! Variants mirror the `trace_ts` tags consumed by
 //! `fprof:trace_handler/4`.
 
+use crate::events::{ExceptionClass, Timestamp};
 use erly_etf::Term;
 use erly_symbols::{Atom, Mfa, Pid};
-use crate::events::{ExceptionClass, Timestamp};
 
 /// One event from an fprof trace file.
 #[derive(Debug, Clone, PartialEq, Eq)]

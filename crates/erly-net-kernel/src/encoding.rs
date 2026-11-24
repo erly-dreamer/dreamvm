@@ -32,11 +32,11 @@
 //! - `allow/1` line 266 (spec lines 264-265)
 //! - `setopts/2` lines 3006-3007 (spec lines 3001-3004)
 
+use erly_dist::inet_opts::{InetOpt, opts_to_term};
 use erly_etf::{BigInt, Sign, Term};
-use erly_inet_opts::{InetOpt, opts_to_term};
 use erly_symbols::{Atom, Pid};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -217,7 +217,7 @@ pub fn encode_allow_call(nodes: Vec<Atom>) -> RpcEnvelope {
 /// `inet_dist_listen_options` / `inet_dist_connect_options` kernel config
 /// parameters -- `net_kernel.erl` `setopts_new_1/3` lines 3031-3049).
 /// `opts` is the typed inet-option list; it is encoded via
-/// [`erly_inet_opts::opts_to_term`] into the `{Name, Value}` tuple list that
+/// [`erly_dist::inet_opts::opts_to_term`] into the `{Name, Value}` tuple list that
 /// `inet:setopts/2` expects.
 ///
 /// Returns `ok`, `{error, Reason}` (`Reason` an `inet:posix()` atom,

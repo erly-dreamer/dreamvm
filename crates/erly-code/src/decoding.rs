@@ -50,8 +50,8 @@
 //! Any unexpected shape returns a typed error carrying a
 //! `TermDescription` of the bad term; no value is synthesised.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{Term, into_binary, into_list, into_tuple};
-use erly_rpc::take_badrpc_reason;
 
 use crate::error::{CodeError, describe_term};
 use crate::types::{

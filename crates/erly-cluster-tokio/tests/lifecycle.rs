@@ -16,7 +16,7 @@
 //!   all five methods (`net_kernel_state`, `net_ticktime`, `peer_node_name`,
 //!   `globally_registered_names`, `whereis_globally`).
 
-use erly_erldist::{DistEvent, DistMessage, MonitorTarget, NodeDownReason};
+use erly_dist::{DistEvent, DistMessage, MonitorTarget, NodeDownReason};
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, MockAsyncError, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid, Ref};

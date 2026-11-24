@@ -1,8 +1,8 @@
 //! Internal connection abstraction: a homogeneous plaintext or TLS dist peer.
 //!
 //! `PeerConn` lets [`crate::node::Node`] hold either a
-//! [`erly_erldist_blocking::DistConnection`] or a
-//! [`erly_erldist_tls_blocking::TlsDistConnection`] in the same
+//! [`erly_dist::blocking::DistConnection`] or a
+//! [`erly_dist::blocking::tls::TlsDistConnection`] in the same
 //! [`crate::peers::PeerEntry`] without making `Node` / `NodePeerHandle` /
 //! the `start_<family>_blocking` constructors generic.
 //!
@@ -14,16 +14,16 @@
 //! all inbound connections from that listener are wrapped in the matching
 //! `PeerConn` variant. Mixed-variant peers cannot occur by construction.
 //! Outbound connections also follow the node's transport (TLS nodes call
-//! `erly_erldist_tls_blocking::connect_at`; plaintext nodes call the
+//! `erly_dist::blocking::tls::connect_at`; plaintext nodes call the
 //! plaintext `connect_at`). The enum is a naming convenience, not a
 //! mixed-protocol multiplexer.
 
 use std::fmt;
 use std::time::Duration;
 
-use erly_erldist::{Adapter, DFlags, DistEvent, DistMessage, PeerInfo};
-use erly_erldist_blocking::{DistBlockingError, DistConnection, PipeWaker};
-use erly_erldist_tls_blocking::{TlsDistBlockingError, TlsDistConnection};
+use erly_dist::blocking::tls::{TlsDistBlockingError, TlsDistConnection};
+use erly_dist::blocking::{DistBlockingError, DistConnection, PipeWaker};
+use erly_dist::{Adapter, DFlags, DistEvent, DistMessage, PeerInfo};
 
 // ---------------------------------------------------------------------------
 // PeerConnError
@@ -32,7 +32,7 @@ use erly_erldist_tls_blocking::{TlsDistBlockingError, TlsDistConnection};
 /// Error type for a [`Node`](crate::Node) connection, covering both plaintext
 /// and TLS dist peers.
 ///
-/// Used as the [`erly_erldist::Adapter::Error`] type on [`NodePeerHandle`].
+/// Used as the [`erly_dist::Adapter::Error`] type on [`NodePeerHandle`].
 /// Keeps the typed inner errors intact rather than stringifying them, so
 /// callers can downcast via [`Error::source`](std::error::Error::source) to
 /// recover the underlying plaintext or TLS error.

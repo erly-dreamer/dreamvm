@@ -19,7 +19,7 @@
 //! these tests drive that codec directly (no live `erl` node needed), the same
 //! encoder DREAM's outbound dist path uses, and pin the OTP layout.
 
-use erly_erldist::{Connection, DFlag, DFlags, FRAGMENT_SIZE};
+use erly_dist::{Connection, DFlag, DFlags, FRAGMENT_SIZE};
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
@@ -43,7 +43,7 @@ fn encode_large_reg_send() -> Vec<u8> {
     let from = Pid::new(Atom::known("dream@127.0.0.1"), 1, 0, 1);
     let to_name = Atom::known("rex");
 
-    let msg = erly_erldist::DistMessage::RegSend {
+    let msg = erly_dist::DistMessage::RegSend {
         from,
         to_name,
         message: payload,

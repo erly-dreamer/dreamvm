@@ -4,7 +4,9 @@ use erly_etf::{Term, term_to_u64};
 use erly_symbols::Atom;
 
 use crate::msacc::error::MsaccError;
-use crate::msacc::types::{MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType};
+use crate::msacc::types::{
+    MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType,
+};
 
 pub(crate) fn parse_term_inner(mut term: Term) -> Result<MsaccData, MsaccError> {
     let elements = match &mut term {

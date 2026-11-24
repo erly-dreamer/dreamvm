@@ -4,7 +4,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use erly_erldist::Adapter;
+use erly_dist::Adapter;
+use erly_dist::rpc::{GleaderSlot, Rpc, Status};
 use erly_etf::Term;
 use erly_io_host_blocking::{IoHost, IoRequest, IoSink, handle_mailbox_event};
 use erly_node_blocking::{
@@ -12,7 +13,6 @@ use erly_node_blocking::{
     NodePeerHandle,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
-use erly_rpc::{GleaderSlot, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
 fn fixture_epmd_opts(fixture: &OtpFixture) -> erly_epmd::blocking::ConnectOptions {

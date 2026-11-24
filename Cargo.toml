@@ -38,19 +38,17 @@ members = [
     "crates/erly-core-erlang",
     "crates/erly-crashdump",
     "crates/erly-dialect",
-    "crates/erly-dist-pool-blocking",
-    "crates/erly-dist-pool-tokio",
-    "crates/erly-dist-pool-types",
+    "crates/erly-dist",
+    "crates/erly-edoc",
+    "crates/erly-ei-print",
+    "crates/erly-ei-term",
+    "crates/erly-elixir-dbgi",
+    "crates/erly-elixir-quoted",
+    "crates/erly-elixir-spec",
     "crates/erly-epmd",
     "crates/erly-erl-ast",
     "crates/erly-erl-rewrite",
     "crates/erly-erl-term",
-    "crates/erly-erldist",
-    "crates/erly-erldist-blocking",
-    "crates/erly-erldist-quic",
-    "crates/erly-erldist-tls-blocking",
-    "crates/erly-erldist-tls-tokio",
-    "crates/erly-erldist-tokio",
     "crates/erly-erpc-host-blocking",
     "crates/erly-erpc-host-core",
     "crates/erly-erpc-host-tokio",
@@ -71,7 +69,6 @@ members = [
     "crates/erly-global-host-core",
     "crates/erly-global-host-tokio",
     "crates/erly-global-tokio",
-    "crates/erly-inet-opts",
     "crates/erly-instrument-blocking",
     "crates/erly-instrument-tokio",
     "crates/erly-io-host-blocking",
@@ -103,9 +100,11 @@ members = [
     "crates/erly-process-info",
     "crates/erly-process-info-blocking",
     "crates/erly-process-info-tokio",
-    "crates/erly-rpc",
-    "crates/erly-rpc-blocking",
-    "crates/erly-rpc-tokio",
+    "crates/erly-project",
+    "crates/erly-project-lock",
+    "crates/erly-project-probe",
+    "crates/erly-release",
+    "crates/erly-relup",
     "crates/erly-source",
     "crates/erly-spec",
     "crates/erly-spec-lower",
@@ -272,7 +271,14 @@ erly-file-host-core = { path = "crates/erly-file-host-core" }
 # Phase 1 tempdir support for dreamvm-bif-file dev-deps.
 tempfile = "3"
 erly-system-info = { path = "crates/erly-system-info" }
-erly-erldist-quic = { path = "crates/erly-erldist-quic" }
+erly-erl-ast = { path = "crates/erly-erl-ast" }
+erly-types = { path = "crates/erly-types" }
+erly-spec = { path = "crates/erly-spec" }
+erly-spec-lower = { path = "crates/erly-spec-lower" }
+erly-elixir-dbgi = { path = "crates/erly-elixir-dbgi" }
+erly-elixir-spec = { path = "crates/erly-elixir-spec" }
+erly-gleam-cache = { path = "crates/erly-gleam-cache" }
+erly-behaviours = { path = "crates/erly-behaviours" }
 
 # Build-time and runtime workspace deps. New entries land here as
 # crates require them; pinning is policy and the rationale belongs in
@@ -322,20 +328,10 @@ fancy-regex = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
-# Base dist crate, for the public `NodeDownReason` carried by
-# `DistEvent::Closed` (the tokio facade re-exports DistEvent but not its reason
-# type, so the wire crate names it from the base crate to map a disconnect to a
-# nodedown cause). erly PR `nodedown-reason-reexport` adds the facade re-export.
-erly-erldist = { path = "crates/erly-erldist" }
+# Erlang distribution protocol, RPC, inet_opts, pools, and transports.
+erly-dist = { path = "crates/erly-dist" }
 # OTP erl_crash.dump text reader, encoder, and structured CBOR schemas.
 erly-crashdump = { path = "crates/erly-crashdump" }
-erly-erldist-tokio = { path = "crates/erly-erldist-tokio" }
-# TLS distribution transport (-proto_dist inet_tls equivalent). The TLS
-# sibling of erly-erldist-tokio: same dist handshake + codec, run over a
-# tokio-rustls socket with mTLS + check_ip peer authentication.
-erly-erldist-tls-tokio = { path = "crates/erly-erldist-tls-tokio" }
-erly-rpc = { path = "crates/erly-rpc" }
-erly-rpc-tokio = { path = "crates/erly-rpc-tokio" }
 erly-node-substrate = { path = "crates/erly-node-substrate" }
 # Substrate-generic gen_server core. DREAM is a bring-your-own-
 # runtime consumer -- it links the core directly (NOT the erly-genserver-

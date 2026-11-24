@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use erly_erldist::HandshakeIdentity;
-use erly_erldist::PeerInfo;
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::HandshakeIdentity;
+use erly_dist::PeerInfo;
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::Rpc;
 use erly_etf::Term;
-use erly_rpc::Rpc;
-use erly_rpc_blocking::BlockingClient;
 use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildSpec, ChildSpecValidation, RestartChildOk,
     StartChildResult, SupervisorTimeout, encode_check_childspecs_call,
@@ -44,7 +44,7 @@ impl SupervisorClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `supervisor` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

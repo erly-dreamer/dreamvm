@@ -17,7 +17,9 @@
 use erly_symbols::{Atom, Mfa};
 
 use crate::eprof::error::EprofError;
-use crate::eprof::types::{EprofAnalysis, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow};
+use crate::eprof::types::{
+    EprofAnalysis, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
+};
 
 /// Parse eprof analysis text (sans-io).
 pub(crate) fn parse_text(text: &str) -> Result<EprofAnalysis, EprofError> {

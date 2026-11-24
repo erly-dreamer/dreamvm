@@ -127,7 +127,7 @@ mod limits;
 mod recipe;
 mod session;
 
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::TraceClientError;
 pub use recipe::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
@@ -153,14 +153,14 @@ pub mod _recipe_internals {
 }
 
 // Re-export upstream types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the workspace types this crate's own public surface hands
 // back, so a caller does not need a second dependency to name
 // something it was given.
+pub use erly_dist::rpc::{Rpc, RpcEnvelope, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{Rpc, RpcEnvelope, ZeroCreation};
 pub use erly_symbols::{Atom, NodeName, Pid};
 pub use erly_trace::events::TraceEvent;
 pub use erly_tracer_client::TracerError;
@@ -168,4 +168,4 @@ pub use erly_tracer_client::TracerError;
 // `TraceClientError::SpawnNotNegotiated` carries this as its `#[source]`,
 // so callers matching on it need to be able to name it without adding
 // `erly-rpc` as a direct dep.
-pub use erly_rpc::SpawnNotNegotiated;
+pub use erly_dist::rpc::SpawnNotNegotiated;

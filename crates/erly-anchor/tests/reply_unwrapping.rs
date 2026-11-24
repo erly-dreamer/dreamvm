@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use erly_erldist::{Adapter, DistEvent, DistMessage};
+use erly_dist::{Adapter, DistEvent, DistMessage};
 use erly_etf::Term;
 use erly_otp_harness::mock::{
     MockAdapter, MockError, MockWaker, atom_term, charlist, mock_rpc, ok_reply,
@@ -691,7 +691,7 @@ fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
 /// adoption. Exercising the conversion pins the variant routing.
 #[test]
 fn spawn_not_negotiated_converts_into_anchor_error() {
-    let err: AnchorError<std::io::Error> = erly_rpc::SpawnNotNegotiated.into();
+    let err: AnchorError<std::io::Error> = erly_dist::rpc::SpawnNotNegotiated.into();
     assert!(
         matches!(err, AnchorError::SpawnNotNegotiated(_)),
         "expected SpawnNotNegotiated variant"
@@ -725,7 +725,7 @@ impl Adapter for PollErrAfter {
         self.inner.waker()
     }
 
-    fn negotiated_flags(&self) -> erly_erldist::DFlags {
+    fn negotiated_flags(&self) -> erly_dist::DFlags {
         self.inner.negotiated_flags()
     }
 
@@ -837,7 +837,7 @@ fn alias_reply_event(alias: Ref, from: Pid, reply: Term) -> DistEvent {
 ///     deliver the install_anchor reply -> Ready.
 #[test]
 fn install_reply_wins_over_coincident_deadline() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
 
     #[derive(Debug, thiserror::Error)]
     #[error("stub: {0}")]
@@ -870,8 +870,8 @@ fn install_reply_wins_over_coincident_deadline() {
         fn waker(&self) -> MockWaker {
             MockWaker
         }
-        fn negotiated_flags(&self) -> erly_erldist::DFlags {
-            erly_erldist::DFlags::default()
+        fn negotiated_flags(&self) -> erly_dist::DFlags {
+            erly_dist::DFlags::default()
         }
         fn send(&mut self, msg: DistMessage) -> Result<(), StubError> {
             self.sends_seen += 1;

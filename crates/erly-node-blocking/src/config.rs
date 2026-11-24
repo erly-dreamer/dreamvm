@@ -39,8 +39,8 @@ pub struct NodeConfig {
     /// Net tick time: the inactivity period after which a peer is considered
     /// dead. Default: 60 s (matching OTP's `net_ticktime` default).
     ///
-    /// Threaded through to [`erly_erldist_blocking::ConnectOptions::tick`] and
-    /// [`erly_erldist_blocking::AcceptOptions::tick`] so the operator's setting
+    /// Threaded through to [`erly_dist::blocking::ConnectOptions::tick`] and
+    /// [`erly_dist::blocking::AcceptOptions::tick`] so the operator's setting
     /// actually controls the tick behaviour at the connection layer.
     ///
     /// Reference: `dist_util.erl` tick convention; OTP `net_ticktime` kernel
@@ -57,7 +57,7 @@ pub struct NodeConfig {
     /// The design uses an enum-over-generics listener (plaintext or TLS) and
     /// performs EPMD registration on the Node side when TLS is enabled, so the
     /// registration lifetime matches the listener's.
-    pub tls: Option<erly_erldist_tls_blocking::TlsAcceptOptions>,
+    pub tls: Option<erly_dist::blocking::tls::TlsAcceptOptions>,
 
     /// Optional TLS outbound connect configuration.
     ///
@@ -76,7 +76,7 @@ pub struct NodeConfig {
     /// outbound connection's tick interval is consistent with the node's
     /// configured net_ticktime. The `tick` in `TlsConnectOptions` is used as-is
     /// by `Node::connect` and `Node::connect_at_addr`.
-    pub tls_connect: Option<erly_erldist_tls_blocking::TlsConnectOptions>,
+    pub tls_connect: Option<erly_dist::blocking::tls::TlsConnectOptions>,
 
     /// Auto-refuse stale stashed `SPAWN_REQUEST`s after this duration.
     ///

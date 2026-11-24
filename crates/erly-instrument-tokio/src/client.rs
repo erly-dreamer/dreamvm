@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, is_badrpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_trace::instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
 use erly_instrument_blocking::_internals::{encode_allocations_call, encode_carriers_call};
 use erly_instrument_blocking::{AllocationsOptions, CarriersOptions};
-use erly_rpc::{LocalCaller, Rpc, is_badrpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::NodeName;
+use erly_trace::instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
 
 use crate::error::InstrumentTokioClientError;
 
@@ -21,26 +21,26 @@ use crate::error::InstrumentTokioClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed instrument query surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`InstrumentTokioClient::connect`].
 pub struct InstrumentTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, InstrumentTokioClientError>,
     PeerInfo,
 );
 
-impl InstrumentTokioClient<erly_erldist_tokio::DistConnection> {
+impl InstrumentTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, InstrumentTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(InstrumentTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

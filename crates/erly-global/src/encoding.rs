@@ -32,7 +32,7 @@ use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::types::{LockId, LockRetries};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points

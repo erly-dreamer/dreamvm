@@ -131,18 +131,18 @@ pub use erly_cover_blocking::{
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_dist::tokio::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export Term and the rpc identity types that appear in public error
 // variants so callers can name them without adding direct deps.
 // TermDescription is already re-exported via erly-cover-blocking above.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
 // `CoverTokioClientError::NotCovered { module }` and its siblings carry
 // `Atom`; re-export it so callers need no direct `erly-symbols` dep.
@@ -151,7 +151,7 @@ pub use erly_symbols::Atom;
 // The adapter bound on `CoverTokioClient`, the RPC handle `with_adapter`
 // takes, the peer name `connect` takes, and the dist error
 // `CoverTokioClientError::Connect` carries.
-pub use erly_erldist::AsyncAdapter;
-pub use erly_erldist_tokio::DistTokioError;
-pub use erly_rpc::Rpc;
+pub use erly_dist::AsyncAdapter;
+pub use erly_dist::rpc::Rpc;
+pub use erly_dist::tokio::DistTokioError;
 pub use erly_symbols::NodeName;

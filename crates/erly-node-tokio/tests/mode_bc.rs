@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use erly_erldist::{
+use erly_dist::tokio::{ConnectOptions, connect, connect_at};
+use erly_dist::{
     AltactTarget, AsyncAdapter, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole,
     MonitorTarget, SpawnOption, SpawnResult,
 };
-use erly_erldist_tokio::{ConnectOptions, connect, connect_at};
 use erly_node_tokio::{
     LinkTarget, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeEvent,
     NodeMode, PeerDirection, SendTarget,
@@ -1059,7 +1059,7 @@ async fn mode_b_outbound_monitor_p_sends_monitor_to_peer() {
     let mref = node_a
         .monitor(
             watcher.clone(),
-            erly_erldist::MonitorTarget::Pid(monitored_b.clone()),
+            erly_dist::MonitorTarget::Pid(monitored_b.clone()),
         )
         .await
         .expect("monitor");
@@ -1138,7 +1138,7 @@ async fn mode_b_outbound_demonitor_p_suppresses_down() {
     let mref = node_a
         .monitor(
             watcher.clone(),
-            erly_erldist::MonitorTarget::Pid(monitored_b.clone()),
+            erly_dist::MonitorTarget::Pid(monitored_b.clone()),
         )
         .await
         .expect("monitor");
@@ -1284,7 +1284,7 @@ async fn mode_b_local_name_monitor_down_on_local_exit() {
     let mref = node
         .monitor(
             watcher.clone(),
-            erly_erldist::MonitorTarget::Name(foo_name.clone()),
+            erly_dist::MonitorTarget::Name(foo_name.clone()),
         )
         .await
         .expect("monitor");

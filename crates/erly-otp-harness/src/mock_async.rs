@@ -1,9 +1,9 @@
 //! Async mock adapter for unit tests of crates generic over
-//! [`erly_erldist::AsyncAdapter`].
+//! [`erly_dist::AsyncAdapter`].
 //!
 //! [`MockAsyncAdapter`] mirrors [`crate::mock::MockAdapter`] but
-//! implements [`erly_erldist::AsyncAdapter`] (the tokio-based trait)
-//! instead of the blocking [`erly_erldist_blocking::Adapter`]. It is
+//! implements [`erly_dist::AsyncAdapter`] (the tokio-based trait)
+//! instead of the blocking [`erly_dist::blocking::Adapter`]. It is
 //! gated behind the `mock-tokio` feature so crates that only need the
 //! blocking mock don't pull in tokio.
 //!
@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason};
+use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason};
 use erly_etf::Term;
 use erly_symbols::{Pid, Ref};
 
@@ -97,7 +97,7 @@ enum Mode {
 
 /// Recording async adapter for unit tests of async RPC drivers and clients.
 ///
-/// Implements [`erly_erldist::AsyncAdapter`] (the tokio async trait) with the
+/// Implements [`erly_dist::AsyncAdapter`] (the tokio async trait) with the
 /// same mode semantics as [`crate::mock::MockAdapter`]. All `async fn` methods
 /// are non-blocking (they complete synchronously), matching the blocking mock's
 /// "returns immediately" posture.
@@ -258,7 +258,7 @@ impl MockAsyncAdapter {
     ///
     /// Tests exercising callers that gate on a negotiated capability (for
     /// example, the dist pool deciding whether erpc / `spawn_request` is
-    /// available) clear or set the relevant [`DFlag`](erly_erldist::DFlag)
+    /// available) clear or set the relevant [`DFlag`](erly_dist::DFlag)
     /// here -- e.g. `flags.clear(DFlag::Spawn)` for a peer that did not
     /// negotiate `DFLAG_SPAWN`.
     pub fn with_negotiated_flags(mut self, flags: DFlags) -> Self {
@@ -485,20 +485,20 @@ fn synthesise_alias_reply(
 // Test-fixture builders (async counterparts of mock:: helpers)
 // ---------------------------------------------------------------------------
 
-/// Canonical test [`erly_rpc::LocalCaller`] for async tests.
+/// Canonical test [`erly_dist::rpc::LocalCaller`] for async tests.
 ///
 /// Delegates to [`crate::mock::mock_local_caller`] for consistency.
-pub fn mock_local_caller() -> erly_rpc::LocalCaller {
+pub fn mock_local_caller() -> erly_dist::rpc::LocalCaller {
     crate::mock::mock_local_caller()
 }
 
-/// Canonical test [`erly_rpc::Rpc`] state for async tests.
-pub fn mock_rpc() -> erly_rpc::Rpc {
+/// Canonical test [`erly_dist::rpc::Rpc`] state for async tests.
+pub fn mock_rpc() -> erly_dist::rpc::Rpc {
     crate::mock::mock_rpc()
 }
 
-/// Canonical test [`erly_erldist::PeerInfo`] for async tests.
-pub fn mock_peer_info() -> erly_erldist::PeerInfo {
+/// Canonical test [`erly_dist::PeerInfo`] for async tests.
+pub fn mock_peer_info() -> erly_dist::PeerInfo {
     crate::mock::mock_peer_info()
 }
 
@@ -508,14 +508,14 @@ pub fn mock_peer_info() -> erly_erldist::PeerInfo {
 
 #[cfg(test)]
 mod tests {
-    use erly_erldist::{AsyncAdapter, DistEvent};
+    use erly_dist::rpc::{GenServerTarget, Rpc};
+    use erly_dist::{AsyncAdapter, DistEvent};
     use erly_etf::Term;
-    use erly_rpc::{GenServerTarget, Rpc};
 
     use super::{MockAsyncAdapter, mock_rpc};
     use crate::mock::atom;
 
-    fn make_named_call(rpc: &mut Rpc, target: &str, request: Term) -> erly_erldist::DistMessage {
+    fn make_named_call(rpc: &mut Rpc, target: &str, request: Term) -> erly_dist::DistMessage {
         let (_pending_id, msg) = rpc.gen_server_call(GenServerTarget::Named(atom(target)), request);
         msg
     }
@@ -562,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn inject_then_reply_prepends_injected_events() {
         let injected = DistEvent::Closed {
-            reason: erly_erldist::NodeDownReason::ConnectionClosed,
+            reason: erly_dist::NodeDownReason::ConnectionClosed,
         };
         let reply = Term::Atom(atom("ok"));
         let (mut adapter, _sent) = MockAsyncAdapter::inject_then_reply(vec![injected], vec![reply]);
@@ -609,7 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_negotiated_flags_overrides_default() {
-        use erly_erldist::{DFlag, DFlags};
+        use erly_dist::{DFlag, DFlags};
         // Default DFlags do NOT include `Published` (the hidden-by-default
         // pitfall recorded in AGENTS.md). Force it on and verify the
         // override propagates through `negotiated_flags()`.

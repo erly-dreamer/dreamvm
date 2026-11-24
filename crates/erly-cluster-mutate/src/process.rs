@@ -28,8 +28,8 @@
 //!   still encode the option form for callers driving the BIF directly.
 //! - `resume_process/1`: returns `true`.
 
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
@@ -369,7 +369,7 @@ pub fn resume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_rpc::LocalCaller;
+    use erly_dist::rpc::LocalCaller;
     use erly_symbols::{NodeName, Pid as ErlPid};
 
     fn test_rpc() -> Rpc {

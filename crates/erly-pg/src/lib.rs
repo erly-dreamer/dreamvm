@@ -134,7 +134,7 @@ pub use encoding::{
     RpcEnvelope, default_scope, encode_get_local_members_call, encode_get_members_call,
     encode_join_call, encode_leave_call, encode_which_groups_call,
 };
-pub use erly_rpc::RpcCall;
+pub use erly_dist::rpc::RpcCall;
 pub use error::{PgError, TermDescription};
 pub use types::LeaveOutcome;
 

@@ -7,9 +7,9 @@
 use std::error::Error as StdError;
 use std::io;
 
+use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
+use erly_dist::tokio::rpc::{ClosedReason, DriveError};
 use erly_etf::Term;
-use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
-use erly_rpc_tokio::{ClosedReason, DriveError};
 use erly_tracer_client::TracerError;
 
 // ---------------------------------------------------------------------------
@@ -23,11 +23,11 @@ pub enum TraceTokioClientError {
     /// Connect / dist-handshake failure during
     /// [`TraceTokioClient::connect`](crate::TraceTokioClient::connect).
     #[error("dist connect failed: {0}")]
-    Connect(#[source] erly_erldist_tokio::DistTokioError),
+    Connect(#[source] erly_dist::tokio::DistTokioError),
 
     /// Mid-session control-plane error from the underlying [`AsyncAdapter`].
     ///
-    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    /// [`AsyncAdapter`]: erly_dist::AsyncAdapter
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -109,7 +109,7 @@ pub enum TraceTokioClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(#[source] ZeroCreation),
 
@@ -156,16 +156,16 @@ impl From<SpawnNotNegotiated> for TraceTokioClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_dist::tokio::rpc::ClosedReason;
     use erly_otp_harness::mock_async::MockAsyncError;
-    use erly_rpc_tokio::ClosedReason;
 
     /// A `HandshakeIdentity` with `creation == 0` must produce
     /// `TraceTokioClientError::ZeroCreation` via the same `.map_err` path
     /// used in `TraceTokioClient::connect`.
     #[test]
     fn zero_creation_identity_maps_to_zero_creation_error() {
-        use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-        use erly_rpc::LocalCaller;
+        use erly_dist::rpc::LocalCaller;
+        use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
         use erly_symbols::NodeName;
 
         let local = HandshakeIdentity::new(
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn connect_error_displays_source_message() {
-        use erly_erldist_tokio::DistTokioError;
+        use erly_dist::tokio::DistTokioError;
         let err = TraceTokioClientError::Connect(DistTokioError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");

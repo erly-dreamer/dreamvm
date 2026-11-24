@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use erly_erldist::{DistMessage, PeerInfo};
+use erly_dist::{DistMessage, PeerInfo};
 
 use crate::mock::MockAdapter;
 
@@ -49,7 +49,7 @@ use crate::mock::MockAdapter;
 ///
 /// ```ignore
 /// use erly_otp_harness::mock::{MultiMockAdapter, mock_peer_info};
-/// use erly_erldist::PeerInfo;
+/// use erly_dist::PeerInfo;
 /// use erly_symbols::NodeName;
 ///
 /// let peer_a = PeerInfo { name: NodeName::parse("a@host").unwrap(), creation: 1 };
@@ -119,8 +119,8 @@ impl MultiMockAdapter {
 mod tests {
     use std::time::Duration;
 
-    use erly_erldist::{DistMessage, PeerInfo};
-    use erly_erldist_blocking::Adapter;
+    use erly_dist::blocking::Adapter;
+    use erly_dist::{DistMessage, PeerInfo};
     use erly_etf::Term;
     use erly_symbols::NodeName;
 

@@ -2,7 +2,7 @@
 //! trace events.
 //!
 //! Combines a `.ti` metadata-file parser ([`parse_metadata`]) with
-//! [`crate::ttb::events`] (the per-node binary trace decoder) and a
+//! [`crate::events`] (the per-node binary trace decoder) and a
 //! timestamp-merge pass. Per-file decoding is sans-io; the directory
 //! walkers use `std::fs` synchronously.
 //!
@@ -75,7 +75,7 @@
 //! - [`parse_metadata`]: pure decoder for a `.ti` byte slice, no I/O.
 //!   Use directly when the sidecar bytes are already in hand.
 //! - [`TtbMetadata`] / [`PidInfo`]: the typed `.ti` content.
-//! - [`TraceEvent`]: re-exported from [`crate::ttb::events`]; the
+//! - [`TraceEvent`]: re-exported from [`crate::events`]; the
 //!   per-event type returned by the readers.
 //! - [`TtbError`]: typed failures (I/O, metadata decode, trace decode).
 //! - [`SessionIntegrity`] / [`NodeIntegrity`] / [`IntegrityIssue`]:
@@ -83,7 +83,7 @@
 //!
 //! ## Related crates
 //!
-//! - [`crate::ttb::events`]: decodes the per-node binary trace files
+//! - [`crate::events`]: decodes the per-node binary trace files
 //!   this crate reads. [`TraceEvent`] is re-exported so most callers
 //!   do not need a direct dependency.
 //! - `erly-etf`: decodes the Erlang external terms inside `.ti`
@@ -102,7 +102,6 @@
 //! Wrap-log (`.wrp` / `.idx`) multi-segment traces are detected and
 //! reported via [`IntegrityIssue::UnsupportedWrapSegment`] but not
 //! parsed; single-file traces are fully decoded.
-
 
 mod error;
 pub mod integrity;

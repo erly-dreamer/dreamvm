@@ -20,7 +20,7 @@ use crate::keys::{
     SystemFlag, SystemInfoKey,
 };
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points

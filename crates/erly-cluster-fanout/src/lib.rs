@@ -1,6 +1,6 @@
 //! Fleet-wide cluster query layer with per-target failure isolation.
 //!
-//! Composes [`erly_dist_pool_blocking::Pool`] (multi-connection management)
+//! Composes [`erly_dist::pool::blocking::Pool`] (multi-connection management)
 //! with [`erly_cluster::Session`] (per-node typed introspection verbs) to fan
 //! a typed verb across every peer the pool currently reports as `Up`. Each
 //! peer's outcome lands in its own bucket, so a slow or failing peer does not
@@ -37,14 +37,14 @@
 //! [`FleetResult<R>`]: successes, failures, and peers that were skipped
 //! because they were not connected when the survey started.
 //!
-//! A [`FleetSession`] borrows a mutable [`erly_dist_pool_blocking::Pool`] and
+//! A [`FleetSession`] borrows a mutable [`erly_dist::pool::blocking::Pool`] and
 //! dispatches each peer's closure to that peer's dedicated worker thread, so
 //! total wall time is bounded by the slowest peer rather than the sum.
 //!
 //! ## Main entry points
 //!
 //! - [`FleetSession`] - the session handle. Construct it over a borrowed
-//!   [`erly_dist_pool_blocking::Pool`].
+//!   [`erly_dist::pool::blocking::Pool`].
 //! - [`FleetSession::fan_out`] - the core primitive: run a closure against
 //!   every `Up` peer with per-target failure isolation.
 //! - Typed fleet-wide verbs built on `fan_out`: `process_count`,
@@ -71,7 +71,7 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Blocking, generic over [`erly_erldist::Adapter`]. Each verb is a
+//! Blocking, generic over [`erly_dist::Adapter`]. Each verb is a
 //! synchronous survey that returns once every `Up` peer has answered or timed
 //! out. There is no async runtime, no logging, and no caching: outcomes are
 //! typed values the caller folds into their own event loop.
@@ -99,13 +99,13 @@ pub use session::FleetSession;
 // Re-exports of types that appear in the public surface, so callers
 // pattern-matching `FleetResult::skipped` / `PartitionView` / `FleetError`
 // can name them without adding a direct dependency on the originating crate.
-pub use erly_dist_pool_blocking::SkipReason;
-pub use erly_erldist::NodeDownReason;
+pub use erly_dist::NodeDownReason;
+pub use erly_dist::pool::blocking::SkipReason;
 
 // `FleetSession<'a, A: Adapter>` borrows a `Pool<A>`: nobody can write
 // the session type down, store it, or wrap it without spelling both.
-pub use erly_dist_pool_blocking::Pool;
-pub use erly_erldist::Adapter;
+pub use erly_dist::Adapter;
+pub use erly_dist::pool::blocking::Pool;
 
 // The identity and term types every fan-out result is keyed and shaped
 // by: `NodeName` on all three `FleetResult` buckets and throughout

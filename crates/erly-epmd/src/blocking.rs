@@ -1,6 +1,6 @@
 //! Blocking TCP client for the Erlang Port Mapper Daemon (EPMD).
 //!
-//! Drives the sans-io [`erly_epmd`] codec over `std::net::TcpStream` for
+//! Drives the sans-io [`crate`] codec over `std::net::TcpStream` for
 //! each of the four EPMD transactions: register a node, look up a peer's
 //! distribution port, list registered nodes, and shut the daemon down.
 //! Owns socket lifetime, DNS resolution, address-family selection, and
@@ -47,7 +47,7 @@
 //! handle) rather than raw bytes.
 //!
 //! If you need async, use `erly-epmd-tokio`. If you want to drive the
-//! wire shapes yourself over a custom transport, use the [`erly_epmd`]
+//! wire shapes yourself over a custom transport, use the [`crate`]
 //! codec directly.
 //!
 //! ## Main entry points

@@ -106,25 +106,25 @@ pub use erly_supervisor::{
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // Re-export `SpawnNotNegotiated` so callers pattern-matching
 // `SpawnNotNegotiated(_)` can name the type without adding `erly-rpc` as a
 // direct dep.
-pub use erly_rpc::SpawnNotNegotiated;
+pub use erly_dist::rpc::SpawnNotNegotiated;
 
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern. `AsyncAdapter` is the bound on
 // `SupervisorClient`'s own generic parameter, so a caller cannot spell the
 // type without it.
-pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // `Rpc` is an argument to `with_adapter`; `ZeroCreation` and `Term` are
 // payloads of `SupervisorClientError` variants. Re-exported so a caller
 // does not need `erly-rpc` / `erly-etf` as direct deps to name them.
+pub use erly_dist::rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{Rpc, ZeroCreation};
 
 // The identity vocabulary the client's own methods speak: `connect` takes
 // a `NodeName`, `get_callback_module` takes a `Pid` and returns an `Atom`.

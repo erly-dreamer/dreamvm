@@ -105,7 +105,7 @@ pub enum NodeError {
         /// The target peer.
         node: NodeName,
         /// The underlying dist-connection error. Preserved as a typed,
-        /// downcastable source (e.g. to `erly_erldist_tokio::DistTokioError`)
+        /// downcastable source (e.g. to `erly_dist::tokio::DistTokioError`)
         /// rather than stringified, so a caller can distinguish
         /// peer-not-registered / auth-failed / timeout / version-too-old and
         /// drive retry-vs-give-up logic. Mirrors `BindFailed`'s boxed source.

@@ -3,8 +3,8 @@
 //! duplicate_bag keys, plus the exact-equality (`=:=`) contract
 //! that distinguishes an integer key from its float lookalike.
 
-use erly_storage::dets::{DetsError, DetsFile, HashMethod, parse, parse_permissive};
 use erly_etf::{Term, portable_hash};
+use erly_storage::dets::{DetsError, DetsFile, HashMethod, parse, parse_permissive};
 use erly_symbols::Atom;
 use std::fs;
 use std::path::PathBuf;

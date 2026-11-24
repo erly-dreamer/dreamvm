@@ -19,15 +19,15 @@
 
 use std::time::{Duration, Instant};
 
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, try_with_retry};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
+use erly_trace::events::TraceEvent;
 use erly_trace_blocking::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
     StopReason, TraceClient, TraceClientError,
 };
-use erly_trace::events::TraceEvent;
 
 /// `-eval` workload for the spawned node: drive `lists:seq/2` every
 /// 20ms so the trace pattern has steady traffic.
@@ -76,7 +76,7 @@ fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceClient, String> {
 /// Fresh connections let that window pass; a held connection would get
 /// caught in it and then be refused on every retry for several seconds.
 fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
-    use erly_erldist_blocking::DistConnection;
+    use erly_dist::blocking::DistConnection;
 
     let local = fixture.local_identity("tlprobe");
     let peer = fixture.peer_node_name();
@@ -92,8 +92,7 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     loop {
         // Open a fresh connection for each poll -- see doc comment above.
-        let mut conn = match erly_erldist_blocking::connect(&local, &peer, fixture.cookie(), &opts)
-        {
+        let mut conn = match erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts) {
             Ok(c) => c,
             Err(_) => {
                 // Connect failed (peer cleaning up); retry after a brief wait.

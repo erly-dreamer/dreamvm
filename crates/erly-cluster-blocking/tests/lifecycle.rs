@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
-use erly_erldist_blocking::ConnectOptions;
+use erly_dist::blocking::ConnectOptions;
+use erly_dist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, MockError, atom_term, mock_peer_info, mock_rpc};
 use erly_symbols::NodeName;
@@ -305,7 +305,7 @@ fn session_timeout_maps_to_rpc_timeout() {
     use erly_cluster::SessionError;
     use erly_cluster_blocking::error::map_session_error;
 
-    let err: SessionError<erly_erldist_blocking::DistBlockingError> = SessionError::Timeout;
+    let err: SessionError<erly_dist::blocking::DistBlockingError> = SessionError::Timeout;
     let live_err = map_session_error(err, "process_list");
     assert!(
         matches!(
@@ -324,7 +324,7 @@ fn session_node_down_maps_to_node_down() {
     use erly_cluster::SessionError;
     use erly_cluster_blocking::error::map_session_error;
 
-    let err: SessionError<erly_erldist_blocking::DistBlockingError> =
+    let err: SessionError<erly_dist::blocking::DistBlockingError> =
         SessionError::NodeDown { reason: None };
     let live_err = map_session_error(err, "probe");
     assert!(
@@ -339,7 +339,7 @@ fn session_cluster_error_retains_call() {
     use erly_cluster::{ClusterError, SessionError};
     use erly_cluster_blocking::error::map_session_error;
 
-    let inner: SessionError<erly_erldist_blocking::DistBlockingError> =
+    let inner: SessionError<erly_dist::blocking::DistBlockingError> =
         SessionError::Cluster(ClusterError::InvalidArgument { reason: "test" });
     let live_err = map_session_error(inner, "process_list");
     assert!(
@@ -363,7 +363,7 @@ fn session_bad_reply_retains_call() {
     use erly_cluster::{ReplyParseError, SessionError, TermDescription};
     use erly_cluster_blocking::error::map_session_error;
 
-    let inner: SessionError<erly_erldist_blocking::DistBlockingError> = SessionError::BadReply {
+    let inner: SessionError<erly_dist::blocking::DistBlockingError> = SessionError::BadReply {
         reason: ReplyParseError::UnexpectedShape {
             context: "test reply",
             got: TermDescription::Atom("unexpected".into()),
@@ -389,7 +389,7 @@ fn session_bad_rpc_retains_call() {
     use erly_cluster::SessionError;
     use erly_cluster_blocking::error::map_session_error;
 
-    let inner: SessionError<erly_erldist_blocking::DistBlockingError> =
+    let inner: SessionError<erly_dist::blocking::DistBlockingError> =
         SessionError::BadRpc(atom_term("undef"));
     let live_err = map_session_error(inner, "process_list");
     assert!(

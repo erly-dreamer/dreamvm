@@ -23,10 +23,10 @@ use std::time::Duration;
 use std::net::SocketAddr;
 
 use erly_anchor_tokio::{AsyncAnchorClient, CleanupAction};
-use erly_erldist_tokio::ConnectOptions;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
+use erly_dist::tokio::ConnectOptions;
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available, try_with_retry};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,7 +80,7 @@ fn proper_list(elems: Vec<Term>) -> Term {
 async fn connect_async_client(
     fixture: &OtpFixture,
     short_name: &str,
-) -> AsyncAnchorClient<erly_erldist_tokio::DistConnection> {
+) -> AsyncAnchorClient<erly_dist::tokio::DistConnection> {
     // Build a tokio ConnectOptions pointing at the fixture's EPMD port.
     let epmd_addr: SocketAddr = ([127, 0, 0, 1], fixture.epmd_port()).into();
     let tokio_opts = ConnectOptions {
@@ -126,14 +126,14 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
             let local = fixture.local_identity(&probe_short);
             let peer = fixture.peer_node_name();
             let opts = fixture.connect_options();
-            let mut conn = erly_erldist_blocking::connect(&local, &peer, fixture.cookie(), &opts)
+            let mut conn = erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts)
                 .map_err(|e| format!("connect: {e}"))?;
             let local_caller =
                 LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
             let mut rpc = Rpc::new(local_caller, false);
             let args = proper_list(vec![Term::Atom(table_name.clone())]);
             let (id, msg) = rpc.call(Atom::known("ets"), Atom::known("info"), args);
-            erly_erldist_blocking::DistConnection::send(&mut conn, msg)
+            erly_dist::blocking::DistConnection::send(&mut conn, msg)
                 .map_err(|e| format!("send: {e}"))?;
             let deadline = std::time::Instant::now() + TIMEOUT;
             loop {
@@ -142,7 +142,7 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
                     return Err("ets probe timed out".into());
                 }
                 let rem = deadline.saturating_duration_since(now);
-                let events = erly_erldist_blocking::DistConnection::poll(
+                let events = erly_dist::blocking::DistConnection::poll(
                     &mut conn,
                     rem.min(Duration::from_millis(200)),
                 )

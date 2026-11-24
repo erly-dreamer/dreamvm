@@ -83,7 +83,6 @@
 //! stopping, and driving cprof live is the job of the sibling client
 //! crates.
 
-
 mod error;
 mod parse;
 mod probe;

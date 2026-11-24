@@ -17,8 +17,8 @@
 //! `undefined` atom reply from `whereis_name` maps to `Ok(None)`, not an
 //! error.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::Term;
-use erly_rpc::take_badrpc_reason;
 use erly_symbols::{NodeName, Pid};
 
 use crate::error::GlobalError;

@@ -97,7 +97,6 @@
 //! parsed. Mnesia `.DCL` transaction logs use a different on-disk
 //! format and live in `erly-disk-log`.
 
-
 mod error;
 mod file;
 mod header;

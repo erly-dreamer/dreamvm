@@ -19,7 +19,9 @@ use erly_symbols::Atom;
 use md5::{Digest as _, Md5};
 
 use crate::ets::error::EtsSnapshotError;
-use crate::ets::types::{EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, EtsSnapshot, EtsTrailer};
+use crate::ets::types::{
+    EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, EtsSnapshot, EtsTrailer,
+};
 
 const DISK_LOG_HEADER_BYTES: usize = 8;
 const MIN_FRAMED_TERM_BYTES: usize = 10;

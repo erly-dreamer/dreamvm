@@ -18,13 +18,13 @@
 
 use std::time::Duration;
 
-use erly_erldist_blocking::DistConnection;
+use erly_dist::blocking::DistConnection;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, PollStep, SentinelStep, epmd_available, erl_available, poll_until,
     try_with_retry,
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
 use erly_anchor::{Anchor, CleanupAction};
@@ -79,7 +79,7 @@ fn connect_to_fixture(fixture: &OtpFixture, local_short_name: &str) -> (DistConn
             local_short_name,
             Duration::from_secs(10),
             |local, peer, cookie, opts| {
-                let conn = erly_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let conn = erly_dist::blocking::connect(local, peer, cookie, opts).ok()?;
                 let local_caller =
                     LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
                 let rpc = Rpc::new(local_caller, false);
@@ -249,7 +249,7 @@ fn delete_ets_table_fires_on_disconnect() {
     try_with_retry(
         5,
         Duration::from_millis(300),
-        |e: &erly_anchor::AnchorError<erly_erldist_blocking::DistBlockingError>| {
+        |e: &erly_anchor::AnchorError<erly_dist::blocking::DistBlockingError>| {
             matches!(e, erly_anchor::AnchorError::Rpc(_))
         },
         || {
@@ -331,7 +331,7 @@ fn explicit_cleanup_now_runs_synchronously() {
     try_with_retry(
         5,
         Duration::from_millis(300),
-        |e: &erly_anchor::AnchorError<erly_erldist_blocking::DistBlockingError>| {
+        |e: &erly_anchor::AnchorError<erly_dist::blocking::DistBlockingError>| {
             matches!(e, erly_anchor::AnchorError::Rpc(_))
         },
         || {
@@ -406,7 +406,7 @@ fn dismiss_does_not_run_actions() {
     try_with_retry(
         5,
         Duration::from_millis(300),
-        |e: &erly_anchor::AnchorError<erly_erldist_blocking::DistBlockingError>| {
+        |e: &erly_anchor::AnchorError<erly_dist::blocking::DistBlockingError>| {
             matches!(e, erly_anchor::AnchorError::Rpc(_))
         },
         || {

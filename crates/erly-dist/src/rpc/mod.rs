@@ -1,0 +1,142 @@
+//! Sans-io state machine for OTP `rpc:call`, `rpc:cast`, and `erpc:call`.
+//!
+//! Encodes typed RPC requests as [`crate::DistMessage`] values and
+//! matches inbound [`crate::DistEvent`] replies back to the pending
+//! caller. Owns no sockets, no timers, no runtime; the caller drives the
+//! underlying connection (typically via `erly-erldist-blocking` or
+//! `erly-erldist-tokio`) and feeds the codec dist events as they arrive.
+//!
+//! ## Quick start
+//!
+//! ```no_run
+//! use erly_etf::Term;
+//! use erly_dist::DistEvent;
+//! use erly_dist::rpc::{LocalCaller, Rpc, Status};
+//! use erly_symbols::{Atom, NodeName};
+//! use std::num::NonZeroU32;
+//!
+//! # fn next_peer_event() -> Option<DistEvent> { None }
+//! #
+//! let local = LocalCaller::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     NonZeroU32::new(1).unwrap(),
+//! );
+//! let mut rpc = Rpc::new(local, /* spawn_negotiated = */ true);
+//!
+//! // Encode a call: returns a pending id and the wire message to send.
+//! let (id, outbound) = rpc.call(
+//!     Atom::known("erlang"),
+//!     Atom::known("node"),
+//!     Term::Nil,
+//! );
+//!
+//! // Hand `outbound` to your dist adapter, then feed each inbound
+//! // DistEvent to the state machine until it reports a match.
+//! while let Some(event) = next_peer_event() {
+//!     if rpc.on_event(event).is_some() {
+//!         break;
+//!     }
+//! }
+//!
+//! match rpc.poll(id) {
+//!     Status::Ready(reply) => { /* use the reply term */ }
+//!     Status::Pending => { /* still waiting */ }
+//!     Status::Unknown => { /* cancelled or already polled */ }
+//! }
+//! ```
+//!
+//! ## Background
+//!
+//! OTP's `rpc` module offers two ways to invoke code on a remote node:
+//!
+//! - **The legacy rex path** (`rpc:call/4,5`, `rpc:cast/4`, `rpc:block_call/4,5`)
+//!   routes the request through the `rex` gen_server registered on every node.
+//!   The request lands as a `{'$gen_call', From, {call, M, F, A, GL}}` tuple;
+//!   the reply arrives as a message to the caller's alias.
+//! - **The modern erpc path** (`erpc:call/4`, `erpc:cast/4`) uses
+//!   `spawn_request` to spawn a short-lived worker on the remote node that
+//!   runs the function and exits with the result. Requires the underlying
+//!   dist handshake to have negotiated `DFLAG_SPAWN`.
+//!
+//! From OTP 23 onward, `rpc:call` itself delegates to `erpc:call`, so the
+//! modern path is the one exercised by today's `rpc:call` user surface. Both
+//! wire shapes are still reachable; this crate exposes them as separate verbs.
+//!
+//! If you are coming from Rust and have not worked with BEAM distribution:
+//! every wire value below is an Erlang term, modelled here by
+//! [`erly_etf::Term`]. The `DistMessage` and `DistEvent` types this crate
+//! produces and consumes are the same ones `erly-erldist` uses for raw
+//! node-to-node traffic; `erly-rpc` is a typed layer above them.
+//!
+//! ## Main types
+//!
+//! - [`Rpc`] - the state machine. Construct once per local caller identity;
+//!   drive request/reply cycles via `call` / `cast` / `poll` / `on_event`.
+//! - [`LocalCaller`] - the local node name and EPMD-assigned creation the
+//!   state machine claims on the wire.
+//! - [`PendingId`] - opaque handle to a pending call, returned by every
+//!   call-shape encoder and passed to [`Rpc::poll`].
+//! - [`Status`] - the result of polling a pending call: still in flight,
+//!   matched a reply, or unknown.
+//! - [`ErpcReply`] - typed decoding of the worker exit reason for erpc calls.
+//! - [`GenServerTarget`] / [`GleaderSlot`] / [`ErpcOptions`] - per-verb knobs.
+//! - [`RpcEnvelope`] - shared envelope type returned by sibling BIF-codec
+//!   crates (`erly-supervisor`, `erly-net-kernel`, ...) for direct feed into
+//!   [`Rpc::call`].
+//! - [`is_badrpc`] - borrow OTP's `{badrpc, Reason}` envelope reason.
+//! - [`take_badrpc_reason`] - move the reason from an owned envelope.
+//!
+//! ## Related crates
+//!
+//! - `erly-erldist` - the distribution protocol codec this crate builds on
+//!   (`DistMessage` / `DistEvent` / `Connection`).
+//! - `erly-erldist-blocking` / `erly-erldist-tokio` - runtime clients that
+//!   drive a dist connection end-to-end.
+//! - `erly-supervisor` / `erly-net-kernel` / `erly-global` - sibling
+//!   BIF-codec crates whose encoders return [`RpcEnvelope`].
+//!
+//! ## Runtime stance
+//!
+//! Sans-io: no sockets, no timers, no threads, no logging. The state machine
+//! is a `Send + Sync + 'static` value type; the caller owns one machine and
+//! may move it between threads.
+//!
+//! Timeouts are not enforced here. The state machine has no clock; the
+//! adapter or caller drives cancellation via [`Rpc::cancel`] when a
+//! deadline fires.
+//!
+//! Two limitations worth noting:
+//!
+//! - The `erpc_call` / `erpc_cast` family returns [`SpawnNotNegotiated`] if
+//!   the underlying handshake did not negotiate `DFLAG_SPAWN`. Construct
+//!   [`Rpc::new`] with `spawn_negotiated = true` only when the connection
+//!   has negotiated it.
+//! - The default caller pid is synthesised and has no real mailbox. The
+//!   state machine auto-replies `MONITOR_P_EXIT { reason: noproc }` to any
+//!   peer that monitors it (mirroring OTP's behaviour for monitors against
+//!   non-existent pids), but it cannot receive ordinary messages. Use
+//!   [`Rpc::with_self_pid`] to bind the state machine to a real local pid
+//!   when running inside a host that owns one.
+
+mod envelope;
+mod error;
+mod helpers;
+mod identity;
+mod state;
+
+pub use envelope::{RpcCall, RpcCast, RpcEnvelope};
+pub use error::SpawnNotNegotiated;
+pub use helpers::{is_badrpc, take_badrpc_reason};
+pub use identity::{LocalCaller, ZeroCreation};
+pub use state::{ErpcOptions, ErpcReply, GenServerTarget, GleaderSlot, PendingId, Rpc, Status};
+
+// The wire vocabulary `Rpc` trades in. Every request method returns a
+// `DistMessage`, `on_event` consumes a `DistEvent`, `close_reason`
+// hands back a `NodeDownReason`, and arguments and replies are `Term`s
+// addressed by `Atom` / `Pid` / `Ref` / `NodeName`. A caller cannot
+// drive the state machine without naming all of these, so name them
+// here rather than making every consumer depend on erly-erldist,
+// erly-etf and erly-symbols directly.
+pub use crate::{DistEvent, DistMessage, NodeDownReason};
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, NodeName, Pid, Ref};

@@ -107,9 +107,8 @@
 //! matches OTP 27 and surfaces the legacy shape as
 //! [`CoverError::Otp26ClauseDataNotSupported`] rather than parsing it.
 
-
-pub mod model;
 mod error;
+pub mod model;
 mod parse;
 mod types;
 

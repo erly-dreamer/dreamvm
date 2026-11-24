@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use erly_trace::cprof::{CprofAnalysis, parse_term};
-use erly_erldist::HandshakeIdentity;
-use erly_erldist::PeerInfo;
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::HandshakeIdentity;
+use erly_dist::PeerInfo;
+use erly_dist::blocking::rpc::{BlockingClient, DEFAULT_RPC_TIMEOUT};
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::{Rpc, take_badrpc_reason};
 use erly_etf::{Term, term_to_u64};
-use erly_rpc::{Rpc, take_badrpc_reason};
-use erly_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use erly_symbols::NodeName;
+use erly_trace::cprof::{CprofAnalysis, parse_term};
 
 use crate::error::CprofClientError;
 use crate::scope::CprofScope;
@@ -48,7 +48,7 @@ impl CprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-count profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

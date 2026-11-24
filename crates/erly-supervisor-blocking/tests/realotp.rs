@@ -29,10 +29,10 @@
 
 use std::time::{Duration, Instant};
 
-use erly_erldist_blocking::DistConnection;
+use erly_dist::blocking::DistConnection;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_supervisor::{
     ChildMutationReason, ChildSpec, ChildSpecType, ChildStart, Modules, Restart, Shutdown,
     sup_local,
@@ -283,14 +283,14 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
             "one_shot_rpc: deadline exceeded after {attempt} attempts"
         );
         let local_id = fixture.local_identity(&format!("suprpc_{attempt}"));
-        let mut conn =
-            match erly_erldist_blocking::connect(&local_id, &peer, fixture.cookie(), &opts) {
-                Ok(c) => c,
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-            };
+        let mut conn = match erly_dist::blocking::connect(&local_id, &peer, fixture.cookie(), &opts)
+        {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         let lc = match LocalCaller::try_from(&local_id) {
             Ok(lc) => lc,
             Err(_) => panic!("one_shot_rpc: could not build LocalCaller"),

@@ -8,18 +8,19 @@ use std::time::{Duration, Instant};
 use erly_app_runtime_blocking::AppRuntimeClient;
 use erly_code_blocking::CodeClient;
 use erly_cprof_blocking::CprofClient;
-use erly_eprof_blocking::EprofClient;
-use erly_erldist::{Adapter, PeerInfo};
-use erly_erldist::{AltactTarget, MonitorTarget, SpawnReplyFlags, SpawnResult};
-use erly_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
-use erly_erldist_blocking::{
-    AcceptDecision, AcceptOptions, ConnectOptions, DistBlockingError, DistListener,
-    DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
-};
-use erly_erldist_tls_blocking::{
+use erly_dist::blocking::tls::{
     TlsDistBlockingError, TlsDistConnection, TlsListener, connect as tls_connect_peer,
     connect_at as tls_connect_at,
 };
+use erly_dist::blocking::{
+    AcceptDecision, AcceptOptions, ConnectOptions, DistBlockingError, DistListener,
+    DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
+};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::{Adapter, PeerInfo};
+use erly_dist::{AltactTarget, MonitorTarget, SpawnReplyFlags, SpawnResult};
+use erly_dist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
+use erly_eprof_blocking::EprofClient;
 use erly_etf::{BigInt, Sign, Term};
 use erly_file_blocking::FileClient;
 use erly_fprof_blocking::FprofClient;
@@ -30,7 +31,6 @@ use erly_net_kernel_blocking::NetKernelClient;
 use erly_pg_blocking::PgClient;
 use erly_port_info_blocking::PortInfoClient;
 use erly_process_info_blocking::ProcessInfoClient;
-use erly_rpc::{LocalCaller, Rpc};
 use erly_supervisor_blocking::SupervisorClient;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 use erly_sys_blocking::SysClient;
@@ -270,7 +270,7 @@ pub struct Node {
     /// `TlsConnectOptions` contains `Arc<dyn ...>` fields and is not `Clone`.
     /// All `connect` / `connect_at_addr` calls share the same config via the
     /// `Arc`. See [`NodeConfig::tls_connect`].
-    tls_connect: Option<Arc<erly_erldist_tls_blocking::TlsConnectOptions>>,
+    tls_connect: Option<Arc<erly_dist::blocking::tls::TlsConnectOptions>>,
     /// Auto-refuse timeout from `NodeConfig::spawn_defer_timeout`. `None`
     /// preserves the historic "hang the peer" behaviour (no auto-refuse).
     spawn_defer_timeout: Option<Duration>,
@@ -325,7 +325,7 @@ pub(crate) struct NodeCore {
 /// cause is reported on the Node's caller-facing `PeerDisconnected` event.
 fn client_closed() -> DistEvent {
     DistEvent::Closed {
-        reason: erly_erldist::NodeDownReason::ConnectionClosed,
+        reason: erly_dist::NodeDownReason::ConnectionClosed,
     }
 }
 
@@ -374,9 +374,9 @@ impl Node {
         } else {
             let accept_opts = AcceptOptions {
                 epmd: config.epmd.clone(),
-                tick: erly_erldist_blocking::TickConfig {
+                tick: erly_dist::blocking::TickConfig {
                     net_ticktime: config.net_ticktime,
-                    ..erly_erldist_blocking::TickConfig::default()
+                    ..erly_dist::blocking::TickConfig::default()
                 },
                 ..AcceptOptions::default()
             };
@@ -393,7 +393,7 @@ impl Node {
     ///
     /// When `config.tls` is `Some`, a TLS listener is bound without EPMD
     /// registration (the `None` arm of the `Tls` variant). Tests use
-    /// [`connect_at`][erly_erldist_tls_blocking::connect_at] to bypass EPMD
+    /// [`connect_at`][erly_dist::blocking::tls::connect_at] to bypass EPMD
     /// lookup and connect directly by address.
     #[doc(hidden)]
     pub fn start_no_epmd(mut config: NodeConfig) -> Result<Self, NodeError> {
@@ -415,9 +415,9 @@ impl Node {
                 identity,
                 config.cookie.clone(),
                 AcceptOptions {
-                    tick: erly_erldist_blocking::TickConfig {
+                    tick: erly_dist::blocking::TickConfig {
                         net_ticktime: config.net_ticktime,
-                        ..erly_erldist_blocking::TickConfig::default()
+                        ..erly_dist::blocking::TickConfig::default()
                     },
                     ..AcceptOptions::default()
                 },
@@ -2022,9 +2022,9 @@ impl Node {
         } else {
             let conn_opts = ConnectOptions {
                 epmd: self.epmd_opts.clone(),
-                tick: erly_erldist_blocking::TickConfig {
+                tick: erly_dist::blocking::TickConfig {
                     net_ticktime: self.net_ticktime,
-                    ..erly_erldist_blocking::TickConfig::default()
+                    ..erly_dist::blocking::TickConfig::default()
                 },
                 ..ConnectOptions::default()
             };
@@ -2081,9 +2081,9 @@ impl Node {
                 peer,
                 &self.cookie,
                 &ConnectOptions {
-                    tick: erly_erldist_blocking::TickConfig {
+                    tick: erly_dist::blocking::TickConfig {
                         net_ticktime: self.net_ticktime,
-                        ..erly_erldist_blocking::TickConfig::default()
+                        ..erly_dist::blocking::TickConfig::default()
                     },
                     ..ConnectOptions::default()
                 },
@@ -2169,7 +2169,7 @@ impl Node {
     /// the sender. Returns the `Rpc`, a [`NodePeerHandle`] that shares this
     /// Node's connection to `peer`, the allocated [`Pid`], and its [`Mailbox`].
     ///
-    /// Drive RPCs with `erly_rpc_blocking::drive(&mut handle, &mut rpc, ..)`:
+    /// Drive RPCs with `erly_dist::blocking::rpc::drive(&mut handle, &mut rpc, ..)`:
     /// the handle reads `peer`'s socket, returns this client's replies, and
     /// routes all other inbound (the Node's own mailbox / link / monitor /
     /// handler traffic) into the Node. Peer-side IO sent to the client's pid
@@ -3035,7 +3035,7 @@ impl NodeCore {
         function: Atom,
         arity: u32,
         arg_list: Term,
-        options: erly_erldist::SpawnOptList,
+        options: erly_dist::SpawnOptList,
         trace_token: Option<Term>,
     ) {
         let opts = SpawnOpts::from_erldist_options(options);

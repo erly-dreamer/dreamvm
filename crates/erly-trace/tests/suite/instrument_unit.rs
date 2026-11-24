@@ -1,8 +1,8 @@
 //! Unit tests for erly-instrument.
 
 use erly_etf::{BigInt, Sign, Term, encode_with_prefix};
-use erly_trace::instrument::{AllocationOrigin, InstrumentError};
 use erly_symbols::{Atom, Pid, Port};
+use erly_trace::instrument::{AllocationOrigin, InstrumentError};
 
 fn ok_envelope(inner: Term) -> Term {
     Term::Tuple(vec![Term::Atom(Atom::known("ok")), inner])

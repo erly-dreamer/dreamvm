@@ -15,7 +15,7 @@
 //!
 //! ```
 //! use erly_cluster::process;
-//! use erly_rpc::{LocalCaller, Rpc};
+//! use erly_dist::rpc::{LocalCaller, Rpc};
 //! use erly_symbols::NodeName;
 //! use std::num::NonZeroU32;
 //!
@@ -99,8 +99,8 @@ pub mod system;
 
 pub use error::{ClusterError, ReplyParseError, SessionError, TermDescription};
 
-pub use erly_erldist::{DistEvent, DistMessage};
-pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
+pub use erly_dist::rpc::{PendingId, SpawnNotNegotiated, Status};
+pub use erly_dist::{DistEvent, DistMessage};
 
 // Crate-wide vocabulary. Everything here is spelled by the crate root
 // itself -- either in a `Session` / verb signature or in one of the root
@@ -117,7 +117,7 @@ pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
 // `ReplyParser::parse` consumes. `Atom` / `NodeName` / `Pid` / `Port` /
 // `Ref` are the identity types the verbs take and return, including
 // through `process::WhereisTarget` and `ets::EtsTableId`.
-pub use erly_erldist::NodeDownReason;
+pub use erly_dist::NodeDownReason;
 pub use erly_etf::Term;
 pub use erly_global::GlobalError;
 // `net_kernel:nodename/0` has its own two-armed answer type, named
@@ -182,7 +182,7 @@ impl<T> std::fmt::Debug for ReplyParser<T> {
 // `impl Adapter for DistConnection` lives in `erly-erldist-blocking`
 // alongside `DistConnection` itself; callers wanting the blocking
 // shape add `erly-erldist-blocking` as their own dep.
-pub use erly_erldist::Adapter;
+pub use erly_dist::Adapter;
 
 // ---------------------------------------------------------------------------
 // Session<'a, A>
@@ -190,7 +190,7 @@ pub use erly_erldist::Adapter;
 
 use std::time::{Duration, Instant};
 
-pub use erly_rpc::Rpc;
+pub use erly_dist::rpc::Rpc;
 
 /// Ergonomics layer that collapses the (build, send, poll, parse) dance
 /// into a single method call.
@@ -888,19 +888,19 @@ impl<'a, A: Adapter> Session<'a, A> {
 
     /// Drive a codec-delegated RPC call.
     ///
-    /// Takes a [`erly_rpc::RpcEnvelope`] produced by the codec sibling's
+    /// Takes a [`erly_dist::rpc::RpcEnvelope`] produced by the codec sibling's
     /// encoder. The `parse` closure receives the raw reply term and the call
     /// label and must return `Result<T, ReplyParseError>`.
     fn drive_codec<T, F>(
         &mut self,
-        env: erly_rpc::RpcEnvelope,
+        env: erly_dist::rpc::RpcEnvelope,
         parse: F,
         timeout: Duration,
     ) -> Result<T, SessionError<A::Error>>
     where
         F: FnOnce(erly_etf::Term, &'static str) -> Result<T, ReplyParseError>,
     {
-        let erly_rpc::RpcEnvelope {
+        let erly_dist::rpc::RpcEnvelope {
             module,
             function,
             args,
@@ -961,7 +961,7 @@ impl<'a, A: Adapter> Session<'a, A> {
 /// were ever observed, the last one wins, which is fine because the
 /// upstream invariant is that subsequent batches carry no further
 /// events on a closed connection.
-fn observe_close_reason(events: &[DistEvent]) -> Option<erly_erldist::NodeDownReason> {
+fn observe_close_reason(events: &[DistEvent]) -> Option<erly_dist::NodeDownReason> {
     events.iter().rev().find_map(|e| match e {
         DistEvent::Closed { reason } => Some(reason.clone()),
         _ => None,

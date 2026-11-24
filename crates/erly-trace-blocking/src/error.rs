@@ -4,9 +4,9 @@ use std::io;
 
 use std::error::Error as StdError;
 
-use erly_erldist_blocking::DistBlockingError;
+use erly_dist::blocking::DistBlockingError;
+use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 use erly_etf::Term;
-use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 use erly_tracer_client::TracerError;
 
 /// Errors returned by [`TraceClient`](crate::TraceClient) and
@@ -22,7 +22,7 @@ pub enum TraceClientError {
     /// type through the same variant.
     ///
     /// [`Adapter`]: crate::Adapter
-    /// [`DistConnection`]: erly_erldist_blocking::DistConnection
+    /// [`DistConnection`]: erly_dist::blocking::DistConnection
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
@@ -107,7 +107,7 @@ pub enum TraceClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(#[source] ZeroCreation),
 }
@@ -125,8 +125,8 @@ impl From<SpawnNotNegotiated> for TraceClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-    use erly_rpc::LocalCaller;
+    use erly_dist::rpc::LocalCaller;
+    use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
     use erly_symbols::NodeName;
 
     /// A `HandshakeIdentity` with `creation == 0` must produce

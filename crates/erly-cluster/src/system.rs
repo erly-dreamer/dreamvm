@@ -15,8 +15,8 @@
 //!
 //! Reference: `erts/preloaded/src/erlang.erl`.
 
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, NodeName};
 use erly_system_info::{
     SystemInfoError, encode_memory_call, encode_nodes_filtered_call, encode_statistics_call,
@@ -30,7 +30,7 @@ use crate::{
     parsers::{expect_list, parse_node_name},
 };
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 
 // ---------------------------------------------------------------------------
 // Types re-exported from erly-system-info (per ADR 0017)

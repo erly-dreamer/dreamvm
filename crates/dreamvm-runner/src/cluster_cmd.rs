@@ -33,10 +33,10 @@ use clap::{Args, Subcommand};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_node::core_node::{CoreDreamNode, CoreNodesKind};
-use erly_erldist_tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
+use erly_dist::tokio::rpc::{AsyncClient, DriveError};
+use erly_dist::tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
-use erly_rpc_tokio::{AsyncClient, DriveError};
 use erly_symbols::{Atom, NodeName};
 
 use crate::{EXIT_EXCEPTION, EXIT_SUCCESS, EXIT_USAGE};
@@ -354,7 +354,7 @@ fn rpc_atom(value: &str, role: &'static str) -> Result<Atom, StatusRpcError> {
 
 /// Issue one `rpc:call` and return the raw ETF reply term.
 async fn rpc_call(
-    client: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    client: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
     module: &str,
     function: &str,
     args: Term,
@@ -366,7 +366,7 @@ async fn rpc_call(
 }
 
 async fn rpc_call_atoms(
-    client: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    client: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
     module: Atom,
     function: Atom,
     args: Term,
@@ -539,7 +539,7 @@ async fn connect_rpc_client(
     peer: &str,
     cookie: &str,
     epmd_address: Option<&str>,
-) -> Result<AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>, u8> {
+) -> Result<AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>, u8> {
     let local_name = NodeName::parse(self_name).map_err(|e| {
         eprintln!("error: invalid prober node name {self_name:?}: {e}");
         EXIT_USAGE
@@ -553,7 +553,7 @@ async fn connect_rpc_client(
     let identity = HandshakeIdentity::new(local_name, 1, HandshakeRole::Initiator, dflags);
     let opts = connect_options(epmd_address)?;
 
-    let conn = erly_erldist_tokio::connect(&identity, &peer_name, cookie, &opts)
+    let conn = erly_dist::tokio::connect(&identity, &peer_name, cookie, &opts)
         .await
         .map_err(|e| {
             eprintln!("error: could not connect to {peer}: {e}");
@@ -957,8 +957,8 @@ async fn probe_global_converge(args: GlobalConvergeArgs) -> u8 {
 /// The convergence sequence. Returns `Ok(pid_repr)` (a printable form of the
 /// resolved pid) when the registry converges, or `Err(diagnostic)` otherwise.
 async fn global_converge_seq(
-    c1: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
-    c2: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    c1: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
+    c2: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
     args: &GlobalConvergeArgs,
     name_atom: Atom,
 ) -> Result<String, String> {
@@ -1096,7 +1096,7 @@ async fn global_converge_seq(
 }
 
 async fn global_names_diagnostic(
-    c: &AsyncClient<erly_erldist_tokio::DistConnection, StatusRpcError>,
+    c: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
     name_atom: &Atom,
 ) -> String {
     let table = Term::Atom(Atom::from_utf8(b"global_names").expect("global_names is ASCII"));

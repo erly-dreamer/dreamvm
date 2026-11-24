@@ -56,11 +56,11 @@ use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use erly_erldist_tokio::{
+use erly_dist::rpc::{GenServerTarget, LocalCaller, Rpc, Status};
+use erly_dist::tokio::{
     ConnectOptions, DFlag, DFlags, DistConnection, HandshakeIdentity, HandshakeRole,
 };
 use erly_etf::Term;
-use erly_rpc::{GenServerTarget, LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
 /// `erl_call.c`'s `ERL_S_TIMEOUT`: `erl_start_sys` waited out its window.
@@ -806,13 +806,12 @@ async fn dial(
             let address = resolve_address(peer_host, port).ok_or(())?;
             let probe =
                 NodeName::parse(&format!("dream_erl_call_probe@{peer_host}")).map_err(|_| ())?;
-            match erly_erldist_tokio::connect_at(address, &identity, &probe, cookie, &options).await
-            {
+            match erly_dist::tokio::connect_at(address, &identity, &probe, cookie, &options).await {
                 Ok(connection) => connection,
                 Err(error) => {
                     let actual = peer_name_from_mismatch(&error).ok_or(())?;
                     let peer = NodeName::parse(&actual).map_err(|_| ())?;
-                    erly_erldist_tokio::connect_at(address, &identity, &peer, cookie, &options)
+                    erly_dist::tokio::connect_at(address, &identity, &peer, cookie, &options)
                         .await
                         .map_err(|_| ())?
                 }
@@ -820,7 +819,7 @@ async fn dial(
         }
         None => {
             let peer = NodeName::parse(nodename).map_err(|_| ())?;
-            erly_erldist_tokio::connect(&identity, &peer, cookie, &options)
+            erly_dist::tokio::connect(&identity, &peer, cookie, &options)
                 .await
                 .map_err(|_| ())?
         }
@@ -840,8 +839,8 @@ async fn dial(
 /// The node name a failed handshake reported, when it failed only because the
 /// peer is not the node the initiator named. This is how `-address` discovers
 /// the name it was never told.
-fn peer_name_from_mismatch(error: &erly_erldist_tokio::DistTokioError) -> Option<String> {
-    use erly_erldist_tokio::{CloseReason, DistError, DistTokioError};
+fn peer_name_from_mismatch(error: &erly_dist::tokio::DistTokioError) -> Option<String> {
+    use erly_dist::tokio::{CloseReason, DistError, DistTokioError};
     let DistTokioError::ClosedDuringHandshake {
         reason: CloseReason::ProtocolError(inner),
     } = error
@@ -965,8 +964,8 @@ impl Session {
 }
 
 /// The binary from a `{rex_stdout, Binary}` message, if this event is one.
-fn rex_stdout_payload(event: &erly_erldist_tokio::DistEvent) -> Option<Vec<u8>> {
-    use erly_erldist_tokio::{DistEvent, DistMessage};
+fn rex_stdout_payload(event: &erly_dist::tokio::DistEvent) -> Option<Vec<u8>> {
+    use erly_dist::tokio::{DistEvent, DistMessage};
     let message = match event {
         DistEvent::Message(message) => message.as_ref(),
         _ => return None,

@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_persistent_term::{
     PersistentTermInfo, encode_erase_call, encode_get_all_call, encode_get_call,
@@ -10,8 +12,6 @@ use erly_persistent_term::{
     parse_erase_reply, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
     parse_info_reply, parse_put_new_reply, parse_put_reply,
 };
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::NodeName;
 
 use crate::error::PersistentTermTokioClientError;
@@ -26,29 +26,29 @@ use crate::error::PersistentTermTokioClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed `persistent_term` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`erly_erldist_tokio::DistConnection`] adapter via
+/// default [`erly_dist::tokio::DistConnection`] adapter via
 /// [`PersistentTermTokioClient::connect`].
 pub struct PersistentTermTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, PersistentTermTokioClientError>,
     PeerInfo,
 );
 
-impl PersistentTermTokioClient<erly_erldist_tokio::DistConnection> {
+impl PersistentTermTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `persistent_term` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine. A zero creation is
     /// rejected before any network I/O.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, PersistentTermTokioClientError> {
         let lc =
             LocalCaller::try_from(local).map_err(PersistentTermTokioClientError::ZeroCreation)?;
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(PersistentTermTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

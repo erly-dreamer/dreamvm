@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
 use erly_cluster_fanout::{FleetError, FleetSession, NodeDownReason, WhereisTarget};
-use erly_dist_pool_blocking::{
+use erly_dist::pool::blocking::{
     ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
 };
 use erly_etf::{BigInt, Sign, Term};

@@ -115,7 +115,6 @@
 //! not serde-derived because errors are returned at the call site,
 //! not persisted.
 
-
 mod error;
 mod event;
 mod frame;

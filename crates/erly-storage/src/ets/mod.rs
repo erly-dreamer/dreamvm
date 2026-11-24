@@ -73,7 +73,7 @@
 //!
 //! ## Related crates
 //!
-//! - [`erly_disk_log`] - the `disk_log` halt-log framing layer that wraps
+//! - [`crate::disk_log`] - the `disk_log` halt-log framing layer that wraps
 //!   each item's ETF payload.
 //! - [`erly_etf`] - external term format encode/decode; each object is a
 //!   [`erly_etf::Term`].
@@ -90,7 +90,6 @@
 //! only version OTP has shipped since STDLIB 1.5.1) with a typed
 //! [`EtsSnapshotError::UnsupportedVersion`]. MD5 verification uses the
 //! `md-5` crate.
-
 
 mod error;
 mod parse;

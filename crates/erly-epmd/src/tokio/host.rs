@@ -2,7 +2,7 @@
 //! listener.
 //!
 //! Bind the EPMD port, accept connections, and drive the sans-io daemon
-//! from [`erly_epmd_host_core`]: each connection reads length-prefixed
+//! from [`crate::host`]: each connection reads length-prefixed
 //! request frames, the daemon turns them into reply bytes plus a
 //! connection directive, and this crate honours the directive. That
 //! includes EPMD's defining behaviour: **a node stays registered only for
@@ -47,7 +47,7 @@
 //! on close.
 //!
 //! The daemon logic (request decoding, the registration table, reply
-//! encoding) lives in [`erly_epmd_host_core`] and is runtime-neutral.
+//! encoding) lives in [`crate::host`] and is runtime-neutral.
 //! This crate is the tokio I/O driver that frames requests, shares the
 //! daemon across connection tasks behind a mutex, and enforces EPMD's
 //! local-peer rules: registration, stop, and kill requests are served
@@ -374,11 +374,12 @@ async fn read_exact_or_close(
     let mut filled = 0;
     while filled < buf.len() {
         let read = match idle_timeout {
-            Some(limit) => match ::tokio::time::timeout(limit, stream.read(&mut buf[filled..])).await
-            {
-                Ok(read) => read,
-                Err(_elapsed) => return Ok(false),
-            },
+            Some(limit) => {
+                match ::tokio::time::timeout(limit, stream.read(&mut buf[filled..])).await {
+                    Ok(read) => read,
+                    Err(_elapsed) => return Ok(false),
+                }
+            }
             None => stream.read(&mut buf[filled..]).await,
         };
         match read {

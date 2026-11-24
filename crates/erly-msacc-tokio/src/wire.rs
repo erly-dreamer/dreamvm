@@ -1,7 +1,7 @@
 //! RPC envelope encoding for the three msacc BIF calls.
 //!
 //! Each function returns an `RpcEnvelope` ready to feed to
-//! `erly_rpc::Rpc::call`. Args follow the OTP wire convention:
+//! `erly_dist::rpc::Rpc::call`. Args follow the OTP wire convention:
 //! a proper Erlang list of the positional arguments.
 //!
 //! Reference: `lib/runtime_tools/src/msacc.erl`
@@ -14,7 +14,7 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 /// Encode an `msacc:available()` RPC envelope.
 ///

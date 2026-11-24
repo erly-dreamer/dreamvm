@@ -1,6 +1,6 @@
 //! Per-peer async drive task.
 //!
-//! [`PeerTask`] owns the [`erly_erldist_tokio::DistConnection`] for one peer
+//! [`PeerTask`] owns the [`erly_dist::tokio::DistConnection`] for one peer
 //! and drives it in a tokio task. Inbound events are routed into `NodeCore`
 //! (under the mutex) while outbound messages arrive via a bounded MPSC
 //! channel whose sender is held by `NodeCore::peer_senders`.
@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
+use erly_dist::{AsyncAdapter, DistEvent, DistMessage};
 use erly_etf::Term;
 use erly_node_substrate::{classify_system_message, try_decode_system_message};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid};
@@ -241,7 +241,7 @@ fn route_pid_message(core: &mut NodeCore, to: ErlPid, message: Term) {
 }
 
 fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
-    use erly_erldist::{AltactTarget, DistMessage};
+    use erly_dist::{AltactTarget, DistMessage};
     if core.route_client_message(peer_name, &msg) {
         return;
     }
@@ -405,7 +405,7 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         // the peer receives a MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT (fired by
         // fire_monitor_down_for_pid). Mirrors blocking node.rs:1988-2012.
         DistMessage::MonitorP { from, to, ref_ } => {
-            use erly_erldist::MonitorTarget;
+            use erly_dist::MonitorTarget;
             match to {
                 MonitorTarget::Name(name) => {
                     // OTP resolves the name to a local pid at monitor creation

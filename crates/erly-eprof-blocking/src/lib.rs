@@ -107,7 +107,7 @@ mod scope;
 mod wire;
 
 pub use client::{ANALYZE_RPC_TIMEOUT, EprofClient};
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::EprofClientError;
 pub use scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
 
@@ -118,8 +118,8 @@ pub use erly_trace::eprof::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_dist::blocking::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the term, identity, and rpc-marker types carried by public
 // fields, variants, and signatures (`EprofScope::Pids`,
@@ -127,17 +127,17 @@ pub use erly_erldist_blocking::ConnectOptions;
 // `UnexpectedReply { term }`, `probe` -> `Atom`, `SpawnNotNegotiated`,
 // `ZeroCreation`) so callers need no direct `erly-etf` / `erly-symbols` /
 // `erly-rpc` dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Mfa, Pid};
 
 // The connection machinery a caller composes with, plus the file error
 // `EprofClientError::FileRead` carries: `DistConnection` is
 // `EprofClient`'s default adapter, `with_adapter` takes an `Rpc`, and
 // `connect` a `NodeName`.
-pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
+pub use erly_dist::blocking::{DistBlockingError, DistConnection};
+pub use erly_dist::rpc::Rpc;
 pub use erly_file::FileError;
-pub use erly_rpc::Rpc;
 pub use erly_symbols::NodeName;
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
@@ -153,7 +153,7 @@ pub mod _internals {
         encode_log_call, encode_sleep_call, encode_start_profiling_call,
         encode_start_profiling_pids_call, encode_stop_profiling_call,
     };
-    pub use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
+    pub use erly_dist::blocking::rpc::DEFAULT_RPC_TIMEOUT;
     // file:read_file/1 encoder now lives in erly-file; re-exported here so
     // wire_encoding tests continue to reach it via _internals without
     // knowing which crate owns it.

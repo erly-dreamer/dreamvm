@@ -11,8 +11,8 @@
 //! No I/O, no side-effects. All functions are tested directly in
 //! `tests/unit.rs`.
 
+use erly_dist::rpc::{is_badrpc, take_badrpc_reason};
 use erly_etf::{Term, term_to_u64};
-use erly_rpc::{is_badrpc, take_badrpc_reason};
 use erly_symbols::Atom;
 
 use crate::error::CoverClientError;

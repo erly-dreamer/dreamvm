@@ -13,8 +13,8 @@
 //! - `unregister/1`: returns `true` on success; raises `badarg` if name is
 //!   not registered.
 
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 use crate::error::{MutateError, ReplyParseError};
@@ -134,7 +134,7 @@ pub fn unregister(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_rpc::LocalCaller;
+    use erly_dist::rpc::LocalCaller;
     use erly_symbols::NodeName;
 
     fn test_rpc() -> Rpc {

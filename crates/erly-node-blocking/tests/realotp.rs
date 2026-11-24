@@ -30,6 +30,7 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
 use erly_etf::Term;
 use erly_node_blocking::{
@@ -40,7 +41,6 @@ use erly_node_blocking::{
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 /// Serialise tests in this binary: at most one fixture-backed test runs at a time.
@@ -96,13 +96,13 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture, mode: NodeMod
 fn connect_to_fixture(
     fixture: &OtpFixture,
     local_short: &str,
-) -> (erly_erldist_blocking::DistConnection, Rpc) {
+) -> (erly_dist::blocking::DistConnection, Rpc) {
     fixture
         .connect_live_with_retry(
             local_short,
             Duration::from_secs(15),
             |local, peer, cookie, opts| {
-                let conn = erly_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let conn = erly_dist::blocking::connect(local, peer, cookie, opts).ok()?;
                 let lc =
                     LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
                 Some((conn, Rpc::new(lc, false)))
@@ -138,7 +138,7 @@ fn connect_to_fixture(
 
 /// Run a single synchronous RPC call over an existing pair.
 fn rpc_call(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     module: Atom,
     function: Atom,
@@ -182,7 +182,7 @@ fn rpc_call(
 /// RPC, the handshake would deadlock because our acceptor can only run while
 /// we're in `Node::poll`, not while we're blocked in the RPC reply loop.
 fn trigger_otp_connect_to_node_async(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     target_node_name: &NodeName,
 ) -> Result<Term, String> {
@@ -1954,7 +1954,7 @@ fn drive_handle_rpc(
     function: Atom,
     args: Term,
 ) -> Result<Term, String> {
-    use erly_erldist::Adapter;
+    use erly_dist::Adapter;
     let (id, msg) = rpc.call(module, function, args);
     handle.send(msg).map_err(|e| format!("send: {e}"))?;
     let deadline = Instant::now() + TIMEOUT;
@@ -2118,7 +2118,7 @@ fn start_rpc_routes_self_pid_send_to_mailbox() {
             // read the socket, so the assertion must not depend on batch
             // boundaries.
             {
-                use erly_erldist::Adapter;
+                use erly_dist::Adapter;
                 for _ in 0..5 {
                     let _ = handle.poll(Duration::from_millis(50));
                 }

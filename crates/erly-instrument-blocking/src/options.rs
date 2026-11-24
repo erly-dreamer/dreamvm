@@ -73,7 +73,7 @@ pub struct CarriersOptions {
     pub histogram_width: Option<u32>,
 }
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Encoding helpers

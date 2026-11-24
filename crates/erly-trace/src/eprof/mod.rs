@@ -82,7 +82,6 @@
 //! The `serde` feature (off by default) adds `Serialize` and
 //! `Deserialize` derives on the public types.
 
-
 mod error;
 mod parse;
 mod types;

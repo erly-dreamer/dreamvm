@@ -8,9 +8,9 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use erly_erldist_blocking::DistConnection;
+use erly_dist::blocking::DistConnection;
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::Atom;
 
 use crate::{
@@ -449,7 +449,7 @@ fn connect_node_rpc(
         }
         attempted = true;
 
-        let mut conn = match erly_erldist_blocking::connect(&local_id, &peer, cookie, &opts) {
+        let mut conn = match erly_dist::blocking::connect(&local_id, &peer, cookie, &opts) {
             Ok(c) => c,
             Err(_) => {
                 thread::sleep(READINESS_POLL_INTERVAL);
@@ -470,7 +470,7 @@ fn connect_node_rpc(
             .min(deadline)
             .saturating_duration_since(Instant::now());
 
-        match erly_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget) {
+        match erly_dist::blocking::rpc::drive(&mut conn, &mut rpc, pending_id, attempt_budget) {
             Ok(term) if matches!(&term, Term::Atom(a) if a.as_bytes() == b"true") => return true,
             Ok(term) if matches!(&term, Term::Atom(a) if a.as_bytes() == b"false") => {
                 // OTP returned false; retry until deadline.
@@ -601,7 +601,7 @@ fn poll_nodes_until_peers_visible(
 
     let deadline = Instant::now() + timeout;
     loop {
-        let mut conn = match erly_erldist_blocking::connect(&local_id, &peer, cookie, &opts) {
+        let mut conn = match erly_dist::blocking::connect(&local_id, &peer, cookie, &opts) {
             Ok(c) => c,
             Err(_) => {
                 if Instant::now() >= deadline {
@@ -623,7 +623,7 @@ fn poll_nodes_until_peers_visible(
         let attempt_budget = (Instant::now() + Duration::from_secs(2))
             .min(deadline)
             .saturating_duration_since(Instant::now());
-        match erly_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget) {
+        match erly_dist::blocking::rpc::drive(&mut conn, &mut rpc, pending_id, attempt_budget) {
             Ok(reply) => {
                 if nodes_list_contains_all(&reply, expected_peers) {
                     return true;

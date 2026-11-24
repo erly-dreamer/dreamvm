@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use erly_cluster::{Session, SessionError};
-use erly_dist_pool_blocking::{FanOutError, FanOutResult, Pool, SkipReason};
+use erly_dist::pool::blocking::{FanOutError, FanOutResult, Pool, SkipReason};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::{FleetError, session_error_to_fleet_error};
@@ -46,13 +46,13 @@ fn extract_process_count(
 /// `FleetSession<'a, A>: !Sync` because it borrows the pool mutably. A
 /// caller wanting concurrent surveys wraps the pool itself with
 /// `Mutex<Pool<A>>` and rebuilds a `FleetSession` per access.
-pub struct FleetSession<'a, A: erly_erldist::Adapter + Send + 'static> {
+pub struct FleetSession<'a, A: erly_dist::Adapter + Send + 'static> {
     pool: &'a mut Pool<A>,
 }
 
 impl<'a, A> FleetSession<'a, A>
 where
-    A: erly_erldist::Adapter + Send + 'static,
+    A: erly_dist::Adapter + Send + 'static,
 {
     /// Create a new `FleetSession`.
     ///
@@ -341,7 +341,7 @@ mod tests {
     //! Public-API routing tests live in `tests/mock_pool.rs`.
 
     use super::*;
-    use erly_dist_pool_blocking::{ConnectError, PoolConfig, PoolEvent, ReconnectPolicy};
+    use erly_dist::pool::blocking::{ConnectError, PoolConfig, PoolEvent, ReconnectPolicy};
     use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
     use std::sync::{Arc, Mutex};
 

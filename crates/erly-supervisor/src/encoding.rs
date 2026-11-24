@@ -23,7 +23,7 @@ use erly_symbols::{Atom, Pid};
 
 use crate::{AutoShutdown, SupervisorTimeout};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points

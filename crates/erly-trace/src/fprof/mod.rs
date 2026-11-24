@@ -62,7 +62,7 @@
 //!
 //! ## Related crates
 //!
-//! - [`crate::fprof::events`] - the binary framing layer this crate
+//! - [`crate::events`] - the binary framing layer this crate
 //!   composes. Re-exports [`StreamItem`], [`Timestamp`], and
 //!   [`ExceptionClass`] so callers need no direct dep on it.
 //! - [`erly_etf`] - decodes the ETF body of each frame.
@@ -82,7 +82,6 @@
 //! OWN/ACC. Unknown `trace_ts` tags surface as [`FprofEvent::Unknown`]
 //! rather than producing an error, so a trace containing a tag this
 //! crate does not model is still readable.
-
 
 mod analysis;
 mod error;

@@ -2,10 +2,10 @@
 
 use std::error::Error as StdError;
 
-use erly_erldist_blocking::DistBlockingError;
+use erly_dist::blocking::DistBlockingError;
+use erly_dist::rpc::SpawnNotNegotiated;
 use erly_etf::Term;
 use erly_trace::msacc::MsaccError;
-use erly_rpc::SpawnNotNegotiated;
 
 /// Errors returned by [`MsaccClient`](crate::MsaccClient).
 #[derive(Debug, thiserror::Error)]
@@ -21,7 +21,7 @@ pub enum MsaccClientError {
     /// type through the same variant.
     ///
     /// [`Adapter`]: crate::Adapter
-    /// [`DistConnection`]: erly_erldist_blocking::DistConnection
+    /// [`DistConnection`]: erly_dist::blocking::DistConnection
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -89,12 +89,12 @@ pub enum MsaccClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 }
 
-impl erly_rpc_blocking::BlockingError for MsaccClientError {
+impl erly_dist::blocking::rpc::BlockingError for MsaccClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -107,7 +107,7 @@ impl erly_rpc_blocking::BlockingError for MsaccClientError {
     fn from_node_down(call: &'static str) -> Self {
         Self::NodeDown { call }
     }
-    fn from_zero_creation(source: erly_rpc::ZeroCreation) -> Self {
+    fn from_zero_creation(source: erly_dist::rpc::ZeroCreation) -> Self {
         Self::ZeroCreation(source)
     }
 }
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn spawn_not_negotiated_display_and_source_chain() {
-        use erly_rpc::SpawnNotNegotiated;
+        use erly_dist::rpc::SpawnNotNegotiated;
         let err = MsaccClientError::from(SpawnNotNegotiated);
         // Display mentions the key context.
         assert!(err.to_string().contains("DFLAG_SPAWN"), "display: {}", err);
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn zero_creation_display_and_source_chain() {
-        use erly_rpc::ZeroCreation;
+        use erly_dist::rpc::ZeroCreation;
         let err = MsaccClientError::ZeroCreation(ZeroCreation);
         // Display mentions the key context.
         assert!(err.to_string().contains("zero"), "display: {}", err);
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn connect_display_and_source_chain() {
-        use erly_erldist_blocking::DistBlockingError;
+        use erly_dist::blocking::DistBlockingError;
         use std::error::Error as _;
         // Use the Closed variant -- it is the simplest to construct.
         let inner = DistBlockingError::Closed;

@@ -15,8 +15,8 @@
 //! Reference: `lib/stdlib/src/ets.erl::all/0`, `ets:info/1`,
 //! `ets:first/1`, `ets:next/2`.
 
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
     },
 };
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 
 // ---------------------------------------------------------------------------
 // EtsTableId

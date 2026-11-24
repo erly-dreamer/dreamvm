@@ -165,7 +165,7 @@ mod system;
 pub use client_host::NodePeerHandle;
 pub use config::{NetKernelStrategy, NodeConfig, NodeMode};
 pub use conn::PeerConnError;
-pub use erly_erldist_blocking::DistConnection;
+pub use erly_dist::blocking::DistConnection;
 pub use error::NodeError;
 pub use events::{
     HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownCause, NodeEvent, PeerDirection,
@@ -196,9 +196,9 @@ pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 // client's (what `NodeConfig::epmd` holds) and `erly-erldist-blocking`'s (what
 // `net_ticktime` is threaded into). Same disambiguation `erly-cluster-strategy`
 // makes.
+pub use erly_dist::blocking::DistBlockingError;
+pub use erly_dist::blocking::tls::{TlsAcceptOptions, TlsConnectOptions, TlsDistBlockingError};
 pub use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
-pub use erly_erldist_blocking::DistBlockingError;
-pub use erly_erldist_tls_blocking::{TlsAcceptOptions, TlsConnectOptions, TlsDistBlockingError};
 
 // What the ADR 0025 `Node::start_X_blocking` constructors hand back. Each
 // returns `(XClient<NodePeerHandle>, Pid, Mailbox)`, and a caller that wants
@@ -209,6 +209,7 @@ pub use erly_erldist_tls_blocking::{TlsAcceptOptions, TlsConnectOptions, TlsDist
 pub use erly_app_runtime_blocking::AppRuntimeClient;
 pub use erly_code_blocking::CodeClient;
 pub use erly_cprof_blocking::CprofClient;
+pub use erly_dist::rpc::Rpc;
 pub use erly_eprof_blocking::EprofClient;
 pub use erly_file_blocking::FileClient;
 pub use erly_fprof_blocking::FprofClient;
@@ -219,7 +220,6 @@ pub use erly_net_kernel_blocking::NetKernelClient;
 pub use erly_pg_blocking::PgClient;
 pub use erly_port_info_blocking::PortInfoClient;
 pub use erly_process_info_blocking::ProcessInfoClient;
-pub use erly_rpc::Rpc;
 pub use erly_supervisor_blocking::SupervisorClient;
 pub use erly_sys_blocking::SysClient;
 pub use erly_system_info_blocking::SystemInfoClient;

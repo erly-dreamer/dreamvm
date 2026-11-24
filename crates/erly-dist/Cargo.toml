@@ -1,0 +1,65 @@
+[package]
+name = "erly-dist"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Erlang distribution protocol sans-io state machines, RPC, inet_opts, connection pools, and blocking/tokio/TLS/QUIC transports."
+
+# Layer 3 per ADR 0001 / 0009. Surface declared in `docs/crates/erly-dist.md`.
+
+[features]
+default = []
+blocking = ["dep:erly-epmd", "erly-epmd/blocking", "dep:bytes", "dep:if-addrs", "dep:nix"]
+tokio = ["dep:tokio", "dep:erly-epmd", "erly-epmd/tokio", "dep:bytes"]
+tls = ["dep:rustls", "dep:rustls-pki-types", "dep:x509-parser", "dep:tokio-rustls", "dep:if-addrs"]
+quic = ["tokio", "tls", "dep:quinn"]
+pool = ["dep:crossbeam-channel", "dep:futures-util"]
+test-helpers = []
+
+[dependencies]
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+md-5 = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+trait-variant = { workspace = true }
+
+bytes = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+erly-epmd = { path = "../erly-epmd", default-features = false, optional = true }
+futures-util = { workspace = true, optional = true }
+if-addrs = { workspace = true, optional = true }
+nix = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+x509-parser = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock", "mock-tokio"] }
+if-addrs = { workspace = true }
+proptest = "1"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
+toml = "0.8"
+
+[[bench]]
+name = "reply_path"
+harness = false
+
+[[bench]]
+name = "dist_rtt"
+harness = false
+required-features = ["tokio"]
+
+[lints]
+workspace = true

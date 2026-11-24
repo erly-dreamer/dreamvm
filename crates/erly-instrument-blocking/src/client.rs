@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use erly_erldist::HandshakeIdentity;
-use erly_erldist::PeerInfo;
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::HandshakeIdentity;
+use erly_dist::PeerInfo;
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::{Rpc, is_badrpc};
 use erly_etf::Term;
-use erly_trace::instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
-use erly_rpc::{Rpc, is_badrpc};
-use erly_rpc_blocking::BlockingClient;
 use erly_symbols::NodeName;
+use erly_trace::instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
 
 use crate::error::InstrumentClientError;
 use crate::options::{
@@ -31,7 +31,7 @@ impl InstrumentClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

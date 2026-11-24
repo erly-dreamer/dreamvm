@@ -14,15 +14,12 @@ description = "Fleet-wide cluster query layer: fan a typed verb across every pee
 # sans-runtime, sequential at v0.1 per the scope doc.
 
 [dependencies]
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-dist = { path = "../erly-dist", features = ["blocking", "pool"] }
 erly-cluster = { path = "../erly-cluster", version = "0.1.0" }
-erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking", version = "0.1.0" }
 
 [dev-dependencies]
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
 proptest = "1"
 

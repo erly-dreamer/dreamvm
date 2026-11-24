@@ -14,9 +14,5 @@ pub mod disk_log;
 #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub mod ets;
 #[cfg(feature = "mnesia")]
-#[allow(
-    missing_docs,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc
-)]
+#[allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub mod mnesia;

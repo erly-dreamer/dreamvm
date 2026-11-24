@@ -78,9 +78,9 @@ pub enum NodeEvent {
         /// The typed handshake failure, preserved as a source-chainable error
         /// (mirrors the tokio sibling and `NodeDownCause::Error`; never a
         /// stringified copy). Downcasts directly to the transport error that
-        /// failed the handshake -- `erly_erldist_blocking::DistBlockingError`
+        /// failed the handshake -- `erly_dist::blocking::DistBlockingError`
         /// on the plaintext listener,
-        /// `erly_erldist_tls_blocking::TlsDistBlockingError` on the TLS one.
+        /// `erly_dist::blocking::tls::TlsDistBlockingError` on the TLS one.
         /// The one node-internal refusal, the simultaneous-connect tiebreak,
         /// has no underlying transport error and carries a synthesised
         /// `std::io::Error` instead.

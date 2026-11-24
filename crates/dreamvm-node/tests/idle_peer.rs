@@ -12,7 +12,7 @@ use dreamvm_host_runtime::{Delivery, ProcessSpec, ShutdownOutcome, Vm, VmConfig}
 use dreamvm_nif::Bytes;
 use dreamvm_node::embedded::{NamedNodeConfig, NamedVm};
 use dreamvm_node::{EpmdOwnership, EpmdStrategy, VmNodeExt};
-use erly_erldist_tokio::{
+use erly_dist::tokio::{
     ConnectOptions, DFlags, DistConnection, HandshakeIdentity, HandshakeRole, connect,
 };
 use erly_symbols::{Atom, NodeName};
@@ -241,8 +241,8 @@ fn an_idle_vm_with_an_idle_peer_stays_idle() -> Result<(), Box<dyn Error>> {
 #[test]
 fn an_idle_vm_receives_a_large_message_promptly_with_an_idle_peer_connected()
 -> Result<(), Box<dyn Error>> {
-    use erly_erldist::Term as EtfTerm;
-    use erly_erldist_tokio::AsyncAdapter;
+    use erly_dist::Term as EtfTerm;
+    use erly_dist::tokio::AsyncAdapter;
     use erly_symbols::Pid as ErlPid;
 
     let _serial = serial_guard();
@@ -278,7 +278,7 @@ fn an_idle_vm_receives_a_large_message_promptly_with_an_idle_peer_connected()
     let payload = vec![0x5D_u8; expected];
     let started = Instant::now();
     peer_runtime
-        .block_on(peer.send(erly_erldist_tokio::DistMessage::RegSend {
+        .block_on(peer.send(erly_dist::tokio::DistMessage::RegSend {
             from: ErlPid::new(Atom::known("large_msg_rider@127.0.0.1"), 1, 0, 1),
             to_name: Atom::known("msg_probe_collector"),
             message: EtfTerm::Tuple(vec![

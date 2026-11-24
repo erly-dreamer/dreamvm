@@ -94,7 +94,6 @@
 //! off the header themselves. Repair (`{repair, force}`) and live
 //! append-mode writing are out of scope.
 
-
 mod entry;
 mod error;
 mod index;

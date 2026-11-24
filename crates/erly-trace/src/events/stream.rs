@@ -234,9 +234,9 @@ impl<'a> Iterator for EventStream<'a> {
                 cause,
             }),
             StreamItem::Error(e) => Some(StreamItem::Error(e)),
-            StreamItem::Event(Frame::Drop { dropped }) => {
-                Some(StreamItem::Event(crate::events::event::TraceEvent::Drop(dropped)))
-            }
+            StreamItem::Event(Frame::Drop { dropped }) => Some(StreamItem::Event(
+                crate::events::event::TraceEvent::Drop(dropped),
+            )),
             StreamItem::Event(Frame::Term { payload }) => {
                 // ETF decode failure is a per-frame Error (well-framed, bad payload).
                 let term = match erly_etf::decode_with_prefix(payload) {

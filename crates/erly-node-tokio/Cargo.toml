@@ -23,10 +23,9 @@ erly-code-tokio = { path = "../erly-code-tokio", version = "0.1.0" }
 erly-cover-tokio = { path = "../erly-cover-tokio", version = "0.1.0" }
 erly-cprof-tokio = { path = "../erly-cprof-tokio", version = "0.1.0" }
 erly-eprof-tokio = { path = "../erly-eprof-tokio", version = "0.1.0" }
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-dist = { path = "../erly-dist", features = ["tokio"] }
 erly-file-tokio = { path = "../erly-file-tokio", version = "0.1.0" }
 erly-fprof-tokio = { path = "../erly-fprof-tokio", version = "0.1.0" }
 erly-global-tokio = { path = "../erly-global-tokio", version = "0.1.0" }
@@ -38,7 +37,6 @@ erly-persistent-term-tokio = { path = "../erly-persistent-term-tokio", version =
 erly-pg-tokio = { path = "../erly-pg-tokio", version = "0.1.0" }
 erly-port-info-tokio = { path = "../erly-port-info-tokio", version = "0.1.0" }
 erly-process-info-tokio = { path = "../erly-process-info-tokio", version = "0.1.0" }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-supervisor-tokio = { path = "../erly-supervisor-tokio", version = "0.1.0" }
 erly-sys-tokio = { path = "../erly-sys-tokio", version = "0.1.0" }
 erly-system-info-tokio = { path = "../erly-system-info-tokio", version = "0.1.0" }
@@ -47,7 +45,7 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-dist = { path = "../erly-dist", features = ["blocking"] }
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock-tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }

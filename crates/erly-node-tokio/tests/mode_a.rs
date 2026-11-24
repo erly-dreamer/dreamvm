@@ -457,7 +457,7 @@ fn synthetic_pid_stable_after_real_allocations() {
 /// `erl_proc_sig_queue.c:2866-2884`. A bare `Term::Atom(name)` is wrong.
 #[tokio::test]
 async fn monitor_down_name_target_is_name_node_tuple() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_etf::Term;
     use erly_node_tokio::MailboxEvent;
 
@@ -547,7 +547,7 @@ async fn monitor_down_name_target_is_name_node_tuple() {
 /// the reverse-index bucket.
 #[tokio::test]
 async fn direct_pid_monitor_index_tracks_demonitor_and_exit() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_etf::Term;
 
     let node = Node::new(test_config("erly-direct-index@127.0.0.1")).unwrap();
@@ -608,7 +608,7 @@ async fn direct_pid_monitor_index_tracks_demonitor_and_exit() {
 /// latent memory leak surfaced by the invariants-bypass audit.
 #[tokio::test]
 async fn demonitor_clears_name_targeted_by_pid_index() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_node_tokio::MailboxOverflowPolicy;
 
     let node = Node::new(test_config("erly-demon-leak@127.0.0.1")).unwrap();
@@ -672,7 +672,7 @@ async fn demonitor_clears_name_targeted_by_pid_index() {
 /// whole bucket).
 #[tokio::test]
 async fn demonitor_with_sibling_monitor_keeps_sibling_ref() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_node_tokio::MailboxOverflowPolicy;
 
     let node = Node::new(test_config("erly-demon-sibling@127.0.0.1")).unwrap();
@@ -947,7 +947,7 @@ async fn capture_records_remote_pid_and_name_sends_in_order() {
 /// NOT fire MonitorDown.
 #[tokio::test]
 async fn tokio_exit_normal_to_non_trapping_is_ignored() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_etf::Term;
     use erly_node_tokio::{MailboxOptions, MailboxOverflowPolicy};
 
@@ -1005,7 +1005,7 @@ async fn tokio_exit_normal_to_non_trapping_is_ignored() {
 /// old and *very strange* behaviour".
 #[tokio::test]
 async fn tokio_exit_self_normal_to_non_trapping_kills() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_etf::Term;
     use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy};
 
@@ -1184,7 +1184,7 @@ async fn tokio_exit_kill_to_trapping_bypasses_trap() {
 /// (erl_proc_sig_queue.c:4767-4768).
 #[tokio::test]
 async fn tokio_exit_kill_to_non_trapping_propagates_as_killed() {
-    use erly_erldist::MonitorTarget;
+    use erly_dist::MonitorTarget;
     use erly_etf::Term;
     use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy};
 

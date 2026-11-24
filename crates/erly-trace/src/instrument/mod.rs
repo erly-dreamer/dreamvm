@@ -97,7 +97,6 @@
 //! reflect OTP 27+ behavior. OTP 26 used a different slot formula and
 //! would assign the same block sizes to different buckets.
 
-
 mod error;
 mod parse;
 mod types;

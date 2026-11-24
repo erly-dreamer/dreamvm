@@ -14,7 +14,7 @@
 //! ```
 //! use erly_cluster_mutate::process;
 //! use erly_etf::Term;
-//! use erly_rpc::{LocalCaller, Rpc};
+//! use erly_dist::rpc::{LocalCaller, Rpc};
 //! use erly_symbols::{Atom, NodeName, Pid};
 //!
 //! let caller = LocalCaller::try_from_raw(
@@ -101,8 +101,8 @@ pub mod supervisor;
 
 pub use error::{MutateError, ReplyParseError, SessionError, TermDescription};
 
-pub use erly_erldist::{DistEvent, DistMessage};
-pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
+pub use erly_dist::rpc::{PendingId, SpawnNotNegotiated, Status};
+pub use erly_dist::{DistEvent, DistMessage};
 
 // Crate-wide vocabulary, spelled by the root itself rather than by one
 // of the six domain modules. (`code::PurgeResult`,
@@ -118,7 +118,7 @@ pub use erly_rpc::{PendingId, SpawnNotNegotiated, Status};
 // `SupervisorError` are the typed sources on `MutateError::BadName` and
 // `ReplyParseError::{CodeCodec, SupervisorCodec}`.
 pub use erly_code::CodeError;
-pub use erly_erldist::NodeDownReason;
+pub use erly_dist::NodeDownReason;
 pub use erly_etf::Term;
 pub use erly_supervisor::SupervisorError;
 pub use erly_symbols::{Atom, AtomError, Pid};
@@ -168,7 +168,7 @@ impl<T> std::fmt::Debug for ReplyParser<T> {
 /// The canonical `impl Adapter for DistConnection` lives in
 /// `erly-erldist-blocking`; callers wanting the blocking shape add that
 /// crate as their own dep. This crate stays runtime-agnostic.
-pub use erly_erldist::Adapter;
+pub use erly_dist::Adapter;
 
 // ---------------------------------------------------------------------------
 // MutateSession
@@ -176,7 +176,7 @@ pub use erly_erldist::Adapter;
 
 use std::time::{Duration, Instant};
 
-pub use erly_rpc::Rpc;
+pub use erly_dist::rpc::Rpc;
 
 /// Ergonomics layer that collapses the (build, send, poll, parse) dance
 /// into a single method call.
@@ -249,7 +249,7 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
             match self.rpc.poll(pending_id) {
                 Status::Ready(mut reply) => {
                     // badrpc check at the session level for uniform error surface.
-                    if let Some(reason) = erly_rpc::take_badrpc_reason(&mut reply) {
+                    if let Some(reason) = erly_dist::rpc::take_badrpc_reason(&mut reply) {
                         return Err(SessionError::BadRpc(reason));
                     }
                     return parser

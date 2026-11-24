@@ -14,14 +14,14 @@
 
 use std::error::Error as StdError;
 
+use erly_dist::rpc::SpawnNotNegotiated;
+use erly_dist::tokio::rpc::{ClosedReason, DriveError};
 use erly_etf::Term;
-use erly_rpc::SpawnNotNegotiated;
-use erly_rpc_tokio::{ClosedReason, DriveError};
 
 // Re-export so callers see the full anchor error vocabulary from one crate.
 pub use erly_anchor::{ActionCountOverflow, AnchorError, CompanionError, OrphanState};
+pub use erly_dist::rpc::Status;
 pub use erly_etf::TermDescription;
-pub use erly_rpc::Status;
 
 // ---------------------------------------------------------------------------
 // AnchorTokioClientError
@@ -41,11 +41,11 @@ pub enum AnchorTokioClientError {
     /// Connect / dist-handshake failure during
     /// [`AsyncAnchorClient::connect`](crate::AsyncAnchorClient::connect).
     #[error("dist connect failed: {0}")]
-    Connect(#[source] erly_erldist_tokio::DistTokioError),
+    Connect(#[source] erly_dist::tokio::DistTokioError),
 
     /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
     ///
-    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    /// [`AsyncAdapter`]: erly_dist::AsyncAdapter
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -130,7 +130,7 @@ pub enum AnchorTokioClientError {
     /// surface here rather than as `Adapter` (unlike the blocking sibling,
     /// which surfaces them as `Adapter`).
     ///
-    /// `status` carries the [`erly_rpc::Status`] at the point the channel
+    /// `status` carries the [`erly_dist::rpc::Status`] at the point the channel
     /// closed: `Status::Pending` means the call was cancelled mid-flight;
     /// `Status::Unknown` means the channel closed before the reply state
     /// was recorded. Callers can distinguish the two for recovery logic.
@@ -145,7 +145,7 @@ pub enum AnchorTokioClientError {
     NodeDown {
         /// The companion function whose reply we were waiting for.
         call: &'static str,
-        /// The `erly_rpc::Status` at the point the channel was observed
+        /// The `erly_dist::rpc::Status` at the point the channel was observed
         /// closed. Boxed to keep the variant size even.
         status: Box<Status>,
         /// The dist-layer close reason captured by the drive loop.
@@ -155,9 +155,9 @@ pub enum AnchorTokioClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 
     /// The async driver task exited unexpectedly while the call was in flight.
     #[error("async driver task ended unexpectedly during {call}")]
@@ -265,9 +265,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_dist::tokio::rpc::ClosedReason;
     use erly_etf::Term;
     use erly_otp_harness::mock_async::MockAsyncError;
-    use erly_rpc_tokio::ClosedReason;
     use erly_symbols::Atom;
 
     #[test]

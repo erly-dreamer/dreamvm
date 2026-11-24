@@ -78,8 +78,8 @@ fn oracle_matches_every_fixture() {
         } = entry;
 
         let path = fixtures_dir().join(fixture).join("cover.coverdata");
-        let data =
-            erly_trace::cover::open(&path).unwrap_or_else(|e| panic!("opening {}: {e}", path.display()));
+        let data = erly_trace::cover::open(&path)
+            .unwrap_or_else(|e| panic!("opening {}: {e}", path.display()));
 
         // Collect our bumps in the same lex order the probe uses.
         let mut our_bumps: Vec<&Bump> = data.bumps().collect();

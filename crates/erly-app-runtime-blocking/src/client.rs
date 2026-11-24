@@ -16,11 +16,11 @@ use erly_app_runtime::{
     parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
     parse_get_key_reply, parse_mutation_reply, parse_ok_reply, parse_which_applications_reply,
 };
-use erly_erldist::{HandshakeIdentity, PeerInfo};
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::Rpc;
+use erly_dist::{HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::Rpc;
-use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::AppRuntimeClientError;
@@ -43,7 +43,7 @@ impl AppRuntimeClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for application queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

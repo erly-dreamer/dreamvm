@@ -38,10 +38,10 @@
 
 use std::time::{Duration, Instant};
 
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_node_tokio::{MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName, Pid};
 
 /// Serialize tests: at most one OTP fixture runs at a time.
@@ -79,13 +79,13 @@ async fn wait_for_peer(node: &Node, peer: &NodeName) {
 fn connect_live(
     fixture: &OtpFixture,
     local_short: &str,
-) -> (erly_erldist_blocking::DistConnection, Rpc) {
+) -> (erly_dist::blocking::DistConnection, Rpc) {
     fixture
         .connect_live_with_retry(
             local_short,
             Duration::from_secs(15),
             |local, peer, cookie, opts| {
-                let conn = erly_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let conn = erly_dist::blocking::connect(local, peer, cookie, opts).ok()?;
                 let lc =
                     LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
                 Some((conn, Rpc::new(lc, false)))
@@ -120,7 +120,7 @@ fn connect_live(
 }
 
 fn rpc_call(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     m: Atom,
     f: Atom,
@@ -150,7 +150,7 @@ fn rpc_call(
 
 /// Send a message to a registered name on the peer and assert it was delivered.
 fn send_to_registered(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     name: &str,
     msg: Term,
@@ -178,7 +178,7 @@ fn send_to_registered(
 /// Poll `erlang:is_process_alive(Pid)` until it returns `false` (the process
 /// exited) or the deadline elapses (test failure).
 fn wait_until_dead(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     pid: &Pid,
     label: &str,
@@ -213,7 +213,7 @@ fn wait_until_dead(
 /// outcome is the timeout atom or `fail_msg_undefined` if the key was never
 /// set.
 fn assert_persistent_term_outcome(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     key_atom: &str,
     expected_atom: &str,

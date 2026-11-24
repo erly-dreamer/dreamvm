@@ -1,7 +1,7 @@
 //! Mock-adapter scaffolding for unit tests of crates generic over
-//! [`erly_erldist_blocking::Adapter`].
+//! [`erly_dist::blocking::Adapter`].
 //!
-//! [`MockAdapter`] implements [`erly_erldist_blocking::Adapter`] and
+//! [`MockAdapter`] implements [`erly_dist::blocking::Adapter`] and
 //! records every outgoing [`DistMessage`] into a shared buffer the test
 //! can inspect. Behaviour modes (canned replies, send failure,
 //! close-on-poll, ticking, slow drain, exit-signal injection, etc.)
@@ -29,10 +29,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use erly_erldist::{AdapterWaker, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo};
-use erly_erldist_blocking::Adapter;
+use erly_dist::blocking::Adapter;
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::{AdapterWaker, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -85,7 +85,7 @@ impl std::error::Error for MockError {}
 /// re-using the outgoing alias for the inbound `AliasSend` so the
 /// upstream `Rpc` state machine pairs the request with the reply.
 ///
-/// Implements [`erly_erldist_blocking::Adapter`]. Each constructor
+/// Implements [`erly_dist::blocking::Adapter`]. Each constructor
 /// selects a behaviour mode (canned replies, send failure, close on
 /// poll, ticking, slow drain, exit-signal injection, and more).
 pub struct MockAdapter {
@@ -260,9 +260,9 @@ impl MockAdapter {
     /// Use for tests covering the `Status::Unknown -> NodeDown`
     /// routing path in a live wrapper.
     ///
-    /// [`Rpc::on_event`]: erly_rpc::Rpc::on_event
-    /// [`Rpc::on_disconnect`]: erly_rpc::Rpc::on_disconnect
-    /// [`Status::Unknown`]: erly_rpc::Status::Unknown
+    /// [`Rpc::on_event`]: erly_dist::rpc::Rpc::on_event
+    /// [`Rpc::on_disconnect`]: erly_dist::rpc::Rpc::on_disconnect
+    /// [`Status::Unknown`]: erly_dist::rpc::Status::Unknown
     pub fn dropping_after_send() -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
@@ -1015,10 +1015,10 @@ pub fn binary_str(s: &str) -> Term {
 mod tests {
     use std::time::Duration;
 
-    use erly_erldist::DistEvent;
-    use erly_erldist_blocking::Adapter;
+    use erly_dist::DistEvent;
+    use erly_dist::blocking::Adapter;
+    use erly_dist::rpc::{GenServerTarget, Rpc};
     use erly_etf::Term;
-    use erly_rpc::{GenServerTarget, Rpc};
 
     use super::{MockAdapter, atom, mock_rpc};
 
@@ -1030,15 +1030,15 @@ mod tests {
 
     /// Build a `RegSend` carrying a proper `$gen_call` envelope via
     /// [`Rpc::gen_server_call`]. Returns `(rpc, pending_id, dist_message)`.
-    fn make_named_call(rpc: &mut Rpc, target: &str, request: Term) -> erly_erldist::DistMessage {
+    fn make_named_call(rpc: &mut Rpc, target: &str, request: Term) -> erly_dist::DistMessage {
         let (_pending_id, msg) = rpc.gen_server_call(GenServerTarget::Named(atom(target)), request);
         msg
     }
 
     /// Build a `Send` carrying a proper `$gen_call` envelope for a
     /// pid-targeted call. Uses a dummy `nonode@nohost` pid as the target.
-    fn make_pid_call(rpc: &mut Rpc, request: Term) -> erly_erldist::DistMessage {
-        use erly_erldist::DistMessage;
+    fn make_pid_call(rpc: &mut Rpc, request: Term) -> erly_dist::DistMessage {
+        use erly_dist::DistMessage;
         use erly_symbols::{NodeName, Pid};
         let node = NodeName::parse("nonode@nohost").unwrap();
         let target_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
@@ -1236,7 +1236,7 @@ mod tests {
 
     #[test]
     fn with_exit_emits_one_exit_then_empty() {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
         use erly_symbols::Pid;
 
         let from = Pid::new(atom("peer@127.0.0.1"), 1, 0, 3);
@@ -1295,7 +1295,7 @@ mod tests {
 
     #[test]
     fn with_exit_poll_still_works_after_send() {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
         use erly_symbols::Pid;
 
         let from = Pid::new(atom("peer@127.0.0.1"), 1, 0, 3);
@@ -1324,7 +1324,7 @@ mod tests {
 
     #[test]
     fn with_inbound_call_emits_gen_call_envelope_on_first_poll() {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
 
         let target = atom("my_server");
         let payload = Term::Atom(atom("do_something"));
@@ -1404,7 +1404,7 @@ mod tests {
 
     #[test]
     fn with_inbound_call_send_captures_reply() {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
         use erly_symbols::Ref;
 
         let (mut adapter, sent, fabricated_from, _fabricated_tag) =
@@ -1442,7 +1442,7 @@ mod tests {
     fn with_inbound_call_envelope_is_three_tuple_with_gen_call_atom() {
         // Structural assertion: the envelope is a proper 3-tuple with
         // '$gen_call' atom at position 0, without exercising reply routing.
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
 
         let (mut adapter, _sent, _, _) =
             MockAdapter::with_inbound_call(atom("target"), Term::Integer(42));
@@ -1480,7 +1480,7 @@ mod tests {
 
     #[test]
     fn with_fanout_emits_all_events_on_first_poll_then_empty() {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
         use erly_symbols::Pid;
 
         let pid_a = Pid::new(atom("erly@127.0.0.1"), 1, 0, 1);
@@ -1660,7 +1660,7 @@ mod tests {
 
     #[test]
     fn with_slow_drain_send_records_message() {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
 
         let (mut adapter, sent) = MockAdapter::with_slow_drain(5);
         let mut rpc = mock_rpc();
@@ -1683,7 +1683,7 @@ mod tests {
     #[test]
     fn extract_alias_handles_pid_targeted_send() {
         use super::extract_alias;
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
 
         let mut rpc = mock_rpc();
         let msg = make_pid_call(&mut rpc, Term::Atom(atom("request")));
@@ -1710,7 +1710,7 @@ mod tests {
         // from the dist envelope's own field, not the embedded body, but the
         // alias still lives at `message[1][1]` (tail of the alias list).
         use super::extract_alias;
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
 
         let mut rpc = mock_rpc();
         let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("request")));

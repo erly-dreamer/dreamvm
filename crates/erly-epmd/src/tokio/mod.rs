@@ -1,6 +1,6 @@
 //! Async tokio client for the Erlang Port Mapper Daemon (EPMD).
 //!
-//! Drives the sans-io [`erly_epmd`] codec over `tokio::net::TcpStream` for
+//! Drives the sans-io [`crate`] codec over `tokio::net::TcpStream` for
 //! each of the four EPMD transactions: register a node, look up a peer's
 //! distribution port, list registered nodes, and shut the daemon down. Owns
 //! per-transaction connection lifecycle and a per-reply deadline.
@@ -46,7 +46,7 @@
 //! rather than raw bytes.
 //!
 //! If you need blocking I/O, use `erly-epmd-blocking`. If you want to drive
-//! the wire shapes yourself over a custom transport, use the [`erly_epmd`]
+//! the wire shapes yourself over a custom transport, use the [`crate`]
 //! codec directly.
 //!
 //! ## Main entry points
@@ -63,7 +63,7 @@
 //! - [`EpmdRegistration`] - the live registration handle; dropping it
 //!   unregisters the node.
 //!
-//! The codec types are re-exported from [`erly_epmd`] so you do not need a
+//! The codec types are re-exported from [`crate`] so you do not need a
 //! separate dependency for the common cases.
 //!
 //! ## Related crates

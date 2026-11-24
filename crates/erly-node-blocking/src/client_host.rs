@@ -1,10 +1,10 @@
 //! `NodePeerHandle`: the [`Adapter`] a Node-hosted client drives.
 //!
-//! Returned (alongside an [`Rpc`](erly_rpc::Rpc), pid, and mailbox) by
+//! Returned (alongside an [`Rpc`](erly_dist::rpc::Rpc), pid, and mailbox) by
 //! [`Node::start_rpc`](crate::Node::start_rpc) and the
 //! `Node::start_<family>_blocking` constructors. It implements [`Adapter`]
 //! over a shared handle to the Node's internals (`Rc<RefCell<NodeCore>>`), so
-//! the existing blocking drive loop (`erly_rpc_blocking::drive`) and the
+//! the existing blocking drive loop (`erly_dist::blocking::rpc::drive`) and the
 //! Node-hosted `-blocking` clients can drive it unchanged.
 //!
 //! Its `poll` does the split-routing the design hinges on: the client's RPC
@@ -22,7 +22,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use erly_erldist::{Adapter, AdapterWaker, DFlags, DistEvent, DistMessage};
+use erly_dist::{Adapter, AdapterWaker, DFlags, DistEvent, DistMessage};
 use erly_symbols::{NodeName, Pid};
 
 use crate::conn::PeerConnError;

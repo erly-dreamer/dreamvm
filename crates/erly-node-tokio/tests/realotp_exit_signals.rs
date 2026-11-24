@@ -25,7 +25,7 @@
 
 use std::time::Duration;
 
-use erly_erldist::{DistMessage, MonitorTarget};
+use erly_dist::{DistMessage, MonitorTarget};
 use erly_etf::Term;
 use erly_node_tokio::{
     MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeMode,
@@ -280,8 +280,8 @@ async fn payload_exit2_reaches_local_tokio() {
     );
 
     // Open a blocking dist conn for the RPC trigger.
+    use erly_dist::rpc::{LocalCaller, Rpc, Status};
     use erly_otp_harness::SentinelStep;
-    use erly_rpc::{LocalCaller, Rpc, Status};
     use std::time::Instant;
 
     let (mut conn, mut rpc) = fixture
@@ -289,7 +289,7 @@ async fn payload_exit2_reaches_local_tokio() {
             "erly_tkpe2_ctrl",
             Duration::from_secs(15),
             |local, peer, cookie, opts| {
-                let c = erly_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let c = erly_dist::blocking::connect(local, peer, cookie, opts).ok()?;
                 let lc =
                     LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
                 Some((c, Rpc::new(lc, false)))

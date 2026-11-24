@@ -1,7 +1,7 @@
 //! Typed [`RpcCall`] descriptors for OTP `global` operations.
 
+use erly_dist::rpc::{RpcCall, RpcEnvelope};
 use erly_etf::Term;
-use erly_rpc::{RpcCall, RpcEnvelope};
 use erly_symbols::{NodeName, Pid};
 
 use crate::{

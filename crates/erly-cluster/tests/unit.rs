@@ -23,8 +23,8 @@ use erly_cluster::{
         SystemInfoValue, describe_statistics_value, describe_system_info_value,
     },
 };
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -135,7 +135,7 @@ fn cluster_error_invalid_argument_displays() {
 
 #[test]
 fn cluster_error_encode_displays() {
-    let err = ClusterError::Encode(erly_rpc::SpawnNotNegotiated);
+    let err = ClusterError::Encode(erly_dist::rpc::SpawnNotNegotiated);
     let s = format!("{err}");
     assert!(s.contains("RPC encode"), "display: {s}");
 }
@@ -1840,7 +1840,7 @@ fn nodes_connected_emits_call_with_connected_arg() {
     // and hidden initiator peers would be missing from partition views.
     let mut rpc = test_rpc();
     let (_, msg, _) = erly_cluster::system::nodes_connected(&mut rpc).expect("nodes_connected");
-    let erly_erldist::DistMessage::RegSend { message, .. } = msg else {
+    let erly_dist::DistMessage::RegSend { message, .. } = msg else {
         panic!("nodes_connected must emit RegSend, got {msg:?}");
     };
     // The $gen_call envelope is {'$gen_call', {From, Ref}, {call, M, F, A, GL}}.
@@ -1974,15 +1974,15 @@ fn decode_string_handles_empty_nil() {
 // `Session::drive` shares the `Status::Unknown -> NodeDown` routing shape
 // with the 8 phase-9.5 live wrappers' `drive_pending` loops. The new
 // `DistEvent::Closed` wiring in `erly-erldist` + the matching handler in
-// `erly_rpc::Rpc::on_event` makes that routing reachable transparently:
+// `erly_dist::rpc::Rpc::on_event` makes that routing reachable transparently:
 // every event feeds through `rpc.on_event`, which on `Closed` calls
 // `on_disconnect()` internally, draining pending state so the next
 // `rpc.poll(pending_id)` returns `Status::Unknown`.
 
 mod drive_loop_routing {
     use erly_cluster::{Session, SessionError};
+    use erly_dist::rpc::{LocalCaller, Rpc};
     use erly_otp_harness::mock::MockAdapter;
-    use erly_rpc::{LocalCaller, Rpc};
     use erly_symbols::NodeName;
     use std::time::Duration;
 
@@ -2120,7 +2120,7 @@ fn ets_first_keys_encodes_large_max_as_canonical_bigint() {
     let table = EtsTableId::Name(Atom::known("large"));
     let (_, msg, _) = erly_cluster::ets::first_keys(&mut rpc, table, (i32::MAX as usize) + 1)
         .expect("first_keys");
-    let erly_erldist::DistMessage::RegSend { message, .. } = msg else {
+    let erly_dist::DistMessage::RegSend { message, .. } = msg else {
         panic!("first_keys must emit RegSend, got {msg:?}");
     };
     let Term::Tuple(envelope) = &message else {
@@ -2147,10 +2147,10 @@ fn ets_first_keys_encodes_large_max_as_canonical_bigint() {
 
 mod session_codec_delegation {
     use erly_cluster::{ReplyParseError, Session, SessionError};
+    use erly_dist::rpc::{LocalCaller, Rpc};
     use erly_etf::Term;
     use erly_net_kernel::StartedKind;
     use erly_otp_harness::mock::{MockAdapter, atom_term};
-    use erly_rpc::{LocalCaller, Rpc};
     use erly_symbols::{Atom, NodeName, Pid};
     use std::time::Duration;
 
@@ -2346,9 +2346,9 @@ mod session_codec_delegation {
 mod session_companion_tests {
     use erly_cluster::ets::EtsTableId;
     use erly_cluster::{ClusterError, Session, SessionError};
+    use erly_dist::rpc::{LocalCaller, Rpc};
     use erly_etf::Term;
     use erly_otp_harness::mock::{MockAdapter, atom_term};
-    use erly_rpc::{LocalCaller, Rpc};
     use erly_symbols::{Atom, NodeName};
     use std::time::Duration;
 
@@ -2480,7 +2480,7 @@ mod session_companion_tests {
     /// total wall-clock close to the caller's budget (not 1.5x it).
     #[test]
     fn ets_first_keys_uses_shared_deadline() {
-        use erly_erldist::{Adapter, DistEvent, DistMessage};
+        use erly_dist::{Adapter, DistEvent, DistMessage};
         use erly_etf::Term as ETerm;
         use erly_otp_harness::mock::extract_alias;
         use erly_symbols::{Pid as MPid, Ref as MRef};
@@ -2516,8 +2516,8 @@ mod session_companion_tests {
                 erly_otp_harness::mock::MockWaker
             }
 
-            fn negotiated_flags(&self) -> erly_erldist::DFlags {
-                erly_erldist::DFlags::default()
+            fn negotiated_flags(&self) -> erly_dist::DFlags {
+                erly_dist::DFlags::default()
             }
 
             fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
@@ -2601,9 +2601,9 @@ mod session_companion_tests {
 
 mod session_system_info_badrpc {
     use erly_cluster::{Session, SessionError};
+    use erly_dist::rpc::{LocalCaller, Rpc};
     use erly_etf::Term;
     use erly_otp_harness::mock::MockAdapter;
-    use erly_rpc::{LocalCaller, Rpc};
     use erly_symbols::{Atom, NodeName};
     use erly_system_info::SystemInfoKey;
     use std::sync::{Arc, Mutex};
@@ -2632,7 +2632,7 @@ mod session_system_info_badrpc {
         Term::SmallInteger(8)
     }
 
-    fn sent_count(sent: &Arc<Mutex<Vec<erly_erldist::DistMessage>>>) -> usize {
+    fn sent_count(sent: &Arc<Mutex<Vec<erly_dist::DistMessage>>>) -> usize {
         sent.lock().expect("sent lock").len()
     }
 

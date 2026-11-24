@@ -65,10 +65,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::port::TcpPortReservation;
-use erly_erldist_tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
+use erly_dist::tokio::rpc::{AsyncClient, DriveError};
+use erly_dist::tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
-use erly_rpc_tokio::{AsyncClient, DriveError};
 use erly_symbols::{Atom, NodeName};
 use harness::cluster_lab::wait_tcp;
 use harness::{dream_cli_bin, require_otp};
@@ -214,7 +214,7 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for RpcEr
     }
 }
 
-type DaemonClient = AsyncClient<erly_erldist_tokio::DistConnection, RpcError>;
+type DaemonClient = AsyncClient<erly_dist::tokio::DistConnection, RpcError>;
 
 /// Dial a daemon as a transient hidden node and return a live RPC client.
 async fn dial(peer: &str, prober: &str, epmd_addr: &str) -> Option<DaemonClient> {
@@ -227,7 +227,7 @@ async fn dial(peer: &str, prober: &str, epmd_addr: &str) -> Option<DaemonClient>
         ..ConnectOptions::default()
     };
 
-    let conn = erly_erldist_tokio::connect(&identity, &peer_name, COOKIE, &opts)
+    let conn = erly_dist::tokio::connect(&identity, &peer_name, COOKIE, &opts)
         .await
         .ok()?;
     let creation = conn.local_creation();

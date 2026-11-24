@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use erly_erldist::HandshakeIdentity;
-use erly_erldist::PeerInfo;
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::HandshakeIdentity;
+use erly_dist::PeerInfo;
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::Rpc;
 use erly_file::{
     FileDateTime, FileInfo, FileInfoOptions, FileTimeFormat, WriteFileOption,
     encode_change_mode_call, encode_change_owner_call, encode_change_time_call,
@@ -16,8 +18,6 @@ use erly_file::{
     parse_list_dir_reply, parse_mutation_reply, parse_read_file_info_reply, parse_read_file_reply,
     parse_read_link_reply,
 };
-use erly_rpc::Rpc;
-use erly_rpc_blocking::BlockingClient;
 use erly_symbols::NodeName;
 
 use crate::error::FileClientError;
@@ -45,7 +45,7 @@ impl FileClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for file-system queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

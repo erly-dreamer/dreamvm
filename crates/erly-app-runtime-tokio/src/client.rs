@@ -17,10 +17,10 @@ use erly_app_runtime::{
     parse_get_key_reply, parse_loaded_applications_reply, parse_mutation_reply, parse_ok_reply,
     parse_which_applications_reply,
 };
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::AppRuntimeClientError;
@@ -36,27 +36,27 @@ use crate::error::AppRuntimeClientError;
 /// state machine, and the per-call timeout) plus the validated peer identity;
 /// this type adds the typed application-query surface. Generic over the
 /// control-plane adapter so tests can substitute a recording mock; production
-/// code uses the default [`erly_erldist_tokio::DistConnection`] adapter via
+/// code uses the default [`erly_dist::tokio::DistConnection`] adapter via
 /// [`AppRuntimeClient::connect`].
 pub struct AppRuntimeClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, AppRuntimeClientError>,
     PeerInfo,
 );
 
-impl AppRuntimeClient<erly_erldist_tokio::DistConnection> {
+impl AppRuntimeClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for application queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, AppRuntimeClientError> {
         let lc = LocalCaller::try_from(local).map_err(AppRuntimeClientError::ZeroCreation)?;
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(AppRuntimeClientError::Connect)?;
         let peer_info = conn.peer().clone();

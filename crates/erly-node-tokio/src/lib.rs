@@ -120,7 +120,7 @@ pub use mailbox::{
 pub use node::{Node, NodePeerHandle};
 pub use outbound_capture::{CapturedMessage, CapturedSend};
 // Re-export MonitorTarget so callers can use it without depending on erly-erldist directly.
-pub use erly_erldist::{DistMessage, MonitorTarget};
+pub use erly_dist::{DistMessage, MonitorTarget};
 // `NodeSubstrate` is re-exported as an *authoring* surface -- a
 // bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`
 // against this root -- so the vocabulary of the trait's own methods
@@ -146,6 +146,7 @@ pub use erly_cluster_tokio::ClusterTokioClient;
 pub use erly_code_tokio::CodeTokioClient;
 pub use erly_cover_tokio::CoverTokioClient;
 pub use erly_cprof_tokio::CprofTokioClient;
+pub use erly_dist::rpc::Rpc;
 pub use erly_eprof_tokio::EprofTokioClient;
 pub use erly_file_tokio::FileTokioClient;
 pub use erly_fprof_tokio::FprofTokioClient;
@@ -157,7 +158,6 @@ pub use erly_persistent_term_tokio::PersistentTermTokioClient;
 pub use erly_pg_tokio::PgClient;
 pub use erly_port_info_tokio::PortInfoTokioClient;
 pub use erly_process_info_tokio::ProcessInfoTokioClient;
-pub use erly_rpc::Rpc;
 pub use erly_supervisor_tokio::SupervisorClient;
 pub use erly_sys_tokio::SysTokioClient;
 pub use erly_system_info_tokio::SystemInfoTokioClient;

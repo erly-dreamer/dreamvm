@@ -1,4 +1,4 @@
-use erly_dist_pool_blocking::SkipReason;
+use erly_dist::pool::blocking::SkipReason;
 use erly_symbols::NodeName;
 
 use crate::error::FleetError;

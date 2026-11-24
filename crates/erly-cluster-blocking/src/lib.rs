@@ -98,15 +98,15 @@ pub use error::ClusterClientError;
 
 // Re-export the Adapter trait (canonical from erly-erldist) so callers
 // parameterised on `ClusterClient<A>` can name the bound without an extra dep.
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 
 // Re-export the dist / connection types callers compose with.
 // `DistConnection` is the default adapter of `ClusterClient<A>`, so a
 // caller storing the value `connect` returns has to spell it;
 // `DistBlockingError` and `NodeDownReason` are carried by
 // `ClusterClientError::{Connect, Session, NodeDown}`.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, NodeDownReason, PeerInfo};
-pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, NodeDownReason, PeerInfo};
 
 // Re-export typed reply shapes from erly-cluster so callers need only
 // one dep for the live client and its result types.
@@ -142,7 +142,7 @@ pub use erly_symbols::{Atom, NodeName, Pid};
 
 // `with_adapter` takes a caller-built `Rpc`; `ZeroCreation` is what
 // `connect` rejects a `creation == 0` identity with.
-pub use erly_rpc::{Rpc, ZeroCreation};
+pub use erly_dist::rpc::{Rpc, ZeroCreation};
 
 // Re-export net_kernel types surfaced by net_kernel_state(), net_ticktime(),
 // and peer_node_name(). The peer-name enum is `NodenameOutcome` in the

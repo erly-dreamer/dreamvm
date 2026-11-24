@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, take_badrpc_reason};
+use erly_dist::tokio::rpc::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_trace::msacc::{MsaccData, parse_term};
-use erly_rpc::{LocalCaller, Rpc, take_badrpc_reason};
-use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 use erly_symbols::NodeName;
+use erly_trace::msacc::{MsaccData, parse_term};
 
 use crate::error::MsaccTokioClientError;
 use crate::wire::{encode_available_call, encode_start_call, encode_stats_call};
@@ -20,26 +20,26 @@ use crate::wire::{encode_available_call, encode_start_call, encode_stats_call};
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed msacc query surface. Generic over the control-plane adapter so tests
 /// can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`MsaccTokioClient::connect`].
 pub struct MsaccTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, MsaccTokioClientError>,
     PeerInfo,
 );
 
-impl MsaccTokioClient<erly_erldist_tokio::DistConnection> {
+impl MsaccTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, MsaccTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(MsaccTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

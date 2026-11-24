@@ -4,7 +4,7 @@
 //! serialises the OTP `ets:tab2file/2,3` `.ets` snapshot: the header tuple,
 //! the object items, and (when `extended_info` is non-empty) the
 //! `['$end_of_table', [{count, N}, {md5, Digest}]]` trailer, all framed
-//! through the [`erly_disk_log`] halt-log writer.
+//! through the [`crate::disk_log`] halt-log writer.
 //!
 //! # Item layout
 //!

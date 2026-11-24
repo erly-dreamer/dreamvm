@@ -31,9 +31,9 @@ use erly_code::{
     parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
     parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
 };
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::CodeTokioClientError;
@@ -54,27 +54,27 @@ use crate::error::CodeTokioClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed code-server query and mutation surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`erly_erldist_tokio::DistConnection`] adapter via
+/// default [`erly_dist::tokio::DistConnection`] adapter via
 /// [`CodeTokioClient::connect`].
 pub struct CodeTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, CodeTokioClientError>,
     PeerInfo,
 );
 
-impl CodeTokioClient<erly_erldist_tokio::DistConnection> {
+impl CodeTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for code-server queries.
     ///
     /// Validates the local caller identity before network I/O, then performs
     /// the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`].
+    /// [`erly_dist::tokio::connect`].
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, CodeTokioClientError> {
         let lc = LocalCaller::try_from(local).map_err(CodeTokioClientError::ZeroCreation)?;
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(CodeTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

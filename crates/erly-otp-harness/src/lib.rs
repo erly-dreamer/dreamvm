@@ -48,13 +48,13 @@
 //!   single node or a pre-meshed cluster.
 //! - [`OtpFixture::connect_options`] / [`OtpFixture::local_identity`] /
 //!   [`OtpFixture::peer_node_name`] - dist-connection primitives to
-//!   hand to [`erly_erldist_blocking::connect`].
+//!   hand to [`erly_dist::blocking::connect`].
 //! - [`OtpFixture::wait_for_applications`] /
 //!   [`OtpFixture::wait_for_registered_name`] /
 //!   [`OtpFixture::compile_and_load`] - in-test synchronization and
 //!   code loading against the booted peer.
 //! - `mock::MockAdapter` (feature `mock`) - recording adapter for
-//!   unit tests of crates generic over [`erly_erldist_blocking::Adapter`].
+//!   unit tests of crates generic over [`erly_dist::blocking::Adapter`].
 //! - [`otp_tls::OtpTlsConfig`] - certificate material and TLS options
 //!   for booting a peer with `inet_tls_dist`.
 //! - [`poll_until`], [`try_with_retry`], [`retry_until_threshold`] -
@@ -93,16 +93,16 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub use erly_rpc::{LocalCaller, Rpc};
+pub use erly_dist::rpc::{LocalCaller, Rpc};
 
 // Serialise fixture startup within one process to limit concurrent boot work.
 pub(crate) static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
 use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
+pub use erly_dist::DFlags;
+use erly_dist::HandshakeRole;
+use erly_dist::blocking::{AddressFamily, DistConnection};
 use erly_epmd::blocking::PortResponse;
-pub use erly_erldist::DFlags;
-use erly_erldist::HandshakeRole;
-use erly_erldist_blocking::{AddressFamily, DistConnection};
 
 // The fixture surface hands these back: `local_identity` a
 // `HandshakeIdentity`, `connect_options` a `ConnectOptions`,
@@ -110,8 +110,8 @@ use erly_erldist_blocking::{AddressFamily, DistConnection};
 // `Atom`s and `Term`s. A test crate driving a fixture should not need
 // direct deps on `erly-erldist`, `erly-erldist-blocking`, `erly-etf` or
 // `erly-symbols` to spell them.
-pub use erly_erldist::HandshakeIdentity;
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_dist::HandshakeIdentity;
+pub use erly_dist::blocking::ConnectOptions;
 pub use erly_etf::Term;
 pub use erly_symbols::{Atom, NodeName};
 
@@ -136,7 +136,7 @@ pub use cluster::{MAX_CLUSTER_SIZE, OtpClusterFixture, OtpClusterSpec};
 // `MockAdapter` the canonical mock every phase-9.5 wrapper builds on, which is
 // exactly the audience that should not need those dependencies.
 #[cfg(feature = "mock")]
-pub use erly_erldist::{DistEvent, DistMessage, NodeDownReason, PeerInfo};
+pub use erly_dist::{DistEvent, DistMessage, NodeDownReason, PeerInfo};
 #[cfg(feature = "mock")]
 pub use erly_symbols::{Pid, Ref};
 
@@ -1658,7 +1658,7 @@ impl OtpFixture {
             }
             attempted = true;
             let mut conn =
-                match erly_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
+                match erly_dist::blocking::connect(&local_id, &peer, self.cookie(), &opts) {
                     Ok(c) => c,
                     Err(_) => {
                         thread::sleep(READINESS_POLL_INTERVAL);
@@ -1685,7 +1685,7 @@ impl OtpFixture {
                 .min(deadline)
                 .saturating_duration_since(Instant::now());
             if let Ok(Term::Pid(_)) =
-                erly_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget)
+                erly_dist::blocking::rpc::drive(&mut conn, &mut rpc, pending_id, attempt_budget)
             {
                 return true;
             }
@@ -1881,7 +1881,7 @@ impl OtpFixture {
             let local_short = format!("harness_compile_load_{attempt}");
             let local_id = self.local_identity(&local_short);
             let mut conn =
-                match erly_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
+                match erly_dist::blocking::connect(&local_id, &peer, self.cookie(), &opts) {
                     Ok(c) => c,
                     Err(_) => {
                         thread::sleep(READINESS_POLL_INTERVAL);
@@ -1921,7 +1921,8 @@ impl OtpFixture {
                 .min(overall_deadline)
                 .saturating_duration_since(Instant::now());
             let result =
-                erly_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget).ok();
+                erly_dist::blocking::rpc::drive(&mut conn, &mut rpc, pending_id, attempt_budget)
+                    .ok();
 
             match result {
                 Some(reply) => return decode_load_binary_reply(reply, module_atom),

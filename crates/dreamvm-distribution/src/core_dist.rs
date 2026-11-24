@@ -31,7 +31,7 @@ use dreamvm_core_word::{
     HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
-use erly_erldist::{DFlag, DFlags, NodeDownReason};
+use erly_dist::{DFlag, DFlags, NodeDownReason};
 
 use crate::stream_decode::{PreFilterDecision, StreamCompletedFrame, StreamFragTable};
 
@@ -424,7 +424,7 @@ pub struct CoreNodeDownReport {
     pub monitors_notified: usize,
     /// Inbound remote monitors cleared.
     pub inbound_monitors_cleared: usize,
-    /// Reason mapped via `erly_erldist::NodeDownReason`.
+    /// Reason mapped via `erly_dist::NodeDownReason`.
     pub reason: Option<NodeDownReason>,
 }
 
@@ -837,7 +837,7 @@ pub struct CoreDistPeer {
     pub peer_creation: u32,
     /// Interned `NodeSlot` for `(peer_node, peer_creation)`.
     pub peer_slot: NodeSlot,
-    /// Negotiated `erly_erldist::DFlags` bitmask.
+    /// Negotiated `erly_dist::DFlags` bitmask.
     pub negotiated_dflags: DFlags,
     /// Pre-interned distribution atom IDs.
     pub atoms_id: CoreDistAtoms,

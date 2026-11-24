@@ -4,8 +4,8 @@
 //! underlying `Adapter::send` implementation returns an error. Uses
 //! `MockAdapter::failing()` from `erly-otp-harness`.
 
+use erly_dist::blocking::rpc::DEFAULT_RPC_TIMEOUT;
 use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
-use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_trace_blocking::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
     TraceClient, TraceClientError,

@@ -1,7 +1,7 @@
 //! RPC envelope encoding for the eprof BIF calls.
 //!
 //! Each function returns an `RpcEnvelope` ready to feed to
-//! `erly_rpc::Rpc::call`. Args follow the OTP wire convention:
+//! `erly_dist::rpc::Rpc::call`. Args follow the OTP wire convention:
 //! a proper Erlang list of the positional arguments.
 //!
 //! References (OTP `tools/eprof.erl`):
@@ -37,7 +37,7 @@ use erly_symbols::{Atom, Pid};
 
 use crate::scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // eprof:start/0

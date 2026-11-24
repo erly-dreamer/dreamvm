@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcCall};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_pg::{GetLocalMembers, GetMembers, Join, Leave, LeaveOutcome, PgError, WhichGroups};
-use erly_rpc::{LocalCaller, Rpc, RpcCall};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::PgClientError;
@@ -21,22 +21,22 @@ use crate::error::PgClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed `pg` query surface. Generic over the control-plane adapter so tests
 /// can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via [`PgClient::connect`].
+/// [`erly_dist::tokio::DistConnection`] adapter via [`PgClient::connect`].
 pub struct PgClient<A: AsyncAdapter + Send + 'static>(AsyncClient<A, PgClientError>, PeerInfo);
 
-impl PgClient<erly_erldist_tokio::DistConnection> {
+impl PgClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `pg` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, PgClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(PgClientError::Connect)?;
         let peer_info = conn.peer().clone();

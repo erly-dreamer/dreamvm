@@ -13,8 +13,8 @@ use erly_code::{
     CodeError, encode_all_loaded_call, encode_module_status_all_call, encode_which_call,
     parse_all_loaded_reply, parse_module_status_all_reply, parse_which_reply,
 };
-use erly_erldist::DistMessage;
-use erly_rpc::{PendingId, Rpc};
+use erly_dist::DistMessage;
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_symbols::Atom;
 
 use crate::{

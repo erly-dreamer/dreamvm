@@ -4,9 +4,9 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction};
-use erly_erldist::{Adapter, DistMessage};
+use erly_dist::rpc::{PendingId, Rpc, Status, take_badrpc_reason};
+use erly_dist::{Adapter, DistMessage};
 use erly_etf::{Term, TermDescription};
-use erly_rpc::{PendingId, Rpc, Status, take_badrpc_reason};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverClientError;
@@ -82,16 +82,16 @@ fn drive_pending<A: Adapter>(
         }
         Status::Pending => {}
     }
-    erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        erly_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
+    erly_dist::blocking::rpc::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        erly_dist::blocking::rpc::DriveError::Timeout => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::Atom("timeout".to_owned()),
         },
-        erly_rpc_blocking::DriveError::NodeDown => CoverClientError::UnexpectedReply {
+        erly_dist::blocking::rpc::DriveError::NodeDown => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::OtherShape,
         },
-        erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
+        erly_dist::blocking::rpc::DriveError::Adapter(e) => CoverClientError::Adapter {
             source: Box::new(e),
         },
     })
@@ -866,7 +866,7 @@ fn cleanup_anchor_now<A: Adapter>(
 mod tests {
     use std::collections::VecDeque;
 
-    use erly_erldist::{DFlags, DistEvent};
+    use erly_dist::{DFlags, DistEvent};
     use erly_otp_harness::mock::{MockError, MockWaker, extract_alias, mock_rpc};
     use erly_symbols::Ref;
 

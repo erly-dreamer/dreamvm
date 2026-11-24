@@ -24,10 +24,10 @@ use erly_cluster::{
     process::ProcessInfoKeys,
     system::{NodeFilter, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey},
 };
-use erly_erldist_blocking::connect;
+use erly_dist::blocking::connect;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 /// Establish a warmed `(DistConnection, Rpc)` against `fixture` using
@@ -45,7 +45,7 @@ fn warmed_dist_session(
     fixture: &OtpFixture,
     local_short: &str,
     budget: Duration,
-) -> (erly_erldist_blocking::DistConnection, Rpc) {
+) -> (erly_dist::blocking::DistConnection, Rpc) {
     fixture
         .connect_live_with_retry(
             local_short,
@@ -75,7 +75,7 @@ fn warmed_dist_session(
 /// Issues the RPC directly (no anchor machinery) so the realotp tests for
 /// companion-backed verbs can share the same fixture as the core verb tests.
 fn load_companion_on_peer(
-    conn: &mut erly_erldist_blocking::DistConnection,
+    conn: &mut erly_dist::blocking::DistConnection,
     rpc: &mut Rpc,
     otp_major: u32,
     timeout: Duration,

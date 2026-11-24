@@ -265,7 +265,7 @@ impl Limits {
     }
 }
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 /// Encode all RPC envelopes a recipe needs, in dispatch order:
 ///

@@ -97,7 +97,7 @@ mod error;
 mod wire;
 
 pub use client::MsaccClient;
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::MsaccClientError;
 
 // Re-export erly-msacc public types so callers get the full typed
@@ -107,24 +107,24 @@ pub use erly_trace::msacc::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_dist::blocking::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the term and rpc-marker types carried by public error
 // variants (`BadRpc { reason }`, `UnexpectedReply { term }`,
 // `MsaccError::Etf`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
 // need no direct `erly-etf` / `erly-rpc` dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
 // The connection machinery a caller composes with, plus the codec error
 // `MsaccClientError::Decode` sources: `DistConnection` is
 // `MsaccClient`'s default adapter, `with_adapter` takes an `Rpc`, and
 // `connect` a `NodeName`.
-pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
-pub use erly_trace::msacc::MsaccError;
-pub use erly_rpc::Rpc;
+pub use erly_dist::blocking::{DistBlockingError, DistConnection};
+pub use erly_dist::rpc::Rpc;
 pub use erly_symbols::NodeName;
+pub use erly_trace::msacc::MsaccError;
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
@@ -136,5 +136,5 @@ pub mod _internals {
     pub use crate::wire::{
         RpcEnvelope, encode_available_call, encode_start_call, encode_stats_call,
     };
-    pub use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
+    pub use erly_dist::blocking::rpc::DEFAULT_RPC_TIMEOUT;
 }

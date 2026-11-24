@@ -125,7 +125,7 @@
 mod error;
 mod session;
 
-pub use erly_erldist::AsyncAdapter;
+pub use erly_dist::AsyncAdapter;
 pub use error::TraceTokioClientError;
 pub use session::{StopReason, TraceSummary, TraceTokioClient, TraceTokioSession};
 
@@ -135,14 +135,14 @@ pub use erly_trace_blocking::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the workspace types this crate's own public surface hands
 // back, so a caller does not need a second dependency to name
 // something it was given.
+pub use erly_dist::rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{Rpc, ZeroCreation};
 pub use erly_symbols::{Atom, NodeName};
 pub use erly_trace::events::TraceEvent;
 pub use erly_tracer_client::TracerError;
@@ -150,9 +150,9 @@ pub use erly_tracer_client::TracerError;
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // `TraceTokioClientError::SpawnNotNegotiated` carries this as its
 // `#[source]`, so callers matching on it need to be able to name it
 // without adding `erly-rpc` as a direct dep.
-pub use erly_rpc::SpawnNotNegotiated;
+pub use erly_dist::rpc::SpawnNotNegotiated;

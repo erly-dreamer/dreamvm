@@ -11,7 +11,7 @@
 //! - The three live-only error variants that the codec cannot exercise:
 //!   `Adapter`, `RpcTimeout`, and `NodeDown`.
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_symbols::Pid;
@@ -187,7 +187,7 @@ fn get_childspec_not_found_returns_none() {
 /// `which_children` with a non-list reply surfaces as `UnexpectedReply`.
 #[test]
 fn which_children_non_list_reply_is_unexpected_reply() {
-    // Use a bare atom (not a `{badrpc, _}` tuple) so `erly_rpc::is_badrpc`
+    // Use a bare atom (not a `{badrpc, _}` tuple) so `erly_dist::rpc::is_badrpc`
     // upstream of the codec does not intercept it as a remote crash. The
     // contract under test is "supervisor returned a wrong shape," not
     // "the RPC envelope reports a peer-side failure."

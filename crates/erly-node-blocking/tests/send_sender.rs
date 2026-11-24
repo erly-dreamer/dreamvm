@@ -19,9 +19,9 @@
 
 use std::time::Duration;
 
-use erly_erldist::DistMessage;
-use erly_erldist_blocking::connect_at;
-use erly_erldist_blocking::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_dist::DistMessage;
+use erly_dist::blocking::connect_at;
+use erly_dist::blocking::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeEvent,
@@ -163,7 +163,7 @@ fn remote_send_uses_send_sender_when_dflag_set() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::SendSender { from, to, .. } if to == remote_pid => {
                         assert_eq!(
@@ -230,7 +230,7 @@ fn remote_send_uses_legacy_send_when_dflag_unset() {
         let _ = node.poll(Duration::from_millis(5));
         let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in events {
-            if let erly_erldist::DistEvent::Message(boxed) = ev {
+            if let erly_dist::DistEvent::Message(boxed) = ev {
                 match *boxed {
                     DistMessage::Send { to, .. } if to == remote_pid => {
                         got_legacy_send = true;

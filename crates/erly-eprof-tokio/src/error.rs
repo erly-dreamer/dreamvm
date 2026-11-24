@@ -6,12 +6,12 @@
 
 use std::error::Error as StdError;
 
-use erly_trace::eprof::EprofError;
+use erly_dist::rpc::SpawnNotNegotiated;
+use erly_dist::tokio::rpc::{ClosedReason, DriveError};
 use erly_etf::Term;
 use erly_file::FileError;
-use erly_rpc::SpawnNotNegotiated;
-use erly_rpc_tokio::{ClosedReason, DriveError};
 use erly_symbols::Pid;
+use erly_trace::eprof::EprofError;
 
 // ---------------------------------------------------------------------------
 // EprofTokioClientError
@@ -23,11 +23,11 @@ pub enum EprofTokioClientError {
     /// Connect / dist-handshake failure during
     /// [`EprofTokioClient::connect`](crate::EprofTokioClient::connect).
     #[error("dist connect failed: {0}")]
-    Connect(#[source] erly_erldist_tokio::DistTokioError),
+    Connect(#[source] erly_dist::tokio::DistTokioError),
 
     /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
     ///
-    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    /// [`AsyncAdapter`]: erly_dist::AsyncAdapter
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -159,9 +159,9 @@ pub enum EprofTokioClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 
     /// The async driver task exited unexpectedly while the call was in flight.
     #[error("async driver task ended unexpectedly during {call}")]
@@ -223,9 +223,9 @@ impl From<EprofError> for EprofTokioClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_dist::tokio::rpc::ClosedReason;
     use erly_etf::Term;
     use erly_otp_harness::mock_async::MockAsyncError;
-    use erly_rpc_tokio::ClosedReason;
     use erly_symbols::Atom;
 
     #[test]
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn connect_error_displays_source_message() {
-        use erly_erldist_tokio::DistTokioError;
+        use erly_dist::tokio::DistTokioError;
         let err = EprofTokioClientError::Connect(DistTokioError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");

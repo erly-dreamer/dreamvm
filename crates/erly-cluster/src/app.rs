@@ -26,8 +26,8 @@ use erly_app_runtime::{
     AppRuntimeError, encode_loaded_applications_call, encode_which_applications_call,
     parse_which_applications_reply,
 };
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
@@ -57,7 +57,7 @@ use crate::{
     parsers::{expect_atom, expect_list, expect_nonneg_integer, expect_tuple},
 };
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 
 // ---------------------------------------------------------------------------
 // ApplicationEntry (re-exported from erly-app-runtime)

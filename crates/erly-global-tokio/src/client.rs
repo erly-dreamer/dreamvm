@@ -2,15 +2,15 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, RpcCall};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_global::{
     DelLock, DelLockNodes, Disconnect, GlobalError, Info, LockId, LockRetries, ReRegisterName,
     RegisterName, RegisteredNames, SetLock, SetLockNodes, SetLockRetries, Sync, SyncNodes,
     UnregisterName, WhereisName,
 };
-use erly_rpc::{LocalCaller, Rpc, RpcCall};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{NodeName, Pid};
 
 use crate::error::GlobalClientError;
@@ -29,25 +29,25 @@ use crate::error::GlobalClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed `global` query surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via [`GlobalClient::connect`].
+/// [`erly_dist::tokio::DistConnection`] adapter via [`GlobalClient::connect`].
 pub struct GlobalClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, GlobalClientError>,
     PeerInfo,
 );
 
-impl GlobalClient<erly_erldist_tokio::DistConnection> {
+impl GlobalClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `global` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, GlobalClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(GlobalClientError::Connect)?;
         let peer_info = conn.peer().clone();

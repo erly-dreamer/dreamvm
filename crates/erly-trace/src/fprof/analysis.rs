@@ -54,8 +54,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use erly_symbols::{Mfa, Pid};
 use crate::events::Timestamp;
+use erly_symbols::{Mfa, Pid};
 
 use crate::fprof::error::FprofAnalysisError;
 use crate::fprof::event::FprofEvent;

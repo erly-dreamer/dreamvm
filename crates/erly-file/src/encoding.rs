@@ -18,7 +18,7 @@
 
 use erly_etf::{BigInt, Sign, Term};
 
-pub use erly_rpc::RpcEnvelope;
+pub use erly_dist::rpc::RpcEnvelope;
 
 use crate::types::{FileDateTime, FileInfoOptions, FileTimeFormat, WriteFileOption};
 

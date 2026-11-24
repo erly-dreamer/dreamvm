@@ -9,7 +9,7 @@
 
 use std::error::Error as StdError;
 
-use erly_erldist_blocking::DistBlockingError;
+use erly_dist::blocking::DistBlockingError;
 use erly_etf::Term;
 use erly_port_info::PortInfoError;
 use erly_symbols::Port;
@@ -28,7 +28,7 @@ pub enum PortInfoClientError {
 
     /// Mid-call control-plane error from the underlying [`Adapter`].
     ///
-    /// [`Adapter`]: erly_erldist_blocking::Adapter
+    /// [`Adapter`]: erly_dist::blocking::Adapter
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -79,9 +79,9 @@ pub enum PortInfoClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 }
 
 impl From<PortInfoError> for PortInfoClientError {
@@ -93,7 +93,7 @@ impl From<PortInfoError> for PortInfoClientError {
     }
 }
 
-impl erly_rpc_blocking::BlockingError for PortInfoClientError {
+impl erly_dist::blocking::rpc::BlockingError for PortInfoClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -106,7 +106,7 @@ impl erly_rpc_blocking::BlockingError for PortInfoClientError {
     fn from_node_down(call: &'static str) -> Self {
         Self::NodeDown { call }
     }
-    fn from_zero_creation(source: erly_rpc::ZeroCreation) -> Self {
+    fn from_zero_creation(source: erly_dist::rpc::ZeroCreation) -> Self {
         Self::ZeroCreation(source)
     }
 }

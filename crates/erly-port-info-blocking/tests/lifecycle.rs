@@ -14,8 +14,8 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
-use erly_erldist_blocking::ConnectOptions;
+use erly_dist::blocking::ConnectOptions;
+use erly_dist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_port_info_blocking::{Item, PortInfoClient, PortInfoClientError};

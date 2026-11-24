@@ -24,10 +24,10 @@ use std::time::{Duration, Instant};
 static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 use erly_cluster_fanout::FleetSession;
-use erly_dist_pool_blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
-use erly_erldist_blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
+use erly_dist::blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
+use erly_dist::pool::blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
+use erly_dist::rpc::LocalCaller;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
-use erly_rpc::LocalCaller;
 use erly_symbols::NodeName;
 
 // Per-RPC deadline and the multiplier feeding warmup / survey budgets.
@@ -51,7 +51,7 @@ const SHORT_TICK: Duration = Duration::from_millis(50);
 struct PeerConnectInfo {
     peer: NodeName,
     cookie: String,
-    opts: erly_erldist_blocking::ConnectOptions,
+    opts: erly_dist::blocking::ConnectOptions,
     identity_short: String,
 }
 
@@ -69,7 +69,7 @@ impl PeerConnectInfo {
         let local_node = NodeName::parse(&format!("{}@127.0.0.1", self.identity_short)).unwrap();
         let identity =
             HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default());
-        erly_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
+        erly_dist::blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
             .map_err(ConnectError::new)
     }
 }
@@ -413,10 +413,9 @@ fn one_node_down_mid_survey() {
     while Instant::now() < observe_deadline {
         let _ = pool.poll_events(SHORT_TICK);
         let snap = pool.peers();
-        if snap
-            .iter()
-            .any(|s| s.node == peer3 && !matches!(s.state, erly_dist_pool_blocking::PeerState::Up))
-        {
+        if snap.iter().any(|s| {
+            s.node == peer3 && !matches!(s.state, erly_dist::pool::blocking::PeerState::Up)
+        }) {
             break;
         }
     }

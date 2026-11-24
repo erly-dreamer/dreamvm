@@ -10,8 +10,8 @@
 //! [`Cluster`]: ClusterTokioClientError::Cluster
 
 use erly_cluster::SessionError;
-use erly_erldist::NodeDownReason;
-use erly_erldist_tokio::DistTokioError;
+use erly_dist::NodeDownReason;
+use erly_dist::tokio::DistTokioError;
 
 /// Errors returned by [`crate::ClusterTokioClient`] methods.
 #[derive(Debug, thiserror::Error)]
@@ -78,9 +78,9 @@ pub enum ClusterTokioClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 }
 
 /// Map a `SessionError<E>` into a `ClusterTokioClientError`, naming the verb.

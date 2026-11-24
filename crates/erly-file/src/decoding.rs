@@ -12,8 +12,8 @@
 //! surface as `FileType::Unknown(atom)` rather than an error; unknown
 //! posix atoms surface as `PosixError::Other(atom)`.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{Term, term_to_i64, term_to_u64};
-use erly_rpc::take_badrpc_reason;
 
 use crate::error::{FileError, PosixError, describe_term};
 use crate::types::{Access, FileInfo, FileTime, FileType};

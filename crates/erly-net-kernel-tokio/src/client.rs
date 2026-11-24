@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, PeerInfo};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, InetOpt, NetTicktimeChange, NodenameOutcome, Pid, SetoptsOutcome,
     encode_allow_call, encode_allowed_call, encode_dflag_unicode_io_call,
@@ -11,8 +13,6 @@ use erly_net_kernel::{
     parse_dflag_unicode_io_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
     parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
 };
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::NetKernelClientError;
@@ -31,7 +31,7 @@ pub(crate) use erly_net_kernel::{DistState, NetTicktime};
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed `net_kernel` query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`NetKernelClient::connect`].
 pub struct NetKernelClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, NetKernelClientError>,
@@ -42,19 +42,19 @@ fn rpc_from_negotiated_flags(local: LocalCaller, flags: DFlags) -> Rpc {
     Rpc::new(local, flags.contains(DFlag::Spawn))
 }
 
-impl NetKernelClient<erly_erldist_tokio::DistConnection> {
+impl NetKernelClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `net_kernel` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, NetKernelClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(NetKernelClientError::Connect)?;
         let peer_info = conn.peer().clone();

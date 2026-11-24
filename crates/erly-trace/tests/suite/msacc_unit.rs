@@ -1,8 +1,10 @@
 //! Unit tests for erly-msacc.
 
 use erly_etf::{BigInt, EtfFloat, Sign, Term, encode_with_prefix};
-use erly_trace::msacc::{MsaccCounter, MsaccData, MsaccError, MsaccKind, MsaccState, MsaccThreadType};
 use erly_symbols::Atom;
+use erly_trace::msacc::{
+    MsaccCounter, MsaccData, MsaccError, MsaccKind, MsaccState, MsaccThreadType,
+};
 
 fn map(pairs: Vec<(Term, Term)>) -> Term {
     Term::Map(pairs)

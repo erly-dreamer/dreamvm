@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_symbols::NodeName;

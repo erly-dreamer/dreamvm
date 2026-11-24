@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_process_info::{
     Item, ProcessInfo, QueryForm, encode_process_flag_save_calls_call, encode_process_info_call,
     encode_process_info_items_call, encode_processes_call, parse_process_flag_save_calls_reply,
     parse_process_info_reply, parse_processes_reply,
 };
-use erly_rpc::{LocalCaller, Rpc};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{NodeName, Pid};
 
 use crate::error::ProcessInfoTokioClientError;
@@ -23,28 +23,28 @@ use crate::error::ProcessInfoTokioClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed `process_info` query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`ProcessInfoTokioClient::connect`].
 pub struct ProcessInfoTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, ProcessInfoTokioClientError>,
     PeerInfo,
 );
 
-impl ProcessInfoTokioClient<erly_erldist_tokio::DistConnection> {
+impl ProcessInfoTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for process-info queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine. A zero creation is
     /// rejected before any network I/O.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, ProcessInfoTokioClientError> {
         let lc = LocalCaller::try_from(local).map_err(ProcessInfoTokioClientError::ZeroCreation)?;
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(ProcessInfoTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

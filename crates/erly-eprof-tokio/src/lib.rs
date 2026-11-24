@@ -106,7 +106,7 @@ mod client;
 mod error;
 
 pub use client::{ANALYZE_RPC_TIMEOUT, EprofTokioClient};
-pub use erly_erldist::AsyncAdapter;
+pub use erly_dist::AsyncAdapter;
 pub use error::EprofTokioClientError;
 
 // Re-export EprofScope and EprofPattern from the blocking sibling so
@@ -121,18 +121,18 @@ pub use erly_trace::eprof::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_dist::tokio::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // Re-export Term and the rpc identity types that appear in public error
 // variants so callers can name them without adding direct deps.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 
 // `probe` returns `Atom` and `SetProcessTraceFailed { failed_pid }`
 // carries `Pid`; re-export both so callers need no direct `erly-symbols`
@@ -141,7 +141,7 @@ pub use erly_symbols::{Atom, Mfa, Pid};
 
 // The connection machinery a caller composes with, plus the file error
 // `EprofTokioClientError::FileRead` carries.
-pub use erly_erldist_tokio::DistTokioError;
+pub use erly_dist::rpc::Rpc;
+pub use erly_dist::tokio::DistTokioError;
 pub use erly_file::FileError;
-pub use erly_rpc::Rpc;
 pub use erly_symbols::NodeName;

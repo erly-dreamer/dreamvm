@@ -28,11 +28,11 @@
 //! per-call key argument. Callers wanting dictionary-key queries
 //! mix them into a custom `Vec<Item>`.
 
+use erly_dist::rpc::{PendingId, Rpc};
 use erly_etf::Term;
 use erly_process_info::{
     ProcessInfoError, QueryForm, encode_process_info_items_call, parse_process_info_reply,
 };
-use erly_rpc::{PendingId, Rpc};
 use erly_symbols::{Atom, Pid, Port};
 
 use crate::{
@@ -41,7 +41,7 @@ use crate::{
     parsers::{badrpc_error, expect_atom, expect_bool, expect_list, expect_pid},
 };
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 
 // ---------------------------------------------------------------------------
 // Types re-exported from erly-process-info (per ADR 0017)

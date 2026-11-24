@@ -97,7 +97,7 @@ mod client;
 mod error;
 
 pub use client::{NodesWithInfoIter, SystemInfoClient};
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::SystemInfoClientError;
 
 // Re-export the sans-io sibling's typed shapes per ADR 0017's API-
@@ -122,12 +122,12 @@ pub use erly_system_info::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the workspace types this crate's own public surface hands
 // back, so a caller does not need a second dependency to name
 // something it was given.
+pub use erly_dist::rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{Rpc, ZeroCreation};
 pub use erly_symbols::NodeName;

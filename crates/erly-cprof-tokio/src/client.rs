@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use erly_trace::cprof::{CprofAnalysis, parse_term};
 use erly_cprof_blocking::{
     _internals::{
         duration_to_ms, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
@@ -11,11 +10,12 @@ use erly_cprof_blocking::{
     },
     CprofScope,
 };
-use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use erly_dist::rpc::{LocalCaller, Rpc, take_badrpc_reason};
+use erly_dist::tokio::rpc::{AsyncClient, ShutdownResult};
+use erly_dist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::{Term, term_to_u64};
-use erly_rpc::{LocalCaller, Rpc, take_badrpc_reason};
-use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::NodeName;
+use erly_trace::cprof::{CprofAnalysis, parse_term};
 
 use crate::error::CprofTokioClientError;
 
@@ -27,7 +27,7 @@ use crate::error::CprofTokioClientError;
 /// correlation state machine, and the per-call timeout); this type adds the
 /// typed `cprof` query surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
-/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`CprofTokioClient::connect`].
 ///
 /// ## Lifecycle
@@ -47,19 +47,19 @@ pub struct CprofTokioClient<A: AsyncAdapter + Send + 'static>(
     PeerInfo,
 );
 
-impl CprofTokioClient<erly_erldist_tokio::DistConnection> {
+impl CprofTokioClient<erly_dist::tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-count profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], then synthesises the local
+    /// [`erly_dist::tokio::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
-        options: &erly_erldist_tokio::ConnectOptions,
+        options: &erly_dist::tokio::ConnectOptions,
     ) -> Result<Self, CprofTokioClientError> {
-        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+        let conn = erly_dist::tokio::connect(local, peer, cookie, options)
             .await
             .map_err(CprofTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();

@@ -18,8 +18,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-[dependencies.erly-erldist]
-path = "../../erly-erldist"
+[dependencies.erly-dist]
+path = "../../erly-dist"
 
 # Fuzz targets are compiled as separate binaries.
 [[bin]]

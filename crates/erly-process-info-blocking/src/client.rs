@@ -2,16 +2,16 @@
 
 use std::time::Duration;
 
-use erly_erldist::HandshakeIdentity;
-use erly_erldist::PeerInfo;
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::HandshakeIdentity;
+use erly_dist::PeerInfo;
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::Rpc;
 use erly_process_info::{
     Item, ProcessInfo, QueryForm, encode_process_flag_save_calls_call, encode_process_info_call,
     encode_process_info_items_call, encode_processes_call, parse_process_flag_save_calls_reply,
     parse_process_info_reply, parse_processes_reply,
 };
-use erly_rpc::Rpc;
-use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{NodeName, Pid};
 
 use crate::error::ProcessInfoClientError;
@@ -34,7 +34,7 @@ impl ProcessInfoClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for process-info queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

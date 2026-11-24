@@ -105,7 +105,7 @@ mod scope;
 mod wire;
 
 pub use client::CprofClient;
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::CprofClientError;
 pub use scope::CprofScope;
 pub use wire::WireEncodeError;
@@ -115,8 +115,8 @@ pub use wire::WireEncodeError;
 pub use erly_trace::cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::ConnectOptions;
+pub use erly_dist::blocking::ConnectOptions;
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the term, identity, and rpc-marker types carried by public
 // fields and error variants (`BadRpc { reason }`, `UnexpectedReply
@@ -124,16 +124,16 @@ pub use erly_erldist_blocking::ConnectOptions;
 // `CprofFunction::mfa`, `SpawnNotNegotiated`, `ZeroCreation`) so callers
 // pattern-matching them need no direct `erly-etf` / `erly-symbols` /
 // `erly-rpc` dependency.
+pub use erly_dist::rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_etf::{DecodeError, Term};
-pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 pub use erly_symbols::{Atom, Mfa};
 
 // The connection machinery a caller composes with: `DistConnection` is
 // `CprofClient`'s default adapter, `with_adapter` takes an `Rpc`,
 // `connect` a `NodeName`, and `CprofClientError::Connect` carries the
 // dist error.
-pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
-pub use erly_rpc::Rpc;
+pub use erly_dist::blocking::{DistBlockingError, DistConnection};
+pub use erly_dist::rpc::Rpc;
 pub use erly_symbols::NodeName;
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
@@ -148,5 +148,5 @@ pub mod _internals {
         encode_pause_call, encode_restart_call, encode_restart_scoped_call, encode_sleep_call,
         encode_start_call, encode_stop_call, encode_stop_scoped_call,
     };
-    pub use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
+    pub use erly_dist::blocking::rpc::DEFAULT_RPC_TIMEOUT;
 }

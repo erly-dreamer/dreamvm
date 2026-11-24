@@ -1388,9 +1388,7 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
 async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
     use dreamvm_core_heap::term_cmp::map_get_general;
     use dreamvm_node::CoreTlsConfig;
-    use erly_erldist::{
-        DFlag, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
-    };
+    use erly_dist::{DFlag, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1502,7 +1500,7 @@ async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
 
     let silent_task = tokio::spawn(async move {
         let (mut sock, _) = silent_listener.accept().await.unwrap();
-        let dflags = erly_erldist::DFlags::default()
+        let dflags = erly_dist::DFlags::default()
             .set(DFlag::Published)
             .set(DFlag::DistHdrAtomCache)
             .set(DFlag::Fragments);

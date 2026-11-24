@@ -5,9 +5,9 @@
 //! `{cp, CP}` annotation; everything else is a standard `trace_ts`
 //! shape.
 
+use crate::events::{ExceptionClass, Timestamp};
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Mfa, Pid};
-use crate::events::{ExceptionClass, Timestamp};
 
 use crate::fprof::error::FprofError;
 use crate::fprof::event::{FprofEvent, FprofMfaArgs, GcKind};

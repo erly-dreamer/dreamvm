@@ -1,9 +1,9 @@
 //! Deep fprof call-stack unwind benchmark.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use erly_trace::fprof::{FprofAnalysis, FprofEvent};
 use erly_symbols::{Atom, Mfa, Pid};
 use erly_trace::events::Timestamp;
+use erly_trace::fprof::{FprofAnalysis, FprofEvent};
 
 fn timestamp(micro_seconds: u32) -> Timestamp {
     Timestamp::NowStyle {

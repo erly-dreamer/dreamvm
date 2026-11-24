@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use erly_erldist::HandshakeIdentity;
-use erly_erldist::PeerInfo;
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::HandshakeIdentity;
+use erly_dist::PeerInfo;
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::{Rpc, take_badrpc_reason};
 use erly_etf::Term;
-use erly_rpc::{Rpc, take_badrpc_reason};
-use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::{FprofClientError, FprofServerIdentity};
@@ -28,7 +28,7 @@ pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
 /// are well within this budget; the profile step is the one that can
 /// take meaningful time on large traces.
 ///
-/// Wider than the canonical [`erly_rpc_blocking::DEFAULT_RPC_TIMEOUT`]
+/// Wider than the canonical [`erly_dist::blocking::rpc::DEFAULT_RPC_TIMEOUT`]
 /// (5s); named distinctly so the canonical symbol is not shadowed.
 ///
 /// For `sample(filename, procs, duration)` the per-call sleep deadline is
@@ -111,7 +111,7 @@ impl FprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then probes the peer for its
+    /// [`erly_dist::blocking::connect`], then probes the peer for its
     /// `user` group-leader pid and installs it as the default group
     /// leader for subsequent RPCs. fprof's `profile/0,1` writes progress
     /// output to the calling process's `group_leader()`; the synthesised
@@ -403,7 +403,7 @@ impl<A: Adapter> FprofClient<A> {
     /// returned. If both the leg error and the cleanup `trace_stop`
     /// fail, the leg error is returned.
     ///
-    /// [`run_rpc`]: erly_rpc_blocking::BlockingClient::run_rpc
+    /// [`run_rpc`]: erly_dist::blocking::rpc::BlockingClient::run_rpc
     ///
     /// [`trace_start`]: FprofClient::trace_start
     // erly-no-badrpc-check: multi-leg lifecycle, not a single reply decoder.

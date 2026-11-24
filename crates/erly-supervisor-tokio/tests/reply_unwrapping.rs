@@ -9,7 +9,7 @@
 //! - The `{error, not_found}` `get_childspec` case (`Ok(None)`).
 //! - The live-only error variants: `Adapter`, `RpcTimeout`, `NodeDown`.
 
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;

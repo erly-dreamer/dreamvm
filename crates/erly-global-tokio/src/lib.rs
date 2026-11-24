@@ -91,12 +91,12 @@ pub use error::GlobalClientError;
 // Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+pub use erly_dist::tokio::rpc::{ClosedReason, ShutdownResult};
 
 // Re-export `SpawnNotNegotiated` so callers pattern-matching
 // `GlobalClientError::SpawnNotNegotiated` can name the type without
 // adding `erly-rpc` as a direct dep.
-pub use erly_rpc::SpawnNotNegotiated;
+pub use erly_dist::rpc::SpawnNotNegotiated;
 
 // Re-export the sans-io sibling's typed shapes so async-client callers
 // do not need a second dep just to name `GlobalError`, `LockId`, or
@@ -107,12 +107,12 @@ pub use erly_global::{GlobalError, LockId, LockRetries};
 
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.
-pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::tokio::{ConnectOptions, DistTokioError};
+pub use erly_dist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // Re-export the workspace types this crate's own public surface hands
 // back, so a caller does not need a second dependency to name
 // something it was given.
+pub use erly_dist::rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{Rpc, ZeroCreation};
 pub use erly_symbols::{NodeName, Pid};

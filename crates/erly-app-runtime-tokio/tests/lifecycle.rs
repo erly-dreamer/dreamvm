@@ -7,7 +7,7 @@ use erly_app_runtime_tokio::{
     AppRuntimeClient, AppRuntimeClientError, ApplicationKey, ConnectOptions, DFlags,
     HandshakeIdentity, HandshakeRole, PidOrModule,
 };
-use erly_erldist::DistMessage;
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};

@@ -81,7 +81,7 @@ impl SpawnOpts {
     ///
     /// An improper `Opts` list yields a `SpawnOpts` carrying only
     /// [`improper_tail`](SpawnOpts::improper_tail); see that field.
-    pub fn from_erldist_options(options: erly_erldist::SpawnOptList) -> SpawnOpts {
+    pub fn from_erldist_options(options: erly_dist::SpawnOptList) -> SpawnOpts {
         let options = match options.into_options() {
             Ok(options) => options,
             Err(tail) => {
@@ -94,13 +94,13 @@ impl SpawnOpts {
         let mut out = SpawnOpts::default();
         for opt in options {
             match opt {
-                erly_erldist::SpawnOption::Link => out.link = true,
-                erly_erldist::SpawnOption::Monitor => out.monitor = true,
-                erly_erldist::SpawnOption::Priority(priority) => out.priority = Some(priority),
-                erly_erldist::SpawnOption::MaxHeapSize(max) => {
+                erly_dist::SpawnOption::Link => out.link = true,
+                erly_dist::SpawnOption::Monitor => out.monitor = true,
+                erly_dist::SpawnOption::Priority(priority) => out.priority = Some(priority),
+                erly_dist::SpawnOption::MaxHeapSize(max) => {
                     out.max_heap_size = Some(u64_to_term(max));
                 }
-                erly_erldist::SpawnOption::Other(term) => out.apply_term(term),
+                erly_dist::SpawnOption::Other(term) => out.apply_term(term),
                 _ => {}
             }
         }
@@ -274,7 +274,7 @@ impl SpawnResponse {
 
 #[cfg(test)]
 mod tests {
-    use erly_erldist::SpawnOption;
+    use erly_dist::SpawnOption;
 
     use super::*;
 
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn spawn_opts_improper_list_surfaces_tail_and_nothing_else() {
-        let opts = SpawnOpts::from_erldist_options(erly_erldist::SpawnOptList::improper(
+        let opts = SpawnOpts::from_erldist_options(erly_dist::SpawnOptList::improper(
             vec![SpawnOption::Link, SpawnOption::Monitor],
             Term::SmallInteger(7),
         ));

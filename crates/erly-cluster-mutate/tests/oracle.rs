@@ -23,8 +23,8 @@
 use erly_cluster_mutate::ReplyParseError;
 use erly_cluster_mutate::app::{AppStartResult, AppStopResult};
 use erly_cluster_mutate::flag::{PriorityLevel, ProcessFlag};
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::{Term, decode_with_prefix};
-use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::{Atom, NodeName, Pid};
 
 const ORACLE_TOML: &str = include_str!("fixtures/cluster_mutate_oracle.toml");

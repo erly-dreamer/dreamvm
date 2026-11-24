@@ -31,10 +31,10 @@ use erly_code::{
     parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
     parse_soft_purge_reply, parse_where_is_file_reply, parse_which_reply,
 };
-use erly_erldist::{HandshakeIdentity, PeerInfo};
-use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
-use erly_rpc::Rpc;
-use erly_rpc_blocking::BlockingClient;
+use erly_dist::blocking::rpc::BlockingClient;
+use erly_dist::blocking::{Adapter, ConnectOptions, DistConnection};
+use erly_dist::rpc::Rpc;
+use erly_dist::{HandshakeIdentity, PeerInfo};
 use erly_symbols::{Atom, NodeName};
 
 use crate::error::CodeClientError;
@@ -62,7 +62,7 @@ impl CodeClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for code-server queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], then synthesises the local
+    /// [`erly_dist::blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,

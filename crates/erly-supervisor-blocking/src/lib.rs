@@ -97,7 +97,7 @@ mod client;
 mod error;
 
 pub use client::SupervisorClient;
-pub use erly_erldist_blocking::Adapter;
+pub use erly_dist::blocking::Adapter;
 pub use error::SupervisorClientError;
 
 // Re-export the sans-io sibling's typed shapes so blocking-client callers
@@ -118,14 +118,14 @@ pub use erly_supervisor::{
 };
 
 // Re-export upstream dist / connection types callers compose with.
-pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::blocking::{ConnectOptions, DistBlockingError, DistConnection};
+pub use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 
 // `Rpc` is an argument to `with_adapter`; `ZeroCreation` and `Term` are
 // payloads of `SupervisorClientError` variants. Re-exported so a caller
 // does not need `erly-rpc` / `erly-etf` as direct deps to name them.
+pub use erly_dist::rpc::{Rpc, ZeroCreation};
 pub use erly_etf::Term;
-pub use erly_rpc::{Rpc, ZeroCreation};
 
 // The identity vocabulary the client's own methods speak: `connect` takes
 // a `NodeName`, `get_callback_module` takes a `Pid` and returns an `Atom`.

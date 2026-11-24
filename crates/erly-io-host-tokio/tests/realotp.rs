@@ -48,11 +48,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use erly_dist::rpc::{GleaderSlot, LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_io_host_tokio::{IoHost, IoRequest, IoSink, handle_mailbox_event};
 use erly_node_tokio::{MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available};
-use erly_rpc::{GleaderSlot, LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
 static TEST_SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -81,13 +81,13 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture) -> NodeConfig
 fn connect_to_fixture(
     fixture: &OtpFixture,
     local_short: &str,
-) -> (erly_erldist_blocking::DistConnection, Rpc) {
+) -> (erly_dist::blocking::DistConnection, Rpc) {
     fixture
         .connect_live_with_retry(
             local_short,
             Duration::from_secs(15),
             |local, peer, cookie, opts| {
-                let conn = erly_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let conn = erly_dist::blocking::connect(local, peer, cookie, opts).ok()?;
                 let caller =
                     LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
                 Some((conn, Rpc::new(caller, false)))

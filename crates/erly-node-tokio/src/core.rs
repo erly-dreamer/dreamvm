@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use erly_erldist::{
+use erly_dist::{
     AltactTarget, DFlag, DFlags, DistEvent, DistMessage, MonitorTarget, NodeDownReason, PeerInfo,
     SpawnReplyFlags, SpawnResult,
 };
@@ -1015,7 +1015,7 @@ impl NodeCore {
             }
             SendTarget::RemoteName { node, name } => {
                 let self_pid = self.process_registry.peek_or_synthetic_pid();
-                let msg = erly_erldist::DistMessage::RegSend {
+                let msg = erly_dist::DistMessage::RegSend {
                     from: self_pid,
                     to_name: name,
                     message,
@@ -1028,7 +1028,7 @@ impl NodeCore {
                 alias_ref,
             } => {
                 let self_pid = self.process_registry.peek_or_synthetic_pid();
-                let msg = erly_erldist::DistMessage::AliasSend {
+                let msg = erly_dist::DistMessage::AliasSend {
                     from: self_pid,
                     alias: alias_ref,
                     message,
@@ -1306,7 +1306,7 @@ impl NodeCore {
         envelope: &crate::gen_call::GenCallEnvelope,
         reply: Term,
     ) -> Result<(), NodeError> {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
         // Replying to a caller we cannot reach is a fire-and-forget no-op,
         // not an error -- the conformance battery pins it
         // (`reply_gen_call_returns_ok`) and OTP's `gen:reply/2` does the same,
@@ -1871,7 +1871,7 @@ impl NodeCore {
     ///
     /// Mirrors `erly-node-blocking::node.rs` `DistMessage::Link` arm.
     pub(crate) fn record_inbound_link(&mut self, from: Pid, to: Pid, peer: &NodeName) {
-        use erly_erldist::DistMessage;
+        use erly_dist::DistMessage;
         use erly_etf::Term;
         use erly_symbols::Atom;
 

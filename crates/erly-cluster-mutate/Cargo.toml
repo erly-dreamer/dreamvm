@@ -15,17 +15,16 @@ description = "Mutating BIF-wrapper toolkit for remote OTP cluster state changes
 # ADR 0017). No I/O, no runtime, no state beyond each rpc:call.
 
 [dependencies]
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-dist = { path = "../erly-dist" }
 # ADR 0017 codec sibling: purge / soft_purge delegation.
 erly-code = { path = "../erly-code", version = "0.1.0" }
 # ADR 0017 codec sibling: supervisor mutation verb delegation.
 erly-supervisor = { path = "../erly-supervisor", version = "0.1.0" }
 
 [dev-dependencies]
-erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-dist = { path = "../erly-dist", features = ["blocking"] }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
 erly-cluster = { path = "../erly-cluster", version = "0.1.0" }
 serde = { workspace = true, features = ["derive"] }

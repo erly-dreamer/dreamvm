@@ -37,13 +37,13 @@ use erly_cover_blocking::{
     AnchorPolicy, BranchKind, BranchLabel, CoverConfig, CoverPath, CoverSession, CoverageMode,
     ModuleFilter,
 };
-use erly_erldist_blocking::DistConnection;
+use erly_dist::blocking::DistConnection;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, elixir_command, elixir_ebin_path, elixirc_available, epmd_available,
     erl_available, otp_command, selected_elixir_version, try_with_retry,
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 fn a(s: &str) -> Atom {
@@ -132,7 +132,7 @@ fn connect(
     let local = fixture.local_identity(local_short);
     let peer = fixture.peer_node_name();
     let conn =
-        erly_erldist_blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
+        erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
             .map_err(|e| format!("connect: {e}"))?;
     let lc = LocalCaller::try_from(&local).map_err(|e| format!("local_caller: {e}"))?;
     Ok((conn, lc))
@@ -142,7 +142,7 @@ fn connect(
 fn recv_reply(
     rpc: &mut Rpc,
     conn: &mut DistConnection,
-    pending_id: erly_rpc::PendingId,
+    pending_id: erly_dist::rpc::PendingId,
 ) -> Result<Term, String> {
     let deadline = std::time::Instant::now() + TIMEOUT;
     loop {

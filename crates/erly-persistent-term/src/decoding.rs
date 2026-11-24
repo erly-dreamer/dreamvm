@@ -26,8 +26,8 @@
 //! `{error, not_found}` -> `Ok(None)` mapping, but implemented via the
 //! BIF-raises-badarg path instead of an explicit ok/error protocol.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{Sign, Term};
-use erly_rpc::take_badrpc_reason;
 
 use crate::error::PersistentTermError;
 use crate::types::PersistentTermInfo;

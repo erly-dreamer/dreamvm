@@ -10,8 +10,8 @@
 //! The `{error, not_found}` reply from `get_childspec` maps to `Ok(None)`,
 //! not an error.
 
+use erly_dist::rpc::take_badrpc_reason;
 use erly_etf::{Term, describe_term, term_to_u64};
-use erly_rpc::take_badrpc_reason;
 use erly_symbols::{Atom, Pid};
 
 use crate::error::SupervisorError;

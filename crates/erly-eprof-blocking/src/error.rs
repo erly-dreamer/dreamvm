@@ -2,12 +2,12 @@
 
 use std::error::Error as StdError;
 
-use erly_trace::eprof::EprofError;
-use erly_erldist_blocking::DistBlockingError;
+use erly_dist::blocking::DistBlockingError;
+use erly_dist::rpc::SpawnNotNegotiated;
 use erly_etf::Term;
 use erly_file::FileError;
-use erly_rpc::SpawnNotNegotiated;
 use erly_symbols::Pid;
+use erly_trace::eprof::EprofError;
 
 /// Errors returned by [`EprofClient`](crate::EprofClient).
 #[derive(Debug, thiserror::Error)]
@@ -24,7 +24,7 @@ pub enum EprofClientError {
     /// as a boxed trait object.
     ///
     /// [`Adapter`]: crate::Adapter
-    /// [`DistConnection`]: erly_erldist_blocking::DistConnection
+    /// [`DistConnection`]: erly_dist::blocking::DistConnection
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -148,12 +148,12 @@ pub enum EprofClientError {
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not a valid distribution-tier caller identity.
     ///
-    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(erly_rpc::ZeroCreation),
+    ZeroCreation(erly_dist::rpc::ZeroCreation),
 }
 
-impl erly_rpc_blocking::BlockingError for EprofClientError {
+impl erly_dist::blocking::rpc::BlockingError for EprofClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -166,7 +166,7 @@ impl erly_rpc_blocking::BlockingError for EprofClientError {
     fn from_node_down(call: &'static str) -> Self {
         Self::NodeDown { call }
     }
-    fn from_zero_creation(source: erly_rpc::ZeroCreation) -> Self {
+    fn from_zero_creation(source: erly_dist::rpc::ZeroCreation) -> Self {
         Self::ZeroCreation(source)
     }
 }

@@ -526,7 +526,8 @@ fn open_strict_ignores_orphan_and_wrap_files() {
     std::fs::write(tmp.path().join("orphan"), b"").expect("write orphan");
     std::fs::write(tmp.path().join("wrap.0.wrp"), b"").expect("write wrp");
 
-    let session = erly_trace::ttb::open(tmp.path()).expect("strict open should succeed despite extras");
+    let session =
+        erly_trace::ttb::open(tmp.path()).expect("strict open should succeed despite extras");
     assert_eq!(session.nodes().len(), 1);
 }
 

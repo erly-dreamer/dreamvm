@@ -20,20 +20,17 @@ description = "Blocking runtime control plane for BEAM coverage (native OTP 27+ 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-trace = { path = "../erly-trace", default-features = false, features = ["cover"] }
-erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
-erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
+erly-dist = { path = "../erly-dist", features = ["blocking", "pool"] }
 erly-cluster-fanout = { path = "../erly-cluster-fanout", version = "0.1.0" }
-erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking", version = "0.1.0" }
 erly-anchor = { path = "../erly-anchor", version = "0.1.0" }
-erly-beam = { workspace = true }
-erly-syntax = { workspace = true }
-erly-etf = { workspace = true }
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
+erly-erl-rewrite = { path = "../erly-erl-rewrite", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
-erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
-erly-beam = { workspace = true, features = ["companion"] }
+erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
 
 [lints]
