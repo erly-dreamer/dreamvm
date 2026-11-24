@@ -3,6 +3,28 @@
 //! **Stability: experimental.** Capability policies, quota fields, and bridge types may
 //! change before 1.0.
 //!
+//! ## Synchronous script sandbox (`ScriptSandbox`)
+//!
+//! [`ScriptSandbox`] evaluates pure or capability-gated `.beam` modules synchronously on the
+//! calling Rust thread under the minimal `beam-core` feature profile (zero Tokio runtime, zero
+//! background scheduler threads):
+//!
+//! ```no_run
+//! use dreamvm::sandbox::{ScriptSandbox, SandboxSurface};
+//!
+//! let beam_bytes: &[u8] = &[]; // compiled `.beam` module bytes
+//! let mut sandbox = ScriptSandbox::builder()
+//!     .with_surface(SandboxSurface::PureScript)
+//!     .with_beam_module(beam_bytes)
+//!     .build()?;
+//!
+//! let result: i64 = sandbox.eval_call("pricing_rules", "discount", (100_i64, 15_i64), 50_000)?;
+//! assert_eq!(result, 85);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Capability-gated VM isolates (`SnapshotVm`)
+//!
 //! A [`SnapshotVm`] configured with [`IsolateConfig`] executes in [`VmProfile::SandboxedIsolate`]
 //! mode:
 //! - **Immutable shared boot state:** multiple isolates share one [`PrevalidatedBootImage`]
@@ -41,11 +63,14 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub use dreamvm_host_runtime::script_sandbox::{
+    AllowedModules, BifVisibilityMask, DEFAULT_SCRIPT_ATOM_DELTA_LIMIT,
+    DEFAULT_SCRIPT_CLOCK_RESOLUTION_NS, DEFAULT_SCRIPT_MAX_TOTAL_BYTES, SandboxPolicy,
+    SandboxPolicyError, SandboxSurface, ScriptCallArgs, ScriptEvalError, ScriptSandbox,
+    ScriptSandboxBuilder, ScriptSandboxError,
+};
 #[cfg(feature = "crypto")]
 pub use dreamvm_host_runtime::sign_beam_ed25519;
-pub use dreamvm_host_runtime::script_sandbox::{
-    AllowedModules, BifVisibilityMask, SandboxPolicy, SandboxSurface,
-};
 pub use dreamvm_host_runtime::{
     AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CapabilityChannel, CborVecAuditSink,
     ClockEntropyProvider, CodeLoadPolicy, ExhaustionPolicy, IpCidr, IsolateBridge,

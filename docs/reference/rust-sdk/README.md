@@ -117,6 +117,7 @@ boundary for each operation family.
 | `ProcessSpec::thread` | Blocking, thread-affine, or FFI work |
 | `ProcessSpec::fiber` | A short sequential receive loop that should park on the VM scheduler |
 | `#[bif]` | A short operation that belongs inside one BEAM function call |
+| `ScriptSandbox` | Synchronous, Tokio-free BEAM rule evaluation under `SandboxSurface` and memory/fuel quotas |
 
 `TypedGenServer` is usually the easiest starting point for a service. The three
 `ProcessSpec` constructors create the same kind of process in different
@@ -148,6 +149,9 @@ For mixed Rust and BEAM applications:
   imports with a linked Rust function and shared mailbox and dictionary.
 - [Embedded Elixir](../../../examples/embedded-elixir) boots and reloads Elixir
   from a Rust application.
+- [Script sandbox](../../../examples/script-sandbox) evaluates compiled Erlang
+  rules synchronously under `beam-core`, `SandboxSurface::PureScript`, fuel
+  limits, and memory quotas with zero Tokio dependency.
 
 For extensions and tests:
 
@@ -174,6 +178,7 @@ example also retains its stock OTP oracle for differential comparison.
 - [Messaging](messaging.md)
 - [Failures and cancellation](lifecycle.md)
 - [Calling BEAM from Rust](imports.md)
+- [Script sandbox and isolates](sandbox.md) (paired with the [script sandbox guide](../../guides/script-sandbox.md))
 - [Writing native functions](native-functions.md)
 - [Dev reload and listener handoff](dev-reload.md)
 - [Keeping supported Rustler source](rustler-functions.md)

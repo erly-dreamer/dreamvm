@@ -44,7 +44,7 @@ elimination (`--shake=modules|deep`) and `.rodata` boot snapshots (`--snapshot`)
 | Give Rust work pids, mailboxes, and supervision | `native-processes` and `Async`, `Thread`, `Fiber`, and `TypedGenServer` homes |
 | Run Phoenix and LiveView | BEAM-only Phoenix and [Tokenboard](../../examples/tokenboard/) Rust LiveView |
 | Start linked Rust services and NIFs from BEAM | Compiled process factories, `#[bif]` functions, and the safe-Rust Rustler shim |
-| Sandbox untrusted or multi-tenant BEAM code | `SandboxedIsolate` with `IsolateMemoryQuota`, `IsolateAtomDeltaPolicy`, `IsolateFuelBudget`, and `VirtualIoRealm` |
+| Sandbox untrusted or multi-tenant BEAM code | `ScriptSandbox` (synchronous, Tokio-free `beam-core` API) and `SandboxedIsolate` with `SandboxSurface`, `IsolateMemoryQuota`, `IsolateAtomDeltaPolicy`, `IsolateFuelBudget`, and `VirtualIoRealm` |
 | Reproduce concurrency bugs deterministically | `dreamvm test --sim` (`ddmin` shrinking), `dreamvm debug dap` time-travel, `dreamvm incident export`, and `dreamvm bisect` |
 | Reload BEAM and Rust code interactively | `dreamvm dev` with layout-checked native state survival and zero-drop listener handoff |
 
@@ -80,6 +80,12 @@ Rust calling Erlang and Elixir:
 
 ```console
 cargo test --manifest-path examples/calling-beam/Cargo.toml
+```
+
+Synchronous Tokio-free script sandboxing:
+
+```console
+cargo test --manifest-path examples/script-sandbox/Cargo.toml
 ```
 
 The [guides](../guides/README.md) cover source setup, the Rust process model,

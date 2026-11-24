@@ -108,6 +108,11 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "dreamvm-interop-testing-example",
             interop_test,
         ),
+        (
+            "script-sandbox",
+            "dreamvm-script-sandbox-example",
+            native_only,
+        ),
     ];
 
     // Resolve the standalone consumer and example graphs concurrently, once per
@@ -491,6 +496,75 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 return Err(format!(
                     "{name} must request only the explicit native-processes/actors capability; default_features={}, features={:?}",
                     sdk.uses_default_features, sdk.features
+                ));
+            }
+        }
+
+        if *name == "script-sandbox" {
+            let sdk = example_package
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == "dreamvm")
+                .ok_or_else(|| "script-sandbox must depend on dreamvm".to_owned())?;
+            if sdk.uses_default_features
+                || !matches!(sdk.features.as_slice(), [f] if f == "beam-core")
+            {
+                return Err(format!(
+                    "script-sandbox must disable default features and request only `beam-core`; default_features={}, features={:?}",
+                    sdk.uses_default_features, sdk.features
+                ));
+            }
+            let sandbox_manifest = root
+                .workspace_root
+                .join("examples/script-sandbox/Cargo.toml");
+            let tree_out = Command::new("cargo")
+                .current_dir(&root.workspace_root)
+                .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+                .args([
+                    "tree",
+                    "--frozen",
+                    "--manifest-path",
+                    sandbox_manifest.as_str(),
+                    "-e",
+                    "normal",
+                    "--prefix",
+                    "none",
+                ])
+                .output()
+                .map_err(|error| {
+                    format!("failed to inspect `script-sandbox` dependency tree: {error}")
+                })?;
+            if !tree_out.status.success() {
+                return Err(format!(
+                    "`cargo tree` failed for `script-sandbox`:\n{}",
+                    String::from_utf8_lossy(&tree_out.stderr)
+                ));
+            }
+            let tree_stdout = String::from_utf8_lossy(&tree_out.stdout);
+            let forbidden = [
+                "tokio",
+                "mio",
+                "corosensei",
+                "ring",
+                "libz-sys",
+                "zstd-sys",
+                "dreamvm-cluster",
+                "memmap2",
+            ];
+            let mut found_forbidden = Vec::new();
+            for line in tree_stdout.lines() {
+                let Some(pkg) = line.split_whitespace().next() else {
+                    continue;
+                };
+                if forbidden.contains(&pkg) || pkg.starts_with("cranelift") {
+                    found_forbidden.push(pkg.to_owned());
+                }
+            }
+            found_forbidden.sort();
+            found_forbidden.dedup();
+            if !found_forbidden.is_empty() {
+                return Err(format!(
+                    "`script-sandbox` (`beam-core`) graph must pull 0 forbidden packages, found: {found_forbidden:?}"
                 ));
             }
         }

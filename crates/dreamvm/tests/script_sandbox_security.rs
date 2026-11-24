@@ -1,0 +1,599 @@
+//! End-to-end adversarial security, quota, resource-bomb, and churn suite for [`ScriptSandbox`].
+//!
+//! Compiles real `.beam` modules via the pinned OTP toolchain (`OtpOraclePool`) with zero mocks.
+
+#![cfg(feature = "beam-core")]
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use dreamvm::codec::{Bytes, OwnedTerm};
+use dreamvm::embed::core::SnapshotVm;
+use dreamvm::prelude::{Atom, Pid};
+use dreamvm::sandbox::{
+    AllowedModules, ClockEntropyProvider, ExhaustionPolicy, IsolateMemoryQuota,
+    PrevalidatedBootImage, SandboxSurface, ScriptEvalError, ScriptSandbox, ScriptSandboxError,
+};
+use dreamvm_test::toolchain::OtpOraclePool;
+
+const SEC_PROBE_ERL: &str = r#"
+-module(sec_probe).
+-export([
+    pure_compute/2,
+    map_roundtrip/1,
+    bin_roundtrip/1,
+    call_self/0,
+    call_node/0,
+    call_spawn/0,
+    call_send_self/0,
+    call_ets_new/0,
+    call_os_cmd/0,
+    call_file_read/0,
+    call_put/0,
+    call_system_info_schedulers/0,
+    call_apply_os_cmd/0,
+    call_fun_self/0,
+    spin_forever/1,
+    binary_bomb/1,
+    map_bomb/1,
+    atom_bomb/2,
+    decode_unseen_atom_term/1,
+    allowed_helper/1
+]).
+
+pure_compute(N, List) when is_integer(N), N >= 0, is_list(List) ->
+    Mapped = map_double_plus_one(List),
+    Sum = sum_list(Mapped, 0),
+    Fib = fib_loop(N, 0, 1),
+    {ok, Fib, Sum, lists:reverse(Mapped)}.
+
+map_double_plus_one([]) ->
+    [];
+map_double_plus_one([H | T]) ->
+    [H * 2 + 1 | map_double_plus_one(T)].
+
+sum_list([], Acc) ->
+    Acc;
+sum_list([H | T], Acc) ->
+    sum_list(T, Acc + H).
+
+fib_loop(0, A, _B) ->
+    A;
+fib_loop(N, A, B) ->
+    fib_loop(N - 1, B, A + B).
+
+map_roundtrip(M) when is_map(M) ->
+    Keys = maps:keys(M),
+    maps:put(<<"count">>, length(Keys), M).
+
+bin_roundtrip(Bin) when is_binary(Bin) ->
+    Parts = binary:split(Bin, <<",">>, [global]),
+    {length(Parts), iolist_to_binary(lists:reverse(Parts))}.
+
+call_self() ->
+    erlang:self().
+
+call_node() ->
+    erlang:node().
+
+call_spawn() ->
+    erlang:spawn(fun() -> ok end).
+
+call_send_self() ->
+    Pid = erlang:self(),
+    Pid ! hi.
+
+call_ets_new() ->
+    ets:new(tab, [set]).
+
+call_os_cmd() ->
+    os:cmd("id").
+
+call_file_read() ->
+    file:read_file("/etc/passwd").
+
+call_put() ->
+    erlang:put(k, v).
+
+call_system_info_schedulers() ->
+    erlang:system_info(schedulers).
+
+call_apply_os_cmd() ->
+    erlang:apply(os, cmd, ["id"]).
+
+call_fun_self() ->
+    F = fun erlang:self/0,
+    F().
+
+spin_forever(N) ->
+    spin_forever(N + 1).
+
+binary_bomb(Bytes) when is_integer(Bytes), Bytes > 0 ->
+    binary:copy(<<7>>, Bytes).
+
+map_bomb(N) ->
+    map_bomb_loop(N, #{}).
+
+map_bomb_loop(0, Acc) ->
+    map_size(Acc);
+map_bomb_loop(N, Acc) ->
+    Key = binary:copy(<<65>>, 512),
+    map_bomb_loop(N - 1, maps:put({N, Key}, N, Acc)).
+
+atom_bomb(Prefix, Count) ->
+    atom_bomb_loop(Prefix, Count, 0).
+
+atom_bomb_loop(_Prefix, 0, Acc) ->
+    Acc;
+atom_bomb_loop(Prefix, Left, Acc) ->
+    Bin = iolist_to_binary([Prefix, integer_to_binary(Left)]),
+    _ = binary_to_atom(Bin, utf8),
+    atom_bomb_loop(Prefix, Left - 1, Acc + 1).
+
+decode_unseen_atom_term(Etf) when is_binary(Etf) ->
+    binary_to_term(Etf).
+
+allowed_helper(X) ->
+    X + 10.
+"#;
+
+const EXTRA_HELPER_ERL: &str = r#"
+-module(extra_helper).
+-export([triple/1]).
+
+triple(X) ->
+    X * 3.
+"#;
+
+fn compile_beam(source: &str) -> Vec<u8> {
+    let pool = OtpOraclePool::global().expect("discover pinned OTP toolchain");
+    pool.compile_erl(source, Duration::from_secs(15))
+        .expect("compile real .beam fixture")
+        .bytes
+}
+
+fn sec_probe_beam() -> &'static [u8] {
+    static BEAM: OnceLock<Vec<u8>> = OnceLock::new();
+    BEAM.get_or_init(|| compile_beam(SEC_PROBE_ERL)).as_slice()
+}
+
+fn extra_helper_beam() -> &'static [u8] {
+    static BEAM: OnceLock<Vec<u8>> = OnceLock::new();
+    BEAM.get_or_init(|| compile_beam(EXTRA_HELPER_ERL))
+        .as_slice()
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        let local_offset = out.len() as u32;
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
+fn assert_blocked_exception(err: Result<OwnedTerm, ScriptEvalError>, label: &str) {
+    match err {
+        Err(ScriptEvalError::Exception { class, reason }) => {
+            assert_eq!(class, "error", "{label}: expected error class, got {class}");
+            let atom = reason
+                .as_atom()
+                .expect("blocked BIF exception reason should be an atom");
+            assert_eq!(
+                atom.as_str(),
+                "undef",
+                "{label}: expected undef reason, got {}",
+                atom.as_str()
+            );
+        }
+        other => panic!("{label}: expected blocked undef exception, got {other:?}"),
+    }
+}
+
+#[test]
+fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
+    let jit_modes: &[bool] = if cfg!(feature = "jit") {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    for &enable_jit in jit_modes {
+        let mut sandbox = ScriptSandbox::builder()
+            .with_surface(SandboxSurface::PureScript)
+            .with_beam_module(sec_probe_beam())
+            .with_jit(enable_jit)
+            .build()
+            .expect("build PureScript sandbox");
+        assert_eq!(sandbox.has_jit(), enable_jit);
+
+        // Pure recursive + list + tuple computation works.
+        let (tag, fib10, sum, rev): (Atom, i64, i64, Vec<i64>) = sandbox
+            .eval_call(
+                "sec_probe",
+                "pure_compute",
+                (10_i64, vec![1_i64, 2, 3]),
+                100_000,
+            )
+            .expect("pure_compute");
+        assert_eq!(tag.as_str(), "ok");
+        assert_eq!(fib10, 55);
+        assert_eq!(sum, (3 + 5 + 7));
+        assert_eq!(rev, vec![7, 5, 3]);
+
+        // Pure map roundtrip works.
+        let mut input_map = BTreeMap::new();
+        input_map.insert("alpha".to_owned(), 4_i64);
+        input_map.insert("beta".to_owned(), 9_i64);
+        let out_map: BTreeMap<String, i64> = sandbox
+            .eval_call("sec_probe", "map_roundtrip", (input_map,), 100_000)
+            .expect("map_roundtrip");
+        assert_eq!(out_map.get("count"), Some(&2));
+
+        // Pure binary roundtrip works.
+        let (parts, joined): (i64, Bytes) = sandbox
+            .eval_call(
+                "sec_probe",
+                "bin_roundtrip",
+                (Bytes::from(b"one,two,three".as_slice()),),
+                100_000,
+            )
+            .expect("bin_roundtrip");
+        assert_eq!(parts, 3);
+        assert_eq!(joined.as_slice(), b"threetwoone");
+
+        // All forbidden PureScript operations inside BEAM bytecode fail cleanly.
+        for probe in [
+            "call_self",
+            "call_node",
+            "call_spawn",
+            "call_send_self",
+            "call_ets_new",
+            "call_os_cmd",
+            "call_file_read",
+            "call_put",
+            "call_apply_os_cmd",
+            "call_fun_self",
+        ] {
+            let res = sandbox.eval_call_raw("sec_probe", probe, &[], 50_000);
+            assert_blocked_exception(res, &format!("jit={enable_jit} {probe}"));
+        }
+
+        // PureScript narrows `erlang:system_info/1` (`schedulers` -> `badarg`).
+        match sandbox.eval_call_raw("sec_probe", "call_system_info_schedulers", &[], 50_000) {
+            Err(ScriptEvalError::Exception { class, reason }) => {
+                assert_eq!(class, "error");
+                let atom = reason.as_atom().expect("system_info reason atom");
+                assert!(
+                    matches!(atom.as_str(), "badarg" | "undef"),
+                    "expected badarg or undef for system_info(schedulers), got {}",
+                    atom.as_str()
+                );
+            }
+            other => panic!("expected narrowed system_info error, got {other:?}"),
+        }
+
+        // PureScript also blocks arbitrary dynamic atom creation via `binary_to_atom/2`.
+        let dyn_atom_err = sandbox.eval_call::<(Bytes, i64), i64>(
+            "sec_probe",
+            "atom_bomb",
+            (Bytes::from(b"blocked_dyn_".as_slice()), 1_i64),
+            50_000,
+        );
+        assert_blocked_exception(
+            dyn_atom_err.map(|_| OwnedTerm::from(0_i64)),
+            "PureScript atom_bomb",
+        );
+
+        // Direct top-level forbidden eval_call returns Undef.
+        for (m, f, args) in [
+            ("erlang", "self", vec![]),
+            ("erlang", "node", vec![]),
+            ("os", "cmd", vec![OwnedTerm::from("id")]),
+            ("file", "read_file", vec![OwnedTerm::from("/etc/passwd")]),
+        ] {
+            let err = sandbox.eval_call_raw(m, f, &args, 50_000);
+            assert!(
+                matches!(err, Err(ScriptEvalError::Undef { .. })),
+                "jit={enable_jit} direct {m}:{f} expected Undef, got {err:?}"
+            );
+        }
+
+        // Direct `erlang:system_info(schedulers)` is narrowed to `badarg` under PureScript.
+        let sys_err = sandbox.eval_call_raw(
+            "erlang",
+            "system_info",
+            &[OwnedTerm::encode(&Atom::known("schedulers")).expect("encode atom")],
+            50_000,
+        );
+        match sys_err {
+            Err(ScriptEvalError::Exception { class, reason }) => {
+                assert_eq!(class, "error");
+                let atom = reason.as_atom().expect("system_info reason atom");
+                assert!(matches!(atom.as_str(), "badarg" | "undef"));
+            }
+            other => {
+                panic!("jit={enable_jit} direct erlang:system_info expected error, got {other:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn allowed_modules_and_surface_escalation_enforce_capabilities() {
+    let mut sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::PureScript)
+        .with_allowed_modules(AllowedModules::allow_only(["sec_probe", "lists"]))
+        .with_beam_modules([sec_probe_beam(), extra_helper_beam()])
+        .build()
+        .expect("build allowlisted sandbox");
+
+    let ok_val: i64 = sandbox
+        .eval_call("sec_probe", "allowed_helper", (5_i64,), 50_000)
+        .expect("allowlisted module callable");
+    assert_eq!(ok_val, 15);
+
+    let blocked = sandbox.eval_call::<(i64,), i64>("extra_helper", "triple", (5_i64,), 50_000);
+    assert!(
+        matches!(blocked, Err(ScriptEvalError::Undef { .. })),
+        "module outside AllowedModules must be rejected with Undef, got {blocked:?}"
+    );
+
+    // SupervisedActors unlocks erlang:self/0 while still blocking os:cmd/1.
+    let mut actor_sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::SupervisedActors)
+        .with_beam_module(sec_probe_beam())
+        .build()
+        .expect("build SupervisedActors sandbox");
+
+    let self_pid = actor_sandbox
+        .eval_call_raw("sec_probe", "call_self", &[], 50_000)
+        .expect("SupervisedActors allows self()");
+    assert!(self_pid.decode::<Pid>().is_ok());
+
+    let os_blocked = actor_sandbox.eval_call_raw("sec_probe", "call_os_cmd", &[], 50_000);
+    assert_blocked_exception(os_blocked, "SupervisedActors os:cmd");
+}
+
+#[test]
+fn memory_atom_fuel_and_safe_binary_to_term_bombs_are_contained() {
+    let mut mem_sandbox = ScriptSandbox::builder()
+        .with_memory_quota(IsolateMemoryQuota {
+            max_total_bytes: 512 * 1024,
+            max_binary_bytes: 128 * 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::default()
+        })
+        .with_beam_module(sec_probe_beam())
+        .build()
+        .expect("build memory-bounded sandbox");
+
+    // 1. Off-heap binary bomb fails with MemoryQuotaExceeded.
+    let bin_err = mem_sandbox.eval_call::<(i64,), Bytes>(
+        "sec_probe",
+        "binary_bomb",
+        (512 * 1024_i64,),
+        100_000,
+    );
+    assert_eq!(bin_err, Err(ScriptEvalError::MemoryQuotaExceeded));
+
+    // 2. Map bomb exceeds memory quota or fuel without crashing host.
+    let map_err =
+        mem_sandbox.eval_call::<(i64,), i64>("sec_probe", "map_bomb", (10_000_i64,), 500_000);
+    assert!(
+        matches!(
+            map_err,
+            Err(ScriptEvalError::MemoryQuotaExceeded | ScriptEvalError::FuelExhausted { .. })
+        ),
+        "map bomb must be contained, got {map_err:?}"
+    );
+
+    // 3. Resetting heap leaves the sandbox healthy for normal calls.
+    mem_sandbox.reset_heap();
+    let recovered: i64 = mem_sandbox
+        .eval_call("sec_probe", "allowed_helper", (32_i64,), 50_000)
+        .expect("sandbox remains healthy after bombs");
+    assert_eq!(recovered, 42);
+
+    // 4. Infinite recursion hits FuelExhausted cleanly and reaps actor.
+    let fuel_err =
+        mem_sandbox.eval_call::<(i64,), i64>("sec_probe", "spin_forever", (0_i64,), 1_500);
+    assert_eq!(
+        fuel_err,
+        Err(ScriptEvalError::FuelExhausted { budget_reds: 1_500 })
+    );
+
+    // 5. Unseen atom ETF binary_to_term is rejected by forced `[safe]` in PureScript.
+    // External Term Format 131 + ATOM_UTF8_EXT (118) + len 18 + "never_seen_atom_99".
+    let unseen_name = b"never_seen_atom_99";
+    let mut etf_payload = vec![131_u8, 118, 0, unseen_name.len() as u8];
+    etf_payload.extend_from_slice(unseen_name);
+    let safe_decode_err = mem_sandbox.eval_call_raw(
+        "sec_probe",
+        "decode_unseen_atom_term",
+        &[OwnedTerm::from(Bytes::from(etf_payload))],
+        50_000,
+    );
+    assert!(
+        matches!(safe_decode_err, Err(ScriptEvalError::Exception { .. })),
+        "PureScript must force [safe] on binary_to_term, got {safe_decode_err:?}"
+    );
+
+    // 6. Atom delta cap blocks atom-table exhaustion with AtomLimitExceeded when atom creation is permitted.
+    let mut atom_sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::SupervisedActors)
+        .with_atom_delta_limit(128)
+        .with_beam_module(sec_probe_beam())
+        .build()
+        .expect("build atom-capped sandbox");
+    assert!(atom_sandbox.remaining_atom_delta() <= 128);
+    let atom_err = atom_sandbox.eval_call::<(Bytes, i64), i64>(
+        "sec_probe",
+        "atom_bomb",
+        (Bytes::from(b"bomb_atom_".as_slice()), 200_i64),
+        100_000,
+    );
+    assert_eq!(atom_err, Err(ScriptEvalError::AtomLimitExceeded));
+    assert_eq!(atom_sandbox.remaining_atom_delta(), 0);
+}
+
+#[test]
+fn app_zip_bytes_and_shared_boot_image_work_across_instances() {
+    // Valid app ZIP loads all modules inside it.
+    let zip_bytes = build_stored_zip(&[
+        ("ebin/sec_probe.beam", sec_probe_beam()),
+        ("ebin/extra_helper.beam", extra_helper_beam()),
+    ]);
+    let mut zip_sandbox = ScriptSandbox::builder()
+        .with_app_zip_bytes(zip_bytes)
+        .build()
+        .expect("build sandbox from ZIP");
+    let tripled: i64 = zip_sandbox
+        .eval_call("extra_helper", "triple", (14_i64,), 50_000)
+        .expect("triple from ZIP");
+    assert_eq!(tripled, 42);
+
+    // Corrupt ZIP is rejected cleanly at build().
+    let bad_zip = ScriptSandbox::builder()
+        .with_app_zip_bytes(b"not a zip archive")
+        .build();
+    assert!(
+        matches!(bad_zip, Err(ScriptSandboxError::InvalidArchive(_))),
+        "expected InvalidArchive, got {bad_zip:?}"
+    );
+
+    // PrevalidatedBootImage shares immutable boot state across multiple sandboxes.
+    let mut vm = SnapshotVm::new();
+    vm.preload_boot_support_modules()
+        .expect("preload boot support modules");
+    vm.load_bytes(extra_helper_beam(), "extra_helper.beam")
+        .expect("load extra_helper into snapshot VM");
+    let boot_image = Arc::new(
+        PrevalidatedBootImage::from_bytes(
+            &vm.capture_snapshot_before_listen()
+                .expect("capture boot snapshot")
+                .to_bytes(),
+        )
+        .expect("decode PrevalidatedBootImage"),
+    );
+
+    let mut iso_a = ScriptSandbox::builder()
+        .with_boot_image(Arc::clone(&boot_image))
+        .with_clock_entropy(ClockEntropyProvider::DeterministicSim {
+            initial_ns: 1_000_000,
+            step_ns: 1_000,
+            entropy_seed: 42,
+        })
+        .build()
+        .expect("build sandbox A from boot image");
+    let mut iso_b = ScriptSandbox::builder()
+        .with_boot_image(boot_image)
+        .with_clock_entropy(ClockEntropyProvider::DeterministicSim {
+            initial_ns: 2_000_000,
+            step_ns: 1_000,
+            entropy_seed: 99,
+        })
+        .build()
+        .expect("build sandbox B from boot image");
+
+    assert_eq!(
+        iso_a
+            .eval_call::<(i64,), i64>("extra_helper", "triple", (7_i64,), 50_000)
+            .expect("iso_a triple"),
+        21
+    );
+    assert_eq!(
+        iso_b
+            .eval_call::<(i64,), i64>("extra_helper", "triple", (11_i64,), 50_000)
+            .expect("iso_b triple"),
+        33
+    );
+}
+
+#[test]
+fn script_sandbox_5100_cycle_create_eval_drop_churn_is_bounded() {
+    let module_bytes = extra_helper_beam();
+    let mut last_snapshot = None;
+    for cycle in 0..5_100_i64 {
+        let mut sandbox = ScriptSandbox::builder()
+            .with_beam_module(module_bytes)
+            .build()
+            .expect("build sandbox in churn loop");
+        let out: i64 = sandbox
+            .eval_call("extra_helper", "triple", (cycle,), 50_000)
+            .expect("eval_call in churn loop");
+        assert_eq!(out, cycle * 3);
+        last_snapshot = Some(sandbox.memory_snapshot());
+    }
+    let snap = last_snapshot.expect("at least one churn cycle ran");
+    assert!(
+        snap.total_bytes() < 16 * 1024 * 1024,
+        "churn sandbox memory must stay bounded, got {} bytes",
+        snap.total_bytes()
+    );
+}

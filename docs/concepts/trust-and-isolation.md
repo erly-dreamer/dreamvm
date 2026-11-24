@@ -73,22 +73,29 @@ That places native crates at the same trust level as any other dependency in
 your binary. Review them the way you review Cargo dependencies, because that is
 what they are.
 
-## In-process capability-gated isolates (`SandboxedIsolate`)
+## In-process capability-gated isolates (`ScriptSandbox` and `SandboxedIsolate`)
 
 For multi-tenant or untrusted BEAM bytecode inside a host Rust process,
-`dreamvm_native::sandbox::SnapshotVm` can launch `VmProfile::SandboxedIsolate`
-instances from a shared read-only `PrevalidatedBootImage`. Each isolate runs on
-safe-Rust `#![forbid(unsafe_code)]` micro-core primitives with private state and
-explicit limits:
+[`ScriptSandbox`](../guides/script-sandbox.md) provides a synchronous,
+Tokio-free rule evaluator over `beam-core`, while `dreamvm::sandbox::SnapshotVm`
+can launch multi-process `VmProfile::SandboxedIsolate` instances from a shared
+read-only `PrevalidatedBootImage`. Each isolate runs on safe-Rust
+`#![forbid(unsafe_code)]` micro-core primitives with private state and explicit
+limits:
 
+- **Monotonic capability rings (`SandboxSurface`):** Five capability rings
+  (`PureScript`, `SupervisedActors`, `StatefulIsolate`, `VirtualNode`,
+  `TrustedNode`) plus a per-VM `128 B` `BifVisibilityMask` and `AllowedModules`
+  filter restrict BIF dispatch, process creation, messaging, ETS, and host I/O
+  across interpreter, `apply`, `fun` capture, and JIT/AOT paths.
 - **Memory and atom bounds:** `IsolateMemoryQuota` bounds heap, off-heap
   binaries, ETS tables and bytes, live processes, and mailbox depth without
   aborting the host process, while `IsolateAtomDeltaPolicy` partitions the
   shared frozen base atoms (`FrozenAtomBase`) from a capped per-isolate dynamic
   atom delta.
-- **CPU fuel bounds:** `IsolateFuelBudget` and `IsolateSchedulerPool` preempt
-  isolate execution cleanly at reduction boundaries and return
-  `IsolateOutcome::FuelExhausted`.
+- **CPU fuel bounds:** `ScriptSandbox::eval_call`, `IsolateFuelBudget`, and
+  `IsolateSchedulerPool` preempt isolate execution cleanly at reduction
+  boundaries (`ScriptEvalError::FuelExhausted` / `IsolateOutcome::FuelExhausted`).
 - **Default-deny I/O and audited capabilities:** `VirtualIoRealm` blocks host
   filesystem access, network sockets, OS subprocess ports, and dynamic NIF
   loading by default, granting only explicit `VfsProvider`, `SocketProvider`,
