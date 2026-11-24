@@ -41,11 +41,16 @@ query host resolver configuration via `resolver_identity()`
 ## Architecture and module layout
 
 - **`src/core_inet.rs` (`#![forbid(unsafe_code)]`)**: owns `CoreSocketRegistry`,
-  per-socket state, per-isolate network capability policies (`CoreNetPolicy`:
-  `Disabled`, `VirtualChannels`, and `EgressAllowlist` over `IpCidr` prefix and
-  port ranges denying `bind`/`listen`/raw descriptors unless permitted),
-  non-blocking poll/select readiness integration with
-  `CoreBifEnv`, packet framing (`raw`, `1`, `2`, `4`, `line`, `asn1`, `cdr`,
+  two-state `ColdRef`-custodied socket slots inside `SharedColdResourceTable`
+  (closing the OS descriptor immediately on `socket:close/1` or controller exit
+  while retaining compact `ClosedCoreSocketInfo` only until GC sweeps the last
+  BEAM `$socket` handle), per-isolate network capability policies
+  (`CoreNetPolicy`: `Disabled`, `VirtualChannels`, and `EgressAllowlist` over
+  `IpCidr` prefix and port ranges denying `bind`/`listen`/raw descriptors unless
+  permitted), non-blocking poll/select readiness integration with `CoreBifEnv`,
+  thread-local scratch single-shot `recv`/`recvfrom`/`recvmsg` fast paths and
+  direct-`Young` contiguous charlist construction,
+  packet framing (`raw`, `1`, `2`, `4`, `line`, `asn1`, `cdr`,
   `sunrm`, `fcgi`, `tpkt`, `http`, `http_bin`, `httph`, `httph_bin`), active
   (`false`, `true`, `once`, `N`) and passive delivery, controlling-process
   transfer and owner-exit cleanup, and all `prim_socket:*`, `prim_net:*`, and

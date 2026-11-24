@@ -672,10 +672,13 @@ impl Drop for KeepGuard {
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             if let Some(res_entry) = deferred {
+                let drop_now = res_entry.immediate_drop && res_entry.monitors.is_empty();
                 let fin = PendingFinalizer {
                     kind: ColdEntry::Resource(res_entry),
                 };
-                if let Some(sink) = self.0.pending_sink.upgrade() {
+                if drop_now {
+                    let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+                } else if let Some(sink) = self.0.pending_sink.upgrade() {
                     sink.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push_back(fin);
@@ -1047,6 +1050,7 @@ struct ResourceEntry {
     monitors: Vec<ResourceMonitor>,
     lifecycle: Arc<ResourceLifecycle>,
     layout: ResourceLayoutMeta,
+    immediate_drop: bool,
 }
 
 /// Typed, portable boot-time cold-resource descriptor stored in a `PrevalidatedBootImage`.
@@ -1353,6 +1357,29 @@ impl ColdResourceTable {
         self.alloc_resource_with_layout(value, ResourceLayoutMeta::STATIC)
     }
 
+    /// Inserts a typed resource that drops synchronously outside shard locks upon retirement
+    /// instead of queueing onto `PendingFinalizerQueue` (for subsystem-owned handles whose
+    /// `Drop` holds no nested `ColdRef`s into the same table).
+    pub fn alloc_resource_immediate_drop<T: Any + Send + Sync + 'static>(
+        &mut self,
+        value: T,
+    ) -> ColdHandleId {
+        let arc: Arc<dyn Any + Send + Sync + 'static> = Arc::new(value);
+        let lifecycle = self.new_lifecycle(0);
+        self.alloc_entry(
+            ColdKind::Resource,
+            ColdEntry::Resource(ResourceEntry {
+                type_name: core::any::type_name::<T>(),
+                arc,
+                dtor: None,
+                monitors: Vec::new(),
+                lifecycle,
+                layout: ResourceLayoutMeta::STATIC,
+                immediate_drop: true,
+            }),
+        )
+    }
+
     /// Inserts a typed resource tagged with [`ResourceLayoutMeta`] (`ADR 0066`).
     pub fn alloc_resource_with_layout<T: Any + Send + Sync + 'static>(
         &mut self,
@@ -1370,6 +1397,7 @@ impl ColdResourceTable {
                 monitors: Vec::new(),
                 lifecycle,
                 layout,
+                immediate_drop: false,
             }),
         )
     }
@@ -1391,6 +1419,7 @@ impl ColdResourceTable {
                 monitors: Vec::new(),
                 lifecycle,
                 layout: ResourceLayoutMeta::STATIC,
+                immediate_drop: false,
             }),
         )
     }
@@ -1424,6 +1453,7 @@ impl ColdResourceTable {
                 monitors: Vec::new(),
                 lifecycle,
                 layout,
+                immediate_drop: false,
             }),
         );
         let res_arc = ResourceArc {
@@ -1453,6 +1483,7 @@ impl ColdResourceTable {
                 monitors: Vec::new(),
                 lifecycle,
                 layout,
+                immediate_drop: false,
             }),
         );
         let res_arc = ResourceArc {
@@ -1777,7 +1808,7 @@ impl ColdResourceTable {
         (slot.generation == generation && live_kind == kind).then(|| slot.custody.clone())
     }
 
-    fn enqueue_or_defer_retired_entry(&self, entry: ColdEntry) {
+    fn enqueue_or_defer_retired_entry(&self, entry: ColdEntry) -> Option<PendingFinalizer> {
         match entry {
             ColdEntry::Resource(res) => {
                 if res.lifecycle.keep_count.load(AtomicOrd::Acquire) > 0 {
@@ -1788,9 +1819,14 @@ impl ColdResourceTable {
                         .unwrap_or_else(|e| e.into_inner());
                     if lc.keep_count.load(AtomicOrd::Acquire) > 0 {
                         *deferred = Some(res);
-                        return;
+                        return None;
                     }
                     drop(deferred);
+                }
+                if res.immediate_drop && res.monitors.is_empty() {
+                    return Some(PendingFinalizer {
+                        kind: ColdEntry::Resource(res),
+                    });
                 }
                 self.pending_sink
                     .lock()
@@ -1798,6 +1834,7 @@ impl ColdResourceTable {
                     .push_back(PendingFinalizer {
                         kind: ColdEntry::Resource(res),
                     });
+                None
             }
             ColdEntry::MagicRef(payload) => {
                 self.pending_sink
@@ -1806,6 +1843,7 @@ impl ColdResourceTable {
                     .push_back(PendingFinalizer {
                         kind: ColdEntry::MagicRef(payload),
                     });
+                None
             }
             ColdEntry::NativeCallable(callable) => {
                 self.pending_sink
@@ -1814,22 +1852,24 @@ impl ColdResourceTable {
                     .push_back(PendingFinalizer {
                         kind: ColdEntry::NativeCallable(callable),
                     });
+                None
             }
         }
     }
 
-    /// Retires `(slot_idx, generation)` immediately (invalidating the generation and recycling the slot
-    /// onto the free list). If zero external `ResourceArc<T>` keep-refs are live, enqueues its payload
-    /// onto `PendingFinalizerQueue`; otherwise defers finalization until the last `ResourceArc<T>` drops.
-    pub fn retire(&mut self, slot_idx: u32, generation: u32) -> bool {
+    fn retire_extracting_immediate(
+        &mut self,
+        slot_idx: u32,
+        generation: u32,
+    ) -> (bool, Option<PendingFinalizer>) {
         let Some(slot) = self.slots.get_mut(slot_idx as usize) else {
-            return false;
+            return (false, None);
         };
         if slot.generation != generation {
-            return false;
+            return (false, None);
         }
         let Some(entry) = slot.entry.take() else {
-            return false;
+            return (false, None);
         };
         let next_gen = slot.generation.wrapping_add(1);
         slot.generation = if next_gen == 0 { 1 } else { next_gen };
@@ -1837,14 +1877,16 @@ impl ColdResourceTable {
         slot.next_free = self.free_head;
         self.free_head = slot_idx;
         self.live_count -= 1;
-        self.enqueue_or_defer_retired_entry(entry);
-        true
+        let immediate = self.enqueue_or_defer_retired_entry(entry);
+        (true, immediate)
     }
 
-    /// Retires a handle by `ColdHandleId` (checks kind and generation).
-    pub fn retire_handle(&mut self, id: ColdHandleId) -> bool {
+    fn retire_handle_extracting_immediate(
+        &mut self,
+        id: ColdHandleId,
+    ) -> (bool, Option<PendingFinalizer>) {
         let Some(slot) = self.slots.get(id.slot_idx as usize) else {
-            return false;
+            return (false, None);
         };
         let expected_match = match slot.entry.as_ref() {
             Some(ColdEntry::Resource(_)) => id.kind == ColdKind::Resource,
@@ -1853,9 +1895,29 @@ impl ColdResourceTable {
             None => false,
         };
         if !expected_match {
-            return false;
+            return (false, None);
         }
-        self.retire(id.slot_idx, id.generation)
+        self.retire_extracting_immediate(id.slot_idx, id.generation)
+    }
+
+    /// Retires `(slot_idx, generation)` immediately (invalidating the generation and recycling the slot
+    /// onto the free list). If zero external `ResourceArc<T>` keep-refs are live, enqueues its payload
+    /// onto `PendingFinalizerQueue`; otherwise defers finalization until the last `ResourceArc<T>` drops.
+    pub fn retire(&mut self, slot_idx: u32, generation: u32) -> bool {
+        let (retired, immediate) = self.retire_extracting_immediate(slot_idx, generation);
+        if let Some(fin) = immediate {
+            let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+        }
+        retired
+    }
+
+    /// Retires a handle by `ColdHandleId` (checks kind and generation).
+    pub fn retire_handle(&mut self, id: ColdHandleId) -> bool {
+        let (retired, immediate) = self.retire_handle_extracting_immediate(id);
+        if let Some(fin) = immediate {
+            let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+        }
+        retired
     }
 
     /// Extracts ready items into a `PendingFinalizerQueue` (preserving the shared sink for any
@@ -2025,6 +2087,16 @@ impl SharedColdResourceTable {
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&self, value: T) -> ColdRef {
         self.alloc_with(0, |shard| shard.alloc_resource(value))
+    }
+
+    /// Allocates a resource slot that drops synchronously outside all shard locks when retired
+    /// (instead of queueing onto `PendingFinalizerQueue`), for subsystem-owned entries whose
+    /// `Drop` holds no nested `ColdRef`s into this table.
+    pub fn alloc_resource_immediate_drop<T: Any + Send + Sync + 'static>(
+        &self,
+        value: T,
+    ) -> ColdRef {
+        self.alloc_with(0, |shard| shard.alloc_resource_immediate_drop(value))
     }
 
     pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
@@ -2339,21 +2411,29 @@ impl SharedColdResourceTable {
 
     pub fn retire(&self, slot_idx: u32, generation: u32) -> bool {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
-        self.inner.shards[shard_idx]
+        let (retired, immediate) = self.inner.shards[shard_idx]
             .0
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .retire(local_slot, generation)
+            .retire_extracting_immediate(local_slot, generation);
+        if let Some(fin) = immediate {
+            let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+        }
+        retired
     }
 
     pub fn retire_handle(&self, mut id: ColdHandleId) -> bool {
         let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
         id.slot_idx = local_slot;
-        self.inner.shards[shard_idx]
+        let (retired, immediate) = self.inner.shards[shard_idx]
             .0
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .retire_handle(id)
+            .retire_handle_extracting_immediate(id);
+        if let Some(fin) = immediate {
+            let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+        }
+        retired
     }
 
     fn pop_one_pending(&self) -> Option<PendingFinalizer> {
@@ -2518,6 +2598,7 @@ impl SharedColdResourceTable {
                 monitors: Vec::new(),
                 lifecycle,
                 layout: ResourceLayoutMeta::new(type_name, 0, 0),
+                immediate_drop: false,
             })
         };
         self.insert_restored_entry_at(id, entry, backing_bytes)
@@ -2587,6 +2668,7 @@ impl SharedColdResourceTable {
                             monitors: Vec::new(),
                             lifecycle,
                             layout: ResourceLayoutMeta::new(type_name, 0, 0),
+                            immediate_drop: false,
                         }),
                         bytes,
                     )

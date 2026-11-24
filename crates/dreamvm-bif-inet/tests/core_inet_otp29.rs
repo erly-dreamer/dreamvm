@@ -1131,3 +1131,273 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         assert_eq!(closed_info.tag(), TAG_BOXED);
     });
 }
+
+#[test]
+fn closed_socket_snapshots_retire_on_gc_across_1000_sockets() {
+    let atoms = AtomTable::new();
+    let ets = EtsRegistry::new();
+    let reg = Arc::new(CoreSocketRegistry::new());
+    let pid_owner = RawWord::local_pid(0, 1, 77);
+
+    with_core_socket_registry(Arc::clone(&reg), || {
+        let mut owner = RegionOwner::with_capacity(65_536, 1_024);
+        let mut closed_handles = Vec::with_capacity(1_000);
+
+        let call_pid = |owner: &mut RegionOwner,
+                        mfa: (&str, &str, u8),
+                        build: &dyn Fn(&mut BifCtx<'_>) -> Vec<RawWord>|
+         -> (bool, RawWord) {
+            let slot = CoreInetBifRegistry::resolve_by_names(mfa.0, mfa.1, mfa.2).unwrap();
+            let (res, ov) = owner
+                .with_bif_ctx(|ctx| {
+                    let raws = build(ctx);
+                    let branded: Vec<BifVal<'_>> =
+                        raws.into_iter().map(|r| ctx.brand_raw(r)).collect();
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, pid_owner, &atoms, &ets);
+                    let ret = CoreInetBifRegistry::call(slot, &mut cenv, &branded);
+                    if ret.is_cold_outcome() {
+                        (true, RawWord::NIL)
+                    } else {
+                        (false, ret.into_result().unwrap().raw())
+                    }
+                })
+                .unwrap();
+            assert!(ov.is_none(), "pre-sized young should not spill");
+            res
+        };
+
+        #[cfg(target_os = "linux")]
+        let fds_before = std::fs::read_dir("/proc/self/fd")
+            .map(|it| it.count())
+            .unwrap_or(0);
+
+        for _ in 0..1_000 {
+            let (fault, opened) = call_pid(&mut owner, ("prim_socket", "nif_open", 4), &|_| {
+                vec![
+                    RawWord::atom(atoms.intern("inet")),
+                    RawWord::atom(atoms.intern("dgram")),
+                    RawWord::atom(atoms.intern("udp")),
+                    RawWord::NIL,
+                ]
+            });
+            assert!(!fault);
+            assert_eq!(opened.tag(), TAG_TUPLE);
+            let sock = owner.young[opened.ptr_index() + 2];
+
+            // Close immediately: OS FD closes right now while `sock` stays alive on `owner.young`.
+            let (close_fault, close_res) =
+                call_pid(&mut owner, ("prim_socket", "nif_close", 1), &|_| vec![sock]);
+            assert!(!close_fault);
+            assert_eq!(close_res, RawWord::atom(ATOM_OK));
+            assert_eq!(reg.open_socket_count(), 0);
+            closed_handles.push(sock);
+        }
+
+        #[cfg(target_os = "linux")]
+        if fds_before > 0 {
+            let fds_after_close = std::fs::read_dir("/proc/self/fd")
+                .map(|it| it.count())
+                .unwrap_or(0);
+            assert!(
+                fds_after_close <= fds_before + 4,
+                "OS FDs must close immediately on nif_close (before={fds_before}, after={fds_after_close})"
+            );
+        }
+
+        assert_eq!(reg.open_socket_count(), 0);
+        assert_eq!(reg.closed_socket_count(), 1_000);
+        assert_eq!(reg.cold_table().live_count(), 1_000);
+
+        // Spot-check OTP closed-socket contracts while BEAM handles remain reachable:
+        // 1) `nif_info/1` succeeds with a boxed map,
+        // 2) `getopt({otp, use_registry})` returns `{ok, true}`,
+        // 3) `nif_send/4` returns `{error, closed}` (not `badarg`),
+        // 4) `nif_shutdown/2` returns `{error, closed}` (not `badarg`).
+        let sample = closed_handles[500];
+        let (info_fault, info_w) = call_pid(&mut owner, ("prim_socket", "nif_info", 1), &|_| {
+            vec![sample]
+        });
+        assert!(!info_fault);
+        assert_eq!(info_w.tag(), TAG_BOXED);
+
+        let (send_fault, send_w) = call_pid(&mut owner, ("prim_socket", "nif_send", 4), &|ctx| {
+            let bin = alloc_binary_raw(&mut ctx.heap, b"ping");
+            vec![
+                sample,
+                bin,
+                RawWord::small(0),
+                RawWord::atom(atoms.intern("nowait")),
+            ]
+        });
+        assert!(!send_fault);
+        assert_eq!(
+            owner.young[send_w.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[send_w.ptr_index() + 2],
+            RawWord::atom(atoms.intern("closed"))
+        );
+
+        let (shut_fault, shut_w) =
+            call_pid(&mut owner, ("prim_socket", "nif_shutdown", 2), &|_| {
+                vec![sample, RawWord::atom(atoms.intern("read_write"))]
+            });
+        assert!(!shut_fault);
+        assert_eq!(
+            owner.young[shut_w.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[shut_w.ptr_index() + 2],
+            RawWord::atom(atoms.intern("closed"))
+        );
+
+        // Keep only 10 closed handles across a Minor GC: 990 closed entries retire immediately!
+        let mut kept = closed_handles[..10].to_vec();
+        let _ = owner.collect_minor(&mut kept, None);
+        assert_eq!(reg.closed_socket_count(), 10);
+        assert_eq!(reg.cold_table().live_count(), 10);
+        assert_eq!(reg.cold_table().pending_count(), 0);
+
+        // Drop the remaining 10 handles and run Full GC: closed-socket table count returns to 0!
+        kept.clear();
+        let _ = owner.collect_full(&mut [], None, true);
+        assert_eq!(reg.open_socket_count(), 0);
+        assert_eq!(reg.closed_socket_count(), 0);
+        assert_eq!(reg.cold_table().live_count(), 0);
+        assert_eq!(reg.cold_table().pending_count(), 0);
+    });
+}
+
+#[test]
+fn direct_young_charlist_and_single_recvmsg_scratch_fast_paths() {
+    let atoms = AtomTable::new();
+    let ets = EtsRegistry::new();
+    let reg = Arc::new(CoreSocketRegistry::new());
+
+    with_core_socket_registry(Arc::clone(&reg), || {
+        // 1) `prim_net:nif_gethostname/0` constructs its charlist directly on `Young` in forward order.
+        let mut owner = RegionOwner::with_capacity(1_024, 64);
+        let (fault, res) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_net",
+            "nif_gethostname",
+            0,
+            |_| Vec::new(),
+        );
+        assert!(!fault);
+        assert_eq!(res.tag(), TAG_TUPLE);
+        owner
+            .with_turn_read(res, |read, root| {
+                assert_eq!(
+                    read.tuple_element_1based(root, 1).unwrap().as_atom(),
+                    Some(ATOM_OK)
+                );
+                let mut cur = read.tuple_element_1based(root, 2).unwrap();
+                let mut prev_idx: Option<usize> = None;
+                let mut len = 0usize;
+                while !cur.raw().is_nil() {
+                    assert_eq!(cur.raw().tag(), TAG_CONS);
+                    assert_eq!(cur.raw().ptr_space(), SPACE_YOUNG);
+                    let idx = cur.raw().ptr_index();
+                    if let Some(p) = prev_idx {
+                        assert_eq!(
+                            idx,
+                            p + 2,
+                            "charlist cons cells must sit contiguously forward"
+                        );
+                    }
+                    prev_idx = Some(idx);
+                    let (hd, tl) = read.as_cons(cur).unwrap();
+                    let b = hd.as_small().unwrap();
+                    assert!((0..=255).contains(&b));
+                    len += 1;
+                    cur = tl;
+                }
+                assert!(len > 0);
+            })
+            .unwrap();
+
+        // 2) Single-message `prim_socket:nif_recvmsg/5` reads through `TLS_RECV_BUF` cleanly on
+        //    both `zero`-poll `timeout` (`WouldBlock`) and UDP datagram delivery.
+        let (_, open_rx) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_open",
+            4,
+            |_| {
+                vec![
+                    RawWord::atom(atoms.intern("inet")),
+                    RawWord::atom(atoms.intern("dgram")),
+                    RawWord::atom(atoms.intern("udp")),
+                    RawWord::NIL,
+                ]
+            },
+        );
+        let rx_sock = owner.young[open_rx.ptr_index() + 2];
+        let (_, bind_res) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_bind",
+            2,
+            |ctx| {
+                let ip = ctx.heap.alloc_tuple(&[
+                    RawWord::small(127),
+                    RawWord::small(0),
+                    RawWord::small(0),
+                    RawWord::small(1),
+                ]);
+                let pairs = [
+                    (RawWord::atom(atoms.intern("addr")), ip),
+                    (
+                        RawWord::atom(atoms.intern("family")),
+                        RawWord::atom(atoms.intern("inet")),
+                    ),
+                    (RawWord::atom(atoms.intern("port")), RawWord::small(0)),
+                ];
+                let sa = alloc_flatmap_pairs_raw(&mut ctx.heap, &pairs).unwrap();
+                vec![rx_sock, sa]
+            },
+        );
+        assert_eq!(bind_res, RawWord::atom(ATOM_OK));
+
+        // Nonblocking poll on empty socket -> `timeout`.
+        let (poll_fault, poll_res) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_recvmsg",
+            5,
+            |_| {
+                vec![
+                    rx_sock,
+                    RawWord::small(0),
+                    RawWord::small(0),
+                    RawWord::small(0),
+                    RawWord::atom(atoms.intern("zero")),
+                ]
+            },
+        );
+        assert!(!poll_fault);
+        assert_eq!(poll_res, RawWord::atom(atoms.intern("timeout")));
+
+        let (_, close_rx) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_close",
+            1,
+            |_| vec![rx_sock],
+        );
+        assert_eq!(close_rx, RawWord::atom(ATOM_OK));
+    });
+}

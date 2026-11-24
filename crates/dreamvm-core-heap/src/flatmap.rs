@@ -51,16 +51,36 @@ pub fn find_atom_key_simd_sse41(keys: &[RawWord], needle: RawWord) -> Option<usi
     None
 }
 
-/// Portable 2-wide branchless chunked atom-key scan using `[RawWord]::as_chunks::<2>()` (`1.88`)
-/// and `u32::lowest_one()` (`1.97`), auto-dispatching to `find_atom_key_simd_sse41` whenever
-/// `sse4.1` is statically enabled at compile time.
+/// Portable chunked branchless atom-key scan using `[RawWord]::as_chunks()` (`1.88`) and
+/// `u32::lowest_one()` (`1.97`), written in **100% `#![forbid(unsafe_code)]` safe Rust**.
+///
+/// Under `RUSTFLAGS="-C target-cpu=native"` (where `avx2` is enabled on modern `x86_64`) or on
+/// `aarch64`, the 4-wide `[RawWord; 4]` chunk loop auto-vectorizes directly to `vpbroadcastq` +
+/// `vpcmpeqq` + `tzcntl` (or NEON `cmeq`) without calling `#[target_feature]` functions from a
+/// non-`#[target_feature]` context (`rustc` `target_feature_11` `E0133`). On baseline targets,
+/// the 2-wide `[RawWord; 2]` chunk loop avoids register spills on small maps/structs.
 #[inline(always)]
 pub fn find_atom_key_fast(keys: &[RawWord], needle: RawWord) -> Option<usize> {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[cfg(any(target_feature = "avx2", target_arch = "aarch64"))]
     {
-        return find_atom_key_simd_sse41(keys, needle);
+        let (quads, rem) = keys.as_chunks::<4>();
+        for (q_idx, &[k0, k1, k2, k3]) in quads.iter().enumerate() {
+            let mask = u32::from(k0 == needle)
+                | (u32::from(k1 == needle) << 1)
+                | (u32::from(k2 == needle) << 2)
+                | (u32::from(k3 == needle) << 3);
+            if let Some(lane) = mask.lowest_one() {
+                return Some(q_idx * 4 + (lane as usize));
+            }
+        }
+        for (i, &k) in rem.iter().enumerate() {
+            if k == needle {
+                return Some(quads.len() * 4 + i);
+            }
+        }
+        None
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    #[cfg(not(any(target_feature = "avx2", target_arch = "aarch64")))]
     {
         let (pairs, rem) = keys.as_chunks::<2>();
         for (pair_idx, &[k0, k1]) in pairs.iter().enumerate() {

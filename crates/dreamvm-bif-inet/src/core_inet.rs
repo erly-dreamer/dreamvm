@@ -482,6 +482,10 @@ thread_local! {
         );
 }
 
+/// Live-socket index shared between [`CoreSocketRegistry`] and [`CoreSocketResource`] so
+/// unclosed sockets swept by GC also remove their `(slot_idx, generation)` entry.
+type LiveSocketMap = Arc<Mutex<HashMap<(u32, u32), (ColdHandleId, RawWord)>>>;
+
 /// Safe nonblocking `socket2::Socket` wrapper stored in [`SharedColdResourceTable`].
 pub struct CoreSocketResource {
     inner: Mutex<Option<Socket>>,
@@ -492,6 +496,7 @@ pub struct CoreSocketResource {
     interest_bits: std::sync::atomic::AtomicU8,
     /// This socket's handle, set once the registry allocates it.
     id: std::sync::OnceLock<ColdHandleId>,
+    live_ids: LiveSocketMap,
     armed: ArmedSockets,
     domain: i32,
     socktype: i32,
@@ -517,6 +522,7 @@ pub struct CoreSocketResource {
 }
 
 impl CoreSocketResource {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         sock: Socket,
         domain: i32,
@@ -524,6 +530,7 @@ impl CoreSocketResource {
         protocol: i32,
         owner_pid: RawWord,
         open_count: Arc<AtomicU64>,
+        live_ids: LiveSocketMap,
         armed: ArmedSockets,
     ) -> Self {
         let raw_fd = sock.as_raw_fd();
@@ -539,6 +546,7 @@ impl CoreSocketResource {
             poll_fd: Mutex::new(poll_fd),
             interest_bits: std::sync::atomic::AtomicU8::new(0),
             id: std::sync::OnceLock::new(),
+            live_ids,
             armed,
             domain,
             socktype,
@@ -789,6 +797,13 @@ impl CoreSocketResource {
 impl Drop for CoreSocketResource {
     fn drop(&mut self) {
         self.interest_bits.store(0, Ordering::Release);
+        if let Some(&id) = self.id.get() {
+            self.live_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(id.slot_idx, id.generation));
+            self.armed.remove(id);
+        }
         self.decrement_open_once();
         #[cfg(unix)]
         {
@@ -843,6 +858,36 @@ impl ClosedCoreSocketInfo {
                 res.write_state.load(Ordering::Acquire) | closed,
             ),
             from_fd: res.from_fd.get().copied(),
+        }
+    }
+}
+
+/// Two-state ColdRef-custodied socket entry inside [`SharedColdResourceTable`]:
+/// `Open(Arc<CoreSocketResource>)` transitions in-place to `Closed(ClosedCoreSocketInfo)` on
+/// `socket:close/1` or owner exit (immediately closing the OS FD and freeing `CoreSocketResource`),
+/// while retaining `ClosedCoreSocketInfo` only until GC sweeps the last BEAM `$socket` handle.
+enum CoreSocketSlotState {
+    Open(Arc<CoreSocketResource>),
+    Closed(ClosedCoreSocketInfo),
+}
+
+struct CoreSocketSlot {
+    state: RwLock<CoreSocketSlotState>,
+    closed_count: Arc<AtomicU64>,
+}
+
+impl Drop for CoreSocketSlot {
+    fn drop(&mut self) {
+        let guard = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, CoreSocketSlotState::Closed(_)) {
+            let _ = self
+                .closed_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
         }
     }
 }
@@ -1054,11 +1099,11 @@ impl core::fmt::Debug for CoreNetPolicy {
 pub struct CoreSocketRegistry {
     table: SharedColdResourceTable,
     open_count: Arc<AtomicU64>,
+    closed_count: Arc<AtomicU64>,
     total_opened: AtomicU64,
     default_use_registry: AtomicBool,
-    live_ids: Mutex<HashMap<(u32, u32), (ColdHandleId, RawWord)>>,
+    live_ids: LiveSocketMap,
     armed: ArmedSockets,
-    closed_info: Mutex<HashMap<(u32, u32), ClosedCoreSocketInfo>>,
     sink: RwLock<Option<CoreSocketSignalSink>>,
     liveness: RwLock<Option<CoreProcessLiveness>>,
     file_descriptors: RwLock<Option<CoreSendfileSourceLookup>>,
@@ -1079,11 +1124,11 @@ impl CoreSocketRegistry {
         Self {
             table: SharedColdResourceTable::new(),
             open_count: Arc::new(AtomicU64::new(0)),
+            closed_count: Arc::new(AtomicU64::new(0)),
             total_opened: AtomicU64::new(0),
             default_use_registry: AtomicBool::new(true),
-            live_ids: Mutex::new(HashMap::new()),
+            live_ids: Arc::new(Mutex::new(HashMap::new())),
             armed: ArmedSockets::default(),
-            closed_info: Mutex::new(HashMap::new()),
             sink: RwLock::new(None),
             liveness: RwLock::new(None),
             file_descriptors: RwLock::new(None),
@@ -1423,6 +1468,12 @@ impl CoreSocketRegistry {
         self.open_count.load(Ordering::Relaxed)
     }
 
+    /// Returns the count of closed-socket metadata snapshots still retained by live BEAM handles.
+    #[must_use]
+    pub fn closed_socket_count(&self) -> u64 {
+        self.closed_count.load(Ordering::Relaxed)
+    }
+
     /// Returns cumulative opened sockets.
     #[must_use]
     pub fn total_opened_count(&self) -> u64 {
@@ -1446,11 +1497,16 @@ impl CoreSocketRegistry {
             protocol,
             owner_pid,
             Arc::clone(&self.open_count),
+            Arc::clone(&self.live_ids),
             self.armed.clone(),
         ));
-        let (cold, arc) = self.table.alloc_resource_arc(res, None);
+        let slot = CoreSocketSlot {
+            state: RwLock::new(CoreSocketSlotState::Open(Arc::clone(&res))),
+            closed_count: Arc::clone(&self.closed_count),
+        };
+        let cold = self.table.alloc_resource_immediate_drop(slot);
         let id = cold.id();
-        let _ = arc.as_arc().id.set(id);
+        let _ = res.id.set(id);
         let mut guard = self
             .live_ids
             .lock()
@@ -1461,16 +1517,61 @@ impl CoreSocketRegistry {
 
     fn get_socket(&self, id: ColdHandleId) -> Option<Arc<CoreSocketResource>> {
         self.table
-            .get_resource_arc::<CoreSocketResource>(id.slot_idx, id.generation)
-            .map(|r| Arc::clone(r.as_arc()))
+            .with_resource::<CoreSocketSlot, _>(id.slot_idx, id.generation, |slot| {
+                let guard = slot
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &*guard {
+                    CoreSocketSlotState::Open(arc) => Some(Arc::clone(arc)),
+                    CoreSocketSlotState::Closed(_) => None,
+                }
+            })
+            .flatten()
     }
 
     fn get_closed_info(&self, id: ColdHandleId) -> Option<ClosedCoreSocketInfo> {
-        self.closed_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(id.slot_idx, id.generation))
-            .copied()
+        self.table
+            .with_resource::<CoreSocketSlot, _>(id.slot_idx, id.generation, |slot| {
+                let guard = slot
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &*guard {
+                    CoreSocketSlotState::Open(_) => None,
+                    CoreSocketSlotState::Closed(info) => Some(*info),
+                }
+            })
+            .flatten()
+    }
+
+    /// Transitions a live [`CoreSocketSlot`] from `Open` to `Closed(info)` in place inside
+    /// `SharedColdResourceTable` and drops the former `Arc<CoreSocketResource>` strictly outside
+    /// all shard and slot locks so only `ClosedCoreSocketInfo` remains until GC sweeps all
+    /// BEAM `$socket` `ColdRef`s.
+    fn transition_slot_to_closed(&self, id: ColdHandleId, info: ClosedCoreSocketInfo) -> bool {
+        let prev_open = self
+            .table
+            .with_resource::<CoreSocketSlot, _>(id.slot_idx, id.generation, |slot| {
+                let mut guard = slot
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &*guard {
+                    CoreSocketSlotState::Open(_) => {
+                        self.closed_count.fetch_add(1, Ordering::Relaxed);
+                        match core::mem::replace(&mut *guard, CoreSocketSlotState::Closed(info)) {
+                            CoreSocketSlotState::Open(arc) => Some(arc),
+                            CoreSocketSlotState::Closed(_) => None,
+                        }
+                    }
+                    CoreSocketSlotState::Closed(_) => None,
+                }
+            })
+            .flatten();
+        let transitioned = prev_open.is_some();
+        drop(prev_open);
+        transitioned
     }
 
     fn update_owner(&self, id: ColdHandleId, new_owner: RawWord) {
@@ -1495,6 +1596,7 @@ impl CoreSocketRegistry {
             guard.remove(&(id.slot_idx, id.generation));
         }
         let mut notes = Vec::new();
+        let mut retired = false;
         if let Some(arc) = self.get_socket(id) {
             let use_reg = arc
                 .otp_opts
@@ -1503,10 +1605,8 @@ impl CoreSocketRegistry {
                 .use_registry;
             let (was_open, selects, monitors) = arc.close_and_take_waiters();
             let info = ClosedCoreSocketInfo::of(&arc, use_reg);
-            self.closed_info
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert((id.slot_idx, id.generation), info);
+            drop(arc);
+            retired = self.transition_slot_to_closed(id, info) || was_open;
             if was_open && use_reg {
                 notes.push(CoreSocketNotification::Registry {
                     add: false,
@@ -1531,8 +1631,6 @@ impl CoreSocketRegistry {
                 });
             }
         }
-        let retired = self.table.retire_handle(id);
-        self.table.drain_finalizers();
         self.wake_reactor();
         self.emit_notifications(&notes);
         retired
@@ -1758,14 +1856,13 @@ impl CoreSocketRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .use_registry;
                 let (was_open, selects, monitors) = arc.close_and_take_waiters();
-                // Later calls on the handle answer `{error, closed}`.
-                self.closed_info
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        (id.slot_idx, id.generation),
-                        ClosedCoreSocketInfo::of(&arc, use_reg),
-                    );
+                let info = ClosedCoreSocketInfo::of(&arc, use_reg);
+                drop(arc);
+                // Later calls on any live handle answer `{error, closed}`, and GC sweeps
+                // `ClosedCoreSocketInfo` when the last `ColdRef` drops.
+                if self.transition_slot_to_closed(id, info) || was_open {
+                    closed_count += 1;
+                }
                 if was_open && use_reg {
                     notes.push(CoreSocketNotification::Registry {
                         add: false,
@@ -1794,11 +1891,7 @@ impl CoreSocketRegistry {
                     }
                 }
             }
-            if self.table.retire_handle(id) {
-                closed_count += 1;
-            }
         }
-        self.table.drain_finalizers();
         self.wake_reactor();
         self.emit_notifications(&notes);
         closed_count
@@ -2153,26 +2246,14 @@ fn read_string_bytes(ctx: &BifCtx<'_>, w: RawWord, max_bytes: usize) -> Result<V
 }
 
 fn alloc_list_words(ctx: &mut BifCtx<'_>, elems: &[RawWord]) -> RawWord {
-    let mut list = RawWord::NIL;
-    for &item in elems.iter().rev() {
-        let h = ctx.brand_raw(item);
-        let t = ctx.brand_raw(list);
-        list = ctx.cons(h, t).raw();
-    }
-    list
+    ctx.heap.alloc_word_list(elems)
 }
 
 fn alloc_charlist(ctx: &mut BifCtx<'_>, bytes: &[u8]) -> Result<RawWord, BifErr> {
     if bytes.len() > MAX_INET_LIST_ELEMS {
         return Err(BifErr::SystemLimit);
     }
-    let mut list = RawWord::NIL;
-    for &b in bytes.iter().rev() {
-        let c = ctx.brand_raw(RawWord::small(i64::from(b)));
-        let t = ctx.brand_raw(list);
-        list = ctx.cons(c, t).raw();
-    }
-    Ok(list)
+    Ok(ctx.heap.alloc_byte_list(bytes))
 }
 
 fn alloc_i64_word(heap: &mut HeapMut<'_>, v: i64) -> RawWord {
@@ -4718,6 +4799,55 @@ fn receive_messages_now<'call>(
     let poll = atom_eq(env.atoms, ref_v.raw(), "zero");
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.read_tries.fetch_add(1, Ordering::Relaxed);
+    if batch.is_none() && buf_sz <= TLS_RECV_BUF_LEN {
+        return TLS_RECV_BUF.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let single = {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(sock) = guard.as_ref() else {
+                    return alloc_error_atom(env.ctx, env.atoms, "closed");
+                };
+                crate::raw_sockopt::recvmsg_ordinal(
+                    sock.as_raw_fd(),
+                    &mut scratch[..buf_sz],
+                    ctrl_sz,
+                    flags,
+                )
+            };
+            match single {
+                Ok(message) if res.socktype == libc::SOCK_STREAM && message.count == 0 => {
+                    alloc_error_atom(env.ctx, env.atoms, "closed")
+                }
+                Ok(message) => {
+                    let n = message.count.min(buf_sz);
+                    res.counters
+                        .read_bytes
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
+                    let value = ancillary::alloc_received_message(env, &scratch[..n], &message);
+                    alloc_received(env, &res, select_ref, value)
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && poll => BifRet::ok(
+                    env.ctx
+                        .brand_raw(RawWord::atom(env.atoms.intern("timeout"))),
+                ),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => handle_socket_would_block(
+                    env,
+                    &res,
+                    id,
+                    CoreIoOp::RecvFrom,
+                    CoreIoInterest::Read,
+                    buf_sz,
+                    select_ref,
+                ),
+                Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+            }
+        });
+    }
+
     let received = {
         let guard = res
             .inner

@@ -64,11 +64,7 @@ fn interface_name(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Result<Vec<u8>, B
 }
 
 fn charlist(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> RawWord {
-    let items: Vec<RawWord> = bytes
-        .iter()
-        .map(|b| RawWord::small(i64::from(*b)))
-        .collect();
-    alloc_list_words(env.ctx, &items)
+    env.ctx.heap.alloc_byte_list(bytes)
 }
 
 fn atom(env: &CoreBifEnv<'_, '_, '_>, name: &str) -> RawWord {

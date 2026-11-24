@@ -78,15 +78,21 @@ Format (`etf_wire`) wire encoding and decoding.
   collection (`collect_minor_visit`, `collect_full_visit`,
   `collect_hibernate_visit`, plus slice wrappers) evacuates live data in place
   without temporary root vectors, evacuates contiguous `TAG_CONS` spines
-  iteratively (`0` call-stack recursion while preserving `TAG_FORWARD` DAG
-  sharing and `young_mature_limit` tenuring), promotes survivors across
-  generations, collects off-heap binaries by real `bytes.len()`, and avoids
-  `shrink_to_fit` thrash unless hibernating.
+  iteratively (`0` call-stack recursion and `0` second-pass Cheney scan on
+  immediate/atom/PID/old/literal lists while preserving `TAG_FORWARD` DAG
+  sharing and `young_mature_limit` tenuring), skips Cheney element scans on
+  newly evacuated immediate-element `TAG_TUPLE` spans and scalar boxed headers,
+  builds byte and word lists contiguously onto `Young` in forward memory order
+  (`alloc_byte_list`, `alloc_word_list`, spilling cleanly to `OverflowScratch`),
+  promotes survivors across generations, collects off-heap binaries by real
+  `bytes.len()`, and avoids `shrink_to_fit` thrash unless hibernating.
 - **FlatMaps and 32-way `popcnt` HAMTs (`flatmap`, `hamt`).** `FlatMap`
   (`<= 32` entries) stores `[header, keys_tuple, V1..Vn]` with shared key
   tuples across updates, single-sort stack-buffered construction (`[RawWord; 32]`
-  in `alloc_flatmap_pairs_raw`), safe `x86_64` SSE4.1 atom-key scanning
-  (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM
+  in `alloc_flatmap_pairs_raw`), safe `#![forbid(unsafe_code)]` chunked atom-key
+  scanning (`find_atom_key_fast`, auto-vectorizing 4-wide under `-C
+  target-cpu=native` `avx2` and `aarch64`, alongside explicit
+  `find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM
   `update_map_exact_raw`. All-atom `FlatMap`s sort by `RawWord::atom(idx).0`
   ascending; non-all-atom `FlatMap`s sort by canonical `beam_cmp_in_heap(...,
   exact = true)`. Maps exceeding 32 keys promote into DREAM's 32-way
