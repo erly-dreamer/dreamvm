@@ -9,8 +9,8 @@ publish.workspace = true
 description = "Multi-stream QUIC adapter for the erly-erldist distribution state machine (tokio + quinn + rustls)."
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 erly-erldist-tls-tokio = { path = "../erly-erldist-tls-tokio", version = "0.1.0" }

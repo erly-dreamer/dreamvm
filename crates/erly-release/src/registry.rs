@@ -129,7 +129,7 @@ pub struct ReleaseEntry {
 
 /// Parse the bytes of a `RELEASES` registry file into typed entries.
 ///
-/// Composes `erly_erl_term::parse_term` (which strips the leading
+/// Composes `erly_etf::consult::parse_term` (which strips the leading
 /// `%% coding: utf-8` comment line and reads the single list term) with
 /// [`from_releases_term`]. This is the host-side equivalent of
 /// `release_handler.erl`'s `consult(File) -> file:consult(...)` followed by the
@@ -142,7 +142,7 @@ pub struct ReleaseEntry {
 /// - [`ReleaseError::ReleasesMalformed`] if the term is not a list of
 ///   well-formed `#release{}` tuples.
 pub fn parse_releases(bytes: &[u8]) -> Result<Vec<ReleaseEntry>, ReleaseError> {
-    let term = erly_erl_term::parse_term(bytes)
+    let term = erly_etf::consult::parse_term(bytes)
         .map_err(|source| ReleaseError::ReleasesSourceDecode { source })?;
     from_releases_term(&term)
 }
@@ -295,13 +295,13 @@ fn libs_to_term(libs: &[LibEntry]) -> Term {
 /// The output is term-equivalent to OTP's (it round-trips through
 /// `file:consult/1` and through [`parse_releases`] to the identical typed
 /// value), but it is *not* byte-for-byte identical to `io:format("~tp", ...)`
-/// output -- `erly_erl_term::print_term` is not the canonical OTP pretty-form
+/// output -- `erly_etf::consult::print_term` is not the canonical OTP pretty-form
 /// (whitespace and charlist-vs-string rendering differ). `RELEASES` is a term
 /// file, so term-equality is the correctness bar, not byte-equality.
 pub fn print_releases(entries: &[ReleaseEntry]) -> String {
     let term = releases_to_term(entries);
     let mut out = String::from("%% coding: utf-8\n");
-    out.push_str(&erly_erl_term::print_term(&term));
+    out.push_str(&erly_etf::consult::print_term(&term));
     out.push_str(".\n");
     out
 }

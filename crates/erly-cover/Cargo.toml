@@ -21,8 +21,8 @@ description = "Read-only parser for OTP cover:export/1,2 .coverdata files: typed
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, optional = true }
 

@@ -1,16 +1,18 @@
 //! OTP-compatible portable hashing for [`Term`].
 //!
 //! This module is the ergonomic `erly-etf` entry point. The algorithms,
-//! constants, and traversal schedules live once in `erly-term-hash`; this
-//! module only adapts ETF's compact owned term graph to that borrowed core.
+//! constants, and traversal schedules live once in `erly-symbols::term_hash`;
+//! this module only adapts ETF's compact owned term graph to that borrowed core.
 
-use std::borrow::Cow;
+use alloc::borrow::Cow;
 
-use erly_term_hash::{BigInteger, BitString, RecordField, RecordValueOrder, TermSource, TermView};
+use erly_symbols::term_hash::{
+    BigInteger, BitString, RecordField, RecordValueOrder, TermSource, TermView,
+};
 
 use crate::{Sign, Term};
 
-pub use erly_term_hash::{HashError, HashOutcome};
+pub use erly_symbols::term_hash::{HashError, HashOutcome};
 
 /// Opaque borrowed cursor used by the `TermSource` implementation.
 ///
@@ -193,29 +195,29 @@ impl<'a> TermSource<'a> for Term {
 
 /// Compute the full 32-bit OTP `make_hash2` word and visited-node count.
 pub fn make_hash2(term: &Term) -> Result<HashOutcome, HashError> {
-    erly_term_hash::make_hash2(term)
+    erly_symbols::term_hash::make_hash2(term)
 }
 
 /// Compute `erlang:phash2/1`, the low 27 bits of [`make_hash2`].
 pub fn phash2(term: &Term) -> Result<u32, HashError> {
-    erly_term_hash::phash2(term)
+    erly_symbols::term_hash::phash2(term)
 }
 
 /// Compute `erlang:phash2/2`.
 ///
 /// Returns `Ok(None)` for a range outside `1..=2^32`.
 pub fn phash2_range(term: &Term, range: u64) -> Result<Option<u32>, HashError> {
-    erly_term_hash::phash2_range(term, range)
+    erly_symbols::term_hash::phash2_range(term, range)
 }
 
 /// Compute the full 32-bit legacy OTP `make_hash` word.
 pub fn make_hash(term: &Term) -> Result<u32, HashError> {
-    erly_term_hash::make_hash(term)
+    erly_symbols::term_hash::make_hash(term)
 }
 
 /// Compute one-based `erlang:phash/2`.
 ///
 /// Returns `Ok(None)` for a range outside `1..=2^32`.
 pub fn phash_range(term: &Term, range: u64) -> Result<Option<u64>, HashError> {
-    erly_term_hash::phash_range(term, range)
+    erly_symbols::term_hash::phash_range(term, range)
 }

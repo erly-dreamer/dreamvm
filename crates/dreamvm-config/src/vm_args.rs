@@ -17,7 +17,7 @@
 //! flags are surfaced for callers that need release-specific knobs DREAM does
 //! not model as typed fields.
 
-use erly_config::{VmArgs, VmFlag};
+use erly_release::config::{VmArgs, VmFlag};
 
 use crate::{
     BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode,
@@ -858,7 +858,7 @@ pub fn resolve_epmd_module(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_config::parse_vm_args;
+    use erly_release::config::parse_vm_args;
 
     fn parse(src: &str) -> VmArgs {
         parse_vm_args(src.as_bytes()).expect("vm.args parses")

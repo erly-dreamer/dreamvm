@@ -15,8 +15,8 @@ description = "Async tokio client for OTP fprof trace lifecycle: trace/start, tr
 # and design notes.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-fprof = { path = "../erly-fprof", version = "0.1.0" }
 erly-fprof-blocking = { path = "../erly-fprof-blocking", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }

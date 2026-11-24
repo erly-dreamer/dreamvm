@@ -24,12 +24,14 @@ use dreamvm_core_code::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, RuntimeProfile, validate_application_archive,
 };
 use dreamvm_core_word::AtomTable;
-use erly_app_resource::{from_source_bytes as parse_app_resource, render as render_app_resource};
-use erly_beam_disasm::{Operand, disassemble};
-use erly_beam_format::{Chunk, DebugInfo, ParsedBeam, encode_chunks};
-use erly_boot_script::{Instruction as BootInsn, parse_bytes as parse_boot_bytes};
-use erly_elixir_dbgi::{DefinitionKind, parse_module as parse_elixir_dbgi};
+use erly_beam::disasm::{Operand, disassemble};
+use erly_beam::{Chunk, DebugInfo, ParsedBeam, encode_chunks};
 use erly_etf::Term;
+use erly_release::app_resource::{
+    from_source_bytes as parse_app_resource, render as render_app_resource,
+};
+use erly_release::boot_script::{Instruction as BootInsn, parse_bytes as parse_boot_bytes};
+use erly_syntax::elixir_dbgi::{DefinitionKind, parse_module as parse_elixir_dbgi};
 use flate2::Compression;
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
@@ -796,8 +798,8 @@ pub fn shake_bundle_archives(
 
     // 1. Index all `.beam` modules, `.app` manifests, and `.boot` `primLoad` roots across the universe.
     let mut scanned_by_mod: HashMap<String, ScannedBeam> = HashMap::new();
-    let mut runtime_apps: HashMap<String, erly_app_resource::App> = HashMap::new();
-    let mut bundled_apps_parsed: Vec<Option<erly_app_resource::App>> =
+    let mut runtime_apps: HashMap<String, erly_release::app_resource::App> = HashMap::new();
+    let mut bundled_apps_parsed: Vec<Option<erly_release::app_resource::App>> =
         Vec::with_capacity(apps.len());
     let mut boot_primload_roots: BTreeSet<String> = BTreeSet::new();
 
@@ -927,7 +929,7 @@ pub fn shake_bundle_archives(
     };
     let expand_reachable_runtime_app =
         |root_app: &str,
-         rt_apps: &HashMap<String, erly_app_resource::App>,
+         rt_apps: &HashMap<String, erly_release::app_resource::App>,
          on_load_map: &HashMap<String, Vec<String>>,
          known: &HashMap<String, ScannedBeam>,
          reach_apps: &mut HashSet<String>,

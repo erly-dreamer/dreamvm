@@ -1,7 +1,8 @@
 //! Walk OTP release tarballs, parse `.rel` files, and read or write the
 //! `$ROOT/releases/RELEASES` registry.
 //!
-//! The [`from_tarball_bytes`] function takes the raw bytes of a release
+//! The `from_tarball_bytes` function (behind `feature = "tarball"`) takes the
+//! raw bytes of a release
 //! tarball (a `.tar.gz` produced by `systools:make_tar/2,3`, by rebar3's
 //! release task, or by Mix release) and returns a typed [`Release`]
 //! enumerating the applications it contains, their per-application BEAM
@@ -23,10 +24,11 @@
 //! assert_eq!(spec.applications.len(), 2);
 //! ```
 //!
-//! Walk a full tarball by decompressing first, then handing the
-//! already-decompressed bytes to the walker:
+//! Walk a full tarball (requires `feature = "tarball"`) by decompressing first,
+//! then handing the already-decompressed bytes to the walker:
 //!
 //! ```no_run
+//! # #[cfg(feature = "tarball")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let raw_tarball_bytes = std::fs::read("myapp-1.0.tar.gz")?;
 //! let decompressed = erly_release::decompress_if_gzip(&raw_tarball_bytes)?;
@@ -34,6 +36,8 @@
 //! // `release` borrows from `decompressed`; keep both alive.
 //! # Ok(())
 //! # }
+//! # #[cfg(not(feature = "tarball"))]
+//! # fn main() {}
 //! ```
 //!
 //! ## Background
@@ -54,16 +58,16 @@
 //!
 //! ## Main entry points
 //!
-//! Tarball walker:
-//! - [`from_tarball_bytes`] - the primary entry. Takes
+//! Tarball walker (requires `feature = "tarball"`):
+//! - `from_tarball_bytes` - the primary entry. Takes
 //!   **already-decompressed** tar bytes, walks every entry, and returns a
 //!   typed [`Release`] borrowing the input slice. It does not
 //!   auto-decompress; still-gzipped input is rejected with
-//!   [`ReleaseError::GzipNotDecompressed`] (call [`decompress_if_gzip`]
+//!   [`ReleaseError::GzipNotDecompressed`] (call `decompress_if_gzip`
 //!   first).
-//! - [`decompress_if_gzip`] - gzip auto-detect helper. Returns a
+//! - `decompress_if_gzip` - gzip auto-detect helper. Returns a
 //!   `std::borrow::Cow` (borrowed for raw input, owned for gzip); the
-//!   caller keeps the result alive and passes it to [`from_tarball_bytes`].
+//!   caller keeps the result alive and passes it to `from_tarball_bytes`.
 //! - [`Release`] / [`ApplicationDir`] - the typed walk result. Raw byte
 //!   slices for `.boot`, `relup`, `sys.config`, and `vm.args` are exposed
 //!   directly; typed accessors ([`Release::boot`], [`Release::relup`],
@@ -83,24 +87,24 @@
 //!   reproduces the backup-and-rename steps of OTP's
 //!   `release_handler:write_releases_m/3`.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
 //! - [`erly_etf`] - external term format; the [`erly_etf::Term`] that
 //!   [`from_rel_term`] and [`from_releases_term`] accept.
-//! - [`erly_beam_format`] - parse the raw `.beam` bytes exposed by
+//! - [`erly_beam`] - parse the raw `.beam` bytes exposed by
 //!   [`ApplicationDir::beams`] via `ParsedBeam::from_bytes`.
-//! - [`erly_boot_script`] - parse the `.boot` / `.script` bytes surfaced by
+//! - [`boot_script`] - parse the `.boot` / `.script` bytes surfaced by
 //!   [`Release::boot`] / [`Release::script`].
-//! - [`erly_relup`] - parse the `relup` bytes surfaced by [`Release::relup`].
-//! - [`erly_app_resource`] - parse the `.app` bytes surfaced by
+//! - [`relup`] - parse the `relup` bytes surfaced by [`Release::relup`].
+//! - [`app_resource`] - parse the `.app` bytes surfaced by
 //!   [`ApplicationDir::app`].
-//! - [`erly_appup`] - [`ApplicationStartType`], re-exported below.
+//! - [`appup`] - [`ApplicationStartType`], re-exported below.
 //! - [`erly_symbols`] - identity types ([`erly_symbols::Atom`]) used as map
 //!   keys.
 //!
 //! ## Runtime stance and limitations
 //!
-//! [`from_tarball_bytes`] and the `RELEASES` sans-io core are
+//! `from_tarball_bytes` and the `RELEASES` sans-io core are
 //! runtime-neutral: they take bytes in and give typed values out, owning no
 //! I/O. The four `RELEASES` filesystem functions are thin synchronous
 //! `std::fs` wrappers over that core. No async runtime, no threads, no
@@ -116,11 +120,29 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
+pub mod app_resource;
+pub mod appup;
+pub mod boot_script;
+pub mod config;
+#[cfg(feature = "project")]
+#[allow(missing_docs)]
+#[deny(clippy::unwrap_used, clippy::panic)]
+pub mod project;
+#[cfg(feature = "project")]
+#[allow(missing_docs)]
+pub mod project_lock;
+#[cfg(feature = "project")]
+#[allow(missing_docs)]
+pub mod project_probe;
+pub mod relup;
 
 mod registry;
 mod registry_io;
 mod rel;
 mod types;
+#[cfg(feature = "tarball")]
 mod walk;
 
 pub mod error;
@@ -129,12 +151,9 @@ pub use error::ReleaseError;
 
 // Re-export the typed `#[source]` carried by
 // `ReleaseError::{RelSourceDecode, SourceParse, ReleasesSourceDecode}` so
-// callers can name it without taking a direct dependency on
-// `erly-erl-term`. Aliased to the format it belongs to, following
-// `erly-project-lock`: bare `ParseError` at this root would read as "the
-// release failed to parse", when what failed is the Erlang term syntax
-// underneath it.
-pub use erly_erl_term::ParseError as ErlTermParseError;
+// callers can name it without taking a direct dependency on `erly-etf`'s
+// `consult` module.
+pub use erly_etf::consult::ParseError as ErlTermParseError;
 
 pub use registry::{
     LibEntry, ReleaseEntry, ReleaseStatus, from_releases_term, parse_releases, print_releases,
@@ -143,11 +162,12 @@ pub use registry::{
 pub use registry_io::{ensure_releases, read_releases, write_releases, write_releases_atomic};
 pub use rel::from_rel_term;
 pub use types::{ApplicationDir, RelApplication, RelSpec, RelWarning, Release};
+#[cfg(feature = "tarball")]
 pub use walk::{decompress_if_gzip, decompress_if_gzip_limited, from_tarball_bytes};
 
 /// Parse `.rel` source bytes directly into a typed [`RelSpec`].
 ///
-/// Composes [`erly_erl_term::parse_term`] with [`from_rel_term`].
+/// Composes [`erly_etf::consult::parse_term`] with [`from_rel_term`].
 /// Source-position errors from the term parser surface as
 /// [`ReleaseError::SourceParse`]; structural errors from the .rel-shape
 /// validation surface as the existing `Rel*` variants without source
@@ -165,54 +185,44 @@ pub use walk::{decompress_if_gzip, decompress_if_gzip_limited, from_tarball_byte
 /// assert_eq!(spec.applications.len(), 2);
 /// ```
 pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError> {
-    let term =
-        erly_erl_term::parse_term(bytes).map_err(|e| ReleaseError::SourceParse { source: e })?;
+    let term = erly_etf::consult::parse_term(bytes)
+        .map_err(|e| ReleaseError::SourceParse { source: e })?;
     from_rel_term(&term)
 }
 
-// Re-exports from sister crates for callers walking BEAMs or dealing with
-// start types without needing to add those crates as direct dependencies.
+// Re-exports from absorbed modules and sister crates for callers walking BEAMs
+// or dealing with start types without needing extra path qualifiers.
 
-/// Re-exported from `erly_appup`. The start type of an application as listed
-/// in the `.rel` file and materialised by [`from_rel_term`].
-pub use erly_appup::ApplicationStartType;
+/// The start type of an application as listed in the `.rel` file and
+/// materialised by [`from_rel_term`].
+pub use appup::ApplicationStartType;
 
-/// Re-exported from `erly_beam_format`. Callers that want to parse the raw
+/// Re-exported from `erly_beam`. Callers that want to parse the raw
 /// `.beam` bytes exposed by [`ApplicationDir::beams`] into a typed value call
-/// `ParsedBeam::from_bytes` on each slice.
-pub use erly_beam_format::ParsedBeam;
+/// `ParsedBeam::parse` on each slice.
+pub use erly_beam::ParsedBeam;
 
-/// Re-exported from `erly_beam_format`. Error type for [`ParsedBeam`]
-/// parsing.
-pub use erly_beam_format::BeamError;
+/// Re-exported from `erly_beam`. Error type for [`ParsedBeam`] parsing.
+pub use erly_beam::BeamError;
 
-// Re-exports for the typed accessors on `Release` / `ApplicationDir`, so
-// callers pattern-matching the returned values can name the types without
-// adding the sibling parser crates as direct dependencies.
+/// Returned by [`Release::boot`] and [`Release::script`].
+pub use boot_script::BootScript;
 
-/// Re-exported from `erly_boot_script`. Returned by [`Release::boot`] and
-/// [`Release::script`].
-pub use erly_boot_script::BootScript;
+/// Returned by [`Release::relup`].
+pub use relup::Relup;
 
-/// Re-exported from `erly_relup`. Returned by [`Release::relup`].
-pub use erly_relup::Relup;
+/// Returned by [`ApplicationDir::app`].
+pub use app_resource::App;
 
-/// Re-exported from `erly_app_resource`. Returned by [`ApplicationDir::app`].
-pub use erly_app_resource::App;
+/// Returned by [`Release::sys_config`].
+pub use config::SysConfig;
 
-/// Re-exported from `erly_config`. Returned by [`Release::sys_config`].
-pub use erly_config::SysConfig;
+/// Returned by [`Release::vm_args`].
+pub use config::VmArgs;
 
-/// Re-exported from `erly_config`. Returned by [`Release::vm_args`].
-pub use erly_config::VmArgs;
-
-// The sibling crates' error types are carried as typed `#[source]`s on
-// `ReleaseError`, and the term vocabulary appears on the registry entry
-// points and the `Release` fields. Both are things a consumer is handed
-// by this crate, so both are nameable from this root.
-pub use erly_app_resource::AppResourceError;
-pub use erly_boot_script::BootScriptError;
-pub use erly_config::{SysConfigError, VmArgsError};
+pub use app_resource::AppResourceError;
+pub use boot_script::BootScriptError;
+pub use config::{SysConfigError, VmArgsError};
 pub use erly_etf::Term;
-pub use erly_relup::RelupError;
 pub use erly_symbols::Atom;
+pub use relup::RelupError;

@@ -1,9 +1,11 @@
 //! Erlang reference (`make_ref/0`).
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::str::FromStr;
+#[cfg(feature = "serde")]
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::str::FromStr;
 
 use crate::ConstructionError;
 use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
@@ -263,7 +265,7 @@ pub enum RefParseError {
     /// The node atom string is not a valid [`Atom`].
     InvalidNode(AtomError),
     /// An id word is not a valid `u32`.
-    InvalidId(std::num::ParseIntError),
+    InvalidId(core::num::ParseIntError),
     /// The ids slice does not satisfy `1..=REF_MAX_IDS`.
     InvalidLen(ConstructionError),
 }
@@ -279,8 +281,8 @@ impl fmt::Display for RefParseError {
     }
 }
 
-impl std::error::Error for RefParseError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for RefParseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidNode(e) => Some(e),
             Self::InvalidId(e) => Some(e),

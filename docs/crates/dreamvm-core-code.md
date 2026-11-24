@@ -14,7 +14,7 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
 - **OTP 29 `.beam` loader (`beam_loader`, `debug_info`, `cpu_topology`).**
   `load_beam_module` parses `.beam` chunks (including 64 MiB-bounded gzipped
   `.beam` containers, `"DbgB"` debug chunks, and `"Recs"` native-record chunks)
-  via `erly-beam-format` and `erly-beam-disasm`, deduplicates `FunT` lambda
+  via `erly-beam` (`disasm`), deduplicates `FunT` lambda
   rows in `O(N)` (`erts_put_fun_entry2`), lowers instructions into 1-word-per-PC
   `Insn(u64)` sequences, resolves labels and export tables,
   and materializes `LitT` and inline compound literals (`Tuple`, lists,
@@ -156,13 +156,13 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `append_drmt_chunk`, skipped harmlessly if absent or malformed without altering
   `beamfile_module_md5`):
   1. OTP 29 `.beam` `"Type"` chunk (`beam_ssa_type` parameter/register bounds),
-  2. Erlang `Dbgi` `abstract_code` (`erly-erl-ast` + `erly-spec` +
-     `erly-spec-lower` + `erly-types` `-spec`/`-type`/`-opaque` parameter/return
+  2. Erlang `Dbgi` `abstract_code` (`erly-syntax::erl_ast` + `spec` +
+     `erly-types::spec_lower` + `erly-types` `-spec`/`-type`/`-opaque` parameter/return
      summaries and `IntBounds`),
-  3. Elixir `:elixir_v1` `Dbgi` (`erly-elixir-dbgi` + `erly-elixir-spec` `@spec`
+  3. Elixir `:elixir_v1` `Dbgi` (`erly-syntax::elixir_dbgi` + `elixir_spec` `@spec`
      and `defstruct` closed `FlatMap` `StructShapeHint` key tuples interned in
      `SPACE_LITERAL`), and
-  4. Gleam `.cache` `ModuleInterface` (`erly-gleam-cache` custom ADT variant
+  4. Gleam `.cache` `ModuleInterface` (`erly-syntax::gleam_cache` custom ADT variant
      arities, `Int`/`Float` signatures, and cross-module `references`).
   Each typed export and `TypedImportContract` carries a canonical 64-bit SHA-256
   structural signature fingerprint with De Bruijn type-variable normalization.
@@ -173,7 +173,7 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   true` rejects incompatible reloads at staging with
   `CodeLoadError::IncompatibleSignature` before mutating `curr`), runs
   sub-50-microsecond `-behaviour` / `@behaviour` callback verification via
-  `erly-behaviours` (`validate_module_behaviours`), and exposes cold-path
+  `erly-syntax::behaviours` (`validate_module_behaviours`), and exposes cold-path
   EEP-54 expected-vs-actual argument mismatch diagnostics and `error_info`
   `FlatMap` materialization (`eep54::diagnose_call_type_mismatch`,
   `materialize_eep54_error_info_map`) with zero hot-path overhead.
@@ -227,5 +227,5 @@ in-memory code registration.
 - `tests/type_table_reload_and_behaviours.rs`: verifies 4-language + `"DrmT"`
   `ModuleTypeTable` distillation, `beamfile_module_md5` invariance,
   `snapshot_codec` round-trips, `strict_reload_types` `ExportIC` invalidation
-  and staging rejection, and sub-50-microsecond `erly-behaviours` callback
+  and staging rejection, and sub-50-microsecond `erly-syntax::behaviours` callback
   checks across Erlang, Elixir, and Gleam modules.

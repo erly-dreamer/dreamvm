@@ -1,0 +1,146 @@
+//! Structural diff over two compiled BEAM modules.
+//!
+//! Compare two [`CompiledModule`] values and get back a [`ModuleDiff`]
+//! enumerating what changed across exports, imports, attributes,
+//! behaviours, compile info, and (when `Dbgi` is present on both sides)
+//! the abstract-form surface: records, callbacks, and function
+//! presence.
+//!
+//! The crate surfaces the *shape* of a change. It does not decide
+//! whether a change is safe for hot code reload; that classification is
+//! policy for a higher-layer caller.
+//!
+//! ## Quick start
+//!
+//! ```
+//! use std::collections::BTreeSet;
+//!
+//! use erly_syntax::beam_diff::{CompiledModule, diff_modules};
+//! use erly_etf::Term;
+//! use erly_symbols::{Atom, ModuleRef};
+//!
+//! fn module(name: &str) -> CompiledModule {
+//!     CompiledModule {
+//!         module: ModuleRef::Erlang(Atom::known(name)),
+//!         exports: Vec::new(),
+//!         imports: Vec::new(),
+//!         attributes: Vec::new(),
+//!         compile_info: Vec::new(),
+//!         behaviours: BTreeSet::new(),
+//!         compiler_version: None,
+//!         source: None,
+//!         abstract_form: None,
+//!     }
+//! }
+//!
+//! let left = module("m");
+//!
+//! let mut right = module("m");
+//! right.attributes.push((Atom::known("vsn"), Term::SmallInteger(2)));
+//!
+//! let diff = diff_modules(&left, &right);
+//!
+//! assert!(diff.attributes.added.contains_key(&Atom::known("vsn")));
+//! assert!(!diff.is_empty());
+//! ```
+//!
+//! ## Background
+//!
+//! A compiled `.beam` file is an IFF container of typed chunks: `ExpT`
+//! (exports), `ImpT` (imports), `Attr` (module attributes), `CInf`
+//! (compile info), and `Dbgi` (debug info, including the Erlang
+//! abstract forms). Comparing two `.beam` files byte-by-byte is noisy:
+//! recompiling the same source can shift line tables and reorder the
+//! literal pool. This crate lifts the chunks to typed values (via
+//! `erly-beam-format` and `erly-erl-ast`) and reports the structural
+//! delta, axis by axis.
+//!
+//! If you are coming from the BEAM side: this is the typed, decomposed
+//! counterpart of `beam_lib:cmp/2`. Where `beam_lib:cmp/2` returns
+//! `ok | {error, Reason}`, this crate hands back a [`ModuleDiff`] you
+//! can pattern-match on.
+//!
+//! ## Main entry points
+//!
+//! - [`from_parsed_beam`] decodes a single
+//!   [`erly_beam::ParsedBeam`] into a [`CompiledModule`]. This
+//!   is the side that can fail (chunk decode or absform parse errors).
+//! - [`diff_modules`] walks two `CompiledModule` values once and
+//!   produces a [`ModuleDiff`]. Total over both inputs; never fails.
+//! - [`CompiledModule`] and [`ModuleDiff`] are the input and output
+//!   types. Every axis of `ModuleDiff` exposes an `is_empty()` helper.
+//!
+//! ## Related crates
+//!
+//! - `erly-beam-format` parses `.beam` bytes into the `ParsedBeam` view
+//!   this crate consumes.
+//! - `erly-erl-ast` parses the abstract-form term from `Dbgi` into
+//!   typed `Form`s.
+//! - `erly-etf` carries the `Term` values used in attribute and
+//!   compile-info entries.
+//! - `erly-symbols` provides the identity types (`Atom`, `ModuleRef`,
+//!   `FunctionRef`) shared across the toolbox.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Pure data. No I/O, no async, no logging. Every public type is
+//! `Send + Sync + 'static`.
+//!
+//! The crate reports *presence* diffs (a record was added, an export
+//! was removed) rather than *body* diffs (how a function's clauses
+//! changed). Signature, spec, type, and function-body diff belong to
+//! higher-layer callers. See the `absform` field on [`ModuleDiff`]
+//! for the boundary.
+
+mod build;
+mod diff;
+mod error;
+mod types;
+
+// The foreign vocabulary this crate's own surface hands back:
+// `from_parsed_beam` takes a `ParsedBeam`, `CompiledModule` carries
+// `Export` / `Import` / `Form` in public fields, and the diff and error
+// types carry `Term`, `Anno`, `ParseError` and the `erly-symbols`
+// identity types. Nameable from this root so a consumer reading a
+// `ModuleDiff` needs no direct dep on the crates that define them.
+pub use erly_beam::{BeamError, Export, Import, ParsedBeam};
+// `ParseError` is aliased to the format it belongs to, following
+// `erly-project-lock` and the release-artifact crates: a bare
+// `ParseError` at this root would read as "the diff failed to parse",
+// when what failed is the Erlang abstract format underneath it.
+pub use crate::erl_ast::{Anno, Form, ParseError as ErlAstParseError};
+pub use erly_etf::{Term, TermDescription};
+pub use erly_symbols::{Atom, FunctionRef, ModuleRef};
+
+pub use error::BeamDiffError;
+pub use types::{
+    AbsformDiff, AttributeValueDiff, AttributesDiff, BehavioursDiff, CallbacksPresenceDiff,
+    CompileInfoDiff, CompiledModule, ExportsDiff, FunctionsPresenceDiff, ImportsDiff, ModuleDiff,
+    ModuleNameDiff, RecordFieldsDiff, RecordsDiff,
+};
+
+/// Build a [`CompiledModule`] from a borrowed [`ParsedBeam`].
+///
+/// Pulls the relevant chunks (`ExpT`, `ImpT`, `Attr`, `CInf`, `Dbgi`)
+/// via the `ParsedBeam` accessors and decodes each. Stripped binaries
+/// (`Dbgi` absent or non-Erlang) flow into `abstract_form: None`; the
+/// downstream diff then degrades to chunk-only comparison.
+///
+/// # Errors
+///
+/// Returns [`BeamDiffError::BeamFormat`] if a chunk decode fails
+/// upstream, [`BeamDiffError::ErlAst`] if absform parsing fails, or
+/// [`BeamDiffError::MissingModuleAtom`] if the input has no atom-table
+/// entry (rare; representable for hand-rolled inputs).
+pub fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule, BeamDiffError> {
+    build::from_parsed_beam(parsed)
+}
+
+/// Walk two [`CompiledModule`] values once and produce a [`ModuleDiff`].
+///
+/// Total over both inputs. Because both inputs were already constructed
+/// successfully, the diff itself cannot fail. Each axis is computed
+/// independently.
+pub fn diff_modules(left: &CompiledModule, right: &CompiledModule) -> ModuleDiff {
+    diff::diff_modules(left, right)
+}

@@ -12,22 +12,13 @@ dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
-erly-app-resource = { workspace = true }
-erly-boot-script = { workspace = true }
-erly-config = { workspace = true }
-erly-system-info = { workspace = true }
-erly-symbols = { workspace = true }
+erly-beam = { workspace = true, features = ["disasm"] }
 erly-etf = { workspace = true }
-erly-beam-format = { workspace = true }
-erly-beam-disasm = { workspace = true }
-erly-erl-ast = { workspace = true }
-erly-types = { workspace = true }
-erly-spec = { workspace = true }
-erly-spec-lower = { workspace = true }
-erly-elixir-dbgi = { workspace = true }
-erly-elixir-spec = { workspace = true }
-erly-gleam-cache = { workspace = true }
-erly-behaviours = { workspace = true }
+erly-release = { workspace = true }
+erly-symbols = { workspace = true }
+erly-syntax = { workspace = true, features = ["elixir", "gleam"] }
+erly-system-info = { workspace = true }
+erly-types = { workspace = true, features = ["spec-lower"] }
 flate2 = { workspace = true }
 inventory = { workspace = true }
 sha2 = { workspace = true }

@@ -23,8 +23,8 @@ erly-code-tokio = { path = "../erly-code-tokio", version = "0.1.0" }
 erly-cover-tokio = { path = "../erly-cover-tokio", version = "0.1.0" }
 erly-cprof-tokio = { path = "../erly-cprof-tokio", version = "0.1.0" }
 erly-eprof-tokio = { path = "../erly-eprof-tokio", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 erly-file-tokio = { path = "../erly-file-tokio", version = "0.1.0" }

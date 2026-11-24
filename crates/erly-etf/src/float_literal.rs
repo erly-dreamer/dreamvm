@@ -12,6 +12,8 @@
 //! `erly-app-resource`, and `erly-erl-ast`. This mirrors how atom
 //! quoting lives once in `erly_symbols::push_atom_name` per ADR 0004.
 
+use alloc::string::{String, ToString as _};
+
 use crate::term::EtfFloat;
 
 /// Append `value` to `out` as an Erlang float literal.

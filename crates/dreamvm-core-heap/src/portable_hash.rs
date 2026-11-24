@@ -14,7 +14,7 @@ use dreamvm_core_word::{
     HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HeaderWord, RawWord,
     TAG_BOXED, TAG_CONS, TAG_TUPLE, erly_bridge, local_fun_entry,
 };
-use erly_term_hash::{
+use erly_symbols::term_hash::{
     BigInteger, BitString, HashError, HashOutcome, RecordField, RecordValueOrder, TermSource,
     TermView, make_hash2, phash_range,
 };

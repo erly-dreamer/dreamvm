@@ -1,0 +1,286 @@
+//! Pretty-printer: `Term` -> Erlang source text.
+//!
+//! [`print_term`] emits a single term without a trailing period;
+//! [`print_terms`] emits each term in a slice followed by `.\n`. The
+//! round-trip contract is `parse_terms(print_terms(&[t]).as_bytes())
+//! == Ok(vec![t])` for any parser-producible `t`. The round-trip
+//! property test excludes `Term::Map`; per-shape unit tests cover
+//! maps separately, because map-key iteration order through the
+//! print -> parse cycle is deterministic but the workspace has no
+//! canonical map-equality semantics for cross-representation
+//! comparison.
+//!
+//! Output is ASCII; atoms are quoted per `erl_scan` rules when
+//! necessary. The printer does not aim for byte-for-byte equality
+//! with `io:format("~p", [T])` or `erl_pp`; it aims for round-trip
+//! correctness through this crate's parser.
+
+use std::fmt::Write as _;
+
+use crate::Term;
+use crate::{BigInt, Sign};
+
+/// Print a single term as Erlang source text.
+///
+/// The output is a valid Erlang term expression without a trailing period.
+pub fn print_term(term: &Term) -> String {
+    let mut out = String::new();
+    write_term(term, &mut out);
+    out
+}
+
+/// Print zero or more terms, each followed by `.\n`.
+pub fn print_terms(terms: &[Term]) -> String {
+    let mut out = String::new();
+    for t in terms {
+        write_term(t, &mut out);
+        out.push_str(".\n");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Internal writer
+// ---------------------------------------------------------------------------
+
+enum PrintFrame<'a> {
+    Term(&'a Term),
+    Atom(&'a str),
+    Text(&'static str),
+}
+
+fn write_term(term: &Term, out: &mut String) {
+    let mut frames = vec![PrintFrame::Term(term)];
+    while let Some(frame) = frames.pop() {
+        match frame {
+            PrintFrame::Atom(name) => write_atom(name, out),
+            PrintFrame::Text(text) => out.push_str(text),
+            PrintFrame::Term(Term::Atom(atom)) => write_atom(atom.as_str(), out),
+            PrintFrame::Term(Term::SmallInteger(value)) => {
+                let _ = write!(out, "{value}");
+            }
+            PrintFrame::Term(Term::Integer(value)) => {
+                let _ = write!(out, "{value}");
+            }
+            PrintFrame::Term(Term::BigInt(bigint)) => write_bigint(bigint, out),
+            PrintFrame::Term(Term::Float(float)) => write_float(float.value(), out),
+            PrintFrame::Term(Term::Nil) => out.push_str("[]"),
+            PrintFrame::Term(Term::List { elements, tail }) => {
+                if write_printable_charlist(elements, tail, out) {
+                    continue;
+                }
+                out.push('[');
+                frames.push(PrintFrame::Text("]"));
+                if !matches!(tail.as_ref(), Term::Nil) {
+                    frames.push(PrintFrame::Term(tail));
+                    frames.push(PrintFrame::Text("|"));
+                }
+                for (index, element) in elements.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Term(element));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(","));
+                    }
+                }
+            }
+            PrintFrame::Term(Term::Tuple(elements)) => {
+                out.push('{');
+                frames.push(PrintFrame::Text("}"));
+                for (index, element) in elements.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Term(element));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(","));
+                    }
+                }
+            }
+            PrintFrame::Term(Term::Binary(bytes)) => write_binary(bytes, out),
+            PrintFrame::Term(Term::BitBinary(bitbinary)) => {
+                write_bitbinary(bitbinary, out);
+            }
+            PrintFrame::Term(Term::Map(pairs)) => {
+                out.push_str("#{");
+                frames.push(PrintFrame::Text("}"));
+                for (index, (key, value)) in pairs.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Term(value));
+                    frames.push(PrintFrame::Text("=>"));
+                    frames.push(PrintFrame::Term(key));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(","));
+                    }
+                }
+            }
+            PrintFrame::Term(Term::NativeRecord(record)) => {
+                out.push_str("records:create(");
+                write_atom(record.module.as_str(), out);
+                out.push_str(", ");
+                write_atom(record.name.as_str(), out);
+                out.push_str(", [");
+                frames.push(PrintFrame::Text(if record.is_exported {
+                    "], #{is_exported => true})"
+                } else {
+                    "], #{is_exported => false})"
+                }));
+                for (index, (name, value)) in record.fields.iter().enumerate().rev() {
+                    frames.push(PrintFrame::Text("}"));
+                    frames.push(PrintFrame::Term(value));
+                    frames.push(PrintFrame::Text(", "));
+                    frames.push(PrintFrame::Atom(name.as_str()));
+                    frames.push(PrintFrame::Text("{"));
+                    if index > 0 {
+                        frames.push(PrintFrame::Text(", "));
+                    }
+                }
+            }
+            // Runtime-only variants should not be produced by this parser.
+            PrintFrame::Term(Term::Export(export)) => {
+                out.push_str("fun ");
+                write_atom(export.module.as_str(), out);
+                out.push(':');
+                write_atom(export.function.as_str(), out);
+                out.push('/');
+                let _ = write!(out, "{}", export.arity);
+            }
+            PrintFrame::Term(
+                Term::Pid(_) | Term::Port(_) | Term::Reference(_) | Term::NewFun(_),
+            ) => {
+                out.push_str("'<unsupported>'");
+            }
+        }
+    }
+}
+
+/// Append an atom name to `out` in source-level Erlang form.
+///
+/// Delegates to the canonical `erly_symbols::push_atom_name` helper,
+/// which handles the bare-atom predicate, the reserved-keyword check,
+/// and the standard escape sequences.
+fn write_atom(name: &str, out: &mut String) {
+    erly_symbols::push_atom_name(out, name);
+}
+
+fn write_bigint(b: &BigInt, out: &mut String) {
+    if matches!(b.sign, Sign::Negative) {
+        out.push('-');
+    }
+    // Reconstruct the decimal value from little-endian base-256 digits.
+    // u128 holds up to 2^128 - 1; the parser's i128 range covers magnitudes
+    // up to 2^127 (i128::MIN), so 17+ bytes is the true overflow threshold.
+    let mut mag: u128 = 0;
+    let mut shift = 0u32;
+    let mut overflowed = false;
+    for (i, &d) in b.digits.iter().enumerate() {
+        if i >= 16 {
+            // 17th byte -> beyond u128 range.
+            overflowed = true;
+            break;
+        }
+        match (d as u128).checked_shl(shift) {
+            Some(contribution) => match mag.checked_add(contribution) {
+                Some(v) => mag = v,
+                None => {
+                    overflowed = true;
+                    break;
+                }
+            },
+            None => {
+                overflowed = true;
+                break;
+            }
+        }
+        shift += 8;
+    }
+    if overflowed {
+        // Fallback: emit hex-encoded digits for bignums beyond u128 range.
+        // These cannot round-trip through the decimal parser, but they are
+        // outside the i128 value space this crate models, so the fallback
+        // is acceptable (the BigInt was constructed externally).
+        out.push_str("16#");
+        for d in b.digits.iter().rev() {
+            let _ = write!(out, "{d:02X}");
+        }
+    } else {
+        let _ = write!(out, "{mag}");
+    }
+}
+
+fn write_float(f: f64, out: &mut String) {
+    // Fixed-precision scientific notation: `{:.17e}` emits 17 fractional
+    // digits in `e` form (e.g. `3.14000000000000012e0`). 17 significant
+    // decimal digits is the round-trip-exact width for an IEEE 754 double,
+    // and the `e` form is accepted by our lexer's float path. This is not
+    // a shortest-representation (Ryu-style) form -- it is deliberately
+    // full-precision so every f64 survives the print -> parse cycle.
+    let _ = write!(out, "{f:.17e}");
+}
+
+fn write_printable_charlist(elements: &[Term], tail: &Term, out: &mut String) -> bool {
+    // Charlist heuristic: proper list where every element is a SmallInteger
+    // in the printable ASCII range (32..=126, plus \t and \n, excluding " and \)
+    // -> emit as a double-quoted string for readability and round-trip.
+    // Values 127..=255 are NOT included because printing them as raw chars
+    // would break round-trip (they need octal escapes to parse back correctly).
+    if matches!(tail, Term::Nil) && !elements.is_empty() {
+        let all_printable = elements.iter().all(|e| {
+            if let Term::SmallInteger(b) = e {
+                let b = *b;
+                ((32..=126).contains(&b) && b != b'"' && b != b'\\') || b == b'\t' || b == b'\n'
+            } else {
+                false
+            }
+        });
+        if all_printable {
+            out.push('"');
+            for e in elements {
+                if let Term::SmallInteger(b) = e {
+                    // `\r` (13) cannot reach here: the `all_printable` guard
+                    // above admits only 32..=126, `\t`, and `\n`.
+                    match b {
+                        b'\n' => out.push_str("\\n"),
+                        b'\t' => out.push_str("\\t"),
+                        _ => out.push(*b as char),
+                    }
+                }
+            }
+            out.push('"');
+            return true;
+        }
+    }
+    false
+}
+
+fn write_binary(bytes: &[u8], out: &mut String) {
+    out.push_str("<<");
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{b}");
+    }
+    out.push_str(">>");
+}
+
+/// Print a bit-shaped binary as `<<B0,B1,...,LastBits:N>>`.
+///
+/// The leading full bytes print as decimal byte segments; the final byte's
+/// `bits_in_last_byte` significant bits (its most-significant positions)
+/// print as `Value:N`, mirroring how OTP's shell renders a bitstring and
+/// round-tripping back through [`super::parse_term`]. A `bits_in_last_byte`
+/// of 8 means the buffer is byte-aligned and every byte is a full segment.
+fn write_bitbinary(bb: &crate::BitBinary, out: &mut String) {
+    let bytes = bb.bytes();
+    let bits = bb.bits_in_last_byte();
+    out.push_str("<<");
+    let last = bytes.len().saturating_sub(1);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if i == last && bits != 8 {
+            // Final partial byte: emit only its significant high bits.
+            let value = b >> (8 - bits);
+            let _ = write!(out, "{value}:{bits}");
+        } else {
+            let _ = write!(out, "{b}");
+        }
+    }
+    out.push_str(">>");
+}

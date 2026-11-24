@@ -74,8 +74,8 @@
 //! - `erly-types-stdlib` - registers the Erlang/STDLib built-in type
 //!   bodies into a `TypeCtx` so user code can reference `queue:queue()`,
 //!   `sets:set/1`, and friends.
-//! - `erly-spec-lower` - lowers parsed `-spec` and `-type` declarations
-//!   into this lattice.
+//! - `erly-syntax` - parses `-spec` and `-type` declarations lowered into
+//!   this lattice under `feature = "spec-lower"`.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -95,12 +95,15 @@
 //! excludes types interned in the ctx arena and its operation caches.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 mod bdd;
 pub mod ctx;
 pub mod kind;
 pub mod ops;
 pub mod pretty;
+#[cfg(feature = "spec-lower")]
+pub mod spec_lower;
 pub mod widening;
 
 // The identity types this crate's own surface takes and hands back:

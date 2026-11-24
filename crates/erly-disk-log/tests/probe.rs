@@ -81,10 +81,9 @@ const BEAM_BYTES: &[u8] = include_bytes!("../../erly-symbols/tests/fixtures/test
 const CPROF_BYTES: &[u8] =
     include_bytes!("../../erly-cprof/tests/fixtures/typical-analyse-1/cprof.etf");
 const MSACC_BYTES: &[u8] = include_bytes!("../../erly-msacc/tests/fixtures/typical-data/msacc.etf");
-const BOOT_BYTES: &[u8] = include_bytes!("../../erly-boot-script/tests/fixtures/start.boot");
+const BOOT_BYTES: &[u8] = include_bytes!("../../erly-release/tests/fixtures/start.boot");
 const DETS_BYTES: &[u8] = include_bytes!("../../erly-dets/tests/fixtures/set-typical.dets");
-const GLEAM_BYTES: &[u8] =
-    include_bytes!("../../erly-gleam-cache/tests/fixtures/gleam_external.cache");
+const GLEAM_BYTES: &[u8] = include_bytes!("../../erly-syntax/tests/fixtures/gleam_external.cache");
 
 #[test]
 fn probe_false_for_beam_iff() {

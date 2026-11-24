@@ -68,18 +68,25 @@ impl std::hash::Hash for FloatLit {
 /// for any realistic spec); `NegInf` / `PosInf` are the open ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntBound {
+    /// Unbounded negative infinity.
     NegInf,
+    /// Concrete inclusive integer endpoint.
     Value(i128),
+    /// Unbounded positive infinity.
     PosInf,
 }
 
+/// Closed or half-open integer interval `[low, high]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IntRange {
+    /// Lower range endpoint.
     pub low: IntBound,
+    /// Upper range endpoint.
     pub high: IntBound,
 }
 
 impl IntRange {
+    /// Full integer range `(-inf, +inf)`.
     pub fn all() -> Self {
         IntRange {
             low: IntBound::NegInf,
@@ -87,6 +94,7 @@ impl IntRange {
         }
     }
 
+    /// Single integer `[n, n]`.
     pub fn singleton(n: i128) -> Self {
         IntRange {
             low: IntBound::Value(n),
@@ -94,6 +102,7 @@ impl IntRange {
         }
     }
 
+    /// Non-negative integers `[0, +inf)`.
     pub fn non_neg() -> Self {
         IntRange {
             low: IntBound::Value(0),
@@ -106,8 +115,11 @@ impl IntRange {
 /// rest pattern.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MapShape {
+    /// Required key-value field types.
     pub required: Vec<(Type, Type)>,
+    /// Optional key-value field types.
     pub optional: Vec<(Type, Type)>,
+    /// Catch-all domain and codomain types for remaining keys.
     pub rest: Option<(Type, Type)>,
 }
 
@@ -233,7 +245,12 @@ pub enum AtomKind {
     /// A bitstring with a unit (in bits) and base (also in bits).
     /// Erlang's `bitstring()` is `Bitstring { unit: 1, base: 0 }`;
     /// `binary()` is `Bitstring { unit: 8, base: 0 }`.
-    Bitstring { unit: u32, base: u32 },
+    Bitstring {
+        /// Bitstring unit stride in bits.
+        unit: u32,
+        /// Fixed minimum bit prefix length.
+        base: u32,
+    },
     /// A tuple of fixed arity with element types.
     Tuple(Vec<Type>),
     /// All tuples, regardless of arity. The lattice top for tuples; the

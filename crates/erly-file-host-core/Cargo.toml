@@ -15,8 +15,8 @@ description = "Substrate-generic file-server host: serves prim_file / file_serve
 [dependencies]
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 erly-file = { path = "../erly-file", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 thiserror = { workspace = true }
 # Unix FFI for OTP-faithful {time, local | universal} calendar-tuple
 # conversion (gmtime_r / localtime_r). See [workspace.dependencies].

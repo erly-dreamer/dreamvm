@@ -21,7 +21,7 @@ description = "Read-only parser for OTP eprof analysis text files: typed per-pro
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, optional = true }
 

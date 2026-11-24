@@ -16,8 +16,8 @@ description = "Synchronously drive a sans-io erly-rpc Rpc to completion over a b
 # See docs/crates/erly-dist.md for scope and open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }

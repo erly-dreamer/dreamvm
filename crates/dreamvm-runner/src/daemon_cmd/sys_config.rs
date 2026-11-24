@@ -80,7 +80,7 @@ pub(super) fn parse_config_descriptor(spelling: &str) -> Result<i32, DaemonError
 
 pub(super) fn append_vm_config_sources(
     sources: &mut Vec<SysConfigSource>,
-    parsed: &erly_config::VmArgs,
+    parsed: &erly_release::config::VmArgs,
 ) -> Result<(), DaemonError> {
     for flag in &parsed.flags {
         match flag.name.as_str() {
@@ -308,7 +308,7 @@ pub(super) fn parse_loaded_sys_config(
     descriptor: Option<i32>,
 ) -> Result<LoadedSysConfig, DaemonError> {
     let descriptor_source = descriptor.is_some();
-    let config = erly_config::parse_sys_config(bytes).map_err(|error| {
+    let config = erly_release::config::parse_sys_config(bytes).map_err(|error| {
         let message = format!("{display}: {error}");
         if descriptor_source {
             DaemonError::exception(message)
@@ -463,7 +463,7 @@ pub(super) fn collect_daemon_env_tuples(
     for app_path in &args.boot_app {
         let bytes = std::fs::read(app_path)
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", app_path.display())))?;
-        let app = erly_app_resource::from_source_bytes(&bytes)
+        let app = erly_release::app_resource::from_source_bytes(&bytes)
             .map_err(|e| DaemonError::usage(format!("{}: {e}", app_path.display())))?;
         tuples.extend(collect_env_tuples_from_app(&app));
     }
@@ -506,7 +506,7 @@ pub(super) fn collect_daemon_env_tuples(
 /// Reversing each occurrence before appending gives the `ac_tab` seed stream
 /// those semantics because its set-table inserts are last-wins.
 pub(super) fn collect_command_env_tuples(
-    args: &erly_config::VmArgs,
+    args: &erly_release::config::VmArgs,
     display: &str,
 ) -> Result<Vec<EnvTuple>, DaemonError> {
     let mut tuples = Vec::new();
@@ -544,7 +544,7 @@ pub(super) fn parse_command_env_term(
     display: &str,
 ) -> Result<erly_etf::Term, DaemonError> {
     let source = format!("{raw}.");
-    erly_erl_term::parse_term(source.as_bytes()).map_err(|error| {
+    erly_etf::consult::parse_term(source.as_bytes()).map_err(|error| {
         DaemonError::usage(format!(
             "{display}: invalid -{app} application environment {role} {raw:?}: {error}"
         ))

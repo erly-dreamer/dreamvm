@@ -20,12 +20,12 @@ erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 # The receive-timeout leg names `Pid` (the arm/cancel owner) in
 # `run_drive_loop`'s signature. Layer 1, below this crate's layer 8.
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 
 [dev-dependencies]
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-etf = { workspace = true }
 
 [lints]

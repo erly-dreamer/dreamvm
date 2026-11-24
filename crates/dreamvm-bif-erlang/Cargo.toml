@@ -30,8 +30,8 @@ dreamvm-os-signal = { workspace = true }
 terminfo = "0.9"
 unicode-width = "0.2"
 dreamvm-resources = { path = "../dreamvm-resources" }
-erly-beam-format = { workspace = true }
-erly-packet = { workspace = true }
+erly-beam = { workspace = true }
+erly-etf = { workspace = true, features = ["packet"] }
 erly-symbols = { workspace = true }
 fancy-regex = { workspace = true }
 flate2 = { workspace = true }

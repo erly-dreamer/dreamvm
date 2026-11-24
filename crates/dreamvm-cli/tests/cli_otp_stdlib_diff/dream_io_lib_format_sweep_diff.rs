@@ -2,7 +2,7 @@
 //!
 //! DREAM's `io`/`io_lib` BIF surface (`dreamvm-bif-erlang::io_format`) extracts
 //! the format string + args and delegates all control-sequence rendering to the
-//! erly-owned format engine (`erly_io_lib::format`). This test exercises the
+//! erly-owned format engine (`erly_etf::io_lib::format`). This test exercises the
 //! whole stack end-to-end through `dreamvm escript` -- the real bytecode path that
 //! runs OTP's own `io_lib.beam` / the erly format engine -- and asserts the
 //! rendered bytes match OTP 29.0.5's `escript` on the same battery.
@@ -293,7 +293,7 @@ fn dream_io_lib_format_sweep_matches_otp() {
 /// request UNEVALUATED to the io_server pid, which renders `~p` itself via OTP's
 /// bytecode `io_lib_pretty` -- the erly fast path is never reached. Writing to
 /// `standard_error` routes through `Device::Stderr`, which renders BIF-side via
-/// `erly_io_lib::format` -> `write::print_single_line`/`write_limited` -> the
+/// `erly_etf::io_lib::format` -> `write::print_single_line`/`write_limited` -> the
 /// `Term::NewFun` arm. That is the arm under test, so the case targets it
 /// directly. (Pre-fix, this rendered the literal `#Fun<...>`.)
 ///

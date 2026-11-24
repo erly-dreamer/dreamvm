@@ -19,9 +19,9 @@ erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 [dev-dependencies]
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-etf = { workspace = true }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 
 [lints]

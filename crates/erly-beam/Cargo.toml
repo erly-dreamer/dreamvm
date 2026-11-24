@@ -1,0 +1,46 @@
+[package]
+name = "erly-beam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "BEAM IFF container reader/writer, disassembler, .ez archive reader, and companion BEAM matrix for the erly toolbox."
+
+# Layer 1: BEAM container, chunks, disassembler, .ez archives, and companion
+# modules (see crates/xtask/src/check_layers.rs). Pure-Rust `zlib-rs` deflate
+# backend by default; zero C dependencies. Surface declared in
+# `docs/crates/erly-beam.md`.
+
+[features]
+default = ["deflate"]
+deflate = ["dep:flate2"]
+disasm = []
+companion = []
+ez = ["dep:zip"]
+serde = ["dep:serde", "erly-symbols/serde", "erly-etf/serde"]
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
+erly-etf = { path = "../erly-etf", version = "0.1.0-dev" }
+# Pure-Rust zlib-rs backend (overrides workspace `zlib` C backend).
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+# RustCrypto MD5 for module_md5 (beam_lib:md5/1 identity).
+md-5 = { workspace = true }
+zip = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "disassemble"
+harness = false
+required-features = ["disasm"]
+
+[lints]
+workspace = true

@@ -161,11 +161,11 @@ fn discover_application(
     .map_err(|error| {
         BuildError::BadProducer(format!("cannot read {}: {error}", resource_path.display()))
     })?;
-    let resource = erly_app_resource::from_source_bytes(&bytes).map_err(|error| {
+    let resource = erly_release::app_resource::from_source_bytes(&bytes).map_err(|error| {
         BuildError::BadProducer(format!("{}: {error}", resource_path.display()))
     })?;
     let version = match resource.vsn {
-        Some(erly_app_resource::Vsn::Literal(version)) => version,
+        Some(erly_release::app_resource::Vsn::Literal(version)) => version,
         _ => {
             return Err(BuildError::BadProducer(format!(
                 "{} must contain a literal version",

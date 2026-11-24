@@ -22,8 +22,10 @@
 //! means exactly that module. This choice avoids ambiguity: normalisation only
 //! adds the prefix when it is absent, never strips a caller-supplied one.
 
-use std::fmt;
-use std::sync::Arc;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
 
 use crate::{Atom, AtomError, write_atom_name, write_joined_atom_name};
 
@@ -167,7 +169,7 @@ impl ModuleRef {
     /// standard escapes otherwise.
     ///
     /// This is [`ModuleRef::to_atom`]'s streaming counterpart, for callers
-    /// writing to a [`std::fmt::Formatter`] rather than building an [`Atom`].
+    /// writing to a [`core::fmt::Formatter`] rather than building an [`Atom`].
     /// It allocates nothing and has no length cap: OTP's 255-character atom
     /// cap governs what can *be* an atom on the BEAM, not what a formatter is
     /// allowed to print, so an over-long module name renders in full rather

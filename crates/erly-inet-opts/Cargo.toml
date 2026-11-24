@@ -19,8 +19,8 @@ description = "Typed sans-io model of Erlang inet socket options for the erly to
 # `docs/crates/erly-dist.md`.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -869,11 +869,13 @@ fn resolve_missing_application_versions(
         .map_err(|error| {
             BuildError::BadApplication(format!("cannot read {}: {error}", resource_path.display()))
         })?;
-        let resource = erly_app_resource::from_source_bytes(&bytes).map_err(|error| {
+        let resource = erly_release::app_resource::from_source_bytes(&bytes).map_err(|error| {
             BuildError::BadApplication(format!("{}: {error}", resource_path.display()))
         })?;
         match resource.vsn {
-            Some(erly_app_resource::Vsn::Literal(vsn)) if valid_application_identity(&vsn) => {
+            Some(erly_release::app_resource::Vsn::Literal(vsn))
+                if valid_application_identity(&vsn) =>
+            {
                 app.version = vsn;
             }
             _ => {
@@ -3009,7 +3011,7 @@ fn validate_application_resource(
     .map_err(|error| {
         BuildError::BadApplication(format!("cannot read {}: {error}", resource_path.display()))
     })?;
-    let resource = erly_app_resource::from_source_bytes(&bytes).map_err(|error| {
+    let resource = erly_release::app_resource::from_source_bytes(&bytes).map_err(|error| {
         BuildError::BadApplication(format!("{}: {error}", resource_path.display()))
     })?;
     if resource.name.as_str() != application.name {
@@ -3047,13 +3049,17 @@ fn validate_application_resource(
         )));
     }
     match resource.vsn {
-        Some(erly_app_resource::Vsn::Literal(ref version)) if version == &application.version => {
+        Some(erly_release::app_resource::Vsn::Literal(ref version))
+            if version == &application.version =>
+        {
             Ok(())
         }
-        Some(erly_app_resource::Vsn::Literal(version)) => Err(BuildError::BadApplication(format!(
-            "manifest version {:?} does not match .app version {version:?}",
-            application.version
-        ))),
+        Some(erly_release::app_resource::Vsn::Literal(version)) => {
+            Err(BuildError::BadApplication(format!(
+                "manifest version {:?} does not match .app version {version:?}",
+                application.version
+            )))
+        }
         _ => Err(BuildError::BadApplication(
             ".app must contain the manifest's literal version".to_string(),
         )),

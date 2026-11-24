@@ -31,7 +31,7 @@
 //! and deliberately drops struct and variant *type* names, because erly
 //! renames types where Gleam's spelling is not expressible outside its own
 //! crate (`EcoString` -> `String`, `LiteralFloatValue` -> `FloatValue`, and
-//! the rest of the table in `erly_gleam_cache::types`).
+//! the rest of the table in `erly_syntax::gleam_cache::types`).
 //!
 //! ## Unordered container comparison
 //!

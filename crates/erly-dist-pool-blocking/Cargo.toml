@@ -15,7 +15,7 @@ description = "Blocking thread-per-peer connection pool with reconnect and fan-o
 
 [dependencies]
 erly-dist-pool-types = { path = "../erly-dist-pool-types", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 rand = { workspace = true }

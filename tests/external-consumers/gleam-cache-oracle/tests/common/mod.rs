@@ -16,7 +16,7 @@ pub const FIXTURE_NAMES: &[&str] = &[
 
 pub fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
-        "{}/../../../crates/erly-gleam-cache/tests/fixtures/{name}.cache",
+        "{}/../../../crates/erly-syntax/tests/fixtures/{name}.cache",
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read(&path).unwrap_or_else(|e| panic!("reading fixture {path}: {e}"))

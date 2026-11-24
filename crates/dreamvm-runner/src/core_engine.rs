@@ -1343,7 +1343,7 @@ fn run_cmd_on_core_vm_inner(
             {
                 print!("{rendered}");
             } else {
-                println!("{}", erly_dialect::Dialect::Erlang.term(&result));
+                println!("{}", erly_syntax::dialect::Dialect::Erlang.term(&result));
             }
             ExitCode::from(EXIT_SUCCESS)
         }
@@ -1353,7 +1353,7 @@ fn run_cmd_on_core_vm_inner(
         Ok(CoreExecOutcome::Exception { class, reason }) => {
             eprintln!(
                 "error: runtime exception: {class}:{}\n[]",
-                erly_dialect::Dialect::Erlang.term(&reason),
+                erly_syntax::dialect::Dialect::Erlang.term(&reason),
             );
             ExitCode::from(EXIT_EXCEPTION)
         }

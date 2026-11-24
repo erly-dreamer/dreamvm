@@ -1,20 +1,25 @@
 [package]
 name = "erly-etf"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Erlang external term format encode and decode for the erly toolbox."
+publish = true
+description = "Erlang external term format encode, decode, streaming visitor, and text/packet dialects for the erly toolbox."
 
-# Layer 2: format readers (see crates/xtask/src/main.rs::layer_map).
-# Sans-io per ADR 0002 (in spirit, although this is not a protocol
-# crate). No salsa per ADR 0003. Identity types come from
-# `erly-symbols` per ADR 0004. Surface declared in
-# `docs/crates/erly-etf.md`.
+# Layer 1: format readers and codecs (see crates/xtask/src/check_layers.rs).
+# Core wire codec is `#![no_std]` + `alloc` with default `std` feature.
+# Sans-io per ADR 0002. Identity types come from `erly-symbols` per ADR 0004.
+# Surface declared in `docs/crates/erly-etf.md`.
 
 [features]
+default = ["std"]
+std = ["erly-symbols/std", "dep:flate2", "thiserror/std"]
+packet = ["std"]
+consult = ["std", "dep:num-bigint"]
+ei = ["std"]
+io-lib = ["std"]
 # Optional serde derives on public types per ADR 0014. Off by
 # default; format crates stay dep-light by default. Types with
 # construction invariants (EtfFloat, BitBinary) deserialize via
@@ -23,27 +28,28 @@ description = "Erlang external term format encode and decode for the erly toolbo
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-term-hash = { path = "../erly-term-hash", version = "0.1.0" }
-# Default features give us the miniz_oxide backend -- pure-Rust, no system
-# libz. Compressed-wrapper decoding is enabled by default per the scope
-# doc's open-question lean (Dbgi blobs observed in real BEAMs use tag 80).
-flate2 = "1"
+erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev", default-features = false }
+# Pure-Rust zlib-rs backend when `std` feature is enabled (compressed tag 80).
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 smallvec = "1"
-thiserror.workspace = true
+thiserror = { version = "2.0", default-features = false }
+num-bigint = { workspace = true, optional = true }
 # Optional, gated by the `serde` feature per ADR 0014.
-serde = { workspace = true, optional = true }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
 
 [dev-dependencies]
 proptest = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
 num-bigint = { workspace = true }
 # serde_json drives the serde-feature round-trip tests in
-# tests/serde_roundtrip.rs.
+# tests/suite/serde_roundtrip.rs.
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 
 [[bench]]
 name = "etf"
 harness = false
 
 [lints]
+workspace = true

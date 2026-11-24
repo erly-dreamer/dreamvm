@@ -1,53 +1,41 @@
 [package]
 name = "erly-release"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Walker over OTP release artefacts plus RELEASES-registry reader/writer for the erly toolbox."
+publish = true
+description = "OTP release artifacts (.app, .appup, .relup, .boot, sys.config, vm.args, RELEASES), optional tarball walker, and optional project/lockfile discovery."
 
-# Layer 3: release walker (see crates/xtask/src/main.rs::layer_map).
-# Depends on erly-symbols (identity types), erly-etf (Term), erly-beam-format
-# (re-exported ParsedBeam), erly-appup (re-exported ApplicationStartType), and
-# erly-config (typed sys.config / vm.args parsers behind the sys_config() /
-# vm_args() accessors). Same-layer DAGs per ADR 0009; erly-config is layer 3,
-# the rest are layer 1-3.
-# Sans-io core per ADR 0002: flate2 and tar are pure-data crates (no I/O of
-# their own); ADR 0002 bans async runtimes at this tier, not synchronous
-# std::fs, so the RELEASES registry carries a thin std::fs edge over its
-# sans-io core (same split as erly-cookie / erly-ets-snapshot).
-# No salsa per ADR 0003. Identity types from erly-symbols per ADR 0004.
-# Surface declared in docs/crates/erly-release.md.
+# Layer 2: OTP release artifacts and project discovery (see
+# crates/xtask/src/check_layers.rs). Zero C dependencies, zero tree-sitter.
+# Surface declared in `docs/crates/erly-release.md`.
+
+[features]
+default = []
+tarball = ["dep:tar", "dep:flate2"]
+project = ["dep:toml"]
+serde = ["dep:serde", "erly-symbols/serde", "erly-etf/serde", "erly-beam/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
-erly-appup = { path = "../erly-appup", version = "0.1.0" }
-erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
-erly-boot-script = { path = "../erly-boot-script", version = "0.1.0" }
-erly-relup = { path = "../erly-relup", version = "0.1.0" }
-erly-app-resource = { path = "../erly-app-resource", version = "0.1.0" }
-erly-config = { path = "../erly-config", version = "0.1.0" }
-# Default features: miniz_oxide pure-Rust backend, no system libz.
-flate2 = { workspace = true }
-tar = { workspace = true }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
+erly-etf = { path = "../erly-etf", version = "0.1.0-dev", features = ["consult"] }
+erly-beam = { path = "../erly-beam", version = "0.1.0-dev" }
 thiserror = { workspace = true }
-
-[build-dependencies]
-# Used by build.rs to generate committed test fixture tarballs.
-tar = { workspace = true }
-flate2 = { workspace = true }
+# Pure-Rust zlib-rs backend when `tarball` is enabled.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+tar = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-# Used by tests/accessors.rs to build a malformed-boot tarball in-memory.
-# Used by tests/registry.rs to construct the expected LibEntry atoms.
-# Used by tests/unit_walk_errors.rs to build gzip streams for the
-# decompress-ceiling tests.
+tar = { workspace = true }
+tempfile = "3"
+toml = { workspace = true }
 
 [lints]
+workspace = true

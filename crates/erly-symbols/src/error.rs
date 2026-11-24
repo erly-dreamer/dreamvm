@@ -9,7 +9,7 @@
 //! [`NodeName`]: crate::NodeName
 //! [`NodeNameError`]: crate::NodeNameError
 
-use std::fmt;
+use core::fmt;
 
 /// Errors returned when constructing a [`Pid`], [`Port`], or [`Ref`].
 ///
@@ -39,4 +39,4 @@ impl fmt::Display for ConstructionError {
     }
 }
 
-impl std::error::Error for ConstructionError {}
+impl core::error::Error for ConstructionError {}

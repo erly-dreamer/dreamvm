@@ -10,7 +10,7 @@ publish = false
 path = "src/lib.rs"
 
 [dev-dependencies]
-erly-gleam-cache = { path = "../../../crates/erly-gleam-cache" }
+erly-syntax = { path = "../../../crates/erly-syntax", default-features = false, features = ["gleam"] }
 bitcode = { version = "0.6", default-features = false, features = ["std", "serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 gleam-core = { git = "https://github.com/gleam-lang/gleam", tag = "v1.19.2" }

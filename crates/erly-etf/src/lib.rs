@@ -163,29 +163,44 @@
 //! OTP includes in their value hash; empty and single-field records remain
 //! portable.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod chunk;
 #[doc(hidden)]
 pub use chunk::EncodedEtfChunk;
 
+#[cfg(feature = "consult")]
+pub mod consult;
 mod decode;
+#[cfg(feature = "ei")]
+pub mod ei;
 mod encode;
 mod error;
 mod float_literal;
+#[cfg(feature = "io-lib")]
+pub mod io_lib;
 mod order;
+#[cfg(feature = "packet")]
+pub mod packet;
 pub mod portable_hash;
 mod probe;
 mod term;
 mod term_shape;
+pub mod visitor;
 
 // Identity types carried by `Term`'s own variants, and the hash types
 // `portable_hash` hands back. A consumer that matches `Term::Pid(p)` or
 // calls `portable_hash::make_hash2` is handed these by this crate and
 // has to be able to name them from this crate's root.
+pub use erly_symbols::term_hash::{HashError, HashOutcome};
 pub use erly_symbols::{Atom, Pid, Port, Ref};
-pub use erly_term_hash::{HashError, HashOutcome};
 
 pub use decode::{decode_term, decode_term_resolving_cache_refs, decode_with_prefix};
 pub use encode::{
@@ -205,4 +220,8 @@ pub use term_shape::{
     expect_atom, expect_bool, expect_list_ref, expect_nonneg_integer, expect_pid, expect_tuple_ref,
     into_binary, into_bit_binary, into_list, into_map, into_string, into_tuple, term_to_i64,
     term_to_u64,
+};
+pub use visitor::{
+    EtfSink, EtfVisitor, NewFunHeader, visit_term, visit_term_resolving_cache_refs,
+    visit_with_prefix,
 };

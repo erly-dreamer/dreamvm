@@ -1501,8 +1501,8 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-os-signal",
  "dreamvm-resources",
- "erly-beam-format",
- "erly-packet",
+ "erly-beam",
+ "erly-etf",
  "erly-symbols",
  "fancy-regex",
  "flate2",
@@ -1655,13 +1655,11 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
- "erly-app-resource",
- "erly-beam-disasm",
- "erly-beam-format",
- "erly-boot-script",
- "erly-elixir-dbgi",
+ "erly-beam",
  "erly-etf",
+ "erly-release",
  "erly-symbols",
+ "erly-syntax",
  "flate2",
  "sha2",
  "tempfile",
@@ -1693,11 +1691,11 @@ dependencies = [
  "dreamvm-runner",
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
- "erly-app-resource",
- "erly-beam-format",
+ "erly-beam",
  "erly-epmd-tokio",
  "erly-erldist-tokio",
  "erly-etf",
+ "erly-release",
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
@@ -1741,8 +1739,6 @@ dependencies = [
 name = "dreamvm-config"
 version = "0.1.0-dev"
 dependencies = [
- "erly-app-resource",
- "erly-config",
  "erly-etf",
  "erly-release",
  "erly-symbols",
@@ -1772,7 +1768,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-test-toolchain",
- "erly-term-hash",
+ "erly-symbols",
  "flate2",
  "inventory",
  "libm",
@@ -1788,20 +1784,11 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-resources",
  "dreamvm-test-toolchain",
- "erly-app-resource",
- "erly-beam-disasm",
- "erly-beam-format",
- "erly-behaviours",
- "erly-boot-script",
- "erly-config",
- "erly-elixir-dbgi",
- "erly-elixir-spec",
- "erly-erl-ast",
+ "erly-beam",
  "erly-etf",
- "erly-gleam-cache",
- "erly-spec",
- "erly-spec-lower",
+ "erly-release",
  "erly-symbols",
+ "erly-syntax",
  "erly-system-info",
  "erly-types",
  "flate2",
@@ -1838,7 +1825,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
  "dreamvm-test-toolchain",
- "erly-term-hash",
+ "erly-symbols",
  "num-bigint",
  "num-traits",
 ]
@@ -1948,7 +1935,6 @@ dependencies = [
  "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
- "erly-term-hash",
  "flate2",
 ]
 
@@ -2069,7 +2055,6 @@ dependencies = [
  "erly-crashdump",
  "erly-crashdump-encode",
  "erly-etf",
- "erly-io-lib",
  "erly-symbols",
  "inventory",
  "log",
@@ -2184,7 +2169,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-resources",
  "dreamvm-test-toolchain",
- "erly-packet",
+ "erly-etf",
  "libc",
  "rustix",
 ]
@@ -2228,21 +2213,16 @@ dependencies = [
  "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-test-fixtures",
- "erly-app-resource",
- "erly-beam-format",
- "erly-config",
+ "erly-beam",
  "erly-cookie",
  "erly-crashdump",
- "erly-dialect",
- "erly-ei-print",
- "erly-ei-term",
- "erly-erl-term",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-release",
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "erly-syntax",
  "flate2",
  "inventory",
  "mimalloc",
@@ -2449,7 +2429,7 @@ dependencies = [
 name = "erly-anchor"
 version = "0.1.0"
 dependencies = [
- "erly-companion-beams",
+ "erly-beam",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2465,7 +2445,7 @@ name = "erly-anchor-tokio"
 version = "0.1.0"
 dependencies = [
  "erly-anchor",
- "erly-companion-beams",
+ "erly-beam",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-erldist-tokio",
@@ -2476,17 +2456,6 @@ dependencies = [
  "erly-symbols",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "erly-app-resource"
-version = "0.1.0"
-dependencies = [
- "erly-erl-term",
- "erly-etf",
- "erly-symbols",
- "proptest",
- "thiserror",
 ]
 
 [[package]]
@@ -2535,80 +2504,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-appup"
-version = "0.1.0"
-dependencies = [
- "erly-erl-term",
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-beam-diff"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-erl-ast",
- "erly-etf",
- "erly-symbols",
- "proptest",
-]
-
-[[package]]
-name = "erly-beam-disasm"
-version = "0.1.0"
+name = "erly-beam"
+version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
- "erly-beam-format",
- "erly-etf",
- "erly-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-beam-format"
-version = "0.1.0"
-dependencies = [
  "erly-etf",
  "erly-symbols",
  "flate2",
  "md-5",
  "serde",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-behaviours"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-erl-ast",
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-boot-script"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "proptest",
- "thiserror",
-]
-
-[[package]]
-name = "erly-childspec"
-version = "0.1.0"
-dependencies = [
- "erly-core-erlang",
- "erly-etf",
- "erly-symbols",
+ "zip",
 ]
 
 [[package]]
@@ -2616,8 +2522,8 @@ name = "erly-cluster"
 version = "0.1.0"
 dependencies = [
  "erly-app-runtime",
+ "erly-beam",
  "erly-code",
- "erly-companion-beams",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2795,28 +2701,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-companion-beams"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-config"
-version = "0.1.0"
-dependencies = [
- "erly-erl-term",
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
 name = "erly-cookie"
 version = "0.1.0"
 dependencies = [
@@ -2825,15 +2709,6 @@ dependencies = [
  "serde",
  "tempfile",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-core-erlang"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "thiserror",
 ]
 
 [[package]]
@@ -2854,13 +2729,10 @@ name = "erly-cover-blocking"
 version = "0.1.0"
 dependencies = [
  "erly-anchor",
- "erly-beam-format",
+ "erly-beam",
  "erly-cluster-fanout",
- "erly-companion-beams",
  "erly-cover-types",
  "erly-dist-pool-blocking",
- "erly-erl-ast",
- "erly-erl-rewrite",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2868,6 +2740,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "erly-syntax",
  "thiserror",
 ]
 
@@ -2892,8 +2765,8 @@ dependencies = [
 name = "erly-cover-types"
 version = "0.1.0"
 dependencies = [
- "erly-erl-rewrite",
  "erly-symbols",
+ "erly-syntax",
 ]
 
 [[package]]
@@ -2977,17 +2850,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-dialect"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "num-bigint",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "erly-disk-log"
 version = "0.1.0"
 dependencies = [
@@ -3034,64 +2896,6 @@ dependencies = [
 name = "erly-dist-pool-types"
 version = "0.1.0"
 dependencies = [
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-edoc"
-version = "0.1.0"
-
-[[package]]
-name = "erly-ei-print"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-ei-term"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-elixir-dbgi"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-etf",
- "erly-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-elixir-quoted"
-version = "0.1.0"
-dependencies = [
- "erly-source",
- "tree-sitter",
- "tree-sitter-elixir",
-]
-
-[[package]]
-name = "erly-elixir-spec"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-elixir-dbgi",
- "erly-erl-ast",
- "erly-etf",
- "erly-spec",
  "erly-symbols",
  "thiserror",
 ]
@@ -3183,42 +2987,6 @@ dependencies = [
  "erly-symbols",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "erly-erl-ast"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-etf",
- "erly-symbols",
- "num-bigint",
- "proptest",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-erl-rewrite"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-erl-ast",
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-erl-term"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "num-bigint",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -3375,11 +3143,10 @@ dependencies = [
 
 [[package]]
 name = "erly-etf"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "criterion 0.5.1",
  "erly-symbols",
- "erly-term-hash",
  "flate2",
  "num-bigint",
  "proptest",
@@ -3387,6 +3154,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -3401,15 +3169,6 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-exdoc"
-version = "0.1.0"
-dependencies = [
- "erly-source",
- "tree-sitter",
- "tree-sitter-elixir",
 ]
 
 [[package]]
@@ -3583,18 +3342,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-gleam-cache"
-version = "0.1.0"
-dependencies = [
- "bimap",
- "bitcode",
- "imbl",
- "proptest",
- "serde",
- "thiserror",
-]
-
-[[package]]
 name = "erly-global"
 version = "0.1.0"
 dependencies = [
@@ -3748,7 +3495,6 @@ name = "erly-io-host-core"
 version = "0.1.0"
 dependencies = [
  "erly-etf",
- "erly-io-lib",
  "erly-node-substrate",
  "erly-symbols",
  "thiserror",
@@ -3767,17 +3513,6 @@ dependencies = [
  "erly-rpc",
  "erly-symbols",
  "tokio",
-]
-
-[[package]]
-name = "erly-io-lib"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -3983,9 +3718,8 @@ name = "erly-otp-harness"
 version = "0.1.0"
 dependencies = [
  "erly-app-runtime-blocking",
- "erly-companion-beams",
+ "erly-beam",
  "erly-epmd-blocking",
- "erly-erl-term",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-erldist-tls-blocking",
@@ -3998,17 +3732,6 @@ dependencies = [
  "rustls-pki-types",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "erly-packet"
-version = "0.1.0-dev"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -4228,64 +3951,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-project"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-project-lock"
-version = "0.1.0"
-dependencies = [
- "erly-erl-term",
- "erly-etf",
- "erly-source",
- "thiserror",
- "tree-sitter",
-]
-
-[[package]]
-name = "erly-project-probe"
-version = "0.1.0"
-dependencies = [
- "erly-project",
- "thiserror",
-]
-
-[[package]]
 name = "erly-release"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
- "erly-app-resource",
- "erly-appup",
- "erly-beam-format",
- "erly-boot-script",
- "erly-config",
- "erly-erl-term",
+ "erly-beam",
  "erly-etf",
- "erly-relup",
  "erly-symbols",
  "flate2",
  "proptest",
  "serde",
  "tar",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-relup"
-version = "0.1.0"
-dependencies = [
- "erly-appup",
- "erly-erl-term",
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
+ "tempfile",
  "thiserror",
  "toml 0.8.23",
 ]
@@ -4331,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "erly-source"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
  "rowan",
@@ -4339,32 +4015,6 @@ dependencies = [
  "tree-sitter-elixir",
  "tree-sitter-erlang",
  "tree-sitter-gleam",
-]
-
-[[package]]
-name = "erly-spec"
-version = "0.1.0"
-dependencies = [
- "erly-erl-ast",
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-spec-lower"
-version = "0.1.0"
-dependencies = [
- "criterion 0.8.2",
- "erly-beam-format",
- "erly-erl-ast",
- "erly-etf",
- "erly-spec",
- "erly-symbols",
- "erly-types",
- "proptest",
 ]
 
 [[package]]
@@ -4449,12 +4099,30 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "erly-syntax"
+version = "0.1.0-dev"
+dependencies = [
+ "bimap",
+ "bitcode",
+ "erly-beam",
+ "erly-etf",
+ "erly-symbols",
+ "imbl",
+ "num-bigint",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -4547,10 +4215,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-term-hash"
-version = "0.1.0"
-
-[[package]]
 name = "erly-trace-blocking"
 version = "0.1.0"
 dependencies = [
@@ -4620,16 +4284,20 @@ dependencies = [
 
 [[package]]
 name = "erly-types"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
- "criterion 0.5.1",
+ "criterion 0.8.2",
+ "erly-beam",
+ "erly-etf",
  "erly-symbols",
+ "erly-syntax",
  "proptest",
+ "serde",
 ]
 
 [[package]]
 name = "erly-types-stdlib"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "erly-symbols",
  "erly-types",
@@ -4709,6 +4377,7 @@ dependencies = [
  "crc32fast",
  "libz-sys",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -8526,12 +8195,10 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-test-toolchain",
- "erly-beam-format",
- "erly-erl-ast",
+ "erly-beam",
  "erly-etf",
- "erly-spec",
- "erly-spec-lower",
  "erly-symbols",
+ "erly-syntax",
  "erly-types",
  "flate2",
  "inventory",
@@ -8684,6 +8351,12 @@ dependencies = [
  "crossbeam-utils",
  "flate2",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zmij"

@@ -16,8 +16,8 @@ description = "Async RPC driver wrapping the sans-io erly-rpc state machine over
 [dependencies]
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 

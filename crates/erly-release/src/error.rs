@@ -5,11 +5,11 @@
 
 use std::io;
 
-use erly_appup::ApplicationStartType;
+use crate::appup::ApplicationStartType;
 use erly_symbols::Atom;
 use thiserror::Error;
 
-/// Error returned by [`crate::from_tarball_bytes`] or [`crate::from_rel_term`]
+/// Error returned by `crate::from_tarball_bytes` or [`crate::from_rel_term`]
 /// when the input does not conform to the OTP release tarball or `.rel` grammar.
 #[derive(Debug, Error)]
 pub enum ReleaseError {
@@ -27,14 +27,14 @@ pub enum ReleaseError {
         source: io::Error,
     },
 
-    /// The bytes handed to [`crate::from_tarball_bytes`] start with the gzip
+    /// The bytes handed to `crate::from_tarball_bytes` start with the gzip
     /// magic header (`\x1f\x8b`), but that function requires the
     /// **already-decompressed** tar bytes.
     ///
     /// `from_tarball_bytes` cannot auto-decompress: the returned
     /// [`crate::Release`] borrows the input slice, so the function has no
     /// owned buffer to hold a locally-decompressed copy.  Call
-    /// [`crate::decompress_if_gzip`] first and pass its result (a `Cow` the
+    /// `crate::decompress_if_gzip` first and pass its result (a `Cow` the
     /// caller keeps alive).  This variant turns what would otherwise be a
     /// cryptic [`Tar`](ReleaseError::Tar) parse failure into an actionable
     /// error.
@@ -47,7 +47,7 @@ pub enum ReleaseError {
 
     /// Gzip decompression produced more bytes than the caller's limit.
     ///
-    /// Only [`crate::decompress_if_gzip_limited`] returns this. The gzip
+    /// Only `crate::decompress_if_gzip_limited` returns this. The gzip
     /// format carries no trustworthy uncompressed size (the `ISIZE` trailer
     /// is modulo 2^32 and sits *after* the data), so the bound has to be a
     /// caller policy rather than something read out of the stream.
@@ -88,15 +88,15 @@ pub enum ReleaseError {
     /// OTP's `systools:make_tar/2,3` copies the `.rel` file verbatim into
     /// the tarball as Erlang source text (a period-terminated term in
     /// `file:consult/1` format), not as ETF.  This error surfaces when
-    /// `erly_erl_term::parse_term` rejects the bytes.
+    /// `erly_etf::consult::parse_term` rejects the bytes.
     ///
-    /// The typed [`erly_erl_term::ParseError`] is preserved so callers can
+    /// The typed [`erly_etf::consult::ParseError`] is preserved so callers can
     /// inspect the source position (`line`, `col`) and failure kind without
     /// string-parsing the message.
     #[error("source-text parse of .rel file failed: {source}")]
     RelSourceDecode {
         /// The structured parse error, including source position.
-        source: erly_erl_term::ParseError,
+        source: erly_etf::consult::ParseError,
     },
 
     /// The `.rel` file's term shape did not match the documented form
@@ -199,57 +199,57 @@ pub enum ReleaseError {
     /// `from_rel_source_bytes` failed at the erly-erl-term layer (lex / parse
     /// of the source-text input).
     ///
-    /// The typed [`erly_erl_term::ParseError`] is preserved so callers can
+    /// The typed [`erly_etf::consult::ParseError`] is preserved so callers can
     /// inspect the source position (`line`, `col`) and failure kind without
     /// string-parsing the message.
     #[error("source-text parse error: {source}")]
     SourceParse {
         /// The structured parse error, including source position and kind.
-        source: erly_erl_term::ParseError,
+        source: erly_etf::consult::ParseError,
     },
 
     /// A typed [`crate::Release::boot`] or [`crate::Release::script`] accessor
     /// failed to parse the boot-script bytes via `erly-boot-script`.
     ///
-    /// The typed [`erly_boot_script::BootScriptError`] is preserved so callers
+    /// The typed [`crate::boot_script::BootScriptError`] is preserved so callers
     /// can inspect the structured failure (ETF decode, source-text parse, or
     /// structural shape) without string-parsing the message.
     #[error("boot-script parse failed: {source}")]
     BootScript {
         /// The structured boot-script error.
         #[source]
-        source: erly_boot_script::BootScriptError,
+        source: crate::boot_script::BootScriptError,
     },
 
     /// The typed [`crate::Release::relup`] accessor failed to parse the
     /// `relup` source bytes via `erly-relup`.
     ///
-    /// The typed [`erly_relup::RelupError`] is preserved so callers can
+    /// The typed [`crate::relup::RelupError`] is preserved so callers can
     /// inspect the structured failure without string-parsing the message.
     #[error("relup parse failed: {source}")]
     Relup {
         /// The structured relup error.
         #[source]
-        source: erly_relup::RelupError,
+        source: crate::relup::RelupError,
     },
 
     /// The typed [`crate::ApplicationDir::app`] accessor failed to parse the
     /// `<App>.app` source bytes via `erly-app-resource`.
     ///
-    /// The typed [`erly_app_resource::AppResourceError`] is preserved so
+    /// The typed [`crate::app_resource::AppResourceError`] is preserved so
     /// callers can inspect the structured failure without string-parsing the
     /// message.
     #[error("app-resource parse failed: {source}")]
     AppResource {
         /// The structured app-resource error.
         #[source]
-        source: erly_app_resource::AppResourceError,
+        source: crate::app_resource::AppResourceError,
     },
 
     /// The typed [`crate::Release::sys_config`] accessor failed to parse the
     /// `sys.config` bytes via `erly-config`.
     ///
-    /// The typed [`erly_config::SysConfigError`] is preserved so callers can
+    /// The typed [`crate::config::SysConfigError`] is preserved so callers can
     /// inspect the structured failure (term parse, empty file, trailing term,
     /// bad shape) without string-parsing the message.
     ///
@@ -261,20 +261,20 @@ pub enum ReleaseError {
     SysConfig {
         /// The structured `sys.config` error.
         #[source]
-        source: erly_config::SysConfigError,
+        source: crate::config::SysConfigError,
     },
 
     /// The typed [`crate::Release::vm_args`] accessor failed to parse the
     /// `vm.args` bytes via `erly-config`.
     ///
-    /// The typed [`erly_config::VmArgsError`] is preserved so callers can
+    /// The typed [`crate::config::VmArgsError`] is preserved so callers can
     /// inspect the structured failure (invalid UTF-8, malformed flag) without
     /// string-parsing the message.
     #[error("vm.args parse failed: {source}")]
     VmArgs {
         /// The structured `vm.args` error.
         #[source]
-        source: erly_config::VmArgsError,
+        source: crate::config::VmArgsError,
     },
 
     /// A filesystem operation in the `RELEASES` registry reader / writer
@@ -296,14 +296,14 @@ pub enum ReleaseError {
     /// OTP's `release_handler` writes `RELEASES` with `do_write_release/3` as
     /// a leading `%% coding: utf-8` comment plus one period-terminated term;
     /// it reads it back with `file:consult/1`. This error surfaces when
-    /// `erly_erl_term::parse_term` rejects the bytes.
+    /// `erly_etf::consult::parse_term` rejects the bytes.
     ///
-    /// The typed [`erly_erl_term::ParseError`] is preserved so callers can
+    /// The typed [`erly_etf::consult::ParseError`] is preserved so callers can
     /// inspect the source position and failure kind.
     #[error("RELEASES source-text parse failed: {source}")]
     ReleasesSourceDecode {
         /// The structured parse error, including source position.
-        source: erly_erl_term::ParseError,
+        source: erly_etf::consult::ParseError,
     },
 
     /// The term in a `RELEASES` file did not match the registry shape: a

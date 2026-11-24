@@ -15,7 +15,7 @@ use dreamvm_build::{
     emit_aot_modules_rs_with_frozen_atoms, pack_application, shake_bundle_archives,
 };
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile};
-use erly_beam_format::ParsedBeam;
+use erly_beam::ParsedBeam;
 
 fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str]) {
     let src_dir = ebin_dir.parent().unwrap().join("erl_src_tmp");

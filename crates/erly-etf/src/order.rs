@@ -96,6 +96,8 @@
 //!   (`false < true`), field arity, then field keys, then field values
 //!   (`utils.c` `RECORD` branch).
 
+use alloc::vec;
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::term::{BigInt, Export, Sign, Term};
@@ -112,7 +114,7 @@ use crate::term::{BigInt, Export, Sign, Term};
 /// # Examples
 ///
 /// ```
-/// use core::cmp::Ordering;
+/// use std::cmp::Ordering;
 /// use erly_etf::{compare_terms, EtfFloat, Term};
 /// use erly_symbols::Atom;
 ///
@@ -164,7 +166,7 @@ pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
 /// # Examples
 ///
 /// ```
-/// use core::cmp::Ordering;
+/// use std::cmp::Ordering;
 /// use erly_etf::{compare_terms, compare_terms_exact, EtfFloat, Term};
 ///
 /// let one_i = Term::SmallInteger(1);

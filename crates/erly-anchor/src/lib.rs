@@ -63,8 +63,8 @@
 //! ## Related crates
 //!
 //! - `erly-anchor-tokio` - async sibling with the same API shape.
-//! - `erly-companion-beams` - the bundled `.beam` bytes this crate loads
-//!   onto the peer.
+//! - `erly-beam` (`companion` feature) - the bundled `.beam` bytes this crate
+//!   loads onto the peer.
 //! - `erly-rpc`, `erly-erldist` - the RPC and distribution layer the
 //!   handle drives.
 //!
@@ -74,7 +74,7 @@
 //! the caller; each method is a synchronous round-trip. There is no
 //! internal thread and no internal socket. The crate does not own the
 //! connection lifecycle, and the bundled companion must match the peer's
-//! OTP major version (see [`erly_companion_beams`] for the supported
+//! OTP major version (see [`erly_beam::companion`] for the supported
 //! range).
 
 #![forbid(unsafe_code)]

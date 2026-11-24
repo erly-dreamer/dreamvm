@@ -98,7 +98,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use erly_erl_rewrite::{BranchKind, BranchLabel};
+pub use erly_syntax::erl_rewrite::{BranchKind, BranchLabel};
 
 // `ModuleCoverage::module` is an `Atom`; re-export it so callers need no
 // direct `erly-symbols` dependency.

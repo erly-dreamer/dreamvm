@@ -51,7 +51,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use erly_beam_format::{ParsedBeam, encode_chunks};
+use erly_beam::{ParsedBeam, encode_chunks};
 use erly_etf::Term;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;

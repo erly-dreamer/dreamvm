@@ -14,8 +14,8 @@ description = "Fleet-wide cluster query layer: fan a typed verb across every pee
 # sans-runtime, sequential at v0.1 per the scope doc.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-cluster = { path = "../erly-cluster", version = "0.1.0" }
 erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking", version = "0.1.0" }

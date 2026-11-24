@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use erly_companion_beams::COMPANION_PROTOCOL_VSN;
+use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_erldist::{DistEvent, DistMessage};
 use erly_etf::Term;
 use erly_rpc::{PendingId, Rpc, Status};
@@ -28,7 +28,7 @@ use crate::types::CleanupAction;
 
 /// Compile-time minimum acceptable companion protocol version.
 ///
-/// Equals [`erly_companion_beams::COMPANION_PROTOCOL_VSN`]; the bundled
+/// Equals [`erly_beam::companion::COMPANION_PROTOCOL_VSN`]; the bundled
 /// blobs must speak this version or higher.
 pub const MIN_COMPANION_VERSION: u32 = COMPANION_PROTOCOL_VSN;
 
@@ -142,13 +142,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             "erlang:system_info(otp_release)",
         )?;
 
-        let beams = erly_companion_beams::all();
+        let beams = erly_beam::companion::all();
         let supported_range = otp_range(beams);
         let otp_major = decode_otp_release(release_reply, supported_range)?;
 
         // Step 2: pick matching .beam (eagerly, so a missing OTP version
         // surfaces before we waste an RPC on the version probe).
-        let companion_beam = erly_companion_beams::for_otp_major(otp_major).ok_or_else(|| {
+        let companion_beam = erly_beam::companion::for_otp_major(otp_major).ok_or_else(|| {
             AnchorError::Companion(CompanionError::PeerOtpUnsupported {
                 saw: otp_major,
                 range: supported_range,
@@ -655,7 +655,7 @@ fn is_badrpc_undef(reason: &Term) -> bool {
 }
 
 /// Compute the (min, max) OTP major range from the bundled beams slice.
-fn otp_range(beams: &[erly_companion_beams::CompanionBeam]) -> (u32, u32) {
+fn otp_range(beams: &[erly_beam::companion::CompanionBeam]) -> (u32, u32) {
     let min = beams.iter().map(|b| b.otp_major).min().unwrap_or(0);
     let max = beams.iter().map(|b| b.otp_major).max().unwrap_or(0);
     (min, max)

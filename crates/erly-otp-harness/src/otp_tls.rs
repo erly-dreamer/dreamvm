@@ -319,14 +319,14 @@ mod tests {
         );
     }
 
-    /// Round-trip the rendered conf through `erly_erl_term::parse_terms` to
+    /// Round-trip the rendered conf through `erly_etf::consult::parse_terms` to
     /// catch malformed bracket / comma issues that structural string-match
     /// assertions miss. `file:consult/1` expects exactly one top-level term
     /// per call; our renderer produces exactly one term (the outer list).
     #[test]
     fn render_parses_as_erlang_term() {
-        use erly_erl_term::parse_terms;
         use erly_etf::Term;
+        use erly_etf::consult::parse_terms;
 
         let cfg = test_cfg();
         let rendered = render_ssl_dist_conf(&cfg);

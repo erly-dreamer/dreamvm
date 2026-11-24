@@ -211,12 +211,12 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
             .run_rpc_with_timeout(make_system_info_otp_release(), timeout)
             .await?;
 
-        let beams = erly_companion_beams::all();
+        let beams = erly_beam::companion::all();
         let supported_range = otp_range(beams);
         let otp_major = decode_otp_release(release_reply, supported_range)?;
 
         // Step 2: pick matching .beam -- surface OtpUnsupported before any RPC.
-        let companion_beam = erly_companion_beams::for_otp_major(otp_major).ok_or_else(|| {
+        let companion_beam = erly_beam::companion::for_otp_major(otp_major).ok_or_else(|| {
             AnchorTokioClientError::Companion(CompanionError::PeerOtpUnsupported {
                 saw: otp_major,
                 range: supported_range,
@@ -632,7 +632,7 @@ fn make_dismiss_anchor(anchor_pid: &Pid) -> RpcEnvelope {
 }
 
 /// Compute the (min, max) OTP major range from the bundled beams slice.
-fn otp_range(beams: &[erly_companion_beams::CompanionBeam]) -> (u32, u32) {
+fn otp_range(beams: &[erly_beam::companion::CompanionBeam]) -> (u32, u32) {
     let min = beams.iter().map(|b| b.otp_major).min().unwrap_or(0);
     let max = beams.iter().map(|b| b.otp_major).max().unwrap_or(0);
     (min, max)

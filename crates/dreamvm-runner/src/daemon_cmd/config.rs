@@ -523,7 +523,7 @@ pub(super) fn resolve_config(
     // ordinary distribution and the early `-master` boundary see the same
     // effective module.
     let flags = args.effective_flags(effective_vm_args)?;
-    let mut epmd_args = erly_config::VmArgs { flags: Vec::new() };
+    let mut epmd_args = erly_release::config::VmArgs { flags: Vec::new() };
     if let Some(vm_args) = &flags.vm_args {
         epmd_args.flags.extend(vm_args.flags.clone());
     }
@@ -600,7 +600,7 @@ pub(super) fn effective_otp_logger_level(
 /// environment arguments. Values use Erlang term syntax, just as OTP's
 /// `application_controller:make_term/1` does.
 pub(super) fn command_logger_level(
-    args: &erly_config::VmArgs,
+    args: &erly_release::config::VmArgs,
     display: &str,
 ) -> Result<Option<String>, DaemonError> {
     use erly_etf::Term as EtfTerm;
@@ -624,7 +624,7 @@ pub(super) fn command_logger_level(
     // Reuse the sys.config term parser rather than maintaining a second,
     // subtly different Erlang-literal parser for command-line values.
     let source = format!("[{{kernel, [{{logger_level, {raw}}}]}}].");
-    let parsed = erly_config::parse_sys_config(source.as_bytes()).map_err(|error| {
+    let parsed = erly_release::config::parse_sys_config(source.as_bytes()).map_err(|error| {
         DaemonError::usage(format!(
             "{display}: invalid -kernel logger_level value {raw:?}: {error}"
         ))
@@ -715,7 +715,7 @@ pub(super) fn collect_vm_args_flags(
     };
 
     let flags = args.effective_flags(vm_args_path)?;
-    let collected: Vec<erly_config::VmFlag> = flags.combined_runtime_vm_args().flags;
+    let collected: Vec<erly_release::config::VmFlag> = flags.combined_runtime_vm_args().flags;
 
     // `+S`, `+SDio`, `+SP`, `+SDcpu`, and `+SDPcpu` are startup topology
     // contracts, not advisory tuning flags. OTP aborts startup for a missing or
@@ -856,7 +856,7 @@ pub(super) fn collect_vm_args_flags(
         }
     }
 
-    let synthetic = erly_config::VmArgs { flags: collected };
+    let synthetic = erly_release::config::VmArgs { flags: collected };
     let (vm_flags, _) = parse_vm_flags_checked(&synthetic)
         .map_err(|error| DaemonError::emulator_flag(error.to_string()))?;
     Ok(vm_flags)
@@ -1134,7 +1134,7 @@ pub(super) fn projected_vm_args(
 /// working directory. OTP passes every nested filename directly to
 /// `read_args_file`, whose file open uses that process working directory.
 /// An absolute path is used as-is.
-pub(super) fn read_vm_args(path: &Path) -> Result<erly_config::VmArgs, DaemonError> {
+pub(super) fn read_vm_args(path: &Path) -> Result<erly_release::config::VmArgs, DaemonError> {
     let expanded = super::erlexec::read_erlexec_args_file(path)?;
     Ok(erl_flags_to_vm_args(&expanded.before_extra))
 }
@@ -1166,8 +1166,8 @@ pub(super) fn read_vm_args(path: &Path) -> Result<erly_config::VmArgs, DaemonErr
 /// aborting the boot. OTP never serialises argv to `vm.args` for these flags
 /// either -- `erlexec` keeps the argv vector verbatim -- so building the typed
 /// model directly is what matches it.
-pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_config::VmArgs {
-    use erly_config::{VmArgs, VmFlag};
+pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_release::config::VmArgs {
+    use erly_release::config::{VmArgs, VmFlag};
 
     let mut flags: Vec<VmFlag> = Vec::new();
     let mut bare_plain: Vec<String> = Vec::new();

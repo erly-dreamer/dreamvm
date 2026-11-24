@@ -6,7 +6,7 @@
 //! into a single type would let a function lookup accidentally consult a
 //! type table (or vice versa) by mistake.
 
-use std::fmt::{self, Write as _};
+use core::fmt::{self, Write as _};
 
 use crate::{Atom, ModuleRef, write_atom_name};
 

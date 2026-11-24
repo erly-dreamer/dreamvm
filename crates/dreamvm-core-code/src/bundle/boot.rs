@@ -1,15 +1,15 @@
-//! OTP `.boot` script projection over [`erly_boot_script`].
+//! OTP `.boot` script projection over [`erly_release::boot_script`].
 //!
 //! ETF decoding, closed-set OTP instruction validation, and `$ROOT` / `$<Var>`
-//! path expansion live in [`erly_boot_script`]. This module projects
-//! [`erly_boot_script::BootScript`] into DREAM's [`BootScript`] and
+//! path expansion live in [`erly_release::boot_script`]. This module projects
+//! [`erly_release::boot_script::BootScript`] into DREAM's [`BootScript`] and
 //! [`BootInstruction`] types.
 
 use std::path::PathBuf;
 
-pub use erly_boot_script::ResolveError;
-use erly_boot_script::resolve_path;
 use erly_etf::Term as EtfTerm;
+pub use erly_release::boot_script::ResolveError;
+use erly_release::boot_script::resolve_path;
 use erly_symbols::Atom;
 use thiserror::Error;
 
@@ -45,7 +45,7 @@ pub struct ApplyEntry {
     pub args: Vec<EtfTerm>,
 }
 
-/// A parsed OTP `init:eval_script/2` instruction projected from [`erly_boot_script::Instruction`].
+/// A parsed OTP `init:eval_script/2` instruction projected from [`erly_release::boot_script::Instruction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootInstruction {
     /// `{preLoaded, [Module]}`: pre-loaded module names.
@@ -90,7 +90,7 @@ impl BootScript {
     }
 
     /// Directories from `{path, [Dir]}` directives with `$ROOT` / `$<Var>`
-    /// placeholders expanded via [`erly_boot_script::resolve_path`].
+    /// placeholders expanded via [`erly_release::boot_script::resolve_path`].
     ///
     /// # Errors
     ///
@@ -111,13 +111,13 @@ impl BootScript {
     }
 }
 
-/// Parse a `.boot` file from raw ETF bytes via [`erly_boot_script::parse_bytes`].
+/// Parse a `.boot` file from raw ETF bytes via [`erly_release::boot_script::parse_bytes`].
 ///
 /// # Errors
 ///
 /// Returns [`BootScriptError::EtfDecode`] when `bytes` is not a valid OTP `.boot` script.
 pub fn parse_boot_script(bytes: &[u8]) -> Result<BootScript, BootScriptError> {
-    let script = erly_boot_script::parse_bytes(bytes)
+    let script = erly_release::boot_script::parse_bytes(bytes)
         .map_err(|e| BootScriptError::EtfDecode(e.to_string()))?;
     Ok(BootScript {
         name: script.name,
@@ -126,8 +126,8 @@ pub fn parse_boot_script(bytes: &[u8]) -> Result<BootScript, BootScriptError> {
     })
 }
 
-fn project_instr(instr: erly_boot_script::Instruction) -> BootInstruction {
-    use erly_boot_script::Instruction as EI;
+fn project_instr(instr: erly_release::boot_script::Instruction) -> BootInstruction {
+    use erly_release::boot_script::Instruction as EI;
     match instr {
         EI::PreLoaded(mods) => BootInstruction::PreLoaded(mods),
         EI::Progress(info) => BootInstruction::Progress(info),

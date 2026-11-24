@@ -15,19 +15,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dreamvm_core_heap::{Code, OriginAlloc};
 use dreamvm_core_word::{AtomTable, SMALL_MAX, SMALL_MIN};
-use erly_beam_disasm::{
+use erly_beam::disasm::{
     BeamType, BeamTypeBound, BeamTypeKind, Function as DisasmFunction, Operand,
 };
-use erly_beam_format::{BeamError, DebugInfo, Export};
-use erly_behaviours::{CallbackDecl, CallbackSurface, FunRef as AstFunRef, validate};
-use erly_erl_ast::{Anno, Form, Module as AstModule};
+use erly_beam::{BeamError, DebugInfo, Export};
 use erly_etf::Term;
-use erly_gleam_cache::types::{
+use erly_symbols::{Atom, ModuleRef};
+use erly_syntax::behaviours::{CallbackDecl, CallbackSurface, FunRef as AstFunRef, validate};
+use erly_syntax::erl_ast::{Anno, Form, Module as AstModule};
+use erly_syntax::gleam_cache::types::{
     ModuleInterface, Type as GleamType, TypeVar as GleamTypeVar, ValueConstructorVariant,
 };
-use erly_spec::SpecDb;
-use erly_spec_lower::{LoweredClause, LoweredSpec, lower_spec_db};
-use erly_symbols::{Atom, ModuleRef};
+use erly_syntax::spec::SpecDb;
+use erly_types::spec_lower::{LoweredClause, LoweredSpec, lower_spec_db};
 use erly_types::{AtomKind, IntBound, ParamId, Type as ErlyType, TypeCtx, TypeKind};
 use sha2::{Digest, Sha256};
 
@@ -2337,7 +2337,7 @@ fn distill_otp_type_chunk(
     }
 }
 
-fn written_x_of_disasm_insn(insn: &erly_beam_disasm::Instruction) -> Option<usize> {
+fn written_x_of_disasm_insn(insn: &erly_beam::disasm::Instruction) -> Option<usize> {
     let reg_x = |op: Option<&Operand>| -> Option<usize> {
         match op? {
             Operand::XReg(i) => Some(*i as usize),
@@ -2541,7 +2541,7 @@ fn distill_erlang_dbgi(
         return;
     };
     // Filter out `{function, ...}` clause ASTs (~98% of `Dbgi` size!) and parse each `{attribute, ...}`
-    // form individually via `erly_erl_ast::parse_form` (normalizing 0-arg `{type, Anno, nonempty_list, []}`
+    // form individually via `erly_syntax::erl_ast::parse_form` (normalizing 0-arg `{type, Anno, nonempty_list, []}`
     // to `nonempty_list(any())`) so one unfamiliar attribute never aborts module spec distillation!
     let mut parsed_forms: Vec<Form> = Vec::new();
     let mut parsed_mod_atom: Option<Atom> = None;
@@ -2550,7 +2550,7 @@ fn distill_erlang_dbgi(
             && matches!(t.first(), Some(Term::Atom(tag)) if tag.as_str() == "attribute")
         {
             let norm = normalize_erl_attr_term(form);
-            if let Ok(pf) = erly_erl_ast::parse_form(norm) {
+            if let Ok(pf) = erly_syntax::erl_ast::parse_form(norm) {
                 if let Form::Module { name, .. } = &pf
                     && parsed_mod_atom.is_none()
                 {
@@ -2566,7 +2566,7 @@ fn distill_erlang_dbgi(
     if parsed_forms.is_empty() {
         return;
     }
-    let mut ast_mod = erly_erl_ast::Module {
+    let mut ast_mod = erly_syntax::erl_ast::Module {
         name: mod_atom_sym,
         forms: parsed_forms,
     };
@@ -2587,11 +2587,11 @@ fn distill_erlang_dbgi(
         });
     }
 
-    for decl in erly_behaviours::discover_behaviours(&ast_mod) {
+    for decl in erly_syntax::behaviours::discover_behaviours(&ast_mod) {
         let aid = intern_atom(decl.name.as_str());
         builder.add_declared_behaviour(aid, decl.name.as_str().to_owned());
     }
-    let cb_surface = erly_behaviours::extract_callback_surface(&ast_mod);
+    let cb_surface = erly_syntax::behaviours::extract_callback_surface(&ast_mod);
     let opt_set: HashSet<(&str, u32)> = cb_surface
         .optional
         .iter()
@@ -2612,7 +2612,7 @@ fn distill_erlang_dbgi(
     }
 
     let mod_ref = ModuleRef::Erlang(ast_mod.name.clone());
-    let Ok(spec_db) = erly_spec::from_forms(mod_ref.clone(), ast_mod.forms) else {
+    let Ok(spec_db) = erly_syntax::spec::from_forms(mod_ref.clone(), ast_mod.forms) else {
         return;
     };
     if spec_db.specs.is_empty() && spec_db.callbacks.is_empty() {
@@ -2691,7 +2691,7 @@ fn distill_elixir_dbgi(
     mut module_spec_verified: bool,
     intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
 ) {
-    // Strip `:definitions` AST bodies (`Term::Nil`) before `erly_elixir_dbgi::parse_module`
+    // Strip `:definitions` AST bodies (`Term::Nil`) before `erly_syntax::elixir_dbgi::parse_module`
     // so large Elixir modules decode `struct_def`, `attributes`, `specs`, `types`, and
     // `callbacks` in `< 10 µs`!
     let slim_metadata = match metadata {
@@ -2710,7 +2710,8 @@ fn distill_elixir_dbgi(
         }
         other => other.clone(),
     };
-    let Ok(dbgi) = erly_elixir_dbgi::parse_module(slim_metadata, specs.clone(), version.clone())
+    let Ok(dbgi) =
+        erly_syntax::elixir_dbgi::parse_module(slim_metadata, specs.clone(), version.clone())
     else {
         return;
     };
@@ -2788,7 +2789,7 @@ fn distill_elixir_dbgi(
     if dbgi.specs.is_empty() && dbgi.callbacks.is_empty() {
         return;
     }
-    let Ok(spec_db) = erly_elixir_spec::parse(&dbgi) else {
+    let Ok(spec_db) = erly_syntax::elixir_spec::parse(&dbgi) else {
         return;
     };
     let mut src_flags = TypeSourceFlags::ELIXIR_SPEC;
@@ -2901,7 +2902,7 @@ fn distill_spec_db(
         }
 
         let full_spec = if !is_elixir && let Some(raw_spec) = spec_db.specs.get(fref) {
-            erly_spec::print_spec(raw_spec).trim().to_owned()
+            erly_syntax::spec::print_spec(raw_spec).trim().to_owned()
         } else if is_elixir {
             format!(
                 "@spec {}{} :: {}",
@@ -2971,7 +2972,7 @@ fn format_paren_args(args: &[String]) -> String {
 }
 
 fn render_spec_strings(
-    raw_spec: Option<&erly_spec::Spec>,
+    raw_spec: Option<&erly_syntax::spec::Spec>,
     ctx: &TypeCtx,
     lspec: &LoweredSpec,
     arity: usize,
@@ -2985,7 +2986,7 @@ fn render_spec_strings(
             let mut parts: Vec<String> = Vec::with_capacity(spec.clauses.len().min(4));
             for cl in spec.clauses.iter().take(4) {
                 if let Some(a) = cl.args.get(i) {
-                    let s = erly_spec::print_type_expr(a);
+                    let s = erly_syntax::spec::print_type_expr(a);
                     if !parts.contains(&s) {
                         parts.push(s);
                     }
@@ -2995,7 +2996,7 @@ fn render_spec_strings(
         }
         let mut ret_parts: Vec<String> = Vec::with_capacity(spec.clauses.len().min(4));
         for cl in spec.clauses.iter().take(4) {
-            let s = erly_spec::print_type_expr(&cl.result);
+            let s = erly_syntax::spec::print_type_expr(&cl.result);
             if !ret_parts.contains(&s) {
                 ret_parts.push(s);
             }
@@ -3735,7 +3736,10 @@ fn apply_gleam_interface(
         let full_spec = format!("pub fn {val_name}({}) -> {ret_str}", arg_strs.join(", "));
         let fun_atom = atoms.intern(val_name);
         let is_exported = exports_map.contains_key(&(fun_atom, arity_u8))
-            || matches!(vc.publicity, erly_gleam_cache::types::Publicity::Public);
+            || matches!(
+                vc.publicity,
+                erly_syntax::gleam_cache::types::Publicity::Public
+            );
 
         builder.merge_func(PendingFunc {
             fun_atom,
@@ -3904,7 +3908,7 @@ fn summarize_gleam_type(
                 && let Some(ctors) = iface.types_value_constructors.get(name)
                 && !ctors.variants.is_empty()
             {
-                let variants_slice: &[erly_gleam_cache::types::TypeValueConstructor] =
+                let variants_slice: &[erly_syntax::gleam_cache::types::TypeValueConstructor] =
                     if let Some(vidx) = inferred_variant
                         && let Some(single) = ctors.variants.get(*vidx as usize)
                     {
@@ -4842,7 +4846,7 @@ pub fn validate_module_behaviours<'a>(
         return Vec::new();
     };
 
-    // Build minimal `erly_erl_ast::Module` with `-export` entries for `erly_behaviours::validate`.
+    // Build minimal `erly_syntax::erl_ast::Module` with `-export` entries for `erly_syntax::behaviours::validate`.
     let mut export_refs: Vec<AstFunRef> = Vec::with_capacity(module.exports_table.len());
     if !module.type_table.behaviour_exports.is_empty() {
         for &(name_idx, arity) in &module.type_table.behaviour_exports {

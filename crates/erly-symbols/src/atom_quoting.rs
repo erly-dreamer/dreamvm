@@ -7,7 +7,8 @@
 //! reserved-keyword set; `erl_scan`'s lexer rules govern the bare-atom
 //! continuation alphabet.
 
-use std::borrow::Cow;
+use alloc::borrow::Cow;
+use alloc::string::String;
 
 /// Returns `true` if the atom name `s` can be rendered as a bare
 /// (unquoted) atom in Erlang source.
@@ -135,7 +136,7 @@ pub fn is_reserved_word(s: &str) -> bool {
 /// `erl_scan` without modification.
 ///
 /// This is the canonical source-form atom printer for the erly ecosystem.
-/// Callers writing to a [`std::fmt::Formatter`] or other [`std::fmt::Write`]
+/// Callers writing to a [`core::fmt::Formatter`] or other [`core::fmt::Write`]
 /// implementor can use [`write_atom_name`] directly to avoid an intermediate
 /// `String` allocation.
 pub fn push_atom_name(out: &mut String, name: &str) {
@@ -144,14 +145,14 @@ pub fn push_atom_name(out: &mut String, name: &str) {
     write_atom_name(out, name).expect("writing to String is infallible");
 }
 
-/// Write `name` to any [`std::fmt::Write`] implementor in source-level Erlang
+/// Write `name` to any [`core::fmt::Write`] implementor in source-level Erlang
 /// form: bare if safe per [`is_bare_atom_name`], otherwise single-quoted with
 /// the standard escape sequences. Propagates `fmt::Error` from the writer.
 ///
 /// [`push_atom_name`] is the convenience wrapper for `&mut String` callers.
 /// `Mfa::Display` and `Ref::Display` use this function directly to avoid an
 /// intermediate `String` allocation.
-pub fn write_atom_name<W: std::fmt::Write>(out: &mut W, name: &str) -> std::fmt::Result {
+pub fn write_atom_name<W: core::fmt::Write>(out: &mut W, name: &str) -> core::fmt::Result {
     if is_bare_atom_name(name) {
         out.write_str(name)?;
         return Ok(());
@@ -165,15 +166,15 @@ pub fn write_atom_name<W: std::fmt::Write>(out: &mut W, name: &str) -> std::fmt:
 }
 
 /// Write atom-name `parts`, joined by `separator`, to any
-/// [`std::fmt::Write`] implementor in source-level Erlang form.
+/// [`core::fmt::Write`] implementor in source-level Erlang form.
 ///
 /// This is the segmented counterpart to [`write_atom_name`]. It applies the
 /// bare-name and escaping rules to the complete joined name while streaming
 /// each part directly to `out`, avoiding an intermediate joined `String`.
 /// An empty `parts` slice writes the empty atom `''`.
-pub fn write_joined_atom_name<W, S>(out: &mut W, parts: &[S], separator: char) -> std::fmt::Result
+pub fn write_joined_atom_name<W, S>(out: &mut W, parts: &[S], separator: char) -> core::fmt::Result
 where
-    W: std::fmt::Write,
+    W: core::fmt::Write,
     S: AsRef<str>,
 {
     let bare = is_bare_joined_atom_name(parts, separator);
@@ -264,7 +265,7 @@ fn joined_atom_name_eq<S: AsRef<str>>(parts: &[S], separator: char, expected: &s
     expected.next().is_none()
 }
 
-fn write_escaped_atom_char<W: std::fmt::Write>(out: &mut W, c: char) -> std::fmt::Result {
+fn write_escaped_atom_char<W: core::fmt::Write>(out: &mut W, c: char) -> core::fmt::Result {
     match c {
         '\'' => out.write_str("\\'"),
         '\\' => out.write_str("\\\\"),

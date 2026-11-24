@@ -23,7 +23,7 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `localtime*`, `posixtime*`, `system_time`, `monotonic_time`, `time_offset`,
   `convert_time_unit`, `unique_integer`, `fun_info`, `iolist_*`,
   and runtime introspection leaves), `erts_internal`, `code` (chunk/module
-  inspection via `erly-beam-format` and `dreamvm-core-code`), `os` (`getenv`,
+  inspection via `erly-beam` and `dreamvm-core-code`), `os` (`getenv`,
   `putenv`, `unsetenv`, `getpid`, `type`, `version`, `system_time`, `timestamp`,
   `cmd`), `re`, `zlib`, `atomics` (direct `CoreBifEnv` + 4-way TLS-cached
   `AtomicsSlot` dispatch), and `prim_buffer`. `counters` is OTP's own
@@ -71,7 +71,7 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `rustix::termios` calls so `dreamvm-cli` exit paths (`erlang:halt`, break menu,
   signals, panics) always restore a raw interactive TTY to cooked mode.
 - **`src/decode_packet.rs`**: thin `RegionOwner` / `CoreBifEnv` term
-  adapter over `erly-packet`'s sans-I/O packet parser covering `raw`, `1`, `2`,
+  adapter over `erly-etf::packet`'s sans-I/O packet parser covering `raw`, `1`, `2`,
   `4`, `line`, `asn1`, `sunrm`, `cdr`, `fcgi`, `tpkt`, `ssl_tls`, `http`,
   `http_bin`, `httph`, and `httph_bin`.
 - **`src/checksum.rs`**: pure `Md5Context`, `crc32_bytes`, `crc32_combine`,
@@ -138,7 +138,7 @@ all non-zlib modules. `Cargo.toml` sets `unsafe_code = "deny"` and opens
   metadata.
 - `dreamvm-resources`: the build-provenance and resource-type registries behind
   `dreamvm:build_info/0` and `dreamvm:resource_info/0,1`.
-- `erly-beam-format`, `erly-packet`, and `erly-symbols`: `.beam` chunk
+- `erly-beam`, `erly-etf` (`packet`), and `erly-symbols`: `.beam` chunk
   inspection, sans-I/O packet framing, and canonical atoms.
 - `adler`, `crc32fast`, `chrono`, `fancy-regex`, `flate2`, `libz-sys`, `libc`,
   `rustix`, `inventory`, and optional `pcre2` (`c-pcre2`).

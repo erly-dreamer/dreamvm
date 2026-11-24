@@ -113,13 +113,13 @@ word layout from leaking into ordinary Rust protocol types.
 The execution path is deliberately staged:
 
 ```text
-erly-beam-format (.beam chunks)
+erly-beam (.beam chunks)
     -> dreamvm-core-code (BytecodeStream + SPACE_LITERAL + CodeServer)
     -> dreamvm-core-exec / dreamvm-core-jit
     -> dreamvm-core-actor
 ```
 
-`erly-beam-format` parses raw `.beam` containers, and `dreamvm-core-code`
+`erly-beam` parses raw `.beam` containers, and `dreamvm-core-code`
 validates and lowers chunks into `CodeModule` bytecode streams, inline caches,
 and literal regions inside `CodeServer`. `dreamvm-core-exec` executes turns in
 its interpreter loop and coordinates multi-scheduler execution over

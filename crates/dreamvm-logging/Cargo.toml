@@ -14,8 +14,7 @@ dreamvm-core-code = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
-erly-etf = { workspace = true }
-erly-io-lib = { workspace = true }
+erly-etf = { workspace = true, features = ["io-lib"] }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

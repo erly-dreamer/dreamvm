@@ -104,8 +104,7 @@ fn negative_within_family_op0_small_tuple_arity_4() {
 
 // Proprietary binary formats added in the ADR 0018 sweep.
 const DETS_BYTES: &[u8] = include_bytes!("../../erly-dets/tests/fixtures/set-typical.dets");
-const GLEAM_BYTES: &[u8] =
-    include_bytes!("../../erly-gleam-cache/tests/fixtures/gleam_external.cache");
+const GLEAM_BYTES: &[u8] = include_bytes!("../../erly-syntax/tests/fixtures/gleam_external.cache");
 
 // NOTE: erly-disk-log bytes are NOT asserted false here. The disk_log segment
 // magic [0x01, 0x02, 0x03, 0x04] starts with Op=1, so the trace-events probe

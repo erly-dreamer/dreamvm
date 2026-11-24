@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 // Criterion benchmarks for Atom: construction, clone, hash, and equality.
 //
 // Representative lengths (per scope doc performance budget):

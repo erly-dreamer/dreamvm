@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use dreamvm_core_code::beam_loader::{BeamLoadError, load_beam_module};
 use dreamvm_core_word::AtomTable;
-use erly_beam_format::{BeamError, ParsedBeam};
+use erly_beam::{BeamError, ParsedBeam};
 
 fn sample_beam_bytes() -> Vec<u8> {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -317,7 +317,7 @@ fn gzip_wrapped_and_obsolete_latin1_atom_beam_diagnostics() {
     let parsed_obsolete = ParsedBeam::parse(&obsolete_beam).unwrap();
     assert_eq!(
         parsed_obsolete.atom_encoding(),
-        erly_beam_format::AtomEncoding::Latin1Obsolete
+        erly_beam::AtomEncoding::Latin1Obsolete
     );
     assert!(matches!(
         load_beam_module(&obsolete_beam, &atoms),

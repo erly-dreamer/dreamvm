@@ -16,8 +16,8 @@ description = "OTP binary trace-event file reader for the erly toolbox."
 serde = ["dep:serde", "erly-etf/serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]

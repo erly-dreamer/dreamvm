@@ -1,18 +1,18 @@
 //! Public types for the release walker.
 //!
 //! All types that carry a lifetime `'a` borrow from the decompressed tarball
-//! bytes supplied to [`crate::from_tarball_bytes`].  Callers must keep those
+//! bytes supplied to `crate::from_tarball_bytes`.  Callers must keep those
 //! bytes alive for as long as they hold any [`Release`] or slice derived from
 //! it.  No payload bytes are cloned; the trade-off is an explicit lifetime
 //! rather than owned storage.
 
 use std::collections::BTreeMap;
 
-use erly_app_resource::App;
-use erly_appup::ApplicationStartType;
-use erly_boot_script::BootScript;
-use erly_config::{SysConfig, VmArgs};
-use erly_relup::Relup;
+use crate::app_resource::App;
+use crate::appup::ApplicationStartType;
+use crate::boot_script::BootScript;
+use crate::config::{SysConfig, VmArgs};
+use crate::relup::Relup;
 use erly_symbols::Atom;
 
 use crate::error::ReleaseError;
@@ -24,7 +24,7 @@ use crate::error::ReleaseError;
 /// A typed view over an OTP release tarball.
 ///
 /// All `Option<&'a [u8]>` fields and `BTreeMap<_, &'a [u8]>` fields borrow
-/// from the decompressed bytes passed to [`crate::from_tarball_bytes`].
+/// from the decompressed bytes passed to `crate::from_tarball_bytes`.
 /// Those bytes must remain alive for as long as the `Release` (or any
 /// slice derived from it) is held; no payload bytes are cloned.
 ///
@@ -70,7 +70,7 @@ impl Release<'_> {
     ///
     /// Returns `None` when the release has no `relup` entry.  When present,
     /// the raw [`Self::relup_bytes`] are parsed via
-    /// [`erly_relup::from_source_bytes`] -- OTP writes `relup` as
+    /// [`crate::relup::from_source_bytes`] -- OTP writes `relup` as
     /// period-terminated Erlang source text (`systools_relup:write_relup_file/2`
     /// emits it with `io:format(Fd, "%% ~s~n~tp.~n", ...)`), not ETF.  Parse
     /// failures surface as [`ReleaseError::Relup`] carrying the typed
@@ -80,7 +80,7 @@ impl Release<'_> {
     /// should cache the result themselves.
     pub fn relup(&self) -> Option<Result<Relup, ReleaseError>> {
         self.relup_bytes.map(|bytes| {
-            erly_relup::from_source_bytes(bytes).map_err(|source| ReleaseError::Relup { source })
+            crate::relup::from_source_bytes(bytes).map_err(|source| ReleaseError::Relup { source })
         })
     }
 
@@ -88,7 +88,7 @@ impl Release<'_> {
     /// present.
     ///
     /// Returns `None` when the release has no `.boot` entry.  When present, the
-    /// raw [`Self::boot_bytes`] are parsed via [`erly_boot_script::parse_bytes`]
+    /// raw [`Self::boot_bytes`] are parsed via [`crate::boot_script::parse_bytes`]
     /// -- OTP writes `.boot` files as ETF (`systools_make.erl` calls
     /// `file:write_file(BootFile, term_to_binary(Script))`).  Parse failures
     /// surface as [`ReleaseError::BootScript`] carrying the typed
@@ -98,7 +98,7 @@ impl Release<'_> {
     /// should cache the result themselves.
     pub fn boot(&self) -> Option<Result<BootScript, ReleaseError>> {
         self.boot_bytes.map(|bytes| {
-            erly_boot_script::parse_bytes(bytes)
+            crate::boot_script::parse_bytes(bytes)
                 .map_err(|source| ReleaseError::BootScript { source })
         })
     }
@@ -111,8 +111,8 @@ impl Release<'_> {
     /// `{script, {Name, Vsn}, Instructions}` term written as period-terminated
     /// Erlang source (`systools_make.erl` writes both forms).  The raw
     /// [`Self::script_bytes`] are parsed by composing
-    /// [`erly_erl_term::parse_term`] (source text -> `Term`) with
-    /// [`erly_boot_script::from_term`].  Parse failures surface as
+    /// [`erly_etf::consult::parse_term`] (source text -> `Term`) with
+    /// [`crate::boot_script::from_term`].  Parse failures surface as
     /// [`ReleaseError::BootScript`] carrying the typed `erly-boot-script` error;
     /// source-text lexing failures surface as [`ReleaseError::SourceParse`].
     ///
@@ -124,9 +124,10 @@ impl Release<'_> {
     /// should cache the result themselves.
     pub fn script(&self) -> Option<Result<BootScript, ReleaseError>> {
         self.script_bytes.map(|bytes| {
-            let term = erly_erl_term::parse_term(bytes)
+            let term = erly_etf::consult::parse_term(bytes)
                 .map_err(|source| ReleaseError::SourceParse { source })?;
-            erly_boot_script::from_term(term).map_err(|source| ReleaseError::BootScript { source })
+            crate::boot_script::from_term(term)
+                .map_err(|source| ReleaseError::BootScript { source })
         })
     }
 
@@ -135,7 +136,7 @@ impl Release<'_> {
     ///
     /// Returns `None` when the release has no `sys.config` (or `sys.config.src`)
     /// entry.  When present, the raw [`Self::sys_config_bytes`] are parsed via
-    /// [`erly_config::parse_sys_config`] -- `sys.config` is a single
+    /// [`crate::config::parse_sys_config`] -- `sys.config` is a single
     /// period-terminated Erlang term (`[{App, [{Key, Val}, ...]}, ...]`) read by
     /// OTP's `application_controller:scan_file/1`.  Parse failures surface as
     /// [`ReleaseError::SysConfig`] carrying the typed `erly-config` error.
@@ -149,7 +150,7 @@ impl Release<'_> {
     /// should cache the result themselves.
     pub fn sys_config(&self) -> Option<Result<SysConfig, ReleaseError>> {
         self.sys_config_bytes.map(|bytes| {
-            erly_config::parse_sys_config(bytes)
+            crate::config::parse_sys_config(bytes)
                 .map_err(|source| ReleaseError::SysConfig { source })
         })
     }
@@ -159,7 +160,7 @@ impl Release<'_> {
     ///
     /// Returns `None` when the release has no `vm.args` entry.  When present,
     /// the raw [`Self::vm_args_bytes`] are parsed via
-    /// [`erly_config::parse_vm_args`] -- `vm.args` is a line-oriented flag file
+    /// [`crate::config::parse_vm_args`] -- `vm.args` is a line-oriented flag file
     /// tokenised the way `erts/etc/common/erlexec.c` reads an `-args_file`.
     /// Parse failures surface as [`ReleaseError::VmArgs`] carrying the typed
     /// `erly-config` error.
@@ -168,7 +169,7 @@ impl Release<'_> {
     /// should cache the result themselves.
     pub fn vm_args(&self) -> Option<Result<VmArgs, ReleaseError>> {
         self.vm_args_bytes.map(|bytes| {
-            erly_config::parse_vm_args(bytes).map_err(|source| ReleaseError::VmArgs { source })
+            crate::config::parse_vm_args(bytes).map_err(|source| ReleaseError::VmArgs { source })
         })
     }
 }
@@ -194,7 +195,7 @@ pub struct ApplicationDir<'a> {
     ///
     /// Keys are the module name atoms derived from the filename stem (e.g.
     /// `lists`, `gen_server`). Callers wanting to parse the bytes into a
-    /// typed [`erly_beam_format::ParsedBeam`] call `ParsedBeam::from_bytes`
+    /// typed [`erly_beam::ParsedBeam`] call `ParsedBeam::from_bytes`
     /// on each value.
     pub beams: BTreeMap<Atom, &'a [u8]>,
     /// Path -> bytes for any `lib/<App>-<Vsn>/` entry that did not match
@@ -210,7 +211,7 @@ impl ApplicationDir<'_> {
     /// Returns `None` when the directory has no `<App>.app` entry (rare; OTP
     /// ships one per application).  When present, the raw
     /// [`Self::app_file_bytes`] are parsed via
-    /// [`erly_app_resource::from_source_bytes`] -- `.app` files are
+    /// [`crate::app_resource::from_source_bytes`] -- `.app` files are
     /// `file:consult/1` source text (`{application, Name, Properties}`).  Parse
     /// failures surface as [`ReleaseError::AppResource`] carrying the typed
     /// `erly-app-resource` error.
@@ -219,7 +220,7 @@ impl ApplicationDir<'_> {
     /// should cache the result themselves.
     pub fn app(&self) -> Option<Result<App, ReleaseError>> {
         self.app_file_bytes.map(|bytes| {
-            erly_app_resource::from_source_bytes(bytes)
+            crate::app_resource::from_source_bytes(bytes)
                 .map_err(|source| ReleaseError::AppResource { source })
         })
     }

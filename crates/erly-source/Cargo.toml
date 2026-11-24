@@ -1,29 +1,35 @@
 [package]
 name = "erly-source"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Tree-sitter source parsing for Erlang, Elixir, and Gleam."
+publish = true
+description = "Tree-sitter lossless source CST parsing for Erlang, Elixir, and Gleam, plus Elixir quoted-form and ExDoc scanners."
 
-# Layer 2: no erly-* crate dependencies; tree-sitter + rowan only.
-# Sans-io per ADR 0002. No unsafe. No salsa. No tokio.
-# Public surface declared in docs/crates/erly-source.md.
+# Layer 2: isolates C tree-sitter grammars and rowan lossless CSTs.
+
+[features]
+default = ["erlang"]
+erlang = ["dep:tree-sitter-erlang"]
+elixir = ["dep:tree-sitter-elixir"]
+gleam = ["dep:tree-sitter-gleam"]
+exdoc = ["elixir"]
 
 [dependencies]
 tree-sitter = { workspace = true }
-tree-sitter-erlang = { workspace = true }
-tree-sitter-elixir = { workspace = true }
-tree-sitter-gleam = { workspace = true }
+tree-sitter-erlang = { workspace = true, optional = true }
+tree-sitter-elixir = { workspace = true, optional = true }
+tree-sitter-gleam = { workspace = true, optional = true }
 rowan = { workspace = true }
 
 [dev-dependencies]
-criterion = { version = "0.8.2", features = ["html_reports"] }
+criterion = { workspace = true }
 
 [[bench]]
 name = "parse"
 harness = false
 
 [lints]
+workspace = true

@@ -1,14 +1,14 @@
 //! `erlang:decode_packet/3`: sans-I/O packet framing and protocol decoders
-//! backed by [`erly_packet`].
+//! backed by [`erly_etf::packet`].
 //!
 //! Covers all 15 OTP packet grammars (`raw` / `0`, `1`, `2`, `4`, `asn1`,
 //! `sunrm`, `cdr`, `fcgi`, `tpkt`, `ssl_tls`, `line`, `http`, `http_bin`,
 //! `httph`, and `httph_bin`) over borrowed byte slices with zero-copy
-//! [`erly_packet::PacketValue::InputRange`] sub-binary views.
+//! [`erly_etf::packet::PacketValue::InputRange`] sub-binary views.
 
 #![forbid(unsafe_code)]
 
-pub use erly_packet::{
+pub use erly_etf::packet::{
     Atom, ByteSlice, DecodeResult, DecodedPacket, HttpHeaderName, HttpMethod, HttpString, HttpUri,
     Options, PacketType, PacketValue, decode_packet, parse_packet,
 };

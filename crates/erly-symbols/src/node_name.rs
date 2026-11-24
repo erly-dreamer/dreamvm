@@ -1,8 +1,10 @@
 //! Validated `name@host` node identifier.
 
-use std::borrow::Borrow;
-use std::fmt;
-use std::hash::{Hash, Hasher};
+#[cfg(feature = "serde")]
+use alloc::string::String;
+use core::borrow::Borrow;
+use core::fmt;
+use core::hash::{Hash, Hasher};
 
 use crate::Atom;
 
@@ -112,7 +114,7 @@ impl fmt::Display for NodeNameError {
     }
 }
 
-impl std::error::Error for NodeNameError {}
+impl core::error::Error for NodeNameError {}
 
 impl NodeName {
     /// Parse a `name@host` string.

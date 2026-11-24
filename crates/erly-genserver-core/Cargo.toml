@@ -16,8 +16,8 @@ description = "Substrate-generic gen_server model core shared by erly-genserver-
 
 [dependencies]
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 thiserror.workspace = true
 
 [dev-dependencies]

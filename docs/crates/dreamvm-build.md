@@ -92,8 +92,8 @@ executable generation around this packer.
   [`dreamvm-core-word`](dreamvm-core-word.md) (Layer 4) for snapshot capture,
   relocatable `.o` AOT emission, `.beam` structural and lowering validation, and
   application archive limits.
-- `erly-app-resource`, `erly-beam-disasm`, `erly-beam-format`,
-  `erly-boot-script`, `erly-elixir-dbgi`, `erly-etf`, `erly-symbols`, `flate2`,
+- `erly-beam` (`disasm`), `erly-release`, `erly-syntax` (`elixir_dbgi`),
+  `erly-etf`, `erly-symbols`, `flate2`, `sha2`, `thiserror`, and `zip`.
   `sha2`, `thiserror`, and `zip`.
 
 ## Verification

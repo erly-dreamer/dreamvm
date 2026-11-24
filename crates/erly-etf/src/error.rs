@@ -1,6 +1,7 @@
 //! ETF decode errors.
 
-use std::fmt;
+use alloc::string::String;
+use core::fmt;
 
 /// Errors returned by the ETF decoder.
 ///
@@ -226,4 +227,4 @@ impl fmt::Display for DecodeError {
     }
 }
 
-impl std::error::Error for DecodeError {}
+impl core::error::Error for DecodeError {}

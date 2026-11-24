@@ -47,4 +47,4 @@ pub mod core_wire;
 pub use core_wire::*;
 /// Re-exported from `erly-etf`: the ETF `minor_version` selector.
 pub use erly_etf::MinorVersion;
-pub(crate) use erly_term_hash::SelectedBlockHash;
+pub(crate) use erly_symbols::term_hash::SelectedBlockHash;

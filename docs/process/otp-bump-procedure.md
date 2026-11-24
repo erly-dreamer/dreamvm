@@ -146,8 +146,7 @@ New BIFs that DREAM does not yet implement should be added as
 
 ### 5. Opcode table in erly-beam (major bumps only)
 
-The opcode table lives in `crates/erly-beam-disasm/src/opcodes.rs` (moving into
-`crates/erly-beam` during crate consolidation). The table
+The opcode table lives in `crates/erly-beam/src/disasm/opcodes.rs`. The table
 is hand-derived from `lib/compiler/src/genop.tab` in the OTP source
 tree. On a major OTP bump (e.g. 29.x -> 30.x), diff the new
 `genop.tab` against the old one. From the OTP source checkout:
@@ -304,9 +303,9 @@ Then run the per-surface key parity re-checks (section 7 under
 ### Step 6: Check the opcode table and stdlib corpus (major bumps only)
 
 Diff `genop.tab` between old and new OTP. If opcodes were added, update
-`opcodes.rs`, and regenerate `erly-types-stdlib` (`cargo xtask gen-types-stdlib`)
-and companion `.beam` modules (`cargo xtask gen-companion-beams`) in the same
-working branch.
+`crates/erly-beam/src/disasm/opcodes.rs`, and regenerate `erly-types-stdlib`
+(`cargo xtask gen-types-stdlib`) and companion `.beam` modules
+(`cargo xtask gen-companion-beams`) in the same working branch.
 
 ### Step 7: Run preflight
 

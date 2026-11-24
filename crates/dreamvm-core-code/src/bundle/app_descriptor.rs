@@ -1,5 +1,5 @@
 //! OTP `.app` resource loading and `application_controller:start/1` ETF
-//! descriptor packing over [`crate::CodePath`] and [`erly_app_resource`].
+//! descriptor packing over [`crate::CodePath`] and [`erly_release::app_resource`].
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -64,16 +64,16 @@ fn parse_atoms(items: &[String]) -> Result<Vec<Atom>, AppKeysLoadError> {
     items.iter().map(|item| parse_atom(item)).collect()
 }
 
-const fn to_erly_limit(limit: MaxLimit) -> erly_app_resource::MaxLimit {
+const fn to_erly_limit(limit: MaxLimit) -> erly_release::app_resource::MaxLimit {
     match limit {
-        MaxLimit::Limit(v) => erly_app_resource::MaxLimit::Limit(v),
-        MaxLimit::Infinity => erly_app_resource::MaxLimit::Infinity,
+        MaxLimit::Limit(v) => erly_release::app_resource::MaxLimit::Limit(v),
+        MaxLimit::Infinity => erly_release::app_resource::MaxLimit::Infinity,
     }
 }
 
 /// Build the external `{application, Name, Properties}` ETF tuple expected by
 /// OTP's `application_controller:start/1` (`systools_make:pack_app/1`) via
-/// [`erly_app_resource::App::to_packed_term`].
+/// [`erly_release::app_resource::App::to_packed_term`].
 pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKeysLoadError> {
     let mut env = Vec::with_capacity(keys.env.len());
     let mut non_atom_env = Vec::new();
@@ -90,7 +90,7 @@ pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKe
             phases
                 .iter()
                 .map(|(phase, args)| {
-                    Ok(erly_app_resource::StartPhase {
+                    Ok(erly_release::app_resource::StartPhase {
                         phase: parse_atom(phase)?,
                         args: args.clone(),
                     })
@@ -98,11 +98,14 @@ pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKe
                 .collect::<Result<Vec<_>, AppKeysLoadError>>()
         })
         .transpose()?;
-    let app = erly_app_resource::App {
+    let app = erly_release::app_resource::App {
         name: parse_atom(name)?,
         description: keys.description.clone(),
         id: keys.id.clone(),
-        vsn: keys.vsn.clone().map(erly_app_resource::Vsn::Literal),
+        vsn: keys
+            .vsn
+            .clone()
+            .map(erly_release::app_resource::Vsn::Literal),
         modules: parse_atoms(&keys.modules)?,
         registered: parse_atoms(&keys.registered)?,
         applications: parse_atoms(&keys.dependencies)?,
@@ -112,7 +115,7 @@ pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKe
         mod_callback: keys
             .callback
             .as_ref()
-            .map(|cb| erly_app_resource::ModCallback {
+            .map(|cb| erly_release::app_resource::ModCallback {
                 module: cb.module.clone(),
                 args: cb.start_args.clone(),
             }),
@@ -153,12 +156,12 @@ pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKe
 
 /// Parse an OTP `.app` or `.app.src` byte slice into `(app_name, AppKeys)`.
 pub fn load_app_keys_from_bytes(bytes: &[u8]) -> Result<(String, AppKeys), AppKeysLoadError> {
-    let app = erly_app_resource::from_source_bytes(bytes)
+    let app = erly_release::app_resource::from_source_bytes(bytes)
         .map_err(|err| AppKeysLoadError::Parse(err.to_string()))?;
     let atom_names = |items: &[Atom]| items.iter().map(|a| a.as_str().to_owned()).collect();
     let max_limit = |v| match v {
-        Some(erly_app_resource::MaxLimit::Limit(n)) => MaxLimit::Limit(n),
-        None | Some(erly_app_resource::MaxLimit::Infinity) => MaxLimit::Infinity,
+        Some(erly_release::app_resource::MaxLimit::Limit(n)) => MaxLimit::Limit(n),
+        None | Some(erly_release::app_resource::MaxLimit::Infinity) => MaxLimit::Infinity,
     };
     let env = app
         .env
@@ -181,7 +184,7 @@ pub fn load_app_keys_from_bytes(bytes: &[u8]) -> Result<(String, AppKeys), AppKe
             description: app.description,
             id: app.id,
             vsn: match app.vsn {
-                Some(erly_app_resource::Vsn::Literal(v)) => Some(v),
+                Some(erly_release::app_resource::Vsn::Literal(v)) => Some(v),
                 _ => None,
             },
             modules: atom_names(&app.modules),
@@ -233,7 +236,8 @@ mod tests {
         assert_eq!(name, "sample");
         assert_eq!(keys.start_phases.as_ref().map(Vec::len), Some(2));
         let packed = pack_app_descriptor_etf(&name, &keys).expect("pack sample app");
-        let reparsed = erly_app_resource::from_term(packed).expect("reparse packed descriptor");
+        let reparsed =
+            erly_release::app_resource::from_term(packed).expect("reparse packed descriptor");
         assert_eq!(reparsed.name.as_str(), "sample");
         assert_eq!(reparsed.start_phases.as_ref().map(Vec::len), Some(2));
     }

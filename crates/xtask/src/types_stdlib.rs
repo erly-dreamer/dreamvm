@@ -40,9 +40,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use erly_beam_format::{DebugInfo, ParsedBeam};
-use erly_spec_lower::{LoweredTypeBody, lower_spec_db};
+use erly_beam::{DebugInfo, ParsedBeam};
 use erly_symbols::{Atom, ModuleRef, TypeRef};
+use erly_types::spec_lower::{LoweredSpec, LoweredTypeBody, lower_spec_db};
 use erly_types::{AtomKind, IntBound, Type, TypeCtx, TypeKind};
 
 fn xtask_dir() -> PathBuf {
@@ -314,11 +314,11 @@ fn lower_module(module: &str, beam: &[u8], ctx: &TypeCtx) -> Result<ModuleData, 
         }
     };
 
-    let ast = erly_erl_ast::parse_forms(abstract_code)
+    let ast = erly_syntax::erl_ast::parse_forms(abstract_code)
         .map_err(|e| format!("parse_forms {module}: {e:?}"))?;
     let module_atom = atom(module)?;
     let module_ref = ModuleRef::Erlang(module_atom);
-    let spec_db = erly_spec::from_forms(module_ref, ast.forms)
+    let spec_db = erly_syntax::spec::from_forms(module_ref, ast.forms)
         .map_err(|e| format!("from_forms {module}: {e:?}"))?;
 
     // Lower into the SHARED ctx (registers this module's bodies as a side
@@ -700,7 +700,7 @@ fn emit_type_ref(r: &TypeRef) -> Result<String, String> {
 
 /// Emit the body of a builder fn: build each clause's args + ret, then
 /// assemble the `Signature`.
-fn emit_signature(ctx: &TypeCtx, spec: &erly_spec_lower::LoweredSpec) -> Result<String, String> {
+fn emit_signature(ctx: &TypeCtx, spec: &LoweredSpec) -> Result<String, String> {
     let mut body = String::new();
     let _ = writeln!(body, "    Signature {{");
     let _ = writeln!(body, "        clauses: vec![");

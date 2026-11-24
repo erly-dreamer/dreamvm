@@ -29,6 +29,7 @@ use crate::{Language, cst::build_green_tree, span::ByteRange};
 /// should compare on `green` and `kind_strings`, since `tree_sitter::Tree` is
 /// `!PartialEq`.
 pub struct ParsedSource {
+    /// The source language selected for parsing.
     pub language: Language,
     /// The original source text. `Arc<str>` so callers can hold references
     /// without copying.
@@ -111,17 +112,20 @@ pub fn parse(language: Language, source: &str) -> ParsedSource {
 ///
 /// # Panics
 ///
-/// Panics only on tree-sitter invariant violations: the linked grammar
-/// failing to load (a link-time invariant, all grammars are statically linked),
-/// or `Parser::parse` returning `None` without cancellation having been set
-/// (a library-level invariant). Neither path can be triggered by user input;
-/// the `expect` calls document the contracts, not runtime failure modes.
+/// Panics if `erly-source` was compiled without the Cargo feature for
+/// `language` (`erlang`, `elixir`, or `gleam`), or on tree-sitter invariant
+/// violations: the linked grammar failing to load (a link-time invariant, all
+/// enabled grammars are statically linked), or `Parser::parse` returning `None`
+/// without cancellation having been set (a library-level invariant). Neither
+/// tree-sitter path can be triggered by user input; the `expect` calls document
+/// the contracts, not runtime failure modes.
 pub fn parse_with_options(
     language: Language,
     source: &str,
     options: &ParseOptions,
 ) -> ParsedSource {
-    let ts_lang = ts_language_for(language);
+    let ts_lang = ts_language_for(language)
+        .expect("erly-source compiled without the grammar feature required for this Language");
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&ts_lang)
@@ -145,16 +149,26 @@ pub fn parse_with_options(
     }
 }
 
-/// Return the tree-sitter `Language` for the given [`Language`] variant.
+/// Return the tree-sitter `Language` for the given [`Language`] variant, or
+/// `None` if the corresponding grammar feature is disabled.
 ///
 /// All three grammars expose a `LANGUAGE` constant of type `LanguageFn`
 /// (tree-sitter 0.26 bindgen output). We convert immediately to
 /// `tree_sitter::Language` to avoid exposing `tree_sitter_language` to callers.
-fn ts_language_for(lang: Language) -> tree_sitter::Language {
+fn ts_language_for(lang: Language) -> Option<tree_sitter::Language> {
     match lang {
-        Language::Erlang => tree_sitter_erlang::LANGUAGE.into(),
-        Language::Elixir => tree_sitter_elixir::LANGUAGE.into(),
-        Language::Gleam => tree_sitter_gleam::LANGUAGE.into(),
+        #[cfg(feature = "erlang")]
+        Language::Erlang => Some(tree_sitter_erlang::LANGUAGE.into()),
+        #[cfg(not(feature = "erlang"))]
+        Language::Erlang => None,
+        #[cfg(feature = "elixir")]
+        Language::Elixir => Some(tree_sitter_elixir::LANGUAGE.into()),
+        #[cfg(not(feature = "elixir"))]
+        Language::Elixir => None,
+        #[cfg(feature = "gleam")]
+        Language::Gleam => Some(tree_sitter_gleam::LANGUAGE.into()),
+        #[cfg(not(feature = "gleam"))]
+        Language::Gleam => None,
     }
 }
 

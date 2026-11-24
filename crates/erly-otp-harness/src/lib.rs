@@ -65,7 +65,7 @@
 //! - [`erly_erldist_blocking`] - the dist client this fixture feeds.
 //! - [`erly_epmd_blocking`] - the EPMD client used for the readiness
 //!   probe; reusable for direct queries against [`OtpFixture::epmd_port`].
-//! - [`erly_companion_beams`] - the bundled `erly_companion.beam`
+//! - [`erly_beam::companion`] - the bundled `erly_companion.beam`
 //!   matrix written to the peer's code path when
 //!   [`OtpNodeSpec::with_companion_library`] is set.
 //!
@@ -869,7 +869,7 @@ impl OtpNodeSpec {
     /// boot time, before the `-eval` expression runs.
     ///
     /// When set, [`OtpFixture::start`] looks up the bundled `.beam` from
-    /// [`erly_companion_beams::for_otp_major`] that matches the peer's
+    /// [`erly_beam::companion::for_otp_major`] that matches the peer's
     /// OTP major version (derived from `spec.otp_version` when set, else
     /// [`expected_otp_major`]). The blob is written to a per-fixture
     /// tempdir as `erly_companion.beam` and the dir is added to the peer's
@@ -882,7 +882,7 @@ impl OtpNodeSpec {
     /// code path.
     ///
     /// The bundled-beam matrix and `COMPANION_PROTOCOL_VSN` live in
-    /// [`erly_companion_beams`]. If the peer's OTP major is outside the
+    /// [`erly_beam::companion`]. If the peer's OTP major is outside the
     /// bundled range, [`OtpFixture::start`] returns `None` (skip) with a
     /// diagnostic message.
     pub fn with_companion_library(mut self) -> Self {
@@ -1169,16 +1169,16 @@ pub(crate) fn spawn_node_on_epmd(
             .and_then(|v| v.split('.').next())
             .and_then(|major| major.parse::<u32>().ok())
             .unwrap_or_else(expected_otp_major);
-        let companion_beam = erly_companion_beams::for_otp_major(otp_major).ok_or_else(|| {
+        let companion_beam = erly_beam::companion::for_otp_major(otp_major).ok_or_else(|| {
             format!(
                 "with_companion_library: node `{}` OTP major {otp_major} has no \
                  bundled erly_companion.beam; supported range is OTP {min}..={max}",
                 spec.short_name,
-                min = erly_companion_beams::all()
+                min = erly_beam::companion::all()
                     .first()
                     .map(|b| b.otp_major)
                     .unwrap_or(0),
-                max = erly_companion_beams::all()
+                max = erly_beam::companion::all()
                     .last()
                     .map(|b| b.otp_major)
                     .unwrap_or(0),

@@ -1,5 +1,7 @@
 //! Independently owned byte segments from a validated ETF encoder.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::fmt;
 
 // The source owns its immutable byte window; no protocol or term identity

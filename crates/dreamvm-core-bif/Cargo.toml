@@ -10,7 +10,7 @@ description = "Single-register BIF ABI, core BIF registry, yielding BIFs, and NI
 [dependencies]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
-erly-term-hash = { workspace = true }
+erly-symbols = { workspace = true }
 flate2 = { workspace = true }
 inventory = { workspace = true }
 libm = { workspace = true }

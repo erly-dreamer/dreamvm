@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 // Criterion benchmarks for erly-etf encode and decode.
 //
 // Four encode workloads and four decode workloads per the scope doc:

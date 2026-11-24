@@ -1,8 +1,8 @@
 //! Erlang process identifier.
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::str::FromStr;
+use core::cmp::Ordering;
+use core::fmt;
+use core::str::FromStr;
 
 use crate::Atom;
 
@@ -150,9 +150,9 @@ pub enum PidParseError {
     /// The node atom string is not a valid [`Atom`].
     InvalidNode(crate::AtomError),
     /// The `id` field is not a valid `u32`.
-    InvalidId(std::num::ParseIntError),
+    InvalidId(core::num::ParseIntError),
     /// The `serial` field is not a valid `u32`.
-    InvalidSerial(std::num::ParseIntError),
+    InvalidSerial(core::num::ParseIntError),
 }
 
 impl fmt::Display for PidParseError {
@@ -166,8 +166,8 @@ impl fmt::Display for PidParseError {
     }
 }
 
-impl std::error::Error for PidParseError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for PidParseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidNode(e) => Some(e),
             Self::InvalidId(e) => Some(e),

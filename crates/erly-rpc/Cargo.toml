@@ -13,8 +13,8 @@ description = "OTP rpc:call / rpc:cast sans-io state machine for the erly toolbo
 # and erly-erldist (DistMessage / DistEvent).
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 
 [dev-dependencies]

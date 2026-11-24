@@ -1815,7 +1815,7 @@ fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
             return ExitCode::from(EXIT_LOAD_ERROR);
         }
     };
-    let parsed = match erly_beam_format::ParsedBeam::parse(&container) {
+    let parsed = match erly_beam::ParsedBeam::parse(&container) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1873,9 +1873,9 @@ fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
             return ExitCode::from(EXIT_LOAD_ERROR);
         }
     };
-    match erly_beam_format::ParsedBeam::parse(&container) {
+    match erly_beam::ParsedBeam::parse(&container) {
         Ok(parsed) => {
-            if parsed.atom_encoding() == erly_beam_format::AtomEncoding::Latin1Obsolete {
+            if parsed.atom_encoding() == erly_beam::AtomEncoding::Latin1Obsolete {
                 eprintln!("error: obsolete Latin-1 Atom chunk");
                 return ExitCode::from(EXIT_LOAD_ERROR);
             }

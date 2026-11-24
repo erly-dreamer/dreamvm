@@ -26,15 +26,15 @@ mock = []
 mock-tokio = ["mock", "dep:tokio"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
 erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-etf = { workspace = true }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
-erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
+erly-beam = { workspace = true, features = ["companion"] }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }
 
@@ -46,7 +46,7 @@ libc = { workspace = true }
 # Dev-deps only: the layer rule applies to non-dev deps; erly-otp-harness
 # is excluded from the layer map, so check-layers does not fire on these.
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
-erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
+erly-etf = { workspace = true, features = ["consult"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }
 

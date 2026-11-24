@@ -15,8 +15,8 @@ description = "Read-only reader for OTP fprof binary trace files (`fprof.trace`)
 
 [dependencies]
 erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

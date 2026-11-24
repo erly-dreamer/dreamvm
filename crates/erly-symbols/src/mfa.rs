@@ -1,7 +1,7 @@
 //! Canonical `{Module, Function, Arity}` identity triple.
 
-use std::fmt::{self, Write as _};
-use std::str::FromStr;
+use core::fmt::{self, Write as _};
+use core::str::FromStr;
 
 use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
 
@@ -68,7 +68,7 @@ pub enum MfaParseError {
     /// A module or function atom token is not a valid [`Atom`].
     InvalidAtom(AtomError),
     /// The arity field is not a valid `u32`.
-    InvalidArity(std::num::ParseIntError),
+    InvalidArity(core::num::ParseIntError),
 }
 
 impl fmt::Display for MfaParseError {
@@ -81,8 +81,8 @@ impl fmt::Display for MfaParseError {
     }
 }
 
-impl std::error::Error for MfaParseError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for MfaParseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidAtom(e) => Some(e),
             Self::InvalidArity(e) => Some(e),

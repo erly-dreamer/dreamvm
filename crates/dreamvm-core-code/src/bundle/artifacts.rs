@@ -7,21 +7,23 @@
 //! extracting `-pa` / `-pz` directories from a parsed `vm.args`.
 //!
 //! - `.app` / `.app.src`: [`parse_app_resource`] (re-exports
-//!   `erly_app_resource::from_source_bytes`). Surfaces the
+//!   `erly_release::app_resource::from_source_bytes`). Surfaces the
 //!   `{application, Name, Properties}` shape: modules, dependencies, the `mod`
 //!   callback, env.
 //! - `sys.config` / `app.config`: [`parse_sys_config`] (re-exports
-//!   `erly_config::parse_sys_config`). Typed per-app environment with OTP
+//!   `erly_release::config::parse_sys_config`). Typed per-app environment with OTP
 //!   last-wins merge semantics.
-//! - `vm.args`: [`parse_vm_args`] (re-exports `erly_config::parse_vm_args`).
+//! - `vm.args`: [`parse_vm_args`] (re-exports `erly_release::config::parse_vm_args`).
 //!   Line-oriented BEAM startup flags.
 
 use std::path::PathBuf;
 
 // Re-export the typed parsers + values so DREAM consumers import from one
 // place (`dreamvm_core_code::*`) without naming the erly crates directly.
-pub use erly_app_resource::{App, AppResourceError, from_source_bytes as parse_app_resource};
-pub use erly_config::{
+pub use erly_release::app_resource::{
+    App, AppResourceError, from_source_bytes as parse_app_resource,
+};
+pub use erly_release::config::{
     SysConfig, SysConfigError, VmArgs, VmArgsError, parse_sys_config, parse_vm_args,
 };
 

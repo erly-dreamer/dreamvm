@@ -12,7 +12,7 @@ description = "Shared sans-io types for the erly dist-pool tier (blocking and to
 # See docs/crates/erly-dist.md for scope and design rationale.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

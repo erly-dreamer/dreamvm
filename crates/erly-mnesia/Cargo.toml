@@ -15,8 +15,8 @@ description = "Read-only reader for an offline mnesia data directory (schema.DAT
 [dependencies]
 erly-dets = { path = "../erly-dets", version = "0.1.0" }
 erly-disk-log = { path = "../erly-disk-log", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

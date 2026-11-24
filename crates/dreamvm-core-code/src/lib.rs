@@ -3334,7 +3334,7 @@ impl CodeModule {
         &mut self,
         cache_bytes: &[u8],
         atoms: &dreamvm_core_word::AtomTable,
-    ) -> Result<(), erly_gleam_cache::GleamCacheError> {
+    ) -> Result<(), erly_syntax::gleam_cache::GleamCacheError> {
         self.attach_gleam_cache_with_deps(cache_bytes, &[], atoms)
     }
 
@@ -3345,13 +3345,14 @@ impl CodeModule {
         cache_bytes: &[u8],
         dep_cache_bytes: &[&[u8]],
         atoms: &dreamvm_core_word::AtomTable,
-    ) -> Result<(), erly_gleam_cache::GleamCacheError> {
-        let iface = erly_gleam_cache::parse(cache_bytes)?;
+    ) -> Result<(), erly_syntax::gleam_cache::GleamCacheError> {
+        let iface = erly_syntax::gleam_cache::parse(cache_bytes)?;
         let mut parsed_deps = Vec::with_capacity(dep_cache_bytes.len());
         for &raw in dep_cache_bytes {
-            parsed_deps.push(erly_gleam_cache::parse(raw)?);
+            parsed_deps.push(erly_syntax::gleam_cache::parse(raw)?);
         }
-        let dep_refs: Vec<&erly_gleam_cache::ModuleInterface> = parsed_deps.iter().collect();
+        let dep_refs: Vec<&erly_syntax::gleam_cache::ModuleInterface> =
+            parsed_deps.iter().collect();
         self.type_table
             .attach_gleam_interface(&iface, &dep_refs, &self.exports, atoms);
         Ok(())

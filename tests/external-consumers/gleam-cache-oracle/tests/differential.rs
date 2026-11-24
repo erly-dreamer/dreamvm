@@ -71,14 +71,14 @@ fn gleam_decode(bytes: &[u8]) -> GleamModuleInterface {
 fn erly_and_gleam_agree_on_every_fixture() {
     for (name, bytes) in common::fixtures() {
         let gleam = gleam_decode(&bytes);
-        let erly = erly_gleam_cache::parse(&bytes)
+        let erly = erly_syntax::gleam_cache::parse(&bytes)
             .unwrap_or_else(|e| panic!("{name}: erly failed to decode: {e}"));
 
         assert_same_shape(&format!("{name}: decoding the fixture"), &erly, &gleam);
 
         // The second leg proves erly's *encoder* writes the fields the
         // decoder read, and exercises `encode` against `gleam-core`.
-        let reencoded = erly_gleam_cache::encode(&erly)
+        let reencoded = erly_syntax::gleam_cache::encode(&erly)
             .unwrap_or_else(|e| panic!("{name}: erly failed to encode: {e}"));
         let gleam_after: GleamModuleInterface =
             bitcode::deserialize(&reencoded).unwrap_or_else(|e| {
@@ -98,7 +98,7 @@ fn erly_and_gleam_agree_on_every_fixture() {
 fn erly_and_gleam_agree_field_by_field() {
     for (name, bytes) in common::fixtures() {
         let gleam = gleam_decode(&bytes);
-        let erly = erly_gleam_cache::parse(&bytes)
+        let erly = erly_syntax::gleam_cache::parse(&bytes)
             .unwrap_or_else(|e| panic!("{name}: erly failed to decode: {e}"));
 
         assert_eq!(erly.name, gleam.name.as_str(), "{name}: name");

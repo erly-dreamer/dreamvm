@@ -4106,7 +4106,7 @@ fn impl_erts_beamfile_chunk_2<'call>(
             return BifRet::err(BifErr::BadArg);
         };
         let chunk_id: [u8; 4] = [id_elems[0], id_elems[1], id_elems[2], id_elems[3]];
-        let Ok(beam) = erly_beam_format::ParsedBeam::parse(&bytes) else {
+        let Ok(beam) = erly_beam::ParsedBeam::parse(&bytes) else {
             drop(bytes);
             return env.ret_atom_str("undefined");
         };

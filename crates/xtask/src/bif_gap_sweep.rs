@@ -44,7 +44,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_test_toolchain::OtpInstallation;
-use erly_beam_format::ParsedBeam;
+use erly_beam::ParsedBeam;
 
 use crate::bounded::{BoundedCommandError, run_command_bounded};
 use crate::mfa_set::MfaSet;

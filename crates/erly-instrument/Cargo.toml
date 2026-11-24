@@ -13,8 +13,8 @@ description = "Read-only decoder for instrument:allocations and instrument:carri
 # salsa. Public surface declared in docs/crates/erly-trace.md.
 
 [dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -1,0 +1,41 @@
+[package]
+name = "erly-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Pure-Rust, sans-I/O BEAM ASTs, Core Erlang, specs, EDoc, behaviours, dialects, and structural module diffing."
+
+# Layer 2: sans-I/O format/syntax analysis crate (zero C dependencies, zero
+# tree-sitter, zero filesystem probing).
+
+[features]
+default = ["erlang"]
+erlang = ["dep:thiserror"]
+beam-diff = ["erlang", "dep:erly-beam"]
+elixir = ["erlang", "dep:thiserror"]
+gleam = ["dep:bitcode", "dep:serde", "dep:thiserror"]
+serde = ["dep:serde", "erly-symbols/serde", "erly-etf/serde", "erly-beam?/serde"]
+
+[dependencies]
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
+num-bigint = { workspace = true }
+erly-beam = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+bitcode = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+erly-beam = { workspace = true }
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+imbl = { version = "7", default-features = false, features = ["serde"] }
+bimap = { version = "0.6.3", features = ["serde"] }
+
+[lints]
+workspace = true

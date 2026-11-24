@@ -865,10 +865,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-gleam-cache"
-version = "0.1.0"
+name = "erly-etf"
+version = "0.1.0-dev"
+dependencies = [
+ "erly-symbols",
+ "flate2",
+ "smallvec",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "erly-symbols"
+version = "0.1.0-dev"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "erly-syntax"
+version = "0.1.0-dev"
 dependencies = [
  "bitcode",
+ "erly-etf",
+ "erly-symbols",
+ "num-bigint 0.4.6",
  "serde",
  "thiserror 2.0.18",
 ]
@@ -944,6 +964,7 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1154,7 +1175,7 @@ name = "gleam-cache-oracle"
 version = "0.0.0"
 dependencies = [
  "bitcode",
- "erly-gleam-cache",
+ "erly-syntax",
  "gleam-core",
  "serde",
 ]
@@ -3470,6 +3491,12 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zmij"

@@ -1,0 +1,30 @@
+{"1.0",
+ [
+  {"0.9", [
+    {load_object_code, {myapp, "1.0", [mod_a, mod_b, mod_c]}},
+    point_of_no_return,
+    {load, {mod_a, brutal_purge, brutal_purge}},
+    {load, {mod_b, soft_purge, soft_purge}},
+    {remove, {old_mod, brutal_purge, brutal_purge}},
+    {purge, [old_mod]},
+    {suspend, [mod_a, mod_b, {mod_c, 5000}, {mod_d, infinity}, {mod_e, default}]},
+    {code_change, [{mod_a, state_v2}]},
+    {code_change, up, [{mod_b, new_state}]},
+    {code_change, down, [{mod_c, old_state}]},
+    {resume, [mod_a, mod_b]},
+    {stop, [obsolete_proc]},
+    {start, [new_proc]},
+    {sync_nodes, sync_id_1, [node_a, node_b]},
+    {sync_nodes, sync_id_2, {my_mod, get_nodes, [arg1]}},
+    {apply, {my_mod, my_migration, [arg1, arg2]}},
+    restart_emulator
+  ]}
+ ],
+ [
+  {"0.9", [
+    {load_object_code, {myapp, "0.9", [mod_a]}},
+    point_of_no_return,
+    {load, {mod_a, brutal_purge, brutal_purge}},
+    restart_emulator
+  ]}
+ ]}.

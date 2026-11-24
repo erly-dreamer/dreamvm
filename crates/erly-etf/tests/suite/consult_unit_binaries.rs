@@ -1,0 +1,655 @@
+//! Unit tests for binary segments: integer, string, /utf8, explicit-size.
+
+use erly_etf::consult::{ParseErrorKind, Term, parse_term, print_term};
+
+#[test]
+fn binary_empty() {
+    assert_eq!(parse_term(b"<<>>."), Ok(Term::Binary(vec![])));
+}
+
+#[test]
+fn binary_single_byte() {
+    assert_eq!(parse_term(b"<<255>>."), Ok(Term::Binary(vec![255])));
+}
+
+#[test]
+fn binary_multiple_bytes() {
+    assert_eq!(parse_term(b"<<1,2,3>>."), Ok(Term::Binary(vec![1, 2, 3])));
+}
+
+#[test]
+fn binary_string_form() {
+    assert_eq!(
+        parse_term(b"<<\"hello\">>."),
+        Ok(Term::Binary(b"hello".to_vec()))
+    );
+}
+
+#[test]
+fn binary_string_utf8_specifier() {
+    // <<"hello"/utf8>> -> same bytes as raw "hello" since it's all ASCII
+    assert_eq!(
+        parse_term(b"<<\"hello\"/utf8>>."),
+        Ok(Term::Binary(b"hello".to_vec()))
+    );
+}
+
+#[test]
+fn binary_explicit_size_16bit() {
+    // <<256:16>> -> 2 bytes: 0x01, 0x00
+    assert_eq!(
+        parse_term(b"<<256:16>>."),
+        Ok(Term::Binary(vec![0x01, 0x00]))
+    );
+}
+
+#[test]
+fn binary_explicit_size_32bit() {
+    // <<0x01020304:32>> -> 4 bytes
+    assert_eq!(
+        parse_term(b"<<16909060:32>>."),
+        Ok(Term::Binary(vec![0x01, 0x02, 0x03, 0x04]))
+    );
+}
+
+#[test]
+fn binary_mixed_segments() {
+    // <<"AB", 0>> -> [65, 66, 0]
+    assert_eq!(
+        parse_term(b"<<\"AB\", 0>>."),
+        Ok(Term::Binary(vec![65, 66, 0]))
+    );
+}
+
+#[test]
+fn binary_byte_wraps_mod_256() {
+    // <<256>> -> the value 256 mod 256 = 0
+    assert_eq!(parse_term(b"<<256>>."), Ok(Term::Binary(vec![0])));
+}
+
+#[test]
+fn binary_unsupported_float_spec_rejected() {
+    // 1.0 is a float literal (not an integer), so the segment is unsupported.
+    let err = parse_term(b"<<1.0/float>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Default-size typed segments (F-0006a)
+// OTP default sizes: integer -> 8 bits, float -> 64 bits.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_integer_no_size_slash_integer() {
+    // <<1/integer>> -> same as <<1>> -> [1]
+    assert_eq!(parse_term(b"<<1/integer>>."), Ok(Term::Binary(vec![1])));
+}
+
+#[test]
+fn binary_integer_no_size_slash_big() {
+    // <<255/big>> -> default 8-bit big-endian unsigned -> [255]
+    assert_eq!(parse_term(b"<<255/big>>."), Ok(Term::Binary(vec![255])));
+}
+
+#[test]
+fn binary_integer_no_size_slash_unsigned() {
+    // <<42/unsigned>> -> [42]
+    assert_eq!(parse_term(b"<<42/unsigned>>."), Ok(Term::Binary(vec![42])));
+}
+
+#[test]
+fn binary_float_no_size_slash_float() {
+    // <<0.0/float>> -> 8 bytes of IEEE 754 big-endian zero
+    let result = parse_term(b"<<0.0/float>>.");
+    // 0.0 as f64 bits = 0x0000000000000000
+    assert!(
+        result.is_err(),
+        "0.0 is a float token, not integer -- should fail at segment parse"
+    );
+}
+
+#[test]
+fn binary_integer_slash_float_default_size() {
+    // <<1/float>> -> 64-bit IEEE 754 big-endian representation of 1.0
+    // 1.0_f64 bits = 0x3FF0000000000000
+    let expected = 1.0_f64.to_bits().to_be_bytes().to_vec();
+    assert_eq!(
+        parse_term(b"<<1/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<1/float>> should use the default 64-bit float size"
+    );
+}
+
+#[test]
+fn binary_integer_with_explicit_size_and_type_specifier() {
+    // <<255:8/big>> -> [255] (explicit size + type specifier, already supported)
+    assert_eq!(parse_term(b"<<255:8/big>>."), Ok(Term::Binary(vec![255])));
+}
+
+#[test]
+fn binary_negative_integer_segment() {
+    // <<-1>> -> OTP wraps: (-1 % 256 + 256) % 256 = 255
+    assert_eq!(parse_term(b"<<-1>>."), Ok(Term::Binary(vec![255])));
+}
+
+#[test]
+fn binary_non_byte_aligned_produces_bitbinary() {
+    // <<1:7>> is a 7-bit bitstring: value 1 packed MSB-first into the top of
+    // a byte -> 0b0000001 in bits 6..0 -> 0b00000010 = 0x02, with 7 bits
+    // significant. erly_etf::BitBinary already models this shape.
+    let term = parse_term(b"<<1:7>>.").unwrap();
+    match &term {
+        Term::BitBinary(bb) => {
+            assert_eq!(bb.bytes(), &[0x02]);
+            assert_eq!(bb.bits_in_last_byte(), 7);
+        }
+        other => panic!("expected BitBinary, got {other:?}"),
+    }
+}
+
+#[test]
+fn unterminated_binary() {
+    let err = parse_term(b"<<1,2,3.").unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::UnterminatedBinary
+                | ParseErrorKind::UnexpectedToken { .. }
+                | ParseErrorKind::BadBinarySegment { .. }
+        ),
+        "expected binary error, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: /binary, /bits, /bitstring on an integer is a badarg in OTP
+// OTP eval_bits.erl:169-175: bit_size(Val) raises badarg for integer Val.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_integer_slash_binary_rejected() {
+    // <<1/binary>> -- OTP raises badarg; we must surface a typed error.
+    let err = parse_term(b"<<1/binary>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1/binary>>, got {err:?}"
+    );
+}
+
+#[test]
+fn binary_integer_slash_bits_rejected() {
+    let err = parse_term(b"<<1/bits>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1/bits>>, got {err:?}"
+    );
+}
+
+#[test]
+fn binary_integer_slash_bitstring_rejected() {
+    let err = parse_term(b"<<1/bitstring>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1/bitstring>>, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: <<V:N/float>> -- integer value with explicit size and /float type
+// OTP erl_bits.erl:155-156, eval_bits.erl:167-168.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_integer_explicit_32_float() {
+    // <<1:32/float>> -> 4 bytes, 32-bit big-endian IEEE 754 float for 1.0
+    let expected = (1.0_f32).to_bits().to_be_bytes().to_vec();
+    assert_eq!(
+        parse_term(b"<<1:32/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<1:32/float>> should produce 4 bytes of 32-bit IEEE 754 float"
+    );
+}
+
+#[test]
+fn binary_integer_explicit_64_float() {
+    // <<1:64/float>> -> 8 bytes, 64-bit big-endian IEEE 754 float for 1.0
+    let expected = (1.0_f64).to_bits().to_be_bytes().to_vec();
+    assert_eq!(
+        parse_term(b"<<1:64/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<1:64/float>> should produce 8 bytes of 64-bit IEEE 754 float"
+    );
+}
+
+#[test]
+fn binary_integer_explicit_64_float_zero() {
+    // <<0:64/float>> -> 8 zero bytes
+    let expected = vec![0u8; 8];
+    assert_eq!(
+        parse_term(b"<<0:64/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<0:64/float>> should produce 8 zero bytes"
+    );
+}
+
+#[test]
+fn binary_float_explicit_bad_size_rejected() {
+    // <<1:24/float>> -- 24 bits is not a valid IEEE 754 width.
+    let err = parse_term(b"<<1:24/float>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1:24/float>>, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0003b: <<V:16/float>> -- IEEE 754 half-precision (binary16).
+// OTP encodes 16-bit float segments through `f32_to_f16`
+// (erts/emulator/beam/erl_bits.c), NOT a numeric truncation of the value.
+// This parser only accepts INTEGER-valued segments (coerced to float), so the
+// end-to-end tests here use integer literals; the fractional / subnormal /
+// rounding cases live in the `f64_to_f16_bits` unit tests inside parse.rs.
+// Every expected byte pair below was confirmed against live `erl`:
+//   <<V:16/float>> = <<A,B>>  for V in {1, -2, 65504, 0, 100000}.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_float_16_one() {
+    // <<1:16/float>> -> integer 1 coerced to float, half-precision 1.0 = 0x3C00.
+    // This is the exact case the audit found broken: the old truncation
+    // emitted [0x00, 0x01] instead of the IEEE binary16 1.0 = 0x3C00.
+    assert_eq!(
+        parse_term(b"<<1:16/float>>."),
+        Ok(Term::Binary(vec![0x3C, 0x00])),
+        "<<1:16/float>> must coerce int 1 to binary16 1.0, not emit 0x0001"
+    );
+}
+
+#[test]
+fn binary_float_16_negative_two() {
+    // <<-2:16/float>> -> half-precision -2.0 = 0xC000 big-endian (sign bit set).
+    assert_eq!(
+        parse_term(b"<<-2:16/float>>."),
+        Ok(Term::Binary(vec![0xC0, 0x00])),
+        "<<-2:16/float>> must be IEEE binary16 -2.0 (sign bit set)"
+    );
+}
+
+#[test]
+fn binary_float_16_max_half() {
+    // <<65504:16/float>> -> largest finite half = 0x7BFF big-endian.
+    assert_eq!(
+        parse_term(b"<<65504:16/float>>."),
+        Ok(Term::Binary(vec![0x7B, 0xFF])),
+        "<<65504:16/float>> must be the max finite binary16 value"
+    );
+}
+
+#[test]
+fn binary_float_16_zero() {
+    // <<0:16/float>> -> +0.0 = 0x0000 big-endian.
+    assert_eq!(
+        parse_term(b"<<0:16/float>>."),
+        Ok(Term::Binary(vec![0x00, 0x00])),
+        "<<0:16/float>> must be binary16 +0.0"
+    );
+}
+
+#[test]
+fn binary_float_16_overflow_to_infinity() {
+    // <<100000:16/float>> -> 1e5 exceeds the half-precision range and OTP
+    // overflows to +infinity = 0x7C00 big-endian (matching f32_to_f16).
+    assert_eq!(
+        parse_term(b"<<100000:16/float>>."),
+        Ok(Term::Binary(vec![0x7C, 0x00])),
+        "<<100000:16/float>> must overflow to binary16 +infinity"
+    );
+}
+
+#[test]
+fn binary_float_16_little_endian() {
+    // <<1:16/float-little>> -> 0x3C00 byte-reversed = [0x00, 0x3C].
+    assert_eq!(
+        parse_term(b"<<1:16/float-little>>."),
+        Ok(Term::Binary(vec![0x00, 0x3C])),
+        "<<1:16/float-little>> must byte-reverse the big-endian binary16"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0004: /utf8 segment -- value must be in 0..=0x10FFFF before u32 cast
+// OTP erts/emulator/beam/erl_bits.c::erts_bs_put_utf8 raises badarg for
+// out-of-range values.  `value as u32` would silently truncate 2^32 -> 0.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_utf8_2pow32_rejected() {
+    // <<4294967296/utf8>> -- 2^32 is out of Unicode range; must be an error,
+    // not <<0>> (which `value as u32` truncation would produce).
+    let err = parse_term(b"<<4294967296/utf8>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<4294967296/utf8>>, got {err:?}"
+    );
+}
+
+#[test]
+fn binary_utf8_negative_one_rejected() {
+    // <<-1/utf8>> -- negative values are not valid Unicode codepoints.
+    let err = parse_term(b"<<-1/utf8>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<-1/utf8>>, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// utf16 / utf32, signed, little / native, and sub-byte segments.
+//
+// Construction semantics mirror OTP's eval_bits:expr_grp/3 (the evaluator
+// erl_parse:parse_term/1 runs over a `<<...>>` literal). Expected bytes are
+// hand-computed from the Erlang binary-syntax rules.
+// ---------------------------------------------------------------------------
+
+fn bits(term: &Term) -> (&[u8], u8) {
+    match term {
+        Term::BitBinary(bb) => (bb.bytes(), bb.bits_in_last_byte()),
+        other => panic!("expected BitBinary, got {other:?}"),
+    }
+}
+
+#[test]
+fn binary_explicit_size_16bit_big_and_little() {
+    // 300 = 0x012C. Big-endian: [0x01, 0x2C]. Little-endian: byte-reversed.
+    assert_eq!(
+        parse_term(b"<<300:16>>."),
+        Ok(Term::Binary(vec![0x01, 0x2C]))
+    );
+    assert_eq!(
+        parse_term(b"<<300:16/little>>."),
+        Ok(Term::Binary(vec![0x2C, 0x01]))
+    );
+    assert_eq!(
+        parse_term(b"<<300:16/big>>."),
+        Ok(Term::Binary(vec![0x01, 0x2C]))
+    );
+}
+
+#[test]
+fn binary_signed_negative_segment() {
+    // -1 in 8 bits is 0xFF (two's complement); `signed` is accepted and does
+    // not change the constructed bytes vs the default unsigned emission.
+    assert_eq!(
+        parse_term(b"<<-1:8/signed>>."),
+        Ok(Term::Binary(vec![0xFF]))
+    );
+    assert_eq!(parse_term(b"<<-1:8>>."), Ok(Term::Binary(vec![0xFF])));
+    // -2 = 0xFFFE big-endian, byte-reversed for little.
+    assert_eq!(
+        parse_term(b"<<-2:16/big-signed>>."),
+        Ok(Term::Binary(vec![0xFF, 0xFE]))
+    );
+    assert_eq!(
+        parse_term(b"<<-2:16/little-signed>>."),
+        Ok(Term::Binary(vec![0xFE, 0xFF]))
+    );
+}
+
+#[test]
+fn binary_native_endianness_resolves_to_host() {
+    // `native` resolves to the host byte order. The build targets are
+    // little-endian, so <<300:16/native>> == <<300:16/little>>.
+    let native = parse_term(b"<<300:16/native>>.").unwrap();
+    if cfg!(target_endian = "little") {
+        assert_eq!(native, Term::Binary(vec![0x2C, 0x01]));
+    } else {
+        assert_eq!(native, Term::Binary(vec![0x01, 0x2C]));
+    }
+}
+
+#[test]
+fn binary_utf16_char_literal() {
+    // <<$A/utf16>> -> codepoint 65 as big-endian UTF-16 -> [0x00, 0x41].
+    assert_eq!(
+        parse_term(b"<<$A/utf16>>."),
+        Ok(Term::Binary(vec![0x00, 0x41]))
+    );
+    assert_eq!(
+        parse_term(b"<<$A/utf16-little>>."),
+        Ok(Term::Binary(vec![0x41, 0x00]))
+    );
+}
+
+#[test]
+fn binary_utf16_surrogate_pair() {
+    // U+1F600 encodes as the UTF-16 surrogate pair D83D DE00 (big-endian).
+    assert_eq!(
+        parse_term(b"<<128512/utf16>>."),
+        Ok(Term::Binary(vec![0xD8, 0x3D, 0xDE, 0x00]))
+    );
+}
+
+#[test]
+fn binary_utf32_char_literal() {
+    // <<$A/utf32>> -> codepoint 65 as big-endian UTF-32 -> [0,0,0,65].
+    assert_eq!(
+        parse_term(b"<<$A/utf32>>."),
+        Ok(Term::Binary(vec![0x00, 0x00, 0x00, 0x41]))
+    );
+    assert_eq!(
+        parse_term(b"<<$A/utf32-little>>."),
+        Ok(Term::Binary(vec![0x41, 0x00, 0x00, 0x00]))
+    );
+}
+
+#[test]
+fn binary_string_utf16() {
+    // <<"AB"/utf16>> -> [0x00,0x41, 0x00,0x42].
+    assert_eq!(
+        parse_term(b"<<\"AB\"/utf16>>."),
+        Ok(Term::Binary(vec![0x00, 0x41, 0x00, 0x42]))
+    );
+}
+
+#[test]
+fn binary_sub_byte_produces_bitbinary() {
+    // <<5:3>> -> value 5 = 0b101 packed MSB-first into the top of a byte ->
+    // 0b10100000 = 0xA0, 3 significant bits.
+    let t = parse_term(b"<<5:3>>.").unwrap();
+    assert_eq!(bits(&t), (&[0xA0u8][..], 3));
+}
+
+#[test]
+fn binary_single_bit_segments() {
+    // <<1:1, 0:1, 1:1>> -> bits 1,0,1 -> 0b10100000 = 0xA0, 3 bits.
+    let t = parse_term(b"<<1:1,0:1,1:1>>.").unwrap();
+    assert_eq!(bits(&t), (&[0xA0u8][..], 3));
+}
+
+#[test]
+fn binary_sub_byte_multibyte() {
+    // <<300:12>> -> 12-bit big-endian: 0x12C -> 0001 0010 1100 packed
+    // MSB-first -> [0x12, 0xC0] with 4 significant bits in the last byte.
+    let t = parse_term(b"<<300:12>>.").unwrap();
+    assert_eq!(bits(&t), (&[0x12u8, 0xC0][..], 4));
+}
+
+#[test]
+fn binary_mixed_full_and_partial_bytes() {
+    // <<1, 2, 5:3>> -> two full bytes then a 3-bit partial byte.
+    let t = parse_term(b"<<1,2,5:3>>.").unwrap();
+    assert_eq!(bits(&t), (&[0x01u8, 0x02, 0xA0][..], 3));
+}
+
+#[test]
+fn binary_whole_bytes_after_a_partial_byte() {
+    // The reverse of binary_mixed_full_and_partial_bytes: a 3-bit segment
+    // first, so every following whole byte straddles a byte boundary.
+    // Bits: 101 | 00000001 | 00000010 -> 10100000 00100000 010 ->
+    // [0xA0, 0x20, 0x40] with 3 significant bits in the last byte.
+    let t = parse_term(b"<<5:3,1,2>>.").unwrap();
+    assert_eq!(bits(&t), (&[0xA0u8, 0x20, 0x40][..], 3));
+}
+
+#[test]
+fn binary_string_after_a_partial_byte() {
+    // Same straddling path reached through a string segment rather than
+    // integer segments. Bits: 1 | 'a' (0x61) | 'b' (0x62) ->
+    // 1 01100001 01100010 -> 10110000 10110001 0 -> [0xB0, 0xB1, 0x00]
+    // with 1 significant bit in the last byte.
+    let t = parse_term(br#"<<1:1,"ab">>."#).unwrap();
+    assert_eq!(bits(&t), (&[0xB0u8, 0xB1, 0x00][..], 1));
+}
+
+#[test]
+fn binary_unit_multiplies_size() {
+    // <<300:8/unit:2>> -> effective 8*2 = 16 bits -> [0x01, 0x2C].
+    assert_eq!(
+        parse_term(b"<<300:8/unit:2>>."),
+        Ok(Term::Binary(vec![0x01, 0x2C]))
+    );
+    // <<1:2/unit:8>> -> effective 16 bits -> [0x00, 0x01].
+    assert_eq!(
+        parse_term(b"<<1:2/unit:8>>."),
+        Ok(Term::Binary(vec![0x00, 0x01]))
+    );
+}
+
+#[test]
+fn binary_float_little_endian() {
+    // <<1:32/float-little>> -> 32-bit IEEE 754 for 1.0, byte-reversed.
+    let mut be = (1.0_f32).to_bits().to_be_bytes().to_vec();
+    be.reverse();
+    assert_eq!(parse_term(b"<<1:32/float-little>>."), Ok(Term::Binary(be)));
+}
+
+// ---- Round-trip: parse -> print -> parse produces the same term. ----
+
+#[test]
+fn binary_bitbinary_round_trips() {
+    for src in [
+        b"<<5:3>>.".as_slice(),
+        b"<<1:1,0:1,1:1>>.".as_slice(),
+        b"<<300:12>>.".as_slice(),
+        b"<<1,2,5:3>>.".as_slice(),
+        b"<<1:7>>.".as_slice(),
+    ] {
+        let term = parse_term(src).unwrap();
+        let printed = print_term(&term);
+        let reparsed = parse_term(format!("{printed}.").as_bytes()).unwrap();
+        assert_eq!(reparsed, term, "round-trip failed for {printed}");
+    }
+}
+
+// ---- Rejections: shapes OTP does not accept. ----
+
+#[test]
+fn binary_utf_with_size_rejected() {
+    // utf types accept no size (OTP erl_bits.erl check_size_unit).
+    let err = parse_term(b"<<65:8/utf8>>.").unwrap_err();
+    assert!(matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }));
+}
+
+#[test]
+fn binary_integer_unit_without_size_rejected() {
+    // A unit with no explicit size is a check_unit error for integer segments.
+    let err = parse_term(b"<<1/integer-unit:2>>.").unwrap_err();
+    assert!(matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }));
+}
+
+#[test]
+fn binary_little_sub_byte_multibyte_deferred() {
+    // Little/native endianness with a non-byte-multiple size > 8 bits is the
+    // one deferred corner.
+    let err = parse_term(b"<<300:12/little>>.").unwrap_err();
+    assert!(matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }));
+}
+
+#[test]
+fn binary_conflicting_specifiers_rejected() {
+    for src in [
+        b"<<1:16/big-little>>.".as_slice(),
+        b"<<1:8/signed-unsigned>>.".as_slice(),
+        b"<<1:8/integer-float>>.".as_slice(),
+    ] {
+        let err = parse_term(src).unwrap_err();
+        assert!(
+            matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+            "expected BadBinarySegment for {}",
+            String::from_utf8_lossy(src)
+        );
+    }
+}
+
+#[test]
+fn binary_segment_bit_size_is_capped() {
+    // `<<1:99999999999999999>>.` is twenty-three bytes of source that used
+    // to reach `emit_int_bits` and abort the process on the allocation:
+    // `Size * Unit` was only checked for arithmetic overflow, never for
+    // magnitude. The source names the output size, so without a bound the
+    // amplification is unlimited.
+    let err = parse_term(b"<<1:99999999999999999>>.").unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: 99_999_999_999_999_999,
+            limit: 1 << 20,
+        }
+    );
+
+    // The same for a size that stays small but multiplies past the cap
+    // through `unit:`, and for the float path, which resolves its effective
+    // size the same way.
+    let err = parse_term(b"<<1:1000000/unit:8>>.").unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: 8_000_000,
+            limit: 1 << 20,
+        }
+    );
+    let err = parse_term(b"<<1:100000000/float>>.").unwrap_err();
+    assert!(matches!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge { .. }
+    ));
+}
+
+#[test]
+fn a_segment_size_past_usize_reports_the_same_cap_error() {
+    // `Size * Unit` beyond `usize` used to fail the `checked_mul` and surface
+    // as the vaguer `BadBinarySegment`, so the *largest* requests were the
+    // ones a caller matching `BinarySegmentTooLarge` missed. The product is
+    // taken in `u128` now, and the reported figure is what the source asked
+    // for rather than a saturated stand-in.
+    let source = format!("<<1:{}/unit:256>>.", usize::MAX);
+    let err = parse_term(source.as_bytes()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: usize::MAX as u128 * 256,
+            limit: 1 << 20,
+        }
+    );
+}
+
+#[test]
+fn binary_segment_at_the_cap_is_accepted() {
+    // The cap admits exactly one megabit -- 128 KiB of output -- and the
+    // next bit is rejected. Both sides are exercised so a future change to
+    // the constant cannot silently move only one of them.
+    let at_cap = parse_term(format!("<<1:{}>>.", 1u32 << 20).as_bytes()).expect("cap accepted");
+    assert!(matches!(at_cap, Term::Binary(ref b) if b.len() == 128 * 1024));
+
+    let err = parse_term(format!("<<1:{}>>.", (1u32 << 20) + 1).as_bytes()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: (1 << 20) + 1,
+            limit: 1 << 20,
+        }
+    );
+}

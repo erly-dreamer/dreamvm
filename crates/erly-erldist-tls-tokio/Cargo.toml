@@ -17,7 +17,7 @@ description = "TLS adapter for the erly-erldist distribution state machine (toki
 # See docs/crates/erly-dist.md for scope, lifecycle, open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
@@ -35,7 +35,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-etf = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 if-addrs = { workspace = true }
 # rcgen for in-memory cert generation in unit tests.

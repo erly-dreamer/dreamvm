@@ -4,8 +4,10 @@
 //! and are carried verbatim. Wire-format-only shapes (`BigInt`,
 //! `Export`, `NewFun`, `EtfFloat`) live here.
 
-use std::fmt;
-use std::hash::{Hash, Hasher};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+use core::hash::{Hash, Hasher};
 
 use erly_symbols::{Atom, Pid, Port, Ref};
 
@@ -432,16 +434,16 @@ impl Drop for Term {
 }
 
 enum DropFrame {
-    Terms(std::vec::IntoIter<Term>),
+    Terms(alloc::vec::IntoIter<Term>),
     List {
-        elements: std::vec::IntoIter<Term>,
+        elements: alloc::vec::IntoIter<Term>,
         tail: Option<Term>,
     },
     Map {
-        pairs: std::vec::IntoIter<(Term, Term)>,
+        pairs: alloc::vec::IntoIter<(Term, Term)>,
         value: Option<Term>,
     },
-    NativeRecord(std::vec::IntoIter<(Atom, Term)>),
+    NativeRecord(alloc::vec::IntoIter<(Atom, Term)>),
 }
 
 impl DropFrame {
@@ -465,20 +467,20 @@ impl DropFrame {
 
 fn take_drop_frame(term: &mut Term) -> Option<DropFrame> {
     match term {
-        Term::Tuple(elements) => Some(DropFrame::Terms(std::mem::take(elements).into_iter())),
+        Term::Tuple(elements) => Some(DropFrame::Terms(core::mem::take(elements).into_iter())),
         Term::List { elements, tail } => Some(DropFrame::List {
-            elements: std::mem::take(elements).into_iter(),
-            tail: Some(std::mem::replace(tail.as_mut(), Term::Nil)),
+            elements: core::mem::take(elements).into_iter(),
+            tail: Some(core::mem::replace(tail.as_mut(), Term::Nil)),
         }),
         Term::Map(pairs) => Some(DropFrame::Map {
-            pairs: std::mem::take(pairs).into_iter(),
+            pairs: core::mem::take(pairs).into_iter(),
             value: None,
         }),
         Term::NativeRecord(record) => Some(DropFrame::NativeRecord(
-            std::mem::take(&mut record.fields).into_iter(),
+            core::mem::take(&mut record.fields).into_iter(),
         )),
         Term::NewFun(fun) => Some(DropFrame::Terms(
-            std::mem::take(&mut fun.free_vars).into_iter(),
+            core::mem::take(&mut fun.free_vars).into_iter(),
         )),
         Term::SmallInteger(_)
         | Term::Integer(_)
@@ -1136,7 +1138,7 @@ fn hash_term<H: Hasher>(term: &Term, state: &mut H, observe: &mut impl FnMut(usi
     let mut current = Some(term);
 
     while let Some(term) = current {
-        std::mem::discriminant(term).hash(state);
+        core::mem::discriminant(term).hash(state);
         match term {
             Term::SmallInteger(value) => value.hash(state),
             Term::Integer(value) => value.hash(state),
@@ -1323,13 +1325,13 @@ impl Hash for EtfFloat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NonFiniteFloatError;
 
-impl std::fmt::Display for NonFiniteFloatError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NonFiniteFloatError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("EtfFloat requires a finite f64 value (not NaN or Infinity)")
     }
 }
 
-impl std::error::Error for NonFiniteFloatError {}
+impl core::error::Error for NonFiniteFloatError {}
 
 impl TryFrom<f64> for EtfFloat {
     type Error = NonFiniteFloatError;
@@ -1362,8 +1364,8 @@ impl<'de> serde::Deserialize<'de> for EtfFloat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidBitCountError(pub u8);
 
-impl std::fmt::Display for InvalidBitCountError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for InvalidBitCountError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "bits_in_last_byte {} is invalid (must be 1..=8, or 0 only for empty bytes)",
@@ -1372,7 +1374,7 @@ impl std::fmt::Display for InvalidBitCountError {
     }
 }
 
-impl std::error::Error for InvalidBitCountError {}
+impl core::error::Error for InvalidBitCountError {}
 
 /// Sign of a [`BigInt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1394,7 +1396,7 @@ pub enum Sign {
 /// The [`Default`] value is the empty bitstring `<<>>` (no bytes, zero
 /// significant bits), which satisfies the construction rule above. It
 /// exists so an owned bitstring can be moved out of a [`Term`] with
-/// [`std::mem::take`]; see [`crate::into_bit_binary`].
+/// [`core::mem::take`]; see [`crate::into_bit_binary`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(into = "BitBinaryParts"))]

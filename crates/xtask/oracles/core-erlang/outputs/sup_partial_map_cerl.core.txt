@@ -1,0 +1,74 @@
+module 'sup_partial_map_cerl' ['init'/1,
+			       'module_info'/0,
+			       'module_info'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[101|[114|[108|[121|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[115|[117|[112|[95|[112|[97|[114|[116|[105|[97|[108|[95|[109|[97|[112|[95|[99|[101|[114|[108|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}],
+		%% Line 12
+		'behaviour' =
+		    %% Line 12
+		    ['supervisor']]
+'init'/1 =
+    %% Line 15
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'init',1}}] ) of
+	      <Shutdown> when 'true' ->
+		  let <SupFlags> = ~{'strategy'=>'one_for_one'}~
+		  in  let <_2> =
+			  ~{%% Line 18
+			   'id'=>'my_worker',%% Line 19
+					     'start'=>{'my_worker','start_link',[]},%% Line 20
+										    'restart'=>'permanent',%% Line 21
+													   'shutdown'=>Shutdown,%% Line 22
+																'type'=>'worker',%% Line 23
+																		 'modules'=>['my_worker']}~
+		      in  let <ChildSpecs> =
+			      [%% Line 18
+			       _2|%% Line 24
+				  []]
+			  in  %% Line 25
+			      {'ok',{SupFlags,ChildSpecs}}
+	      ( <_4> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_4}
+			     -| [{'function',{'init',1}}] ))
+		      -| [{'function',{'init',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'init',1}}] )
+      -| [{'function',{'init',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_partial_map_cerl')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_partial_map_cerl', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end

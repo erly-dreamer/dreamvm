@@ -28,23 +28,33 @@ use crate::kind::AtomKind;
 /// Five-knob widening configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WideningParams {
+    /// Maximum finite set cardinality before widening.
     pub set_size_limit: u32,
+    /// Maximum distinct tuple arity variants before widening.
     pub tuple_arity_widen: u32,
+    /// Maximum recursive type unfolding depth.
     pub expand_depth: u32,
+    /// Maximum total BDD nodes allocated during expansion.
     pub expand_limit: u32,
+    /// Solver fixed-point iteration budget.
     pub solver_iteration_limit: u32,
 }
 
 /// A named preset that maps to a fixed [`WideningParams`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WideningPreset {
+    /// Aggressive widening for fast convergence.
     Tight,
+    /// Balanced default widening thresholds.
     Default,
+    /// Permissive thresholds retaining larger unions and deeper expansion.
     Loose,
+    /// Thresholds tuned for Dialyzer compatibility.
     DialyzerCompat,
 }
 
 impl WideningPreset {
+    /// Return the concrete [`WideningParams`] for this preset.
     pub fn params(self) -> WideningParams {
         match self {
             WideningPreset::Tight => WideningParams {

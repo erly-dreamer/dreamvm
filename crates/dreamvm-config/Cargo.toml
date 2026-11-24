@@ -12,8 +12,6 @@ workspace = true
 
 [dependencies]
 # sys.config / .app / vm.args term parsers (sans-io).
-erly-config = { workspace = true }
-erly-app-resource = { workspace = true }
 erly-etf = { workspace = true }
 erly-release = { workspace = true }
 erly-symbols = { workspace = true }

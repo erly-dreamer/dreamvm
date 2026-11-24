@@ -53,7 +53,7 @@ use dreamvm_core_word::{
     SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
     TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
 };
-use erly_term_hash::{
+use erly_symbols::term_hash::{
     BigInteger, BitString as HashBitString, HashError, TermSource, TermView, make_hash2,
 };
 

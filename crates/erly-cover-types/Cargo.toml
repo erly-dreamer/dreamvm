@@ -13,7 +13,7 @@ description = "Shared coverage data model (CoverageSnapshot), factored low so re
 # erly-erl-rewrite (tier 3) for the branch-label types.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-erl-rewrite = { path = "../erly-erl-rewrite", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-syntax = { workspace = true }
 
 [lints]

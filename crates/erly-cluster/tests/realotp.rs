@@ -80,7 +80,7 @@ fn load_companion_on_peer(
     otp_major: u32,
     timeout: Duration,
 ) {
-    let beam = erly_companion_beams::all()
+    let beam = erly_beam::companion::all()
         .iter()
         .find(|b| b.otp_major == otp_major)
         .unwrap_or_else(|| panic!("no companion beam for OTP {otp_major}"));

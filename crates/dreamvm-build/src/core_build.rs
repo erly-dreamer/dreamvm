@@ -3,7 +3,7 @@
 //!
 //! Validates compiled `.beam` files directly through
 //! [`dreamvm_core_code::beam_loader::load_beam_module`] and `.app` manifests
-//! through [`erly_app_resource::from_source_bytes`], emitting deterministic ZIP
+//! through [`erly_release::app_resource::from_source_bytes`], emitting deterministic ZIP
 //! archives (`Stored` by default, optional `Deflated`) with a canonical
 //! `.dreamvm/index` manifest and SHA-256 entry digests without depending on
 //! `dreamvm-code-server`.
@@ -21,7 +21,7 @@ use dreamvm_core_code::{
     validate_application_archive, validate_application_identity,
 };
 use dreamvm_core_word::AtomTable;
-use erly_app_resource::{Vsn, from_source_bytes as parse_app_resource};
+use erly_release::app_resource::{Vsn, from_source_bytes as parse_app_resource};
 use sha2::{Digest, Sha256};
 
 /// Canonical header line for generated `.dreamvm/index` manifests.

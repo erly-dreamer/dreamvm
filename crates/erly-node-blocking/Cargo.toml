@@ -15,8 +15,8 @@ description = "Rust-side BEAM node (Mode B/C): listener, peer registry, mailboxe
 # sequential drive loop at v0.1.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 # The NodeSubstrate seam (ADR 0034): the canonical home for the SendTarget /
 # LinkTarget / GenCallEnvelope / GenCallTag value types this crate re-exports,
 # and the trait this crate implements (`impl NodeSubstrate for Node`).

@@ -730,7 +730,7 @@ fn local_native_record_creation_requires_its_definition_before_loading() {
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk record loader scratch");
     let original = dreamvm_test_fixtures::fixture_bytes("native_records");
-    let parsed = erly_beam_format::ParsedBeam::parse(original).expect("valid BEAM container");
+    let parsed = erly_beam::ParsedBeam::parse(original).expect("valid BEAM container");
     let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
     let module = dreamvm_core_code::beam_loader::load_beam_module(original, &atoms)
         .expect("valid record definitions");

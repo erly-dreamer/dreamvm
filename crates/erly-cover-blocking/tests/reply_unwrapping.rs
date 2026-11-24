@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use erly_companion_beams::COMPANION_PROTOCOL_VSN;
+use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_cover_blocking::{
     AnchorPolicy, CoverClientError, CoverConfig, CoverPath, CoverSession, CoverageMode,
     ModuleFilter,

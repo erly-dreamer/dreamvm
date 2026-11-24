@@ -120,7 +120,7 @@ pub enum BeamEnvMode {
 #[derive(Debug)]
 pub(crate) struct LoadedSysConfig {
     pub(crate) display: String,
-    pub(crate) config: erly_config::SysConfig,
+    pub(crate) config: erly_release::config::SysConfig,
 }
 
 /// Internal launch scratchpad mutated during boot, separated from the operator-facing
@@ -271,8 +271,8 @@ pub struct DaemonArgs {
 
 #[derive(Debug, Clone)]
 pub(crate) struct EffectiveFlags {
-    pub(super) vm_args: Option<erly_config::VmArgs>,
-    pub(super) inline: erly_config::VmArgs,
+    pub(super) vm_args: Option<erly_release::config::VmArgs>,
+    pub(super) inline: erly_release::config::VmArgs,
 }
 
 impl EffectiveFlags {
@@ -285,11 +285,11 @@ impl EffectiveFlags {
         Ok(Self { vm_args, inline })
     }
 
-    pub(super) fn combined_runtime_vm_args(&self) -> erly_config::VmArgs {
+    pub(super) fn combined_runtime_vm_args(&self) -> erly_release::config::VmArgs {
         let mut combined = self
             .vm_args
             .clone()
-            .unwrap_or(erly_config::VmArgs { flags: Vec::new() });
+            .unwrap_or(erly_release::config::VmArgs { flags: Vec::new() });
         combined.flags.extend(
             self.inline
                 .flags

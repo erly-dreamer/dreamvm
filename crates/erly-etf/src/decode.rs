@@ -4,9 +4,20 @@
 //! 131 version byte; [`decode_term`] decodes one term with no prefix
 //! and returns the unread tail (used by the distribution layer).
 
+use alloc::boxed::Box;
+#[cfg(not(feature = "std"))]
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(not(feature = "std"))]
+use core::hash::{Hash as _, Hasher as _};
+#[cfg(feature = "std")]
 use std::collections::HashMap;
+#[cfg(feature = "std")]
 use std::collections::hash_map::{Entry, RandomState};
+#[cfg(feature = "std")]
 use std::hash::BuildHasher as _;
+#[cfg(feature = "std")]
 use std::io::Read as _;
 
 use erly_symbols::{ConstructionError, Pid, Port, Ref};
@@ -17,16 +28,18 @@ use crate::error::DecodeError;
 use crate::term::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign};
 
 // ETF version prefix byte.
-const VERSION_BYTE: u8 = 131;
+pub(crate) const VERSION_BYTE: u8 = 131;
 
 // Maximum declared decompressed size for COMPRESSED terms. This is an erly
 // resource policy, not an absolute OTP limit: OTP takes a slower sizing path
 // for larger declarations. The fixed cap keeps this format-layer API from
 // making unbounded allocations.
+#[cfg(feature = "std")]
 const MAX_COMPRESSED_DECODED: usize = 32 * 1024 * 1024;
 
 // Inflate through a small stack buffer so the declared size does not become
 // an allocation request before the compressed stream has produced anything.
+#[cfg(feature = "std")]
 const COMPRESSED_DECODE_CHUNK: usize = 8 * 1024;
 
 // Maximum LARGE_BIG_EXT digit-byte count, matching OTP's
@@ -35,10 +48,10 @@ const COMPRESSED_DECODE_CHUNK: usize = 8 * 1024;
 // per `erl_term.h:466` and sizeof(ErtsDigit) = 8 (ErtsDigit = Uint per
 // big.h:29), so the byte cap is 65535 * 8 = 524280. We use the 64-bit
 // value as the canonical reference per the mise.toml-pinned toolchain.
-const LARGE_BIG_DIGIT_BYTE_CAP: usize = 65535 * 8;
+pub(crate) const LARGE_BIG_DIGIT_BYTE_CAP: usize = 65535 * 8;
 
 // Tag byte constants matching the OTP spec.
-mod tag {
+pub(crate) mod tag {
     pub const RECORD_EXT: u8 = 67;
     pub const COMPRESSED: u8 = 80;
     pub const ATOM_CACHE_REF: u8 = 82;
@@ -128,13 +141,13 @@ pub fn decode_term_resolving_cache_refs<'a>(
 // Internal decoder
 // ---------------------------------------------------------------------------
 
-struct Decoder<'a, 'b> {
+pub(crate) struct Decoder<'a, 'b> {
     buf: &'a [u8],
     pos: usize,
     /// When present, `ATOM_CACHE_REF` (tag 82) is resolved inline using
     /// this per-message atom translation table.
     /// Only set by `decode_term_resolving_cache_refs`.
-    attab: Option<&'b [erly_symbols::Atom]>,
+    pub(crate) attab: Option<&'b [erly_symbols::Atom]>,
 }
 
 #[derive(Clone, Copy)]
@@ -179,7 +192,7 @@ enum BuildFrame {
         module: Option<erly_symbols::Atom>,
         name: Option<erly_symbols::Atom>,
         is_exported: bool,
-        field_names: std::vec::IntoIter<erly_symbols::Atom>,
+        field_names: alloc::vec::IntoIter<erly_symbols::Atom>,
         fields: Vec<(erly_symbols::Atom, Term)>,
     },
     NewFun {
@@ -202,27 +215,68 @@ enum SeenKeyIndices {
     Collisions(Vec<usize>),
 }
 
+#[cfg(not(feature = "std"))]
+struct Fnv1aHasher(u64);
+
+#[cfg(not(feature = "std"))]
+impl core::hash::Hasher for Fnv1aHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
 /// Duplicate-key index for a map while its pairs are decoded.
 ///
 /// Buckets retain indices into the already-owned `pairs` vector instead of
 /// cloning each key into a temporary set. Hash collisions still compare the
 /// complete terms, so they cannot cause a false duplicate.
+#[cfg(feature = "std")]
 struct SeenMapKeys {
     buckets: HashMap<u64, SeenKeyIndices>,
     hash_state: RandomState,
 }
 
+#[cfg(not(feature = "std"))]
+struct SeenMapKeys {
+    buckets: BTreeMap<u64, SeenKeyIndices>,
+}
+
 impl SeenMapKeys {
     fn with_capacity(capacity: usize) -> Self {
-        Self {
-            buckets: HashMap::with_capacity(capacity),
-            hash_state: RandomState::new(),
+        #[cfg(feature = "std")]
+        {
+            Self {
+                buckets: HashMap::with_capacity(capacity),
+                hash_state: RandomState::new(),
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = capacity;
+            Self {
+                buckets: BTreeMap::new(),
+            }
         }
     }
 
     /// Return `true` and record `key_index` when `key` has not appeared.
     fn insert(&mut self, key: &Term, pairs: &[(Term, Term)], key_index: usize) -> bool {
-        self.insert_hashed(self.hash_state.hash_one(key), key, pairs, key_index)
+        #[cfg(feature = "std")]
+        let hash = self.hash_state.hash_one(key);
+        #[cfg(not(feature = "std"))]
+        let hash = {
+            let mut h = Fnv1aHasher(0xcbf2_9ce4_8422_2325);
+            key.hash(&mut h);
+            h.finish()
+        };
+        self.insert_hashed(hash, key, pairs, key_index)
     }
 
     fn insert_hashed(
@@ -232,37 +286,72 @@ impl SeenMapKeys {
         pairs: &[(Term, Term)],
         key_index: usize,
     ) -> bool {
-        match self.buckets.entry(hash) {
-            Entry::Vacant(entry) => {
-                entry.insert(SeenKeyIndices::One(key_index));
-                true
+        #[cfg(feature = "std")]
+        {
+            match self.buckets.entry(hash) {
+                Entry::Vacant(entry) => {
+                    entry.insert(SeenKeyIndices::One(key_index));
+                    true
+                }
+                Entry::Occupied(mut entry) => match entry.get_mut() {
+                    SeenKeyIndices::One(existing_index) => {
+                        if pairs[*existing_index].0 == *key {
+                            return false;
+                        }
+                        let existing_index = *existing_index;
+                        *entry.get_mut() =
+                            SeenKeyIndices::Collisions(vec![existing_index, key_index]);
+                        true
+                    }
+                    SeenKeyIndices::Collisions(indices) => {
+                        if indices
+                            .iter()
+                            .any(|&existing_index| pairs[existing_index].0 == *key)
+                        {
+                            return false;
+                        }
+                        indices.push(key_index);
+                        true
+                    }
+                },
             }
-            Entry::Occupied(mut entry) => match entry.get_mut() {
-                SeenKeyIndices::One(existing_index) => {
-                    if pairs[*existing_index].0 == *key {
-                        return false;
-                    }
-                    let existing_index = *existing_index;
-                    *entry.get_mut() = SeenKeyIndices::Collisions(vec![existing_index, key_index]);
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            use alloc::collections::btree_map::Entry as BTreeEntry;
+            match self.buckets.entry(hash) {
+                BTreeEntry::Vacant(entry) => {
+                    entry.insert(SeenKeyIndices::One(key_index));
                     true
                 }
-                SeenKeyIndices::Collisions(indices) => {
-                    if indices
-                        .iter()
-                        .any(|&existing_index| pairs[existing_index].0 == *key)
-                    {
-                        return false;
+                BTreeEntry::Occupied(mut entry) => match entry.get_mut() {
+                    SeenKeyIndices::One(existing_index) => {
+                        if pairs[*existing_index].0 == *key {
+                            return false;
+                        }
+                        let existing_index = *existing_index;
+                        *entry.get_mut() =
+                            SeenKeyIndices::Collisions(vec![existing_index, key_index]);
+                        true
                     }
-                    indices.push(key_index);
-                    true
-                }
-            },
+                    SeenKeyIndices::Collisions(indices) => {
+                        if indices
+                            .iter()
+                            .any(|&existing_index| pairs[existing_index].0 == *key)
+                        {
+                            return false;
+                        }
+                        indices.push(key_index);
+                        true
+                    }
+                },
+            }
         }
     }
 }
 
 impl<'a, 'b> Decoder<'a, 'b> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self {
             buf,
             pos: 0,
@@ -270,7 +359,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
     }
 
-    fn new_resolving_cache_refs(buf: &'a [u8], attab: &'b [erly_symbols::Atom]) -> Self {
+    pub(crate) fn new_resolving_cache_refs(buf: &'a [u8], attab: &'b [erly_symbols::Atom]) -> Self {
         Self {
             buf,
             pos: 0,
@@ -278,15 +367,16 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
     }
 
-    fn remaining(&self) -> &'a [u8] {
+    pub(crate) fn remaining(&self) -> &'a [u8] {
         &self.buf[self.pos..]
     }
 
+    #[cfg(feature = "std")]
     fn current_remaining(&self) -> &[u8] {
         &self.buf[self.pos..]
     }
 
-    fn read_u8(&mut self) -> Result<u8, DecodeError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, DecodeError> {
         if self.pos >= self.buf.len() {
             return Err(DecodeError::Truncated);
         }
@@ -300,7 +390,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
     /// One bounds check covers all `N` bytes, and the array type feeds
     /// `from_be_bytes` directly -- no fallible slice conversion, so there is
     /// no unreachable-panic arm to justify.
-    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+    pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
         let arr = *self
             .remaining()
             .first_chunk::<N>()
@@ -309,27 +399,27 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(arr)
     }
 
-    fn read_u16(&mut self) -> Result<u16, DecodeError> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, DecodeError> {
         Ok(u16::from_be_bytes(self.read_array()?))
     }
 
-    fn read_u32(&mut self) -> Result<u32, DecodeError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_be_bytes(self.read_array()?))
     }
 
-    fn read_i32(&mut self) -> Result<i32, DecodeError> {
+    pub(crate) fn read_i32(&mut self) -> Result<i32, DecodeError> {
         Ok(i32::from_be_bytes(self.read_array()?))
     }
 
-    fn read_u64(&mut self) -> Result<u64, DecodeError> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, DecodeError> {
         Ok(u64::from_be_bytes(self.read_array()?))
     }
 
-    fn read_f64(&mut self) -> Result<f64, DecodeError> {
+    pub(crate) fn read_f64(&mut self) -> Result<f64, DecodeError> {
         Ok(f64::from_be_bytes(self.read_array()?))
     }
 
-    fn read_bytes(&mut self, n: usize) -> Result<&[u8], DecodeError> {
+    pub(crate) fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let end = self.pos.checked_add(n).ok_or(DecodeError::Truncated)?;
         if end > self.buf.len() {
             return Err(DecodeError::Truncated);
@@ -347,12 +437,12 @@ impl<'a, 'b> Decoder<'a, 'b> {
     /// Read the next tag byte and decode an atom; only accepts the four atom
     /// tags (118, 119, 100, 115). Used for node atoms in identity terms and
     /// module/function atoms in Export.
-    fn read_atom_term(&mut self) -> Result<erly_symbols::Atom, DecodeError> {
+    pub(crate) fn read_atom_term(&mut self) -> Result<erly_symbols::Atom, DecodeError> {
         let t = self.read_u8()?;
         self.decode_atom_for_tag(t)
     }
 
-    fn decode_atom_for_tag(&mut self, t: u8) -> Result<erly_symbols::Atom, DecodeError> {
+    pub(crate) fn decode_atom_for_tag(&mut self, t: u8) -> Result<erly_symbols::Atom, DecodeError> {
         use erly_symbols::AtomError;
         let map_err = |e: AtomError| match e {
             AtomError::TooLong | AtomError::InvalidUtf8 => DecodeError::InvalidAtom,
@@ -610,7 +700,8 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
     }
 
-    fn decode_outer_compressed(&mut self) -> Result<Term, DecodeError> {
+    #[cfg(feature = "std")]
+    pub(crate) fn inflate_outer_compressed(&mut self) -> Result<Vec<u8>, DecodeError> {
         let declared_size = self.read_u32()?;
         let uncompressed_size =
             usize::try_from(declared_size).map_err(|_| DecodeError::CompressedTooLarge)?;
@@ -656,6 +747,18 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if inflated.len() != uncompressed_size {
             return Err(DecodeError::Truncated);
         }
+        Ok(inflated)
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn inflate_outer_compressed(&mut self) -> Result<Vec<u8>, DecodeError> {
+        Err(DecodeError::Decompress(
+            "compressed ETF decoding requires the `std` feature".into(),
+        ))
+    }
+
+    fn decode_outer_compressed(&mut self) -> Result<Term, DecodeError> {
+        let inflated = self.inflate_outer_compressed()?;
         // The inflated bytes start with a tag byte (no version prefix).
         // OTP accepts COMPRESSED only directly after the version byte. A
         // fresh inner decoder also prevents distribution atom-cache state
@@ -681,11 +784,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     // ----- legacy float -----
 
-    fn decode_legacy_float(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_legacy_float_val(&mut self) -> Result<EtfFloat, DecodeError> {
         let raw = self.read_bytes(31)?;
         // The 31-byte field is padded with null bytes; find the actual string.
         let end = raw.iter().position(|&b| b == 0).unwrap_or(31);
-        let s = std::str::from_utf8(&raw[..end]).map_err(|_| DecodeError::InvalidLegacyFloat)?;
+        let s = core::str::from_utf8(&raw[..end]).map_err(|_| DecodeError::InvalidLegacyFloat)?;
         // OTP uses "%.20e" format; we parse with from_str which handles that.
         let f: f64 = s
             .trim()
@@ -694,7 +797,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if !f.is_finite() {
             return Err(DecodeError::NonFiniteFloat);
         }
-        Ok(Term::Float(EtfFloat(f)))
+        Ok(EtfFloat(f))
+    }
+
+    fn decode_legacy_float(&mut self) -> Result<Term, DecodeError> {
+        self.read_legacy_float_val().map(Term::Float)
     }
 
     // ----- tuples -----
@@ -823,15 +930,15 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     // ----- identity: Pid -----
 
-    fn decode_new_pid(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_new_pid_val(&mut self) -> Result<Pid, DecodeError> {
         let node = self.read_atom_term()?;
         let id = self.read_u32()?;
         let serial = self.read_u32()?;
         let creation = self.read_u32()?;
-        Ok(Term::Pid(Pid::new(node, id, serial, creation)))
+        Ok(Pid::new(node, id, serial, creation))
     }
 
-    fn decode_pid_ext(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_pid_ext_val(&mut self) -> Result<Pid, DecodeError> {
         // PID_EXT: node + 4-byte id + 4-byte serial + 1-byte creation
         // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let node = self.read_atom_term()?;
@@ -845,28 +952,46 @@ impl<'a, 'b> Decoder<'a, 'b> {
             });
         }
         let creation = creation_byte as u32;
-        Ok(Term::Pid(Pid::new(node, id, serial, creation)))
+        Ok(Pid::new(node, id, serial, creation))
+    }
+
+    pub(crate) fn read_pid_for_tag(&mut self, pid_tag: u8) -> Result<Pid, DecodeError> {
+        match pid_tag {
+            tag::NEW_PID_EXT => self.read_new_pid_val(),
+            tag::PID_EXT => self.read_pid_ext_val(),
+            _ => Err(DecodeError::NewFunPidExpected {
+                observed_tag: pid_tag,
+            }),
+        }
+    }
+
+    fn decode_new_pid(&mut self) -> Result<Term, DecodeError> {
+        self.read_new_pid_val().map(Term::Pid)
+    }
+
+    fn decode_pid_ext(&mut self) -> Result<Term, DecodeError> {
+        self.read_pid_ext_val().map(Term::Pid)
     }
 
     // ----- identity: Port -----
 
-    fn decode_v4_port(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_v4_port_val(&mut self) -> Result<Port, DecodeError> {
         let node = self.read_atom_term()?;
         let id = self.read_u64()?;
         let creation = self.read_u32()?;
-        Ok(Term::Port(Port::new(node, id, creation)))
+        Ok(Port::new(node, id, creation))
     }
 
-    fn decode_new_port_ext(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_new_port_ext_val(&mut self) -> Result<Port, DecodeError> {
         // NEW_PORT_EXT: node + 4-byte id (only 28 bits significant) + 4-byte creation
         let node = self.read_atom_term()?;
         let id32 = self.read_u32()?;
         let creation = self.read_u32()?;
         let id = id32 as u64;
-        Ok(Term::Port(Port::new(node, id, creation)))
+        Ok(Port::new(node, id, creation))
     }
 
-    fn decode_port_ext(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_port_ext_val(&mut self) -> Result<Port, DecodeError> {
         // PORT_EXT (102): node + 4-byte id + 1-byte creation
         // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let node = self.read_atom_term()?;
@@ -880,12 +1005,24 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
         let creation = creation_byte as u32;
         let id = id32 as u64;
-        Ok(Term::Port(Port::new(node, id, creation)))
+        Ok(Port::new(node, id, creation))
+    }
+
+    fn decode_v4_port(&mut self) -> Result<Term, DecodeError> {
+        self.read_v4_port_val().map(Term::Port)
+    }
+
+    fn decode_new_port_ext(&mut self) -> Result<Term, DecodeError> {
+        self.read_new_port_ext_val().map(Term::Port)
+    }
+
+    fn decode_port_ext(&mut self) -> Result<Term, DecodeError> {
+        self.read_port_ext_val().map(Term::Port)
     }
 
     // ----- identity: Ref -----
 
-    fn decode_newer_reference(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_newer_reference_val(&mut self) -> Result<Ref, DecodeError> {
         let len = self.read_u16()? as usize;
         if len > 5 {
             return Err(DecodeError::RefTooManyIds);
@@ -896,10 +1033,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
         for id in &mut ids[..len] {
             *id = self.read_u32()?;
         }
-        map_construction(Ref::new(node, creation, &ids[..len]).map(Term::Reference))
+        map_construction(Ref::new(node, creation, &ids[..len]))
     }
 
-    fn decode_new_reference_ext(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_new_reference_ext_val(&mut self) -> Result<Ref, DecodeError> {
         // NEW_REFERENCE_EXT: 2-byte Len + node + 1-byte creation + Len*4-byte ids
         // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let len = self.read_u16()? as usize;
@@ -925,10 +1062,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 });
             }
         }
-        map_construction(Ref::new(node, creation, &ids[..len]).map(Term::Reference))
+        map_construction(Ref::new(node, creation, &ids[..len]))
     }
 
-    fn decode_reference_ext(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_reference_ext_val(&mut self) -> Result<Ref, DecodeError> {
         // REFERENCE_EXT (101): node + 4-byte single id + 1-byte creation
         // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let node = self.read_atom_term()?;
@@ -947,12 +1084,26 @@ impl<'a, 'b> Decoder<'a, 'b> {
             });
         }
         let creation = creation_byte as u32;
-        map_construction(Ref::new(node, creation, &[id]).map(Term::Reference))
+        map_construction(Ref::new(node, creation, &[id]))
+    }
+
+    fn decode_newer_reference(&mut self) -> Result<Term, DecodeError> {
+        self.read_newer_reference_val().map(Term::Reference)
+    }
+
+    fn decode_new_reference_ext(&mut self) -> Result<Term, DecodeError> {
+        self.read_new_reference_ext_val().map(Term::Reference)
+    }
+
+    fn decode_reference_ext(&mut self) -> Result<Term, DecodeError> {
+        self.read_reference_ext_val().map(Term::Reference)
     }
 
     // ----- Export / NewFun -----
 
-    fn decode_export(&mut self) -> Result<Term, DecodeError> {
+    pub(crate) fn read_export_parts(
+        &mut self,
+    ) -> Result<(erly_symbols::Atom, erly_symbols::Atom, u8), DecodeError> {
         let module = self.read_atom_term()?;
         let function = self.read_atom_term()?;
         // OTP decodes arity via the generic term decoder, then validates
@@ -971,7 +1122,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if !(0..=255).contains(&arity_i32) {
             return Err(DecodeError::InvalidExportArity);
         }
-        let arity = arity_i32 as u8;
+        Ok((module, function, arity_i32 as u8))
+    }
+
+    fn decode_export(&mut self) -> Result<Term, DecodeError> {
+        let (module, function, arity) = self.read_export_parts()?;
         Ok(Term::Export(Export {
             module,
             function,
@@ -1029,7 +1184,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
     /// The erly-side storage is `i32`, which is narrower than OTP's
     /// 64-bit fixnum range; values that fit OTP fixnum but exceed `i32`
     /// surface as `IntegerOutOfRangeI32` rather than silently truncating.
-    fn read_integer_term(&mut self) -> Result<i32, DecodeError> {
+    pub(crate) fn read_integer_term(&mut self) -> Result<i32, DecodeError> {
         let t = self.read_u8()?;
         match t {
             tag::SMALL_INTEGER_EXT => Ok(self.read_u8()? as i32),
@@ -1098,7 +1253,7 @@ impl BuildFrame {
                 elements.push(term);
                 *remaining -= 1;
                 if *remaining == 0 {
-                    Ok(FrameStep::Complete(Term::Tuple(std::mem::take(elements))))
+                    Ok(FrameStep::Complete(Term::Tuple(core::mem::take(elements))))
                 } else {
                     Ok(FrameStep::Descend(Request::Term))
                 }
@@ -1121,13 +1276,13 @@ impl BuildFrame {
                             elements: tail_elements,
                             tail: tail_tail,
                         } => {
-                            elements.append(&mut std::mem::take(tail_elements));
-                            std::mem::replace(tail_tail, Box::new(Term::Nil))
+                            elements.append(&mut core::mem::take(tail_elements));
+                            core::mem::replace(tail_tail, Box::new(Term::Nil))
                         }
-                        other => Box::new(std::mem::replace(other, Term::Nil)),
+                        other => Box::new(core::mem::replace(other, Term::Nil)),
                     };
                     Ok(FrameStep::Complete(Term::List {
-                        elements: std::mem::take(elements),
+                        elements: core::mem::take(elements),
                         tail,
                     }))
                 } else {
@@ -1146,7 +1301,7 @@ impl BuildFrame {
                     pairs.push((key, term));
                     *remaining_pairs -= 1;
                     if *remaining_pairs == 0 {
-                        Ok(FrameStep::Complete(Term::Map(std::mem::take(pairs))))
+                        Ok(FrameStep::Complete(Term::Map(core::mem::take(pairs))))
                     } else {
                         Ok(FrameStep::Descend(Request::Term))
                     }
@@ -1176,7 +1331,7 @@ impl BuildFrame {
                             .expect("a native-record frame retains its module"),
                         name: name.take().expect("a native-record frame retains its name"),
                         is_exported: *is_exported,
-                        fields: std::mem::take(fields),
+                        fields: core::mem::take(fields),
                     })))
                 } else {
                     Ok(FrameStep::Descend(Request::Term))
@@ -1208,7 +1363,7 @@ impl BuildFrame {
                             old_index: *old_index,
                             old_uniq: *old_uniq,
                             pid: pid.take().expect("a new-fun frame has decoded its creator"),
-                            free_vars: std::mem::take(free_vars),
+                            free_vars: core::mem::take(free_vars),
                         })))
                     } else {
                         Ok(FrameStep::Descend(Request::Term))
@@ -1230,7 +1385,7 @@ impl BuildFrame {
                             old_index: *old_index,
                             old_uniq: *old_uniq,
                             pid: pid.take().expect("a new-fun frame has decoded its creator"),
-                            free_vars: std::mem::take(free_vars),
+                            free_vars: core::mem::take(free_vars),
                         })));
                     }
                     Ok(FrameStep::Descend(Request::Term))
@@ -1243,7 +1398,7 @@ impl BuildFrame {
 // Map ConstructionError from erly-symbols to DecodeError. Only
 // `Ref::new` can fail (`InvalidRefLen`); `Pid::new` and
 // `Port::new` are total per ADR 0012.
-fn map_construction<T>(r: Result<T, ConstructionError>) -> Result<T, DecodeError> {
+pub(crate) fn map_construction<T>(r: Result<T, ConstructionError>) -> Result<T, DecodeError> {
     r.map_err(|e| match e {
         ConstructionError::InvalidRefLen => DecodeError::RefTooManyIds,
     })

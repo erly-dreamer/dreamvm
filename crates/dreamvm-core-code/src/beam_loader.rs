@@ -21,12 +21,12 @@ use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, SMALL_MAX, SMALL_MIN, SPACE_LITERAL, SPACE_OLD,
     SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use erly_beam_disasm::{
+use erly_beam::disasm::{
     Alloc, AllocKind, BeamType, BeamTypeBound, BeamTypeKind, DisasmError, ExecutableTables,
     Instruction as DisasmInsn, Operand, disassemble, disassemble_executable,
     validate_executable_structure,
 };
-use erly_beam_format::{
+use erly_beam::{
     AtomEncoding, BeamError, LineFile, NativeRecordDefault, ParsedBeam, decode_recs_chunk,
 };
 use erly_etf::{Sign, Term};
@@ -111,7 +111,7 @@ pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], BeamLoadError> {
     // OTP's raw `erts_internal:beamfile_module_md5/1` inspects uncompressed IFF `FOR1...BEAM`
     // bytes only (`code:module_md5/1` decompresses gzip streams before calling it).
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        return Err(erly_beam_format::BeamError::InvalidMagic.into());
+        return Err(erly_beam::BeamError::InvalidMagic.into());
     }
     let parsed = ParsedBeam::parse_executable(bytes)?;
     if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
@@ -119,7 +119,7 @@ pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], BeamLoadError> {
     }
     let literals = parsed.literals().transpose()?.unwrap_or_default();
     parsed.lines().transpose()?;
-    erly_beam_disasm::validate_executable_structure(&parsed, &literals)?;
+    erly_beam::disasm::validate_executable_structure(&parsed, &literals)?;
     if let Some(recs_chunk) = parsed.chunk(b"Recs") {
         decode_recs_chunk(recs_chunk.data, parsed.atoms(), &literals)?;
     }
@@ -553,7 +553,7 @@ pub fn load_beam_module_with_gleam_cache(
     atoms: &AtomTable,
 ) -> Result<CodeModule, BeamLoadError> {
     let mut module = load_beam_module(beam_bytes, atoms)?;
-    let iface = erly_gleam_cache::parse(gleam_cache_bytes).map_err(|_| {
+    let iface = erly_syntax::gleam_cache::parse(gleam_cache_bytes).map_err(|_| {
         BeamLoadError::MalformedOperand {
             op: "gleam_cache",
             detail: "invalid Gleam 1.19+ .cache ModuleInterface payload",
@@ -633,7 +633,7 @@ fn extract_cinf_source(compile_info: Option<&Term>) -> Option<String> {
 fn resolve_primary_source(
     parsed: &ParsedBeam<'_>,
     cinf_source: Option<&str>,
-    line_table: Option<&erly_beam_format::LineTable>,
+    line_table: Option<&erly_beam::LineTable>,
 ) -> Option<String> {
     if let Some(src) = cinf_source
         && is_non_erl_source_path(src)
@@ -662,7 +662,7 @@ fn resolve_primary_source(
         return Some(found);
     }
     if let Some(raw_dbgi) = parsed.chunk(b"Dbgi")
-        && let Some(erly_beam_format::DebugInfo::Erlang { abstract_code, .. }) =
+        && let Some(erly_beam::DebugInfo::Erlang { abstract_code, .. }) =
             crate::type_table::decode_slim_dbgi(raw_dbgi.data, true)
                 .or_else(|| parsed.dbgi().and_then(Result::ok))
     {
@@ -722,7 +722,7 @@ fn beam_type_to_hint(typ: &BeamType) -> RegTypeHint {
     }
 }
 
-/// Exact number of `Insn` words emitted for a single `erly_beam_disasm::Instruction`.
+/// Exact number of `Insn` words emitted for a single `erly_beam::disasm::Instruction`.
 /// The label count of the `Code` chunk header, which the disassembler has validated.
 fn code_header_label_count(parsed: &ParsedBeam) -> Result<u32, BeamLoadError> {
     parsed

@@ -1,6 +1,6 @@
 # `dreamvm-core-bif`
 
-Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, and `erly-term-hash`).
+Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, and `erly-symbols`).
 
 ## Purpose
 
@@ -99,7 +99,7 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   Rustler-compatible `Env<'a>`, `Term<'a>` (16-byte `Copy`), `OwnedEnv`
   (backed by a `SPACE_DETACHED` `DetachedArena`), `NewBinary`,
   `OwnedNifBinary`, `ResourceArc<T>`, `Encoder`/`Decoder`, `TermType`,
-  `NifError`, and `erlang:phash2` via `erly-term-hash` directly over
+  `NifError`, and `erlang:phash2` via `erly_symbols::term_hash` directly over
   `BifCtx<'call>`, `ColdResourceTable`, and call-local pin pages.
 
 ## Out of scope

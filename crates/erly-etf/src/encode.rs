@@ -54,6 +54,7 @@
 //! take a direct path so ordinary encoding does not allocate a continuation
 //! stack.
 
+use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
 use erly_symbols::Atom;
@@ -63,34 +64,34 @@ use crate::Term;
 use crate::term::{BigInt, Export, NewFun, Sign};
 
 // ETF version prefix byte.
-const VERSION_BYTE: u8 = 131;
+pub(crate) const VERSION_BYTE: u8 = 131;
 
 // Tag constants -- kept local to the encoder; the decoder's `mod tag`
 // is private to decode.rs. They are the same values; duplication is
 // intentional (avoids coupling the two modules' internals).
-const TAG_RECORD_EXT: u8 = 67;
-const TAG_NEW_FLOAT_EXT: u8 = 70;
-const TAG_FLOAT_EXT: u8 = 99;
-const TAG_ATOM_EXT: u8 = 100;
-const TAG_BIT_BINARY_EXT: u8 = 77;
-const TAG_NEW_PID_EXT: u8 = 88;
-const TAG_NEWER_REFERENCE_EXT: u8 = 90;
-const TAG_SMALL_INTEGER_EXT: u8 = 97;
-const TAG_INTEGER_EXT: u8 = 98;
-const TAG_SMALL_TUPLE_EXT: u8 = 104;
-const TAG_LARGE_TUPLE_EXT: u8 = 105;
-const TAG_NIL_EXT: u8 = 106;
-const TAG_STRING_EXT: u8 = 107;
-const TAG_LIST_EXT: u8 = 108;
-const TAG_BINARY_EXT: u8 = 109;
-const TAG_SMALL_BIG_EXT: u8 = 110;
-const TAG_LARGE_BIG_EXT: u8 = 111;
-const TAG_NEW_FUN_EXT: u8 = 112;
-const TAG_EXPORT_EXT: u8 = 113;
-const TAG_MAP_EXT: u8 = 116;
-const TAG_ATOM_UTF8_EXT: u8 = 118;
-const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
-const TAG_V4_PORT_EXT: u8 = 120;
+pub(crate) const TAG_RECORD_EXT: u8 = 67;
+pub(crate) const TAG_NEW_FLOAT_EXT: u8 = 70;
+pub(crate) const TAG_FLOAT_EXT: u8 = 99;
+pub(crate) const TAG_ATOM_EXT: u8 = 100;
+pub(crate) const TAG_BIT_BINARY_EXT: u8 = 77;
+pub(crate) const TAG_NEW_PID_EXT: u8 = 88;
+pub(crate) const TAG_NEWER_REFERENCE_EXT: u8 = 90;
+pub(crate) const TAG_SMALL_INTEGER_EXT: u8 = 97;
+pub(crate) const TAG_INTEGER_EXT: u8 = 98;
+pub(crate) const TAG_SMALL_TUPLE_EXT: u8 = 104;
+pub(crate) const TAG_LARGE_TUPLE_EXT: u8 = 105;
+pub(crate) const TAG_NIL_EXT: u8 = 106;
+pub(crate) const TAG_STRING_EXT: u8 = 107;
+pub(crate) const TAG_LIST_EXT: u8 = 108;
+pub(crate) const TAG_BINARY_EXT: u8 = 109;
+pub(crate) const TAG_SMALL_BIG_EXT: u8 = 110;
+pub(crate) const TAG_LARGE_BIG_EXT: u8 = 111;
+pub(crate) const TAG_NEW_FUN_EXT: u8 = 112;
+pub(crate) const TAG_EXPORT_EXT: u8 = 113;
+pub(crate) const TAG_MAP_EXT: u8 = 116;
+pub(crate) const TAG_ATOM_UTF8_EXT: u8 = 118;
+pub(crate) const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
+pub(crate) const TAG_V4_PORT_EXT: u8 = 120;
 
 /// The `minor_version` of the external term format, as accepted by
 /// `erlang:term_to_binary/2`'s `{minor_version, 0 | 1 | 2}` option.
@@ -154,9 +155,9 @@ pub fn encode_term_opts(term: &Term, out: &mut Vec<u8>, opts: EncodeOpts) {
 // Internal encoder
 // ---------------------------------------------------------------------------
 
-struct Encoder<'a> {
-    out: &'a mut Vec<u8>,
-    opts: EncodeOpts,
+pub(crate) struct Encoder<'a> {
+    pub(crate) out: &'a mut Vec<u8>,
+    pub(crate) opts: EncodeOpts,
 }
 
 enum EncodeFrame<'a> {
@@ -266,32 +267,32 @@ impl<'a> EncodeFrame<'a> {
 
 impl Encoder<'_> {
     #[inline]
-    fn push_u8(&mut self, v: u8) {
+    pub(crate) fn push_u8(&mut self, v: u8) {
         self.out.push(v);
     }
 
     #[inline]
-    fn push_u16_be(&mut self, v: u16) {
+    pub(crate) fn push_u16_be(&mut self, v: u16) {
         self.out.extend_from_slice(&v.to_be_bytes());
     }
 
     #[inline]
-    fn push_u32_be(&mut self, v: u32) {
+    pub(crate) fn push_u32_be(&mut self, v: u32) {
         self.out.extend_from_slice(&v.to_be_bytes());
     }
 
     #[inline]
-    fn push_u64_be(&mut self, v: u64) {
+    pub(crate) fn push_u64_be(&mut self, v: u64) {
         self.out.extend_from_slice(&v.to_be_bytes());
     }
 
     #[inline]
-    fn push_i32_be(&mut self, v: i32) {
+    pub(crate) fn push_i32_be(&mut self, v: i32) {
         self.out.extend_from_slice(&v.to_be_bytes());
     }
 
     #[inline]
-    fn push_bytes(&mut self, v: &[u8]) {
+    pub(crate) fn push_bytes(&mut self, v: &[u8]) {
         self.out.extend_from_slice(v);
     }
 
@@ -309,7 +310,7 @@ impl Encoder<'_> {
     /// has no latin-1 form; OTP's `enc_atom` falls back to the UTF-8
     /// tags even under mv0/mv1 (`a->latin1_chars < 0`), which we
     /// mirror.
-    fn write_atom(&mut self, atom: &Atom) {
+    pub(crate) fn write_atom(&mut self, atom: &Atom) {
         if self.opts.minor_version == MinorVersion::V2 {
             self.write_atom_utf8(atom);
             return;
@@ -565,7 +566,7 @@ impl Encoder<'_> {
     /// one leading digit, a decimal point, exactly 20 fractional
     /// digits, `e`, a sign, and at least two exponent digits -- e.g.
     /// `3.14` -> `"3.14000000000000012434e+00"`.
-    fn write_float_ext(&mut self, f: f64) {
+    pub(crate) fn write_float_ext(&mut self, f: f64) {
         let mut formatted = FixedFormat::<31>::new();
         write!(&mut formatted, "{f:.20e}").expect("finite f64 fits FLOAT_EXT field");
         let rust = formatted.as_bytes();
@@ -595,9 +596,9 @@ impl Encoder<'_> {
         self.out.resize(start + 1 + 31, 0);
     }
 
-    fn write_bigint(&mut self, b: &BigInt) {
-        let n = b.digits.len();
-        let sign_byte = match b.sign {
+    pub(crate) fn write_bigint_parts(&mut self, sign: Sign, digits: &[u8]) {
+        let n = digits.len();
+        let sign_byte = match sign {
             Sign::Positive => 0u8,
             Sign::Negative => 1u8,
         };
@@ -609,10 +610,14 @@ impl Encoder<'_> {
             self.push_u32_be(n as u32);
         }
         self.push_u8(sign_byte);
-        self.push_bytes(&b.digits);
+        self.push_bytes(digits);
     }
 
-    fn write_tuple_header(&mut self, arity: usize) {
+    fn write_bigint(&mut self, b: &BigInt) {
+        self.write_bigint_parts(b.sign, &b.digits);
+    }
+
+    pub(crate) fn write_tuple_header(&mut self, arity: usize) {
         if arity < 256 {
             self.push_u8(TAG_SMALL_TUPLE_EXT);
             self.push_u8(arity as u8);
@@ -732,7 +737,7 @@ impl Encoder<'_> {
         body_start
     }
 
-    fn patch_new_fun_size(&mut self, body_start: usize) {
+    pub(crate) fn patch_new_fun_size(&mut self, body_start: usize) {
         // Total bytes from the start of the Size field to the end of the fun,
         // inclusive of the Size field itself.
         let total = u32::try_from(self.out.len() - body_start)
@@ -743,7 +748,7 @@ impl Encoder<'_> {
     /// Emit a `NEW_FUN_EXT` integer field (OldIndex, OldUniq). Picks the
     /// narrowest wire tag that fits: `SMALL_INTEGER_EXT` for `0..=255` and
     /// `INTEGER_EXT` for the rest of the i32 range. Mirrors OTP's encoder.
-    fn write_integer_field(&mut self, v: i32) {
+    pub(crate) fn write_integer_field(&mut self, v: i32) {
         if let Ok(b) = u8::try_from(v) {
             self.push_u8(TAG_SMALL_INTEGER_EXT);
             self.push_u8(b);

@@ -33,7 +33,7 @@
 
 use std::time::Duration;
 
-use erly_companion_beams::COMPANION_PROTOCOL_VSN;
+use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_cover_blocking::{
     AnchorPolicy, CoverClientError, CoverConfig, CoverPath, CoverSession, CoverageMode,
     ModuleFilter,
@@ -623,7 +623,7 @@ fn anchor_pid_stashed_flows_to_cleanup_on_end() {
 // ---------------------------------------------------------------------------
 // Form-patch lifecycle tests (B3)
 //
-// Uses `bool_ops.beam` from erly-erl-rewrite/tests/fixtures/ as the module
+// Uses `bool_ops.beam` from erly-syntax/tests/fixtures/ as the module
 // fixture: compiled with +debug_info, has 3 functions (1 clause each) = 3
 // sites in Function mode.
 //
@@ -633,7 +633,7 @@ fn anchor_pid_stashed_flows_to_cleanup_on_end() {
 
 /// `bool_ops.beam` compiled with +debug_info from the erl-rewrite fixture set.
 /// Module atom: `bool_ops`.  3 functions, 1 clause each = 3 sites in Function mode.
-static BOOL_OPS_BEAM: &[u8] = include_bytes!("../../erly-erl-rewrite/tests/fixtures/bool_ops.beam");
+static BOOL_OPS_BEAM: &[u8] = include_bytes!("../../erly-syntax/tests/fixtures/bool_ops.beam");
 
 /// Build the `code:get_object_code/1` reply: `{bool_ops, <<Beam>>, "/bool_ops.beam"}`.
 fn get_object_code_reply(module: &str, beam: &[u8]) -> Term {

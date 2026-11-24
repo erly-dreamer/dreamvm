@@ -27,7 +27,7 @@ continue to run unchanged.
 with `term_to_binary/1` and passes the binary to
 `dreamvm_internal:emit_log_event/1` (`src/core_bifs.rs`). That native BIF reads
 the binary directly from the caller's `dreamvm-core-heap` region, decodes the
-portable ETF map, formats `io:format`-style report tuples through `erly-io-lib`,
+portable ETF map, formats `io:format`-style report tuples through `erly_etf::io_lib`,
 appends the rendered `LogEvent` to the active VM's ring buffer, and emits a
 host `tracing` event. Lists printable in the VM's `+pc` range (`VmSettings`,
 Latin-1 unless `+pc unicode`) render as text in flattened metadata, while
@@ -121,7 +121,7 @@ encoders without depending upward on execution or node crates.
   back `dreamvm_internal:emit_log_event/1` and `error_logger:warning_map/0`.
 - `dreamvm-core-code` supplies `BootInstruction` for `make_logger_preamble`.
 - `dreamvm-resources` holds per-VM logging configuration and backend slots.
-- `erly-etf`, `erly-io-lib`, and `erly-symbols` decode and format BEAM log
+- `erly-etf` (`io-lib`) and `erly-symbols` decode and format BEAM log
   events.
 - `erly-crashdump`, `erly-crashdump-encode`, `ciborium`, `serde`, and
   `serde_json` serialize crashdumps.

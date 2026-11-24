@@ -27,15 +27,12 @@ beam-core = [
     "dep:dreamvm-core-code",
     "dep:dreamvm-core-exec",
     "dep:dreamvm-embedded-bundles",
-    "dep:erly-beam-format",
-    "dep:erly-config",
-    "dep:erly-app-resource",
-    "dep:erly-erl-term",
+    "dep:erly-beam",
     "dep:erly-crashdump",
     "dep:erly-release",
     "dep:erly-cookie",
     "dep:erly-etf",
-    "dep:erly-dialect",
+    "dep:erly-syntax",
     "dep:flate2",
     "dep:sha2",
 ]
@@ -71,8 +68,7 @@ distribution = [
     "dep:erly-erldist-tokio",
     "dep:erly-rpc-tokio",
     "dep:erly-rpc",
-    "dep:erly-ei-term",
-    "dep:erly-ei-print",
+    "erly-etf/ei",
 ]
 dist-tls = ["distribution", "tls", "dreamvm/dist-tls", "dreamvm-node?/dist-tls"]
 dist-quic = ["distribution", "tls", "dreamvm/dist-quic", "dreamvm-node?/dist-quic"]
@@ -139,21 +135,16 @@ dreamvm-node = { path = "../dreamvm-node", optional = true }
 dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
-erly-app-resource = { workspace = true, optional = true }
-erly-beam-format = { workspace = true, optional = true }
-erly-config = { workspace = true, optional = true }
+erly-beam = { workspace = true, optional = true }
 erly-cookie = { workspace = true, optional = true }
 erly-crashdump = { workspace = true, features = ["serde"], optional = true }
-erly-dialect = { workspace = true, optional = true }
-erly-ei-print = { workspace = true, optional = true }
-erly-ei-term = { workspace = true, optional = true }
-erly-erl-term = { workspace = true, optional = true }
 erly-erldist-tokio = { workspace = true, optional = true }
-erly-etf = { workspace = true, optional = true }
+erly-etf = { workspace = true, features = ["consult"], optional = true }
 erly-release = { workspace = true, optional = true }
 erly-rpc = { workspace = true, optional = true }
 erly-rpc-tokio = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
+erly-syntax = { workspace = true, default-features = false, optional = true }
 flate2 = { workspace = true, optional = true }
 inventory = { workspace = true }
 mimalloc = { version = "0.1", optional = true }

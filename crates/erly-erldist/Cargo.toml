@@ -12,8 +12,8 @@ description = "Erlang distribution protocol sans-io state machine for the erly t
 # erly-symbols (identity types) and erly-etf (Term encoding).
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 md-5 = { workspace = true }
 rand = { workspace = true }
 # trait-variant generates AsyncAdapter (Send) + LocalAsyncAdapter from a single

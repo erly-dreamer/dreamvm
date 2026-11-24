@@ -15,8 +15,8 @@ description = "Async tokio client over the code BIF family"
 
 [dependencies]
 erly-code = { path = "../erly-code", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }

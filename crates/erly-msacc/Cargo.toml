@@ -20,8 +20,8 @@ description = "Read-only decoder for erlang:statistics(microstate_accounting) an
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, optional = true }
 

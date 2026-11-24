@@ -26,8 +26,8 @@ fn load_matrix() -> Result<OtpMatrix, String> {
     OtpMatrix::load(&root)
 }
 
-const COMPANION_SRC_REL: &str = "../erly-companion-beams/companion/erly_companion.erl";
-const BEAMS_DIR_REL: &str = "../erly-companion-beams/beams";
+const COMPANION_SRC_REL: &str = "../erly-beam/companion/erly_companion.erl";
+const BEAMS_DIR_REL: &str = "../erly-beam/beams";
 const OTP_MATRIX_REL: &str = "../../otp-matrix.toml";
 const MISE_TOML_REL: &str = "../../mise.toml";
 

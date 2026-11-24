@@ -45,13 +45,9 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-erl-ast` - lossy Erlang AST built on top of this CST.
-//! - `erly-beam-format` - reads compiled BEAM bytes, the analysis substrate
-//!   when source is unavailable.
-//! - `erly-project` - file I/O and project discovery; pairs this crate with a
-//!   file walker.
-//! - `erly-exdoc`, `erly-elixir-quoted` - downstream callers that use
-//!   [`Language`] and the span types.
+//! - `erly-syntax` - sans-I/O BEAM ASTs, specs, behaviours, and structural diff.
+//! - `erly-beam` - reads compiled `.beam` bytes when source is unavailable.
+//! - `erly-release` - OTP release metadata and Mix/rebar3/Gleam project discovery.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -66,10 +62,15 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 use std::path::Path;
 
 pub mod cst;
+#[cfg(feature = "elixir")]
+pub mod elixir_quoted;
+#[cfg(feature = "exdoc")]
+pub mod exdoc;
 pub mod parse;
 pub mod span;
 

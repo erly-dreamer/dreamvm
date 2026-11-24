@@ -1,12 +1,13 @@
 //! Erlang atom with inline small-string and static-literal storage.
 
-use std::borrow::Borrow;
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::ops::Deref;
-use std::str::FromStr;
-use std::sync::Arc;
+use alloc::string::String;
+use alloc::sync::Arc;
+use core::borrow::Borrow;
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::Deref;
+use core::str::FromStr;
 
 /// Maximum UTF-8 byte length stored inline in [`Atom`] without heap allocation.
 ///
@@ -23,7 +24,7 @@ enum AtomInner {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Atom>() == 24);
+const _: () = assert!(core::mem::size_of::<Atom>() == 24);
 
 /// Erlang atom (`24` bytes on 64-bit targets).
 ///
@@ -184,7 +185,7 @@ impl fmt::Display for AtomError {
     }
 }
 
-impl std::error::Error for AtomError {}
+impl core::error::Error for AtomError {}
 
 const fn count_utf8_chars(bytes: &[u8]) -> usize {
     let mut i = 0;
@@ -241,7 +242,7 @@ impl Atom {
     /// and `AtomError::TooLong` if the decoded string contains more than
     /// 255 Unicode codepoints (OTP's cap is on characters, not bytes).
     pub fn from_utf8(bytes: &[u8]) -> Result<Self, AtomError> {
-        let s = std::str::from_utf8(bytes).map_err(|_| AtomError::InvalidUtf8)?;
+        let s = core::str::from_utf8(bytes).map_err(|_| AtomError::InvalidUtf8)?;
         if s.len() > 255 && s.chars().nth(255).is_some() {
             return Err(AtomError::TooLong);
         }
@@ -290,7 +291,7 @@ impl Atom {
                 len += 2;
             }
         }
-        let s = std::str::from_utf8(&utf8[..len])
+        let s = core::str::from_utf8(&utf8[..len])
             .expect("latin-1 to UTF-8 conversion produces valid UTF-8");
         Ok(Self::from_validated_str(s))
     }
@@ -317,7 +318,7 @@ impl Atom {
     #[inline]
     pub fn as_str(&self) -> &str {
         match &self.inner {
-            AtomInner::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)])
+            AtomInner::Inline { len, buf } => core::str::from_utf8(&buf[..usize::from(*len)])
                 .expect("AtomInner::Inline invariant: validated UTF-8"),
             AtomInner::Static(s) => s,
             AtomInner::Shared(s) => s,

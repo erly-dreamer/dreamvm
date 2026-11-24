@@ -565,7 +565,7 @@ it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`
   AST `#[bif]` scanning.
 - `dreamvm-test-toolchain`: resolve pinned OTP, Elixir, and Gleam toolchain
   installations for oracle verification, fixture generation, and preflight.
-- `erly-beam-format`: parse, chunk-rewrite, and re-emit `.beam` fixtures in
+- `erly-beam`: parse, chunk-rewrite, and re-emit `.beam` fixtures in
   `normalize-fixture-paths`.
 - `erly-etf`: decode and re-encode the `Dbgi`/`Docs`/`CInf`/`Attr` ETF
   payloads (handling the compressed `Dbgi`/`Docs` wrapper) in

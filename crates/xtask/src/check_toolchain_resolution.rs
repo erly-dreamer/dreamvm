@@ -60,15 +60,15 @@ const AMBIENT_RESOLUTION_ALLOWED: &[(&str, &str)] = &[
          DREAM here is the assertion, not the hazard",
     ),
     (
-        "crates/erly-project-probe/src/gleam.rs",
+        "crates/erly-release/src/project_probe/gleam.rs",
         "production build-tool discovery queries the ambient gleam CLI",
     ),
     (
-        "crates/erly-project-probe/src/mix.rs",
+        "crates/erly-release/src/project_probe/mix.rs",
         "production build-tool discovery queries the ambient mix CLI",
     ),
     (
-        "crates/erly-project-probe/src/rebar3.rs",
+        "crates/erly-release/src/project_probe/rebar3.rs",
         "production build-tool discovery queries the ambient rebar3 CLI",
     ),
 ];

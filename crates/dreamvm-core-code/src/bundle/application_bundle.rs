@@ -5,7 +5,7 @@ use std::io::{Cursor, Read};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use erly_app_resource::Vsn;
+use erly_release::app_resource::Vsn;
 use sha2::{Digest, Sha256};
 
 use crate::{EmbeddedArchive, parse_app_resource};

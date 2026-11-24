@@ -33,7 +33,7 @@ dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-runner = { workspace = true, default-features = false, features = ["server"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
-erly-app-resource = { workspace = true }
+erly-release = { workspace = true }
 erly-symbols = { workspace = true }
 flate2 = { workspace = true }
 proc-macro2 = { workspace = true, features = ["span-locations"] }
@@ -79,7 +79,7 @@ assert_cmd = { workspace = true }
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-erly-beam-format = { workspace = true }
+erly-beam = { workspace = true }
 erly-epmd-tokio = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 erly-etf = { workspace = true }

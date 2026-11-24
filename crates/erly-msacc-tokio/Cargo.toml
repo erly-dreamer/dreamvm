@@ -14,8 +14,8 @@ description = "Async tokio client over msacc:available/0, msacc:start/1 (windowe
 # See docs/crates/erly-inspect.md for scope and design notes.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-msacc = { path = "../erly-msacc", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }

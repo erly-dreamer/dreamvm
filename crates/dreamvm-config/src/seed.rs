@@ -31,8 +31,8 @@
 //!
 //! The net order is `set_env > sys.config > .app env`, matching OTP.
 //!
-use erly_app_resource::App;
-use erly_config::SysConfig;
+use erly_release::app_resource::App;
+use erly_release::config::SysConfig;
 
 /// A raw `(application_name, key_name, value)` env triple.
 ///
@@ -97,7 +97,7 @@ pub fn kernel_env_value<'env>(env: &'env [EnvTuple], name: &str) -> Option<&'env
 
 #[cfg(test)]
 mod tests {
-    use erly_config::parse_sys_config;
+    use erly_release::config::parse_sys_config;
 
     use super::*;
 
@@ -105,7 +105,7 @@ mod tests {
     fn app_env_collection_preserves_maximum_length_unicode_atom() {
         let key = "\u{3b1}".repeat(255);
         let source = format!("{{application, demo, [{{env, [{{'{key}', ok}}]}}]}}.");
-        let app = erly_app_resource::from_source_bytes(source.as_bytes()).unwrap();
+        let app = erly_release::app_resource::from_source_bytes(source.as_bytes()).unwrap();
 
         let tuples = collect_env_tuples_from_app(&app);
 

@@ -222,7 +222,7 @@ fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
 /// `dreamvm-bif-erlang`'s `Device::Stdout` BIF path, which renders pids
 /// correctly. But `io:format(standard_error, ...)` / `io:format(user, ...)`
 /// resolve (in `io.erl`) to a registered io-server pid, so the request routes
-/// to the erly io-host, which rendered pids via `erly_io_lib::write` --
+/// to the erly io-host, which rendered pids via `erly_etf::io_lib::write` --
 /// emitting only `<Id.Serial>` and dropping OTP's mandatory leading node-index
 /// field (`0` for any local pid). Fixed in `erly-io-lib`'s pid render to emit
 /// the full `<0.Id.Serial>` for local (creation-0) pids.

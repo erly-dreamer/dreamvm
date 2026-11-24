@@ -26,7 +26,7 @@ use erly_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_repl
 use erly_symbols::{Atom, NodeName, Pid};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction};
-use erly_companion_beams::COMPANION_PROTOCOL_VSN;
+use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 
 const TIMEOUT: Duration = Duration::from_millis(100);
 /// `cleanup_now` rejects timeouts shorter than the companion's

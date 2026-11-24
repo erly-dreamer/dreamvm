@@ -615,7 +615,7 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         {
             Ok(reply) => {
                 if flags.print_result_term {
-                    print!("{}", erly_ei_print::print_term(&reply));
+                    print!("{}", erly_etf::ei::ei_print::print_term(&reply));
                 }
             }
             Err(_) => {
@@ -652,7 +652,7 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         let parsed = if args_text.contains('~') {
             Err(())
         } else {
-            erly_ei_term::parse_term_only(args_text.as_bytes()).map_err(|_| ())
+            erly_etf::ei::ei_term::parse_term_only(args_text.as_bytes()).map_err(|_| ())
         };
         let Ok(args) = parsed else {
             eprint!(
@@ -668,7 +668,7 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         {
             Ok(reply) => {
                 if flags.print_result_term {
-                    print!("{}", erly_ei_print::print_term(&reply));
+                    print!("{}", erly_etf::ei::ei_print::print_term(&reply));
                 }
             }
             // OTP prints nothing here and exits -1 (erl_call.c:772's FIXME).

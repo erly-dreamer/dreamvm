@@ -96,7 +96,7 @@ fn write_trivial_scalar(term: &Term, out: &mut String) -> Option<()> {
         }
         Term::BigInt(_) => {
             let start_len = out.len();
-            let _ = write!(out, "{}", erly_dialect::Dialect::Erlang.term(term));
+            let _ = write!(out, "{}", erly_syntax::dialect::Dialect::Erlang.term(term));
             (out.len() - start_len <= MAX_TRIVIAL_PRETTY_LEN).then_some(())
         }
         Term::Nil => {

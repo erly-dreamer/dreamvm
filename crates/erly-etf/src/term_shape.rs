@@ -5,6 +5,9 @@
 //! shapes with `Result<T, TermDescription>` returns.
 
 use crate::term::{BigInt, BitBinary, Sign, Term};
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::vec::Vec;
 use erly_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
@@ -402,7 +405,7 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 /// proper prefix.
 pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
     match t {
-        Term::Binary(bytes) => std::str::from_utf8(bytes)
+        Term::Binary(bytes) => core::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| describe_term(t)),
         Term::List { elements, tail } => {
@@ -476,7 +479,7 @@ pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
 /// Returns `Err(describe_term(&t))` when `t` is not `Term::Binary`.
 pub fn into_binary(mut t: Term) -> Result<Vec<u8>, TermDescription> {
     match &mut t {
-        Term::Binary(bytes) => Ok(std::mem::take(bytes)),
+        Term::Binary(bytes) => Ok(core::mem::take(bytes)),
         other => Err(describe_term(other)),
     }
 }
@@ -494,7 +497,7 @@ pub fn into_bit_binary(mut t: Term) -> Result<BitBinary, TermDescription> {
         // BitBinary::default() is the empty bitstring `<<>>`, so the
         // husk left behind is a valid term for the instant before it
         // is dropped.
-        Term::BitBinary(bb) => Ok(std::mem::take(bb)),
+        Term::BitBinary(bb) => Ok(core::mem::take(bb)),
         other => Err(describe_term(other)),
     }
 }
@@ -512,7 +515,7 @@ pub fn into_bit_binary(mut t: Term) -> Result<BitBinary, TermDescription> {
 /// its arity does not match `arity`.
 pub fn into_tuple(mut t: Term, arity: usize) -> Result<Vec<Term>, TermDescription> {
     match &mut t {
-        Term::Tuple(elems) if elems.len() == arity => Ok(std::mem::take(elems)),
+        Term::Tuple(elems) if elems.len() == arity => Ok(core::mem::take(elems)),
         other => Err(describe_term(other)),
     }
 }
@@ -532,7 +535,7 @@ pub fn into_list(mut t: Term) -> Result<Vec<Term>, TermDescription> {
     match &mut t {
         Term::Nil => Ok(Vec::new()),
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-            Ok(std::mem::take(elements))
+            Ok(core::mem::take(elements))
         }
         other => Err(describe_term(other)),
     }
@@ -546,7 +549,7 @@ pub fn into_list(mut t: Term) -> Result<Vec<Term>, TermDescription> {
 /// Returns `Err(describe_term(&t))` when `t` is not `Term::Map`.
 pub fn into_map(mut t: Term) -> Result<Vec<(Term, Term)>, TermDescription> {
     match &mut t {
-        Term::Map(pairs) => Ok(std::mem::take(pairs)),
+        Term::Map(pairs) => Ok(core::mem::take(pairs)),
         other => Err(describe_term(other)),
     }
 }
@@ -570,7 +573,7 @@ pub fn into_string(mut t: Term) -> Result<String, TermDescription> {
         // the byte count in the diagnostic is the real one rather than
         // the emptied husk's zero.
         Term::Binary(bytes) => {
-            String::from_utf8(std::mem::take(bytes)).map_err(|e| TermDescription::Binary {
+            String::from_utf8(core::mem::take(bytes)).map_err(|e| TermDescription::Binary {
                 bytes: e.as_bytes().len(),
             })
         }

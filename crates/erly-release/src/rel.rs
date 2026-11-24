@@ -19,7 +19,7 @@
 //! [`ReleaseError::RelMissingCoreApp`] if either is absent or
 //! [`ReleaseError::RelMandatoryAppType`] if either has a non-permanent type.
 
-use erly_appup::ApplicationStartType;
+use crate::appup::ApplicationStartType;
 use erly_etf::Term;
 use erly_symbols::Atom;
 

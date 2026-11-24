@@ -18,11 +18,11 @@ description = "Tokio-runtime bridge for the substrate-generic supervisor host."
 erly-supervisor-host-core = { path = "../erly-supervisor-host-core", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-etf = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

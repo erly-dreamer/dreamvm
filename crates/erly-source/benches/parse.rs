@@ -28,7 +28,15 @@ fn synthetic_source(language: Language, declarations: usize) -> String {
 
 fn bench_parse(c: &mut Criterion) {
     let mut group = c.benchmark_group("source_parse_2000_declarations");
-    for language in [Language::Erlang, Language::Elixir, Language::Gleam] {
+    let languages = [
+        #[cfg(feature = "erlang")]
+        Language::Erlang,
+        #[cfg(feature = "elixir")]
+        Language::Elixir,
+        #[cfg(feature = "gleam")]
+        Language::Gleam,
+    ];
+    for language in languages {
         let source = synthetic_source(language, 2_000);
         group.bench_with_input(
             BenchmarkId::from_parameter(format!("{language:?}").to_lowercase()),

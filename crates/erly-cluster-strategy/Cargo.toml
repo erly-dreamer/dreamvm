@@ -14,7 +14,7 @@ description = "Swappable cluster-discovery strategies (Static / EpmdLocal / Dns)
 # trait level; blocking implementations use std::net only.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
 erly-net-kernel = { path = "../erly-net-kernel", version = "0.1.0" }
 

@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_anchor_tokio::{AnchorTokioClientError, AsyncAnchorClient, CleanupAction, OrphanState};
-use erly_companion_beams::COMPANION_PROTOCOL_VSN;
+use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom_term, charlist, mock_rpc, ok_reply};

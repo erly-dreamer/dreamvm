@@ -4,7 +4,7 @@
 //! the portable tree here keeps host rendering independent of a process heap.
 
 use erly_etf::Term as EtfTerm;
-use erly_io_lib::{PrintableRange, format_with_printable_range};
+use erly_etf::io_lib::{PrintableRange, format_with_printable_range};
 
 use crate::level::Level;
 
@@ -108,7 +108,7 @@ fn fallback_format(format: String, args: &EtfTerm) -> String {
     if matches!(args, EtfTerm::Nil) {
         format
     } else {
-        format!("{format} {}", erly_io_lib::write(args))
+        format!("{format} {}", erly_etf::io_lib::write(args))
     }
 }
 
@@ -126,8 +126,8 @@ pub fn render_report(report: &EtfTerm) -> String {
                 let _ = write!(
                     out,
                     "{}: {}",
-                    erly_io_lib::write(key),
-                    erly_io_lib::write(value)
+                    erly_etf::io_lib::write(key),
+                    erly_etf::io_lib::write(value)
                 );
             }
             out
@@ -143,19 +143,19 @@ pub fn render_report(report: &EtfTerm) -> String {
                         let _ = write!(
                             out,
                             "{}: {}",
-                            erly_io_lib::write(&parts[0]),
-                            erly_io_lib::write(&parts[1])
+                            erly_etf::io_lib::write(&parts[0]),
+                            erly_etf::io_lib::write(&parts[1])
                         );
                     }
                     _ => {
-                        out.push_str(&erly_io_lib::write(item));
+                        out.push_str(&erly_etf::io_lib::write(item));
                     }
                 }
             }
             out
         }
         EtfTerm::Nil => String::new(),
-        _ => erly_io_lib::write(report),
+        _ => erly_etf::io_lib::write(report),
     }
 }
 
@@ -164,8 +164,10 @@ fn render_chardata(value: &EtfTerm) -> String {
         EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         EtfTerm::Atom(atom) => atom.as_str().to_owned(),
         EtfTerm::Nil => String::new(),
-        EtfTerm::List { .. } => char_code_list(value).unwrap_or_else(|| erly_io_lib::write(value)),
-        _ => erly_io_lib::write(value),
+        EtfTerm::List { .. } => {
+            char_code_list(value).unwrap_or_else(|| erly_etf::io_lib::write(value))
+        }
+        _ => erly_etf::io_lib::write(value),
     }
 }
 
@@ -212,7 +214,7 @@ pub fn flatten_meta(meta: &EtfTerm) -> Vec<(String, String)> {
         .iter()
         .map(|(key, value)| {
             let rendered =
-                printable_latin1_list(value).unwrap_or_else(|| erly_io_lib::write(value));
+                printable_latin1_list(value).unwrap_or_else(|| erly_etf::io_lib::write(value));
             (render_chardata(key), rendered)
         })
         .collect()

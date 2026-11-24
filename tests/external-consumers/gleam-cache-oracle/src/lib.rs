@@ -1,1 +1,1 @@
-//! Standalone differential oracle harness comparing `erly-gleam-cache` against `gleam-core`.
+//! Standalone differential oracle harness comparing `erly_syntax::gleam_cache` against `gleam-core`.

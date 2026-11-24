@@ -55,6 +55,8 @@
 //!   triples for function and type references.
 //! - [`crate::Mfa`] - a `{Module, Function, Arity}` triple with public
 //!   fields, used by profilers and trace tools.
+//! - [`term_hash`] - representation-neutral OTP `phash2` and legacy `phash`
+//!   state machines and incremental Jenkins `lookup2` block hashing.
 //!
 //! Construction is fallible where invariants apply ([`Atom::from_utf8`],
 //! [`NodeName::parse`], [`crate::Ref::new`]) and infallible where any
@@ -78,8 +80,14 @@
 //! `Deserialize` on public types. Types with construction invariants
 //! deserialize through their validating constructors.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod atom;
 mod atom_quoting;
@@ -92,6 +100,7 @@ mod node_name;
 mod pid;
 mod port;
 mod reference;
+pub mod term_hash;
 mod type_ref;
 
 pub use atom::{Atom, AtomError};
@@ -111,4 +120,10 @@ pub use node_name::{NodeName, NodeNameError};
 pub use pid::{Pid, PidParseError};
 pub use port::{Port, PortParseError};
 pub use reference::{REF_MAX_IDS, Ref, RefParseError};
+pub use term_hash::{
+    BigInteger, BitString, HashError, HashOutcome, PortableHashAlgorithm,
+    PortableHashCapacityRejection, PortableHashEvent, PortableHashEventRejection,
+    PortableHashStream, RecordField, RecordValueOrder, SelectedBlockHash, TermSource, TermView,
+    atom_hash, block_hash, make_hash, make_hash2, phash_range, phash2, phash2_range,
+};
 pub use type_ref::TypeRef;

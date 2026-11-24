@@ -16,7 +16,7 @@ description = "Erlang authentication-cookie reader for the erly toolbox."
 
 [dependencies]
 rand = { workspace = true }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

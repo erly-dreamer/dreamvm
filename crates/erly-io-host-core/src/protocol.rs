@@ -242,7 +242,7 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
         }
         // `{put_chars, Enc, io_lib, write, [Term]}` -- rendered via
         // io_lib:write; io_lib:write always succeeds (no failure path).
-        "write" if args.len() == 1 => erly_io_lib::write(&args[0]),
+        "write" if args.len() == 1 => erly_etf::io_lib::write(&args[0]),
         _ => return IoRequest::Other(Term::Tuple(els.to_vec())),
     };
 
@@ -252,7 +252,7 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
     }
 }
 
-/// Render `io_lib:format(Fmt, Args)` via [`erly_io_lib::format_chardata`].
+/// Render `io_lib:format(Fmt, Args)` via [`erly_etf::io_lib::format_chardata`].
 ///
 /// `format` is OTP chardata (charlist or binary); `args` is a proper list of
 /// term arguments passed straight through to the interpreter. Returns `None`
@@ -262,7 +262,7 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
 fn format_io_text(format: &Term, args: &Term, encoding: ChardataEncoding) -> Option<String> {
     let args = collect_proper_list(args)?;
     let (format, args) = scan_format_term(format, &args, encoding)?;
-    let rendered = erly_io_lib::format_chardata(&format, &args).ok()?;
+    let rendered = erly_etf::io_lib::format_chardata(&format, &args).ok()?;
     // `io_lib:format/2` may legally return non-scalar integers from `~tc`.
     // OTP's group server validates the returned chardata only when it crosses
     // the unicode device boundary (`group.erl::putc_request/3`). Keep that

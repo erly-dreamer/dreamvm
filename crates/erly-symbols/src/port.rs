@@ -1,8 +1,8 @@
 //! Erlang port identifier.
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::str::FromStr;
+use core::cmp::Ordering;
+use core::fmt;
+use core::str::FromStr;
 
 use crate::Atom;
 
@@ -96,7 +96,7 @@ pub enum PortParseError {
     /// The node atom string is not a valid [`Atom`].
     InvalidNode(crate::AtomError),
     /// The `id` field is not a valid `u64`.
-    InvalidU64(std::num::ParseIntError),
+    InvalidU64(core::num::ParseIntError),
 }
 
 impl fmt::Display for PortParseError {
@@ -109,8 +109,8 @@ impl fmt::Display for PortParseError {
     }
 }
 
-impl std::error::Error for PortParseError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for PortParseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidNode(e) => Some(e),
             Self::InvalidU64(e) => Some(e),

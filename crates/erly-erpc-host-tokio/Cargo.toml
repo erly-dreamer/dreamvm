@@ -14,8 +14,8 @@ description = "erpc spawn-request host for erly-node-tokio."
 erly-erpc-host-core = { path = "../erly-erpc-host-core", version = "0.1.0" }
 erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }

@@ -14,10 +14,10 @@ description = "Synchronous TCP adapter for the erly-erldist distribution state m
 # See docs/crates/erly-dist.md for scope, lifecycle, and open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-symbols = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-etf = { workspace = true }
 # erly-rpc (same-layer DAG, layer 4, per ADR 0009) supplies the canonical
 # `is_badrpc` envelope detector used by the rex-probe health check.
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }

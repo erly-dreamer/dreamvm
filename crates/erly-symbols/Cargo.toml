@@ -1,19 +1,20 @@
 [package]
 name = "erly-symbols"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Cross-cutting BEAM identity types for the erly toolbox."
+publish = true
+description = "Cross-cutting BEAM identity types and portable term hashing for the erly toolbox."
 
-# Layer 1: identity foundation (see xtask layer map). Foundation
-# crate per ADR 0003: no salsa, no async, no I/O. Identity types
-# defined once per ADR 0004; surface declared in
-# `docs/crates/erly-symbols.md`.
+# Layer 0: identity and portable-hash foundation (see xtask layer map).
+# Pure `#![no_std]` + `alloc` core with default `std` feature. Identity types
+# defined once per ADR 0004; surface declared in `docs/crates/erly-symbols.md`.
 
 [features]
+default = ["std"]
+std = ["serde?/std"]
 # Optional serde derives on public types per ADR 0014. Off by
 # default; foundation crates stay dep-light by default. Identity
 # types with construction invariants deserialize via `try_from` so
@@ -21,8 +22,8 @@ description = "Cross-cutting BEAM identity types for the erly toolbox."
 serde = ["dep:serde"]
 
 [dependencies]
-# Optional, gated by the `serde` feature per ADR 0014.
-serde = { workspace = true, optional = true }
+# Optional, gated by the `serde` feature per ADR 0014 (`alloc`-ready for no_std).
+serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
 
 [dev-dependencies]
 # proptest and criterion are scoped to this crate as dev-deps only.
@@ -39,3 +40,4 @@ name = "atom"
 harness = false
 
 [lints]
+workspace = true

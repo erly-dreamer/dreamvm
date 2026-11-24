@@ -23,9 +23,9 @@
 
 use gleam_core::type_::ModuleInterface as GleamModuleInterface;
 
-use erly_gleam_cache::bigint::{BigInt, Sign};
-use erly_gleam_cache::encode;
-use erly_gleam_cache::types::{
+use erly_syntax::gleam_cache::bigint::{BigInt, Sign};
+use erly_syntax::gleam_cache::encode;
+use erly_syntax::gleam_cache::types::{
     AccessorsMap, AssertImpossiblePattern, BinOp, BitArrayOption, BitArraySegment,
     BitArraySegmentTruncation, CallArg, Character, ComparisonOutcome, Constant, Deprecation,
     EmptyListCheckKind, FeatureKind, FieldMap, FloatValue, Implementations, ImplicitCallArgOrigin,
@@ -38,7 +38,7 @@ use erly_gleam_cache::types::{
     UnreachablePatternReason, ValueConstructor, ValueConstructorVariant, VariableDeclaration,
     VariableOrigin, VariableSyntax, Warning,
 };
-use erly_gleam_cache::version::{Identifier, Version};
+use erly_syntax::gleam_cache::version::{Identifier, Version};
 
 mod common;
 

@@ -5,20 +5,21 @@
 resolver = "3"
 members = [
     "crates/xtask",
-    # erly foundation, format, syntax, type, forensics, and wire crates.
+    # Consolidated L0-L3 erly foundation, format, release, syntax, source, and type crates.
+    "crates/erly-symbols",
+    "crates/erly-etf",
+    "crates/erly-beam",
+    "crates/erly-release",
+    "crates/erly-syntax",
+    "crates/erly-source",
+    "crates/erly-types",
+    "crates/erly-types-stdlib",
+    # Remaining erly forensics, storage, trace, epmd, dist, inspect, and host crates.
     "crates/erly-anchor",
     "crates/erly-anchor-tokio",
-    "crates/erly-app-resource",
     "crates/erly-app-runtime",
     "crates/erly-app-runtime-blocking",
     "crates/erly-app-runtime-tokio",
-    "crates/erly-appup",
-    "crates/erly-beam-diff",
-    "crates/erly-beam-disasm",
-    "crates/erly-beam-format",
-    "crates/erly-behaviours",
-    "crates/erly-boot-script",
-    "crates/erly-childspec",
     "crates/erly-cluster",
     "crates/erly-cluster-blocking",
     "crates/erly-cluster-fanout",
@@ -32,10 +33,7 @@ members = [
     "crates/erly-code-host-tokio",
     "crates/erly-code-server-model",
     "crates/erly-code-tokio",
-    "crates/erly-companion-beams",
-    "crates/erly-config",
     "crates/erly-cookie",
-    "crates/erly-core-erlang",
     "crates/erly-cover",
     "crates/erly-cover-blocking",
     "crates/erly-cover-tokio",
@@ -46,17 +44,10 @@ members = [
     "crates/erly-crashdump",
     "crates/erly-crashdump-encode",
     "crates/erly-dets",
-    "crates/erly-dialect",
     "crates/erly-disk-log",
     "crates/erly-dist-pool-blocking",
     "crates/erly-dist-pool-tokio",
     "crates/erly-dist-pool-types",
-    "crates/erly-edoc",
-    "crates/erly-ei-print",
-    "crates/erly-ei-term",
-    "crates/erly-elixir-dbgi",
-    "crates/erly-elixir-quoted",
-    "crates/erly-elixir-spec",
     "crates/erly-epmd",
     "crates/erly-epmd-blocking",
     "crates/erly-epmd-host-core",
@@ -65,9 +56,6 @@ members = [
     "crates/erly-eprof",
     "crates/erly-eprof-blocking",
     "crates/erly-eprof-tokio",
-    "crates/erly-erl-ast",
-    "crates/erly-erl-rewrite",
-    "crates/erly-erl-term",
     "crates/erly-erldist",
     "crates/erly-erldist-blocking",
     "crates/erly-erldist-quic",
@@ -77,9 +65,7 @@ members = [
     "crates/erly-erpc-host-blocking",
     "crates/erly-erpc-host-core",
     "crates/erly-erpc-host-tokio",
-    "crates/erly-etf",
     "crates/erly-ets-snapshot",
-    "crates/erly-exdoc",
     "crates/erly-file",
     "crates/erly-file-blocking",
     "crates/erly-file-host-blocking",
@@ -92,7 +78,6 @@ members = [
     "crates/erly-genserver-blocking",
     "crates/erly-genserver-core",
     "crates/erly-genserver-tokio",
-    "crates/erly-gleam-cache",
     "crates/erly-global",
     "crates/erly-global-blocking",
     "crates/erly-global-host-blocking",
@@ -106,7 +91,6 @@ members = [
     "crates/erly-io-host-blocking",
     "crates/erly-io-host-core",
     "crates/erly-io-host-tokio",
-    "crates/erly-io-lib",
     "crates/erly-mnesia",
     "crates/erly-msacc",
     "crates/erly-msacc-blocking",
@@ -119,7 +103,6 @@ members = [
     "crates/erly-node-substrate-conformance",
     "crates/erly-node-tokio",
     "crates/erly-otp-harness",
-    "crates/erly-packet",
     "crates/erly-persistent-term",
     "crates/erly-persistent-term-blocking",
     "crates/erly-persistent-term-tokio",
@@ -135,38 +118,26 @@ members = [
     "crates/erly-process-info",
     "crates/erly-process-info-blocking",
     "crates/erly-process-info-tokio",
-    "crates/erly-project",
-    "crates/erly-project-lock",
-    "crates/erly-project-probe",
-    "crates/erly-release",
-    "crates/erly-relup",
     "crates/erly-rpc",
     "crates/erly-rpc-blocking",
     "crates/erly-rpc-tokio",
-    "crates/erly-source",
-    "crates/erly-spec",
-    "crates/erly-spec-lower",
     "crates/erly-supervisor",
     "crates/erly-supervisor-blocking",
     "crates/erly-supervisor-host-blocking",
     "crates/erly-supervisor-host-core",
     "crates/erly-supervisor-host-tokio",
     "crates/erly-supervisor-tokio",
-    "crates/erly-symbols",
     "crates/erly-sys",
     "crates/erly-sys-blocking",
     "crates/erly-sys-tokio",
     "crates/erly-system-info",
     "crates/erly-system-info-blocking",
     "crates/erly-system-info-tokio",
-    "crates/erly-term-hash",
     "crates/erly-trace-blocking",
     "crates/erly-trace-events",
     "crates/erly-trace-tokio",
     "crates/erly-tracer-client",
     "crates/erly-ttb",
-    "crates/erly-types",
-    "crates/erly-types-stdlib",
     # Isolated default-off allocation-origin provider qualification (ADR 0052).
     "crates/dreamvm-alloc",
     # Process-wide OS signal ownership and delivery (layer 4).
@@ -286,65 +257,27 @@ dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.1.0-dev" }
 dreamvm-dev-reload = { path = "crates/dreamvm-dev-reload", version = "0.1.0-dev" }
 dreamvm-runner = { path = "crates/dreamvm-runner", version = "0.1.0-dev" }
 dreamvm-os-signal = { path = "crates/dreamvm-os-signal", version = "0.1.0-dev" }
-# erly foundation, format, syntax, type, forensics, and wire crates.
-erly-symbols = { path = "crates/erly-symbols" }
-erly-etf = { path = "crates/erly-etf" }
-erly-dialect = { path = "crates/erly-dialect" }
-erly-term-hash = { path = "crates/erly-term-hash" }
-# The two halves of `erl_call`'s term surface. `erly-ei-term` parses the
-# `ei_format` text dialect OTP's `erl_call` reads on `-a 'Mod Fun Args'`;
-# `erly-ei-print` renders a reply term the way `ei_print_term` prints it.
-# Both are ports of the C `ei` behaviour, quirks included, so DREAM's
-# `erl_call` entry reads and writes exactly what the pinned tool does.
-erly-ei-term = { path = "crates/erly-ei-term" }
-erly-ei-print = { path = "crates/erly-ei-print" }
+# Consolidated L0-L3 erly foundation, format, release, syntax, source, and type crates.
+erly-symbols = { path = "crates/erly-symbols", version = "0.1.0-dev" }
+erly-etf = { path = "crates/erly-etf", version = "0.1.0-dev" }
+erly-beam = { path = "crates/erly-beam", version = "0.1.0-dev" }
+erly-release = { path = "crates/erly-release", version = "0.1.0-dev" }
+erly-syntax = { path = "crates/erly-syntax", version = "0.1.0-dev" }
+erly-types = { path = "crates/erly-types", version = "0.1.0-dev" }
 # Distribution cookie reader: reads ~/.erlang.cookie (OTP auth.erl semantics)
 # and creates one on first use via ensure_default. Consumed by dreamvm-cli
 # daemon to fall back when no cookie is configured explicitly.
 erly-cookie = { path = "crates/erly-cookie" }
-# io_lib:format/2 / fwrite/2 / write/1,2 renderer (boot-path I/O
-# primitive; supersedes the io_format.rs subset in dreamvm-bif-erlang).
-erly-io-lib = { path = "crates/erly-io-lib" }
 # erly-file's PosixError taxonomy + #file_info{} typed shapes
 # (consumed by dreamvm-bif-file for the prim_file:* reply construction).
 erly-file = { path = "crates/erly-file" }
 # erly-file-host-core's std::fs handler set + std::io::Error ->
 # PosixError mapping (consumed via the pub `fs_ops` / `posix` modules).
 erly-file-host-core = { path = "crates/erly-file-host-core" }
-# ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
-# drives over the NodeSubstrate seam (get_object_code / all_loaded / is_loaded).
-# ADR 0015 C8: the substrate-generic io_protocol group-leader device host DREAM
-# drives over the NodeSubstrate seam ({io_request,...} -> {io_reply,...}).
-# ADR 0015 C10: the substrate-generic local `global` name registry DREAM drives
-# over the NodeSubstrate seam (register_name / unregister_name / whereis_name /
-# send), the first host that forces the authoritative-read query hatch.
 # Phase 1 tempdir support for dreamvm-bif-file dev-deps.
 tempfile = "3"
-erly-beam-format = { path = "crates/erly-beam-format" }
-erly-beam-disasm = { path = "crates/erly-beam-disasm" }
-# Release-artifact parsers consumed by the code path (ADR 0010): the
-# runtime reads .boot scripts via erly-boot-script and ingests .app /
-# sys.config / vm.args via these.
-erly-boot-script = { path = "crates/erly-boot-script" }
-erly-config = { path = "crates/erly-config" }
-erly-app-resource = { path = "crates/erly-app-resource" }
-# RELEASES registry reader/writer (chunk E1): the $ROOT/releases/RELEASES
-# file release_handler maintains. Consumed by the R3 release-handler probe.
-erly-release = { path = "crates/erly-release" }
-# Erlang-term (file:consult-style) parser: used by dreamvm-config to parse
-# .hosts.erlang (net_adm:host_file/0 file format, #co-2).
-erly-erl-term = { path = "crates/erly-erl-term" }
-erly-packet = { path = "crates/erly-packet" }
 erly-system-info = { path = "crates/erly-system-info" }
 erly-erldist-quic = { path = "crates/erly-erldist-quic" }
-erly-erl-ast = { path = "crates/erly-erl-ast" }
-erly-types = { path = "crates/erly-types" }
-erly-spec = { path = "crates/erly-spec" }
-erly-spec-lower = { path = "crates/erly-spec-lower" }
-erly-elixir-dbgi = { path = "crates/erly-elixir-dbgi" }
-erly-elixir-spec = { path = "crates/erly-elixir-spec" }
-erly-gleam-cache = { path = "crates/erly-gleam-cache" }
-erly-behaviours = { path = "crates/erly-behaviours" }
 
 # Build-time and runtime workspace deps. New entries land here as
 # crates require them; pinning is policy and the rationale belongs in

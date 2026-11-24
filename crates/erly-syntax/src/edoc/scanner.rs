@@ -1,0 +1,380 @@
+//! Line-walking EDoc comment scanner.
+//!
+//! Mirrors the tag-name recognition rules from
+//! `edoc_tags:scan_tag/5` and `scan_tag_1/5` in
+//! OTP `lib/edoc/src/edoc_tags.erl` (lines 149-173).
+//!
+//! ## Comment-style classification
+//!
+//! OTP processes all `%`-prefixed lines uniformly via
+//! `edoc_extract:remove_percent_chars/1` (lines 534-536): each leading `%`
+//! is replaced by a space, then `scan_lines` strips leading whitespace and
+//! looks for a tag marker. erly-edoc mirrors this:
+//!
+//! - `%`, `%%`, `%%%`, ... -- all EDoc-eligible; each leading `%` becomes a
+//!   space, then the result is scanned for `@<tag>` markers.
+//! - Code or blank line -- closes any open block.
+//!
+//! ## Tag-name characters (per `edoc_tags.erl` lines 149-171)
+//!
+//! At block start (no tag open yet, OTP's `scan_tag`), the first character
+//! after `@` must be:
+//!   - ASCII lowercase (`a`-`z`), uppercase (`A`-`Z`), or `_`.
+//!   - Latin-1 high byte in the range 0xC0-0xFF, excluding 0xD7 (`x` /
+//!     multiplication sign) and 0xF7 (`/` / division sign).
+//!
+//! Subsequent characters may additionally be ASCII digits (`0`-`9`).
+//!
+//! The first non-name character after `@<name>` must be whitespace
+//! (space or tab), a colon (`:`), or end-of-line; anything else is not
+//! a valid tag.
+//!
+//! ## Continuation context (per `edoc_tags.erl` lines 196-211)
+//!
+//! Once a tag is open, OTP switches to `scan_tag_lines`. Two independent
+//! mechanisms can close the current tag and start a new one:
+//!
+//! 1. `@`+LETTER (a-z/A-Z/Latin1) per lines 201-208. STRICTER than the
+//!    block-start rule: no `_` arm and no digit arm, so `@_foo`, `@9x`,
+//!    bare `@`, and `@@` fall through to the catch-all and become body
+//!    text.
+//! 2. A line beginning with `TODO:` per line 210. Distinct from the
+//!    `@`+LETTER mechanism; the block-start counterpart at line 142
+//!    behaves the same. erly recognizes this shorthand directly and
+//!    preserves the body text following the colon.
+//!
+//! The catch-all preserves the original (percent-removed) line's leading
+//! whitespace, where each leading `%` was converted to a space by
+//! `remove_percent_chars`.
+
+use crate::edoc::types::{DocSection, DocSections, EdocTag, TagName};
+
+/// Extract all EDoc comment blocks from `source`.
+///
+/// Returns a `DocSections` containing only blocks with at least one EDoc tag,
+/// in source order. Comment blocks with no tag are skipped. Non-comment lines
+/// and blank lines close any open block. All `%`-prefixed lines are
+/// EDoc-eligible (each leading `%` is replaced by a space before scanning,
+/// matching OTP's `edoc_extract:remove_percent_chars/1`).
+pub fn extract_docs(source: &str) -> DocSections {
+    let mut sections: Vec<DocSection> = Vec::new();
+
+    // Accumulated state for the current open comment block.
+    let mut block_start: Option<u32> = None;
+    let mut block_end: u32 = 0;
+    let mut leading_body: String = String::new();
+    let mut tags: Vec<EdocTag> = Vec::new();
+    // The body of the tag currently being assembled (index into `tags`).
+    let mut current_tag_idx: Option<usize> = None;
+
+    for (zero_idx, line) in source.lines().enumerate() {
+        let line_no = (zero_idx + 1) as u32;
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with('%') {
+            // All %-prefixed lines are EDoc-eligible per OTP's
+            // `edoc_extract:remove_percent_chars/1` (lines 534-536): each
+            // leading `%` is replaced by a space, then `scan_lines` strips
+            // leading whitespace and looks for a tag marker. Count the leading
+            // `%` chars, advance past them, and let the existing parser handle
+            // the rest.
+            let percent_count = trimmed.bytes().take_while(|&b| b == b'%').count();
+            let after_percents = &trimmed[percent_count..];
+            // OTP's `remove_percent_chars/1` (edoc_extract.erl:535-536) turns
+            // each leading `%` into a space, yielding `(" " * N) ++ after`. For
+            // a tag-OPENING decision, `scan_lines` / `scan_tag_lines` then skip
+            // leading whitespace before looking for `@`, so the decision works
+            // off the whitespace-stripped remainder.
+            let after_prefix = after_percents.trim_start();
+
+            if block_start.is_none() {
+                block_start = Some(line_no);
+            }
+            block_end = line_no;
+
+            // Per `edoc_tags:scan_lines/4` line 142 and `scan_tag_lines/7` line
+            // 210, a line whose (whitespace-skipped) content starts with `TODO:`
+            // OTP has two distinct scanning contexts with different rules for
+            // what opens a new tag:
+            //
+            // - No tag open yet (`scan_lines` -> `scan_tag`, edoc_tags.erl
+            //   149-158): the initial char after `@` may be a letter, Latin-1
+            //   high byte, OR `_`.
+            // - A tag is open and we are collecting its continuation lines
+            //   (`scan_tag_lines`, edoc_tags.erl 196-211): a new tag opens ONLY
+            //   on `@`+LETTER (a-z/A-Z/Latin1) or a `TODO:` line. There is no
+            //   `_` arm and no digit arm; `@_foo`, `@9x`, bare `@`, and `@@`
+            //   all fall through to the catch-all and become body text.
+            // Bare `TODO:` is accepted in both contexts. The colon is the
+            // separator, so the borrowed remainder is the body verbatim.
+            let opens_new_tag = if let Some(body_start) = after_prefix.strip_prefix("TODO:") {
+                Some((TagName::Todo, body_start))
+            } else {
+                match current_tag_idx {
+                    None => parse_tag_marker(after_prefix),
+                    Some(_) => parse_continuation_tag_marker(after_prefix),
+                }
+            };
+
+            if let Some((tag_name, body_start)) = opens_new_tag {
+                // body_start is the rest of the opening line after the
+                // separator; OTP's `scan_tag_2` consumes exactly one separator
+                // char and keeps the remainder verbatim as the tag's first
+                // body line.
+                let new_tag = EdocTag {
+                    name: tag_name,
+                    body: body_start.to_owned(),
+                    line: line_no,
+                };
+                tags.push(new_tag);
+                current_tag_idx = Some(tags.len() - 1);
+            } else {
+                // Continuation line: append as body text.
+                match current_tag_idx {
+                    Some(idx) => {
+                        // Inside an open tag, OTP's `scan_tag_lines` catch-all
+                        // (edoc_tags.erl:211) appends the ORIGINAL line `S`
+                        // (post-`remove_percent_chars`, leading whitespace
+                        // PRESERVED), not the whitespace-skipped form. Each
+                        // leading `%` became a space, so reconstruct
+                        // `(" " * percent_count) ++ after_percents`. An empty
+                        // `%%` line thus contributes "  " (two spaces).
+                        let body = &mut tags[idx].body;
+                        let newline_len = usize::from(!body.is_empty());
+                        body.reserve(newline_len + percent_count + after_percents.len());
+                        if newline_len != 0 {
+                            body.push('\n');
+                        }
+                        push_spaces(body, percent_count);
+                        body.push_str(after_percents);
+                    }
+                    None => {
+                        // Pre-tag leading body. OTP's `scan_lines` has no
+                        // accumulator here -- the catch-all (edoc_tags.erl:143)
+                        // simply drops untagged leading lines; the module/
+                        // function description is recovered by a separate edoc
+                        // mechanism. erly's `leading_body` is an erly-specific
+                        // convenience with no OTP scan counterpart, so there is
+                        // no OTP-faithful whitespace rule to mirror; keep the
+                        // existing whitespace-stripped behaviour.
+                        if !leading_body.is_empty() {
+                            leading_body.push('\n');
+                        }
+                        leading_body.push_str(after_prefix);
+                    }
+                }
+            }
+        } else {
+            // Non-% line (code, blank): close any open block.
+            if block_start.is_some() {
+                commit_block(
+                    &mut sections,
+                    block_start.take().unwrap(),
+                    block_end,
+                    &mut leading_body,
+                    &mut tags,
+                    &mut current_tag_idx,
+                );
+            }
+        }
+    }
+
+    // Commit the last block if the file ends while inside a comment.
+    if block_start.is_some() {
+        commit_block(
+            &mut sections,
+            block_start.take().unwrap(),
+            block_end,
+            &mut leading_body,
+            &mut tags,
+            &mut current_tag_idx,
+        );
+    }
+
+    DocSections { sections }
+}
+
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    out.push_str(&SPACES[..count]);
+}
+
+/// Commit an accumulated block into `sections` if it contains at least one tag.
+fn commit_block(
+    sections: &mut Vec<DocSection>,
+    start_line: u32,
+    end_line: u32,
+    leading_body: &mut String,
+    tags: &mut Vec<EdocTag>,
+    current_tag_idx: &mut Option<usize>,
+) {
+    if !tags.is_empty() {
+        sections.push(DocSection {
+            start_line,
+            end_line,
+            leading_body: std::mem::take(leading_body),
+            tags: std::mem::take(tags),
+        });
+    } else {
+        leading_body.clear();
+    }
+    *current_tag_idx = None;
+}
+
+/// Try to parse an EDoc tag marker at the start of `s`.
+///
+/// `s` is the content of a `%%` line after stripping the `%%` prefix and
+/// leading whitespace.
+///
+/// Returns `Some((TagName, rest))` where `rest` is the tag body text on the
+/// same line (may be empty), or `None` if the line does not start a tag.
+///
+/// Mirrors `edoc_tags:scan_tag/5` and `scan_tag_2/5` from OTP.
+fn parse_tag_marker(s: &str) -> Option<(TagName, &str)> {
+    let s = s.strip_prefix('@')?;
+
+    // The first character must be a valid initial tag-name char.
+    let mut chars = s.char_indices();
+    let (_, first_ch) = chars.next()?;
+    if !is_tag_name_initial(first_ch) {
+        return None;
+    }
+
+    // Scan subsequent tag-name characters.
+    let mut name_end = first_ch.len_utf8();
+    for (byte_idx, ch) in chars {
+        if is_tag_name_continuation(ch) {
+            name_end = byte_idx + ch.len_utf8();
+        } else {
+            name_end = byte_idx;
+            break;
+        }
+    }
+    // If we consumed the whole string, name_end was set to the last char's
+    // end via the in-loop update; handle the off-by-one correctly.
+    // Actually the loop exits when we hit a non-name char OR exhausts the
+    // string. If the string was fully consumed, `name_end` holds the end of
+    // the last continuation char.
+    let raw_name = &s[..name_end];
+    if raw_name.is_empty() {
+        return None;
+    }
+
+    let rest = &s[name_end..];
+
+    // The character after the name must be whitespace, colon, or end-of-line.
+    // OTP's `scan_tag_2` (edoc_tags.erl:177-186) consumes exactly ONE separator
+    // character and passes the remainder verbatim to `scan_tag_lines`. Any
+    // further leading whitespace in the body belongs to the body text and must
+    // be preserved.
+    let after_sep = match rest.chars().next() {
+        None => rest, // end of line -- body is empty
+        Some(' ') | Some('\t') | Some(':') => &rest[1..],
+        _ => return None, // not a valid tag delimiter
+    };
+    let body_start = after_sep;
+
+    let tag_name = resolve_tag_name(raw_name);
+    Some((tag_name, body_start))
+}
+
+/// Try to parse a tag marker that opens a NEW tag while a tag is already open.
+///
+/// Mirrors the new-tag arms of `edoc_tags:scan_tag_lines/7`
+/// (edoc_tags.erl:201-210): inside an open tag, a new tag opens ONLY on
+/// `@`+LETTER (a-z/A-Z/Latin1 per `is_continuation_tag_initial`) -- there is
+/// no `_` arm and no digit arm. `TODO:` lines are handled by the caller by
+/// synthesising an `@` prefix (the `@T` then satisfies the letter rule).
+///
+/// `@_foo`, `@9x`, bare `@`, and `@@` therefore return `None` here and are
+/// appended as body text, matching OTP's catch-all (edoc_tags.erl:211).
+///
+/// On a match, delegates to `parse_tag_marker` for full name scanning and
+/// separator handling, so the body-extraction behaviour stays identical to
+/// the block-start path once the stricter initial check has passed.
+fn parse_continuation_tag_marker(s: &str) -> Option<(TagName, &str)> {
+    let after_at = s.strip_prefix('@')?;
+    let first_ch = after_at.chars().next()?;
+    if !is_continuation_tag_initial(first_ch) {
+        return None;
+    }
+    parse_tag_marker(s)
+}
+
+/// True if `ch` is a valid first character of an EDoc tag name at block start
+/// (no tag open yet).
+///
+/// Per `edoc_tags:scan_tag/5` lines 149-158:
+/// - ASCII lowercase: `a`-`z`
+/// - ASCII uppercase: `A`-`Z`
+/// - Underscore: `_`
+/// - Latin-1 high bytes: 0xC0-0xFF excluding 0xD7 and 0xF7
+pub(crate) fn is_tag_name_initial(ch: char) -> bool {
+    is_continuation_tag_initial(ch) || ch == '_'
+}
+
+/// True if `ch` may open a NEW tag while a tag is already open (continuation
+/// context).
+///
+/// Per the new-tag arms of `edoc_tags:scan_tag_lines/7` (edoc_tags.erl:
+/// 201-208): a letter or Latin-1 high byte only -- NO underscore (and no
+/// digit). This is the sole difference from `is_tag_name_initial`.
+fn is_continuation_tag_initial(ch: char) -> bool {
+    match ch {
+        'a'..='z' | 'A'..='Z' => true,
+        _ => {
+            let c = ch as u32;
+            (0xC0..=0xFF).contains(&c) && c != 0xD7 && c != 0xF7
+        }
+    }
+}
+
+/// True if `ch` is valid as a non-initial character in an EDoc tag name.
+///
+/// Per `edoc_tags:scan_tag_1/5` lines 161-171: same as initial plus
+/// ASCII digits `0`-`9`.
+fn is_tag_name_continuation(ch: char) -> bool {
+    match ch {
+        'a'..='z' | 'A'..='Z' | '_' | '0'..='9' => true,
+        _ => {
+            let c = ch as u32;
+            (0xC0..=0xFF).contains(&c) && c != 0xD7 && c != 0xF7
+        }
+    }
+}
+
+/// Map a raw tag-name string to its canonical `TagName` variant.
+///
+/// Applies the alias table from `edoc_tags:aliases/1`:
+/// - `"return"` -> `TagName::Returns`
+/// - `"TODO"` -> `TagName::Todo`
+fn resolve_tag_name(name: &str) -> TagName {
+    match name {
+        "author" => TagName::Author,
+        "copyright" => TagName::Copyright,
+        "deprecated" => TagName::Deprecated,
+        "doc" => TagName::Doc,
+        "docfile" => TagName::Docfile,
+        "end" => TagName::End,
+        "equiv" => TagName::Equiv,
+        "headerfile" => TagName::Headerfile,
+        "hidden" => TagName::Hidden,
+        "param" => TagName::Param,
+        "private" => TagName::Private,
+        "reference" => TagName::Reference,
+        "returns" | "return" => TagName::Returns,
+        "see" => TagName::See,
+        "since" => TagName::Since,
+        "spec" => TagName::Spec,
+        "throws" => TagName::Throws,
+        "title" => TagName::Title,
+        "TODO" | "todo" => TagName::Todo,
+        "type" => TagName::Type,
+        "version" => TagName::Version,
+        other => TagName::Unknown(other.to_owned()),
+    }
+}

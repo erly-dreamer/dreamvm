@@ -105,15 +105,15 @@ and `node_name_contradicts_domain` preserve OTP's `erl` / `vm.args` semantics:
 This crate does not own:
 
 - code-path search or module loading (`dreamvm-code-server`);
-- boot-script interpretation (`dreamvm-code-server` / `erly-boot-script`);
+- boot-script interpretation (`dreamvm-code-server` / `erly-release`);
 - application-controller lifecycle or runtime `AppEnv` storage;
 - scheduler, ETS, logging, crashdump, distribution, or health-listener runtime
   services.
 
 ## Dependencies
 
-- `erly-config`, `erly-app-resource`, `erly-release`, and `erly-erl-term` parse
-  OTP formats and `RELEASES` registries;
+- `erly-release` (`config`, `app_resource`, `RELEASES`) and `erly-etf`
+  (`consult`) parse OTP formats and `RELEASES` registries;
 - `erly-etf` and `erly-symbols` carry parsed values and canonical atoms;
 - `serde`, `toml`, and `thiserror` provide the `dream.toml` schema and typed
   errors.

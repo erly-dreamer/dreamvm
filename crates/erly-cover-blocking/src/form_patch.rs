@@ -7,10 +7,10 @@
 //!    later.
 //! 2. Parse `Binary` via `erly-beam-format` -> `DebugInfo::Erlang { abstract_code, .. }`.
 //!    Unwrap `{raw_abstract_v1, Forms}` wrapper when present (beam_lib compat shape).
-//! 3. `erly_erl_ast::parse_forms(forms_term)` -> `Module`.
+//! 3. `erly_syntax::erl_ast::parse_forms(forms_term)` -> `Module`.
 //! 4. Run `erly-erl-rewrite` `Instrument` pass with a `Custom` bump closure ->
 //!    instrumented `Module`. The closure records a site->location table.
-//! 5. `erly_erl_ast::print_module(&module)` -> Erlang source `String` (round-trips
+//! 5. `erly_syntax::erl_ast::print_module(&module)` -> Erlang source `String` (round-trips
 //!    the instrumented AST back to source).
 //! 6. RPC `erly_companion:cover_instrument(Module, Source::binary, NumSites)` ->
 //!    `{ok, Module}` | `{error, Reason}`.
@@ -36,14 +36,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use erly_beam_format::ParsedBeam;
-use erly_erl_ast::{Anno, Expr, Module as ErlModule};
-use erly_erl_rewrite::{
-    BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
-};
+use erly_beam::ParsedBeam;
 use erly_etf::{Term, TermDescription, into_binary, into_tuple};
 use erly_rpc::{PendingId, Rpc, take_badrpc_reason};
 use erly_symbols::Atom;
+use erly_syntax::erl_ast::{Anno, Expr, Module as ErlModule};
+use erly_syntax::erl_rewrite::{
+    BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
+};
 
 use crate::error::CoverClientError;
 use crate::types::{
@@ -147,7 +147,7 @@ pub(crate) fn drive_pending<A: erly_erldist::Adapter>(
 
 /// Extract abstract forms from a parsed BEAM file's `Dbgi` chunk.
 ///
-/// Returns the form-list `Term` ready to pass to `erly_erl_ast::parse_forms`.
+/// Returns the form-list `Term` ready to pass to `erly_syntax::erl_ast::parse_forms`.
 /// Handles the `{raw_abstract_v1, Forms}` wrapper that `beam_lib` historically
 /// exposed: if `abstract_code` is a two-tuple `{raw_abstract_v1, Forms}`, unwrap
 /// to `Forms`. This shape is not expected from `erly-beam-format` (it strips the
@@ -171,27 +171,27 @@ pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverCli
         })?;
 
     let mut abstract_code = match dbgi {
-        erly_beam_format::DebugInfo::Erlang { abstract_code, .. } => abstract_code,
-        erly_beam_format::DebugInfo::Empty => {
+        erly_beam::DebugInfo::Erlang { abstract_code, .. } => abstract_code,
+        erly_beam::DebugInfo::Empty => {
             return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: "Dbgi chunk is empty (module compiled without debug_info)".to_owned(),
             });
         }
-        erly_beam_format::DebugInfo::Elixir { .. } => {
+        erly_beam::DebugInfo::Elixir { .. } => {
             return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: "Elixir debug info format; Erlang abstract code required for form-patch"
                     .to_owned(),
             });
         }
-        erly_beam_format::DebugInfo::Encrypted { .. } => {
+        erly_beam::DebugInfo::Encrypted { .. } => {
             return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: "Dbgi chunk is encrypted; cannot extract abstract code".to_owned(),
             });
         }
-        erly_beam_format::DebugInfo::Other { backend, .. } => {
+        erly_beam::DebugInfo::Other { backend, .. } => {
             return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: format!(
@@ -336,7 +336,7 @@ pub(crate) fn instrument_module(
     let forms_term = extract_abstract_forms(&original_beam)?;
 
     // Step 3: parse forms into AST.
-    let erl_module: ErlModule = erly_erl_ast::parse_forms(forms_term).map_err(|e| {
+    let erl_module: ErlModule = erly_syntax::erl_ast::parse_forms(forms_term).map_err(|e| {
         CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: format!("parse_forms error: {e:?}"),
@@ -368,7 +368,7 @@ pub(crate) fn instrument_module(
     let num_sites = site_table.len() as u32;
 
     // Step 5: print to Erlang source.
-    let source = erly_erl_ast::print_module(&instrumented);
+    let source = erly_syntax::erl_ast::print_module(&instrumented);
 
     Ok(FormPatchModuleState {
         module: module_atom,
@@ -1026,7 +1026,7 @@ pub(crate) fn instrument_module_elixir<A: erly_erldist::Adapter>(
     timeout: Duration,
 ) -> Result<FormPatchModuleState, CoverClientError> {
     // Parse the BEAM and extract the Elixir Dbgi fields.
-    let parsed = erly_beam_format::ParsedBeam::parse(&original_beam).map_err(|e| {
+    let parsed = erly_beam::ParsedBeam::parse(&original_beam).map_err(|e| {
         CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: format!("beam parse error: {e}"),
@@ -1045,12 +1045,12 @@ pub(crate) fn instrument_module_elixir<A: erly_erldist::Adapter>(
         })?;
 
     let (version, metadata, specs) = match dbgi {
-        erly_beam_format::DebugInfo::Elixir {
+        erly_beam::DebugInfo::Elixir {
             version,
             metadata,
             specs,
         } => (version, metadata, specs),
-        erly_beam_format::DebugInfo::Erlang { .. } => {
+        erly_beam::DebugInfo::Erlang { .. } => {
             // Caller should have taken the Erlang path; be defensive.
             return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
@@ -1058,19 +1058,19 @@ pub(crate) fn instrument_module_elixir<A: erly_erldist::Adapter>(
                     .to_owned(),
             });
         }
-        erly_beam_format::DebugInfo::Empty => {
+        erly_beam::DebugInfo::Empty => {
             return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: "Dbgi chunk is empty (module compiled without debug_info)".to_owned(),
             });
         }
-        erly_beam_format::DebugInfo::Encrypted { .. } => {
+        erly_beam::DebugInfo::Encrypted { .. } => {
             return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: "Dbgi chunk is encrypted; cannot extract abstract code".to_owned(),
             });
         }
-        erly_beam_format::DebugInfo::Other { backend, .. } => {
+        erly_beam::DebugInfo::Other { backend, .. } => {
             return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: format!(
@@ -1088,12 +1088,11 @@ pub(crate) fn instrument_module_elixir<A: erly_erldist::Adapter>(
     let forms_term = rpc_elixir_debug_info(rpc, adapter, &module_atom, elixir_data, timeout)?;
 
     // Parse the returned Erlang forms.
-    let erl_module: erly_erl_ast::Module = erly_erl_ast::parse_forms(forms_term).map_err(|e| {
-        CoverClientError::InstrumentationFailed {
+    let erl_module: erly_syntax::erl_ast::Module = erly_syntax::erl_ast::parse_forms(forms_term)
+        .map_err(|e| CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: format!("parse_forms error on elixir_erl output: {e:?}"),
-        }
-    })?;
+        })?;
 
     // Build and run the Instrument pass (same as Erlang path).
     let (pass, site_table_ref) = build_instrument_pass(mode, module_atom.clone())?;
@@ -1115,7 +1114,7 @@ pub(crate) fn instrument_module_elixir<A: erly_erldist::Adapter>(
         .expect("Mutex not poisoned");
 
     let num_sites = site_table.len() as u32;
-    let source = erly_erl_ast::print_module(&instrumented);
+    let source = erly_syntax::erl_ast::print_module(&instrumented);
 
     Ok(FormPatchModuleState {
         module: module_atom,
@@ -1130,13 +1129,13 @@ pub(crate) fn instrument_module_elixir<A: erly_erldist::Adapter>(
 /// or Elixir-origin without fully parsing the forms. Used by
 /// `fp_instrument_modules` to route to the correct instrumentation path.
 fn dbgi_is_elixir(beam_bytes: &[u8]) -> bool {
-    let Ok(parsed) = erly_beam_format::ParsedBeam::parse(beam_bytes) else {
+    let Ok(parsed) = erly_beam::ParsedBeam::parse(beam_bytes) else {
         return false;
     };
     let Some(Ok(dbgi)) = parsed.dbgi() else {
         return false;
     };
-    matches!(dbgi, erly_beam_format::DebugInfo::Elixir { .. })
+    matches!(dbgi, erly_beam::DebugInfo::Elixir { .. })
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,8 +1438,11 @@ mod tests {
 
     // ---- Module AST builders (no OTP dependency) ----
 
-    fn build_one_function_module(module_name: &str, func_name: &str) -> erly_erl_ast::Module {
-        use erly_erl_ast::{Anno, Clause, Expr, Form, Module};
+    fn build_one_function_module(
+        module_name: &str,
+        func_name: &str,
+    ) -> erly_syntax::erl_ast::Module {
+        use erly_syntax::erl_ast::{Anno, Clause, Expr, Form, Module};
         Module {
             name: Atom::known(module_name),
             forms: vec![Form::Function {
@@ -1460,8 +1462,8 @@ mod tests {
         }
     }
 
-    fn build_two_clause_module(module_name: &str, func_name: &str) -> erly_erl_ast::Module {
-        use erly_erl_ast::{Anno, Clause, Expr, Form, Module};
+    fn build_two_clause_module(module_name: &str, func_name: &str) -> erly_syntax::erl_ast::Module {
+        use erly_syntax::erl_ast::{Anno, Clause, Expr, Form, Module};
         Module {
             name: Atom::known(module_name),
             forms: vec![Form::Function {
@@ -1498,8 +1500,8 @@ mod tests {
         }
     }
 
-    fn build_two_function_module() -> erly_erl_ast::Module {
-        use erly_erl_ast::{Anno, Clause, Expr, Form, Module};
+    fn build_two_function_module() -> erly_syntax::erl_ast::Module {
+        use erly_syntax::erl_ast::{Anno, Clause, Expr, Form, Module};
         Module {
             name: Atom::known("tabmod"),
             forms: vec![
@@ -1540,8 +1542,8 @@ mod tests {
 
     // ---- AST inspection helpers ----
 
-    fn first_bump_args(module: &erly_erl_ast::Module) -> Vec<Expr> {
-        use erly_erl_ast::Form;
+    fn first_bump_args(module: &erly_syntax::erl_ast::Module) -> Vec<Expr> {
+        use erly_syntax::erl_ast::Form;
         for form in &module.forms {
             if let Form::Function { clauses, .. } = form {
                 for clause in clauses {
@@ -1554,8 +1556,8 @@ mod tests {
         vec![]
     }
 
-    fn all_bump_args(module: &erly_erl_ast::Module) -> Vec<Vec<Expr>> {
-        use erly_erl_ast::Form;
+    fn all_bump_args(module: &erly_syntax::erl_ast::Module) -> Vec<Vec<Expr>> {
+        use erly_syntax::erl_ast::Form;
         let mut result = vec![];
         for form in &module.forms {
             if let Form::Function { clauses, .. } = form {

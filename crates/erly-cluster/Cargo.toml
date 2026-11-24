@@ -16,8 +16,8 @@ description = "Read-only BEAM-cluster introspection toolkit for the erly toolbox
 # themselves (cluster stays runtime-agnostic).
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 # Sans-io codec crates (ADR 0017 pairs) this crate's submodules delegate to
@@ -36,7 +36,7 @@ erly-global = { path = "../erly-global", version = "0.1.0" }
 # Run realotp with: cargo test -p erly-cluster --test realotp -- --ignored
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
-erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
+erly-beam = { workspace = true, features = ["companion"] }
 serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }
 
