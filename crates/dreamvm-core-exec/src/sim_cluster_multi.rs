@@ -208,6 +208,7 @@ struct FabricState {
     fs_faults: BTreeMap<(usize, String), FsFaultKind>,
     delivered_frames: u64,
     dropped_frames: u64,
+    delivered_log: Vec<(u64, usize, RawWord, u32)>,
 }
 
 #[derive(Clone)]
@@ -227,6 +228,7 @@ pub(crate) struct FabricSnapshot {
     fs_faults: BTreeMap<(usize, String), FsFaultKind>,
     delivered_frames: u64,
     dropped_frames: u64,
+    delivered_log: Vec<(u64, usize, RawWord, u32)>,
 }
 
 impl FabricState {
@@ -500,6 +502,7 @@ impl SimNetFabric {
                 fs_faults: BTreeMap::new(),
                 delivered_frames: 0,
                 dropped_frames: 0,
+                delivered_log: Vec::new(),
             })),
         }
     }
@@ -635,6 +638,11 @@ impl SimNetFabric {
             .collect()
     }
 
+    pub(crate) fn take_delivered_frames(&self) -> Vec<(u64, usize, RawWord, u32)> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        core::mem::take(&mut st.delivered_log)
+    }
+
     pub(crate) fn capture_snapshot(&self) -> FabricSnapshot {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         FabricSnapshot {
@@ -653,6 +661,7 @@ impl SimNetFabric {
             fs_faults: st.fs_faults.clone(),
             delivered_frames: st.delivered_frames,
             dropped_frames: st.dropped_frames,
+            delivered_log: st.delivered_log.clone(),
         }
     }
 
@@ -674,6 +683,7 @@ impl SimNetFabric {
         st.fs_faults.clone_from(&snap.fs_faults);
         st.delivered_frames = snap.delivered_frames;
         st.dropped_frames = snap.dropped_frames;
+        st.delivered_log.clone_from(&snap.delivered_log);
     }
 
     fn earliest_delivery_ms(&self) -> Option<u64> {
@@ -714,6 +724,7 @@ impl SimNetFabric {
         };
 
         let count = due.len();
+        let mut newly_delivered: Vec<(u64, usize, RawWord, u32)> = Vec::with_capacity(count);
         for (frame, dst_atoms, dst_cs, dst_dir) in due {
             mix_digest(trace_digest, frame.seq);
             mix_digest(trace_digest, frame.from_node as u64);
@@ -734,6 +745,8 @@ impl SimNetFabric {
                         && let Some(payload) =
                             decode_etf_on_endpoint(&dst_atoms, &dst_cs, &etf_bytes)
                     {
+                        let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                        newly_delivered.push((frame.seq, frame.to_node, dst_pid, msg_fp32));
                         let from_w = match decode_etf_on_endpoint(&dst_atoms, &dst_cs, &sender_etf)
                         {
                             Some(DetachedTerm::Immediate(w)) => w,
@@ -780,6 +793,8 @@ impl SimNetFabric {
                         && let Some(payload) =
                             decode_etf_on_endpoint(&dst_atoms, &dst_cs, &etf_bytes)
                     {
+                        let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                        newly_delivered.push((frame.seq, frame.to_node, dst_pid, msg_fp32));
                         let from_w = match decode_etf_on_endpoint(&dst_atoms, &dst_cs, &sender_etf)
                         {
                             Some(DetachedTerm::Immediate(w)) => w,
@@ -815,6 +830,13 @@ impl SimNetFabric {
                     }
                 }
             }
+        }
+        if !newly_delivered.is_empty() {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.delivered_log.len() + newly_delivered.len() > 4_096 {
+                st.delivered_log.clear();
+            }
+            st.delivered_log.extend(newly_delivered);
         }
         count
     }
@@ -2460,14 +2482,14 @@ impl MultiNodeSimCluster {
     }
 
     /// Steps the multi-node simulation forward by at most ONE actor turn, returning details
-    /// `(node_idx, sched_idx, actor_pid)` if a turn ran, or `None` when quiescent.
+    /// `(node_idx, sched_idx, actor_pid, entry_mfa)` if a turn ran, or `None` when quiescent.
     pub(crate) fn step_single_turn_for_replay(
         &mut self,
         current_turn: usize,
         reduction_budget: u32,
         last_picked: &mut Option<(usize, usize)>,
         permute_choice: bool,
-    ) -> Option<(usize, usize, RawWord)> {
+    ) -> Option<(usize, usize, RawWord, Option<String>)> {
         let _clock_guard = dreamvm_core_heap::clock::enter_virtual_clock_ns(
             self.virtual_ms.saturating_mul(1_000_000),
         );
@@ -2589,11 +2611,37 @@ impl MultiNodeSimCluster {
                 .run_queue
                 .front()
                 .copied()?;
-            let actor_pid = self.nodes[node_idx].shards[sched_idx]
-                .slots
-                .get(front_slot as usize)
-                .and_then(|o| o.as_ref())
-                .map_or(RawWord::NIL, |a| a.hot.pid);
+            let (actor_pid, entry_mfa) = {
+                let sim = &self.nodes[node_idx];
+                match sim.shards[sched_idx]
+                    .slots
+                    .get(front_slot as usize)
+                    .and_then(|o| o.as_ref())
+                {
+                    Some(a) => {
+                        let mfa_opt = if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) =
+                            a.exec.home
+                        {
+                            let m = sim
+                                .code_server
+                                .get_by_id(beam.active_mod_id)
+                                .unwrap_or(&beam.module);
+                            m.function_containing_pc(a.hot.pc).map(|f| {
+                                format!(
+                                    "{}:{}/{}",
+                                    sim.atoms.resolve(m.name_atom).unwrap_or_default(),
+                                    sim.atoms.resolve(f.fun_atom).unwrap_or_default(),
+                                    f.arity
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        (a.hot.pid, mfa_opt)
+                    }
+                    None => (RawWord::NIL, None),
+                }
+            };
 
             let _sim_guard = enter_active_sim_ctx(node_idx, self.fabric.clone());
             dreamvm_core_heap::clock::set_virtual_clock_ns(
@@ -2604,7 +2652,7 @@ impl MultiNodeSimCluster {
                 mix_digest(&mut self.trace_digest, sched_idx as u64);
                 mix_digest(&mut self.trace_digest, self.virtual_ms);
                 self.nodes[node_idx].shards[sched_idx].drain_spawns_and_signals();
-                return Some((node_idx, sched_idx, actor_pid));
+                return Some((node_idx, sched_idx, actor_pid, entry_mfa));
             }
             return None;
         }

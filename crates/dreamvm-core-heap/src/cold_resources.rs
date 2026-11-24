@@ -227,6 +227,7 @@ const CUSTODY_FLAG_IN_OLD: u8 = 1 << 0;
 const CUSTODY_FLAG_MARKED_YOUNG: u8 = 1 << 1;
 const CUSTODY_INDEX_THRESHOLD: usize = 16;
 
+#[derive(Clone)]
 struct CustodyEntry {
     key: u64,
     carrier: ColdRef,
@@ -244,6 +245,18 @@ struct FlatU64Index {
     slots: Vec<u32, OriginAlloc<Processes>>,
     mask: usize,
     shift: u32,
+}
+
+impl Clone for FlatU64Index {
+    fn clone(&self) -> Self {
+        let mut slots = Vec::with_capacity_in(self.slots.len(), OriginAlloc::new());
+        slots.extend_from_slice(&self.slots);
+        Self {
+            slots,
+            mask: self.mask,
+            shift: self.shift,
+        }
+    }
 }
 
 impl FlatU64Index {
@@ -294,6 +307,28 @@ impl Default for ColdCustodyTable {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Clone for ColdCustodyTable {
+    fn clone(&self) -> Self {
+        let mut entries = Vec::with_capacity_in(self.entries.len(), OriginAlloc::new());
+        for e in &self.entries {
+            entries.push(CustodyEntry {
+                key: e.key,
+                carrier: e.carrier.clone(),
+                flags: e.flags & !CUSTODY_FLAG_MARKED_YOUNG,
+            });
+        }
+        let index = self
+            .index
+            .as_deref()
+            .map(|idx| Box::new_in(idx.clone(), OriginAlloc::new()));
+        Self {
+            entries,
+            index,
+            backing_bytes: self.backing_bytes,
+        }
     }
 }
 

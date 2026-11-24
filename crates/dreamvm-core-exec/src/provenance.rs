@@ -166,6 +166,27 @@ pub fn digest_word_bounded(heap: &RegionOwner, root: RawWord, max_depth: usize) 
     .unwrap_or_else(|| fnv1a_u64(0xCBF2_9CE4_8422_2325, root.0))
 }
 
+/// Computes a non-zero 32-bit structural message fingerprint for `FlightEvent` causal
+/// `Send <-> Recv` matching across selective `receive`, priority aliases, and multi-node ETF.
+#[inline]
+#[must_use]
+pub fn fingerprint_word_32(heap: &RegionOwner, root: RawWord) -> u32 {
+    let d64 = digest_word_bounded(heap, root, 4);
+    ((d64 ^ (d64 >> 32)) as u32).max(1)
+}
+
+/// Computes the exact [`fingerprint_word_32`] of a [`dreamvm_core_actor::DetachedTerm`].
+#[must_use]
+pub fn fingerprint_detached_32(term: &dreamvm_core_actor::DetachedTerm) -> u32 {
+    if let dreamvm_core_actor::DetachedTerm::Immediate(w) = term {
+        let d64 = fnv1a_u64(0xCBF2_9CE4_8422_2325, w.0);
+        return ((d64 ^ (d64 >> 32)) as u32).max(1);
+    }
+    let mut tmp = RegionOwner::with_capacity(16, 0);
+    let rw = term.clone().materialize_into(&mut tmp);
+    fingerprint_word_32(&tmp, rw)
+}
+
 /// Computes a bounded 64-bit structural digest over a slice of state words + `process_dict`.
 #[must_use]
 pub fn digest_words_and_pdict(heap: &RegionOwner, words: &[RawWord]) -> u64 {

@@ -586,14 +586,14 @@ pub struct MailboxQueue {
     side: Option<Box<MailboxSide>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MailboxSide {
     /// Sequential trace tokens of queued messages, by absolute entry index. A
     /// message without one carries none (`[]`) and resets the receiver's token.
     seq_tokens: Vec<(u32, MessageSeqToken)>,
-    /// Armed 64-bit `CausalToken`s (`Some(Box<CausalToken>)`) or `None` (`Preserve`
+    /// Armed 64-bit `CausalToken` actions (`Token(Box<CausalToken>)` or `Preserve`
     /// system signal) by absolute entry index (`0 B` heap when unarmed).
-    causal_tokens: Vec<(u32, Option<Box<observability::CausalToken>>)>,
+    causal_tokens: Vec<(u32, MessageCausalToken)>,
     /// Messages the process sent itself while its queue is on the heap, kept on that
     /// heap uncopied until their sends are handled, oldest first. OTP copies nothing
     /// for such a send (`erts_send_message`, erl_message.c). The collector roots them
@@ -663,6 +663,14 @@ impl MailboxQueue {
         self.side
             .as_ref()
             .is_some_and(|side| !side.seq_tokens.is_empty())
+    }
+
+    /// Whether any unread message in this queue carries a `CausalToken` or `Preserve` entry.
+    #[inline]
+    pub fn has_causal_tokens(&self) -> bool {
+        self.side
+            .as_ref()
+            .is_some_and(|side| !side.causal_tokens.is_empty())
     }
 
     /// Holds a message the process sent itself until its send is handled.
@@ -749,7 +757,9 @@ impl MailboxQueue {
                 .push((abs_idx, MessageSeqToken::Token(tok)));
         }
         if let Some(ctok) = causal_tok {
-            self.side_mut().causal_tokens.push((abs_idx, Some(ctok)));
+            self.side_mut()
+                .causal_tokens
+                .push((abs_idx, MessageCausalToken::Token(ctok)));
         }
     }
 
@@ -758,6 +768,18 @@ impl MailboxQueue {
     /// once `seq_trace` is in use (`seq_tokens_used`), as a message without a
     /// mark resets an absent token to nothing either way.
     pub fn push_back_preserving(&mut self, msg: RawWord, seq_tokens_used: bool) {
+        let preserve_causal = self.has_causal_tokens();
+        self.push_back_preserving_ext(msg, seq_tokens_used, preserve_causal);
+    }
+
+    /// [`Self::push_back_preserving`] with explicit `preserve_causal` flag (set whenever the
+    /// receiver already holds an active `CausalToken` or queued causal messages).
+    pub fn push_back_preserving_ext(
+        &mut self,
+        msg: RawWord,
+        seq_tokens_used: bool,
+        preserve_causal: bool,
+    ) {
         let abs_idx = self.entries.len() as u32;
         self.push_back(msg);
         if seq_tokens_used {
@@ -765,12 +787,10 @@ impl MailboxQueue {
                 .seq_tokens
                 .push((abs_idx, MessageSeqToken::Preserve));
         }
-        if self
-            .side
-            .as_ref()
-            .is_some_and(|s| !s.causal_tokens.is_empty())
-        {
-            self.side_mut().causal_tokens.push((abs_idx, None));
+        if preserve_causal {
+            self.side_mut()
+                .causal_tokens
+                .push((abs_idx, MessageCausalToken::Preserve));
         }
     }
 
@@ -811,27 +831,14 @@ impl MailboxQueue {
         seq_tok: Option<DetachedSeqTraceToken>,
         causal_tok: Option<Box<CausalToken>>,
     ) {
-        self.push_priority_token(
+        self.push_priority_token_with_causal(
             msg_head,
             prio_count,
             save_cursor,
             msg,
             seq_tok.map(MessageSeqToken::Token),
+            causal_tok.map(MessageCausalToken::Token),
         );
-        if let Some(ctok) = causal_tok {
-            let mut ins_abs = msg_head as usize;
-            let mut seen_prio = 0usize;
-            let target_prio = (*prio_count).saturating_sub(1) as usize;
-            while ins_abs < self.entries.len() && seen_prio < target_prio {
-                if self.entries[ins_abs] != MAILBOX_TOMBSTONE {
-                    seen_prio += 1;
-                }
-                ins_abs += 1;
-            }
-            self.side_mut()
-                .causal_tokens
-                .push((ins_abs as u32, Some(ctok)));
-        }
     }
 
     /// [`Self::push_priority_with_seq`] for any [`MessageSeqToken`].
@@ -842,6 +849,19 @@ impl MailboxQueue {
         save_cursor: &mut u32,
         msg: RawWord,
         seq_tok: Option<MessageSeqToken>,
+    ) {
+        self.push_priority_token_with_causal(msg_head, prio_count, save_cursor, msg, seq_tok, None);
+    }
+
+    /// [`Self::push_priority_token`] also recording an explicit [`MessageCausalToken`] (`Token` or `Preserve`).
+    pub fn push_priority_token_with_causal(
+        &mut self,
+        msg_head: u32,
+        prio_count: &mut u16,
+        save_cursor: &mut u32,
+        msg: RawWord,
+        seq_tok: Option<MessageSeqToken>,
+        causal_tok: Option<MessageCausalToken>,
     ) {
         let mut ins_abs = msg_head as usize;
         let mut seen_prio = 0usize;
@@ -871,6 +891,9 @@ impl MailboxQueue {
         }
         if let Some(tok) = seq_tok {
             self.side_mut().seq_tokens.push((ins_abs as u32, tok));
+        }
+        if let Some(ctok) = causal_tok {
+            self.side_mut().causal_tokens.push((ins_abs as u32, ctok));
         }
         *prio_count = prio_count.saturating_add(1);
         for m in &mut self.markers {
@@ -1198,10 +1221,7 @@ impl MailboxQueue {
         else {
             return MessageCausalToken::Reset;
         };
-        match side.causal_tokens.swap_remove(pos).1 {
-            Some(tok) => MessageCausalToken::Token(tok),
-            None => MessageCausalToken::Preserve,
-        }
+        side.causal_tokens.swap_remove(pos).1
     }
 
     #[inline(always)]
@@ -1935,6 +1955,22 @@ struct FlushedLargeTable {
     occupied_or_tomb: usize,
 }
 
+impl Clone for FlushedLargeTable {
+    fn clone(&self) -> Self {
+        let mut ring = Vec::with_capacity_in(self.ring.len(), OriginAlloc::new());
+        ring.extend_from_slice(&self.ring);
+        let mut slots = Vec::with_capacity_in(self.slots.len(), OriginAlloc::new());
+        slots.extend_from_slice(&self.slots);
+        Self {
+            ring,
+            ring_head: self.ring_head,
+            ring_len: self.ring_len,
+            slots,
+            occupied_or_tomb: self.occupied_or_tomb,
+        }
+    }
+}
+
 impl FlushedLargeTable {
     fn new_from_small(small: &[u64]) -> Box<Self, OriginAlloc<Processes>> {
         let mut ring = Vec::with_capacity_in(FLUSHED_RING_CAP, OriginAlloc::new());
@@ -2066,6 +2102,18 @@ impl FlushedLargeTable {
 pub struct FlushedMonitorSet {
     small: Vec<u64, OriginAlloc<Processes>>,
     large: Option<Box<FlushedLargeTable, OriginAlloc<Processes>>>,
+}
+
+impl Clone for FlushedMonitorSet {
+    fn clone(&self) -> Self {
+        let mut small = Vec::with_capacity_in(self.small.len(), OriginAlloc::new());
+        small.extend_from_slice(&self.small);
+        let large = self
+            .large
+            .as_deref()
+            .map(|tbl| Box::new_in(tbl.clone(), OriginAlloc::new()));
+        Self { small, large }
+    }
 }
 
 impl FlushedMonitorSet {
@@ -2482,6 +2530,108 @@ impl ColdSuspendedState {
             OriginAlloc::new(),
         )
     }
+
+    /// Clones all BEAM-valid cold actor metadata for [`ActorSliceCheckpoint`], or returns
+    /// `None` if an uncloneable native continuation (`ParkedBif`, `SuspendedContinuation`,
+    /// `TraceChangeWait`, or same-pid async Rust closure) is currently parked on this actor.
+    pub fn try_clone_for_checkpoint(&self) -> Option<Box<Self, OriginAlloc<Processes>>> {
+        if !self.suspended_continuations.is_empty()
+            || self.pending_service_step.is_some()
+            || self.parked_bif.is_some()
+            || self.pending_fiber_outcome.is_some()
+            || self.pending_async_fun_start.is_some()
+            || !self.async_fun_beam_stack.is_empty()
+            || self.pending_async_fun_resume.is_some()
+            || self.trace_change_wait.is_some()
+        {
+            return None;
+        }
+        fn clone_proc_vec<T: Clone>(
+            src: &Vec<T, OriginAlloc<Processes>>,
+        ) -> Vec<T, OriginAlloc<Processes>> {
+            let mut dst = Vec::with_capacity_in(src.len(), OriginAlloc::new());
+            for item in src {
+                dst.push(item.clone());
+            }
+            dst
+        }
+        Some(Box::new_in(
+            Self {
+                bound_scheduler: self.bound_scheduler,
+                priority: self.priority,
+                woke_into_bif: self.woke_into_bif,
+                system_process: self.system_process,
+                explicit_unalias_aliases: clone_proc_vec(&self.explicit_unalias_aliases),
+                parked_on_busy_port: self.parked_on_busy_port,
+                parked_on_code_op: self.parked_on_code_op,
+                last_fault_pc: self.last_fault_pc,
+                fault_code: self.fault_code,
+                reductions_overdraft: self.reductions_overdraft,
+                virtual_reds: self.virtual_reds,
+                collect_when_scheduled: self.collect_when_scheduled,
+                literal_copy_reds: self.literal_copy_reds,
+                outbound_monitors: clone_proc_vec(&self.outbound_monitors),
+                flushed_monitors: self.flushed_monitors.clone(),
+                active_aliases: clone_proc_vec(&self.active_aliases),
+                monitor_reply_demonitor: clone_proc_vec(&self.monitor_reply_demonitor),
+                monitor_tags: clone_proc_vec(&self.monitor_tags),
+                pdict_used_slots: self.pdict_used_slots,
+                max_heap: self.max_heap,
+                off_heap_message_queue: self.off_heap_message_queue,
+                min_heap_size: self.min_heap_size,
+                fullsweep_after: self.fullsweep_after,
+                min_bin_vheap_size: self.min_bin_vheap_size,
+                hibernated: self.hibernated,
+                suspended_continuations: Vec::new_in(OriginAlloc::new()),
+                exit_term: self.exit_term.clone(),
+                trace_flags: self.trace_flags,
+                tracer_pid: self.tracer_pid,
+                return_trace_frames: clone_proc_vec(&self.return_trace_frames),
+                call_time_cursors: clone_proc_vec(&self.call_time_cursors),
+                call_memory_cursors: clone_proc_vec(&self.call_memory_cursors),
+                seq_trace_clock: self.seq_trace_clock,
+                seq_trace_lastcnt: self.seq_trace_lastcnt,
+                seq_reset_epoch: self.seq_reset_epoch,
+                seq_token: self.seq_token,
+                error_handler: self.error_handler,
+                save_calls: self.save_calls,
+                last_calls: self.last_calls.clone(),
+                prio_links: clone_proc_vec(&self.prio_links),
+                prio_monitors: clone_proc_vec(&self.prio_monitors),
+                session_tracers: clone_proc_vec(&self.session_tracers),
+                tracer_entries_made: self.tracer_entries_made,
+                sensitive: self.sensitive,
+                legacy_tracer_made: self.legacy_tracer_made,
+                pending_gc_traces: clone_proc_vec(&self.pending_gc_traces),
+                pending_receive_traces: clone_proc_vec(&self.pending_receive_traces),
+                gc_delayed: self.gc_delayed,
+                max_heap_reached: self.max_heap_reached,
+                isolate_quota_refused: self.isolate_quota_refused,
+                process_info_wait: self.process_info_wait,
+                process_info_reply: self.process_info_reply.clone(),
+                trace_change_wait: None,
+                dirty_nif_done: self.dirty_nif_done,
+                suspendees: clone_proc_vec(&self.suspendees),
+                suspended_by: clone_proc_vec(&self.suspended_by),
+                suspend_prior_status: self.suspend_prior_status,
+                suspend_timer_left: self.suspend_timer_left,
+                pending_service_step: None,
+                parked_bif: None,
+                pending_fiber_outcome: None,
+                remote_links: clone_proc_vec(&self.remote_links),
+                shadow_ring: self.shadow_ring.clone(),
+                shadow_backtrace_depth: self.shadow_backtrace_depth,
+                boundary_stack: self.boundary_stack.clone(),
+                cow_step_skip: self.cow_step_skip,
+                pending_async_fun_start: None,
+                async_fun_beam_stack: Vec::new(),
+                pending_async_fun_resume: None,
+                causal_token: self.causal_token.clone(),
+                state_lineage: self.state_lineage.clone(),
+            },
+            OriginAlloc::new(),
+        ))
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -2886,73 +3036,122 @@ impl Actor {
 ///
 /// Because every pointer in `RegionOwner`, `BeamHome`, and `MailboxQueue` uses base-relative
 /// `(SpaceId, word_idx)` coordinates rather than raw virtual addresses, capturing and
-/// restoring an actor's heap, stack, registers, mailbox, `ShadowRing`, `CausalToken`, and
-/// `StateLineage` is a pure safe-Rust slice `memcpy` (`copy_from_slice`) + `Arc` clone on
-/// `OldSpace` / `OffHeapBinTable`, with zero pointer swizzling.
+/// restoring an actor's heap, stack, registers, mailbox, `OffHeapBinTable`, `ColdCustodyTable`,
+/// `MailboxSide`, and `ColdSuspendedState` is a pure safe-Rust slice `memcpy` + `Clone` with
+/// zero pointer swizzling and full generational GC invariant preservation.
 #[cfg(feature = "beam")]
-#[derive(Clone)]
 pub struct ActorSliceCheckpoint {
     pub hot: ActorHot,
     pub x_ext: Box<[RawWord]>,
+    pub gc_reductions: u32,
     pub young_words: Box<[RawWord]>,
+    pub young_cap: usize,
     pub young_mature_limit: usize,
     pub old_words: Arc<[RawWord]>,
     pub old_top: usize,
-    pub bins_slots: Vec<Option<Arc<dreamvm_core_heap::region::TrackedBinBox>>>,
+    pub lit: dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    pub bins: dreamvm_core_heap::region::OffHeapBinTable,
+    pub cold_custody: dreamvm_core_heap::cold_resources::ColdCustodyTable,
+    pub bin_vheap_young: usize,
+    pub bin_vheap_old: usize,
+    pub bin_vheap_limit: usize,
+    pub bin_old_vheap_limit: usize,
+    pub needs_gc: bool,
+    pub minor_gc_count: u16,
+    pub gc_count: u32,
+    pub alloc_counter: Option<(u64, usize)>,
     pub process_dict: Box<[(RawWord, RawWord)]>,
     pub group_leader: RawWord,
     pub active_mod_id: u32,
+    pub initial_slack_compacted: bool,
+    pub ic_table: Box<[u32]>,
     pub saved_words: Box<[RawWord]>,
+    pub young_stack_watermark: usize,
     pub call_frames: Box<[CallFrame]>,
     pub catch_frames: Box<[CatchFrame]>,
     pub mailbox_entries: Box<[RawWord]>,
     pub mailbox_markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
     pub mailbox_unread_count: u32,
+    mailbox_side: Option<Box<MailboxSide>>,
     pub monitors_raw: Box<[(u64, RawWord, u32)]>,
     pub links: Box<[RawWord]>,
-    pub causal_token: Option<Box<observability::CausalToken>>,
-    pub state_lineage: Option<Box<observability::StateLineageRing>>,
-    pub shadow_ring: Option<Box<observability::ShadowRing>>,
+    cold_suspended: Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+}
+
+#[cfg(feature = "beam")]
+impl Clone for ActorSliceCheckpoint {
+    fn clone(&self) -> Self {
+        let cold_suspended = self
+            .cold_suspended
+            .as_deref()
+            .and_then(ColdSuspendedState::try_clone_for_checkpoint);
+        Self {
+            hot: self.hot,
+            x_ext: self.x_ext.clone(),
+            gc_reductions: self.gc_reductions,
+            young_words: self.young_words.clone(),
+            young_cap: self.young_cap,
+            young_mature_limit: self.young_mature_limit,
+            old_words: Arc::clone(&self.old_words),
+            old_top: self.old_top,
+            lit: self.lit.clone(),
+            bins: self.bins.clone(),
+            cold_custody: self.cold_custody.clone(),
+            bin_vheap_young: self.bin_vheap_young,
+            bin_vheap_old: self.bin_vheap_old,
+            bin_vheap_limit: self.bin_vheap_limit,
+            bin_old_vheap_limit: self.bin_old_vheap_limit,
+            needs_gc: self.needs_gc,
+            minor_gc_count: self.minor_gc_count,
+            gc_count: self.gc_count,
+            alloc_counter: self.alloc_counter,
+            process_dict: self.process_dict.clone(),
+            group_leader: self.group_leader,
+            active_mod_id: self.active_mod_id,
+            initial_slack_compacted: self.initial_slack_compacted,
+            ic_table: self.ic_table.clone(),
+            saved_words: self.saved_words.clone(),
+            young_stack_watermark: self.young_stack_watermark,
+            call_frames: self.call_frames.clone(),
+            catch_frames: self.catch_frames.clone(),
+            mailbox_entries: self.mailbox_entries.clone(),
+            mailbox_markers: self.mailbox_markers,
+            mailbox_unread_count: self.mailbox_unread_count,
+            mailbox_side: self.mailbox_side.clone(),
+            monitors_raw: self.monitors_raw.clone(),
+            links: self.links.clone(),
+            cold_suspended,
+        }
+    }
 }
 
 impl Actor {
+    /// Whether system signals (`'DOWN'`, timers, port messages) must preserve this actor's
+    /// active or queued [`observability::CausalToken`].
+    #[inline(always)]
+    #[must_use]
+    pub fn should_preserve_causal(&self) -> bool {
+        (self.hot.gates & gate_bits::SEQ_CAUSAL) != 0 || self.exec.mailbox.has_causal_tokens()
+    }
+
     /// Captures a zero-swizzle `[RawWord]` slice checkpoint of this BEAM actor, or returns
-    /// `None` if the actor runs a non-BEAM home or has transient in-flight async continuations.
+    /// `None` if the actor runs a non-BEAM home or has transient in-flight continuations.
     #[cfg(feature = "beam")]
     #[must_use]
     pub fn capture_slice_checkpoint(&self) -> Option<ActorSliceCheckpoint> {
         let ExecutionHome::Beam(beam) = &self.exec.home else {
             return None;
         };
-        if let Some(cold) = self.exec.cold_suspended.as_ref()
-            && (!cold.suspended_continuations.is_empty()
-                || cold.pending_service_step.is_some()
-                || cold.pending_fiber_outcome.is_some()
-                || cold.pending_async_fun_start.is_some()
-                || !cold.async_fun_beam_stack.is_empty()
-                || cold.pending_async_fun_resume.is_some())
-        {
-            return None;
-        }
+        let cold_suspended = match self.exec.cold_suspended.as_deref() {
+            Some(cold) => Some(cold.try_clone_for_checkpoint()?),
+            None => None,
+        };
         let heap = &self.exec.heap;
         let young_top = heap.young_top.min(heap.young.len());
         let young_words: Box<[RawWord]> = heap.young[..young_top].into();
         let old_slice = heap.old.as_slice();
         let old_top = heap.old_top.min(old_slice.len());
         let old_words: Arc<[RawWord]> = Arc::from(&old_slice[..old_top]);
-        let bins_slots = heap
-            .bins
-            .slots
-            .iter()
-            .map(|slot| {
-                slot.backing.as_ref().map(|b| match b {
-                    dreamvm_core_heap::region::BinBacking::Shared(arc) => Arc::clone(arc),
-                    dreamvm_core_heap::region::BinBacking::Writable(vec) => Arc::new(
-                        dreamvm_core_heap::region::alloc_tracked_bin_box(vec.as_slice()),
-                    ),
-                })
-            })
-            .collect();
         let process_dict: Box<[(RawWord, RawWord)]> = heap.process_dict_slice().into();
         let monitors_raw: Box<[(u64, RawWord, u32)]> = self
             .exec
@@ -2960,36 +3159,42 @@ impl Actor {
             .iter()
             .map(|m| (m.monitor_ref, m.observer_pid, m.named_target_atom))
             .collect();
-        let (causal_token, state_lineage, shadow_ring) = match self.exec.cold_suspended.as_deref() {
-            Some(cold) => (
-                cold.causal_token.clone(),
-                cold.state_lineage.clone(),
-                cold.shadow_ring.clone(),
-            ),
-            None => (None, None, None),
-        };
         Some(ActorSliceCheckpoint {
             hot: self.hot,
             x_ext: self.exec.x_ext[..].into(),
+            gc_reductions: self.exec.gc_reductions,
             young_words,
+            young_cap: heap.young.len(),
             young_mature_limit: heap.young_mature_limit,
             old_words,
             old_top,
-            bins_slots,
+            lit: heap.lit.clone(),
+            bins: heap.bins.clone(),
+            cold_custody: heap.cold.clone(),
+            bin_vheap_young: heap.bin_vheap_young,
+            bin_vheap_old: heap.bin_vheap_old,
+            bin_vheap_limit: heap.bin_vheap_limit,
+            bin_old_vheap_limit: heap.bin_old_vheap_limit,
+            needs_gc: heap.needs_gc,
+            minor_gc_count: heap.minor_gc_count,
+            gc_count: heap.gc_count,
+            alloc_counter: heap.alloc_counter_snapshot(),
             process_dict,
             group_leader: heap.group_leader,
             active_mod_id: beam.active_mod_id,
+            initial_slack_compacted: beam.initial_slack_compacted,
+            ic_table: beam.ic_table[..].into(),
             saved_words: beam.saved_words[..].into(),
+            young_stack_watermark: beam.young_stack_watermark,
             call_frames: beam.call_frames[..].into(),
             catch_frames: beam.catch_frames[..].into(),
             mailbox_entries: self.exec.mailbox.entries[..].into(),
             mailbox_markers: self.exec.mailbox.markers,
             mailbox_unread_count: self.exec.mailbox.unread_count,
+            mailbox_side: self.exec.mailbox.side.clone(),
             monitors_raw,
             links: self.exec.links[..].into(),
-            causal_token,
-            state_lineage,
-            shadow_ring,
+            cold_suspended,
         })
     }
 
@@ -3001,17 +3206,30 @@ impl Actor {
         ckpt: &ActorSliceCheckpoint,
         code_lookup: impl FnOnce(u32) -> Option<Arc<CodeModule>>,
     ) -> bool {
+        if self.hot.pid != ckpt.hot.pid {
+            return false;
+        }
         let ExecutionHome::Beam(beam) = &mut self.exec.home else {
             return false;
         };
-        if beam.active_mod_id != ckpt.active_mod_id {
-            let Some(m) = code_lookup(ckpt.active_mod_id) else {
-                return false;
-            };
+        if let Some(m) = code_lookup(ckpt.active_mod_id) {
             beam.module = m;
             beam.active_mod_id = ckpt.active_mod_id;
+        } else if beam.active_mod_id != ckpt.active_mod_id {
+            return false;
         }
+        let cloned_cold = match ckpt.cold_suspended.as_deref() {
+            Some(c) => {
+                let Some(cloned) = c.try_clone_for_checkpoint() else {
+                    return false;
+                };
+                Some(cloned)
+            }
+            None => None,
+        };
+
         self.hot = ckpt.hot;
+        self.exec.gc_reductions = ckpt.gc_reductions;
         if ckpt.x_ext.is_empty() {
             self.exec.x_ext = empty_x_ext();
         } else {
@@ -3021,41 +3239,40 @@ impl Actor {
         }
 
         let heap = &mut self.exec.heap;
-        if heap.young.len() < ckpt.young_words.len() {
-            heap.young.resize(ckpt.young_words.len(), RawWord::nil());
-        }
+        let target_young_cap = ckpt.young_cap.max(ckpt.young_words.len());
+        heap.young.resize(target_young_cap, RawWord::nil());
         heap.young[..ckpt.young_words.len()].copy_from_slice(&ckpt.young_words);
+        heap.young[ckpt.young_words.len()..].fill(RawWord::nil());
         heap.young_top = ckpt.young_words.len();
         heap.young_mature_limit = ckpt.young_mature_limit.min(heap.young_top);
         heap.old = dreamvm_core_heap::region::OldSpace::from_shared(Arc::clone(&ckpt.old_words));
         heap.old_top = ckpt.old_top;
-        heap.needs_gc = false;
+        heap.lit = ckpt.lit.clone();
+        heap.bins = ckpt.bins.clone();
+        heap.cold = ckpt.cold_custody.clone();
+        heap.bin_vheap_young = ckpt.bin_vheap_young;
+        heap.bin_vheap_old = ckpt.bin_vheap_old;
+        heap.bin_vheap_limit = ckpt.bin_vheap_limit;
+        heap.bin_old_vheap_limit = ckpt.bin_old_vheap_limit;
+        heap.needs_gc = ckpt.needs_gc;
+        heap.minor_gc_count = ckpt.minor_gc_count;
+        heap.gc_count = ckpt.gc_count;
+        heap.restore_alloc_counter(ckpt.alloc_counter);
         heap.group_leader = ckpt.group_leader;
         let _ = heap.take_process_dict();
         if !ckpt.process_dict.is_empty() {
             heap.process_dict_vec_mut()
                 .extend_from_slice(&ckpt.process_dict);
         }
-        let mut new_bins = dreamvm_core_heap::region::OffHeapBinTable::new();
-        for (idx, opt_arc) in ckpt.bins_slots.iter().enumerate() {
-            match opt_arc {
-                Some(arc) => {
-                    let _ = new_bins.alloc_shared_arc(Arc::clone(arc));
-                }
-                None => {
-                    let _ = new_bins.alloc_shared_bytes(&[]);
-                    if let Some(s) = new_bins.slots.get_mut(idx) {
-                        s.backing = None;
-                    }
-                }
-            }
-        }
-        heap.bins = new_bins;
         self.hot.young_top = heap.young_used() as u32;
         self.hot.young_limit = heap.young_alloc_limit() as u32;
 
+        beam.initial_slack_compacted = ckpt.initial_slack_compacted;
+        beam.ic_table.clear();
+        beam.ic_table.extend_from_slice(&ckpt.ic_table);
         beam.saved_words.clear();
         beam.saved_words.extend_from_slice(&ckpt.saved_words);
+        beam.young_stack_watermark = ckpt.young_stack_watermark.min(beam.saved_words.len());
         beam.call_frames.clear();
         beam.call_frames.extend_from_slice(&ckpt.call_frames);
         beam.catch_frames.clear();
@@ -3069,11 +3286,7 @@ impl Actor {
             .extend_from_slice(&ckpt.mailbox_entries);
         self.exec.mailbox.markers = ckpt.mailbox_markers;
         self.exec.mailbox.unread_count = ckpt.mailbox_unread_count;
-        if let Some(side) = self.exec.mailbox.side.as_mut() {
-            side.seq_tokens.clear();
-            side.causal_tokens.clear();
-            side.self_sends.clear();
-        }
+        self.exec.mailbox.side = ckpt.mailbox_side.clone();
 
         self.exec.monitors.clear();
         for &(monitor_ref, observer_pid, named_target_atom) in &ckpt.monitors_raw {
@@ -3085,21 +3298,7 @@ impl Actor {
         }
         self.exec.links.clear();
         self.exec.links.extend_from_slice(&ckpt.links);
-
-        if ckpt.causal_token.is_some() || ckpt.state_lineage.is_some() || ckpt.shadow_ring.is_some()
-        {
-            let cold = self
-                .exec
-                .cold_suspended
-                .get_or_insert_with(ColdSuspendedState::new_empty);
-            cold.causal_token = ckpt.causal_token.clone();
-            cold.state_lineage = ckpt.state_lineage.clone();
-            cold.shadow_ring = ckpt.shadow_ring.clone();
-        } else if let Some(cold) = self.exec.cold_suspended.as_mut() {
-            cold.causal_token = None;
-            cold.state_lineage = None;
-            cold.shadow_ring = None;
-        }
+        self.exec.cold_suspended = cloned_cold;
         true
     }
 
@@ -4233,7 +4432,17 @@ pub fn enqueue_down_tuple(
                 .expect("post-GC Young has space for 5-tuple DOWN message")
         });
     observer.hot.young_top = observer.exec.heap.young_used() as u32;
-    observer.exec.mailbox.push_back(down_tuple);
+    let preserve_seq = observer
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.seq_token.is_some())
+        || observer.exec.mailbox.has_seq_tokens();
+    let preserve_causal = observer.should_preserve_causal();
+    observer
+        .exec
+        .mailbox
+        .push_back_preserving_ext(down_tuple, preserve_seq, preserve_causal);
     observer.wake_on_message(wheel)
 }
 
@@ -4830,5 +5039,146 @@ mod tests {
             .ordered_entries();
         assert_eq!(restored_lineage.len(), 1);
         assert_eq!(restored_lineage[0].post_state_digest, 0xBBB);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn actor_slice_checkpoint_preserves_old_refc_bins_writable_bins_watermark_mailbox_side_and_pid_guard()
+     {
+        let m = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let pid = RawWord::local_pid(0, 0, 11);
+        let mut actor = Actor::new_beam(pid, Arc::clone(&m), 64, 32);
+
+        // 1. Allocate an off-heap Shared RefcBin (> 64 B) and promote its slot to `in_old = true`
+        //    (not referenced from Young!), plus a freed hole + a Writable binary!
+        let old_bin_id = actor.exec.heap.bins.alloc_shared_bytes(&[0xAB; 128]);
+        actor.exec.heap.bins.slots[old_bin_id as usize].in_old = true;
+        let hole_bin_id = actor.exec.heap.bins.alloc_shared_bytes(&[0x11; 96]);
+        // Sweep `hole_bin_id` (`in_old == false`, `marked_young == false`) to populate `free_head`:
+        actor.exec.heap.collect_minor(&mut [], None);
+        assert!(
+            actor.exec.heap.bins.slots[hole_bin_id as usize]
+                .backing
+                .is_none()
+        );
+        assert!(
+            actor.exec.heap.bins.slots[old_bin_id as usize]
+                .backing
+                .is_some()
+        );
+
+        let writable_vec = dreamvm_core_heap::region::alloc_tracked_bin_vec(&[0xCD; 80], 64);
+        let writable_id = actor.exec.heap.bins.alloc_writable(writable_vec);
+        actor.exec.heap.bins.slots[writable_id as usize].in_old = true;
+        assert!(actor.exec.heap.bins.is_writable(writable_id));
+
+        // 2. Put a `SPACE_YOUNG` 2-tuple root on the Y stack (`saved_words[0]`) with `young_stack_watermark = 0`:
+        actor.exec.heap.reserve_young(3);
+        let y_tup_idx = actor.exec.heap.young_top;
+        actor.exec.heap.young[y_tup_idx] = RawWord::tuple_header(2);
+        actor.exec.heap.young[y_tup_idx + 1] = RawWord::small(701);
+        actor.exec.heap.young[y_tup_idx + 2] = RawWord::small(702);
+        actor.exec.heap.young_top = y_tup_idx + 3;
+        let y_tup_w = RawWord::direct(
+            dreamvm_core_word::TAG_TUPLE,
+            dreamvm_core_word::SPACE_YOUNG,
+            y_tup_idx,
+        );
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.saved_words.push(y_tup_w);
+            beam.young_stack_watermark = 0;
+        }
+        actor.hot.y_top = 1;
+
+        // 3. Populate `MailboxSide` (`causal_tokens` + `self_sends`) and `ColdSuspendedState::active_aliases`:
+        let ctok = CausalToken::new_ingress(0x00CA_FE77, 5, 0, pid, 1_000);
+        actor.exec.mailbox.push_back_with_seq_and_causal(
+            RawWord::small(42),
+            None,
+            Some(Box::new(ctok)),
+        );
+        actor.exec.mailbox.hold_self_send(RawWord::small(99));
+        actor.cold_mut().active_aliases.push(0xABCD_EF01);
+
+        let ckpt = actor
+            .capture_slice_checkpoint()
+            .expect("capture checkpoint");
+
+        // 4. Advance & corrupt post-checkpoint state: raise `young_stack_watermark`, drain mailbox,
+        //    wipe `active_aliases`, and verify slot-reuse (`pid` mismatch) is rejected!
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.saved_words.push(RawWord::small(1));
+            beam.saved_words.push(RawWord::small(2));
+            beam.young_stack_watermark = 3;
+        }
+        let _ = actor
+            .exec
+            .mailbox
+            .pop_front_with_causal(&mut actor.hot.msg_head, &mut actor.hot.save_cursor);
+        let _ = actor.exec.mailbox.take_self_send();
+        actor.cold_mut().active_aliases.clear();
+
+        let reused_pid = RawWord::local_pid(0, 1, 11);
+        let mut reused_actor = Actor::new_beam(reused_pid, Arc::clone(&m), 64, 32);
+        assert!(
+            !reused_actor.restore_slice_checkpoint(&ckpt, |_| Some(Arc::clone(&m))),
+            "restore_slice_checkpoint must reject generational slot reuse with mismatched pid!"
+        );
+
+        // 5. Restore checkpoint onto `actor`, then IMMEDIATELY run Minor GC (`collect_minor_all`)!
+        assert!(actor.restore_slice_checkpoint(&ckpt, |_| Some(Arc::clone(&m))));
+        actor.collect_minor_all(None);
+
+        // `SPACE_OLD` RefcBin and Writable binary must survive Minor GC intact!
+        assert_eq!(
+            actor.exec.heap.bins.get_slice(old_bin_id, 128),
+            Some(&[0xAB; 128][..]),
+            "SPACE_OLD RefcBin must retain in_old=true across checkpoint restore + Minor GC"
+        );
+        assert!(
+            actor.exec.heap.bins.is_writable(writable_id),
+            "BinBacking::Writable must remain writable after checkpoint restore"
+        );
+        // `saved_words[0]` tuple must have been traced (because `young_stack_watermark == 0` was restored!):
+        if let ExecutionHome::Beam(beam) = &actor.exec.home {
+            let relocated = beam.saved_words[0];
+            let pair = actor
+                .exec
+                .heap
+                .with_turn_read(relocated, |read, bw| {
+                    Some((
+                        read.tuple_element_1based(bw, 1)?.as_small()?,
+                        read.tuple_element_1based(bw, 2)?.as_small()?,
+                    ))
+                })
+                .flatten();
+            assert_eq!(pair, Some((701, 702)));
+        }
+        // `MailboxSide` causal token + `self_sends` + `active_aliases` must be intact!
+        assert_eq!(
+            actor.exec.mailbox.take_self_send(),
+            Some(RawWord::small(99))
+        );
+        let popped = actor
+            .exec
+            .mailbox
+            .pop_front_with_causal(&mut actor.hot.msg_head, &mut actor.hot.save_cursor);
+        assert_eq!(
+            popped,
+            Some((
+                RawWord::small(42),
+                MessageCausalToken::Token(Box::new(ctok))
+            ))
+        );
+        assert_eq!(
+            actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .unwrap()
+                .active_aliases
+                .as_slice(),
+            &[0xABCD_EF01]
+        );
     }
 }

@@ -463,6 +463,7 @@ pub(crate) fn dispatch(args: DebugArgs) -> ExitCode {
 struct DapSliceCheckpoint {
     turn: usize,
     is_breakpoint: bool,
+    world_fingerprint: u64,
     run_queue: VecDeque<u32>,
     timer_wheel: LocalTimerWheel,
     actors: Vec<(u32, ActorSliceCheckpoint)>,
@@ -480,6 +481,7 @@ pub(crate) struct DapSession {
     active_leases: Vec<u64>,
     source_to_mod: HashMap<String, u32>,
     target_pid: Option<RawWord>,
+    launch_spec: Option<(String, String, Vec<DetachedTerm>)>,
     seq: u64,
     dap_turn_cursor: usize,
     dap_checkpoints: Vec<DapSliceCheckpoint>,
@@ -519,6 +521,7 @@ impl DapSession {
             active_leases: Vec::new(),
             source_to_mod,
             target_pid: None,
+            launch_spec: None,
             seq: 1,
             dap_turn_cursor: 0,
             dap_checkpoints: Vec::new(),
@@ -659,6 +662,7 @@ impl DapSession {
                         })
                         .unwrap_or_default();
                     let pid = self.cluster.spawn_beam_mfa(mod_s, fun_s, &call_args);
+                    self.launch_spec = Some((mod_s.to_owned(), fun_s.to_owned(), call_args));
                     // Arm per-actor `DEBUG_BREAK` + `SHADOW_STACK` on the debuggee!
                     let _ = self.cluster.dir.send_signal(
                         pid,
@@ -967,21 +971,27 @@ impl DapSession {
 
     fn capture_dap_slice_checkpoint(&mut self, is_breakpoint_stop: bool) {
         let shard = &self.cluster.shards[0];
+        if shard.has_pending_inbox_work() || shard.has_pending_outbox() {
+            return;
+        }
         let mut actors = Vec::new();
         for (slot_idx, slot_opt) in shard.slots.iter().enumerate() {
-            if let Some(actor) = slot_opt.as_ref()
-                && let Some(cp) = actor.capture_slice_checkpoint()
-            {
+            if let Some(actor) = slot_opt.as_ref() {
+                let Some(cp) = actor.capture_slice_checkpoint() else {
+                    return;
+                };
                 actors.push((slot_idx as u32, cp));
             }
         }
         if actors.is_empty() {
             return;
         }
+        let world_fingerprint = self.cluster.dir.world_state_fingerprint();
         if let Some(last) = self.dap_checkpoints.last_mut()
             && last.turn == self.dap_turn_cursor
         {
             last.is_breakpoint |= is_breakpoint_stop;
+            last.world_fingerprint = world_fingerprint;
             last.run_queue = shard.run_queue.clone();
             last.timer_wheel = shard.timer_wheel.clone();
             last.actors = actors;
@@ -993,6 +1003,7 @@ impl DapSession {
         self.dap_checkpoints.push(DapSliceCheckpoint {
             turn: self.dap_turn_cursor,
             is_breakpoint: is_breakpoint_stop,
+            world_fingerprint,
             run_queue: shard.run_queue.clone(),
             timer_wheel: shard.timer_wheel.clone(),
             actors,
@@ -1014,17 +1025,97 @@ impl DapSession {
         };
         let cp = self.dap_checkpoints[idx].clone();
         self.dap_checkpoints.truncate(idx + 1);
-        let cs = Arc::clone(&self.code_server);
-        let shard = &mut self.cluster.shards[0];
-        shard.run_queue = cp.run_queue;
-        shard.timer_wheel = cp.timer_wheel;
-        for (slot_idx, actor_cp) in &cp.actors {
-            if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize) {
-                let _ =
-                    actor.restore_slice_checkpoint(actor_cp, |mid| cs.get_arc_by_id(mid).cloned());
+
+        let leases: Vec<u64> = self
+            .cluster
+            .dir
+            .debug_freezes
+            .active_leases()
+            .into_iter()
+            .map(|l| l.lease_id)
+            .collect();
+        for lid in leases {
+            let _ = self.cluster.dir.debug_freezes.thaw_lease(lid);
+        }
+        self.active_leases.clear();
+
+        let can_restore_in_place = self.cluster.dir.world_state_fingerprint()
+            == cp.world_fingerprint
+            && !self.cluster.shards[0].has_pending_inbox_work()
+            && !self.cluster.shards[0].has_pending_outbox()
+            && self.cluster.shards[0]
+                .slots
+                .iter()
+                .filter(|o| o.is_some())
+                .count()
+                == cp.actors.len()
+            && cp.actors.iter().all(|(slot_idx, actor_cp)| {
+                self.cluster.shards[0]
+                    .slots
+                    .get(*slot_idx as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|a| a.hot.pid == actor_cp.hot.pid)
+            });
+
+        if can_restore_in_place {
+            let cs = Arc::clone(&self.code_server);
+            let shard = &mut self.cluster.shards[0];
+            shard.run_queue = cp.run_queue;
+            shard.timer_wheel = cp.timer_wheel;
+            let mut all_ok = true;
+            for (slot_idx, actor_cp) in &cp.actors {
+                if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize)
+                    && !actor
+                        .restore_slice_checkpoint(actor_cp, |mid| cs.get_arc_by_id(mid).cloned())
+                {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                self.dap_turn_cursor = cp.turn;
+                return true;
             }
         }
-        self.dap_turn_cursor = cp.turn;
+
+        let Some((mod_s, fun_s, call_args)) = self.launch_spec.clone() else {
+            return false;
+        };
+        self.cluster = SimCluster::with_code_and_atoms(
+            1,
+            1,
+            Arc::clone(&self.code_server),
+            Arc::clone(&self.atoms),
+        );
+        let pid = self.cluster.spawn_beam_mfa(&mod_s, &fun_s, &call_args);
+        let _ = self.cluster.dir.send_signal(
+            pid,
+            dreamvm_core_actor::SignalEnvelope::DebugControl(
+                dreamvm_core_actor::DebugControlOp::ArmBreak { on: true },
+            ),
+        );
+        let _ = self.cluster.dir.send_signal(
+            pid,
+            dreamvm_core_actor::SignalEnvelope::DebugControl(
+                dreamvm_core_actor::DebugControlOp::ArmShadow {
+                    head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
+                    tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
+                    backtrace_depth: Some(32),
+                    include_in_beam_stacktrace: false,
+                },
+            ),
+        );
+        self.target_pid = Some(pid);
+        for shard in &mut self.cluster.shards {
+            shard.drain_spawns_and_signals();
+        }
+        self.dap_turn_cursor = 0;
+        for _ in 0..cp.turn {
+            if !self.cluster.step_one_cluster_turn(1_000) {
+                break;
+            }
+            self.dap_turn_cursor += 1;
+        }
         true
     }
 

@@ -52,6 +52,7 @@ pub struct ReplayCausalSend {
     pub dst_pid: Option<RawWord>,
     pub description: String,
     pub causal_serial: Option<u64>,
+    pub msg_fp32: u32,
 }
 
 /// Resolved happens-before jump returned by [`SimReplayEngine::step_cause`].
@@ -164,6 +165,7 @@ struct NodeSliceCheckpoint {
 struct ClusterSliceCheckpoint {
     turn: usize,
     topology_epoch: u64,
+    world_fingerprints: Vec<u64>,
     virtual_ms: u64,
     epoch: u64,
     rng: SimHierarchyRng,
@@ -199,7 +201,7 @@ pub struct SimReplayEngine {
     cursor_turn: usize,
     focus: Option<(usize, RawWord)>,
     topology_epoch: u64,
-    last_live_counts: Vec<usize>,
+    last_world_fingerprints: Vec<u64>,
     records: Vec<ReplayTurnRecord>,
     /// FIFO unconsumed causal sends per `(dst_node, dst_pid_raw)`.
     pending_deliveries: BTreeMap<(usize, u64), VecDeque<ReplayCausalSend>>,
@@ -217,11 +219,7 @@ impl SimReplayEngine {
         cfg.checkpoint_interval = cfg.checkpoint_interval.max(1);
         let (cluster, root_pid) = Self::build_fresh_cluster(&cfg)?;
         let initial_focus = root_pid.map(|p| (0usize, p));
-        let last_live_counts = cluster
-            .nodes
-            .iter()
-            .map(|n| n.dir.all_live_pids().len())
-            .collect();
+        let last_world_fingerprints = Self::cluster_world_fingerprints(&cluster);
         let mut engine = Self {
             cfg,
             cluster,
@@ -230,7 +228,7 @@ impl SimReplayEngine {
             cursor_turn: 0,
             focus: initial_focus,
             topology_epoch: 0,
-            last_live_counts,
+            last_world_fingerprints,
             records: Vec::new(),
             pending_deliveries: BTreeMap::new(),
             wire_enqueued: BTreeMap::new(),
@@ -240,6 +238,16 @@ impl SimReplayEngine {
         };
         engine.maybe_capture_checkpoint(true);
         Ok(engine)
+    }
+
+    fn cluster_world_fingerprints(cluster: &MultiNodeSimCluster) -> Vec<u64> {
+        use dreamvm_core_heap::origin_alloc::{AllocCategory as _, Ets};
+        let ets_live = Ets::live_bytes() as u64;
+        cluster
+            .nodes
+            .iter()
+            .map(|sim| sim.dir.world_state_fingerprint() ^ ets_live)
+            .collect()
     }
 
     fn build_fresh_cluster(
@@ -326,14 +334,9 @@ impl SimReplayEngine {
     }
 
     fn compute_topology_changed(&mut self) -> bool {
-        let cur: Vec<usize> = self
-            .cluster
-            .nodes
-            .iter()
-            .map(|n| n.dir.all_live_pids().len())
-            .collect();
-        if cur != self.last_live_counts {
-            self.last_live_counts = cur;
+        let cur = Self::cluster_world_fingerprints(&self.cluster);
+        if cur != self.last_world_fingerprints {
+            self.last_world_fingerprints = cur;
             self.topology_epoch = self.topology_epoch.wrapping_add(1);
             true
         } else {
@@ -344,7 +347,10 @@ impl SimReplayEngine {
     fn has_any_pending_inbox_or_bif_timers(&self) -> bool {
         self.cluster.nodes.iter().any(|sim| {
             sim.dir.earliest_bif_timer_deadline().is_some()
-                || sim.shards.iter().any(|s| s.has_pending_inbox_work())
+                || sim
+                    .shards
+                    .iter()
+                    .any(|s| s.has_pending_inbox_work() || s.has_pending_outbox())
         })
     }
 
@@ -390,6 +396,7 @@ impl SimReplayEngine {
         self.checkpoints.push(ClusterSliceCheckpoint {
             turn: self.cursor_turn,
             topology_epoch: self.topology_epoch,
+            world_fingerprints: Self::cluster_world_fingerprints(&self.cluster),
             virtual_ms: self.cluster.virtual_ms,
             epoch: self.cluster.epoch,
             rng: self.cluster.rng,
@@ -404,11 +411,15 @@ impl SimReplayEngine {
     }
 
     fn try_restore_checkpoint_in_place(&mut self, cp_idx: usize) -> bool {
+        let cur_world = Self::cluster_world_fingerprints(&self.cluster);
         let cp = &self.checkpoints[cp_idx];
-        if cp.topology_epoch != self.topology_epoch || self.has_any_pending_inbox_or_bif_timers() {
+        if cp.topology_epoch != self.topology_epoch
+            || cp.world_fingerprints != cur_world
+            || self.has_any_pending_inbox_or_bif_timers()
+        {
             return false;
         }
-        // Verify exact live slot match across all shards before mutating:
+        // Verify exact live slot + exact generational `actor.hot.pid` match across all shards:
         for (n_idx, n_cp) in cp.nodes.iter().enumerate() {
             let Some(sim) = self.cluster.nodes.get(n_idx) else {
                 return false;
@@ -421,13 +432,13 @@ impl SimReplayEngine {
                 if cur_live != s_cp.actors.len() {
                     return false;
                 }
-                for &(slot_idx, _) in &s_cp.actors {
-                    if shard
-                        .slots
-                        .get(slot_idx as usize)
-                        .and_then(Option::as_ref)
-                        .is_none()
-                    {
+                for (slot_idx, actor_cp) in &s_cp.actors {
+                    let Some(live_actor) =
+                        shard.slots.get(*slot_idx as usize).and_then(Option::as_ref)
+                    else {
+                        return false;
+                    };
+                    if live_actor.hot.pid != actor_cp.hot.pid {
                         return false;
                     }
                 }
@@ -455,10 +466,12 @@ impl SimReplayEngine {
                 shard.run_queue.clone_from(&s_cp.run_queue);
                 shard.timer_wheel = s_cp.timer_wheel.clone();
                 for (slot_idx, actor_cp) in &s_cp.actors {
-                    if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize) {
-                        let _ = actor.restore_slice_checkpoint(actor_cp, |mid| {
+                    if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize)
+                        && !actor.restore_slice_checkpoint(actor_cp, |mid| {
                             cs.get_arc_by_id(mid).cloned()
-                        });
+                        })
+                    {
+                        return false;
                     }
                 }
             }
@@ -492,25 +505,42 @@ impl SimReplayEngine {
         let before_net_seq = self.cluster.fabric.next_frame_seq();
         let budget = self.cfg.artifact.reduction_budget.max(100);
 
-        let Some((node_idx, sched_idx, actor_pid)) = self.cluster.step_single_turn_for_replay(
-            self.cursor_turn,
-            budget,
-            &mut self.last_picked,
-            permute_choice,
-        ) else {
+        let Some((node_idx, sched_idx, actor_pid, entry_mfa)) =
+            self.cluster.step_single_turn_for_replay(
+                self.cursor_turn,
+                budget,
+                &mut self.last_picked,
+                permute_choice,
+            )
+        else {
             return false;
         };
 
         self.cursor_turn = next_turn;
         self.focus = Some((node_idx, actor_pid));
         let topo_changed = self.compute_topology_changed();
+        let delivered_wire = self.cluster.fabric.take_delivered_frames();
 
         if record_new {
-            let mfa = self.resolve_actor_mfa(node_idx, actor_pid);
+            let mfa = self.resolve_actor_mfa(node_idx, actor_pid).or(entry_mfa);
             let mut sends = Vec::new();
             let mut causal_recv_from: Option<ReplayCausalSend> = None;
             let mut seq_min = u64::MAX;
             let mut seq_max = 0u64;
+
+            // Move cross-node frames delivered before/during this turn from `wire_enqueued`
+            // directly into `pending_deliveries[(dst_node, resolved_dst_pid)]` with exact `msg_fp32`!
+            for (f_seq, dst_n, dst_pid, msg_fp32) in delivered_wire {
+                if let Some(mut edge) = self.wire_enqueued.remove(&f_seq) {
+                    edge.dst_node = dst_n;
+                    edge.dst_pid = Some(dst_pid);
+                    edge.msg_fp32 = msg_fp32;
+                    self.pending_deliveries
+                        .entry((dst_n, dst_pid.0))
+                        .or_default()
+                        .push_back(edge);
+                }
+            }
 
             // Check newly enqueued cross-node wire frames:
             for (f_seq, from_n, to_n, desc) in
@@ -525,6 +555,7 @@ impl SimReplayEngine {
                     dst_pid: None,
                     description: desc,
                     causal_serial: serial,
+                    msg_fp32: 0,
                 };
                 self.wire_enqueued.insert(f_seq, edge.clone());
                 sends.push(edge);
@@ -566,6 +597,7 @@ impl SimReplayEngine {
                                         format_pid_for_dump(dst_pid)
                                     ),
                                     causal_serial: serial,
+                                    msg_fp32: ev.reductions,
                                 };
                                 self.pending_deliveries
                                     .entry((n_idx, dst_pid.0))
@@ -574,11 +606,26 @@ impl SimReplayEngine {
                                 sends.push(edge);
                             }
                             FlightKind::Recv => {
-                                if let Some(edge) = self
+                                let recv_fp32 = ev.peer_or_aux as u32;
+                                let matched_edge = self
                                     .pending_deliveries
                                     .get_mut(&(n_idx, ev.actor_pid.0))
-                                    .and_then(VecDeque::pop_front)
-                                {
+                                    .and_then(|q| {
+                                        if recv_fp32 != 0
+                                            && let Some(pos) =
+                                                q.iter().position(|cand| cand.msg_fp32 == recv_fp32)
+                                        {
+                                            q.remove(pos)
+                                        } else if recv_fp32 == 0 {
+                                            q.pop_front()
+                                        } else {
+                                            // If only an un-fingerprinted (`0`) entry exists, match it.
+                                            q.iter()
+                                                .position(|cand| cand.msg_fp32 == 0)
+                                                .and_then(|pos| q.remove(pos))
+                                        }
+                                    });
+                                if let Some(edge) = matched_edge {
                                     self.recv_links.push((
                                         next_turn,
                                         n_idx,
@@ -587,21 +634,6 @@ impl SimReplayEngine {
                                     ));
                                     if n_idx == node_idx && ev.actor_pid == actor_pid {
                                         causal_recv_from = Some(edge);
-                                    }
-                                } else if let Some((&_fseq, wire_edge)) =
-                                    self.wire_enqueued.iter().rev().find(|(_, we)| {
-                                        we.dst_node == n_idx && we.send_turn < next_turn
-                                    })
-                                {
-                                    let resolved = wire_edge.clone();
-                                    self.recv_links.push((
-                                        next_turn,
-                                        n_idx,
-                                        ev.actor_pid,
-                                        resolved.clone(),
-                                    ));
-                                    if n_idx == node_idx && ev.actor_pid == actor_pid {
-                                        causal_recv_from = Some(resolved);
                                     }
                                 }
                             }
@@ -676,7 +708,7 @@ impl SimReplayEngine {
             }
         }
         if !restored {
-            // Topology changed (an actor spawned or exited since `target_turn`): reset to turn 0
+            // World state / topology changed since `target_turn`: reset to turn 0
             // and replay forward to `target_turn`.
             let (fresh_cluster, root_pid) = Self::build_fresh_cluster(&self.cfg)?;
             self.cluster = fresh_cluster;
@@ -684,12 +716,7 @@ impl SimReplayEngine {
             self.last_picked = None;
             self.cursor_turn = 0;
             self.topology_epoch = 0;
-            self.last_live_counts = self
-                .cluster
-                .nodes
-                .iter()
-                .map(|n| n.dir.all_live_pids().len())
-                .collect();
+            self.last_world_fingerprints = Self::cluster_world_fingerprints(&self.cluster);
         }
 
         let needed = target_turn.saturating_sub(self.cursor_turn);

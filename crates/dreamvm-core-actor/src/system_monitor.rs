@@ -89,7 +89,7 @@ pub struct MsgqCrossing {
 
 /// A process's `long_message_queue` monitoring: the limits it last read and
 /// the crossings it has not reported yet.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MsgqWatch {
     /// The [`crate::trace_registry::MonitorFlags::generation`] it read its limits at.
     pub generation: u64,

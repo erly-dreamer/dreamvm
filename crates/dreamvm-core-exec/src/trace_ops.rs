@@ -2288,6 +2288,11 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
     let Some(kc) = kctx else {
         return;
     };
+    if (*kc.gates & gate_bits::FLIGHT_RING) != 0 {
+        let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_word);
+        kc.events
+            .push(crate::cluster::KernelTurnEvent::MessageReceived { msg_fp32 });
+    }
     crate::provenance::apply_received_causal_token(kc.gates, env.cold_suspended, arrived_causal);
     if (*kc.gates & gate_bits::STATE_LINEAGE) != 0 {
         let msg_hash = crate::provenance::digest_word_bounded(env.heap, msg_word, 4);

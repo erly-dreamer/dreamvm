@@ -592,3 +592,166 @@ fn multinode_step_cause_across_simulated_nodes_and_counterfactual_heal() {
         "expected counterfactual permute under unhealed partition to still fail: {rj}"
     );
 }
+
+#[test]
+fn selective_receive_step_cause_jumps_to_matched_sender_and_step_back_preserves_old_refc_bins() {
+    use dreamvm_core_exec::sim_replay::{ReplayScenarioConfig, SimReplayEngine};
+    use dreamvm_logging::sim_reproducer::{
+        SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, write_sim_reproducer,
+    };
+
+    const SELECTIVE_ERL: &str = r#"-module(wave_f_selective_mod).
+-export([
+    selective_entry/0,
+    sender_a_ignored/1,
+    sender_b_matched/1,
+    oldspace_bin_entry/0
+]).
+
+sender_a_ignored(Target) ->
+    Target ! {ignored_noise, self(), 111}.
+
+sender_b_matched(Target) ->
+    _ = erlang:send_after(5, self(), go_b),
+    receive
+        go_b ->
+            Target ! {matched_target, self(), 222}
+    end.
+
+selective_entry() ->
+    _A = spawn(?MODULE, sender_a_ignored, [self()]),
+    B = spawn(?MODULE, sender_b_matched, [self()]),
+    _ = erlang:send_after(15, self(), scan_now),
+    receive
+        scan_now ->
+            %% `{ignored_noise, A, 111}` is ahead of `{matched_target, B, 222}` in the mailbox!
+            receive
+                {matched_target, SenderPid, 222} when SenderPid =:= B ->
+                    erlang:error({selective_matched, SenderPid})
+            end
+    end.
+
+oldspace_bin_entry() ->
+    Big = erlang:iolist_to_binary(lists:duplicate_256(256, [])),
+    erlang:garbage_collect(),
+    erlang:garbage_collect(),
+    oldspace_loop(Big, 8).
+
+oldspace_loop(Big, 0) ->
+    256 = byte_size(Big),
+    <<16#7E, _/binary>> = Big,
+    ok;
+oldspace_loop(Big, K) ->
+    true = erlang:yield(),
+    %% Allocate young churn to trigger minor collections without touching Big in Young:
+    _Churn = build_churn(96, []),
+    256 = byte_size(Big),
+    oldspace_loop(Big, K - 1).
+
+lists_dup(0, Acc) -> Acc;
+lists_dup(N, Acc) -> lists_dup(N - 1, [16#7E | Acc]).
+
+build_churn(0, Acc) -> Acc;
+build_churn(N, Acc) -> build_churn(N - 1, [{N, N + 1, N + 2} | Acc]).
+"#;
+    let erl_fixed = SELECTIVE_ERL.replace("lists:duplicate_256(256, [])", "lists_dup(256, [])");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let beam_path = compile_erl_to_dir(&erl_fixed, "wave_f_selective_mod", tmp.path());
+    let beam_bytes = std::fs::read(&beam_path).expect("read beam");
+
+    // 1. Selective receive `step-cause` must jump to Process B (`sender_b_matched`), NOT Process A!
+    let art = SimCounterexampleArtifact {
+        schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
+        scenario: "wave_f_selective_mod:selective_entry".to_owned(),
+        master_seed: 0x5E1E_C717,
+        nodes: vec!["node_a@sim".to_owned()],
+        schedulers_per_node: 1,
+        reduction_budget: 1_000,
+        max_turns: 20,
+        burst_turns: 1,
+        original_fault_count: 0,
+        faults: Vec::new(),
+        failure_reason: "selective_matched".to_owned(),
+        trace_digest: 0,
+        schedule_switches: 0,
+        virtual_ms: 15,
+        causal_steps: Vec::new(),
+    };
+    let scen_path = tmp.path().join("selective.sim.cbor");
+    let mut cbor = Vec::new();
+    write_sim_reproducer(&art, &mut cbor).expect("encode");
+    std::fs::write(&scen_path, &cbor).expect("write");
+
+    let mut cfg = ReplayScenarioConfig::new(art, vec![beam_bytes.clone()]);
+    cfg.checkpoint_interval = 2;
+    let mut engine = SimReplayEngine::new(cfg).expect("init engine");
+    let _ = engine.goto_turn(20).expect("goto crash");
+    let inc = engine.cluster.nodes[0]
+        .dir
+        .incidents
+        .recent()
+        .pop()
+        .expect("selective_entry crashed");
+
+    let jump = engine
+        .step_cause(Some(inc.crashed_pid))
+        .expect("step_cause ok")
+        .expect("found happens-before sender");
+    let sender_mfa_at_send = engine
+        .recorded_turns()
+        .get(jump.send_turn - 1)
+        .and_then(|r| r.mfa.clone())
+        .unwrap_or_default();
+    assert!(
+        sender_mfa_at_send.contains("sender_b_matched"),
+        "step_cause must jump to Process B (`sender_b_matched`), NOT Process A (`sender_a_ignored`)! Got turn={} pid={:?} mfa={sender_mfa_at_send}",
+        jump.send_turn,
+        jump.sender_pid
+    );
+    assert!(
+        inc.exit_reason
+            .contains(&dreamvm_core_exec::snapshot_cbor::format_pid_for_dump(
+                jump.sender_pid
+            )),
+        "jump.sender_pid must match the exact Process B PID carried inside `{{selective_matched, B}}`: reason={}",
+        inc.exit_reason
+    );
+
+    // 2. In-place `step_back` over an actor with an `OldSpace`-promoted 256-byte `RefcBin`
+    //    must keep `in_old = true` across subsequent minor GCs and complete cleanly with `ok`!
+    let bin_art = SimCounterexampleArtifact {
+        schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
+        scenario: "wave_f_selective_mod:oldspace_bin_entry".to_owned(),
+        master_seed: 0x01D5_B145,
+        nodes: vec!["node_a@sim".to_owned()],
+        schedulers_per_node: 1,
+        reduction_budget: 1_000,
+        max_turns: 30,
+        burst_turns: 1,
+        original_fault_count: 0,
+        faults: Vec::new(),
+        failure_reason: String::new(),
+        trace_digest: 0,
+        schedule_switches: 0,
+        virtual_ms: 0,
+        causal_steps: Vec::new(),
+    };
+    let mut bin_cfg = ReplayScenarioConfig::new(bin_art, vec![beam_bytes]);
+    bin_cfg.checkpoint_interval = 2;
+    let mut bin_engine = SimReplayEngine::new(bin_cfg).expect("init bin engine");
+    let _ = bin_engine.goto_turn(6).expect("advance to turn 6");
+    let rewound = bin_engine.step_back(3).expect("step back 3 to turn 3");
+    assert_eq!(rewound, 3);
+    assert!(
+        bin_engine.last_replay_steps() <= 2,
+        "expected fast in-place slice checkpoint restore (<= 2 steps), got {}",
+        bin_engine.last_replay_steps()
+    );
+    let _ = bin_engine.goto_turn(30).expect("replay to completion");
+    assert_eq!(
+        bin_engine.evaluate_failure_reason(),
+        None,
+        "OldSpace RefcBin must survive Minor GC after in-place checkpoint restore!"
+    );
+}

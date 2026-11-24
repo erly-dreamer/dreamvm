@@ -92,6 +92,15 @@ pub enum KernelTurnEvent {
         seq_token: Option<dreamvm_core_actor::DetachedSeqTraceToken>,
         causal_token: Box<dreamvm_core_actor::CausalToken>,
     },
+    /// Intra-turn self-send flight marker preserving causal `Send -> Recv` order in `FlightRing`.
+    FlightSend {
+        target: RawWord,
+        msg_fp32: u32,
+    },
+    /// Per-message `FlightKind::Recv` fingerprint emitted on `BRemoveMessage` when `FLIGHT_RING` is armed.
+    MessageReceived {
+        msg_fp32: u32,
+    },
     TraceDeliver {
         tracer: RawWord,
         payload: DetachedTerm,
@@ -153,6 +162,7 @@ impl KernelTurnEvent {
             | Self::TracedSend { target, .. }
             | Self::CausalSend { target, .. }
             | Self::HeldSelfSend { target }
+            | Self::FlightSend { target, .. }
             | Self::SetTrace { target, .. }
             | Self::Link { target }
             | Self::Unlink { target }
@@ -166,6 +176,7 @@ impl KernelTurnEvent {
             | Self::TracedAliasSend { .. }
             | Self::CausalAliasSend { .. }
             | Self::AliasExit { .. }
+            | Self::MessageReceived { .. }
             | Self::Deferred(_) => None,
         }
     }
@@ -1080,11 +1091,25 @@ pub fn flush_self_turn_signals(
         match ev {
             KernelTurnEvent::Send { target, payload } if target == self_pid => {
                 let msg_w = env.materialize_message(payload);
+                if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_w);
+                    kept.push(KernelTurnEvent::FlightSend {
+                        target: self_pid,
+                        msg_fp32,
+                    });
+                }
                 trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back(msg_w);
             }
             KernelTurnEvent::HeldSelfSend { .. } => {
                 if let Some(msg_w) = env.mailbox.take_self_send() {
+                    if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                        let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_w);
+                        kept.push(KernelTurnEvent::FlightSend {
+                            target: self_pid,
+                            msg_fp32,
+                        });
+                    }
                     trace_self_receive(env, kctx, &mut kept, msg_w);
                     env.mailbox.push_back(msg_w);
                 }
@@ -1095,6 +1120,13 @@ pub fn flush_self_turn_signals(
                 seq_token,
             } if target == self_pid => {
                 let msg_w = env.materialize_message(payload);
+                if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_w);
+                    kept.push(KernelTurnEvent::FlightSend {
+                        target: self_pid,
+                        msg_fp32,
+                    });
+                }
                 trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back_with_seq(msg_w, Some(seq_token));
             }
@@ -1105,6 +1137,13 @@ pub fn flush_self_turn_signals(
                 causal_token,
             } if target == self_pid => {
                 let msg_w = env.materialize_message(payload);
+                if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    let msg_fp32 = crate::provenance::fingerprint_word_32(env.heap, msg_w);
+                    kept.push(KernelTurnEvent::FlightSend {
+                        target: self_pid,
+                        msg_fp32,
+                    });
+                }
                 trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox
                     .push_back_with_seq_and_causal(msg_w, seq_token, Some(causal_token));
@@ -1116,6 +1155,13 @@ pub fn flush_self_turn_signals(
             } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                 .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
             {
+                if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                    kept.push(KernelTurnEvent::FlightSend {
+                        target: self_pid,
+                        msg_fp32,
+                    });
+                }
                 fold_self_alias_signal(env, &mut kept, alias_ref, payload, priority, None, None);
             }
             KernelTurnEvent::TracedAliasSend {
@@ -1126,6 +1172,13 @@ pub fn flush_self_turn_signals(
             } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                 .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
             {
+                if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                    kept.push(KernelTurnEvent::FlightSend {
+                        target: self_pid,
+                        msg_fp32,
+                    });
+                }
                 fold_self_alias_signal(
                     env,
                     &mut kept,
@@ -1145,6 +1198,13 @@ pub fn flush_self_turn_signals(
             } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                 .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
             {
+                if (*kctx.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                    kept.push(KernelTurnEvent::FlightSend {
+                        target: self_pid,
+                        msg_fp32,
+                    });
+                }
                 fold_self_alias_signal(
                     env,
                     &mut kept,
@@ -8252,6 +8312,11 @@ impl SchedulerShard {
     }
 
     #[inline]
+    pub fn has_pending_outbox(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+
+    #[inline]
     pub fn has_work(&self) -> bool {
         !self.run_queue.is_empty() || self.has_pending_inbox_work()
     }
@@ -10137,7 +10202,11 @@ impl SchedulerShard {
                 );
             }
         }
-        if turn_recv_count > 0 {
+        let has_detailed_recvs = self
+            .turn_events
+            .iter()
+            .any(|e| matches!(e, KernelTurnEvent::MessageReceived { .. }));
+        if turn_recv_count > 0 && !has_detailed_recvs {
             self.record_flight_event(
                 turn_gates_out,
                 pid,
@@ -10777,14 +10846,41 @@ impl SchedulerShard {
 
         match ev {
             KernelTurnEvent::Deferred(signal) => signal(),
-            KernelTurnEvent::Send { target, payload } => {
+            KernelTurnEvent::FlightSend { target, msg_fp32 } => {
                 self.record_flight_event(
                     sender_gates.0,
                     from_pid,
                     sender_gates.1,
                     dreamvm_core_actor::DescheduleReason::None,
                     FlightKind::Send,
+                    msg_fp32,
+                    target.0,
+                );
+            }
+            KernelTurnEvent::MessageReceived { msg_fp32 } => {
+                self.record_flight_event(
+                    sender_gates.0 | gate_bits::FLIGHT_RING,
+                    from_pid,
+                    sender_gates.1,
+                    dreamvm_core_actor::DescheduleReason::None,
+                    FlightKind::Recv,
                     0,
+                    u64::from(msg_fp32),
+                );
+            }
+            KernelTurnEvent::Send { target, payload } => {
+                let msg_fp32 = if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    crate::provenance::fingerprint_detached_32(&payload)
+                } else {
+                    0
+                };
+                self.record_flight_event(
+                    sender_gates.0,
+                    from_pid,
+                    sender_gates.1,
+                    dreamvm_core_actor::DescheduleReason::None,
+                    FlightKind::Send,
+                    msg_fp32,
                     target.0,
                 );
                 self.route_signal(
@@ -10816,13 +10912,18 @@ impl SchedulerShard {
                 payload,
                 seq_token,
             } => {
+                let msg_fp32 = if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    crate::provenance::fingerprint_detached_32(&payload)
+                } else {
+                    0
+                };
                 self.record_flight_event(
                     sender_gates.0,
                     from_pid,
                     sender_gates.1,
                     dreamvm_core_actor::DescheduleReason::None,
                     FlightKind::Send,
-                    0,
+                    msg_fp32,
                     target.0,
                 );
                 self.route_signal(
@@ -10840,13 +10941,18 @@ impl SchedulerShard {
                 seq_token,
                 causal_token,
             } => {
+                let msg_fp32 = if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    crate::provenance::fingerprint_detached_32(&payload)
+                } else {
+                    0
+                };
                 self.record_flight_event(
                     sender_gates.0,
                     from_pid,
                     sender_gates.1,
                     dreamvm_core_actor::DescheduleReason::None,
                     FlightKind::Send,
-                    0,
+                    msg_fp32,
                     target.0,
                 );
                 self.route_signal(
@@ -10866,6 +10972,20 @@ impl SchedulerShard {
                 seq_token,
                 causal_token,
             } => {
+                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+                    && let Some(dst_pid) = self.dir.alias_owner_pid(alias_ref)
+                {
+                    let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                    self.record_flight_event(
+                        sender_gates.0,
+                        from_pid,
+                        sender_gates.1,
+                        dreamvm_core_actor::DescheduleReason::None,
+                        FlightKind::Send,
+                        msg_fp32,
+                        dst_pid.0,
+                    );
+                }
                 let _ = self.dir.send_alias_reply_with_seq_and_causal(
                     from_pid,
                     alias_ref,
@@ -10880,6 +11000,20 @@ impl SchedulerShard {
                 payload,
                 priority,
             } => {
+                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+                    && let Some(dst_pid) = self.dir.alias_owner_pid(alias_ref)
+                {
+                    let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                    self.record_flight_event(
+                        sender_gates.0,
+                        from_pid,
+                        sender_gates.1,
+                        dreamvm_core_actor::DescheduleReason::None,
+                        FlightKind::Send,
+                        msg_fp32,
+                        dst_pid.0,
+                    );
+                }
                 if let Some((sched, slot_idx, _)) =
                     dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                     && sched == self.sched_id
@@ -10929,6 +11063,20 @@ impl SchedulerShard {
                 priority,
                 seq_token,
             } => {
+                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0
+                    && let Some(dst_pid) = self.dir.alias_owner_pid(alias_ref)
+                {
+                    let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
+                    self.record_flight_event(
+                        sender_gates.0,
+                        from_pid,
+                        sender_gates.1,
+                        dreamvm_core_actor::DescheduleReason::None,
+                        FlightKind::Send,
+                        msg_fp32,
+                        dst_pid.0,
+                    );
+                }
                 if let Some((sched, slot_idx, _)) =
                     dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                     && sched == self.sched_id

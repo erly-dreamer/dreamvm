@@ -322,6 +322,7 @@ fn drive_home_turn(
                     &mut actor.exec.cold_suspended,
                     ctok,
                 );
+                let msg_fp32 = crate::provenance::fingerprint_word_32(&actor.exec.heap, msg);
                 local_ring.record_local(
                     local_seq,
                     sched_id,
@@ -330,7 +331,7 @@ fn drive_home_turn(
                     DescheduleReason::None,
                     FlightKind::Recv,
                     actor.hot.reds,
-                    msg.0,
+                    u64::from(msg_fp32),
                     now_ns,
                 );
                 if mirror_flight {
@@ -340,7 +341,7 @@ fn drive_home_turn(
                         actor.hot.home_tag as u8,
                         FlightKind::Recv,
                         actor.hot.reds,
-                        msg.0,
+                        u64::from(msg_fp32),
                     );
                 }
                 if try_match_pending_call_msg(
@@ -541,6 +542,7 @@ fn drive_home_turn(
                     });
                     ring.note_inbound_message(sender_pid, msg_hash);
                 }
+                let msg_fp32 = crate::provenance::fingerprint_word_32(&actor.exec.heap, msg);
                 local_ring.record_local(
                     local_seq,
                     sched_id,
@@ -549,7 +551,7 @@ fn drive_home_turn(
                     DescheduleReason::None,
                     FlightKind::Recv,
                     actor.hot.reds,
-                    msg.0,
+                    u64::from(msg_fp32),
                     now_ns,
                 );
                 if mirror_flight {
@@ -559,7 +561,7 @@ fn drive_home_turn(
                         actor.hot.home_tag as u8,
                         FlightKind::Recv,
                         actor.hot.reds,
-                        msg.0,
+                        u64::from(msg_fp32),
                     );
                 }
                 let is_sens = actor

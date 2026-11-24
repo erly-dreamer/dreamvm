@@ -42,7 +42,9 @@ const CAUSAL_LINEAGE_ERL: &str = r#"-module(wave_f_probe).
     run_multinode_causal_crash/0,
     stateful_server_init/1,
     stateful_loop/1,
-    drive_lineage_and_crash/0
+    drive_lineage_and_crash/0,
+    preserve_causal_across_timers_and_downs/0,
+    unarmed_delayed_sender/1
 ]).
 
 unarmed_worker(ReplyTo) ->
@@ -172,6 +174,53 @@ drive_lineage_and_crash() ->
         {'DOWN', MonCrash, process, Srv, _Reason} ->
             {ok, Inc} = dreamvm:incident_info(latest),
             #{lineage_len := 2, causal_ingress := "PATCH /ledger"} = Inc,
+            ok
+    end.
+
+unarmed_delayed_sender(Target) ->
+    _ = erlang:send_after(40, self(), fire),
+    receive
+        fire ->
+            Target ! {untraced_peer_msg, self()}
+    end.
+
+preserve_causal_across_timers_and_downs() ->
+    %% Spawn `UnarmedPeer` BEFORE arming `dreamvm:context/1` so `UnarmedPeer` has NO CausalToken!
+    UnarmedPeer = spawn(?MODULE, unarmed_delayed_sender, [self()]),
+    DeadChild = spawn(fun() -> ok end),
+    Mon0 = erlang:monitor(process, DeadChild),
+    receive {'DOWN', Mon0, process, DeadChild, _} -> ok end,
+
+    %% Now arm `"req-1"` on self while `MailboxSide::causal_tokens` is completely empty!
+    {ok, _} = dreamvm:context(<<"req-1">>),
+
+    %% 1. Receive `erlang:send_after` timer message (`from == NIL`):
+    _ = erlang:send_after(5, self(), timer_tick_1),
+    receive timer_tick_1 -> ok end,
+    {ok, #{context := #{ingress_route := "req-1"}}} = dreamvm:context_info(self),
+
+    %% 2. Receive normal `'DOWN'` from an exiting monitored process:
+    C1 = spawn(fun() -> ok end),
+    M1 = erlang:monitor(process, C1),
+    receive {'DOWN', M1, process, C1, _} -> ok end,
+    {ok, #{context := #{ingress_route := "req-1"}}} = dreamvm:context_info(self),
+
+    %% 3. Receive priority `'DOWN'` (`monitor/3` with `[priority]`):
+    C2 = spawn(fun() -> receive go_exit -> ok end end),
+    M2 = erlang:monitor(process, C2, [priority]),
+    C2 ! go_exit,
+    receive {'DOWN', M2, process, C2, _} -> ok end,
+    {ok, #{context := #{ingress_route := "req-1"}}} = dreamvm:context_info(self),
+
+    %% 4. Receive immediate `'DOWN'` when monitoring an already-dead PID (`DeadChild`):
+    M3 = erlang:monitor(process, DeadChild),
+    receive {'DOWN', M3, process, DeadChild, noproc} -> ok end,
+    {ok, #{context := #{ingress_route := "req-1"}}} = dreamvm:context_info(self),
+
+    %% 5. Receive an untraced message from `UnarmedPeer` and verify it resets `CausalToken`!
+    receive
+        {untraced_peer_msg, UnarmedPeer} ->
+            undefined = dreamvm:context_info(self),
             ok
     end.
 "#;
@@ -433,5 +482,32 @@ fn causal_token_ingress_multinode_propagation_and_state_lineage_cbor_roundtrip()
             incs[0].inspected_state.as_deref(),
             Some("LedgerRustService { total: 35 }")
         );
+    }
+
+    // 4. Active `CausalToken` survives timer (`send_after`), normal `'DOWN'`, priority `'DOWN'`,
+    //    and immediate dead-pid `'DOWN'` when `MailboxSide::causal_tokens` is empty, AND resets
+    //    when an untraced message arrives from an unarmed peer!
+    {
+        let mut sim = SimCluster::new(2, 0xCA05_D004);
+        let mod_loaded = load_beam_module(&beam, &sim.atoms).expect("load beam");
+        sim.load_beam_module(mod_loaded, 1_000, 1_000)
+            .expect("commit beam");
+
+        let p = sim.spawn_beam_mfa(
+            "wave_f_probe",
+            "preserve_causal_across_timers_and_downs",
+            &[],
+        );
+        sim.run_until_quiescent(1_000, 2_000);
+        let rec = sim.completed_record(p).expect("completed");
+        assert!(
+            rec.uncaught_exception.is_none(),
+            "preserve_causal_across_timers_and_downs failed: {:?}",
+            rec.exit_reason
+        );
+        assert!(matches!(
+            rec.normal_return,
+            Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK)
+        ));
     }
 }

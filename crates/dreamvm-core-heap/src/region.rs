@@ -198,6 +198,18 @@ impl BinBacking {
     }
 }
 
+impl Clone for BinBacking {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Shared(arc) => Self::Shared(Arc::clone(arc)),
+            Self::Writable(vec) => Self::Writable(alloc_tracked_bin_vec(
+                vec.as_slice(),
+                vec.capacity().saturating_sub(vec.len()),
+            )),
+        }
+    }
+}
+
 pub struct BinSlot {
     pub backing: Option<BinBacking>,
     pub next_free: u32,
@@ -205,10 +217,34 @@ pub struct BinSlot {
     pub marked_young: bool,
 }
 
+impl Clone for BinSlot {
+    fn clone(&self) -> Self {
+        Self {
+            backing: self.backing.clone(),
+            next_free: self.next_free,
+            in_old: self.in_old,
+            marked_young: false,
+        }
+    }
+}
+
 /// Per-actor off-heap binary table (`MSO` / `ProcBin` equivalent with `O(1)` indexed access).
 pub struct OffHeapBinTable {
     pub slots: Vec<BinSlot, OriginAlloc<Processes>>,
     free_head: u32,
+}
+
+impl Clone for OffHeapBinTable {
+    fn clone(&self) -> Self {
+        let mut slots = Vec::with_capacity_in(self.slots.len(), OriginAlloc::new());
+        for s in &self.slots {
+            slots.push(s.clone());
+        }
+        Self {
+            slots,
+            free_head: self.free_head,
+        }
+    }
 }
 
 impl OffHeapBinTable {
@@ -1608,6 +1644,19 @@ impl RegionOwner {
                 cur += 2;
             }
         }
+    }
+
+    /// Snapshot of the lazy `call_memory` allocation counter, if active.
+    #[inline]
+    #[must_use]
+    pub fn alloc_counter_snapshot(&self) -> Option<(u64, usize)> {
+        self.alloc_counter.as_deref().copied()
+    }
+
+    /// Restores a previously snapshotted `call_memory` allocation counter.
+    #[inline]
+    pub fn restore_alloc_counter(&mut self, snap: Option<(u64, usize)>) {
+        self.alloc_counter = snap.map(|v| Box::new_in(v, OriginAlloc::new()));
     }
 
     /// Physical words allocated on this heap since `call_memory` first queried it (`O(1)`).

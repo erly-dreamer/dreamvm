@@ -4672,6 +4672,35 @@ impl PidSlotDirectory {
     }
 
     /// OTP `erlang:whereis/1`: resolves `name_atom` to a live `Pid` or open `Port` if registered.
+    /// Computes a deterministic 64-bit world-state fingerprint covering all live PIDs
+    /// (detecting spawns, exits, and generational slot reuse), registered `(name_atom, pid)`
+    /// bindings, `subsystems_epoch`, and active BIF timer deadlines.
+    #[must_use]
+    pub fn world_state_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        };
+        let live = self.all_live_pids();
+        mix(live.len() as u64);
+        for p in live {
+            mix(p.0);
+        }
+        {
+            let guard = self.reg_names.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pairs: Vec<(u32, u64)> = guard.0.iter().map(|(&k, &v)| (k, v.0)).collect();
+            pairs.sort_unstable_by_key(|&(k, _)| k);
+            mix(pairs.len() as u64);
+            for (k, v) in pairs {
+                mix((u64::from(k) << 32) ^ v);
+            }
+        }
+        mix(self.subsystems_epoch());
+        mix(self.earliest_bif_timer_deadline().unwrap_or(u64::MAX));
+        h
+    }
+
     pub fn whereis_name(&self, name_atom: u32) -> Option<RawWord> {
         let pid = {
             let guard = self.reg_names.lock().unwrap();
@@ -4839,6 +4868,15 @@ impl PidSlotDirectory {
         unpack_alias_ref_id(alias_ref)
             .and_then(|(sched, slot_idx, _)| self.shards.get(sched as usize)?.slot_arc(slot_idx))
             .is_some_and(|slot| slot.live_generation().is_some())
+    }
+
+    /// Resolves the live owner `RawWord` PID of `alias_ref`, if still alive.
+    #[must_use]
+    pub fn alias_owner_pid(&self, alias_ref: u64) -> Option<RawWord> {
+        let (sched, slot_idx, _) = unpack_alias_ref_id(alias_ref)?;
+        let slot = self.shards.get(sched as usize)?.slot_arc(slot_idx)?;
+        let generation = slot.live_generation()?;
+        Some(RawWord::local_pid(sched, generation, slot_idx))
     }
 
     pub fn send_alias_reply_ext(
@@ -5232,20 +5270,22 @@ pub fn enqueue_down_typed_tuple(
     observer.hot.young_top = observer.exec.heap.young_top as u32;
     observer.hot.young_limit = observer.exec.heap.young_alloc_limit() as u32;
     let down_tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-    // A `DOWN` leaves the receiver's `seq_trace` token as it is (`am_undefined`).
+    // A `DOWN` leaves the receiver's `seq_trace` and `CausalToken` as they are (`am_undefined`).
+    let preserve_causal = observer.should_preserve_causal();
     if priority {
-        observer.exec.mailbox.push_priority_token(
+        observer.exec.mailbox.push_priority_token_with_causal(
             observer.hot.msg_head,
             &mut observer.hot.prio_save_cursor,
             &mut observer.hot.save_cursor,
             down_tuple,
             preserve_token.then_some(crate::MessageSeqToken::Preserve),
+            preserve_causal.then_some(crate::MessageCausalToken::Preserve),
         );
     } else {
         observer
             .exec
             .mailbox
-            .push_back_preserving(down_tuple, preserve_token);
+            .push_back_preserving_ext(down_tuple, preserve_token, preserve_causal);
     }
     observer.wake_on_message(wheel)
 }
@@ -5391,10 +5431,12 @@ pub fn fold_signal_into_actor(
             // timer's or a port's message leaves it as it is (`erts_queue_message`
             // queues with `am_undefined`).
             if from.is_nil() || from.as_port().is_some() {
-                actor
-                    .exec
-                    .mailbox
-                    .push_back_preserving(msg_word, dir.seq_tokens_used());
+                let preserve_causal = actor.should_preserve_causal();
+                actor.exec.mailbox.push_back_preserving_ext(
+                    msg_word,
+                    dir.seq_tokens_used(),
+                    preserve_causal,
+                );
             } else {
                 actor.exec.mailbox.push_back(msg_word);
             }
