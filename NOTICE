@@ -3,17 +3,20 @@ Copyright 2025 Daniel Hedlund and the DREAM contributors.
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Bundled Erlang/OTP
-------------------
+Erlang/OTP
+----------
 
 When built with the default `embedded-otp` feature, the `dreamvm` binary
-embeds and redistributes the Erlang/OTP standard library `.beam` object files
-and boot scripts so it can boot with no separate OTP install on disk.
+embeds and redistributes Erlang/OTP standard library `.beam` object files
+and boot scripts so it can boot with no separate OTP install on disk. DREAM
+also includes mechanically extracted OTP stdlib specs (`erly-types-stdlib`),
+OTP test fixtures, and compatibility ports of OTP interfaces.
 
-Erlang/OTP is Copyright Ericsson AB and is licensed under the Apache License,
-Version 2.0 -- the same license as DREAM. The upstream license text and
-attribution travel with this repository in `licenses/otp/` (LICENSE.txt and
-NOTICE) and are embedded alongside the OTP artifacts in the binary blob.
+Erlang/OTP is Copyright Ericsson AB and contributors and is licensed under the
+Apache License, Version 2.0 -- the same license as DREAM. The upstream license
+text and attribution travel with this repository in `licenses/otp/`
+(`LICENSE.txt` and `NOTICE`) and are embedded alongside the OTP artifacts in
+the binary blob.
 
 Source: https://github.com/erlang/otp (pinned version per `mise.toml`).
 
@@ -21,16 +24,55 @@ To build without bundling OTP, compile `dreamvm-cli` with
 `--no-default-features`; such a build carries no OTP artifacts and boots only
 against an explicit on-disk OTP install (`DREAM_OTP_ROOT` / `--otp-root`).
 
-Bundled Elixir
---------------
+Elixir
+------
 
 When built with the default `embedded-elixir` feature, the `dreamvm` binary
 embeds and redistributes Elixir `.beam` object files and application resources
 so Elixir applications can run without a separate Elixir install on disk.
 
-Elixir is Copyright the Elixir Team and Plataformatec and is licensed under
-the Apache License, Version 2.0. The upstream license text travels with this
-repository in `licenses/elixir/LICENSE` and is embedded alongside the Elixir
-artifacts in the binary blob.
+Elixir is Copyright Plataformatec, Dashbit, and the Elixir Team and is licensed
+under the Apache License, Version 2.0. The upstream license text travels with
+this repository in `licenses/elixir/LICENSE` and is embedded alongside the
+Elixir artifacts in the binary blob.
 
 Source: https://github.com/elixir-lang/elixir (pinned version per `mise.toml`).
+
+Gleam
+-----
+
+DREAM integrates with Gleam's `.cache` metadata format and build tooling for
+mixed Rust and Gleam applications (`erly-syntax` and `dreamvm-build`).
+
+Gleam is Copyright Louis Pilfold and contributors and is licensed under the
+Apache License, Version 2.0. The upstream license text travels with this
+repository in `licenses/gleam/LICENSE`.
+
+Source: https://github.com/gleam-lang/gleam
+
+jiffy
+-----
+
+The `dreamvm-bif-jiffy` JSON decoder (`crates/dreamvm-bif-jiffy/src/parser.rs`)
+incorporates compatibility behavior derived from Paul J. Davis's `jiffy` JSON
+library (`c_src/decoder.c`).
+
+`jiffy` is Copyright (c) 2011-2023 Paul J. Davis and is licensed under the MIT
+License. The full MIT license text travels with this repository in
+`licenses/jiffy/LICENSE`.
+
+Source: https://github.com/davisp/jiffy
+
+rustler and serde_rustler
+-------------------------
+
+`dreamvm-rustler-shim` and `dreamvm-rustler-macros` provide source-level
+compatibility with `rustler` and `serde_rustler` (`crates/dreamvm-rustler-shim`
+and `crates/dreamvm-rustler-macros`).
+
+`rustler` and `serde_rustler` are Copyright the Rustler Contributors and are
+dual-licensed under the MIT License or Apache License, Version 2.0 (`MIT OR
+Apache-2.0`). Both upstream license texts travel with this repository in
+`licenses/rustler/LICENSE-APACHE` and `licenses/rustler/LICENSE-MIT`.
+
+Source: https://github.com/rusterlium/rustler

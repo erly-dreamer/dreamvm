@@ -358,7 +358,8 @@ impl Hash2Accumulator {
     }
 }
 
-/// OTP's atom-name hash (`erts/emulator/beam/atom.c::atom_hash`).
+/// Textbook PJW / ELF hash over atom bytes, matching OTP 29 observable
+/// `erts/emulator/beam/atom.c::atom_hash`.
 ///
 /// This is public for adapters that cache the same source-derived atom word;
 /// normal callers use [`make_hash2`] or [`make_hash`].

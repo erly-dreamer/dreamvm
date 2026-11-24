@@ -1,9 +1,10 @@
 //! Float-to-string formatting matching OTP's `io_lib:format("~w"/"~p", [F])`
 //! and `erlang:float_to_list/1,2` byte for byte.
 //!
-//! Ported from OTP's Ryu `erts/emulator/ryu/to_chars.h` (`to_chars`) with
-//! exact 2-adic / 5-adic round-half-to-even midpoint tie correction matching
-//! `erts/emulator/ryu/d2s.c` without heap-allocated `BigInt` intermediates.
+//! Matches OTP 29 observable `erts/emulator/ryu/to_chars.h` (`to_chars`)
+//! scientific-vs-fixed formatting and `erts/emulator/ryu/d2s.c`
+//! round-half-to-even midpoint tie behavior using Rust `std`'s `{:e}` digits
+//! and an allocation-free 2-adic / 5-adic midpoint check.
 
 /// Formats an `f64` identically to OTP's `io_lib:format("~w", [F])` /
 /// `float_to_list(F, [short])` (verified against pinned OTP 29.0.5).

@@ -58,6 +58,7 @@
 
 pub mod aot;
 pub mod core_build;
+pub mod notices;
 pub mod shake;
 pub mod snapshot;
 pub use aot::{
@@ -66,6 +67,11 @@ pub use aot::{
     emit_aot_modules_rs, emit_aot_modules_rs_with_frozen_atoms, parse_aot_target_triple,
 };
 pub use core_build::*;
+pub use notices::{
+    BundledNotices, NOTICE_FILENAME, PackagedApplicationOutput, ROOT_NOTICE,
+    THIRD_PARTY_NOTICES_FILENAME, pack_application_to_dir, third_party_notices_text,
+    write_third_party_notices,
+};
 pub use shake::{
     AppArchiveInput, ShakeError, ShakeMode, ShakenAppArchive, TreeShakeReport,
     shake_bundle_archives, shake_single_beam_deep,

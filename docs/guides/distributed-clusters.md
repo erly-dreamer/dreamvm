@@ -4,8 +4,16 @@ Distribution lets several VM instances — nodes — behave as one system.
 Processes send messages across node boundaries with the same syntax they use
 locally, and nodes can monitor each other for failure.
 
-DREAM speaks the Erlang distribution protocol, so the ordinary distributed
-libraries (`pg`, `global`, `mnesia`) work on top of it.
+DREAM speaks the Erlang distribution protocol (`erly-dist` and
+`dreamvm-cluster`) over pure-Rust TCP, mutual TLS (`rustls`), and multi-stream
+QUIC (`quinn`), so both ordinary BEAM libraries (`pg`, `global`, `mnesia`) and
+pure-Rust `actors, cluster` builds can join a cluster.
+
+```toml
+# Multi-node distributed pure-Rust actors (zero .beam engine, zero C deps over TCP)
+[dependencies]
+dreamvm = { version = "0.1", default-features = false, features = ["actors", "cluster"] }
+```
 
 **A DREAM node clusters with stock Erlang/OTP nodes**, not only with other
 DREAM nodes. That matters for migration: you can introduce a DREAM node into an

@@ -205,6 +205,7 @@ mod check_doc_links;
 mod check_doc_style;
 mod check_layers;
 mod check_parity_hygiene;
+mod check_profiles;
 mod check_rustler_oracle;
 mod check_sdk_consumer;
 mod check_test_deadlines;
@@ -251,6 +252,7 @@ pub(crate) fn main() {
             exit_on_err(cmd_check_rustler_oracle(&remaining))
         }
         Some("check-layers") => exit_on_err(cmd_check_layers()),
+        Some("check-profiles") => exit_on_err(check_profiles::cmd_check_profiles()),
         Some("gen-fixtures") => {
             let force = args.any(|a| a == "--force");
             exit_on_err(fixtures::cmd_gen_fixtures(force))
@@ -471,6 +473,9 @@ pub(crate) fn usage() {
         "  check-rustler-oracle [--dream-executable PATH] compare Rustler probes with stock BEAM"
     );
     eprintln!("  check-layers      enforce the layered-architecture rule");
+    eprintln!(
+        "  check-profiles    enforce Apache-2.0 licensing, publishability, and 4-profile closure"
+    );
     eprintln!(
         "  check-version-stamps  every committed oracle/provenance otp_version stamp matches the \
          mise.toml pin"

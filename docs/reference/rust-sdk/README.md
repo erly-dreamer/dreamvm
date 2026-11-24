@@ -1,14 +1,16 @@
 # Rust SDK contract reference
 
-The precise behaviour of each part of `dreamvm-native`: errors, edge cases,
-cancellation boundaries, and exact semantics. Each page here pairs with a
-task-shaped [guide](../../guides/README.md) that teaches the same subject;
-read the guide first unless you already know what you are looking for. The
+The precise behaviour of DREAM's public Rust SDK (`dreamvm`, with `dreamvm-native`
+as the pre-release transition facade): errors, edge cases, cancellation
+boundaries, and exact semantics. Each page here pairs with a task-shaped
+[guide](../../guides/README.md) that teaches the same subject; read the guide
+first unless you already know what you are looking for. The
 [concepts index](../../concepts/README.md) lists the pairings.
 
 DREAM lets Rust, Erlang, Elixir, and Gleam code use the same pids, mailboxes,
-links, monitors, registered names, and supervision protocols. Rust application
-code normally depends on the `dreamvm-native` SDK.
+links, monitors, registered names, and supervision protocols under `Apache-2.0`.
+Rust application code enters through the unified `dreamvm` SDK (which absorbs
+`dreamvm-native`).
 
 ## Try a Rust service
 
@@ -42,15 +44,20 @@ the matching SDK sources under `.dreamvm/source`.
 
 ## Choose what the binary can run
 
-`dreamvm-native` has two additive feature sets:
+The unified `dreamvm` crate organizes dependencies around four primary
+compilation profiles (`actors`, `actors + cluster`, `beam-core`, and `full`):
 
-| Dependency | What it includes | Choose it when |
+| Profile | What it includes | Choose it when |
 | --- | --- | --- |
-| Default features (`beam`) | Native processes, BEAM execution, code loading, BIF authoring, typed imports, distribution, and runtime bundles | The application runs Erlang, Elixir, Gleam, or other `.beam` modules |
-| `default-features = false, features = ["native-processes"]` | Native pids, mailboxes, links, monitors, supervision, embedding, and all Rust process homes | The application uses DREAM's process model only from Rust |
+| `actors` (`default-features = false, features = ["actors"]`) | Native pids, mailboxes, links, monitors, supervision, and Rust process homes (zero `.beam`, zero JIT, zero C deps) | The application uses DREAM's process model purely from Rust on one node |
+| `actors, cluster` (`default-features = false, features = ["actors", "cluster"]`) | Pure-Rust actors plus TCP Erlang distribution and cluster supervision (zero `.beam`, zero C deps over TCP; `tls`/`quic` opt-in) | Pure-Rust services need multi-node Erlang clustering over TCP, mTLS, or QUIC |
+| `beam-core` (`default-features = false, features = ["beam-core"]`) | Minimal embedded or sandboxed BEAM interpreter (`CoreVm` isolates, `PrevalidatedBootImage`, safe `zlib-rs`; add `aot` for `.text` AOT with zero Cranelift/`memmap2`) | The application embeds sandboxed `.beam` rules, CLI plugins, or AOT images |
+| `full` (default features) | Native processes, full OTP 29 + Elixir BEAM execution, Cranelift JIT, I/O, crypto, mTLS distribution, and Rustler SDK | The application runs full Erlang, Elixir, Gleam, or Phoenix workloads |
 
-The default `beam` feature includes `native-processes`, so Cargo feature
-unification can add BEAM support without removing the Rust process APIs.
+Where path examples in this checkout still reference `dreamvm-native` directly
+(`default` `beam` or `native-processes`), `dreamvm` provides the unified Layer-10
+profile surface.
+
 Runtime-installed compiled Rust process factories support
 `dreamvm:spawn_native/2,3`. Linked `#[bif]` functions and supported Rustler callbacks let BEAM code call
 application Rust functions. Rustler wrappers activate those callbacks during

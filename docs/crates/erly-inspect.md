@@ -1,6 +1,6 @@
 # `erly-inspect`
 
-**Layer:** 7 (per `crates/xtask/src/check_layers.rs`; `erly-*` read-only live BEAM node and cluster inspection)
+**Layer:** 3 (per `crates/xtask/src/check_layers.rs`; `erly-*` read-only live BEAM node and cluster inspection)
 
 ## Purpose and ownership
 
@@ -15,8 +15,8 @@ Default features enable all pure sans-I/O codecs and `RpcCall` descriptors (`def
 
 ## Dependencies
 
-- Core codecs: `erly-etf`, `erly-inet-opts`, `erly-rpc`, `erly-symbols`, `erly-trace-events`, `thiserror`.
-- Optional runtime/session dependencies (centralized through `src/deps.rs`): `erly-erldist*`, `erly-rpc-{blocking,tokio}`, `erly-dist-pool-blocking`, `erly-companion-beams`, `erly-{cprof,eprof,fprof,msacc,instrument,cover-types,beam-format,erl-ast,erl-rewrite}`, `tokio`.
+- Core codecs: `erly-dist`, `erly-etf`, `erly-symbols`, `erly-trace` (`events`), `thiserror`.
+- Optional runtime/session dependencies (centralized through `src/deps.rs`): `erly-dist` (`blocking`, `tokio`, `pool`), `erly-trace` (`profilers`, `instrument`, `cover`), `erly-beam` (`companion`), `erly-syntax` (`erlang`), `tokio`.
 
 ## Verification
 

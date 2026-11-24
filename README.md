@@ -128,10 +128,9 @@ count: 50
 shutdown: Drained
 ```
 
-The example has one production dependency, `dreamvm-native`, with only the
-`native-processes` feature enabled. It gives you the full process model (pids,
-mailboxes, supervision, and all three process homes) without needing Erlang or
-Elixir at all. `just gate` checks both the program and its dependency graph.
+The example uses DREAM's native process model with no Erlang or Elixir runtime
+linked (`actors` profile: pids, mailboxes, supervision, and all three process
+homes). `just gate` checks both the program and its dependency graph.
 
 After [building and installing `dreamvm`](docs/guides/install.md), create a new native
 project with the same capability:
@@ -158,18 +157,35 @@ dreamvm new --gleam my-gleam-app
 These starters include the language project, a typed Rust service, and the
 `dream.build.toml` used to assemble them into one executable.
 
-Applications that only need DREAM's Rust process model can run without Erlang
-or Elixir entirely:
+### Four compilation profiles (`dreamvm`)
+
+Start from the unified `dreamvm` crate and select only the capabilities your
+binary needs:
 
 ```toml
-[dependencies]
-dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+# 1. Pure-Rust local supervised actors (0 BEAM bytecode, 0 JIT, 0 C deps)
+dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
+
+# 2. Multi-node distributed pure-Rust actors (TCP Erlang dist + supervision, 0 C deps)
+dreamvm = { version = "0.1", default-features = false, features = ["actors", "cluster"] }
+
+# 3. Minimal embedded / sandboxed BEAM interpreter (CoreVm isolates, AOT, unikernels)
+dreamvm = { version = "0.1", default-features = false, features = ["beam-core"] }
+
+# 4. Full OTP 29 + Elixir + Cranelift JIT + mTLS + Rustler SDK (default)
+dreamvm = "0.1"
 ```
 
-This gives you pids, mailboxes, links, monitors, supervision, and the async,
-thread, and fiber process homes in a pure Rust dependency. To also run Erlang,
-Elixir, or Gleam code, use the default feature set instead. DREAM's crates are
-currently source-only, so the path points into a checkout.
+| Profile | Native processes & supervision | Multi-node distribution | `.beam` execution | C toolchain (`cc`) |
+| --- | --- | --- | --- | --- |
+| `actors` | Yes (`tokio` by default) | No | No | None (100% pure Rust) |
+| `actors, cluster` | Yes (`tokio`) | Yes (pure-Rust TCP; `tls`/`quic` opt-in) | No | None over TCP |
+| `beam-core` | Sync `ScriptSandbox` (`tokio` opt-in) | Opt-in (`cluster`) | Yes (pure-Rust `zlib-rs`) | None (100% pure Rust) |
+| `full` (default) | Yes (`+ fiber`) | Yes (`+ mTLS` / optional `quic`) | Yes (`+ jit` / `aot`) | Yes (`ring`, `zstd`, `jemalloc`) |
+
+During the pre-release workspace unification, path-based Rust examples in this
+checkout may import the SDK through `dreamvm-native` (for example with
+`native-processes`) while `dreamvm` converges as the single Layer-10 facade.
 
 To see how Rust processes map onto the runtime, work through the
 [process homes guide](docs/guides/process-homes.md) or run the
@@ -246,8 +262,8 @@ The Rust SDK is designed around a few rules:
   contexts.
 - Blocking, suspension, cancellation, and shutdown behavior are visible in the
   API contract.
-- External projects depend on the `dreamvm-native` facade rather than DREAM's
-  internal crates.
+- External projects depend on the unified `dreamvm` SDK facade (`dreamvm-native`
+  during pre-release transition) rather than DREAM's internal crates.
 
 Start with [your first DREAM service](docs/guides/getting-started.md). The
 [guides index](docs/guides/README.md) routes Rust-first and BEAM-first
@@ -308,4 +324,6 @@ just preflight
 
 ## License
 
-Apache-2.0.
+Apache-2.0 (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE); contributions
+follow the inbound `Apache-2.0 OR MIT` clause in
+[`CONTRIBUTING.md`](CONTRIBUTING.md)).

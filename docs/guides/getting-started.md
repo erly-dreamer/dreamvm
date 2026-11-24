@@ -37,19 +37,31 @@ dreamvm new --native my-counter
 cd my-counter
 ```
 
-To start from an ordinary `cargo new my-counter` instead, add the dependency
-yourself:
+To start from an ordinary `cargo new my-counter` instead, choose one of the
+unified `dreamvm` compilation profiles (`actors` for pure-Rust local services,
+`actors` + `cluster` for pure-Rust distributed actors, `beam-core` for minimal
+embedded BEAM, or default `full`):
+
+```toml
+# Unified dreamvm SDK (target published profile selection; Apache-2.0)
+[dependencies]
+dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
+```
+
+In a pre-release source checkout where path dependencies still point at
+`crates/dreamvm-native`, use `native-processes` for the same pure-Rust actor
+profile without the BEAM engine:
 
 ```toml
 [dependencies]
 dreamvm-native = { path = "../path/to/dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 ```
 
-Turning off default features and asking only for `native-processes` gives you
-the process model without the BEAM engine: pids, mailboxes, links, monitors,
-supervision, and all three process homes, in a pure Rust dependency. Use the
-default feature set when the application also needs to load Erlang or Elixir
-code.
+Turning off default features and asking only for `actors` (or `native-processes`
+during pre-release transition) gives you the process model without the BEAM
+engine: pids, mailboxes, links, monitors, supervision, and all three process
+homes, in a pure Rust dependency. Use `beam-core` or default `full` when the
+application also needs to load Erlang or Elixir code.
 
 ## Define the protocol
 

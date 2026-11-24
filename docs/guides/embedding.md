@@ -11,22 +11,30 @@ it as a BEAM release is not the trade you want to make.
 
 The runnable version is the [tokio-host example](../../examples/tokio-host/).
 
-## Native-only or full BEAM
+## Choose a compilation profile
 
-Two Cargo feature configurations, and the choice is about dependencies, not
-capability tiers:
+`dreamvm` provides four composable feature profiles (all `Apache-2.0`):
 
-- **Native-only** — the process model alone: pids, mailboxes, links, monitors,
-  supervision, and all three process homes, with no BEAM engine. A pure Rust
-  dependency for applications that never load Erlang or Elixir code.
-- **Full BEAM** (the default) — adds the engine, so the same application can
-  load and run Erlang, Elixir, and Gleam.
+- **`actors`**: pure-Rust local supervised actors (pids, mailboxes, links,
+  monitors, supervision, and Tokio/thread process homes) with zero `.beam`
+  execution, zero JIT, and zero C dependencies.
+- **`actors` + `cluster`**: adds multi-node pure-Rust TCP Erlang distribution
+  (`dreamvm-cluster` / `erly-dist`) with zero `.beam` loader code and zero C
+  dependencies over TCP (mutual TLS and QUIC are opt-in via `tls` / `quic`).
+- **`beam-core`**: minimal embedded or sandboxed BEAM interpreter (`CoreVm`
+  isolates, `PrevalidatedBootImage`, pure-Rust `zlib-rs`) without `tokio`,
+  `corosensei`, `ring`, or `zstd-sys`. Pair with `aot` for `.text` AOT
+  execution with zero Cranelift or `memmap2`.
+- **`full`** (default): adds full OTP 29 and Elixir execution, Cranelift JIT,
+  fibers, I/O, crypto, mutual TLS distribution, and Rustler NIF support.
 
 ```toml
-# Native-only. DREAM is not published to crates.io yet, so this is a path
-# dependency into a checkout.
+# Pure-Rust local actors using the unified dreamvm profile surface
 [dependencies]
-dreamvm-native = { path = "../path/to/dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
+
+# In a pre-release source checkout during workspace convergence:
+# dreamvm-native = { path = "../path/to/dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 ```
 
 Leave the default features on for the full BEAM build.

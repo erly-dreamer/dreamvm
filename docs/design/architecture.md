@@ -16,20 +16,29 @@ explains the boundaries rather than duplicating every crate entry.
 
 ## Layer map
 
-Layer numbers begin at 4. Layers 0 through 3 are the `erly` foundation tier
-DREAM builds on: identity types (`erly-symbols`), term and ETF codecs, and the
-distribution protocol primitives. DREAM composes those crates and adds its own
-layers above them rather than redefining the lower tiers.
+All workspace crates are licensed under `Apache-2.0` (`dreamvm-alloc` included)
+and split into an enforced downward DAG. Layers 0 through 3 are the consolidated
+`erly-*` foundation tier DREAM builds on: identity types (`erly-symbols`), ETF
+and `.beam` codecs (`erly-etf`, `erly-beam`), syntax/source/types/release crates,
+offline forensics (`erly-crashdump`, `erly-storage`, `erly-trace`), and pure-Rust
+EPMD, distribution, and inspection crates (`erly-epmd`, `erly-dist`,
+`erly-inspect`). DREAM composes those crates and adds its runtime layers above
+them rather than redefining the lower tiers.
+
+The exact layer assignments live in `crates/xtask/src/check_layers.rs::layer_map`,
+and `cargo xtask check-profiles` verifies workspace `Apache-2.0` licensing,
+publishability boundaries, and the four-profile dependency closures.
 
 | Layer | Responsibility | Representative crates |
 | --- | --- | --- |
-| 4 | Tagged words, identity tables, and allocation accounting | `dreamvm-core-word`, `dreamvm-alloc` |
+| 0 to 3 | Consolidated `erly` identity, ETF, `.beam`, syntax, source, types, forensics, EPMD, dist, and inspection crates | `erly-symbols`, `erly-etf`, `erly-beam`, `erly-syntax`, `erly-types`, `erly-trace`, `erly-epmd`, `erly-dist`, `erly-inspect` |
+| 4 | Tagged words, identity tables, and `Apache-2.0` allocation accounting | `dreamvm-core-word`, `dreamvm-alloc` |
 | 5 | Generational process heaps, BIF ABI, ETF boundary, typed codecs, OS signal ownership, and resources | `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
 | 6 | `.beam` loader and code server, embedded runtime archives, and pure-Rust stdlib/crypto BIFs | `dreamvm-core-code`, `dreamvm-embedded-bundles`, `dreamvm-bif-stdlib`, `dreamvm-bif-crypto` |
-| 7 | Actor runtime, bytecode interpreter, fibers, I/O/port BIFs, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm-ets`, `dreamvm-bif-io`, `dreamvm-config`, `dreamvm-logging` |
-| 8 | Tiered JIT and `.text` AOT runtime, protocol adapters, and dev hot-reload boundary | `dreamvm-core-jit`, `dreamvm-dev-reload`, `dreamvm-distribution` |
-| 9 | Embeddable VM facade, host and build support, deployed runner, and workstation CLI | `dreamvm`, `dreamvm-host-runtime`, `dreamvm-build`, `dreamvm-node`, `dreamvm-runner`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
-| 10 | External Rust SDK facade | `dreamvm-native`, `dreamvm-liveview` |
+| 7 | Actor runtime, durable grain substrate, bytecode interpreter, fibers, ETS, and I/O/port BIFs | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm-ets`, `dreamvm-bif-io` |
+| 8 | Tiered JIT and `.text` AOT runtime, and pure-Rust TCP/mTLS/QUIC cluster coordination | `dreamvm-core-jit`, `dreamvm-cluster` |
+| 9 | Unified host runtime (config, logging, dev hot-reload, isolates, snapshots), build support, and deployed runner | `dreamvm-host-runtime`, `dreamvm-build`, `dreamvm-runner` |
+| 10 | Flagship public Rust SDK (`dreamvm`), workstation CLI, and Phoenix LiveView facade | `dreamvm`, `dreamvm-cli`, `dreamvm-liveview` |
 
 Build-time macros, test support, and acceptance crates are outside the runtime
 layer graph. They are checked through their own dependency and consumer tests.
@@ -37,17 +46,17 @@ The [crate index](../crates/) describes each crate's complete scope.
 
 ## Application path
 
-Most Rust applications enter through the layer-10 SDK:
+Most Rust applications enter through the public SDK:
 
 ```text
 Rust application
-    -> dreamvm-native
+    -> dreamvm
     -> dreamvm-host-runtime
     -> dreamvm-core-actor / dreamvm-core-exec
     -> actor runtime, interpreter, Tier-2 JIT, and VM services
 ```
 
-`dreamvm-native` is an assembly facade. It re-exports the supported codec,
+`dreamvm` is the flagship SDK facade. It re-exports the supported codec,
 messaging, process, resource, embedding, BIF, and import APIs so an application
 does not need to depend on implementation crates. The external-consumer checks
 in `just gate` enforce that one-dependency shape.
@@ -65,30 +74,28 @@ The BEAM build contains the same actor runtime and adds `dreamvm-core-code`,
 services. The exact boundary is described in the
 [native process capability design](native/native-process-capability-boundary.md).
 
-## Native-only, AOT, and BEAM-capable builds
+## Native-only, cluster, AOT, and full BEAM profiles
 
-`dreamvm`, [`dreamvm-runner`](../crates/dreamvm-runner.md), and `dreamvm-native`
-expose composable compile-time feature tiers and target presets:
+The unified `dreamvm` crate and [`dreamvm-runner`](../crates/dreamvm-runner.md)
+expose four primary compilation profiles and composable subsystem flags:
 
-- `native-processes` provides pids, mailboxes, links, monitors, names,
-  supervision, and async, thread, and fiber process homes without `.beam`
-  loading or bytecode execution.
-- `beam-core` adds `.beam` loading, bytecode interpretation, and the core
-  `erlang`, `lists`, and `maps` BIFs in pure safe Rust.
-- `aot` adds static `.text` AOT binding (`dreamvm-core-jit/aot-runtime`) with
-  zero `cranelift-*` or `memmap2` dependencies for iOS, tvOS, and W^X-restricted
-  targets.
-- `jit` adds dynamic Cranelift runtime compilation (`dreamvm-core-jit/jit`).
-- Granular subsystem flags (`ets`, `fs`, `net`, `ports`, `crypto`, `asn1`,
-  `tls`, `password`, `json`, `zstd`, `os-mon`, `rustler-compat`, `logging`,
-  `distribution`, `dist-tls`, `dist-quic`) compose into the `beam-std`,
-  `mobile-aot`, and default `server` presets.
+- `actors`: pure-Rust local supervised processes, mailboxes, links, monitors,
+  and Tokio/thread process homes with zero `.beam` bytecode, zero Cranelift JIT,
+  and zero C dependencies (`libz-sys`, `ring`, `zstd-sys`, `jemalloc`).
+- `actors, cluster`: adds multi-node pure-Rust TCP Erlang distribution and
+  cluster supervision (`dreamvm-cluster` / `erly-dist`) with zero `.beam`
+  loader/interpreter code and zero C dependencies over TCP (mutual TLS via
+  `rustls` and QUIC via `quinn` are opt-in via `tls` / `quic`).
+- `beam-core`: minimal embedded or sandboxed BEAM interpreter (`CoreVm`
+  isolates, `PrevalidatedBootImage`, safe pure-Rust `zlib-rs`) with `tokio`,
+  `corosensei`, `ring`, and `zstd-sys` off by default. Pair with `aot` for
+  static `.text` AOT execution (`dreamvm-core-jit/aot-runtime`) with zero
+  `cranelift-codegen` or `memmap2`.
+- `full` (default): full OTP 29, Elixir, Cranelift Tier-1/Tier-2 JIT, fibers,
+  I/O, crypto, mutual TLS distribution, and Rustler SDK support.
 
-The native-only dependency graph omits `dreamvm-core-code`, `dreamvm-core-exec`,
-`dreamvm-core-jit`, ETS, ports, distribution, and BIF implementation crates, and
-`mobile-aot` omits `cranelift-*` and `memmap2`. Runtime profiles (`none`,
-`minimal`, `otp`, and `elixir` in `dream.toml`) select which runtime archives an
-assembled executable embeds.
+Runtime profiles (`none`, `minimal`, `otp`, and `elixir` in `dream.toml`) select
+which runtime archives an assembled executable embeds.
 
 See [Native process capability boundary](native/native-process-capability-boundary.md)
 for the checked package exclusions and supported behavior.

@@ -55,6 +55,11 @@ executable generation around this packer.
 - `inspect_core_archive`, `validate_core_archive`, and
   `validate_unique_core_manifests` verify archive integrity and cross-application
   module uniqueness.
+- `third_party_notices_text`, `write_third_party_notices`, and
+  `pack_application_to_dir` (`src/notices.rs`) bundle DREAM's `NOTICE` and
+  consolidated `THIRD-PARTY-NOTICES` (covering Erlang/OTP, Elixir, Gleam,
+  `jiffy`, and `rustler`/`serde_rustler`) alongside packaged application
+  outputs.
 - `capture_bundle_snapshot` and `capture_bundle_snapshot_rodata`
   (`src/snapshot.rs`, `SnapshotBuildError`) boot an assembled `RuntimeBundle`
   on `CoreVm` (pre-warming both OTP and Elixir core startup cohorts when

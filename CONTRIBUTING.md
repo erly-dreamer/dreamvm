@@ -151,3 +151,12 @@ Before committing, review the final diff and run `just gate`.
 For a defect, include a reproducer and the observed and expected behavior. Do
 not publish credentials, cookies, or other sensitive material in a report.
 Security-sensitive reports should go privately to the repository maintainers.
+
+## Licensing
+
+All crates in this repository are licensed under `Apache-2.0` (see
+[`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you shall be dual licensed under `Apache-2.0 OR MIT`,
+without any additional terms or conditions.
