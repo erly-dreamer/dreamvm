@@ -29,7 +29,7 @@ mock-tokio = ["mock", "dep:tokio"]
 erly-symbols = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-epmd = { path = "../erly-epmd", default-features = false, features = ["blocking"] }
 erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking", version = "0.1.0" }
 erly-etf = { workspace = true }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }

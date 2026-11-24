@@ -15,11 +15,11 @@ use crate::options::WaitPendingError;
 pub enum DistTokioError {
     /// The EPMD `port_please` call failed.
     #[error("EPMD port lookup failed: {0}")]
-    EpmdLookup(#[source] erly_epmd_tokio::EpmdTokioError),
+    EpmdLookup(#[source] erly_epmd::tokio::EpmdTokioError),
 
     /// The EPMD registration call failed.
     #[error("EPMD registration failed: {0}")]
-    EpmdRegister(#[source] erly_epmd_tokio::EpmdTokioError),
+    EpmdRegister(#[source] erly_epmd::tokio::EpmdTokioError),
 
     /// The peer node is not registered with EPMD.
     #[error("peer node {name:?} is not registered with EPMD")]

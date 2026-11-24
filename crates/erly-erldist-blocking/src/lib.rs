@@ -120,8 +120,8 @@ pub use erly_symbols::NodeName;
 // type is aliased because this crate binds `ConnectOptions` itself --
 // a bare re-export would be `E0255`, and `EpmdConnectOptions` says which
 // layer's options it is.
-pub use erly_epmd_blocking::AddressFamily;
-pub use erly_epmd_blocking::{ConnectOptions as EpmdConnectOptions, EpmdBlockingError};
+pub use erly_epmd::blocking::AddressFamily;
+pub use erly_epmd::blocking::{ConnectOptions as EpmdConnectOptions, EpmdBlockingError};
 
 // Per-module public surface.
 pub use check_ip::{

@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use erly_epmd_tokio::{EpmdClient, PortResponse, TimeoutStage as EpmdTimeoutStage};
+use erly_epmd::tokio::{EpmdClient, PortResponse, TimeoutStage as EpmdTimeoutStage};
 use erly_erldist::{
     AcceptCookieResolver, CloseReason, DFlags, DistError, Framing, Handshake, HandshakeEvent,
     HandshakeIdentity, PeerInfo,
@@ -202,7 +202,7 @@ async fn resolve_peer_via_epmd(
     let port_response = time::timeout(options.connect_timeout, epmd.port_please(peer.name()))
         .await
         .map_err(|_| {
-            QuicDistError::EpmdLookup(erly_epmd_tokio::EpmdTokioError::Timeout {
+            QuicDistError::EpmdLookup(erly_epmd::tokio::EpmdTokioError::Timeout {
                 stage: EpmdTimeoutStage::Read,
             })
         })?

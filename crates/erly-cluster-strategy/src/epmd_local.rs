@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use erly_epmd_blocking::{ConnectOptions, EpmdBlockingError, NamesResponse, names};
+use erly_epmd::blocking::{ConnectOptions, EpmdBlockingError, NamesResponse, names};
 use erly_symbols::NodeName;
 
 use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, NameDomain, diff_sets};
@@ -175,7 +175,7 @@ fn map_epmd_error(host: &str, source: EpmdBlockingError) -> DiscoveryError {
         EpmdBlockingError::Decode { .. }
         | EpmdBlockingError::RegistrationRejected { .. }
         | EpmdBlockingError::Closed {
-            stage: erly_epmd_blocking::CloseStage::MidReply,
+            stage: erly_epmd::blocking::CloseStage::MidReply,
         } => DiscoveryError::Resolution {
             target: host.to_owned(),
             source: Box::new(source),
@@ -190,7 +190,7 @@ fn map_epmd_error(host: &str, source: EpmdBlockingError) -> DiscoveryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_epmd_blocking::NamesEntry;
+    use erly_epmd::blocking::NamesEntry;
     use erly_net_kernel::NameDomain;
 
     fn nn(s: &str) -> NodeName {

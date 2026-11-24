@@ -17,9 +17,9 @@ erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 
 [dev-dependencies]
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-epmd = { path = "../erly-epmd", default-features = false, features = ["blocking"] }
 tempfile = { workspace = true }
 
 [lints]

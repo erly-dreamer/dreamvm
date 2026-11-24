@@ -14,7 +14,7 @@ erly-etf = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 erly-erldist-tls-tokio = { path = "../erly-erldist-tls-tokio", version = "0.1.0" }
-erly-epmd-tokio = { path = "../erly-epmd-tokio", version = "0.1.0" }
+erly-epmd = { path = "../erly-epmd", default-features = false, features = ["tokio"] }
 quinn = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }

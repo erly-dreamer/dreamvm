@@ -68,7 +68,7 @@ use erly_node_substrate::{
 /// - `Epmd` / `NoEpmd`: plaintext TCP. `NoEpmd` exists for unit tests that
 ///   cannot assume a running EPMD daemon; production always uses `Epmd`.
 /// - `Tls`: TLS TCP. `TlsListener::bind` does not register with EPMD, so the
-///   `Tls` variant carries an `Option<erly_epmd_blocking::EpmdRegistration>`
+///   `Tls` variant carries an `Option<erly_epmd::blocking::EpmdRegistration>`
 ///   that keeps the registration alive. `None` is the no-EPMD test path;
 ///   `Some` is the production path (`Node::start_tls`).
 ///
@@ -81,7 +81,7 @@ enum NodeListener {
     /// TLS listener with an optional EPMD registration (None = no-EPMD test path).
     /// The `EpmdRegistration` is held only for its Drop impl (deregisters on listener drop).
     #[allow(dead_code)]
-    Tls(TlsListener, Option<erly_epmd_blocking::EpmdRegistration>),
+    Tls(TlsListener, Option<erly_epmd::blocking::EpmdRegistration>),
 }
 
 impl NodeListener {
@@ -250,7 +250,7 @@ pub struct Node {
     dflags: DFlags,
     cookie: String,
     listener: NodeListener,
-    epmd_opts: erly_epmd_blocking::ConnectOptions,
+    epmd_opts: erly_epmd::blocking::ConnectOptions,
     /// Operator-configured net tick time, used when building `ConnectOptions`
     /// and `AcceptOptions` for each new connection. Mirrors `NodeConfig::net_ticktime`.
     net_ticktime: Duration,
@@ -360,11 +360,11 @@ impl Node {
                     },
                 )?;
             let actual_port = listener.local_addr().port();
-            let req = erly_epmd_blocking::RegisterRequest::new(
+            let req = erly_epmd::blocking::RegisterRequest::new(
                 config.name.name().to_owned(),
                 actual_port,
             );
-            let epmd_reg = erly_epmd_blocking::register(&req, &config.epmd).map_err(|e| {
+            let epmd_reg = erly_epmd::blocking::register(&req, &config.epmd).map_err(|e| {
                 NodeError::BindFailed {
                     addr: config.bind,
                     source: Box::new(e),

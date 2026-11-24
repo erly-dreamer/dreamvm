@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 
-use erly_epmd_tokio::{EpmdClient, EpmdTokioError, PortResponse, TimeoutStage as EpmdTimeoutStage};
+use erly_epmd::tokio::{EpmdClient, EpmdTokioError, PortResponse, TimeoutStage as EpmdTimeoutStage};
 use erly_erldist::{
     CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
     PeerInfo,

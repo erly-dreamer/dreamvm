@@ -17,7 +17,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use erly_epmd_blocking::PortResponse;
+use erly_epmd::blocking::PortResponse;
 use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection, connect};
 use erly_rpc::{LocalCaller, Rpc, Status};
@@ -145,7 +145,7 @@ fn epmd_available() -> bool {
 /// Poll EPMD until `node_short` is registered, or `deadline` passes.
 /// Returns true if the node registered in time.
 fn wait_for_node_registered(epmd_port: u16, node_short: &str, deadline: Instant) -> bool {
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port: epmd_port,
         address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         address_family: AddressFamily::V4,
@@ -154,7 +154,7 @@ fn wait_for_node_registered(epmd_port: u16, node_short: &str, deadline: Instant)
         write_timeout: Duration::from_millis(500),
     };
     while Instant::now() < deadline {
-        match erly_epmd_blocking::port_please(node_short, "127.0.0.1", &opts) {
+        match erly_epmd::blocking::port_please(node_short, "127.0.0.1", &opts) {
             Ok(PortResponse::Found(_)) => return true,
             _ => thread::sleep(Duration::from_millis(25)),
         }
@@ -271,7 +271,7 @@ fn connect_and_rpc_call_returns_node_name() {
     let peer = NodeName::parse(node_name).expect("valid node name");
 
     let opts = ConnectOptions {
-        epmd: erly_epmd_blocking::ConnectOptions {
+        epmd: erly_epmd::blocking::ConnectOptions {
             port: epmd_port,
             address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             address_family: AddressFamily::V4,
@@ -413,7 +413,7 @@ fn connect_and_rpc_call_large_fragmented_arg() {
     let peer = NodeName::parse(node_name).expect("valid node name");
 
     let opts = ConnectOptions {
-        epmd: erly_epmd_blocking::ConnectOptions {
+        epmd: erly_epmd::blocking::ConnectOptions {
             port: epmd_port,
             address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             address_family: AddressFamily::V4,
@@ -772,7 +772,7 @@ fn connect_with_dynamic_name_gets_acceptor_assigned_name() {
     let peer = NodeName::parse(node_name).expect("valid node name");
 
     let opts = ConnectOptions {
-        epmd: erly_epmd_blocking::ConnectOptions {
+        epmd: erly_epmd::blocking::ConnectOptions {
             port: epmd_port,
             address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             address_family: AddressFamily::V4,

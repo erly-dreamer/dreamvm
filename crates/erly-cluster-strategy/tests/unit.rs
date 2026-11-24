@@ -14,7 +14,7 @@ use std::time::Duration;
 use erly_cluster_strategy::{
     DiscoveryError, DiscoveryStrategy, EpmdConnectOptions, EpmdLocalStrategy, NameDomain,
 };
-use erly_epmd_blocking::{AddressFamily, EpmdBlockingError};
+use erly_epmd::blocking::{AddressFamily, EpmdBlockingError};
 
 /// Spawn a scripted EPMD emitter on a random loopback port.
 ///
@@ -139,7 +139,7 @@ fn malformed_reply_surfaces_as_resolution_with_typed_source() {
         matches!(
             typed,
             EpmdBlockingError::Closed {
-                stage: erly_epmd_blocking::CloseStage::MidReply
+                stage: erly_epmd::blocking::CloseStage::MidReply
             }
         ),
         "expected Closed {{ MidReply }}, got {typed:?}"

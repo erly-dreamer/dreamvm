@@ -24,7 +24,7 @@
 //!     mode: NodeMode::Visible,
 //!     bind: "127.0.0.1:0".parse().unwrap(),
 //!     creation: 1,
-//!     epmd: erly_epmd_blocking::ConnectOptions::default(),
+//!     epmd: erly_epmd::blocking::ConnectOptions::default(),
 //!     global_strategy: GlobalStrategy::HonestStub,
 //!     net_kernel_strategy: NetKernelStrategy::Minimal,
 //!     system_message_handler: None,
@@ -196,7 +196,7 @@ pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 // client's (what `NodeConfig::epmd` holds) and `erly-erldist-blocking`'s (what
 // `net_ticktime` is threaded into). Same disambiguation `erly-cluster-strategy`
 // makes.
-pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+pub use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
 pub use erly_erldist_blocking::DistBlockingError;
 pub use erly_erldist_tls_blocking::{TlsAcceptOptions, TlsConnectOptions, TlsDistBlockingError};
 

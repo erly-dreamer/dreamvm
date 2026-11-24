@@ -8,7 +8,7 @@ use std::time::Duration;
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
 use dreamvm_node::embedded::{NamedNodeConfig, NamedNodeError, NamedVm};
 use dreamvm_node::{EpmdOwnership, EpmdStartError, EpmdStrategy, VmNodeExt};
-use erly_epmd_tokio::EpmdClient;
+use erly_epmd::tokio::EpmdClient;
 use erly_symbols::NodeName;
 
 const COOKIE: &str = "named-embed-cookie";

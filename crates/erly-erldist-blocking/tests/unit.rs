@@ -332,7 +332,7 @@ fn epmd_port_please_not_found() {
     });
 
     let opts = ConnectOptions {
-        epmd: erly_epmd_blocking::ConnectOptions {
+        epmd: erly_epmd::blocking::ConnectOptions {
             port: epmd_addr.port(),
             address: Some(epmd_addr.ip()),
             address_family: AddressFamily::V4,
@@ -4358,7 +4358,7 @@ fn error_epmd_register_when_epmd_rejects() {
             max_pending_writes_bytes: 16 * 1024 * 1024,
             ..Default::default()
         },
-        epmd: erly_epmd_blocking::ConnectOptions {
+        epmd: erly_epmd::blocking::ConnectOptions {
             port: epmd_addr.port(),
             address: Some(epmd_addr.ip()),
             address_family: AddressFamily::V4,

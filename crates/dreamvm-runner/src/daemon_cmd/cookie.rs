@@ -8,7 +8,7 @@ use super::*;
 pub(super) fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonError> {
     match mode {
         CookieMode::AutoMint => {
-            let c = erly_cookie::ensure_default().map_err(|e| {
+            let c = erly_epmd::cookie::ensure_default().map_err(|e| {
                 DaemonError::usage(format!("cannot read or create ~/.erlang.cookie: {e}"))
             })?;
             daemon_note!("dreamvm daemon: minted new ~/.erlang.cookie");
@@ -48,7 +48,7 @@ pub(super) fn resolve_bad_perm_cookie(
     {
         let _ = mode;
         let _ = cookie_mode;
-        return erly_cookie::read_default_ignore_perms()
+        return erly_epmd::cookie::read_default_ignore_perms()
             .map(|c| c.as_atom().as_str().to_owned())
             .map_err(|e| DaemonError::usage(format!("cannot read ~/.erlang.cookie: {e}")));
     }
@@ -61,7 +61,7 @@ pub(super) fn resolve_bad_perm_cookie(
                 "~/.erlang.cookie has wrong access permissions (OTP requires mode & 0o077 == 0); \
                  proceeding anyway -- fix with: chmod 0600 ~/.erlang.cookie"
             );
-            erly_cookie::read_default_ignore_perms()
+            erly_epmd::cookie::read_default_ignore_perms()
                 .map(|c| c.as_atom().as_str().to_owned())
                 .map_err(|e| {
                     DaemonError::usage(format!(
@@ -134,15 +134,15 @@ pub(super) fn start_custom_epmd(command: &str) -> Result<(), DaemonError> {
 pub(super) fn resolve_configured_cookie(config: &VmConfig) -> Result<String, DaemonError> {
     let cookie = match config.cookie.clone() {
         Some(explicit) => explicit,
-        None => match erly_cookie::read_default() {
+        None => match erly_epmd::cookie::read_default() {
             Ok(cookie) => {
                 daemon_note!("dreamvm daemon: using cookie from ~/.erlang.cookie");
                 cookie.as_atom().as_str().to_owned()
             }
-            Err(erly_cookie::CookieError::NotFound) => {
+            Err(erly_epmd::cookie::CookieError::NotFound) => {
                 resolve_missing_cookie(config.security.cookie_mode)?
             }
-            Err(erly_cookie::CookieError::BadPermissions { mode }) => {
+            Err(erly_epmd::cookie::CookieError::BadPermissions { mode }) => {
                 resolve_bad_perm_cookie(mode, config.security.cookie_mode)?
             }
             Err(error) => {

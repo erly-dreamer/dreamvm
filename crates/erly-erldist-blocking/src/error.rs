@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
-use erly_epmd_blocking::AddressFamily;
+use erly_epmd::blocking::AddressFamily;
 use erly_erldist::{AuthStage, CloseReason, DFlags, DistError};
 use erly_symbols::NodeName;
 
@@ -15,12 +15,12 @@ pub enum DistBlockingError {
     /// The EPMD `port_please` call failed.
     EpmdLookup {
         /// The underlying EPMD adapter error.
-        source: erly_epmd_blocking::EpmdBlockingError,
+        source: erly_epmd::blocking::EpmdBlockingError,
     },
     /// The EPMD registration call failed.
     EpmdRegister {
         /// The underlying EPMD adapter error.
-        source: erly_epmd_blocking::EpmdBlockingError,
+        source: erly_epmd::blocking::EpmdBlockingError,
     },
     /// The peer node is not registered with EPMD.
     PeerNotRegistered {

@@ -771,7 +771,7 @@ fn resolve_cookie(flags: &Flags) -> String {
     if let Some(cookie) = &flags.cookie {
         return cookie.clone();
     }
-    erly_cookie::read_default()
+    erly_epmd::cookie::read_default()
         .map(|cookie| cookie.as_atom().as_str().to_owned())
         .unwrap_or_default()
 }

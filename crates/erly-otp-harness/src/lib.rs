@@ -99,7 +99,7 @@ pub use erly_rpc::{LocalCaller, Rpc};
 pub(crate) static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
 use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
-use erly_epmd_blocking::PortResponse;
+use erly_epmd::blocking::PortResponse;
 pub use erly_erldist::DFlags;
 use erly_erldist::HandshakeRole;
 use erly_erldist_blocking::{AddressFamily, DistConnection};
@@ -1471,7 +1471,7 @@ impl OtpFixture {
     /// dist pair, with 5-second connect / read / write timeouts.
     pub fn connect_options(&self) -> ConnectOptions {
         ConnectOptions {
-            epmd: erly_epmd_blocking::ConnectOptions {
+            epmd: erly_epmd::blocking::ConnectOptions {
                 port: self.epmd_port,
                 address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                 address_family: AddressFamily::V4,
@@ -2199,7 +2199,7 @@ impl OtpFixture {
 /// Check that an epmd answers on this port. The caller separately checks
 /// its own child is alive; a response alone does not prove ownership.
 fn probe_epmd_bound(port: u16) -> bool {
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port,
         address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         address_family: AddressFamily::V4,
@@ -2210,7 +2210,7 @@ fn probe_epmd_bound(port: u16) -> bool {
         read_timeout: Duration::from_millis(200),
         write_timeout: Duration::from_millis(200),
     };
-    erly_epmd_blocking::port_please("_erly_probe_", "127.0.0.1", &opts).is_ok()
+    erly_epmd::blocking::port_please("_erly_probe_", "127.0.0.1", &opts).is_ok()
 }
 
 /// Poll EPMD on `epmd_port` for `short_name` registration with a
@@ -2224,9 +2224,9 @@ fn probe_epmd_bound(port: u16) -> bool {
 /// and return `false` after logging; continuing to poll a broken
 /// endpoint wastes the entire readiness budget.
 pub(crate) fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> bool {
-    use erly_epmd_blocking::EpmdBlockingError;
+    use erly_epmd::blocking::EpmdBlockingError;
 
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port: epmd_port,
         address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         address_family: AddressFamily::V4,
@@ -2236,7 +2236,7 @@ pub(crate) fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Dur
     };
     let start = Instant::now();
     loop {
-        match erly_epmd_blocking::port_please(short_name, "127.0.0.1", &opts) {
+        match erly_epmd::blocking::port_please(short_name, "127.0.0.1", &opts) {
             Ok(PortResponse::Found(_)) => return true,
             // Node not yet registered -- transient; keep polling.
             Ok(PortResponse::NotFound { .. }) => {}

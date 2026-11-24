@@ -118,7 +118,7 @@ fn make_config(creation: u32) -> NodeConfig {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -137,7 +137,7 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -1832,7 +1832,7 @@ fn tls_inbound_peer_connected_event() {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation: 1,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -1937,7 +1937,7 @@ fn tls_simultaneous_connect_tiebreak_refuses_when_my_name_greater() {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation: 1,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -2067,7 +2067,7 @@ fn tls_outbound_connect_at_addr_uses_tls_path() {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation: 2,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -3792,7 +3792,7 @@ fn dispatch_failed_preserves_typed_peer_conn_error_source_chain() {
 /// 3. The `BindFailed` display still carries the inner error's message.
 #[test]
 fn bind_failed_preserves_typed_source_via_downcast() {
-    use erly_epmd_blocking::EpmdBlockingError;
+    use erly_epmd::blocking::EpmdBlockingError;
     use erly_node_blocking::NodeError;
     use std::error::Error as StdError;
 
@@ -5226,7 +5226,7 @@ fn make_config_participate(node_name_str: &str, cookie: &str) -> NodeConfig {
         mode: NodeMode::Hidden,
         bind: "127.0.0.1:0".parse().expect("valid addr"),
         creation: 1,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Participate,
         system_message_handler: None,
@@ -6223,7 +6223,7 @@ fn spawn_defer_timeout_expires_stale_stash() {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation: 1,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -6326,7 +6326,7 @@ fn spawn_defer_timeout_fresh_stash_not_swept() {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation: 1,
-        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        epmd: erly_epmd::blocking::ConnectOptions::default(),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,

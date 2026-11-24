@@ -18,7 +18,7 @@ description = "TLS adapter for the erly-erldist distribution state machine (std-
 erly-symbols = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-epmd = { path = "../erly-epmd", default-features = false, features = ["blocking"] }
 md-5 = "0.10"
 # Pure-Rust TLS. `ring` feature chosen over the default `aws-lc-rs` to avoid
 # the C compile step; simpler and sufficient for the distribution use case.

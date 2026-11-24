@@ -51,7 +51,7 @@ erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 erly-erldist = { workspace = true }
-erly-epmd-blocking = { workspace = true }
+erly-epmd = { workspace = true, default-features = false, features = ["blocking"] }
 erly-rpc = { workspace = true }
 erly-rpc-tokio = { workspace = true }
 thiserror = { workspace = true }

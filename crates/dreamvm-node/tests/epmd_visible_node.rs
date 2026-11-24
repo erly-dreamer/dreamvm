@@ -9,7 +9,7 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_node::CoreDreamNode;
 use dreamvm_test_epmd::{EpmdGuard, initiator_identity};
-use erly_epmd_tokio::PortResponse;
+use erly_epmd::tokio::PortResponse;
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_symbols::NodeName;
 

@@ -17,7 +17,7 @@ description = "Tokio async adapter for the erly-erldist distribution state machi
 [dependencies]
 erly-symbols = { workspace = true }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-epmd-tokio = { path = "../erly-epmd-tokio", version = "0.1.0" }
+erly-epmd = { path = "../erly-epmd", default-features = false, features = ["tokio"] }
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"] }
 bytes = { workspace = true }
 thiserror = { workspace = true }

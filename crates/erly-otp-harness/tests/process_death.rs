@@ -18,11 +18,11 @@ fn epmd_outlives_the_thread_that_started_it() {
         .join()
         .unwrap();
     thread::sleep(Duration::from_millis(200));
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port: epmd.port(),
         ..Default::default()
     };
-    erly_epmd_blocking::port_please("_thread_probe_", "127.0.0.1", &opts)
+    erly_epmd::blocking::port_please("_thread_probe_", "127.0.0.1", &opts)
         .expect("epmd outlives caller thread");
 }
 
@@ -115,12 +115,12 @@ fn hold_fixture() {
     }
     let fixture =
         OtpFixture::start(&OtpNodeSpec::new("death_helper")).expect("start helper fixture");
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port: fixture.epmd_port(),
         ..Default::default()
     };
-    let erly_epmd_blocking::PortResponse::Found(node) =
-        erly_epmd_blocking::port_please("death_helper", "127.0.0.1", &opts).unwrap()
+    let erly_epmd::blocking::PortResponse::Found(node) =
+        erly_epmd::blocking::port_please("death_helper", "127.0.0.1", &opts).unwrap()
     else {
         panic!("helper node not registered")
     };

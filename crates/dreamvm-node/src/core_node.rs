@@ -51,7 +51,7 @@ use dreamvm_distribution::topology::{
     encode_hub_membership_body, encode_hub_routed_body, hub_node_hash, select_hub_relay,
     select_worker_core_uplinks,
 };
-use erly_epmd_tokio::{
+use erly_epmd::tokio::{
     EpmdClient, EpmdRegistration, EpmdTokioError, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW,
     PortResponse, Protocol, RegisterRequest,
 };
@@ -2989,7 +2989,7 @@ impl CoreDreamNode {
             let resp = time::timeout(self.connect_timeout, epmd.port_please(peer.name()))
                 .await
                 .map_err(|_| EpmdTokioError::Timeout {
-                    stage: erly_epmd_tokio::TimeoutStage::Read,
+                    stage: erly_epmd::tokio::TimeoutStage::Read,
                 })??;
             match resp {
                 PortResponse::Found(reg) => reg.port,

@@ -84,7 +84,7 @@ pub use erly_erldist::{
 };
 
 // Re-export EPMD types used in `QuicDistError` and `bind` / `connect`.
-pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration, EpmdTokioError};
+pub use erly_epmd::tokio::{EpmdClient, EpmdRegistration, EpmdTokioError};
 
 // Re-export shared tokio-tier lifecycle and admission types.
 pub use erly_erldist_tokio::{

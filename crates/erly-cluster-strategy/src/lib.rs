@@ -88,11 +88,11 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::time::Duration;
 
-pub use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+pub use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
 // `NamesResponse` is what `EpmdLocalStrategy::apply_names` takes, and
 // `NodeName` is the unit every strategy discovers -- both are spelled by
 // any caller of this crate.
-pub use erly_epmd_blocking::NamesResponse;
+pub use erly_epmd::blocking::NamesResponse;
 pub use erly_net_kernel::NameDomain;
 pub use erly_symbols::NodeName;
 
@@ -171,7 +171,7 @@ impl DiscoveryUpdate {
 /// Type-erased source error preserved on `DiscoveryError` variants.
 ///
 /// Boxed so the variant remains the same shape across backends with
-/// different error types (`erly_epmd_blocking::EpmdBlockingError`,
+/// different error types (`erly_epmd::blocking::EpmdBlockingError`,
 /// `std::io::Error`, custom-strategy errors). Callers wanting to
 /// introspect downcast via `Error::source()`; the typed value is
 /// preserved end-to-end.
@@ -184,7 +184,7 @@ pub type DiscoverySource = Box<dyn StdError + Send + Sync + 'static>;
 /// the next poll interval. Fine-grained error introspection lives in the
 /// underlying crates and is preserved via `source`; callers can
 /// downcast `Error::source()` to the concrete backend type (e.g.
-/// [`erly_epmd_blocking::EpmdBlockingError`]).
+/// [`erly_epmd::blocking::EpmdBlockingError`]).
 #[derive(Debug)]
 pub enum DiscoveryError {
     /// I/O failure reaching the underlying source.

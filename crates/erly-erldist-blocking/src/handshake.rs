@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Instant;
 
-use erly_epmd_blocking::{AddressFamily, PortResponse};
+use erly_epmd::blocking::{AddressFamily, PortResponse};
 use erly_erldist::{
     CloseReason, Connection, DFLAG_DIST_MANDATORY, DFlags, DistError, Framing, Handshake,
     HandshakeEvent, HandshakeIdentity, HandshakeState, PeerInfo, expand_mandatory_25_flag,
@@ -45,7 +45,7 @@ pub fn connect(
     validate_cookie(cookie)?;
 
     // Step 1: EPMD lookup.
-    let port_response = erly_epmd_blocking::port_please(peer.name(), peer.host(), &options.epmd)
+    let port_response = erly_epmd::blocking::port_please(peer.name(), peer.host(), &options.epmd)
         .map_err(|source| DistBlockingError::EpmdLookup { source })?;
 
     let node_reg = match port_response {

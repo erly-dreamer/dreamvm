@@ -9,7 +9,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use erly_epmd_host_tokio::EpmdHost;
+use erly_epmd::tokio::EpmdHost;
 use tokio::sync::oneshot;
 
 /// How a runtime obtains the EPMD service used for node registration and
@@ -53,14 +53,14 @@ pub enum EpmdStartError {
         address: SocketAddr,
         /// The EPMD host failure.
         #[source]
-        source: erly_epmd_host_tokio::EpmdHostError,
+        source: erly_epmd::tokio::EpmdHostError,
     },
     /// The embedded host bound successfully but could not report its address.
     #[error("could not read embedded EPMD address: {source}")]
     LocalAddress {
         /// The EPMD host failure.
         #[source]
-        source: erly_epmd_host_tokio::EpmdHostError,
+        source: erly_epmd::tokio::EpmdHostError,
     },
 }
 
@@ -249,7 +249,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// unreachable. The subsequent embedded bind then fails on the busy port and
 /// surfaces `EpmdStartError::Bind`, which is the honest report.
 async fn epmd_reachable(address: SocketAddr) -> bool {
-    let client = erly_epmd_tokio::EpmdClient::new(address);
+    let client = erly_epmd::tokio::EpmdClient::new(address);
     tokio::time::timeout(PROBE_TIMEOUT, client.names())
         .await
         .is_ok_and(|result| result.is_ok())

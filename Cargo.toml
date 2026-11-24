@@ -33,7 +33,8 @@ members = [
     "crates/erly-code-host-tokio",
     "crates/erly-code-server-model",
     "crates/erly-code-tokio",
-    "crates/erly-cookie",
+    "crates/erly-companion-beams",
+    "crates/erly-config",
     "crates/erly-core-erlang",
     "crates/erly-crashdump",
     "crates/erly-dialect",
@@ -41,10 +42,6 @@ members = [
     "crates/erly-dist-pool-tokio",
     "crates/erly-dist-pool-types",
     "crates/erly-epmd",
-    "crates/erly-epmd-blocking",
-    "crates/erly-epmd-host-core",
-    "crates/erly-epmd-host-tokio",
-    "crates/erly-epmd-tokio",
     "crates/erly-erl-ast",
     "crates/erly-erl-rewrite",
     "crates/erly-erl-term",
@@ -261,7 +258,11 @@ erly-types = { path = "crates/erly-types", version = "0.1.0-dev" }
 # Distribution cookie reader: reads ~/.erlang.cookie (OTP auth.erl semantics)
 # and creates one on first use via ensure_default. Consumed by dreamvm-cli
 # daemon to fall back when no cookie is configured explicitly.
-erly-cookie = { path = "crates/erly-cookie" }
+# Erlang cookie and EPMD client/host adapters.
+erly-epmd = { path = "crates/erly-epmd" }
+# io_lib:format/2 / fwrite/2 / write/1,2 renderer (boot-path I/O
+# primitive; supersedes the io_format.rs subset in dreamvm-bif-erlang).
+erly-io-lib = { path = "crates/erly-io-lib" }
 # erly-file's PosixError taxonomy + #file_info{} typed shapes
 # (consumed by dreamvm-bif-file for the prim_file:* reply construction).
 erly-file = { path = "crates/erly-file" }
@@ -333,9 +334,6 @@ erly-erldist-tokio = { path = "crates/erly-erldist-tokio" }
 # sibling of erly-erldist-tokio: same dist handshake + codec, run over a
 # tokio-rustls socket with mTLS + check_ip peer authentication.
 erly-erldist-tls-tokio = { path = "crates/erly-erldist-tls-tokio" }
-erly-epmd-blocking = { path = "crates/erly-epmd-blocking" }
-erly-epmd-tokio = { path = "crates/erly-epmd-tokio" }
-erly-epmd-host-tokio = { path = "crates/erly-epmd-host-tokio" }
 erly-rpc = { path = "crates/erly-rpc" }
 erly-rpc-tokio = { path = "crates/erly-rpc-tokio" }
 erly-node-substrate = { path = "crates/erly-node-substrate" }

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// private EPMD on an ephemeral port, so the client must target that port
 /// rather than the well-known 4369.
 fn registered_short_names(port: u16) -> BTreeSet<String> {
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port,
         address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         connect_timeout: Duration::from_millis(500),
@@ -25,7 +25,7 @@ fn registered_short_names(port: u16) -> BTreeSet<String> {
         write_timeout: Duration::from_millis(500),
         ..Default::default()
     };
-    erly_epmd_blocking::names("127.0.0.1", &opts)
+    erly_epmd::blocking::names("127.0.0.1", &opts)
         .map(|response| {
             response
                 .entries

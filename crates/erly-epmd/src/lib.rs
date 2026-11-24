@@ -82,11 +82,25 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "blocking")]
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+pub mod blocking;
+#[cfg(feature = "cookie")]
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+pub mod cookie;
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 mod decode;
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 mod encode;
 mod error;
+#[cfg(feature = "host")]
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+pub mod host;
 mod negotiate;
 pub mod tags;
+#[cfg(feature = "tokio")]
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+pub mod tokio;
 mod types;
 
 pub use decode::{

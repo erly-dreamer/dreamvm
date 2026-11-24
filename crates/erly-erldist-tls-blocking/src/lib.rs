@@ -147,8 +147,8 @@ pub use erly_erldist_blocking::{
 // `TlsDistBlockingError::EpmdLookup` sources the EPMD error. The options
 // type is aliased so the name says which layer's options it is, matching
 // `erly-erldist-blocking`.
-pub use erly_epmd_blocking::AddressFamily;
-pub use erly_epmd_blocking::{ConnectOptions as EpmdConnectOptions, EpmdBlockingError};
+pub use erly_epmd::blocking::AddressFamily;
+pub use erly_epmd::blocking::{ConnectOptions as EpmdConnectOptions, EpmdBlockingError};
 
 // ---------------------------------------------------------------------------
 // This crate's public surface

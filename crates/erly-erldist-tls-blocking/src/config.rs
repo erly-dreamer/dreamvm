@@ -12,7 +12,7 @@ use rustls_pki_types::pem::PemObject;
 use crate::error::{ConfigError, TlsDistBlockingError, VerifyError};
 
 // Re-exports that callers need.
-pub use erly_epmd_blocking::{AddressFamily, ConnectOptions as EpmdConnectOptions};
+pub use erly_epmd::blocking::{AddressFamily, ConnectOptions as EpmdConnectOptions};
 pub use erly_erldist_blocking::TickConfig;
 pub use erly_symbols::NodeName;
 

@@ -49,9 +49,9 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture) -> NodeConfig
         mode: NodeMode::Visible,
         bind: "127.0.0.1:0".parse::<SocketAddr>().expect("valid bind"),
         creation: 4,
-        epmd: erly_epmd_blocking::ConnectOptions {
+        epmd: erly_epmd::blocking::ConnectOptions {
             port: fixture.epmd_port(),
-            ..erly_epmd_blocking::ConnectOptions::default()
+            ..erly_epmd::blocking::ConnectOptions::default()
         },
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Participate,

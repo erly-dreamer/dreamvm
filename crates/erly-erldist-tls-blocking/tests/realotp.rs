@@ -107,7 +107,7 @@ fn connect_tls_and_rpc_call_returns_node_name() {
     tls_config.allowed_versions = vec![&rustls::version::TLS12, &rustls::version::TLS13];
 
     let opts = TlsConnectOptions {
-        epmd: erly_epmd_blocking::ConnectOptions {
+        epmd: erly_epmd::blocking::ConnectOptions {
             port: epmd_port,
             address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             address_family: AddressFamily::V4,

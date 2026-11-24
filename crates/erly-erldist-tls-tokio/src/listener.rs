@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 use tokio_rustls::TlsStream;
 
-use erly_epmd_tokio::{EpmdClient, EpmdRegistration, RegisterRequest};
+use erly_epmd::tokio::{EpmdClient, EpmdRegistration, RegisterRequest};
 use erly_erldist::HandshakeIdentity;
 
 use erly_erldist_blocking::{
@@ -461,10 +461,10 @@ pub async fn bind(
     let request = RegisterRequest {
         name: local.node_name.name().to_owned(),
         port: actual_port,
-        node_type: erly_epmd_tokio::NodeType::Normal,
-        protocol: erly_epmd_tokio::Protocol::TcpIpv4,
-        highest_version: erly_epmd_tokio::OUR_DIST_HIGH,
-        lowest_version: erly_epmd_tokio::OUR_DIST_LOW,
+        node_type: erly_epmd::tokio::NodeType::Normal,
+        protocol: erly_epmd::tokio::Protocol::TcpIpv4,
+        highest_version: erly_epmd::tokio::OUR_DIST_HIGH,
+        lowest_version: erly_epmd::tokio::OUR_DIST_LOW,
         extra: vec![],
     };
 

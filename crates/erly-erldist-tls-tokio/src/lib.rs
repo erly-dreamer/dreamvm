@@ -137,7 +137,7 @@ pub use erly_erldist::{
 
 // `local_node_name` and the handshake entry points hand back / take a
 // `NodeName`; `TlsDistTokioError::EpmdLookup` carries the EPMD error.
-pub use erly_epmd_tokio::EpmdTokioError;
+pub use erly_epmd::tokio::EpmdTokioError;
 pub use erly_symbols::NodeName;
 
 // Per-module public surface.

@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use erly_cluster_strategy::{DiscoveryStrategy, EpmdConnectOptions, EpmdLocalStrategy, NameDomain};
-use erly_epmd_blocking::{NodeType, Protocol, RegisterRequest, register};
+use erly_epmd::blocking::{NodeType, Protocol, RegisterRequest, register};
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -77,7 +77,7 @@ impl EpmdGuard {
         EpmdConnectOptions {
             port: self.port,
             address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            address_family: erly_epmd_blocking::AddressFamily::V4,
+            address_family: erly_epmd::blocking::AddressFamily::V4,
             connect_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),

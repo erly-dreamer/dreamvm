@@ -50,12 +50,12 @@ fn a_node_pinned_to_a_port_another_process_holds_does_not_start() {
         String::from_utf8_lossy(&output.stdout).contains("eaddrinuse")
             || String::from_utf8_lossy(&output.stderr).contains("eaddrinuse")
     );
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port: epmd.port(),
         ..Default::default()
     };
     assert!(matches!(
-        erly_epmd_blocking::port_please("pinned_held", "127.0.0.1", &opts).unwrap(),
-        erly_epmd_blocking::PortResponse::NotFound { .. }
+        erly_epmd::blocking::port_please("pinned_held", "127.0.0.1", &opts).unwrap(),
+        erly_epmd::blocking::PortResponse::NotFound { .. }
     ));
 }

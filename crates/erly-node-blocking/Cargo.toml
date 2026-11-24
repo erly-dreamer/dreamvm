@@ -24,7 +24,7 @@ erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-epmd = { path = "../erly-epmd", default-features = false, features = ["blocking"] }
 # Node-bound RPC client construction (`Node::start_rpc` returns `erly_rpc::Rpc`
 # bound to a Node-allocated pid via `Rpc::with_self_pid`). Layer 4, downward.
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }

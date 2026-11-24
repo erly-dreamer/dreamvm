@@ -22,7 +22,7 @@ erly-erldist = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 erly-erldist-tls-tokio = { workspace = true, optional = true }
 erly-erldist-quic = { workspace = true, optional = true }
-erly-epmd-tokio = { workspace = true }
+erly-epmd = { workspace = true, default-features = false, features = ["tokio"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]

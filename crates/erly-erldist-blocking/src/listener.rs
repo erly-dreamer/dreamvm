@@ -21,7 +21,7 @@ use crate::options::{AcceptDecision, AcceptOptions};
 /// A listening Erlang distribution node that accepts incoming connections.
 ///
 /// Created by [`crate::bind`]. Keeps the EPMD registration alive via the
-/// held [`EpmdRegistration`](erly_epmd_blocking::EpmdRegistration); dropping `DistListener` deregisters the node.
+/// held [`EpmdRegistration`](erly_epmd::blocking::EpmdRegistration); dropping `DistListener` deregisters the node.
 ///
 /// Drive via [`DistListener::accept`] or [`DistListener::accept_with_timeout`].
 pub struct DistListener {
@@ -31,7 +31,7 @@ pub struct DistListener {
     pub(crate) options: AcceptOptions,
     /// Kept alive to maintain the EPMD registration.
     #[allow(dead_code)]
-    pub(crate) epmd_reg: erly_epmd_blocking::EpmdRegistration,
+    pub(crate) epmd_reg: erly_epmd::blocking::EpmdRegistration,
     pub(crate) epmd_port: u16,
     pub(crate) accept_predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
     pub(crate) pending_handshakes: u32,
@@ -523,8 +523,8 @@ pub fn bind(
         .port();
 
     let req =
-        erly_epmd_blocking::RegisterRequest::new(local.node_name.name().to_owned(), actual_port);
-    let epmd_reg = erly_epmd_blocking::register(&req, &options.epmd)
+        erly_epmd::blocking::RegisterRequest::new(local.node_name.name().to_owned(), actual_port);
+    let epmd_reg = erly_epmd::blocking::register(&req, &options.epmd)
         .map_err(|source| DistBlockingError::EpmdRegister { source })?;
 
     Ok(DistListener {

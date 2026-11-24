@@ -29,7 +29,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
 use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, MailboxEvent, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,

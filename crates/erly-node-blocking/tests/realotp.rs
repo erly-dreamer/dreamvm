@@ -30,7 +30,7 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
 use erly_etf::Term;
 use erly_node_blocking::{
     GenCallTag, GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,

@@ -702,7 +702,7 @@ fn check_epmd(addr_str: &str) -> Check {
 /// via `--cookie` / `DREAM_COOKIE` / `dream.toml`: first `$HOME/.erlang.cookie`,
 /// then the XDG path (`$XDG_CONFIG_HOME/erlang/.erlang.cookie`, falling back to
 /// `$HOME/.config/erlang/.erlang.cookie`). The daemon resolves through
-/// `erly_cookie::read_default()`; the doctor probe must accept exactly the same
+/// `erly_epmd::cookie::read_default()`; the doctor probe must accept exactly the same
 /// configurations so it does not FAIL a setup the daemon would happily boot
 /// with. An unreadable or world/group-readable cookie file is flagged as FAIL.
 /// Absence is not a runtime failure: the daemon creates an owner-only cookie
@@ -724,7 +724,7 @@ fn check_cookie_file() -> Check {
 }
 
 /// Build the ordered cookie search-path list, mirroring
-/// `erly_cookie::read_default()`'s OTP two-tier resolution.
+/// `erly_epmd::cookie::read_default()`'s OTP two-tier resolution.
 ///
 /// 1. `$HOME/.erlang.cookie` (when `$HOME` is set).
 /// 2. The XDG path: `$XDG_CONFIG_HOME/erlang/.erlang.cookie` when
@@ -754,7 +754,7 @@ fn cookie_search_paths(
 
 /// Probe the ordered cookie candidates and report the doctor `Check`.
 ///
-/// Resolution mirrors `erly_cookie::read_default()`: try each candidate in
+/// Resolution mirrors `erly_epmd::cookie::read_default()`: try each candidate in
 /// order, returning the first non-`NotFound` outcome (an existing file with a
 /// permission or content problem is reported, not skipped). If every candidate
 /// is absent the check passes and explains the daemon's creation behavior.
@@ -768,7 +768,7 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
 
     for (i, path) in candidates.iter().enumerate() {
         let is_last = i + 1 == candidates.len();
-        match erly_cookie::read_from_path(path) {
+        match erly_epmd::cookie::read_from_path(path) {
             Ok(cookie) => {
                 let len = cookie.as_atom().as_str().len();
                 return Check::pass(
@@ -782,8 +782,8 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
             // Absent here: fall through to the next candidate, matching
             // read_default's enoent-only fall-through. Only when the *last*
             // candidate is also absent do we report the creation behavior.
-            Err(erly_cookie::CookieError::NotFound) if !is_last => continue,
-            Err(erly_cookie::CookieError::NotFound) => {
+            Err(erly_epmd::cookie::CookieError::NotFound) if !is_last => continue,
+            Err(erly_epmd::cookie::CookieError::NotFound) => {
                 let searched = candidates
                     .iter()
                     .map(|p| p.display().to_string())
@@ -797,7 +797,7 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
                     ),
                 );
             }
-            Err(erly_cookie::CookieError::BadPermissions { mode }) => {
+            Err(erly_epmd::cookie::CookieError::BadPermissions { mode }) => {
                 return Check::fail(
                     "cookie file",
                     format!(
@@ -808,7 +808,7 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
                     ),
                 );
             }
-            Err(erly_cookie::CookieError::EmptyCookie) => {
+            Err(erly_epmd::cookie::CookieError::EmptyCookie) => {
                 return Check::fail(
                     "cookie file",
                     format!(
@@ -1159,12 +1159,12 @@ mod tests {
     // -- check_cookie_file: permission-aware cookie check ----------------------
     //
     // These tests exercise `check_cookie_file` via the underlying
-    // `erly_cookie::read_from_path` call, which is now the single source of
+    // `erly_epmd::cookie::read_from_path` call, which is now the single source of
     // truth for both content and Unix permission validation.
     //
     // `check_cookie_file` reads $HOME/.erlang.cookie by default; we cannot
     // swap HOME in these tests (forbid(unsafe_code) blocks set_var/remove_var).
-    // Instead we drive `erly_cookie::read_from_path` directly -- the function
+    // Instead we drive `erly_epmd::cookie::read_from_path` directly -- the function
     // that `check_cookie_file` calls -- to assert the contract the doctor check
     // relies on.
 
@@ -1181,7 +1181,7 @@ mod tests {
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
             .expect("chmod 0600");
 
-        let result = erly_cookie::read_from_path(tmp.path());
+        let result = erly_epmd::cookie::read_from_path(tmp.path());
         assert!(
             result.is_ok(),
             "mode 0600 must pass the erly_cookie read that check_cookie_file uses: {result:?}"
@@ -1205,9 +1205,9 @@ mod tests {
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o644))
             .expect("chmod 0644");
 
-        let result = erly_cookie::read_from_path(tmp.path());
+        let result = erly_epmd::cookie::read_from_path(tmp.path());
         assert!(
-            matches!(result, Err(erly_cookie::CookieError::BadPermissions { mode }) if mode & 0o077 != 0),
+            matches!(result, Err(erly_epmd::cookie::CookieError::BadPermissions { mode }) if mode & 0o077 != 0),
             "mode 0644 must produce BadPermissions, got: {result:?}"
         );
     }
@@ -1246,7 +1246,7 @@ mod tests {
     #[test]
     fn doctor_cookie_check_non_unix_skips_perm_check() {
         // No-op: the doctor check's BadPermissions arm is unix-gated in
-        // erly_cookie::read_from_path. This test documents the expectation.
+        // erly_epmd::cookie::read_from_path. This test documents the expectation.
     }
 
     // -- cookie search-path resolution (XDG fallback parity with the daemon) ---

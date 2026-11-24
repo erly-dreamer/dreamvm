@@ -23,11 +23,11 @@ pub struct NodeConfig {
     /// EPMD connection options used during listener registration.
     ///
     /// Controls which EPMD daemon the node registers with (port, address).
-    /// Defaults to `erly_epmd_blocking::ConnectOptions::default()`, which
+    /// Defaults to `erly_epmd::blocking::ConnectOptions::default()`, which
     /// connects to `localhost:4369` unless `ERL_EPMD_PORT` / `ERL_EPMD_ADDRESS`
     /// are set. Tests that spin up a per-test epmd set this to the fixture port
     /// so the node and the fixture share the same EPMD instance.
-    pub epmd: erly_epmd_blocking::ConnectOptions,
+    pub epmd: erly_epmd::blocking::ConnectOptions,
     /// How to respond to `global` protocol messages from peers.
     pub global_strategy: GlobalStrategy,
     /// How to respond to `net_kernel` queries from peers.

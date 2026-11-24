@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 
-use erly_epmd_blocking::{AddressFamily, PortResponse};
+use erly_epmd::blocking::{AddressFamily, PortResponse};
 use erly_erldist::{DFlags, Framing, Handshake, HandshakeEvent};
 use erly_erldist_blocking::{
     TickConfig, accept_before_deadline, check_ip_for_peer_with_provider, is_timeout_error,
@@ -52,7 +52,7 @@ pub fn connect(
     validate_tick(&options.tick)?;
 
     // Step 1: EPMD lookup.
-    let port_response = erly_epmd_blocking::port_please(peer.name(), peer.host(), &options.epmd)
+    let port_response = erly_epmd::blocking::port_please(peer.name(), peer.host(), &options.epmd)
         .map_err(|source| TlsDistBlockingError::EpmdLookup { source })?;
 
     let node_reg = match port_response {

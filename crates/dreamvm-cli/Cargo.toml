@@ -79,8 +79,8 @@ assert_cmd = { workspace = true }
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-erly-beam = { workspace = true }
-erly-epmd-tokio = { workspace = true }
+erly-beam-format = { workspace = true }
+erly-epmd = { workspace = true, default-features = false, features = ["tokio"] }
 erly-erldist-tokio = { workspace = true }
 erly-etf = { workspace = true }
 erly-rpc = { workspace = true }

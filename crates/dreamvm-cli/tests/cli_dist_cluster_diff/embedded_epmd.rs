@@ -2,7 +2,7 @@
 //!
 //! These tests drive the *real* daemon binary with NO external `epmd` running
 //! and assert the node is registered and discoverable over the real EPMD wire
-//! (PORT_PLEASE2 / NAMES), using the same `erly_epmd_tokio::EpmdClient` an OTP
+//! (PORT_PLEASE2 / NAMES), using the same `erly_epmd::tokio::EpmdClient` an OTP
 //! node uses for lookup. Nothing is mocked: the daemon binds the erly-owned
 //! in-process EPMD daemon, registers itself against it, and the test queries
 //! that daemon exactly as a peer would.
@@ -22,7 +22,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use dreamvm_test_toolchain::free_port;
-use erly_epmd_tokio::EpmdClient;
+use erly_epmd::tokio::EpmdClient;
 
 /// Path to the built `dreamvm-cli` binary (assert_cmd resolves the target dir).
 fn cli_bin() -> PathBuf {
@@ -216,11 +216,11 @@ fn daemon_self_hosts_epmd_and_node_is_discoverable() {
         .block_on(client.port_please(short_name(node)))
         .expect("PORT_PLEASE2 to embedded EPMD");
     match port_resp {
-        erly_epmd_tokio::PortResponse::Found(reg) => assert_eq!(
+        erly_epmd::tokio::PortResponse::Found(reg) => assert_eq!(
             reg.port, dist_port,
             "embedded EPMD reported the wrong dist port for {node}"
         ),
-        erly_epmd_tokio::PortResponse::NotFound { result } => {
+        erly_epmd::tokio::PortResponse::NotFound { result } => {
             panic!("PORT_PLEASE2 returned NotFound (result={result}) for a registered node {node}")
         }
     }

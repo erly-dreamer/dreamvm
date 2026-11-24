@@ -12,15 +12,15 @@ fn epmd_a_second_guard_on_a_taken_port_is_refused_and_the_first_keeps_running() 
         EpmdGuard::start(first.port()).is_none(),
         "second guard borrowed another epmd"
     );
-    let opts = erly_epmd_blocking::ConnectOptions {
+    let opts = erly_epmd::blocking::ConnectOptions {
         port: first.port(),
         ..Default::default()
     };
-    erly_epmd_blocking::port_please("_ownership_probe_", "127.0.0.1", &opts)
+    erly_epmd::blocking::port_please("_ownership_probe_", "127.0.0.1", &opts)
         .expect("first epmd still answers");
     let second = EpmdGuard::start(free_port().unwrap()).expect("start independent epmd");
     drop(second);
-    erly_epmd_blocking::port_please("_ownership_probe_", "127.0.0.1", &opts)
+    erly_epmd::blocking::port_please("_ownership_probe_", "127.0.0.1", &opts)
         .expect("dropping another guard preserves first");
 }
 

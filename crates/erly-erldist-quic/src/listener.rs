@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use erly_epmd_tokio::{EpmdClient, EpmdRegistration, RegisterRequest};
+use erly_epmd::tokio::{EpmdClient, EpmdRegistration, RegisterRequest};
 use erly_erldist::HandshakeIdentity;
 use erly_erldist_tls_tokio::ClientCertVerifier;
 

@@ -35,7 +35,7 @@ pub enum DistError {
 
     /// EPMD lookup or registration failed.
     #[error("EPMD error: {0}")]
-    Epmd(#[from] erly_epmd_tokio::EpmdTokioError),
+    Epmd(#[from] erly_epmd::tokio::EpmdTokioError),
 
     /// A relationship or exit control claimed a source owned by a different
     /// distribution peer.

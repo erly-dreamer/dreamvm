@@ -30,7 +30,7 @@ beam-core = [
     "dep:erly-beam",
     "dep:erly-crashdump",
     "dep:erly-release",
-    "dep:erly-cookie",
+    "dep:erly-epmd",
     "dep:erly-etf",
     "dep:erly-syntax",
     "dep:flate2",
@@ -135,9 +135,15 @@ dreamvm-node = { path = "../dreamvm-node", optional = true }
 dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
-erly-beam = { workspace = true, optional = true }
-erly-cookie = { workspace = true, optional = true }
+erly-app-resource = { workspace = true, optional = true }
+erly-beam-format = { workspace = true, optional = true }
+erly-config = { workspace = true, optional = true }
 erly-crashdump = { workspace = true, features = ["serde"], optional = true }
+erly-dialect = { workspace = true, optional = true }
+erly-ei-print = { workspace = true, optional = true }
+erly-ei-term = { workspace = true, optional = true }
+erly-epmd = { workspace = true, optional = true }
+erly-erl-term = { workspace = true, optional = true }
 erly-erldist-tokio = { workspace = true, optional = true }
 erly-etf = { workspace = true, features = ["consult"], optional = true }
 erly-release = { workspace = true, optional = true }

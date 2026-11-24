@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use erly_epmd_tokio::EpmdTokioError;
+use erly_epmd::tokio::EpmdTokioError;
 use erly_erldist::{AuthStage, CloseReason, CookieResolverError, DFlags, DistError};
 use erly_erldist_tls_tokio::{ConfigError, VerifyError};
 use erly_erldist_tokio::{DynamicNameAdmissionError, TimeoutStage};

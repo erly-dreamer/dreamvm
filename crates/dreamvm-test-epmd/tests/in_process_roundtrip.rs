@@ -8,7 +8,7 @@
 //! it triggers the daemon's unregister-on-close, matching `epmd_srv.c:615-635`.
 
 use dreamvm_test_epmd::EpmdGuard;
-use erly_epmd_tokio::{PortResponse, RegisterRequest};
+use erly_epmd::tokio::{PortResponse, RegisterRequest};
 
 #[tokio::test]
 async fn names_and_port_please_resolve_a_registered_node() {

@@ -780,7 +780,7 @@ fn client_verifier_panic_surfaces_as_tls_cert_verification_error() {
 #[test]
 fn error_display_epmd_lookup() {
     use erly_erldist_tls_blocking::TlsDistBlockingError;
-    let e = erly_epmd_blocking::EpmdBlockingError::Connect {
+    let e = erly_epmd::blocking::EpmdBlockingError::Connect {
         addr: "127.0.0.1:4369".parse().unwrap(),
         source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
     };

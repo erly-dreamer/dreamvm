@@ -15,14 +15,14 @@ use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
 use erly_rpc::{GleaderSlot, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
-fn fixture_epmd_opts(fixture: &OtpFixture) -> erly_epmd_blocking::ConnectOptions {
-    erly_epmd_blocking::ConnectOptions {
+fn fixture_epmd_opts(fixture: &OtpFixture) -> erly_epmd::blocking::ConnectOptions {
+    erly_epmd::blocking::ConnectOptions {
         port: fixture.epmd_port(),
         address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         connect_timeout: Duration::from_secs(5),
         read_timeout: Duration::from_secs(5),
         write_timeout: Duration::from_secs(5),
-        ..erly_epmd_blocking::ConnectOptions::default()
+        ..erly_epmd::blocking::ConnectOptions::default()
     }
 }
 

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use erly_epmd_blocking::AddressFamily;
+use erly_epmd::blocking::AddressFamily;
 use erly_symbols::NodeName;
 
 use crate::error::DistBlockingError;
@@ -64,8 +64,8 @@ pub struct ConnectOptions {
     /// Options passed through to the EPMD `port_please` lookup.
     ///
     /// The `epmd.port` and `epmd.address` fields control which EPMD daemon
-    /// is queried. Defaults to `erly_epmd_blocking::ConnectOptions::default()`.
-    pub epmd: erly_epmd_blocking::ConnectOptions,
+    /// is queried. Defaults to `erly_epmd::blocking::ConnectOptions::default()`.
+    pub epmd: erly_epmd::blocking::ConnectOptions,
     /// Timeout for the initial TCP connect to the peer node.
     ///
     /// Default: 10 s.
@@ -98,7 +98,7 @@ pub struct ConnectOptions {
 impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
-            epmd: erly_epmd_blocking::ConnectOptions::default(),
+            epmd: erly_epmd::blocking::ConnectOptions::default(),
             connect_timeout: Duration::from_secs(10),
             address_family: AddressFamily::Auto,
             address: None,
@@ -132,7 +132,7 @@ impl ConnectOptions {
 #[derive(Clone)]
 pub struct AcceptOptions {
     /// Options for the EPMD registration.
-    pub epmd: erly_epmd_blocking::ConnectOptions,
+    pub epmd: erly_epmd::blocking::ConnectOptions,
     /// Timeout for a single acceptor-side handshake.
     ///
     /// Default: 10 s.
@@ -190,7 +190,7 @@ pub struct AcceptOptions {
 impl Default for AcceptOptions {
     fn default() -> Self {
         Self {
-            epmd: erly_epmd_blocking::ConnectOptions::default(),
+            epmd: erly_epmd::blocking::ConnectOptions::default(),
             handshake_timeout: Duration::from_secs(10),
             tick: TickConfig::default(),
             max_simultaneous_handshakes: 16,

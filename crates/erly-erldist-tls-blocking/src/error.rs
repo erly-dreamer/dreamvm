@@ -179,7 +179,7 @@ pub enum TlsDistBlockingError {
     /// The EPMD `port_please` call failed.
     EpmdLookup {
         /// Underlying EPMD adapter error.
-        source: erly_epmd_blocking::EpmdBlockingError,
+        source: erly_epmd::blocking::EpmdBlockingError,
     },
     /// The peer node is not registered with EPMD.
     PeerNotRegistered {
@@ -198,7 +198,7 @@ pub enum TlsDistBlockingError {
         /// Hostname that was resolved.
         host: String,
         /// Address-family filter that was applied.
-        family: erly_epmd_blocking::AddressFamily,
+        family: erly_epmd::blocking::AddressFamily,
     },
     /// TCP connect to the peer failed.
     Connect {

@@ -142,7 +142,7 @@ pub use erly_erldist::{
 
 // Re-export epmd types useful for configuration, plus the EPMD error
 // `DistTokioError::EpmdLookup` carries.
-pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration, EpmdTokioError};
+pub use erly_epmd::tokio::{EpmdClient, EpmdRegistration, EpmdTokioError};
 
 // `local_node_name` and the handshake entry points hand back / take a
 // `NodeName`.

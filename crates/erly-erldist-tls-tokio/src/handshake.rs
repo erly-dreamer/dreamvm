@@ -21,7 +21,7 @@ use tokio::net::TcpStream;
 use tokio::time;
 use tokio_rustls::TlsStream;
 
-use erly_epmd_tokio::{EpmdClient, PortResponse, TimeoutStage as EpmdTimeoutStage};
+use erly_epmd::tokio::{EpmdClient, PortResponse, TimeoutStage as EpmdTimeoutStage};
 use erly_erldist::{
     CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
     PeerInfo,
@@ -70,7 +70,7 @@ pub async fn connect(
     let port_response = time::timeout(options.connect_timeout, epmd.port_please(peer.name()))
         .await
         .map_err(|_| {
-            TlsDistTokioError::EpmdLookup(erly_epmd_tokio::EpmdTokioError::Timeout {
+            TlsDistTokioError::EpmdLookup(erly_epmd::tokio::EpmdTokioError::Timeout {
                 stage: EpmdTimeoutStage::Read,
             })
         })?

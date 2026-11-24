@@ -34,7 +34,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
+use erly_epmd::blocking::ConnectOptions as EpmdConnectOptions;
 use erly_erldist_blocking::TickConfig;
 use erly_erldist_tls_blocking::{
     ClientCertVerifier, TlsAcceptOptions, VerifyError, tls_server_config_mutual_auth_from_pem_files,
