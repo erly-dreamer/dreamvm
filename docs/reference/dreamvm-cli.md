@@ -25,7 +25,9 @@ the complete options accepted by one command.
 | Probe another node | `dreamvm cluster` |
 | Check a local installation | `dreamvm doctor` |
 | Read or query a DREAM or OTP crashdump | `dreamvm crashdump` |
-| Debug BEAM and Rust processes over DAP | `dreamvm debug` |
+| Debug processes over DAP or deterministic replay | `dreamvm debug` |
+| Export a crash incident to a `.sim.cbor` reproducer | `dreamvm incident export` |
+| Bisect git commits against a `.sim.cbor` scenario | `dreamvm bisect` |
 | Serve the four-surface MCP triage server | `dreamvm mcp` |
 | Run deterministic multi-node simulations | `dreamvm test --sim` |
 | Check native Rust code | `dreamvm lint` |
@@ -603,33 +605,65 @@ an atom written as `'X'` appears as `"X"`, not `"X'"`. See [Operator
 observability](operations/observability.md) for dump configuration and diagnostic
 workflows.
 
-### Debug processes (`dreamvm debug`) and serve MCP triage (`dreamvm mcp`)
+### Debug processes (`dreamvm debug`), export incidents (`dreamvm incident`), bisect commits (`dreamvm bisect`), and serve MCP triage (`dreamvm mcp`)
 
 ```console
 $ dreamvm debug dap --pa _build/dev/lib/my_app/ebin
 $ dreamvm debug dap --listen 127.0.0.1:4711
+$ dreamvm debug replay counterexample.sim.cbor --pa _build/test/lib/my_app/ebin --step-cause
+$ dreamvm debug lineage erl_crash.dump.cbor --json
+$ dreamvm debug arm-context my_web:handle/2 --route "POST /checkout"
+$ dreamvm incident export --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin --out incident.sim.cbor
+$ dreamvm bisect --scenario incident.sim.cbor --good v0.1.0 --bad HEAD
 $ dreamvm mcp --stdio --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin
 ```
 
 `dreamvm debug dap` serves the Debug Adapter Protocol over stdio or loopback TCP
 using per-actor copy-on-write `.beam` breakpoints, `ShadowRing` tail-call
-frames, and stitched polyglot stacktraces. `dreamvm mcp` exposes DREAM's
-four-surface Model Context Protocol server (`read_only` by default unless
-`--allow-mutating` is supplied), advertising `capability`, `runtime_cost`, and
-`payload_class` on every verb alongside `dreamvm://session/summary`.
+frames, stitched polyglot stacktraces, and reverse stepping (`stepBack` and
+`reverseContinue`) backed by periodic actor heap slice checkpoints.
+
+`dreamvm debug replay` opens a `.sim.cbor` counterexample for deterministic
+time-travel inspection (`--turn`, `--flight-seq`, `--step-back`, `--step-cause`,
+and `--command`). `step-cause` jumps backward from a message receive turn to the
+exact sender turn across schedulers and simulated nodes, while counterfactual
+branch flags (`--branch-partition`, `--branch-drop-timers`, `--branch-permute`,
+or scripted `branch heal`) fork the paused simulation at turn `N` and report
+whether the invariant still fails without disturbing the paused state.
+`dreamvm debug lineage` inspects the 16-slot `StateLineage` transition ring on a
+CBOR crash snapshot or prints the live `dreamvm_debug:arm_lineage/2` and
+`dreamvm_debug:lineage/1` calls for a process, and `dreamvm debug arm-context`
+formats ingress `CausalToken` rules (`dreamvm_debug:arm_context/1,2`).
+
+`dreamvm incident export` reconstructs a deterministic `.sim.cbor` simulation
+fixture from a crash-frozen CBOR dump (`FlightRing` events, unread mailbox
+heads, `CausalToken`, and `StateLineage`) and minimizes its schedule with
+`ddmin`.
+
+`dreamvm bisect` binary-searches git commits between `--good` and `--bad`
+against a fixed `.sim.cbor` scenario inside an isolated temporary git worktree.
+Commits whose probe exits `125` (build failure) are skipped automatically, and
+commits where the scenario input surface diverged (`126`) exit with status `2`
+and report the divergence commit explicitly.
+
+`dreamvm mcp` exposes DREAM's four-surface Model Context Protocol server
+(`read_only` by default unless `--allow-mutating` is supplied), advertising
+`capability`, `runtime_cost`, and `payload_class` on every verb alongside
+`dreamvm://session/summary`.
 
 ### Run deterministic simulations (`dreamvm test --sim`)
 
 ```console
 $ dreamvm test --sim --seeds 100 --nodes 3 --chaos net,vfs \
     --pa _build/test/lib/my_app/ebin --module my_sim --function run_suite
-$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --replay counterexample.sim.cbor
+$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.sim.cbor
 ```
 
 `dreamvm test --sim` steps `1..=16` isolated simulated nodes on one OS thread
 with `O(1)` virtual-clock timeout compression, shrinks failing fault and
 interleaving schedules via `ddmin` and preemption coalescing into `.sim.cbor`
-bundles, and verifies bit-identical replay digests with `--replay`.
+bundles, and verifies bit-identical replay digests with `--replay` or
+`--scenario`.
 
 ### Check native Rust code
 

@@ -184,21 +184,34 @@ execution across all five polyglot Rust process homes (`polyglot`) with
 - **`erts_debug` probes that raise (`erts_debug`).** `instructions/0` and the
   dirty-scheduler test BIFs `dirty_cpu/2`, `dirty_io/2` and `dirty/3`, which
   raise reasons a core BIF cannot (`notsup`, `undef`, `noproc`).
-- **Debugger, observability snapshots, and multi-node deterministic simulation (`erl_debugger`, `dream_debug`, `snapshot_cbor`, `sim_cluster_multi`).**
+- **Debugger, provenance, deterministic replay, incident export, and multi-node simulation (`erl_debugger`, `dream_debug`, `provenance`, `sim_replay`, `incident_export`, `snapshot_cbor`, `sim_cluster_multi`).**
   `erl_debugger:*` and `erts_internal:notify_breakpoint_hit/3` run over
-  `CodeServer::DebuggerSupport`, while `dream_debug` implements `ShadowRing`
-  control, per-actor copy-on-write bytecode breakpoints gated on `DEBUG_BREAK`
-  (keeping unarmed actors in Cranelift JIT), and `process`/`tree`/`node` freeze
-  leases. `snapshot_cbor` builds unified `summary | section | full` CBOR
-  snapshots (`dreamvm:snapshot/1`) with `FlightRing` coverage and truncation
-  receipts. `beam_ops` and `interp` dispatch `HDR_CLOSURE`
+  `CodeServer::DebuggerSupport`, while `dream_debug` and `provenance` implement
+  `ShadowRing` control, `CausalToken` (`dreamvm:context/1`,
+  `dreamvm_debug:arm_context/1,2`, `dreamvm:context_info/1`) across spawns,
+  local and alias sends, polyglot Rust homes, and simulated distribution,
+  16-slot `StateLineage` capture (`dreamvm_debug:arm_lineage/2`,
+  `dreamvm_debug:lineage/1`, `dreamvm:incident_info/1`) across BEAM tail loops
+  and `TypedGenServer::inspect_crash_summary`, per-actor copy-on-write bytecode
+  breakpoints gated on `DEBUG_BREAK` (keeping unarmed actors in Cranelift JIT),
+  and `process`/`tree`/`node` freeze leases. `snapshot_cbor` builds unified
+  `summary | section | full` CBOR snapshots (`dreamvm:snapshot/1`) with
+  `FlightRing` coverage, window-exhaustion verdicts, causal context, state
+  lineage, mailbox heads, and truncation receipts. `sim_replay` (`SimReplayEngine`)
+  drives time-travel inspection (`goto_turn`, `goto_flight_seq`, `step_back`
+  bounded by periodic zero-swizzle `ActorSliceCheckpoint`s, `step_cause`
+  happens-before jumps across schedulers and simulated nodes, and counterfactual
+  fault or schedule branching), while `incident_export` reconstructs and
+  `ddmin`-minimizes `.sim.cbor` reproducers from crash-frozen CBOR dumps.
+  `beam_ops` and `interp` dispatch `HDR_CLOSURE`
   `CLOSURE_FLAG_NATIVE_FUN` Captured Rust Funs inline (`0..=255` arity) and
   resume async `SuspendedContinuation` frames on the caller's `Pid`.
   `sim_cluster_multi` drives `1..=16` isolated `SimCluster` nodes on one OS
   thread over `SimNetFabric` (real ETF v131 wire transcoding, asymmetric
   partitions, causal per-pair FIFO under jitter, link resets, `dreamvm_sim`
-  BIFs, hierarchical PRNG streams, and `ddmin` + preemption-coalescing
-  `.sim.cbor` counterexample shrinking). The inspection BIFs ask a suspended target, which answers
+  BIFs including `enospc`/`eio`/`eacces`/`short_write`/`clear_fs_faults`,
+  hierarchical PRNG streams, and `ddmin` + preemption-coalescing `.sim.cbor`
+  counterexample shrinking). The inspection BIFs ask a suspended target, which answers
   between its turns as it answers `process_info` from another process, mapping
   `call_frames`, `catch_frames`, and `saved_words` onto OTP's stack layout. An
   ordinary BIF call or `send` charges its reduction before the body and
@@ -278,3 +291,7 @@ free.
   literals) cover literal-area release against pinned OTP;
   `crates/dreamvm/tests/literal_area_reclaim.rs` checks that reload cycles
   through the real collector leave the literal arena its size.
+- `tests/wave_f_causal_and_lineage.rs` and `tests/rizer_23_chaos_suite.rs`
+  verify `CausalToken` propagation, `StateLineage` state-mutation capture,
+  `FlightRing` window-exhaustion reporting, and all 23 deterministic operational
+  chaos scenarios over `MultiNodeSimCluster`.

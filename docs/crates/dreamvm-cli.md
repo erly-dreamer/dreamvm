@@ -4,7 +4,7 @@ Layer: 9
 
 `dreamvm-cli` is DREAM's developer workstation CLI crate. It provides the
 `dreamvm` workstation executable (`init`, `new`, `build`, `dev`, `lint`,
-`debug`, `mcp`, `test`) and delegates runtime, configuration, cluster,
+`debug`, `incident`, `bisect`, `mcp`, `test`) and delegates runtime, configuration, cluster,
 crashdump, doctor, and compatibility launcher execution to
 [`dreamvm-runner`](dreamvm-runner.md). Self-contained application executables
 emitted by `dreamvm build` link [`dreamvm-runner`](dreamvm-runner.md) directly
@@ -15,7 +15,8 @@ rather than `dreamvm-cli`.
 The Cargo package defines two targets:
 
 - `dreamvm_cli`, a `#![forbid(unsafe_code)]` library owning workstation command
-  parsing (`init`, `new`, `build`, `dev`, `lint`, `debug`, `mcp`, `test`) and
+  parsing (`init`, `new`, `build`, `dev`, `lint`, `debug`, `incident`,
+  `bisect`, `mcp`, `test`) and
   re-exporting the [`dreamvm-runner`](dreamvm-runner.md) entrypoints; and
 - `dreamvm`, a thin binary entrypoint calling `dreamvm_cli::run()`.
 
@@ -56,9 +57,11 @@ codes change.
 | `daemon` | Start a long-lived `CoreVm` node, run `.boot` scripts and configured OTP applications, optionally join Erlang distribution, and manage OS signals and health probes. |
 | `erl` | Start the `erlexec`-compatible launcher and daemon path with OTP flag handling (`-eval`, `-s`, `-run`, `-S`, `-noshell`, `-config`, `-configfd`, `-args_file`, `-pa`, `-pz`, `-sname`, `-name`, and `-setcookie`). |
 | `crashdump` | Decode a DREAM CBOR or OTP text crashdump and emit JSON, or query tiered CBOR sections via `crashdump query --tier summary\|section\|full`. |
-| `debug` | Serve the Debug Adapter Protocol (`debug dap` over stdio or loopback TCP) and scoped process/module debugging commands. |
+| `debug` | Serve the Debug Adapter Protocol (`debug dap` over stdio or loopback TCP with zero-swizzle `stepBack` / `reverseContinue`), interactive deterministic `.sim.cbor` replay (`debug replay` with `step-back`, cross-node `step-cause`, and counterfactual branching), `StateLineage` inspection (`debug lineage`), `CausalToken` ingress rule helpers (`debug arm-context`), and scoped process/module debugging commands. |
+| `incident export` | Reconstruct and `ddmin`-minimize a `.sim.cbor` simulation fixture from a crash-frozen CBOR snapshot (`FlightRing`, mailbox heads, `CausalToken`, and `StateLineage`). |
+| `bisect` | Binary-search git commits against a fixed `.sim.cbor` seed in an isolated temporary git worktree, treating build errors (`125`) as `skip` and reporting scenario input surface divergence (`126`) explicitly. |
 | `mcp` | Serve the 4-surface Model Context Protocol triage and operability server (`read_only` by default unless `--allow-mutating`). |
-| `test` | Run single-OS-thread deterministic multi-node simulation suites (`test --sim`), `ddmin` fault/schedule shrinking to `.sim.cbor`, and bit-identical `--replay`. |
+| `test` | Run single-OS-thread deterministic multi-node simulation suites (`test --sim`), `ddmin` fault/schedule shrinking to `.sim.cbor`, and bit-identical `--replay` / `--scenario` verification. |
 | `cluster ping`, `nodes`, `status`, `app-status`, `global-converge`, `rpc` | Probe live BEAM nodes over Erlang distribution via `CoreDreamNode` and `erly-rpc-tokio`. |
 | `doctor` | Verify embedded runtime archive digests, build provenance, and local node prerequisites (`--json` for JSON health output; `--compat [--json]` for the build-embedded compatibility report matching `dreamvm:compat_report/0`). |
 | `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Execute the corresponding OTP tools directly on DREAM. |
@@ -196,8 +199,8 @@ for end-to-end distribution and assembly coverage.
 `crates/dreamvm-cli/tests/` contains over 320 subprocess differential and
 integration test suites comparing `dreamvm` directly against the `mise.toml`-pinned
 OTP and Elixir toolchains across `run`, `erl`, `erlc`, `escript`, `elixir`,
-`elixirc`, `iex`, `mix`, `daemon`, `cluster`, `doctor`, `crashdump`, `inspect`,
-`link`, `new`, `build`, and `lint`.
+`elixirc`, `iex`, `mix`, `daemon`, `cluster`, `doctor`, `crashdump`, `debug`,
+`incident`, `bisect`, `inspect`, `link`, `new`, `build`, and `lint`.
 
 ```sh
 cargo nextest run -p dreamvm-cli --lib

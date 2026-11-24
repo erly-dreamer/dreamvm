@@ -175,9 +175,17 @@ heap, and one causal message/monitor/link/alias contract.
   `2 MiB` power-of-two `FlightRing` (`65,536` `32`-byte `FlightEvent`s written
   with zero atomic RMW instructions, including `FlightKind::SliceOverrun` for
   turns exceeding the `2 ms` cooperative slice threshold) alongside `IncidentRegistry`
-  (`IncidentId(u64)`), 4-bucket `ActorWaitProfile` accounting, bounded
+  (`IncidentId(u64)`, explicit `RecentSendersStatus` window-exhaustion reporting,
+  crash-frozen `CausalToken` hops, `StateLineage` entries, and unread mailbox
+  heads), 4-bucket `ActorWaitProfile` accounting, bounded
   `ShadowRing` (`16` head + `48` tail frames with self- and mutual-loop
-  collapse in `ColdSuspendedState`, `0 B` when disarmed), `RecentlyCrashedSet`
+  collapse in `ColdSuspendedState`, `0 B` when disarmed), `CausalToken`
+  (`SEQ_CAUSAL`, `Option<Box<CausalToken>>` in `ColdSuspendedState` with
+  `CausalContextRegistry` MFA ingress rules and a 27-bit external `seq_trace`
+  wire downgrade helper, `0 B` when disarmed), 16-slot `StateLineageRing`
+  (`STATE_LINEAGE`, `Option<Box<StateLineageRing>>` recording mutating turns,
+  `0 B` when disarmed), zero-swizzle `[RawWord]` `ActorSliceCheckpoint`
+  capture and restore for `O(checkpoint_interval)` reverse stepping, `RecentlyCrashedSet`
   post-crash auto-arming, polyglot `BoundaryMarker`s, `AsyncFunBeamFrame`
   same-pid native closure continuations, and `FreezeLease` scoped auto-thaw
   leases. `PidSlotDirectory` also exposes optional per-isolate process-count
