@@ -20,10 +20,8 @@ mod substrate_conformance;
 // observation is the real nodes' job.
 
 use dreamvm_core_actor::substrate::{NodeSubstrate, SpawnOptions};
-use substrate_conformance::{
-    StubSubstrate, run_identity, timer_ops_report_support_consistently,
-};
 use erly_symbols::{Atom, MonitorTarget, Pid};
+use substrate_conformance::{StubSubstrate, run_identity, timer_ops_report_support_consistently};
 
 #[test]
 fn stub_substrate_conforms_to_the_identity_contract() {

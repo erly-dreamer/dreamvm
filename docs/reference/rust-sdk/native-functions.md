@@ -13,7 +13,7 @@ mailbox, a wait, or its own lifetime belongs in a native process.
 
 | Door | Start here when | Rust dependency |
 | --- | --- | --- |
-| DREAM-native | You control the Rust source and want DREAM's scoped call context and explicit process APIs | `dreamvm-native` |
+| DREAM-native | You control the Rust source and want DREAM's scoped call context and explicit process APIs | `dreamvm` |
 | Rustler compatibility | A high-level Rustler 0.37.4 crate must keep the same source on standard Erlang/OTP and stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
 
 The assembly model links native crates into the application executable; DREAM
@@ -69,11 +69,11 @@ shapes, borrowed-value lifetime, atom policy, and dirty-call boundary.
 
 ## Door A: write a DREAM-native function
 
-A native crate depends on `dreamvm-native`. DREAM calls a runtime-implemented
+A native crate depends on `dreamvm`. DREAM calls a runtime-implemented
 BEAM function a BIF, or built-in function. This one adds two integers:
 
 ```rust
-use dreamvm_native::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
+use dreamvm::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
 
 bif_module!("native_math");
 
@@ -141,8 +141,8 @@ Rust parameter list (excluding an optional leading `&mut BifCtx` or
 interning dynamic atoms, and encodes the return value onto the caller's heap:
 
 ```rust
-use dreamvm_native::bif::bif;
-use dreamvm_native::prelude::*;
+use dreamvm::bif::bif;
+use dreamvm::prelude::*;
 
 #[derive(Encode, Decode)]
 pub enum FeeTier {

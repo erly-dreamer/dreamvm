@@ -23,6 +23,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::core_dist::{
+    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, InboundSpawnSeqTrace,
+    OutboundSpawnReplyMode, RemoteWireRef, SenderKey, core_dist_ctrl_opcode_probe,
+    detached_slab_to_term,
+};
+use crate::topology::{
+    DIST_HUB_META_TAG, DIST_HUB_ROUTE_TAG, HubRole, MAX_HUB_ROUTE_TTL, TopologyPolicy,
+    decode_hub_membership_body, decode_hub_routed_body, decrement_hub_routed_body_ttl,
+    encode_hub_membership_body, encode_hub_routed_body, hub_node_hash, select_hub_relay,
+    select_worker_core_uplinks,
+};
 use dreamvm_core_actor::DetachedSeqTraceToken;
 use dreamvm_core_actor::MonitorEntry;
 use dreamvm_core_actor::kernel::{
@@ -39,17 +50,6 @@ use dreamvm_core_word::{
     ATOM_BADARG, AtomTable, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_EXTERNAL_ID,
     HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
     SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
-};
-use crate::core_dist::{
-    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, InboundSpawnSeqTrace,
-    OutboundSpawnReplyMode, RemoteWireRef, SenderKey, core_dist_ctrl_opcode_probe,
-    detached_slab_to_term,
-};
-use crate::topology::{
-    DIST_HUB_META_TAG, DIST_HUB_ROUTE_TAG, HubRole, MAX_HUB_ROUTE_TTL, TopologyPolicy,
-    decode_hub_membership_body, decode_hub_routed_body, decrement_hub_routed_body_ttl,
-    encode_hub_membership_body, encode_hub_routed_body, hub_node_hash, select_hub_relay,
-    select_worker_core_uplinks,
 };
 use erly_dist::{
     AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
@@ -161,7 +161,7 @@ pub enum CoreTlsVerifyMode {
 
 /// TLS certificate, key, and trust-anchor configuration for [`CoreDreamNode`],
 /// delegating PEM loading and default-on X.509 CN/SAN node-name pinning to
-/// `erly-erldist-tls-tokio`.
+/// `erly_dist::tokio::tls`.
 #[cfg(feature = "tls")]
 #[derive(Debug, Clone)]
 pub struct CoreTlsConfig {

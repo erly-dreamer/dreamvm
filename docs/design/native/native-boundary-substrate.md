@@ -331,6 +331,6 @@ focused scheduler tests at the relevant integrated boundary. Run the maintained
 native boundary benchmark when an integrated performance decision depends on it
 or the change retains a measured cost claim.
 The relevant crate contracts are
-[`dreamvm-native`](../../crates/dreamvm-native.md),
+[`dreamvm`](../../crates/dreamvm.md),
 [`dreamvm-host-runtime`](../../crates/dreamvm-host-runtime.md), and
 [`dreamvm-core-actor`](../../crates/dreamvm-core-actor.md).

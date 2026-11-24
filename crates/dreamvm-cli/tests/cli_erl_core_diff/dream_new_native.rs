@@ -50,9 +50,9 @@ fn native_starter_tests_as_an_external_project() {
     let manifest = std::fs::read_to_string(project.join("Cargo.toml"))
         .expect("generated Cargo.toml is readable");
     assert!(manifest.contains("default-features = false"));
-    assert!(manifest.contains("features = [\"native-processes\"]"));
+    assert!(manifest.contains("features = [\"actors\"]"));
     assert!(manifest.contains("dreamvm-test"));
-    assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm-native"));
+    assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm"));
     assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm-test"));
     assert!(!manifest.contains(env!("CARGO_MANIFEST_DIR")));
     assert!(project.join("src/lib.rs").is_file());
@@ -66,7 +66,7 @@ fn native_starter_tests_as_an_external_project() {
     );
     assert!(
         project
-            .join(".dreamvm/source/dreamvm/crates/dreamvm-native/Cargo.toml")
+            .join(".dreamvm/source/dreamvm/crates/dreamvm/Cargo.toml")
             .is_file(),
         "starter must carry the SDK instead of referring to the generator checkout"
     );

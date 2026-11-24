@@ -41,8 +41,7 @@ Generated application binaries delegate directly to `dreamvm_runner`:
   `ApplicationBundle`, `EmbeddedApplication`, `BuildInfo`,
   `ApplicationBuildInfo`, and `NativeCrate` types.
 
-Application authoring belongs in [`dreamvm-native`](dreamvm-native.md), and
-direct in-process VM embedding belongs in [`dreamvm`](dreamvm.md).
+Application authoring and in-process VM embedding belong in [`dreamvm`](dreamvm.md).
 
 ## Command surface
 
@@ -71,7 +70,7 @@ codes change.
 | `elixir`, `elixirc`, `iex`, `mix` | Execute the corresponding Elixir tools directly on `CoreVm`. |
 | `link` | Manage multi-call compatibility symlinks or launchers (`erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, `run_erl`, `to_erl`, `heart`, and `erl_call`). |
 | `new --native`, `--erlang`, `--elixir`, `--gleam` | Scaffold a copyable Rust-only or mixed-language DREAM project with unified `dream.toml` and Cargo SDK patches. |
-| `dev` | Run the interactive polyglot development loop (`src/dev_cmd.rs`) across BEAM-outer (`mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`) and Rust-outer (`Cargo.toml` binary) projects via [`dreamvm-dev-reload`](dreamvm-dev-reload.md), including zero-config Rustler `:erlang.load_nif/2` compilation, 3-rung `config/*.exs` diffing, background `deps` hot-mounting, `SCM_RIGHTS` listener handoff, and the loopback browser error overlay. |
+| `dev` | Run the interactive polyglot development loop (`src/dev_cmd.rs`) across BEAM-outer (`mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`) and Rust-outer (`Cargo.toml` binary) projects via [`dreamvm-host-runtime`](dreamvm-host-runtime.md) (`dev_reload`), including zero-config Rustler `:erlang.load_nif/2` compilation, 3-rung `config/*.exs` diffing, background `deps` hot-mounting, `SCM_RIGHTS` listener handoff, and the loopback browser error overlay. |
 | `build` | Compile declared BEAM and discovered native Rust projects from `dream.toml` into a single self-contained executable linked against [`dreamvm-runner`](dreamvm-runner.md). |
 | `lint` | Scan native Rust sources for DREAM-specific anti-patterns (`DVM-L0xx`). |
 
@@ -82,12 +81,12 @@ codes change.
 | Embeddable VM and multi-scheduler execution | [`dreamvm`](dreamvm.md), [`dreamvm-core-exec`](dreamvm-core-exec.md), [`dreamvm-core-actor`](dreamvm-core-actor.md), and [`dreamvm-core-jit`](dreamvm-core-jit.md) |
 | `.beam` loading, `CodeServer`, and runtime/application archive validation | [`dreamvm-core-code`](dreamvm-core-code.md) |
 | Build-time embedded OTP and Elixir runtime archives and `mise.toml` tool pins | [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md) |
-| Configuration schema, `vm.args`/`sys.config` ingestion, and precedence | [`dreamvm-config`](dreamvm-config.md) |
+| Configuration schema, `vm.args`/`sys.config` ingestion, and precedence | [`dreamvm-host-runtime`](dreamvm-host-runtime.md) (`config`) |
 | Deterministic application archive packing | [`dreamvm-build`](dreamvm-build.md) |
-| Erlang distribution, EPMD leases, and peer connections | [`dreamvm-distribution`](dreamvm-distribution.md) and [`dreamvm-node`](dreamvm-node.md) |
+| Erlang distribution, EPMD leases, and peer connections | [`dreamvm-cluster`](dreamvm-cluster.md) |
 | Embedding API, Rust processes, and typed services | [`dreamvm-host-runtime`](dreamvm-host-runtime.md) |
-| Log records, rotating files, and crashdump encoding | [`dreamvm-logging`](dreamvm-logging.md) |
-| Native Rust authoring SDK | [`dreamvm-native`](dreamvm-native.md) |
+| Log records, rotating files, and crashdump encoding | [`dreamvm-host-runtime`](dreamvm-host-runtime.md) (`logging`) |
+| Public Rust SDK and embeddable VM facade | [`dreamvm`](dreamvm.md) |
 | Versioned OTP-style installation tree | `cargo xtask install`; see [Installing DREAM](../guides/install.md#otp-style-release-tree) |
 
 ## Runtime composition
@@ -162,8 +161,8 @@ drive all CLI execution paths over `CoreVm`:
 - Without a node name, `net_kernel:start/1,2` runs OTP's own
   `erl_distribution:start/1` and `net_kernel:start_link/1`; the server's
   `gen_server` callbacks are `dreamvm_net_kernel`'s (see
-  [`dreamvm-node`](dreamvm-node.md#vm-distribution-hooks-vm_hooks)). Its
-  `init/1` asks the VM's `dreamvm_node::NodeVmHooks` (installed by
+  [`dreamvm-cluster`](dreamvm-cluster.md)). Its
+  `init/1` asks the VM's `dreamvm_cluster::NodeVmHooks` (installed by
   `core_engine`) for a node through `dreamvm_internal:start_distribution/8`;
   `daemon_cmd::dist_bringup` prepares it from the CLI's configuration on Tokio,
   so no scheduler thread blocks, and acquires the EPMD it registers with. A

@@ -2,7 +2,7 @@
 //!
 //! This is the **metadata-only** child-spec carried by the substrate-generic
 //! core. The user-facing closure (`start_fn`) lives in the runtime bridges
-//! (`erly-supervisor-host-blocking`, `erly-supervisor-host-tokio`), which
+//! (such as `dreamvm-host-runtime`), which
 //! store the closures alongside the core and feed pids to it via
 //! [`SupervisorHost::register_started_child`](crate::supervisor::SupervisorHost::register_started_child)
 //! and [`SupervisorHost::apply_start_result`](crate::supervisor::SupervisorHost::apply_start_result).

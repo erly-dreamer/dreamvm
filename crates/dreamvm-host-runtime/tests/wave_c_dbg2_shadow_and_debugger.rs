@@ -15,8 +15,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use dreamvm_host_runtime::logging::crashdump::read_crashdump;
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
-use dreamvm_logging::crashdump::read_crashdump;
 use dreamvm_nif::Bytes;
 use erly_symbols::Atom;
 

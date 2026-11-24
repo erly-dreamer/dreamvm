@@ -17,7 +17,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_interop_testing_example::RiskEngine;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use dreamvm_test::{LiveVm, TestVmError, Vm as TestVm, replay};
 
 const CHECKOUT_GUARD: &str = include_str!("../beam/checkout_guard.erl");

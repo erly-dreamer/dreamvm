@@ -41,9 +41,9 @@ forms. They can be awaited directly from application tasks. Explicit
 `*_blocking` twins are available for programs built around ordinary OS
 threads.
 
-The example selects only the `native-processes` feature, so it gives you the
+The example selects only the `actors` feature, so it gives you the
 full process model (pids, mailboxes, supervision) without needing Erlang or
-Elixir. Use the default `dreamvm-native` features when the application also
+Elixir. Use the default `dreamvm` features when the application also
 runs Erlang, Elixir, or Gleam code.
 
 ## What to read next

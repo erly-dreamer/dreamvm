@@ -106,7 +106,7 @@
 //!
 //! # Related crates
 //!
-//! - `dreamvm-native` is the public embedding facade an application depends on
+//! - `dreamvm` is the public embedding facade an application depends on
 //!   at runtime; `dreamvm-test` wraps the same runtime for the test side.
 //! - [`test`] (from `dreamvm-test-macro`) supplies the `#[dreamvm_test::test]`
 //!   attribute for minimal, `otp`, `elixir`, and deterministic `sim` tests
@@ -158,12 +158,12 @@ mod source;
 
 #[cfg(feature = "runtime")]
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
-/// Embedded archive handle accepted by [`Vm::with_embedded_archives`].
-#[cfg(feature = "runtime")]
-pub use dreamvm_core_code::EmbeddedArchive;
 /// Cluster members and their configuration, as [`TestCluster`] exposes them.
 #[cfg(feature = "runtime")]
 pub use dreamvm_cluster::{CoreDreamNode, CoreNodesKind, LocalClusterNodeConfig};
+/// Embedded archive handle accepted by [`Vm::with_embedded_archives`].
+#[cfg(feature = "runtime")]
+pub use dreamvm_core_code::EmbeddedArchive;
 #[cfg(feature = "runtime")]
 pub use live::{LiveVm, StubServerError, stub_server};
 #[cfg(feature = "runtime")]
@@ -1358,7 +1358,7 @@ pub fn replay(
         }
     })?;
 
-    let mut replay_vm = dreamvm::Vm::new();
+    let mut replay_vm = dreamvm_host_runtime::core_vm::Vm::new();
     replay_vm.configure_code_path(code_path(&vm.library_dirs, &vm.embedded_archives));
     for (_name, bytes) in &vm.modules {
         replay_vm

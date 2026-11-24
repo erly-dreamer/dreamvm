@@ -7,7 +7,7 @@
 //!   `rebar.config` (Erlang), or `dream.toml`, running a persistent in-process `CoreVm`
 //!   with zero-config `:erlang.load_nif/2` Rustler `cdylib` interception, `.ex`/`.heex`/`.erl`/`.gleam`
 //!   recompilation, 3-rung `config/*.exs` sandbox diffing, and live `deps` hot-mounting.
-//! - **Topology B (Rust-Outer):** Cargo binary crates (`src/main.rs`) embedding `dreamvm-native`,
+//! - **Topology B (Rust-Outer):** Cargo binary crates (`src/main.rs`) embedding `dreamvm`,
 //!   running background `cargo build` while Generation `N` keeps serving and transferring open
 //!   `TcpListener` descriptors to Generation `N + 1` via POSIX `SCM_RIGHTS` with zero `ECONNREFUSED`.
 
@@ -21,16 +21,16 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use clap::Args;
-use dreamvm::CoreVm;
 use dreamvm_core_code::{CodePath, RuntimeBundle};
 use dreamvm_core_word::RawWord;
-use dreamvm_dev_reload::{
+use dreamvm_host_runtime::Node;
+use dreamvm_host_runtime::core_vm::CoreVm;
+use dreamvm_host_runtime::dev::OwnedTerm;
+use dreamvm_host_runtime::dev_reload::{
     DevCompileDiagnostic, DevCrateReloadReport, DevReloadRegistry, ForeignNifClassification,
     PrecompiledNifDiagnostic, ResourceReloadAction, ServiceReloadAction, build_dev_leaf_cdylib,
     classify_nif_artifact, discover_leaf_rust_crates, infer_package_from_nif_path,
 };
-use dreamvm_host_runtime::Node;
-use dreamvm_host_runtime::dev::OwnedTerm;
 use erly_symbols::Atom;
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -2913,7 +2913,9 @@ fn run_rust_outer_unix_supervisor(
         // Drain newly registered listeners from active child (`ENV_REGISTER_SOCK`).
         while let Ok((stream, _)) = register_listener.accept() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-            if let Ok((label, tcp)) = dreamvm_dev_reload::recv_listener_scm_rights(&stream) {
+            if let Ok((label, tcp)) =
+                dreamvm_host_runtime::dev_reload::recv_listener_scm_rights(&stream)
+            {
                 eprintln!("[dreamvm dev] holding listener `{label}` for zero-drop handoff");
                 held_listeners
                     .lock()
@@ -2988,7 +2990,9 @@ fn run_rust_outer_unix_supervisor(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 for (label, tcp) in guard.iter() {
-                    let _ = dreamvm_dev_reload::send_listener_scm_rights(&stream, tcp, label);
+                    let _ = dreamvm_host_runtime::dev_reload::send_listener_scm_rights(
+                        &stream, tcp, label,
+                    );
                 }
                 break;
             }
@@ -3021,14 +3025,17 @@ fn spawn_outer_generation(
         .env("DREAMVM_DEV", "1")
         .env("DREAMVM_DEV_GENERATION", generation.to_string())
         .env(
-            dreamvm_dev_reload::ENV_REGISTER_SOCK,
+            dreamvm_host_runtime::dev_reload::ENV_REGISTER_SOCK,
             register_sock.as_os_str(),
         );
     if let Some(port) = args.port {
         cmd.env("PORT", port.to_string());
     }
     if let Some(hsock) = handoff_sock {
-        cmd.env(dreamvm_dev_reload::ENV_HANDOFF_SOCK, hsock.as_os_str());
+        cmd.env(
+            dreamvm_host_runtime::dev_reload::ENV_HANDOFF_SOCK,
+            hsock.as_os_str(),
+        );
     }
     cmd.spawn()
 }

@@ -16,8 +16,8 @@ atomicity, and how DREAM partitions that work between `release_handler`
 and `dreamvm-code-server-cluster`.
 
 Related:
-- `docs/crates/dreamvm-code-server.md`, the per-node two-version registry
-- `docs/crates/dreamvm-code-server-cluster.md`, the 2PC cluster coordinator
+- `docs/crates/dreamvm-core-code.md`, the per-node two-version registry
+- `docs/crates/dreamvm-cluster.md`, the 2PC cluster coordinator
 - `docs/decisions/0007-versioning-and-stability.md`, 1.0 contract context
 - `docs/decisions/0012-rust-ac-sunset.md`, OTP-AC is canonical; Rust-AC is off main
 
@@ -169,8 +169,8 @@ and DREAM must support it correctly as a BEAM-compat requirement.
 
 ### 2b. DREAM path: `dreamvm-code-server-cluster` 2PC fast-path
 
-DREAM's own cluster reload surface is `dreamvm-code-server-cluster`
-(layer 9, `docs/crates/dreamvm-code-server-cluster.md`): a strict 2PC
+DREAM's own cluster reload surface is `dreamvm-cluster`
+(`docs/crates/dreamvm-cluster.md`, `feature = "beam-reload"`): a strict 2PC
 with explicit prepare votes.
 
 ```text

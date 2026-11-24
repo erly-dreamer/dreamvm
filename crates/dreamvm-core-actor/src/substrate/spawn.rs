@@ -76,8 +76,8 @@ pub struct SpawnOpts {
 impl SpawnOpts {
     /// Convert erldist-decoded spawn options into the substrate-facing shape.
     ///
-    /// `erly-erldist` preserves option terms it does not yet type. This parser
-    /// recognizes OTP's option keys from either the typed erldist variants or
+    /// `erly-dist` preserves option terms it does not yet type. This parser
+    /// recognizes OTP's option keys from either the typed `erly-dist` variants or
     /// those preserved raw terms, and leaves malformed or unsupported entries
     /// in `other`.
     ///
@@ -331,10 +331,7 @@ mod tests {
     #[test]
     fn spawn_opts_preserves_group_leader_option_as_other() {
         let pid = Pid::new(atom("caller@host"), 1, 0, 1);
-        let opts = SpawnOpts::from_terms(
-            vec![tuple("group_leader", Term::Pid(pid.clone()))],
-            None,
-        );
+        let opts = SpawnOpts::from_terms(vec![tuple("group_leader", Term::Pid(pid.clone()))], None);
 
         assert_eq!(
             opts.other,

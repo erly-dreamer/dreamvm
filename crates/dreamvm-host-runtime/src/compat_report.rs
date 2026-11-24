@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `dreamvm:compat_report/0`: machine-verified toolchain pins, compatibility
 //! matrix counts, active runtime capabilities, and architectural boundaries.
 //!
@@ -10,11 +12,11 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use dreamvm_bif_macro::bif;
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, RawWord};
 
 const EMBEDDED_OTP_MATRIX_TOML: &str = include_str!("../../../otp-matrix.toml");
@@ -137,21 +139,34 @@ impl CompatReport {
         let runtime_profile = dreamvm_resources::build_info()
             .map(|info| info.runtime_profile.clone())
             .unwrap_or_else(|| "host".to_owned());
-        let native_target =
-            cfg!(feature = "beam") && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-        #[cfg(feature = "beam")]
-        let (c_openssl, c_pcre2) = (
-            dreamvm_bif_crypto::C_OPENSSL_ENABLED,
-            dreamvm_bif_stdlib::C_PCRE2_ENABLED,
-        );
-        #[cfg(not(feature = "beam"))]
-        let (c_openssl, c_pcre2) = (false, false);
+        let native_target = cfg!(feature = "beam-core")
+            && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+        let c_openssl = {
+            #[cfg(feature = "crypto")]
+            {
+                dreamvm_bif_crypto::C_OPENSSL_ENABLED
+            }
+            #[cfg(not(feature = "crypto"))]
+            {
+                false
+            }
+        };
+        let c_pcre2 = {
+            #[cfg(feature = "beam-core")]
+            {
+                dreamvm_bif_stdlib::C_PCRE2_ENABLED
+            }
+            #[cfg(not(feature = "beam-core"))]
+            {
+                false
+            }
+        };
         Self::with_capabilities(RuntimeCapabilities {
-            jit: native_target,
-            aot: native_target,
-            distribution: cfg!(feature = "beam"),
-            rustler: cfg!(feature = "beam"),
-            native_processes: cfg!(feature = "native-processes"),
+            jit: cfg!(feature = "jit") && native_target,
+            aot: cfg!(feature = "aot") && native_target,
+            distribution: cfg!(feature = "cluster"),
+            rustler: cfg!(feature = "rustler-compat"),
+            native_processes: cfg!(feature = "actors"),
             c_openssl,
             c_pcre2,
             runtime_profile,
@@ -314,7 +329,7 @@ fn compute_matrix_counts() -> MatrixCounts {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn live_linked_bif_counts() -> (usize, usize, usize) {
     let mut mfas: HashSet<(&'static str, &'static str, u32)> = HashSet::new();
     let mut modules: HashSet<&'static str> = HashSet::new();
@@ -328,6 +343,7 @@ fn live_linked_bif_counts() -> (usize, usize, usize) {
         mfas.insert((entry.module, entry.name, u32::from(entry.arity)));
         modules.insert(entry.module);
     }
+    #[cfg(feature = "net")]
     for entry in dreamvm_bif_io::core_inet::CORE_INET_BIF_TABLE {
         mfas.insert((entry.module, entry.name, u32::from(entry.arity)));
         modules.insert(entry.module);
@@ -342,12 +358,12 @@ fn live_linked_bif_counts() -> (usize, usize, usize) {
     (mfas.len(), modules.len(), dreamvm_public.len())
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 fn live_linked_bif_counts() -> (usize, usize, usize) {
     (0, 0, 0)
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn build_compat_report<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     report: &CompatReport,
@@ -501,7 +517,7 @@ fn build_compat_report<'call>(
 /// matrix counts, runtime capabilities, and architectural boundaries.
 ///
 /// stability: experimental
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 #[bif(module = "dreamvm", name = "compat_report", arity = 0)]
 fn compat_report<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -515,7 +531,7 @@ fn compat_report<'call>(
 }
 
 /// Retains the `dreamvm:compat_report/0` BIF registration in every VM linking this crate.
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub(crate) fn link_anchor() -> usize {
     core::hint::black_box([compat_report_shim as *const ()]).len()
 }
@@ -523,17 +539,31 @@ pub(crate) fn link_anchor() -> usize {
 /// Retains all `dreamvm-host-runtime` BIF registrations for CLI inventory inspection.
 #[must_use]
 pub fn retain_host_bif_registrations() -> usize {
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     {
-        crate::native_children::native_child_bif_link_anchor()
-            + dreamvm_bif_crypto::core_bif_link_anchor()
+        #[allow(unused_mut)]
+        let mut total = crate::native_children::native_child_bif_link_anchor()
             + dreamvm_bif_stdlib::core_bif_link_anchor()
-            + dreamvm_bif_io::core_bif_link_anchor()
-            + dreamvm_ets::core_bif_link_anchor()
-            + dreamvm_logging::core_bif_link_anchor()
-            + dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
+            + dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor();
+        #[cfg(any(feature = "crypto", feature = "password", feature = "zstd"))]
+        {
+            total += dreamvm_bif_crypto::core_bif_link_anchor();
+        }
+        #[cfg(any(feature = "fs", feature = "net", feature = "ports", feature = "os-mon"))]
+        {
+            total += dreamvm_bif_io::core_bif_link_anchor();
+        }
+        #[cfg(feature = "ets")]
+        {
+            total += dreamvm_ets::core_bif_link_anchor();
+        }
+        #[cfg(feature = "logging")]
+        {
+            total += crate::logging::core_bif_link_anchor();
+        }
+        total
     }
-    #[cfg(not(feature = "beam"))]
+    #[cfg(not(feature = "beam-core"))]
     {
         0
     }
@@ -578,7 +608,7 @@ mod tests {
                 + report.matrix.internal_or_unimplemented_modules,
             report.matrix.documented_modules
         );
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         {
             assert!(report.matrix.registered_native_bifs >= 300);
             assert!(report.matrix.native_bif_modules >= 20);

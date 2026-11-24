@@ -3,12 +3,13 @@
 //! plain VM beside them stays `nonode@nohost`.
 
 #![cfg(feature = "cluster")]
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
-use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
 use dreamvm_cluster::{EpmdLease, EpmdStrategy};
+use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
 use erly_symbols::{Atom, NodeName};
 
 const TIMEOUT: Duration = Duration::from_secs(10);

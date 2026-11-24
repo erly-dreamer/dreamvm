@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
-use dreamvm_config::unified::{UnifiedConfigError, detect_project_layout, init_dream_toml_in_dir};
+use dreamvm_host_runtime::config::unified::{
+    UnifiedConfigError, detect_project_layout, init_dream_toml_in_dir,
+};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
@@ -74,7 +76,7 @@ pub fn run(args: InitArgs) -> ExitCode {
 /// `cargo clippy`, and `cargo test` work out of the box without running `dreamvm build` first.
 pub(crate) fn materialize_sdk_patches_for_existing_cargo(
     project_root: &Path,
-    layout: &dreamvm_config::unified::DetectedProjectLayout,
+    layout: &dreamvm_host_runtime::config::unified::DetectedProjectLayout,
 ) -> Result<(), String> {
     crate::build_cmd::materialize_runtime_source(project_root)?;
     ensure_gitignore_line(project_root, "/.dreamvm/")?;
@@ -163,7 +165,7 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
 
 fn select_sdk_patches_for_workspace(cargo_dir: &Path) -> Vec<(&'static str, &'static str)> {
     const ALL_SDK_CRATES: [(&str, &str); 4] = [
-        ("dreamvm-native", "dreamvm-native"),
+        ("dreamvm", "dreamvm"),
         ("dreamvm-liveview", "dreamvm-liveview"),
         ("dreamvm-test", "dreamvm-test"),
         ("rustler", "dreamvm-rustler-shim"),
@@ -173,13 +175,36 @@ fn select_sdk_patches_for_workspace(cargo_dir: &Path) -> Vec<(&'static str, &'st
 
     let matched: Vec<(&'static str, &'static str)> = ALL_SDK_CRATES
         .into_iter()
-        .filter(|(pkg, _)| combined.contains(pkg))
+        .filter(|(pkg, _)| contains_crate_token(&combined, pkg))
         .collect();
     if matched.is_empty() {
-        vec![("dreamvm-native", "dreamvm-native")]
+        vec![("dreamvm", "dreamvm")]
     } else {
         matched
     }
+}
+
+fn contains_crate_token(haystack: &str, pkg: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = pkg.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    for (idx, window) in bytes.windows(needle.len()).enumerate() {
+        if window == needle {
+            let prev_ok = idx == 0 || !is_pkg_char(bytes[idx - 1]);
+            let next_idx = idx + needle.len();
+            let next_ok = next_idx == bytes.len() || !is_pkg_char(bytes[next_idx]);
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const fn is_pkg_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
 fn collect_cargo_toml_texts(dir: &Path, depth: usize, out: &mut String) {

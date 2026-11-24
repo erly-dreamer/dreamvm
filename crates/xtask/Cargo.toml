@@ -23,7 +23,7 @@ flate2 = { workspace = true }
 inventory = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-ets = { path = "../dreamvm-ets" }
-dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["logging"] }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev" }
 dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev" }
 dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev" }

@@ -1,4 +1,4 @@
-//! Error type for `erly-supervisor-host-core`.
+//! Error type for [`crate::supervisor`].
 
 use thiserror::Error;
 
@@ -149,7 +149,7 @@ pub enum SupervisorHostError<E> {
     /// starter; if one is missing the host cannot safely continue, so it
     /// surfaces this error instead of panicking.
     #[error(
-        "erly-supervisor-host bridge invariant violated: core queued a restart \
+        "supervisor host bridge invariant violated: core queued a restart \
          for child '{child_id}' but no starter is registered. This indicates \
          the bridge's starters map fell out of sync with core state -- likely \
          a bridge bug (drain_pending_starts / reconcile_starters), not a \

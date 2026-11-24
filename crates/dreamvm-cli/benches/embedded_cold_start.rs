@@ -26,9 +26,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use dreamvm::{CodePath, Vm};
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile, compiled_runtime_bundle};
 use dreamvm_core_code::EMBEDDED_OTP_ROOT;
+use dreamvm_host_runtime::core_vm::{CodePath, Vm};
 use dreamvm_test::toolchain::OtpInstallation;
 
 fn embedded_otp_bundle() -> RuntimeBundle {
@@ -71,7 +71,10 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
 
     let disk_bindir = otp
         .root()
-        .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
+        .join(format!(
+            "erts-{}",
+            dreamvm_host_runtime::config::PINNED_ERTS_VERSION
+        ))
         .join("bin");
     // The embedded root's port programs are written to a cache directory once, before timing.
     let embedded_bindir =

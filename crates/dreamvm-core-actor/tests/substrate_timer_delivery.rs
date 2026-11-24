@@ -21,10 +21,10 @@ mod substrate_conformance;
 // messages" contract. `{timeout, Ref, Msg}` for a `start_timer`-shaped
 // (`wrapped`) timer, the bare `Msg` for a `send_after`-shaped one.
 
-use erly_etf::Term;
 use dreamvm_core_actor::substrate::{NodeSubstrate, TimerError};
-use substrate_conformance::{StubSubstrate, StubSubstrateOp};
+use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
+use substrate_conformance::{StubSubstrate, StubSubstrateOp};
 
 fn atom(s: &str) -> Term {
     Term::Atom(Atom::known(s))
@@ -195,7 +195,11 @@ fn default_impl_reports_unsupported() {
         fn terminate_local(&mut self, p: &Pid) {
             self.0.terminate_local(p)
         }
-        fn send(&mut self, t: dreamvm_core_actor::substrate::SendTarget, m: Term) -> Result<(), Self::Error> {
+        fn send(
+            &mut self,
+            t: dreamvm_core_actor::substrate::SendTarget,
+            m: Term,
+        ) -> Result<(), Self::Error> {
             self.0.send(t, m)
         }
         fn monitor(
@@ -208,7 +212,11 @@ fn default_impl_reports_unsupported() {
         fn demonitor(&mut self, f: Pid, r: erly_symbols::Ref) -> Result<(), Self::Error> {
             self.0.demonitor(f, r)
         }
-        fn link(&mut self, f: Pid, t: dreamvm_core_actor::substrate::LinkTarget) -> Result<(), Self::Error> {
+        fn link(
+            &mut self,
+            f: Pid,
+            t: dreamvm_core_actor::substrate::LinkTarget,
+        ) -> Result<(), Self::Error> {
             self.0.link(f, t)
         }
         fn unlink(

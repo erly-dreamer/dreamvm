@@ -18,9 +18,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::topology::{TopologyPolicy, select_worker_core_uplinks};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use crate::topology::{TopologyPolicy, select_worker_core_uplinks};
 use erly_symbols::NodeName;
 
 #[cfg(feature = "quic")]

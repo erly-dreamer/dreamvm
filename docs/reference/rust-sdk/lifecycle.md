@@ -5,7 +5,7 @@ recoverable protocol outcomes in the protocol, return Rust errors to Rust
 callers, and use an exit when the process should stop and let its supervisor
 decide what happens next.
 
-This page covers the boundaries exposed by `dreamvm-native`. For process-home
+This page covers the boundaries exposed by `dreamvm`. For process-home
 selection, see [Where Rust code runs](process-homes.md).
 
 ## What crosses each boundary
@@ -63,8 +63,8 @@ raises, the result is `EvalError::Raised` with the exception class and the
 exact reason term:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::EvalError;
+# use dreamvm::prelude::*;
+# use dreamvm::process::EvalError;
 # use std::time::Duration;
 # async fn example(node: &Node) {
 let result: Result<i64, EvalError> = node
@@ -119,7 +119,7 @@ returned term. A process handle from another VM returns
 deadline and returns one outcome per input, in the same order:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Clone, Encode, Decode, Request)]
 # #[term(tuple)]
@@ -156,7 +156,7 @@ call when the application needs a lifecycle result.
 `OwnedTerm`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # async fn example(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let reason = worker.wait().await?;
 match reason.as_atom() {
@@ -178,7 +178,7 @@ always observes the child's real exit reason rather than `noproc`. Dropping
 running:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # async fn example(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 let (_child, receipt) = node
     .spawn_monitored(ProcessSpec::async_task(|mut ctx| async move {
@@ -195,7 +195,7 @@ assert_eq!(reason.as_atom(), Some(atom("done")));
 Use `wait_timeout` when the caller needs a deadline:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # async fn example(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let reason = worker.wait_timeout(Duration::from_secs(5)).await?;
@@ -224,7 +224,7 @@ suspension](env-and-suspend.md) covers work that has to wait.
 Async, thread, and fiber bodies return `Result<(), FiberExit>`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn connect() -> Result<(), std::io::Error> { Ok(()) }
 let worker = ProcessSpec::thread(|mut ctx| {
     ctx.ready();
@@ -424,8 +424,8 @@ Call `Vm::stop` for the graceful, bounded shutdown path. See
 Match the public enum and decode the owned reason:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::SpawnError;
+# use dreamvm::prelude::*;
+# use dreamvm::process::SpawnError;
 # fn example(node: &Node) {
 let spec = ProcessSpec::async_task(|_ctx| async { Err(FiberExit::stop("bad_config")) });
 match node.spawn_process_blocking(spec) {

@@ -68,17 +68,6 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("fixtures"),
         },
         FixtureLocation {
-            label: "dreamvm",
-            sources_dir: workspace_root
-                .join("crates")
-                .join("dreamvm")
-                .join("sources"),
-            fixtures_dir: workspace_root
-                .join("crates")
-                .join("dreamvm")
-                .join("fixtures"),
-        },
-        FixtureLocation {
             label: "dreamvm-core-exec",
             sources_dir: workspace_root
                 .join("crates")
@@ -98,17 +87,6 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
             fixtures_dir: workspace_root
                 .join("crates")
                 .join("dreamvm-host-runtime")
-                .join("fixtures"),
-        },
-        FixtureLocation {
-            label: "dreamvm-logging",
-            sources_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-logging")
-                .join("sources"),
-            fixtures_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-logging")
                 .join("fixtures"),
         },
         FixtureLocation {

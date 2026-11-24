@@ -1,6 +1,6 @@
 //! Native risk engine used by the interop test.
 
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 /// The Erlang tuple `{score, Amount, FailedAttempts}`.
 #[derive(Clone, Decode, Encode, Request)]

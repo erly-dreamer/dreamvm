@@ -1,6 +1,6 @@
 //! A Gleam caller starts and stops an OTP-supervised Rust service.
-use dreamvm_native::embed::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
-use dreamvm_native::prelude::*;
+use dreamvm::embed::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
+use dreamvm::prelude::*;
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
@@ -74,14 +74,14 @@ fn counter(init: &Init) -> ServiceSpec {
         })
     })
 }
-dreamvm_native::register_service!("gleam_counter_factory", counter);
+dreamvm::register_service!("gleam_counter_factory", counter);
 
 #[cfg(test)]
 fn panicking_constructor(_: &Atom) -> ServiceSpec {
     panic!("constructor_refused")
 }
 #[cfg(test)]
-dreamvm_native::register_service!("gleam_counter_panics", panicking_constructor);
+dreamvm::register_service!("gleam_counter_panics", panicking_constructor);
 
 #[cfg(test)]
 fn check_start_errors(node: &Node) -> Result<(), Box<dyn std::error::Error>> {

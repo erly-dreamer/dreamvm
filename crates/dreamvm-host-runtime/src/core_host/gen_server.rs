@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! The typed OTP `gen_server` driver (`CoreTypedService`) over
 //! `dreamvm-core-actor`'s `ServiceHomeObj` and
 //! `dreamvm_nif::core_codec::{BeamEncode, BeamDecode}`.

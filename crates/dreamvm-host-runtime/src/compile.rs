@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Compile Erlang source text and load it into a running VM.
 //!
 //! [`Node::compile_and_load_blocking`] runs the same OTP stages as compiling a
@@ -178,12 +180,14 @@ impl Node {
     ) -> Result<Atom, CompileError> {
         let node = self.clone();
         let source = source.into();
-        tokio::task::spawn_blocking(move || node.compile_and_load_blocking(&source, timeout))
-            .await
-            .map_err(|_| CompileError::Eval {
-                stage: CompileStage::Scan,
-                source: EvalError::VmStopped,
-            })?
+        crate::oneshot::spawn_blocking_async(move || {
+            node.compile_and_load_blocking(&source, timeout)
+        })
+        .await
+        .map_err(|_| CompileError::Eval {
+            stage: CompileStage::Scan,
+            source: EvalError::VmStopped,
+        })?
     }
 }
 

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dreamvm::PrevalidatedBootImage;
-use dreamvm_config::{EnvTuple, VmConfig, VmFlags};
 use dreamvm_core_code::{EMBEDDED_ELIXIR_ROOT, RuntimeBundle, RuntimeProfile};
+use dreamvm_host_runtime::config::{EnvTuple, VmConfig, VmFlags};
+use dreamvm_host_runtime::core_vm::PrevalidatedBootImage;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use sha2::{Digest as _, Sha256};
@@ -223,7 +223,7 @@ pub(super) fn boot_cache_key(
     };
     let mut hasher = Sha256::new();
     hasher.update(b"boot-cache-v3\0");
-    hasher.update(dreamvm::SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    hasher.update(dreamvm_host_runtime::core_vm::SNAPSHOT_FORMAT_VERSION.to_le_bytes());
     hasher.update([match profile {
         BootCacheProfile::Otp => b'O',
         BootCacheProfile::Elixir => b'E',

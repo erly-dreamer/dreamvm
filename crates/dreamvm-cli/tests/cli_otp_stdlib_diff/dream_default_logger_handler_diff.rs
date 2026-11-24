@@ -4,7 +4,7 @@
 //! ## Background -- the restored default handler
 //!
 //! DREAM previously suppressed the OTP default handler: the logger preamble
-//! (`dreamvm_logging::make_logger_preamble`) seeded the OTP-documented disable
+//! (`dreamvm_host_runtime::logging::make_logger_preamble`) seeded the OTP-documented disable
 //! marker `{{env, kernel, logger}, [{handler, default, undefined}]}` into
 //! `ac_tab`, so when `application:ensure_all_started(kernel)` ran
 //! `kernel:start/2 -> logger:add_handlers(kernel)` (kernel.erl:42), the default

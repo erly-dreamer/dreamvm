@@ -21,8 +21,8 @@ use dreamvm_cli::dev_cmd::{
     discover_new_dep_ebins, execute_terminal_shortcut, hot_mount_dep_ebin_on_node,
     parse_elixir_config_snapshot, parse_terminal_shortcut, render_dev_error_overlay_html,
 };
-use dreamvm_dev_reload::DevCompileDiagnostic;
 use dreamvm_host_runtime::dev::OwnedTerm;
+use dreamvm_host_runtime::dev_reload::DevCompileDiagnostic;
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use erly_symbols::Atom;

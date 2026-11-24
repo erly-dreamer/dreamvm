@@ -11,7 +11,7 @@ use dreamvm_core_exec::sim_cluster_multi::{
     MultiNodeSimCluster, SimHierarchyRng, SimProbeFailure, SimStreamTag, shrink_sim_counterexample,
 };
 use dreamvm_core_word::ATOM_OK;
-use dreamvm_logging::sim_reproducer::{
+use dreamvm_host_runtime::logging::sim_reproducer::{
     SimCounterexampleArtifact, SimFaultEntry, read_sim_reproducer, write_sim_reproducer,
 };
 use serde_json::json;

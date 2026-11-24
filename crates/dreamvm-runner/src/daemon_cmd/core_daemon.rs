@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use dreamvm::CoreVm;
-use dreamvm_config::VmConfig;
+#[cfg(feature = "distribution")]
+use dreamvm_cluster::NodeStartOptions;
 use dreamvm_core_code::{
     CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
-#[cfg(feature = "distribution")]
-use dreamvm_cluster::NodeStartOptions;
+use dreamvm_host_runtime::config::VmConfig;
+use dreamvm_host_runtime::core_vm::CoreVm;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
@@ -77,7 +77,7 @@ fn run_core_node_inner(
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
 
     if let Some(name) = config.node.as_deref()
-        && dreamvm_config::node_name_contradicts_domain(name, config.node_name_mode)
+        && dreamvm_host_runtime::config::node_name_contradicts_domain(name, config.node_name_mode)
     {
         return Err(DaemonError::exception(format!(
             "Can't set short node name!\nPlease check your configuration\n\
@@ -204,9 +204,9 @@ fn run_core_node_inner(
         }
     }
 
-    let unicode_stdio = dreamvm::host_locale_is_utf8();
+    let unicode_stdio = dreamvm_host_runtime::core_vm::host_locale_is_utf8();
     let mut cached_boot: Option<boot_cache::BootCacheSelection> = None;
-    let mut restored_image: Option<dreamvm::PrevalidatedBootImage> = None;
+    let mut restored_image: Option<dreamvm_host_runtime::core_vm::PrevalidatedBootImage> = None;
     if config.node.is_none() && config.dist.epmd.is_none() && config.dist.erl_dist_port.is_none() {
         let mut candidate_boot_args = boot_args.clone();
         if otp_level.as_deref().unwrap_or("notice") != config.logging.level {
@@ -652,7 +652,8 @@ fn run_core_node_inner(
 /// in milliseconds rounded up to a multiple of the intensity.
 #[cfg(feature = "distribution")]
 fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
-    let integer = |key: &str| match dreamvm_config::kernel_env_value(env_tuples, key) {
+    let integer = |key: &str| match dreamvm_host_runtime::config::kernel_env_value(env_tuples, key)
+    {
         Some(EtfTerm::Integer(n)) => Some(i64::from(*n)),
         Some(EtfTerm::SmallInteger(n)) => Some(i64::from(*n)),
         _ => None,
@@ -713,7 +714,8 @@ fn build_core_daemon_code_path(
         || !args.start.is_empty()
         || !config.boot.start_apps.is_empty()
         || has_release_layout
-        || dreamvm_config::kernel_env_value(env_tuples, "sync_nodes_timeout").is_some()
+        || dreamvm_host_runtime::config::kernel_env_value(env_tuples, "sync_nodes_timeout")
+            .is_some()
         || bundle.has_otp();
 
     let explicit_root_storage = extract_root_from_args(args)?;
@@ -812,29 +814,31 @@ fn build_core_daemon_code_path(
 /// `+pc` (the printable range the logging formatter honours).
 fn seed_vm_settings(
     settings: &dreamvm_resources::vm_settings::VmSettings,
-    flags: &dreamvm_config::VmFlags,
+    flags: &dreamvm_host_runtime::config::VmFlags,
 ) {
     use dreamvm_resources::vm_settings::{
         FilenameWarningMode, NativeNameEncoding, PrintableRange, WarningMapMode,
     };
     if let Some(mode) = flags.warning_map {
         settings.set_warning_map(match mode {
-            dreamvm_config::WarningMap::Warning => WarningMapMode::Warning,
-            dreamvm_config::WarningMap::Info => WarningMapMode::Info,
-            dreamvm_config::WarningMap::Error => WarningMapMode::Error,
+            dreamvm_host_runtime::config::WarningMap::Warning => WarningMapMode::Warning,
+            dreamvm_host_runtime::config::WarningMap::Info => WarningMapMode::Info,
+            dreamvm_host_runtime::config::WarningMap::Error => WarningMapMode::Error,
         });
     }
     // `+fna` and no flag leave the encoding to the locale probe, OTP's
     // ERL_FILENAME_UNKNOWN resolution; macOS, Windows, and Android default to
     // UTF-8 without probing.
     match flags.filename_encoding {
-        Some(dreamvm_config::FilenameEncoding::Latin1) => {
+        Some(dreamvm_host_runtime::config::FilenameEncoding::Latin1) => {
             settings.set_native_name_encoding(Some(NativeNameEncoding::Latin1));
         }
-        Some(dreamvm_config::FilenameEncoding::Utf8) => {
+        Some(dreamvm_host_runtime::config::FilenameEncoding::Utf8) => {
             settings.set_native_name_encoding(Some(NativeNameEncoding::Utf8));
         }
-        Some(dreamvm_config::FilenameEncoding::Auto) => settings.set_native_name_encoding(None),
+        Some(dreamvm_host_runtime::config::FilenameEncoding::Auto) => {
+            settings.set_native_name_encoding(None)
+        }
         None => {
             if cfg!(any(
                 target_os = "macos",
@@ -847,15 +851,19 @@ fn seed_vm_settings(
     }
     if let Some(mode) = flags.filename_warning_mode {
         settings.set_filename_warning_mode(Some(match mode {
-            dreamvm_config::FilenameWarningMode::Warning => FilenameWarningMode::Warning,
-            dreamvm_config::FilenameWarningMode::Ignore => FilenameWarningMode::Ignore,
-            dreamvm_config::FilenameWarningMode::Error => FilenameWarningMode::Error,
+            dreamvm_host_runtime::config::FilenameWarningMode::Warning => {
+                FilenameWarningMode::Warning
+            }
+            dreamvm_host_runtime::config::FilenameWarningMode::Ignore => {
+                FilenameWarningMode::Ignore
+            }
+            dreamvm_host_runtime::config::FilenameWarningMode::Error => FilenameWarningMode::Error,
         }));
     }
     if let Some(range) = flags.printable_range {
         settings.set_printable_range(match range {
-            dreamvm_config::PrintableRange::Unicode => PrintableRange::Unicode,
-            dreamvm_config::PrintableRange::Latin1 => PrintableRange::Latin1,
+            dreamvm_host_runtime::config::PrintableRange::Unicode => PrintableRange::Unicode,
+            dreamvm_host_runtime::config::PrintableRange::Latin1 => PrintableRange::Latin1,
         });
     }
 }
@@ -1137,7 +1145,10 @@ pub(crate) fn code_server_path_groups(
 fn boot_bindir(otp_root: &str, bundle: &RuntimeBundle) -> PathBuf {
     dreamvm_core_code::otp_bindir(Path::new(otp_root), bundle.otp_archive()).unwrap_or_else(|| {
         Path::new(otp_root)
-            .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
+            .join(format!(
+                "erts-{}",
+                dreamvm_host_runtime::config::PINNED_ERTS_VERSION
+            ))
             .join("bin")
     })
 }
@@ -1546,7 +1557,7 @@ pub(super) fn extract_async_threads(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
 ) -> Result<Option<u32>, DaemonError> {
-    use dreamvm_config::parse_vm_flags;
+    use dreamvm_host_runtime::config::parse_vm_flags;
 
     let flags = args.effective_flags(effective_vm_args)?;
     let synthetic = flags.combined_runtime_vm_args();
@@ -1757,7 +1768,11 @@ const SNAPSHOT_ELIXIR_EVAL_MODULES: &[&str] = &[
     "eval_bits",
 ];
 
-fn prewarm_module_list_parallel(vm: &dreamvm::CoreVm, code_path: &CodePath, mods: &[&str]) {
+fn prewarm_module_list_parallel(
+    vm: &dreamvm_host_runtime::core_vm::CoreVm,
+    code_path: &CodePath,
+    mods: &[&str],
+) {
     let max_workers = std::thread::available_parallelism().map_or(1, usize::from);
     let mut resolved_cows: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(mods.len());
     let atoms = vm.atoms();
@@ -1860,7 +1875,7 @@ fn capture_standard_boot_snapshot(
     profile: boot_cache::BootCacheProfile,
     bundle: &RuntimeBundle,
     unicode_stdio: bool,
-) -> Option<dreamvm::PrevalidatedBootImage> {
+) -> Option<dreamvm_host_runtime::core_vm::PrevalidatedBootImage> {
     let otp = bundle.otp_archive()?.clone();
     let bindir = boot_bindir(EMBEDDED_OTP_ROOT, bundle)
         .to_string_lossy()
@@ -1930,7 +1945,7 @@ fn capture_standard_boot_snapshot(
         .to_owned(),
     ]);
 
-    let cfg = dreamvm::CoreVmConfig {
+    let cfg = dreamvm_host_runtime::core_vm::CoreVmConfig {
         schedulers: 1,
         multi_threaded: false,
         max_turns: 1_000_000,
@@ -1941,7 +1956,7 @@ fn capture_standard_boot_snapshot(
         environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(std::ffi::OsString, std::ffi::OsString)>(),
         )),
-        slice_policy: dreamvm::CoreSlicePolicy::default(),
+        slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy::default(),
     };
     let mut vm = CoreVm::with_config(cfg);
     vm.configure_code_path(code_path.clone());
@@ -1985,7 +2000,7 @@ fn capture_standard_boot_snapshot(
         return None;
     }
     match vm.run_scheduled_etf("dreamvm_boot", "await_snapshot_ready", &[]) {
-        Ok(dreamvm::CoreExecOutcome::Value(_)) => {}
+        Ok(dreamvm_host_runtime::core_vm::CoreExecOutcome::Value(_)) => {}
         _ => return None,
     }
     match vm.capture_snapshot_before_listen() {
@@ -1998,7 +2013,7 @@ fn capture_standard_boot_snapshot(
 }
 
 fn prewarm_boot_and_elixir_modules(
-    vm: &dreamvm::CoreVm,
+    vm: &dreamvm_host_runtime::core_vm::CoreVm,
     code_path: &dreamvm_core_code::CodePath,
     otp_root_str: &str,
     boot_args: &[String],
@@ -2150,7 +2165,7 @@ pub(super) fn validate_preboot_vm_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
-    use dreamvm_config::report_unrecognized_vm_flags;
+    use dreamvm_host_runtime::config::report_unrecognized_vm_flags;
 
     let (_, unknown) = parse_effective_vm_flags(args, effective_vm_args)?;
     report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
@@ -2160,10 +2175,10 @@ pub(super) fn validate_preboot_vm_flags(
 fn parse_effective_vm_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
-) -> Result<(dreamvm_config::VmFlags, Vec<String>), DaemonError> {
+) -> Result<(dreamvm_host_runtime::config::VmFlags, Vec<String>), DaemonError> {
     let flags = args.effective_flags(effective_vm_args)?;
     let synthetic = flags.combined_runtime_vm_args();
-    dreamvm_config::parse_vm_flags_checked(&synthetic)
+    dreamvm_host_runtime::config::parse_vm_flags_checked(&synthetic)
         .map_err(|error| DaemonError::emulator_flag(error.to_string()))
 }
 
@@ -2187,7 +2202,7 @@ fn resolve_atom_limit(
     }
 }
 
-/// `+P` or `[scheduler] max_processes`, already range-checked by `dreamvm-config`.
+/// `+P` or `[scheduler] max_processes`, already range-checked by `dreamvm-host-runtime`.
 fn resolve_process_limit(
     requested: Option<u64>,
 ) -> Result<dreamvm_core_actor::ProcessLimit, DaemonError> {

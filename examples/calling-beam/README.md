@@ -100,7 +100,7 @@ DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
 mise exec -- cargo run --manifest-path examples/calling-beam/Cargo.toml
 ```
 
-The package has one dependency, `dreamvm-native`, with its default `beam`
+The package has one dependency, `dreamvm`, with its default `beam`
 feature. Nothing else is needed to call BEAM code from Rust.
 
 ## What to read

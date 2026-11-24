@@ -24,8 +24,10 @@ use dreamvm_core_exec::sim_replay::{
 };
 use dreamvm_core_exec::snapshot_cbor::format_pid_for_dump;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_logging::crashdump::{SnapshotTier, query_crashdump_value, read_crashdump};
-use dreamvm_logging::sim_reproducer::read_sim_reproducer;
+use dreamvm_host_runtime::logging::crashdump::{
+    SnapshotTier, query_crashdump_value, read_crashdump,
+};
+use dreamvm_host_runtime::logging::sim_reproducer::read_sim_reproducer;
 use serde_json::{Value, json};
 
 use crate::test_sim_cmd::collect_beam_blobs;

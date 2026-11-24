@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Child-command entry points for embedded applications.
 //!
 //! BEAM code often starts another language tool by name. Mix aliases may call
@@ -7,7 +9,7 @@
 //! the VM-owned environment.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
@@ -219,32 +221,65 @@ impl ChildCommandGuard {
 
 struct ChildCommandRoot {
     path: PathBuf,
-    directory: Mutex<Option<tempfile::TempDir>>,
+    cleaned: std::sync::atomic::AtomicBool,
 }
 
 impl ChildCommandRoot {
     fn create() -> Result<Arc<Self>, ChildCommandInstallError> {
-        let directory = tempfile::Builder::new()
-            .prefix("dreamvm-runtime-")
-            .tempdir()
-            .map_err(|source| ChildCommandInstallError::PrivateDirectory { source })?;
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut created_path = None;
+        for _ in 0..256 {
+            let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            let candidate = base.join(format!("dreamvm-runtime-{pid}-{nanos:09}-{seq}"));
+            let res = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(&candidate)
+                }
+            };
+            match res {
+                Ok(()) => {
+                    created_path = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => return Err(ChildCommandInstallError::PrivateDirectory { source }),
+            }
+        }
+        let path = created_path.ok_or_else(|| ChildCommandInstallError::PrivateDirectory {
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted private runtime directory candidates",
+            ),
+        })?;
         let root = Arc::new(Self {
-            path: directory.path().to_path_buf(),
-            directory: Mutex::new(Some(directory)),
+            path,
+            cleaned: std::sync::atomic::AtomicBool::new(false),
         });
         register(&root);
         Ok(root)
     }
 
     fn cleanup(&self) {
-        let directory = self
-            .directory
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(directory) = directory {
-            let _ = directory.close();
+        if !self.cleaned.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+}
+
+impl Drop for ChildCommandRoot {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 

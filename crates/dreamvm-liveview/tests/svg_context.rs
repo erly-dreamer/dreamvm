@@ -1,10 +1,10 @@
 //! Namespace composition is checked before native descriptor publication.
 #![forbid(unsafe_code)]
 
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
 use dreamvm_liveview::{ContentContext, RenderField, render_content, render_text};
-use dreamvm_native::imports::beam_module;
-use dreamvm_native::prelude::*;
 use std::time::Duration;
 
 #[derive(Assigns, Encode, Clone)]

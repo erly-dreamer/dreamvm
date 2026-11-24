@@ -374,9 +374,9 @@ pub(super) fn resolve_config(
         args.config.as_deref(),
         args.profile.as_deref(),
         if is_erlexec {
-            dreamvm_config::unified::SubcommandKind::Run
+            dreamvm_host_runtime::config::unified::SubcommandKind::Run
         } else {
-            dreamvm_config::unified::SubcommandKind::Daemon
+            dreamvm_host_runtime::config::unified::SubcommandKind::Daemon
         },
     )?;
     if is_erlexec && args.config.is_none() {
@@ -402,7 +402,7 @@ pub(super) fn resolve_config(
     // loud usage error (never a silent fall-back to the file/default mode, so
     // an operator asking for `external` is not silently given `auto`).
     let epmd_mode = match &args.epmd_mode {
-        Some(s) => match dreamvm_config::EpmdMode::parse_mode(s) {
+        Some(s) => match dreamvm_host_runtime::config::EpmdMode::parse_mode(s) {
             Some(mode) => Some(mode),
             None => {
                 return Err(DaemonError::usage(format!(
@@ -417,7 +417,7 @@ pub(super) fn resolve_config(
     // boot_mode has no explicit CLI flag (`--mode` is not a daemon flag);
     // it flows in from the forward-compat erl_flags / vm.args via projected_vm_args.
     let crashdump_format = args.crashdump_format.as_deref().and_then(|s| {
-        let fmt = dreamvm_config::CrashdumpFormat::parse(s);
+        let fmt = dreamvm_host_runtime::config::CrashdumpFormat::parse(s);
         if fmt.is_none() {
             eprintln!(
                 "warning: unknown --crashdump-format value {s:?}; \
@@ -429,7 +429,7 @@ pub(super) fn resolve_config(
     let slice_reductions = args
         .slice_reductions
         .as_deref()
-        .map(dreamvm_config::SlicePolicyConfig::parse)
+        .map(dreamvm_host_runtime::config::SlicePolicyConfig::parse)
         .transpose()
         .map_err(|e| DaemonError::usage(format!("--slice-reductions: {e}")))?;
     let explicit = CliOverrides {
@@ -539,9 +539,9 @@ pub(super) fn resolve_config(
         )?;
         &fallback
     };
-    let kernel_module = dreamvm_config::kernel_env_value(env, "epmd_module");
+    let kernel_module = dreamvm_host_runtime::config::kernel_env_value(env, "epmd_module");
     config.dist.epmd_module = if config.node.is_some() {
-        dreamvm_config::resolve_epmd_module(&epmd_args, kernel_module)
+        dreamvm_host_runtime::config::resolve_epmd_module(&epmd_args, kernel_module)
             .map_err(|error| DaemonError::usage(error.to_string()))?
     } else {
         // An unnamed boot does not consume registrar configuration. Preserve
@@ -563,7 +563,7 @@ pub(super) const LOGGING_LEVELS: &str =
     "emergency|alert|critical|error|warning|notice|info|debug|all|none";
 
 pub(super) fn validate_logging_level(level: &str) -> Result<(), DaemonError> {
-    if dreamvm_logging::Threshold::from_atom_name(level).is_some() {
+    if dreamvm_host_runtime::logging::Threshold::from_atom_name(level).is_some() {
         Ok(())
     } else {
         Err(DaemonError::usage(format!(
@@ -639,7 +639,8 @@ pub(super) fn command_logger_level(
 
     match value {
         EtfTerm::Atom(level)
-            if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>
+            if dreamvm_host_runtime::logging::Threshold::from_atom_name(level.as_str())
+                .is_some() =>
         {
             Ok(Some(level.as_str().to_owned()))
         }
@@ -685,7 +686,8 @@ pub(super) fn effective_sys_config_logger_level(
     match &effective {
         None => Ok(None),
         Some((_, EtfTerm::Atom(level)))
-            if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>
+            if dreamvm_host_runtime::logging::Threshold::from_atom_name(level.as_str())
+                .is_some() =>
         {
             Ok(Some(level.as_str().to_owned()))
         }
@@ -710,7 +712,7 @@ pub(super) fn collect_vm_args_flags(
     args: &DaemonArgs,
     vm_args_path: Option<&Path>,
 ) -> Result<VmFlags, DaemonError> {
-    use dreamvm_config::{
+    use dreamvm_host_runtime::config::{
         parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags_checked,
     };
 
@@ -894,12 +896,12 @@ pub(crate) fn raw_toml_uses_legacy_sections(text: &str) -> bool {
     })
 }
 
-/// Converts a resolved [`dreamvm_config::unified::ResolvedDreamConfig`] into a [`DreamToml`] file-rung
+/// Converts a resolved [`dreamvm_host_runtime::config::unified::ResolvedDreamConfig`] into a [`DreamToml`] file-rung
 /// structure so `vm.args`, `RELEASE_*`, `sys.config`, and CLI overrides layer cleanly on top.
 pub(crate) fn unified_resolved_to_dream_toml(
-    resolved: &dreamvm_config::unified::ResolvedDreamConfig,
+    resolved: &dreamvm_host_runtime::config::unified::ResolvedDreamConfig,
 ) -> DreamToml {
-    use dreamvm_config::unified::ConfigRung;
+    use dreamvm_host_runtime::config::unified::ConfigRung;
     let e = &resolved.effective;
     let is_non_default = |key: &str| {
         resolved
@@ -946,8 +948,8 @@ pub(crate) fn unified_resolved_to_dream_toml(
     dt.dist.tls_key = e.node_tls.as_ref().map(|tls| tls.key.clone());
     dt.dist.tls_ca = e.node_tls.as_ref().map(|tls| tls.ca.clone());
     dt.dist.tls_verify = e.node_tls.as_ref().map(|tls| match tls.verify {
-        dreamvm_config::DistTlsVerify::MutualAuth => "mutual".to_owned(),
-        dreamvm_config::DistTlsVerify::ServerAuth => "server".to_owned(),
+        dreamvm_host_runtime::config::DistTlsVerify::MutualAuth => "mutual".to_owned(),
+        dreamvm_host_runtime::config::DistTlsVerify::ServerAuth => "server".to_owned(),
     });
     dt.dist.epmd = e.epmd.map(|a| a.to_string());
     dt.dist.epmd_mode = is_non_default("node.epmd_mode")
@@ -968,9 +970,9 @@ pub(crate) fn unified_resolved_to_dream_toml(
 pub(crate) fn load_dream_toml_for_runtime(
     explicit: Option<&Path>,
     profile: Option<&str>,
-    subcommand: dreamvm_config::unified::SubcommandKind,
+    subcommand: dreamvm_host_runtime::config::unified::SubcommandKind,
 ) -> Result<DreamToml, DaemonError> {
-    use dreamvm_config::unified::{
+    use dreamvm_host_runtime::config::unified::{
         UnifiedCliOverrides, UnifiedDreamToml, UnifiedEnvOverrides, UnifiedResolveInputs,
         host_target_triple, resolve_unified,
     };
@@ -1074,7 +1076,7 @@ pub(super) fn load_dream_toml(explicit: Option<&Path>) -> Result<DreamToml, Daem
     load_dream_toml_for_runtime(
         explicit,
         None,
-        dreamvm_config::unified::SubcommandKind::Daemon,
+        dreamvm_host_runtime::config::unified::SubcommandKind::Daemon,
     )
 }
 

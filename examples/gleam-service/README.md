@@ -39,7 +39,7 @@ fn counter(init: &Init) -> ServiceSpec {
         Counter { owner: context.self_pid().clone(), count }
     }))
 }
-dreamvm_native::register_service!("gleam_counter_factory", counter);
+dreamvm::register_service!("gleam_counter_factory", counter);
 ```
 
 The type name matches the atom in

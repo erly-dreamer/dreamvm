@@ -18,14 +18,14 @@
 
 use std::collections::HashMap;
 
-use dreamvm_core_heap::etf_wire::{
-    CompletedDistFrame, TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT, TAG_SMALL_INTEGER_EXT,
-    TAG_SMALL_TUPLE_EXT,
-};
 use crate::core_dist::{
     ALTACT_FLG_EXIT, DOP_ALIAS_SEND, DOP_ALIAS_SEND_TT, DOP_ALTACT_SIG_SEND, DOP_REG_SEND,
     DOP_REG_SEND_TT, DOP_SEND, DOP_SEND_SENDER, DOP_SEND_SENDER_TT, DOP_SEND_TT,
     core_dist_ctrl_opcode_probe,
+};
+use dreamvm_core_heap::etf_wire::{
+    CompletedDistFrame, TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT, TAG_SMALL_INTEGER_EXT,
+    TAG_SMALL_TUPLE_EXT,
 };
 use erly_symbols::NodeName;
 

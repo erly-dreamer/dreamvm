@@ -1,33 +1,34 @@
 # `dreamvm-host-runtime`
 
-Layer: 8 (`crates/xtask/src/check_layers.rs`).
+Layer: 15 (`crates/xtask/src/check_layers.rs`; architectural Layer 9).
 
 ## Purpose
 
-`dreamvm-host-runtime` embeds a DREAM VM in a Rust application and runs Rust
-code as BEAM processes. It owns the VM handle (`Vm`, `VmConfig`, `Node`), the
-Rust process homes and their contexts, typed and raw gen_servers, Rust
-supervision trees, the embedded `init` and application boot, and the
-`dreamvm:` BEAM entry points that reach Rust code.
+`dreamvm-host-runtime` is DREAM's unified host composition and VM assembly crate.
+It embeds a DREAM VM in a Rust application (`Vm`, `VmConfig`, `Node`), drives
+Rust process homes, typed and raw `gen_server` services, and Rust supervision
+trees (`sdk`, `core_host`), and integrates the low-level bytecode VM (`core_vm`),
+multi-tenant sandboxed isolates (`isolate`), build-time `.rodata` boot images
+(`snapshot`), distributed `NamedVm` / `VmCluster` (`embedded_node`), unified
+`dream.toml` / `vm.args` / `sys.config` configuration (`config`), structured
+Erlang `logger` / `tracing` / CBOR crashdump encoding (`logging`), and dev-only
+pinned `dlopen` hot-reload (`dev_reload`).
 
-The crate composes behaviour that lives elsewhere. Actors, mailboxes, the pid
-directory and signal delivery are `dreamvm-core-actor`'s; BEAM execution and
-the scheduler pool are `dreamvm-core-exec`'s; term codecs and import
-registrations are `dreamvm-nif`'s; the stackful fiber context is
-`dreamvm-fiber`'s. This crate adds the composition needed to run them inside
-one embedded VM.
-
-Application authors depend on [`dreamvm-native`](dreamvm-native.md), which
-curates this crate's author-facing API. Direct dependencies are for VM
-assembly, host adapters (`dreamvm-node`, `dreamvm-cli`), and integration
-tests.
+Application authors depend on [`dreamvm`](dreamvm.md), which curates this
+crate's author-facing SDK across DREAM's four canonical compilation profiles.
+Direct dependencies are for VM assembly, deployed launchers
+([`dreamvm-runner`](dreamvm-runner.md), [`dreamvm-cli`](dreamvm-cli.md),
+[`dreamvm-build`](dreamvm-build.md)), and test infrastructure
+([`dreamvm-test`](dreamvm-test.md)).
 
 ## Feature levels
 
 | Feature | Adds |
 | --- | --- |
-| `native-processes` | `Vm`, `Node`, process homes, typed and raw gen_servers, supervision, introspection, shutdown, on `NativeActorPool` |
-| `beam` (default) | `native-processes`, plus the BEAM scheduler pool, eval and same-pid apply, code paths, runtime and application bundles, embedded `init` and application boot, ETS, file, socket and port subsystems, distribution seams, and the `dreamvm:` entry points |
+| `actors` | Pure-Rust `Vm`, `Node`, `AsyncTask` / `Thread` / `Service` homes, `TypedGenServer`, supervision, introspection, and shutdown (`0` BEAM bytecode loader/interpreter, `0` `corosensei`, `0` C dependencies) |
+| `cluster` | Distributed `NamedVm`, `VmCluster`, and `VmNodeExt` over [`dreamvm-cluster`](dreamvm-cluster.md) (`tls` and `quic` add PEM mTLS/TLS and QUIC transports; activates `dreamvm-cluster/beam-reload` when combined with `beam-core`) |
+| `beam-core` | Minimal embedded and sandboxed BEAM interpreter (`core_vm::CoreVm`, `isolate`, `snapshot`) with `tokio` off, `corosensei` off, and `ring` off |
+| `full` (default) | Full OTP 29 + Elixir + Cranelift JIT/AOT + `fiber` + `io` + `cluster` + `tls` + `config` + `logging` + `rustler-compat` + `dev-reload` (`native-processes` and `beam` remain supported compatibility aliases) |
 
 `beam` implies `native-processes`. With `beam` enabled, `VmConfig::native_only`
 still selects the native pool, and BEAM operations then report
@@ -438,8 +439,27 @@ returns `DistributionParts` with the local fun resolver and `system_logger`
 lookup. `install_external_subsystem_hooks` sets one upper-layer
 `CoreSubsystemHooks` in a `OnceLock`; `HostBeamSubsystems` forwards scheduler
 start and stop and process exits to it and returns it from `dist_delegate`.
-`dreamvm-node` installs its `NodeVmHooks` here; see the
-[node scope](dreamvm-node.md).
+`dreamvm-cluster` installs its `NodeVmHooks` here; see the
+[cluster scope](dreamvm-cluster.md).
+
+### Subsystem and VM modules (`core_vm`, `isolate`, `snapshot`, `embedded_node`, `config`, `logging`, `dev_reload`)
+
+- `src/core_vm.rs`: low-level multi-scheduler BEAM virtual machine (`CoreVm` /
+  `SnapshotVm`), `CodePath` autoloading, `boot_through_init`, and `CoreJitBackend`
+  hooks.
+- `src/isolate.rs`: multi-tenant sandboxed `CoreVm` isolates, `IsolateMemoryQuota`,
+  `IsolateFuelBudget`, `VirtualIoRealm`, `SignedCodeVerifier`, and `IsolateBridge`.
+- `src/snapshot.rs`: SHA-256-verified binary and `64 B`-aligned `.rodata`
+  `PrevalidatedBootImage` capture and zero-copy restoration.
+- `src/embedded_node.rs` (`feature = "cluster"`): `NamedVm`, `VmCluster`, and
+  `VmNodeExt` pairing an embedded `Vm` with [`dreamvm-cluster`](dreamvm-cluster.md).
+- `src/config/`: unified `dream.toml`, `vm.args`, `sys.config`, and `.app`
+  configuration loading and 8-rung precedence resolution (`feature = "config"`).
+- `src/logging/`: OTP `logger` handler bridge, `tracing` subscriber and file
+  rotation, and CBOR/text crashdump readers and writers (`feature = "logging"`).
+- `src/dev_reload/`: dev-only `64 B` `.dreamvm_abi_stamp`, `RTLD_NODELETE`
+  `dlopen` leaf `cdylib` hot-reload, and `SCM_RIGHTS` listener handoff (`ADR 0066`,
+  `feature = "dev-reload"`).
 
 ### Smaller modules
 
@@ -494,12 +514,11 @@ stop.
 - **The fiber context API.** [`dreamvm-fiber`](dreamvm-fiber.md).
 - **Code loading, bundles, and code paths.**
   [`dreamvm-core-code`](dreamvm-core-code.md).
-- **Distribution, EPMD, and named embedded VMs.**
-  [`dreamvm-node`](dreamvm-node.md).
-- **Native `os_mon` workers.** Provided by [`dreamvm`](dreamvm.md) and
-  [`dreamvm-bif-io`](dreamvm-bif-io.md) (`os-mon` feature) through
-  `NativeChildAttachment`.
-- **The public SDK facade.** [`dreamvm-native`](dreamvm-native.md).
+- **Distribution wire framing, EPMD, and peer coordination.**
+  [`dreamvm-cluster`](dreamvm-cluster.md).
+- **Native `os_mon` workers.** Provided by [`dreamvm-bif-io`](dreamvm-bif-io.md)
+  (`os-mon` feature) through `NativeChildAttachment`.
+- **The public SDK facade.** [`dreamvm`](dreamvm.md).
 - **`pg` and `global`.** OTP's own `pg.beam` and `global.beam` serve them
   (`tests/pg_beam_membership.rs`, `tests/global_beam_names.rs`).
 
@@ -533,9 +552,11 @@ Durable product work belongs in the [backlog](../process/backlog.md) or the
 
 ## Runtime stance
 
-`#![forbid(unsafe_code)]`. Process bodies and async initializers run inside
-the VM's Tokio context. Synchronous APIs are for host threads, and async APIs
-run them on `spawn_blocking`.
+`#![deny(unsafe_code)]` at crate root, with `#![forbid(unsafe_code)]` across
+every submodule except the single `< 150`-line audited `src/dev_reload/dlopen_ffi.rs`
+module (`ADR 0066`, compiled only on Unix debug builds when `dev-reload` is
+enabled). Process bodies and async initializers run inside the VM's Tokio
+context when `tokio` is enabled, or on `std::sync` primitives in `beam-core`.
 
 ## Verification
 

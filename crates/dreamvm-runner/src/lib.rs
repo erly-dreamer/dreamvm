@@ -3,7 +3,7 @@
 //!
 //! Application binaries emitted by `dreamvm build` link `dreamvm-runner` rather than
 //! the developer workstation CLI (`dreamvm-cli`), keeping `syn`, `proc-macro2`,
-//! `ureq`, `tar`, `zip`, `dreamvm-build`, `dreamvm-dev-reload`, and embedded SDK
+//! `ureq`, `tar`, `zip`, `dreamvm-build`, `dreamvm-host-runtime`, and embedded SDK
 //! source archives out of deployed executables.
 //!
 //! ```no_run
@@ -68,22 +68,22 @@ pub fn register_build_info(info: BuildInfo) {
 }
 
 #[cfg(feature = "beam-core")]
-pub use dreamvm::PrevalidatedBootImage;
-#[cfg(feature = "beam-core")]
 pub use dreamvm_core_code::{
     ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
+#[cfg(feature = "beam-core")]
+pub use dreamvm_host_runtime::core_vm::PrevalidatedBootImage;
 
 /// Internal runtime re-exports referenced by `dreamvm build --snapshot`-generated `boot_snapshot.rs`.
 #[cfg(feature = "beam-core")]
 #[doc(hidden)]
 pub mod __snapshot_rt {
-    pub use dreamvm::{
+    pub use dreamvm_core_code::Insn;
+    pub use dreamvm_core_word::RawWord;
+    pub use dreamvm_host_runtime::core_vm::{
         AlignedBytes, AlignedInsns, AlignedWords, PrevalidatedBootImage, StaticActorOldSpec,
         StaticBootImageSpec, StaticModuleSpec,
     };
-    pub use dreamvm_core_code::Insn;
-    pub use dreamvm_core_word::RawWord;
 }
 
 /// Internal runtime re-exports referenced by `dreamvm build --codegen aot*`-generated `aot_modules.rs`.
@@ -1187,8 +1187,10 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
 fn initialize_runtime_support() {
     static LOG_BRIDGE: std::sync::Once = std::sync::Once::new();
     LOG_BRIDGE.call_once(|| {
-        if dreamvm_logging::install_log_bridge(dreamvm_logging::DreamLogBridge::for_current_vm())
-            .is_err()
+        if dreamvm_host_runtime::logging::install_log_bridge(
+            dreamvm_host_runtime::logging::DreamLogBridge::for_current_vm(),
+        )
+        .is_err()
         {
             tracing::debug!("leaving the existing process-global Rust logger installed");
         }
@@ -1576,8 +1578,10 @@ fn resolve_vm_config(
     profile: Option<&str>,
     log_level: Option<String>,
     slice_reductions: Option<String>,
-) -> Result<dreamvm_config::VmConfig, String> {
-    use dreamvm_config::{CliOverrides, EnvOverrides, SlicePolicyConfig, VmFlags, resolve};
+) -> Result<dreamvm_host_runtime::config::VmConfig, String> {
+    use dreamvm_host_runtime::config::{
+        CliOverrides, EnvOverrides, SlicePolicyConfig, VmFlags, resolve,
+    };
 
     let slice_policy = slice_reductions
         .as_deref()
@@ -1588,7 +1592,7 @@ fn resolve_vm_config(
     let file = daemon_cmd::config::load_dream_toml_for_runtime(
         config,
         profile,
-        dreamvm_config::unified::SubcommandKind::Run,
+        dreamvm_host_runtime::config::unified::SubcommandKind::Run,
     )
     .map_err(|e| e.to_string())?;
     let cli = CliOverrides {
@@ -1598,7 +1602,7 @@ fn resolve_vm_config(
     };
     let env = EnvOverrides::from_env().map_err(|error| error.to_string())?;
     let cfg = resolve(&cli, &env, &file, &VmFlags::default());
-    if dreamvm_logging::Threshold::from_atom_name(&cfg.logging.level).is_none() {
+    if dreamvm_host_runtime::logging::Threshold::from_atom_name(&cfg.logging.level).is_none() {
         return Err(format!(
             "log level must be one of emergency|alert|critical|error|warning|notice|info|debug|all|none, got {:?}",
             cfg.logging.level
@@ -1610,17 +1614,19 @@ fn resolve_vm_config(
 
 #[cfg(feature = "beam-std")]
 pub(crate) fn logging_file_target(
-    logging: &dreamvm_config::LoggingConfig,
-) -> Option<dreamvm_logging::FileTarget> {
+    logging: &dreamvm_host_runtime::config::LoggingConfig,
+) -> Option<dreamvm_host_runtime::logging::FileTarget> {
     logging
         .file
         .as_ref()
-        .map(|path| dreamvm_logging::FileTarget {
+        .map(|path| dreamvm_host_runtime::logging::FileTarget {
             path: path.clone(),
-            rotation: logging.rotation.map(|r| dreamvm_logging::Rotation {
-                max_no_bytes: r.max_no_bytes,
-                max_no_files: r.max_no_files,
-            }),
+            rotation: logging
+                .rotation
+                .map(|r| dreamvm_host_runtime::logging::Rotation {
+                    max_no_bytes: r.max_no_bytes,
+                    max_no_files: r.max_no_files,
+                }),
         })
 }
 
@@ -1678,11 +1684,11 @@ fn cmd_run(
 
     {
         let format = if vm_config.logging.format.eq_ignore_ascii_case("json") {
-            dreamvm_logging::Format::Json
+            dreamvm_host_runtime::logging::Format::Json
         } else {
-            dreamvm_logging::Format::Text
+            dreamvm_host_runtime::logging::Format::Text
         };
-        dreamvm_logging::init_with_target(
+        dreamvm_host_runtime::logging::init_with_target(
             format,
             &vm_config.logging.level,
             logging_file_target(&vm_config.logging),

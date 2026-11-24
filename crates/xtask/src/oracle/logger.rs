@@ -53,7 +53,7 @@ pub fn gen_logger_oracle() -> Result<(), String> {
     eprintln!("gen-logger-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(
         "gen-logger-oracle: to regenerate after an OTP bump, update \
-         crates/dreamvm-logging/tests/oracles/logger_oracle.toml manually and \
+         crates/dreamvm-host-runtime/tests/oracles/logger_oracle.toml manually and \
          bump the provenance block. See ADR 0008."
     );
     Ok(())

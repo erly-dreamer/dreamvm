@@ -37,7 +37,7 @@ The example is also an automated test:
 cargo test --manifest-path examples/native-counter/Cargo.toml
 ```
 
-The manifest enables only `dreamvm-native`'s `native-processes` feature. That
+The manifest enables only `dreamvm`'s `actors` feature. That
 keeps pids, mailboxes, links, monitors, supervision, and Rust process homes
 without linking the BEAM bytecode engine, BIFs, ETS, ports, distribution, or
 code loading. Enable the default `beam` feature when the application also needs

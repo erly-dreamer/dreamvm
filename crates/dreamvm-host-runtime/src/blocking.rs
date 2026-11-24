@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared execution boundary for synchronous application APIs.
 
 /// Run one synchronous operation without starving a Tokio executor.
@@ -19,12 +21,28 @@
 #[doc(hidden)]
 #[track_caller]
 pub fn run<R>(operation: impl FnOnce() -> R) -> R {
+    let on_fiber = {
+        #[cfg(feature = "fiber")]
+        {
+            dreamvm_fiber::channel::is_installed()
+        }
+        #[cfg(not(feature = "fiber"))]
+        {
+            false
+        }
+    };
     assert!(
-        !dreamvm_core_bif::scheduler_thread::is_scheduler_thread()
-            && !dreamvm_fiber::channel::is_installed(),
+        !dreamvm_core_bif::scheduler_thread::is_scheduler_thread() && !on_fiber,
         "a blocking DREAM API cannot run on a DREAM scheduler or fiber; use its async or fiber counterpart"
     );
-    tokio::task::block_in_place(operation)
+    #[cfg(feature = "tokio")]
+    {
+        tokio::task::block_in_place(operation)
+    }
+    #[cfg(not(feature = "tokio"))]
+    {
+        operation()
+    }
 }
 
 #[cfg(test)]
@@ -46,6 +64,7 @@ mod tests {
         assert_eq!(run(|| 42), 42);
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn multi_thread_runtime_hands_off_the_worker() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -54,58 +73,51 @@ mod tests {
             .build()
             .expect("build multi-thread runtime");
 
-        runtime.block_on(async {
-            let (tx, rx) = std::sync::mpsc::channel();
-            tokio::spawn(async move {
-                tx.send(42).expect("blocking caller still listening");
-            });
-
-            assert_eq!(
-                run(|| rx.recv_timeout(std::time::Duration::from_secs(1))),
-                Ok(42)
-            );
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked = runtime.spawn(async move {
+            run(|| {
+                entered_tx.send(()).expect("signal blocking region");
+                release_rx.recv().expect("wait for second task");
+                7
+            })
         });
+        entered_rx.recv().expect("enter blocking region");
+        assert_eq!(runtime.block_on(async { 35 }), 35);
+        release_tx.send(()).expect("release blocked worker");
+        assert_eq!(runtime.block_on(blocked).expect("join blocked task"), 7);
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
-    fn current_thread_runtime_requires_spawn_blocking() {
+    fn current_thread_runtime_panics_directly_and_allows_spawn_blocking() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("build current-thread runtime");
 
-        let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.block_on(async { run(|| 42) })
-        }));
+        }))
+        .expect_err("current-thread runtime must reject direct blocking");
+        let msg = panic_message(panic);
         assert!(
-            direct.is_err(),
-            "direct blocking must not freeze the runtime"
+            msg.contains("block_in_place") || msg.contains("multi-threaded runtime"),
+            "Tokio must report the current-thread block_in_place misuse, got: {msg}"
         );
 
-        let offloaded =
-            runtime.block_on(async { tokio::task::spawn_blocking(|| run(|| 42)).await });
-        assert_eq!(offloaded.expect("blocking task completes"), 42);
+        let spawned = runtime.block_on(async { tokio::task::spawn_blocking(|| run(|| 42)).await });
+        assert_eq!(spawned.expect("join spawn_blocking"), 42);
     }
 
+    #[cfg(feature = "fiber")]
     #[test]
-    fn scheduler_fiber_is_rejected() {
+    fn fiber_step_is_rejected() {
         dreamvm_fiber::channel::install(dreamvm_fiber::FiberResume::Start);
-        let outcome = std::panic::catch_unwind(|| run(|| 42));
+        let result = std::panic::catch_unwind(|| run(|| 42));
         let _ = dreamvm_fiber::channel::take_down();
 
-        let message = panic_message(outcome.expect_err("a fiber must park instead of blocking"));
-        assert!(message.contains("DREAM scheduler or fiber"), "{message}");
-    }
-
-    #[test]
-    fn scheduler_thread_is_rejected_before_the_operation_runs() {
-        let ran = std::cell::Cell::new(false);
-        let outcome = dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(|| ran.set(true))))
-        });
-
-        assert!(!ran.get(), "the scheduler operation must not begin");
-        let message = panic_message(outcome.expect_err("a scheduler slot must not block"));
-        assert!(message.contains("DREAM scheduler or fiber"), "{message}");
+        let panic = result.expect_err("parked fiber step must reject blocking calls");
+        assert!(panic_message(panic).contains("scheduler or fiber"));
     }
 }

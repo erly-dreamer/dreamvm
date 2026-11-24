@@ -3,7 +3,7 @@
 //! `cargo xtask surface-inventory --write` renders
 //! `docs/reference/rust-sdk/surface-inventory.md` from the implementation.
 //! Without `--write`, the command checks the committed page and requires every
-//! public `dreamvm:*` function and `dreamvm-native` module to name a stability
+//! public `dreamvm:*` function and `dreamvm` module to name a stability
 //! tier.
 //!
 //! ## Where each fact comes from
@@ -14,9 +14,9 @@
 //!   rustdoc tag supplies the tier. Loader-only private NIF helpers are not a
 //!   public surface.
 //!
-//! - The Rust SDK surface comes from `dreamvm-native/src/lib.rs`: each public
+//! - The Rust SDK surface comes from `dreamvm/src/lib.rs`: each public
 //!   module, its `Stability:` rustdoc tag, and its re-exported items in the
-//!   default `beam` composition. Doc-hidden
+//!   default `full` composition. Doc-hidden
 //!   macro plumbing is excluded.
 //!
 //! The prelude is a curated subset of the non-internal modules. The check keeps
@@ -29,10 +29,8 @@
 //! appear in the source scan. This catches registered BIFs that the attribute
 //! scan missed or that lack a tier.
 //!
-//! `dreamvm-logging` is not linked into xtask, so its `dreamvm_internal`
-//! verb is covered by the source scan only. `dreamvm:*` and
-//! `dreamvm-bif-erlang`'s `dreamvm_internal:connect_node/1` live in the
-//! linked registry.
+//! `dreamvm-host-runtime`'s `logging` module is linked into xtask, so both
+//! `dreamvm:*` and `dreamvm_internal:*` verbs live in the linked registry.
 
 use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,7 +101,7 @@ struct SdkSurface {
 /// Entry point for `cargo xtask surface-inventory`.
 ///
 /// Scans the workspace for BEAM-visible verbs and
-/// the `dreamvm-native` SDK surface, then renders
+/// the `dreamvm` SDK surface, then renders
 /// `docs/reference/rust-sdk/surface-inventory.md`. With `write`, the rendered page
 /// replaces the committed one; without it, the committed page must already
 /// match and every public item must name a stability tier.
@@ -573,7 +571,7 @@ fn enforce_prelude_is_owned(
         return Ok(());
     }
     Err(format!(
-        "the curated dreamvm-native prelude contains names with no non-internal \
+        "the curated dreamvm prelude contains names with no non-internal \
          owning module: {}. Re-export each from its named module or remove it \
          from the prelude.",
         unowned.join(", ")
@@ -585,7 +583,7 @@ fn enforce_prelude_is_owned(
 // ---------------------------------------------------------------------------
 
 fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
-    let path = root.join("crates/dreamvm-native/src/lib.rs");
+    let path = root.join("crates/dreamvm/src/lib.rs");
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let parsed: syn::File =
@@ -689,7 +687,7 @@ fn enforce_no_internal_env_markers(modules: &[SdkModule]) -> Result<(), String> 
         return Ok(());
     }
     Err(format!(
-        "dreamvm-native::env exposes runtime-only suspension scaffolding: {}. \
+        "dreamvm::env exposes runtime-only suspension scaffolding: {}. \
          Application code cannot construct a suspendable Env; use Fiber for \
          suspend-and-resume code or finish that capability before exporting it.",
         leaked.join(", ")
@@ -713,7 +711,7 @@ fn deduplicate_sdk_items(exported: Vec<RustItem>) -> Vec<RustItem> {
 
 fn sdk_origin(origin: String) -> String {
     if origin == "crate" {
-        "dreamvm_native".to_owned()
+        "dreamvm".to_owned()
     } else {
         origin
     }
@@ -756,7 +754,8 @@ fn selected_default_cfg(meta: &syn::Meta) -> Option<bool> {
                 return None;
             };
             match feature.value().as_str() {
-                "beam" => Some(true),
+                "full" | "beam" | "beam-core" | "actors" | "cluster" | "tls" | "fiber"
+                | "tokio" | "crypto" => Some(true),
                 _ => None,
             }
         }
@@ -853,7 +852,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(
         s,
         "This page lists DREAM's BEAM-visible extensions and the public items\n\
-         re-exported by `dreamvm-native` in its default selected build. Each\n\
+         re-exported by `dreamvm` in its default selected build. Each\n\
          entry names its current stability tier and owning subsystem. For\n\
          compatibility with OTP's existing surface,\n\
          see [BEAM compatibility](../beam-compat-matrix.md)."
@@ -898,20 +897,20 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     // --- SDK ---
     let _ = writeln!(
         s,
-        "## The Rust SDK surface: `dreamvm-native` ({sdk_items} items, {} modules)",
+        "## The Rust SDK surface: `dreamvm` ({sdk_items} items, {} modules)",
         modules.len()
     );
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "`dreamvm-native` assembles its application API from re-exports, so the\n\
+        "`dreamvm` assembles its application API from re-exports, so the\n\
          crate an item comes from is the subsystem that owns it. Doc-hidden\n\
          macro plumbing is not part of this inventory."
     );
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "`use dreamvm_native::prelude::*` names {prelude_items} common-path items.\n\
+        "`use dreamvm::prelude::*` names {prelude_items} common-path items.\n\
          The named modules below remain the complete facade."
     );
     let _ = writeln!(s);
@@ -926,7 +925,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
         let item_label = if m.items.len() == 1 { "item" } else { "items" };
         let _ = writeln!(
             s,
-            "### `dreamvm_native::{}` (tier `{}`, {} {item_label})",
+            "### `dreamvm::{}` (tier `{}`, {} {item_label})",
             m.name,
             m.tier,
             m.items.len()
@@ -1318,7 +1317,7 @@ mod tests {
 
     #[test]
     fn sdk_scan_names_facade_owned_items() {
-        assert_eq!(sdk_origin("crate".to_owned()), "dreamvm_native");
+        assert_eq!(sdk_origin("crate".to_owned()), "dreamvm");
         assert_eq!(sdk_origin("erly_symbols".to_owned()), "erly_symbols");
     }
 }

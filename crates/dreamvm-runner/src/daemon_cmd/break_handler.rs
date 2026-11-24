@@ -17,10 +17,10 @@ use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use dreamvm_config::BreakMode;
 use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory, SignalEnvelope};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_host_runtime::config::BreakMode;
 use dreamvm_resources::os_signal::{Disposition, OsSignal, OsSignalOwner, SignalTrap};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 
@@ -200,7 +200,7 @@ fn do_break(state: &BreakState) {
                     None,
                     None,
                     None,
-                    dreamvm_config::CrashdumpFormat::Text,
+                    dreamvm_host_runtime::config::CrashdumpFormat::Text,
                 );
                 // ERTS_ERROR_EXIT: the crash dump, then abort().
                 dreamvm_bif_stdlib::prim_tty::force_restore_tty();
@@ -232,7 +232,7 @@ fn do_break(state: &BreakState) {
             b'v' => {
                 print(&format!(
                     "Erlang (BEAM) emulator version {}\n",
-                    dreamvm_config::PINNED_ERTS_VERSION
+                    dreamvm_host_runtime::config::PINNED_ERTS_VERSION
                 ));
                 return;
             }

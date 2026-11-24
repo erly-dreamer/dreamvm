@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 //! `dreamvm:spawn_native/2,3`: BEAM code starts Rust children by type atom.
 //!
-//! `dreamvm_native::register_service!` links a [`CompiledNativeChildRegistration`]
+//! `dreamvm::register_service!` links a [`CompiledNativeChildRegistration`]
 //! into the executable. A VM runtime can also provide its own Rust children
 //! through [`VmNativeChildren`], such as the command-line engine's native
 //! `os_mon` workers. Every VM that runs BEAM code registers one
@@ -61,7 +63,7 @@ pub type PrepareRegisteredServiceFn = fn(
     u32,
 ) -> Result<ServiceSpec, CoreDecodeError>;
 
-/// Link-time registration entry created by `dreamvm_native::register_service!`.
+/// Link-time registration entry created by `dreamvm::register_service!`.
 pub struct CompiledNativeChildRegistration {
     /// Exact type atom name passed to `dreamvm:spawn_native/2,3`.
     pub name: &'static str,
@@ -71,7 +73,7 @@ pub struct CompiledNativeChildRegistration {
 
 inventory::collect!(CompiledNativeChildRegistration);
 
-/// Helper invoked by `dreamvm_native::register_service!` to decode initialization
+/// Helper invoked by `dreamvm::register_service!` to decode initialization
 /// arguments through [`BeamDecode`] and produce a [`ServiceSpec`].
 ///
 /// # Errors
@@ -207,7 +209,7 @@ impl Drop for NativeChildHost {
 ///
 /// The `dreamvm` command-line engine runs BEAM code on its own VM. Attaching
 /// gives that VM's `dreamvm:spawn_native/2,3` calls the services linked in
-/// through `dreamvm_native::register_service!` plus the engine's own
+/// through `dreamvm::register_service!` plus the engine's own
 /// `vm_children`. Keep the attachment alive for as long as the VM runs BEAM
 /// code; dropping it stops the attached Rust host.
 pub struct NativeChildAttachment {

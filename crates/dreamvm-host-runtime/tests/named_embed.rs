@@ -1,15 +1,15 @@
-#![cfg(feature = "cluster")]
-use dreamvm_host_runtime::VmNodeExt;
-#![forbid(unsafe_code)]
 //! Named-node EPMD strategy, registration reporting, and port-release contracts.
+
+#![cfg(feature = "cluster")]
+#![forbid(unsafe_code)]
 
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
+use dreamvm_cluster::{EpmdOwnership, EpmdStartError, EpmdStrategy};
 use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedNodeError, NamedVm};
-use dreamvm_cluster::{EpmdOwnership, EpmdStartError, EpmdStrategy, VmNodeExt};
+use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig, VmNodeExt};
 use erly_epmd::tokio::EpmdClient;
 use erly_symbols::NodeName;
 

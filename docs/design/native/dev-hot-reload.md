@@ -3,8 +3,8 @@
 Status: Current.
 
 Governed by [ADR 0066](../../decisions/0066-dev-only-pinned-dlopen-reload-boundary.md)
-and owned across Layer 8 ([`dreamvm-dev-reload`](../../crates/dreamvm-dev-reload.md))
-and Layer 9 ([`dreamvm-cli`](../../crates/dreamvm-cli.md), `src/dev_cmd.rs`).
+and owned across [`dreamvm-host-runtime`](../../crates/dreamvm-host-runtime.md) (`dev_reload`)
+and [`dreamvm-cli`](../../crates/dreamvm-cli.md) (`src/dev_cmd.rs`).
 
 ## Architectural goals
 

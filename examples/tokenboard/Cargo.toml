@@ -7,7 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-dreamvm-native = { path = "../../crates/dreamvm-native" }
+dreamvm = { path = "../../crates/dreamvm" }
 dreamvm-liveview = { path = "../../crates/dreamvm-liveview" }
 
 [dev-dependencies]

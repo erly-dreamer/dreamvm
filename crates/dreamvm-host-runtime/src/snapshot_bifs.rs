@@ -1,5 +1,7 @@
+#![forbid(unsafe_code)]
+
 //! Observability & native introspection BIFs:
-//! - `dreamvm:snapshot/1`: live bounded CBOR VM snapshot sharing the [`dreamvm_logging::CrashDump`] schema.
+//! - `dreamvm:snapshot/1`: live bounded CBOR VM snapshot sharing the `erly_crashdump::cbor::CrashDump` schema.
 //! - `dreamvm:incident_info/1`: retrieve a crash-frozen [`dreamvm_core_actor::IncidentRecord`] by `IncidentId`.
 //! - `dreamvm_native:info/0,1`: rich native process introspection (`OriginAlloc` `rust_heap_bytes`,
 //!   `vm_heap_bytes`, `suspend_point`, `held_resources`, and grouped cohort summaries).
@@ -14,9 +16,9 @@ use dreamvm_core_exec::snapshot_cbor::{
     SnapshotOptions, encode_live_snapshot_cbor, format_pid_for_dump,
 };
 use dreamvm_core_word::RawWord;
-use dreamvm_logging::crashdump::SnapshotTier;
 use dreamvm_resources::core_resource::CorePid;
 use dreamvm_resources::{resource_detailed_info_all, resource_detailed_info_one};
+use erly_crashdump::cbor::SnapshotTier;
 
 use crate::native_children::NativeChildHost;
 
@@ -278,7 +280,7 @@ fn impl_dreamvm_native_resource_info_1<'call>(
 }
 
 /// `dreamvm:snapshot/1`: capture a bounded live VM snapshot encoded in the canonical
-/// [`dreamvm_logging::CrashDump`] CBOR schema (`{ok, CborBin}`).
+/// [`erly_crashdump::cbor::CrashDump`] CBOR schema (`{ok, CborBin}`).
 ///
 /// Options map keys (all optional):
 /// - `tier => summary | section | full`

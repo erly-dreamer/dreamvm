@@ -1,7 +1,7 @@
 //! Native SDK codecs preserve the same structural wire values as `Field`.
 
 use crate::{Component, InternalRoute, KeyedRows, RowKey, SvgNumber, Translate, ViewBox};
-use dreamvm_native::codec::{
+use dreamvm::codec::{
     BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
 };
 

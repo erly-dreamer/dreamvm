@@ -9729,6 +9729,7 @@ impl SchedulerShard {
         reduction_budget: u32,
         custom_beam: Option<&mut CustomBeamFn<'a>>,
     ) -> bool {
+        self.refresh_code_view();
         self.drain_spawns_and_signals();
 
         let shard_dir = &self.dir.shards[self.sched_id as usize];

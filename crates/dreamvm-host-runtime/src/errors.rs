@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Errors from calling, sending to, and waiting on processes.
 //!
 //! These mirror what OTP code observes: a call to a process that is gone ends

@@ -35,11 +35,11 @@ use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 pub mod genserver;
 #[cfg(feature = "native-processes")]
 pub mod substrate;
-#[cfg(feature = "native-processes")]
-pub mod supervisor;
 #[cfg(all(test, feature = "native-processes"))]
 #[path = "../tests/support/substrate_conformance/mod.rs"]
 pub(crate) mod substrate_conformance;
+#[cfg(feature = "native-processes")]
+pub mod supervisor;
 
 /// A process's reductions per time slice (`CONTEXT_REDS`, erl_vm.h): the
 /// budget every scheduler turn starts from.

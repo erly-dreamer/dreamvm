@@ -14,7 +14,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 

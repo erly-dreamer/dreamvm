@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure-Rust multi-scheduler actor pool built directly on `dreamvm-core-actor`
 //! (`PidSlotDirectory`, `Actor`, `LocalTimerWheel`, `SignalEnvelope`, and
 //! `OriginAlloc<Processes>`).

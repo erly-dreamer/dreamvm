@@ -186,7 +186,7 @@ The main ownership points are:
 - [`crates/dreamvm-bif-io/src/os_mon`](../../../crates/dreamvm-bif-io/src/os_mon) contains the
   `/proc` parsers, utilization math, disk enumeration, term builders, and the
   native `os_mon` BIFs.
-- [`CoreVm`](../../../crates/dreamvm/src/core_vm.rs) hosts `CoreOsMonService`
+- [`CoreVm`](../../../crates/dreamvm-host-runtime/src/core_vm.rs) hosts `CoreOsMonService`
   for supervised OTP `os_mon` applications (`cpu_sup`, `memsup`, `disksup`, and
   `alarm_handler`).
 - [`vm_settings.rs`](../../../crates/dreamvm-resources/src/vm_settings.rs) and

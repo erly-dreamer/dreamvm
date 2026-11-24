@@ -3,10 +3,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dreamvm_native::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
-use dreamvm_native::codec::{Encode, RawWord, encode_to_bif_ctx};
-use dreamvm_native::imports::beam_module;
-use dreamvm_native::prelude::*;
+use dreamvm::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
+use dreamvm::codec::{Encode, RawWord, encode_to_bif_ctx};
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 // An observation of the error hook, not the handler's state. That state is

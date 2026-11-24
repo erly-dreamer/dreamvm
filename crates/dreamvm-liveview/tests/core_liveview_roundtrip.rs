@@ -10,23 +10,23 @@
 
 #![forbid(unsafe_code)]
 
-use dreamvm_liveview::lookup_core_liveview_bif;
-use dreamvm_liveview::prelude::*;
-use dreamvm_native::__private::TurnByteScratch;
-use dreamvm_native::__private::core_bif::{
+use dreamvm::__private::TurnByteScratch;
+use dreamvm::__private::core_bif::{
     BifCtx, BifErr, BifVal, CoreBifEnv, CoreBifFn, RegionOwnerBifExt,
 };
-use dreamvm_native::__private::core_heap::RegionOwner;
-use dreamvm_native::__private::core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_native::__private::core_heap::ets::EtsRegistry;
-use dreamvm_native::__private::core_heap::flatmap::alloc_flatmap_pairs_raw;
-use dreamvm_native::__private::core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_native::__private::core_heap::region::TurnRead;
-use dreamvm_native::__private::core_word::{
+use dreamvm::__private::core_heap::RegionOwner;
+use dreamvm::__private::core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm::__private::core_heap::ets::EtsRegistry;
+use dreamvm::__private::core_heap::flatmap::alloc_flatmap_pairs_raw;
+use dreamvm::__private::core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm::__private::core_heap::region::TurnRead;
+use dreamvm::__private::core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
     TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_native::codec::{Decode, TurnDecoder};
+use dreamvm::codec::{Decode, TurnDecoder};
+use dreamvm_liveview::lookup_core_liveview_bif;
+use dreamvm_liveview::prelude::*;
 
 // Deliberately declared out of lexical order (`zebra`, `alpha`, `flag`).
 #[derive(Assigns, Clone, Debug, PartialEq, Eq)]
@@ -335,8 +335,8 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
                 let k_init = alloc_binary_raw(&mut ctx.heap, b"initial");
                 let k_flag = alloc_binary_raw(&mut ctx.heap, b"flag");
                 let v_init = {
-                    use dreamvm_native::__private::BifCtxSink;
-                    use dreamvm_native::codec::Encode;
+                    use dreamvm::__private::BifCtxSink;
+                    use dreamvm::codec::Encode;
                     let mut sink = BifCtxSink::new(ctx, &atoms);
                     extreme.encode_beam(&mut sink).expect("encode extreme")
                 };
@@ -770,11 +770,11 @@ register_live_view!(ZetaAlphaView);
 
 #[test]
 fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() {
-    use dreamvm_native::__private::FlatMapFieldCache;
-    use dreamvm_native::__private::core_heap::flatmap::flatmap_or_hamt_get_in_heap;
-    use dreamvm_native::__private::core_heap::region::compute_flatmap_flags;
-    use dreamvm_native::__private::core_heap::term_cmp::map_get_general;
-    use dreamvm_native::__private::core_word::{FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON};
+    use dreamvm::__private::FlatMapFieldCache;
+    use dreamvm::__private::core_heap::flatmap::flatmap_or_hamt_get_in_heap;
+    use dreamvm::__private::core_heap::region::compute_flatmap_flags;
+    use dreamvm::__private::core_heap::term_cmp::map_get_general;
+    use dreamvm::__private::core_word::{FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON};
 
     // Intern `"zeta"` BEFORE `"alpha"` so `AtomIndex("zeta") < AtomIndex("alpha")`,
     // directly opposite to compile-time UTF-8 order (`"alpha" < "zeta"`).
@@ -945,8 +945,8 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
 
 #[test]
 fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
-    use dreamvm_native::__private::BifCtxSink;
-    use dreamvm_native::codec::Encode;
+    use dreamvm::__private::BifCtxSink;
+    use dreamvm::codec::Encode;
 
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();

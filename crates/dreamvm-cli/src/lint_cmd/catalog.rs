@@ -277,7 +277,7 @@ This needs type and lifetime information about the parent and destination,\n\
 so it is Tier-B / advisory. The Tier-A scanner does not emit it.\n\
 \n\
 Blessed: copy the small slice with `.to_vec()` before retaining it. Use\n\
-`dreamvm_native::codec::Bytes::from` on that Vec for a BEAM binary. The\n\
+`dreamvm::codec::Bytes::from` on that Vec for a BEAM binary. The\n\
 codec's `Decode` already returns owned storage; it does not expose borrowed\n\
 sub-binary views.",
     },

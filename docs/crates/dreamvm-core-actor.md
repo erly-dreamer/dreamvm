@@ -1,6 +1,6 @@
 # `dreamvm-core-actor`
 
-Layer: 7 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, optional `dreamvm-core-code`, and `erly-{symbols,etf,node-substrate}`).
+Layer: 13 (`crates/xtask/src/check_layers.rs`; depends on `dreamvm-core-word`, `dreamvm-core-heap`, optional `dreamvm-core-code` behind `feature = "beam"`, and `erly-{symbols,etf}`).
 
 ## Purpose
 
@@ -9,8 +9,10 @@ BEAM and polyglot Rust execution homes (`ExecutionHome`), register-returned
 turn outcome (`TurnOutcome`), selective-receive mailbox (`MailboxQueue`),
 generational `PidSlotDirectory` and cross-scheduler MPSC `SignalEnvelope` +
 `SchedulerDoorbell` kernel (`kernel`), local timer wheel (`LocalTimerWheel`),
-generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`), and
-lock-free `FlightRing` observability (`observability`). Both BEAM bytecode
+generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`),
+lock-free `FlightRing` observability (`observability`), and the pure sans-I/O
+OTP protocol state machines (`substrate`, `genserver_core`, and
+`supervisor_host_core`). Both BEAM bytecode
 actors and Rust processes share one `Pid` representation, one `RegionOwner`
 heap, and one causal message/monitor/link/alias contract.
 
@@ -201,22 +203,24 @@ heap, and one causal message/monitor/link/alias contract.
   and mailbox-depth quota admission hooks so sandboxed isolates enforce
   `max_processes` and `max_mailbox_messages` without affecting default VMs.
 
+- **Sans-I/O OTP protocol state machines (`substrate`, `genserver_core`, `supervisor_host_core`).**
+  Owns the representation-neutral `NodeSubstrate` contract, `GenServerCore`
+  call/cast/timeout/hibernate/sys state transitions, and `SupervisorCore`
+  restart intensity, child ordering (`one_for_one`, `one_for_all`,
+  `rest_for_one`), `auto_shutdown`, and dynamic child accounting, verified by
+  the integrated `substrate_conformance` test suite.
+- **Cargo `feature = "beam"` capability split.** Gating `dep:dreamvm-core-code`
+  and `BeamHome` behind `feature = "beam"` lets pure-Rust `actors` and
+  `actors + cluster` profiles compile `dreamvm-core-actor` with zero `.beam`
+  bytecode loader or interpreter dependencies.
+
 ## Out of scope
 
 ### Out of domain
 
 - **Bytecode instruction execution, multi-scheduler worker thread pools, and
-  virtual clock simulation loops.** Owned by `dreamvm-core-exec` (Layer 8).
-- **JIT machine-code emission and W^X loading.** Owned by `dreamvm-core-jit`
-  (Layer 8).
-
-### Deferred (with engineering reason)
-
-- **Cargo `feature = "beam"` capability split for native-only SDK consumers.**
-  `dreamvm-core-actor` currently compiles `BeamHome` unconditionally via
-  `dreamvm-core-code`; gating `dep:dreamvm-core-code` and `BeamHome` behind a
-  default-on `beam` Cargo feature (leaving `native-processes` standalone) is
-  scheduled for root workspace graduation alongside `check-sdk-consumer`.
+  virtual clock simulation loops.** Owned by `dreamvm-core-exec`.
+- **JIT machine-code emission and W^X loading.** Owned by `dreamvm-core-jit`.
 
 ## Runtime stance
 

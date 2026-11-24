@@ -5,7 +5,7 @@ types to a protocol without changing what Elixir, Erlang, or Gleam sends on the
 wire. This page covers typed requests, mailbox delivery, destinations, replies,
 links, monitors, exit signals, and timers.
 
-The examples import `dreamvm_native::prelude::*`. See
+The examples import `dreamvm::prelude::*`. See
 [Terms and the codec](terms-and-codec.md) for the term shapes `Encode` and
 `Decode` produce.
 
@@ -14,7 +14,7 @@ The examples import `dreamvm_native::prelude::*`. See
 A request type describes both the message and its reply:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Clone, Decode, Encode, Request)]
 #[term(tuple)]
@@ -36,7 +36,7 @@ server) and `Decode` (for a Rust caller).
 This async process receives calls and replies as itself:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[derive(Clone, Decode, Encode, Request)]
@@ -79,7 +79,7 @@ process has been torn down and the body should finish. A fiber is the VM-side
 process itself, so `Fiber::recv` returns a `Delivery<T>` directly:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(i64)]
@@ -145,9 +145,9 @@ suspends, or moved to another task when `T` is `Send`.
 consumes it, which rules out replying twice:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::messaging::ReplyTo;
-# use dreamvm_native::process::AsyncCtx;
+# use dreamvm::prelude::*;
+# use dreamvm::messaging::ReplyTo;
+# use dreamvm::process::AsyncCtx;
 # fn example(ctx: &mut AsyncCtx, from: ReplyTo) {
 let _ = ctx.reply(from, 42_i64);
 # }
@@ -171,7 +171,7 @@ Use `send` for a bare mailbox message, `cast` for a `gen_server` cast, and
 `call` when a typed reply is part of the protocol:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Clone, Decode, Encode, Request)]
 # #[term(tuple)]
@@ -193,7 +193,7 @@ let reply = process
 `ProcessHandle`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Clone, Decode, Encode, Request)]
 # #[term(tuple)]
@@ -229,13 +229,13 @@ Inside a process, sends and calls go out from that process's own pid:
 `cast`, and `call`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Clone, Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(i64)]
 # struct Add { left: i64, right: i64 }
-# use dreamvm_native::process::Fiber;
+# use dreamvm::process::Fiber;
 # fn example(fiber: &mut Fiber<'_>, worker: Pid) -> Result<(), Box<dyn std::error::Error>> {
 fiber.send(&worker, atom("refresh"))?;
 let reply = fiber.call(&worker, Add { left: 1, right: 2 }, Duration::from_secs(2))?;
@@ -289,7 +289,7 @@ as pid, so handles from two VMs with equal pids stay distinct keys:
 
 ```rust
 # use std::collections::HashSet;
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let vm = Vm::start_blocking(VmConfig::new())?;
 let worker = vm
@@ -314,7 +314,7 @@ When a protocol hands you a `Pid`, for example in a decoded message, turn it
 into a handle for this node:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn example(node: &Node, pid: &Pid) -> Result<(), Box<dyn std::error::Error>> {
 let process = node.try_assume_pid_scope(pid)?;
 process.send_blocking(atom("hello"))?;
@@ -337,8 +337,8 @@ takes the equivalent `Into<FiberDest>`.
 Every home has the BEAM `receive ... after` shape:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::{Fiber, RecvTimeout};
+# use dreamvm::prelude::*;
+# use dreamvm::process::{Fiber, RecvTimeout};
 # use std::time::Duration;
 # fn example(fiber: &mut Fiber<'_>) {
 match fiber.recv_timeout::<String>(Duration::from_millis(500)) {
@@ -366,7 +366,7 @@ is spawned, and `trap_exit(true)` turns linked exits into `Delivery::Exit`
 messages:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn example(node: &Node, parent: ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let worker = ProcessSpec::async_task(|mut ctx| async move {
     while let Some(delivery) = ctx.recv::<String>().await {
@@ -405,8 +405,8 @@ The usual shape monitors, waits for the matching `DOWN`, and demonitors on the
 way out:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::AsyncCtx;
+# use dreamvm::prelude::*;
+# use dreamvm::process::AsyncCtx;
 # async fn example(ctx: &mut AsyncCtx, worker: Pid) -> Result<(), Box<dyn std::error::Error>> {
 let monitor = ctx.monitor(&worker)?;
 
@@ -445,8 +445,8 @@ Async and thread contexts and fibers send `exit/2` with `exit(&pid, reason)`,
 where the reason is an `OwnedTerm`, an `Atom`, or text naming an atom:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::AsyncCtx;
+# use dreamvm::prelude::*;
+# use dreamvm::process::AsyncCtx;
 # fn example(ctx: &AsyncCtx, worker: &Pid) -> Result<(), Box<dyn std::error::Error>> {
 ctx.exit(worker, "maintenance")?;
 # Ok(())
@@ -478,9 +478,9 @@ addressed to a pid is cancelled when that process exits; one addressed to a
 registered name is not.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
-# use dreamvm_native::process::AsyncCtx;
+# use dreamvm::process::AsyncCtx;
 # fn example(ctx: &AsyncCtx) -> Result<(), Box<dyn std::error::Error>> {
 let timer = ctx.start_timer(ctx.self_pid(), atom("sweep"), Duration::from_secs(1))?;
 if let Some(left) = ctx.read_timer(&timer)? {

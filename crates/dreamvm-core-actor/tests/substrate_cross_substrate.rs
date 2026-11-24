@@ -7,13 +7,13 @@ mod substrate_conformance;
 // `drive_echo` is generic over `S: NodeSubstrate` and is the entry point
 // through which every test in this file exercises the host.
 
-use erly_etf::Term;
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnMfa, SpawnOpts, SpawnRequest, SubstrateEvent,
     SystemMessage,
 };
-use substrate_conformance::{EchoHost, EchoObservation, StubSubstrate, StubSubstrateOp};
+use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
+use substrate_conformance::{EchoHost, EchoObservation, StubSubstrate, StubSubstrateOp};
 
 /// Build a synthetic `{echo, X}` gen_call from a (non-local) caller.
 fn echo_gen_call(caller_node: &str, payload: Term) -> GenCallEnvelope {

@@ -3,33 +3,73 @@ name = "dreamvm"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
-description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
+description = "DREAM's Rust SDK and embeddable BEAM virtual machine for actors, supervision, clustering, sandboxed isolates, and OTP/Elixir interop"
 
 [features]
-default = ["server"]
-native-processes = ["dreamvm-core-actor/native-processes"]
-beam-core = ["native-processes", "dreamvm-core-actor/beam"]
-aot = ["beam-core", "dep:dreamvm-core-jit", "dreamvm-core-jit/aot-runtime"]
-jit = ["aot", "dreamvm-core-jit/jit"]
-fiber = []
-ets = ["dep:dreamvm-ets"]
-fs = ["dep:dreamvm-bif-io", "dreamvm-bif-io/fs"]
-net = ["dep:dreamvm-bif-io", "dreamvm-bif-io/net"]
-ports = ["dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
-crypto = ["dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/crypto"]
-asn1 = ["dreamvm-bif-stdlib/asn1"]
-tls = ["asn1"]
-password = ["dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/password"]
-json = ["dreamvm-bif-stdlib/json"]
-zstd = ["dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/zstd"]
-os-mon = ["dep:dreamvm-bif-io", "dreamvm-bif-io/os-mon"]
-rustler-compat = []
-logging = ["dep:dreamvm-logging"]
-distribution = []
-dist-tls = ["distribution", "tls"]
-dist-quic = ["distribution", "tls"]
+default = ["full"]
+
+# 1. Pure-Rust local supervised actors (0 BEAM bytecode, 0 JIT, 0 C deps)
+actors = [
+    "tokio",
+    "dreamvm-host-runtime/actors",
+]
+
+# Optional Tokio executor + AsyncTask home (enabled by `actors` and `full`; off in bare `beam-core`)
+tokio = [
+    "dep:tokio",
+    "dreamvm-host-runtime/tokio",
+]
+
+# Optional stackful coroutine Fiber home (`corosensei`)
+fiber = [
+    "dep:dreamvm-fiber",
+    "dreamvm-host-runtime/fiber",
+]
+
+# 2. Multi-node Erlang distribution (`actors + cluster` over TCP has 0 BEAM bytecode and 0 C deps)
+cluster = [
+    "tokio",
+    "dep:dreamvm-cluster",
+    "dreamvm-cluster/distribution",
+    "dreamvm-host-runtime/cluster",
+]
+tls = [
+    "dreamvm-cluster?/tls",
+    "dreamvm-host-runtime/tls",
+]
+quic = [
+    "tls",
+    "dreamvm-cluster?/quic",
+    "dreamvm-host-runtime/quic",
+]
+
+# 3. Minimal embedded / sandboxed BEAM interpreter (`tokio` off, `corosensei` off, `ring` off)
+beam-core = [
+    "dep:dreamvm-bif-macro",
+    "dep:dreamvm-core-code",
+    "dreamvm-host-runtime/beam-core",
+]
+
+aot = ["beam-core", "dreamvm-host-runtime/aot"]
+jit = ["aot", "dreamvm-host-runtime/jit"]
+ets = ["beam-core", "dreamvm-host-runtime/ets"]
+fs = ["beam-core", "dreamvm-host-runtime/fs"]
+net = ["beam-core", "dreamvm-host-runtime/net"]
+ports = ["beam-core", "dreamvm-host-runtime/ports"]
+os-mon = ["beam-core", "dreamvm-host-runtime/os-mon"]
+io = ["fs", "net", "ports", "os-mon", "dreamvm-host-runtime/io"]
+crypto = ["beam-core", "dreamvm-host-runtime/crypto"]
+password = ["beam-core", "dreamvm-host-runtime/password"]
+zstd = ["beam-core", "dreamvm-host-runtime/zstd"]
+asn1 = ["beam-core", "dreamvm-host-runtime/asn1"]
+json = ["beam-core", "dreamvm-host-runtime/json"]
+logging = ["beam-core", "dreamvm-host-runtime/logging"]
+config = ["dreamvm-host-runtime/config"]
+rustler-compat = ["beam-core", "dreamvm-host-runtime/rustler-compat"]
+dev-reload = ["dreamvm-host-runtime/dev-reload"]
+
 beam-std = [
     "beam-core",
     "ets",
@@ -39,55 +79,91 @@ beam-std = [
     "asn1",
     "json",
     "logging",
+    "dreamvm-host-runtime/beam-std",
 ]
-mobile-aot = ["beam-std", "aot", "tls"]
-server = [
+mobile-aot = [
+    "actors",
     "beam-std",
+    "aot",
+    "tls",
+    "dreamvm-host-runtime/mobile-aot",
+]
+
+# 4. Full OTP 29 + Elixir + Cranelift JIT/AOT + mTLS + SDK (default)
+full = [
+    "actors",
+    "beam-std",
+    "config",
     "jit",
     "aot",
     "fiber",
-    "ports",
-    "tls",
+    "io",
     "password",
     "zstd",
-    "os-mon",
     "rustler-compat",
-    "distribution",
-    "dist-tls",
+    "cluster",
+    "tls",
+    "dev-reload",
+    "native-processes",
+    "beam",
+    "dreamvm-host-runtime/full",
 ]
-test-observability = []
-c-openssl = ["crypto", "dreamvm-bif-crypto/c-openssl"]
-c-pcre2 = ["dreamvm-bif-stdlib/c-pcre2"]
+
+# Compatibility feature aliases
+native-processes = ["actors", "fiber"]
+beam = [
+    "actors",
+    "beam-std",
+    "config",
+    "jit",
+    "aot",
+    "fiber",
+    "io",
+    "password",
+    "zstd",
+    "rustler-compat",
+    "dev-reload",
+]
+distribution = ["cluster"]
+dist-tls = ["cluster", "tls"]
+dist-quic = ["cluster", "quic"]
+server = ["full"]
+test-observability = ["dreamvm-host-runtime/test-observability"]
+c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl"]
+c-pcre2 = ["beam-core", "dreamvm-host-runtime/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
-ciborium = { workspace = true }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, features = ["regex"] }
-dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
-dreamvm-core-bif = { path = "../dreamvm-core-bif" }
-dreamvm-core-code = { path = "../dreamvm-core-code" }
-dreamvm-core-exec = { path = "../dreamvm-core-exec" }
-dreamvm-core-heap = { path = "../dreamvm-core-heap" }
-dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, optional = true }
-dreamvm-core-word = { path = "../dreamvm-core-word" }
-dreamvm-ets = { path = "../dreamvm-ets", optional = true }
-dreamvm-logging = { path = "../dreamvm-logging", optional = true }
-dreamvm-resources = { path = "../dreamvm-resources" }
-erly-etf = { workspace = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev", optional = true }
+dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-code = { workspace = true, optional = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-word = { workspace = true }
+dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0-dev", optional = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false }
+dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev" }
+dreamvm-nif-derive = { path = "../dreamvm-nif-derive", version = "0.1.0-dev" }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
 erly-symbols = { workspace = true }
-ring = { workspace = true }
-serde = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
+inventory = { workspace = true }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-dreamvm-config = { path = "../dreamvm-config" }
-dreamvm-test-support = { path = "../dreamvm-test-support" }
+criterion = { workspace = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["dev-reload-builder"] }
+dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
+rustix = { workspace = true }
+stats_alloc = "0.1"
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+trybuild = { workspace = true }
+
+[[bench]]
+name = "native_boundary"
+harness = false
 
 [lints]
 workspace = true

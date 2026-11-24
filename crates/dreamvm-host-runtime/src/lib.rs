@@ -1,99 +1,162 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-//! Runtime integration for embedding DREAM and hosting Rust services and
-//! receive-loop processes (`async_task`, `thread`, `fiber`, `TypedGenServer`,
-//! and OTP supervision) as first-class BEAM actors.
+//! Unified DREAM VM assembly, configuration (`config`), structured logging and
+//! CBOR crashdumps (`logging`), pinned `dlopen` hot-reload (`dev_reload`),
+//! sandboxed isolates and `.rodata` boot images (`core_vm`, `isolate`,
+//! `snapshot`), distributed `NamedVm` / `VmCluster` (`embedded_node`), and
+//! Rust actor / `TypedGenServer` / supervision runtime (`sdk`, `core_host`).
 
+#[cfg(feature = "runtime-base")]
 pub mod blocking;
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 mod blocking_pool_info;
+#[cfg(feature = "runtime-base")]
 pub mod boot_error;
+#[cfg(feature = "runtime-base")]
 pub mod captured_funs;
+#[cfg(feature = "runtime-base")]
 pub mod child_commands;
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 mod code_info;
+#[cfg(feature = "runtime-base")]
+pub mod compat_report;
+#[cfg(feature = "runtime-base")]
 pub mod compile;
+#[cfg(feature = "config")]
+pub mod config;
+pub mod config_pins;
+#[cfg(feature = "runtime-base")]
 pub mod core_host;
+#[cfg(feature = "beam-core")]
+pub mod core_vm;
+#[cfg(all(feature = "runtime-base", not(feature = "fiber")))]
+mod delivery_types;
 /// Interactive development listener-handoff and reload outcome helpers.
+#[cfg(any(feature = "runtime-base", feature = "dev-reload"))]
 pub mod dev {
     pub use crate::dev_handoff::*;
+    #[cfg(feature = "runtime-base")]
     pub use dreamvm_nif::core_codec::OwnedTerm;
     pub use dreamvm_resources::{ResourceReloadAction, ServiceReloadAction};
 }
+#[cfg(any(feature = "runtime-base", feature = "dev-reload"))]
 mod dev_handoff;
-#[cfg(feature = "beam")]
+#[cfg(feature = "dev-reload")]
+pub mod dev_reload;
+#[cfg(all(feature = "runtime-base", feature = "tokio"))]
 pub mod distribution;
-/// Run an embedded [`Vm`] as a distributed Erlang node (`NamedVm`, `VmCluster`).
-#[cfg(feature = "cluster")]
+#[cfg(all(feature = "runtime-base", feature = "cluster"))]
 pub mod embedded_node;
-/// Compatibility module alias for [`embedded_node`].
-#[cfg(feature = "cluster")]
-pub use embedded_node as embedded;
-#[cfg(feature = "cluster")]
-pub use embedded_node::{
-    NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
-};
+#[cfg(feature = "runtime-base")]
 pub mod errors;
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
+pub mod isolate;
+#[cfg(feature = "logging")]
+pub mod logging;
+#[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 mod native_children;
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 mod native_info;
+#[cfg(feature = "runtime-base")]
 mod node_dest;
+#[cfg(feature = "runtime-base")]
+mod oneshot;
+#[cfg(feature = "runtime-base")]
 mod process_effects;
-#[cfg(feature = "beam")]
-mod snapshot_bifs;
-mod support_modules;
-pub use support_modules::{
-    DREAMVM_DEBUG_MODULE_BEAM, DREAMVM_MODULE_BEAM, DREAMVM_NATIVE_MODULE_BEAM,
-    DREAMVM_SIM_MODULE_BEAM,
-};
-pub mod compat_report;
+#[cfg(feature = "runtime-base")]
 pub mod raw_gen_server;
+#[cfg(feature = "runtime-base")]
 pub mod scheduler_topology;
+#[cfg(feature = "runtime-base")]
 pub mod sdk;
+#[cfg(feature = "beam-core")]
+pub mod snapshot;
+#[cfg(all(feature = "runtime-base", feature = "beam-core"))]
+mod snapshot_bifs;
+#[cfg(feature = "runtime-base")]
+mod support_modules;
 
+#[cfg(feature = "runtime-base")]
+pub(crate) mod fiber_types {
+    #[cfg(not(feature = "fiber"))]
+    pub use crate::delivery_types::*;
+    #[cfg(feature = "fiber")]
+    pub use dreamvm_fiber::*;
+}
+
+#[cfg(feature = "runtime-base")]
 pub use boot_error::{BeamBootError, BeamBootStage, BootError, BootExecError};
+#[cfg(feature = "runtime-base")]
 pub use captured_funs::{
     CallbackCtx, CallbackError, CallbackResult, CallbackScope, Fun, FunArgs, FunControl,
     IntoCallbackReturn,
 };
+#[cfg(feature = "runtime-base")]
 pub use child_commands::{
     ChildCommandGuard, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
     DREAM_COMPAT_COMMANDS, install_child_commands,
 };
+#[cfg(feature = "runtime-base")]
 pub use compile::{CompileError, CompileStage};
-pub use core_host::*;
-#[cfg(feature = "beam")]
-pub use dreamvm::{
-    AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CapabilityChannel, CborVecAuditSink,
-    ClockEntropyProvider, CodeLoadPolicy, CoreVm as SnapshotVm, ExhaustionPolicy, IpCidr,
-    IsolateBridge, IsolateBridgeError, IsolateConfig, IsolateEndpoint, IsolateExitReason,
-    IsolateFuelBudget, IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome,
-    IsolateSchedulerPool, PortCapability, PrevalidatedBootImage, SignedCodeVerifier,
-    SnapshotCaptureError, SnapshotDecodeError, SocketProvider, VfsProvider, VirtualDuplexPipe,
-    VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry, VmProfile,
-    attach_signed_beam_envelope, sign_beam_ed25519,
+pub use config_pins::{
+    PINNED_ERTS_VERSION, PINNED_OTP_VERSION, compiled_emulator_type, pinned_erts_version,
+    pinned_otp_version,
 };
-#[cfg(feature = "beam")]
+#[cfg(feature = "runtime-base")]
+pub use core_host::*;
+#[cfg(feature = "beam-core")]
+pub use core_vm::{
+    CoreExecOutcome, CoreJitBackend, CoreVm as SnapshotVm, CoreVmError,
+    boot_support_modules_fingerprint, retain_core_bif_registrations,
+};
+#[cfg(feature = "beam-core")]
 pub use dreamvm_core_code::{
-    ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
+    ApplicationBundle, ApplicationBundleError, CodePath, EmbeddedApplication, EmbeddedArchive,
     EmbeddedFileType, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
+#[cfg(feature = "aot")]
+use dreamvm_core_jit as _;
+#[cfg(feature = "runtime-base")]
 pub use dreamvm_nif::{
     BeamCohortEncode, BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration,
     DecodeFailure, mfa, registered_beam_module_imports,
 };
-#[cfg(feature = "beam")]
+/// Compatibility module alias for [`embedded_node`].
+#[cfg(all(feature = "runtime-base", feature = "cluster"))]
+pub use embedded_node as embedded;
+#[cfg(all(feature = "runtime-base", feature = "cluster"))]
+pub use embedded_node::{
+    NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
+};
+#[cfg(all(feature = "beam-core", feature = "crypto"))]
+pub use isolate::sign_beam_ed25519;
+#[cfg(feature = "beam-core")]
+pub use isolate::{
+    AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CapabilityChannel, CborVecAuditSink,
+    ClockEntropyProvider, CodeLoadPolicy, ExhaustionPolicy, IpCidr, IsolateBridge,
+    IsolateBridgeError, IsolateConfig, IsolateEndpoint, IsolateExitReason, IsolateFuelBudget,
+    IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome, IsolateSchedulerPool,
+    PortCapability, SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe,
+    VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry, VmProfile,
+    attach_signed_beam_envelope,
+};
+#[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 pub use native_children::{
     CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
     VmNativeChildStart, VmNativeChildren, prepare_registered_service,
 };
+#[cfg(feature = "runtime-base")]
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
+#[cfg(all(feature = "runtime-base", feature = "fiber"))]
+pub use sdk::Fiber;
+#[cfg(all(feature = "runtime-base", feature = "tokio"))]
+pub use sdk::SignalStream;
+#[cfg(feature = "runtime-base")]
 pub use sdk::{
     AsyncCall, AsyncCallStep, AsyncCtx, AsyncHandleCall, AtomInternError, AtomLimit, AutoShutdown,
     BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallCons,
     CallError, Child, ChildType, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery, Dest,
-    DispatchTypedCalls, DownObject, EntryBudget, EvalError, Fiber, FiberApplyError, FiberCallError,
+    DispatchTypedCalls, DownObject, EntryBudget, EvalError, FiberApplyError, FiberCallError,
     FiberExit, FiberSendError, HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit,
     IntoStopReason, IntrospectionError, LimitError, MemoryStats, Modules, MultiCallOutcome,
     NoMessage, Node, NodeDest, NodeDestError, NodeDownReason, NodeInfo, NodeType, OsSignal,
@@ -101,10 +164,19 @@ pub use sdk::{
     ProcessScopeError, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout,
     ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError,
     SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart,
-    Shutdown, ShutdownError, ShutdownOutcome, SignalStream, SignalTrap, SliceBudgetHandle,
-    SlicePolicy, SlicePolicyError, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+    Shutdown, ShutdownError, ShutdownOutcome, SignalTrap, SliceBudgetHandle, SlicePolicy,
+    SlicePolicyError, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
     SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorOperationError,
     SupervisorSpec, SupervisorStrategy, ThreadCtx, TrapSignalError, TryRecvError, TypedAction,
     TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, Vm, VmConfig, WaitError, atom,
     classify_delivery_slab, home,
+};
+#[cfg(feature = "beam-core")]
+pub use snapshot::{
+    PrevalidatedBootImage, SNAPSHOT_FORMAT_VERSION, SnapshotCaptureError, SnapshotDecodeError,
+};
+#[cfg(feature = "runtime-base")]
+pub use support_modules::{
+    DREAMVM_DEBUG_MODULE_BEAM, DREAMVM_MODULE_BEAM, DREAMVM_NATIVE_MODULE_BEAM,
+    DREAMVM_SIM_MODULE_BEAM,
 };

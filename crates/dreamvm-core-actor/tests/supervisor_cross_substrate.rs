@@ -14,14 +14,14 @@ mod substrate_conformance;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use erly_etf::Term;
 use dreamvm_core_actor::substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
-use substrate_conformance::StubSubstrate;
 use dreamvm_core_actor::supervisor::{
     ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
     StartOutcome, SupervisorEvent, SupervisorHost, SupervisorHostError,
 };
+use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
+use substrate_conformance::StubSubstrate;
 
 type Mb = <StubSubstrate as NodeSubstrate>::Mailbox;
 type Sup = SupervisorHost<Mb>;

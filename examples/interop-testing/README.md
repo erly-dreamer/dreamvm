@@ -60,7 +60,7 @@ Choose `LiveVm` when registered processes or mailbox state must survive across
 several operations. Choose `Vm` for self-contained module calls; every call
 gets a fresh scheduler, so processes do not carry over to the next call.
 
-The native library has one runtime dependency, `dreamvm-native`. Tests add the
+The native library has one runtime dependency, `dreamvm`. Tests add the
 public `dreamvm-test` facade. DREAM's crates are not published yet, so this
 repository example uses path dependencies; applications use the corresponding
 package versions once releases are available.

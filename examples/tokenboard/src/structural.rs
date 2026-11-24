@@ -1,7 +1,7 @@
 //! Structural Phoenix consumer with a genuine same-pid typed host exchange.
 use dreamvm_liveview::prelude::*;
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::ServiceStart;
+use dreamvm::prelude::*;
+use dreamvm::process::ServiceStart;
 use std::sync::Arc;
 use std::time::Duration;
 

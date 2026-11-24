@@ -3,73 +3,250 @@ name = "dreamvm-host-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
-description = "Runtime integration for embedding DREAM and hosting Rust services as BEAM processes"
+description = "Unified DREAM VM assembly, configuration, logging, dev hot-reload, sandboxed isolates, and native actor runtime"
 
 [features]
-default = ["beam"]
-native-processes = []
-beam = [
-    "native-processes",
-    "dep:dreamvm",
-    "dep:dreamvm-bif-crypto",
-    "dep:dreamvm-bif-io",
+default = ["full"]
+
+# Shared runtime core for actors and beam-core (omitted when only `dev-reload` is requested).
+runtime-base = [
+    "dep:dreamvm-alloc",
+    "dep:dreamvm-core-actor",
+    "dep:dreamvm-nif",
+    "dreamvm-resources/signal",
+    "dep:erly-etf",
+    "dep:rustix",
+]
+
+# 1. Pure-Rust local supervised actors (+ tokio)
+actors = [
+    "runtime-base",
+    "tokio",
+]
+
+# Optional Tokio executor + AsyncTask home (on in `actors` and `full`; off in bare `beam-core`).
+tokio = [
+    "runtime-base",
+    "dep:tokio",
+    "dep:futures-util",
+]
+
+# Optional stackful coroutine Fiber home (`corosensei`).
+fiber = [
+    "runtime-base",
+    "dep:dreamvm-fiber",
+]
+
+# 3. Minimal embedded / sandboxed BEAM interpreter (`tokio` off, `corosensei` off, `ring` off).
+beam-core = [
+    "runtime-base",
+    "dreamvm-core-actor/beam",
+    "dep:ciborium",
     "dep:dreamvm-bif-stdlib",
+    "dreamvm-bif-stdlib/regex",
+    "dep:dreamvm-bif-macro",
     "dep:dreamvm-core-code",
     "dep:dreamvm-core-exec",
-    "dep:dreamvm-ets",
-    "dep:dreamvm-logging",
-    "dep:dreamvm-port",
-    "dep:dreamvm-bif-macro",
+    "dep:erly-crashdump",
     "dep:inventory",
-    "dreamvm-core-actor/beam",
+    "dep:serde",
+    "dep:sha2",
+    "dep:tracing",
+    "dreamvm-cluster?/beam-reload",
 ]
-test-observability = ["beam"]
-cluster = ["dep:dreamvm-cluster", "dreamvm-cluster/distribution"]
+
+aot = ["beam-core", "dep:dreamvm-core-jit", "dreamvm-core-jit/aot-runtime"]
+jit = ["aot", "dreamvm-core-jit/jit"]
+ets = ["beam-core", "dep:dreamvm-ets"]
+fs = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/fs"]
+net = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/net"]
+ports = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
+os-mon = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/os-mon"]
+io = ["fs", "net", "ports", "os-mon"]
+crypto = ["beam-core", "dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/crypto", "dep:ring"]
+password = ["beam-core", "dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/password"]
+zstd = ["beam-core", "dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/zstd"]
+asn1 = ["beam-core", "dreamvm-bif-stdlib/asn1"]
+json = ["beam-core", "dreamvm-bif-stdlib/json"]
+rustler-compat = ["beam-core"]
+
+# Configuration loading (`dream.toml`, `sys.config`, `vm.args`, `.app`).
+config = [
+    "dep:erly-etf",
+    "dep:erly-release",
+    "dep:serde",
+    "dep:toml",
+    "dep:tracing",
+]
+
+# OTP logger bridge, tracing subscriber/rotation, and CBOR crashdumps (`pub mod logging`).
+logging = [
+    "dep:arc-swap",
+    "dep:ciborium",
+    "dep:dreamvm-bif-macro",
+    "dep:dreamvm-core-code",
+    "dep:erly-crashdump",
+    "erly-crashdump/encode",
+    "dep:erly-etf",
+    "erly-etf/io-lib",
+    "dep:inventory",
+    "dep:log",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
+
+# Multi-node Erlang distribution (`NamedVm`, `VmCluster`).
+cluster = [
+    "tokio",
+    "dep:dreamvm-cluster",
+    "dreamvm-cluster/distribution",
+]
 tls = ["dreamvm-cluster?/tls"]
 quic = ["tls", "dreamvm-cluster?/quic"]
+
+# Dev-only pinned dlopen hot-reload (`pub mod dev_reload`).
+dev-reload = ["dep:libc", "dep:rustix"]
+force-dev-reload = ["dev-reload"]
+dev-reload-beam = ["dev-reload", "dep:dreamvm-core-code"]
+dev-reload-builder = [
+    "dev-reload",
+    "dep:proc-macro2",
+    "dep:quote",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:syn",
+    "dep:toml",
+]
+dev-reload-leaf = ["dev-reload"]
+
+beam-std = [
+    "beam-core",
+    "ets",
+    "fs",
+    "net",
+    "crypto",
+    "asn1",
+    "json",
+    "logging",
+]
+mobile-aot = ["beam-std", "aot", "tls"]
+full = [
+    "actors",
+    "beam-std",
+    "config",
+    "jit",
+    "aot",
+    "fiber",
+    "io",
+    "password",
+    "zstd",
+    "rustler-compat",
+    "cluster",
+    "tls",
+    "dev-reload",
+    "native-processes",
+    "beam",
+]
+
+# Compatibility aliases
+native-processes = ["actors", "fiber"]
+beam = [
+    "actors",
+    "beam-std",
+    "config",
+    "jit",
+    "aot",
+    "fiber",
+    "io",
+    "password",
+    "zstd",
+    "rustler-compat",
+]
+distribution = ["cluster"]
 dist-tls = ["cluster", "tls"]
 dist-quic = ["cluster", "quic"]
+server = ["full"]
+test-observability = ["beam-core"]
+c-openssl = ["crypto", "dreamvm-bif-crypto/c-openssl"]
+c-pcre2 = ["beam-core", "dreamvm-bif-stdlib/c-pcre2"]
+c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
-dreamvm-core-word = { workspace = true }
-dreamvm-core-heap = { workspace = true }
-dreamvm-core-bif = { workspace = true }
-dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
+arc-swap = { workspace = true, optional = true }
+ciborium = { workspace = true, optional = true }
+dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0-dev", optional = true }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev", optional = true }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, optional = true }
 dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0-dev", default-features = false, features = ["native-processes"], optional = true }
+dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
-dreamvm = { path = "../dreamvm", default-features = false, optional = true }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev", optional = true }
-dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", optional = true }
-dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", optional = true }
-dreamvm-ets = { path = "../dreamvm-ets", optional = true }
-dreamvm-logging = { path = "../dreamvm-logging", optional = true }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
-dreamvm-alloc = { path = "../dreamvm-alloc" }
-dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-nif = { path = "../dreamvm-nif" }
-dreamvm-fiber = { path = "../dreamvm-fiber" }
-dreamvm-dev-reload = { path = "../dreamvm-dev-reload", default-features = false, features = ["host-handoff"] }
-inventory = { workspace = true, optional = true }
-erly-etf = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-core-word = { workspace = true }
+dreamvm-ets = { path = "../dreamvm-ets", version = "0.1.0-dev", optional = true }
+dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0-dev", optional = true }
+dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev", default-features = false }
+erly-crashdump = { workspace = true, default-features = false, features = ["cbor"], optional = true }
+erly-etf = { workspace = true, optional = true }
+erly-release = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
-tempfile = { workspace = true }
-tokio = { workspace = true }
+futures-util = { workspace = true, optional = true }
+inventory = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }
+log = { workspace = true, optional = true }
+proc-macro2 = { workspace = true, features = ["span-locations"], optional = true }
+quote = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+syn = { workspace = true, features = ["full", "visit"], optional = true }
 thiserror = { workspace = true }
-futures-util = { workspace = true }
+tokio = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
-dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 dreamvm-test-support = { path = "../dreamvm-test-support", features = ["epmd"] }
+erly-crashdump = { workspace = true, features = ["reader", "encode"] }
+erly-dist = { workspace = true, features = ["tokio"] }
+erly-epmd = { workspace = true, features = ["tokio"] }
+erly-etf = { workspace = true }
 rcgen = { workspace = true }
+ring = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
-zip = { workspace = true }
+toml = { workspace = true }
 trybuild = { workspace = true }
+zip = { workspace = true }
 
-[lints]
-workspace = true
+# The workspace default is `unsafe_code = "forbid"`. ADR 0066 permits one `< 150`-line
+# audited submodule (`src/dev_reload/dlopen_ffi.rs`) for `RTLD_NODELETE` `dlopen`/`dlsym`,
+# layout-verified `Any` reborrows, and C-ABI allocator forwarding in non-release dev-reload
+# builds. All other modules carry `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(dreamvm_dev_reload)',
+    'cfg(loom)',
+] }
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

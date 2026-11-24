@@ -64,7 +64,7 @@ fn run_arith_add_exits_0_and_prints_7() {
 
 /// `dreamvm run` must install a tracing subscriber so Rust-side `tracing` events
 /// go somewhere. Before the fix only the daemon path called
-/// `dreamvm_logging::init`, so `DREAM_LOG` / `DREAM_LOG_FILE` were ignored on
+/// `dreamvm_host_runtime::logging::init`, so `DREAM_LOG` / `DREAM_LOG_FILE` were ignored on
 /// the run path entirely. With the subscriber installed and `DREAM_LOG_FILE`
 /// set, the VM's trace events land in the file (which only exists because the
 /// run path opened it).

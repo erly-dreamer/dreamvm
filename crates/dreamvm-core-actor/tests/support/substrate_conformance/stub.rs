@@ -14,10 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use erly_etf::Term;
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse, TimerError,
 };
+use erly_etf::Term;
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use super::{ConformanceSubject, Observed};

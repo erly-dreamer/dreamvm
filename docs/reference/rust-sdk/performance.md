@@ -222,8 +222,8 @@ external measurement controller, rather than treating its state checks as
 performance results:
 
 ```console
-cargo run --release -p dreamvm-native --example native_population -- --count 10000
-cargo run --release -p dreamvm-native --example native_population -- --count 100000 --mixed
+cargo run --release -p dreamvm --example native_population -- --count 10000
+cargo run --release -p dreamvm --example native_population -- --count 100000 --mixed
 ```
 
 At `baseline`, the receiving population, and `reclaimed_live_vm`, the child
@@ -342,7 +342,7 @@ benchmark records at least:
 - allocation or copy counts when the proposed change is about ownership.
 
 Keep setup outside the timed section unless startup is the subject. Exercise
-the public `dreamvm-native` facade and the same runtime profile used in
+the public `dreamvm` facade and the same runtime profile used in
 production. Run before and after cases interleaved on a quiet host; a single
 Criterion estimate or one `perf` sample is not enough to distinguish a small
 change from host noise.

@@ -534,7 +534,7 @@ use a hand-written DREAM-native port or keep that path on stock BEAM for now.
 
 `ResourceArc` exists so supported Rustler source can remain unchanged. New
 DREAM-native code normally starts with
-`dreamvm_native::resources::Resource<T>`, which integrates with DREAM's native
+`dreamvm::resources::Resource<T>`, which integrates with DREAM's native
 resource registration, explicit close behavior, and owner tracking. The two
 APIs intentionally keep their different lifecycle contracts rather than
 sharing a misleading facade.

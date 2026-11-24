@@ -5,10 +5,10 @@
 //! runs unchanged over a real node (`erly-node-blocking` or
 //! `erly-node-tokio`) and over [`StubSubstrate`](super::StubSubstrate).
 
-use erly_etf::Term;
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, NodeSubstrate, SpawnOptions, SpawnResponse, SubstrateEvent, SystemMessage,
 };
+use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 /// A recorded observation from `EchoHost::handle_event`.

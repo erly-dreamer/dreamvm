@@ -1,7 +1,7 @@
 //! The [`GenServer`] callback trait and its reply types.
 
-use erly_etf::Term;
 use crate::substrate::{GenCallEnvelope, SystemMessage};
+use erly_etf::Term;
 
 use crate::genserver::timeout::Timeout;
 

@@ -6,9 +6,9 @@ mod substrate_conformance;
 // without a live Node (callbacks are pure functions; dispatch logic is
 // testable in isolation against a stub mailbox).
 
-use erly_etf::Term;
 use dreamvm_core_actor::genserver::{CallReply, CastReply, GenServer, InfoReply, SysReply};
 use dreamvm_core_actor::substrate::{GenCallEnvelope, GenCallTag, SystemMessage};
+use erly_etf::Term;
 use erly_symbols::{Atom, Pid, Ref};
 
 // ---------------------------------------------------------------------------

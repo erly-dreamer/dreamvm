@@ -1,9 +1,9 @@
 //! Known nested browser records share bounded native schema semantics.
 #![forbid(unsafe_code)]
 
+use dreamvm::codec::{EncodeError, RawWord, TermSink};
+use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
-use dreamvm_native::codec::{EncodeError, RawWord, TermSink};
-use dreamvm_native::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

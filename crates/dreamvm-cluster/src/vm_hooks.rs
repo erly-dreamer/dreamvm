@@ -62,6 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::core_dist::{CoreMonitorTarget, OutboundSpawnReplyMode, RemoteWireRef};
 use dreamvm_core_actor::kernel::{
     CoreCookieReply, CoreDistStartRequest, ERR_SENDER_SUSPENDED, SpawnSeqTrace,
 };
@@ -76,7 +77,6 @@ use dreamvm_core_word::{
     HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
     SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
 };
-use crate::core_dist::{CoreMonitorTarget, OutboundSpawnReplyMode, RemoteWireRef};
 use erly_symbols::NodeName;
 
 use crate::core_node::{
@@ -1107,9 +1107,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 ],
             ),
         };
-        Some(crate::core_dist::detached_slab_to_term(
-            slab, root,
-        ))
+        Some(crate::core_dist::detached_slab_to_term(slab, root))
     }
 
     fn dist_longnames(&self) -> Option<bool> {

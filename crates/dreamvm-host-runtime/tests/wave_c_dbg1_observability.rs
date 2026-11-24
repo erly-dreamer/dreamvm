@@ -9,7 +9,7 @@
 //!    `dreamvm_native:get_state/1,2`, and `dreamvm_native:inspect_state/1,2`.
 //! 5. Declarative `#[resource(on_owner_down = ...)]` ordering before `Drop`/GC, poisoned-is-closed,
 //!    and panicking `Drop` containment (`leaked_destructors` in `dreamvm_native:resource_info/0,1`).
-//! 6. Unified `dreamvm:snapshot/1` CBOR <-> `dreamvm_logging::read_crashdump` & `query_crashdump_json`
+//! 6. Unified `dreamvm:snapshot/1` CBOR <-> `dreamvm_host_runtime::logging::read_crashdump` & `query_crashdump_json`
 //!    (`summary | section | full`, epistemic preface, and `TruncationMarker`).
 
 #![forbid(unsafe_code)]
@@ -24,12 +24,14 @@ use std::time::Duration;
 
 use dreamvm_core_actor::FlightKind;
 use dreamvm_core_word::RawWord;
+use dreamvm_host_runtime::logging::crashdump::{
+    SnapshotTier, query_crashdump_json, read_crashdump,
+};
 use dreamvm_host_runtime::{
     CompiledNativeChildRegistration, FiberExit, HandleCall, NoMessage, ProcessSpec, ServiceContext,
     ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
     prepare_registered_service,
 };
-use dreamvm_logging::crashdump::{SnapshotTier, query_crashdump_json, read_crashdump};
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_nif::{
     BeamDecode as Decode, BeamEncode as Encode, Bytes, DynInspect, ExitReasonView, Inspect,

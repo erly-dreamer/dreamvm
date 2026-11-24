@@ -2,6 +2,12 @@
 
 use std::process::{Command, Stdio};
 
+use dreamvm_cluster::core_dist::{
+    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND,
+    DOP_ALTACT_SIG_SEND, DOP_EXIT_TT, DOP_EXIT2_TT, DOP_LINK, DOP_MONITOR_P, DOP_PAYLOAD_EXIT,
+    DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID, RemoteWireRef,
+    core_dist_ctrl_opcode_probe,
+};
 use dreamvm_core_actor::kernel::{
     PidSlotDirectory, SignalFoldResult, fold_signal_into_actor, pack_alias_ref_id,
 };
@@ -13,12 +19,6 @@ use dreamvm_core_heap::etf_wire::{
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, OriginAlloc, Processes};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, NodeIdentityTable, RawWord};
-use dreamvm_cluster::core_dist::{
-    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND,
-    DOP_ALTACT_SIG_SEND, DOP_EXIT_TT, DOP_EXIT2_TT, DOP_LINK, DOP_MONITOR_P, DOP_PAYLOAD_EXIT,
-    DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID, RemoteWireRef,
-    core_dist_ctrl_opcode_probe,
-};
 use dreamvm_test::toolchain::OtpInstallation;
 use erly_dist::{DFlag, DFlags, NodeDownReason};
 

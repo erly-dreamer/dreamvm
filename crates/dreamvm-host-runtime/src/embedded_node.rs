@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Run an embedded [`Vm`] as a distributed Erlang node.
 //!
 //! [`NamedVm`] boots a VM under a node name, registers that name with EPMD,
@@ -9,11 +11,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dreamvm_cluster::core_node::{CoreDreamNode, CoreNodeError, CoreNodesKind};
 #[cfg(feature = "quic")]
 use dreamvm_cluster::core_node::CoreQuicConfig;
 #[cfg(feature = "tls")]
 use dreamvm_cluster::core_node::CoreTlsConfig;
+use dreamvm_cluster::core_node::{CoreDreamNode, CoreNodeError, CoreNodesKind};
 use dreamvm_cluster::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 use dreamvm_cluster::topology::{TopologyPolicy, select_worker_core_uplinks};
 use dreamvm_cluster::vm_hooks::{BootNode, BoundNode, NodeVmHooks, NodeVmIdentity, NodeVmParts};
@@ -22,9 +24,7 @@ use dreamvm_core_heap::etf_wire::VmIdentity;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::distribution::VmIdentityCell;
-use crate::{
-    BootError, Delivery, Node, ProcessSpec, ShutdownError, ShutdownOutcome, Vm, VmConfig,
-};
+use crate::{BootError, Delivery, Node, ProcessSpec, ShutdownError, ShutdownOutcome, Vm, VmConfig};
 
 /// What a named node reports about the EPMD daemon it registered with.
 /// Private to this crate; callers read it through [`VmNodeExt`].
@@ -65,6 +65,7 @@ impl VmNodeExt for NamedVm {
 const MESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deterministic OTP 29.1.2 `dreamvm_cluster.beam` (`-module(dreamvm_cluster). -export([members/0]).`).
+#[cfg(feature = "beam-core")]
 const DREAMVM_CLUSTER_BEAM: &[u8] = &[
     70, 79, 82, 49, 0, 0, 2, 148, 66, 69, 65, 77, 65, 116, 85, 56, 0, 0, 0, 104, 255, 255, 255,
     248, 240, 100, 114, 101, 97, 109, 118, 109, 95, 99, 108, 117, 115, 116, 101, 114, 112, 109,
@@ -260,11 +261,10 @@ impl NamedVm {
     /// Returns [`NamedNodeError`] when the VM, EPMD, or the listener fails; a
     /// VM that booted is stopped first.
     pub async fn start(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
-        let vm = Vm::start(
-            vm.named_node(node.name.as_str())
-                .with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec()),
-        )
-        .await?;
+        let vm_cfg = vm.named_node(node.name.as_str());
+        #[cfg(feature = "beam-core")]
+        let vm_cfg = vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec());
+        let vm = Vm::start(vm_cfg).await?;
         match attach(&vm, &node).await {
             Ok((hooks, core, listen_addr)) => Ok(Self {
                 vm,
@@ -289,10 +289,10 @@ impl NamedVm {
     ///
     /// Panics when called from inside a Tokio runtime; use [`Self::start`] there.
     pub fn start_blocking(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
-        let vm = Vm::start_blocking(
-            vm.named_node(node.name.as_str())
-                .with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec()),
-        )?;
+        let vm_cfg = vm.named_node(node.name.as_str());
+        #[cfg(feature = "beam-core")]
+        let vm_cfg = vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec());
+        let vm = Vm::start_blocking(vm_cfg)?;
         let Some(tokio) = vm.core().distribution_parts().map(|parts| parts.tokio) else {
             let _ = vm.stop_blocking();
             return Err(NamedNodeError::Unavailable);

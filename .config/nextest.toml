@@ -134,7 +134,7 @@ package(dreamvm-cli) & binary(dream_trace_event_pattern_diff) & (
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'package(dreamvm-cli) | package(dreamvm) | package(dreamvm-acceptance)'
+filter = 'package(dreamvm-cli) | package(dreamvm-host-runtime) | package(dreamvm) | package(dreamvm-acceptance)'
 test-group = 'cli-subprocesses'
 
 [[profile.default.overrides]]

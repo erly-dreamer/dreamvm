@@ -20,11 +20,11 @@ mod substrate_conformance;
 // - a server that never returns a continue keeps the default stop-loud
 //   `handle_continue`, proving the additive change breaks no existing shape.
 
-use erly_etf::Term;
 use dreamvm_core_actor::genserver::{
     CallReply, CastReply, ContinueApply, ContinueReply, GenServer, InfoReply, dispatch_continue,
 };
 use dreamvm_core_actor::substrate::GenCallEnvelope;
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 fn atom(s: &str) -> Term {

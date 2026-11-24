@@ -3,6 +3,7 @@
 //! `>= 256 KiB` Stream Class 2 ephemeral bulk transfers, and remote monitor teardown).
 
 #![cfg(feature = "cluster")]
+
 #[cfg(feature = "tls")]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(feature = "tls")]
@@ -73,9 +74,9 @@ impl TestCa {
 #[cfg(feature = "tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_vm_mutual_tls_enforces_x509_cn_san_node_name_pinning() {
-    use dreamvm_host_runtime::{AsyncCtx, Delivery, ProcessSpec, ShutdownOutcome, VmConfig};
-    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
     use dreamvm_cluster::{EpmdLease, EpmdStrategy, NodeTlsConfig};
+    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::{AsyncCtx, Delivery, ProcessSpec, ShutdownOutcome, VmConfig};
     use erly_symbols::{Atom, NodeName, Pid};
 
     let pki = TestCa::new();
@@ -205,12 +206,12 @@ async fn named_vm_mutual_tls_enforces_x509_cn_san_node_name_pinning() {
 #[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_two_node_multistream_quic_causal_lanes_bulk_offload_and_monitor_down() {
+    use dreamvm_cluster::{EpmdLease, EpmdStrategy, NodeQuicConfig};
+    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
     use dreamvm_host_runtime::{
         AsyncCtx, Delivery, DownObject, ProcessSpec, ShutdownOutcome, VmConfig,
     };
     use dreamvm_nif::Bytes;
-    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
-    use dreamvm_cluster::{EpmdLease, EpmdStrategy, NodeQuicConfig};
     use erly_symbols::{Atom, NodeName, Pid};
 
     let pki = TestCa::new();

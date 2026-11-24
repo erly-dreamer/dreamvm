@@ -12,7 +12,7 @@
 //!
 //! Assembled executables emitted by `dreamvm build` link [`dreamvm_runner`]
 //! directly rather than this workstation crate, keeping `syn`, `proc-macro2`,
-//! `ureq`, `tar`, `zip`, `dreamvm-build`, `dreamvm-dev-reload`, and embedded
+//! `ureq`, `tar`, `zip`, `dreamvm-build`, `dreamvm-host-runtime`, and embedded
 //! SDK source archives out of deployed binaries.
 
 #![forbid(unsafe_code)]

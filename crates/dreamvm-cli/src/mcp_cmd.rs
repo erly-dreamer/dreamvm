@@ -28,7 +28,7 @@ use dreamvm_core_actor::{DetachedTerm, FreezeScope};
 use dreamvm_core_code::{CodeServer, beam_loader};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_logging::crashdump::{
+use dreamvm_host_runtime::logging::crashdump::{
     CrashDump, SnapshotTier, query_crashdump_value, read_crashdump, write_crashdump,
 };
 use serde::{Deserialize, Serialize};
@@ -455,13 +455,14 @@ impl McpSession {
                     if inc.annotations.len() >= 64 {
                         inc.annotations.remove(0);
                     }
-                    inc.annotations
-                        .push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                    inc.annotations.push(
+                        dreamvm_host_runtime::logging::crashdump::IncidentAnnotationEntry {
                             principal: principal.clone(),
                             summary: summary.clone(),
                             proposed_next_steps: next_steps.clone(),
                             timestamp_ns: 0,
-                        });
+                        },
+                    );
                     if should_persist && let Some(ref p) = self.dump_path {
                         let mut bytes = Vec::new();
                         if write_crashdump(dump, &mut bytes).is_ok()

@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use dreamvm_logging::crashdump::{
+use dreamvm_host_runtime::logging::crashdump::{
     CrashDump, FlightEventEntry, IncidentAnnotationEntry, IncidentEntry, WaitProfileEntry,
     write_crashdump,
 };
@@ -264,7 +264,8 @@ process_discount(_Bad) ->
     // Verify disk dump file was NOT mutated by default read-only `dreamvm_incident_annotate`:
     let after_ro_bytes = std::fs::read(&dump_path).expect("read dump after ro");
     let orig_dump =
-        dreamvm_logging::crashdump::read_crashdump(after_ro_bytes.as_slice()).expect("parse dump");
+        dreamvm_host_runtime::logging::crashdump::read_crashdump(after_ro_bytes.as_slice())
+            .expect("parse dump");
     assert!(
         orig_dump.incidents[0].annotations.is_empty(),
         "read-only dreamvm_incident_annotate must not mutate on-disk dump!"

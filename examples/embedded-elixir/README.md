@@ -68,7 +68,7 @@ DREAM_ELIXIR_ROOT="$(mise where elixir)" \
 cargo run --manifest-path examples/embedded-elixir/Cargo.toml -- owned
 ```
 
-The package has one DREAM dependency: `dreamvm-native`. Tokio is present
+The package has one DREAM dependency: `dreamvm`. Tokio is present
 because the lent mode creates the host runtime. For a distributable binary,
 replace the filesystem library directories with `RuntimeBundle::elixir`, or
 assemble the application with `dreamvm build`; the service and call code stay

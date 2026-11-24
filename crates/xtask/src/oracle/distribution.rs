@@ -40,13 +40,7 @@ pub fn gen_distribution_oracle() -> Result<(), String> {
     // expectations baked into the test (verified against OTP `external.c`).
     let out = Command::new("cargo")
         .current_dir(&workspace_root)
-        .args([
-            "test",
-            "-p",
-            "dreamvm-cluster",
-            "--test",
-            ROUNDTRIP_TEST,
-        ])
+        .args(["test", "-p", "dreamvm-cluster", "--test", ROUNDTRIP_TEST])
         .output()
         .map_err(|e| format!("spawning `cargo test --test {ROUNDTRIP_TEST}`: {e}"))?;
 

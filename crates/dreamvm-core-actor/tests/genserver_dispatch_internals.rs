@@ -9,7 +9,6 @@ mod substrate_conformance;
 // executable documentation of the expected mapping from each reply variant
 // to its Outcome, and from each SubstrateEvent to its Dispatch.
 
-use erly_etf::Term;
 use dreamvm_core_actor::genserver::{
     ApplyResult, CallReply, CastReply, Dispatch, InfoReply, Outcome, SysReply, apply_outcome,
     classify, outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
@@ -18,8 +17,9 @@ use dreamvm_core_actor::genserver::{
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions, SpawnRequest, SubstrateEvent,
 };
-use substrate_conformance::{StubSubstrate, StubSubstrateOp};
+use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
+use substrate_conformance::{StubSubstrate, StubSubstrateOp};
 
 // ---------------------------------------------------------------------------
 // Helpers

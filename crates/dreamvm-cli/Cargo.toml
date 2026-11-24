@@ -17,19 +17,15 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
-dreamvm = { path = "../dreamvm", default-features = false, features = ["server"] }
 dreamvm-build = { path = "../dreamvm-build" }
-dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
-dreamvm-dev-reload = { workspace = true }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["beam"] }
-dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["full", "dev-reload-builder", "dev-reload-beam"] }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-runner = { workspace = true, default-features = false, features = ["server"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }

@@ -7,7 +7,7 @@
 //! 3. Lending serialized `AsyncHandleCall<Req>` (`SerializedServiceContext<'_>`) alongside
 //!    concurrent `TypedCallReply::defer(fut)`.
 //! 4. Atomic `spawn_monitored` (`BirthMonitorReceipt`, `0` `noproc` race on immediate exit,
-//!    clean demonitor on drop) and `Vm::run` / `dreamvm::CoreVm::run` bounded shutdown on
+//!    clean demonitor on drop) and `Vm::run` / `dreamvm_host_runtime::core_vm::CoreVm::run` bounded shutdown on
 //!    both `Ok` and early `?` `Err`.
 //! 5. Zero-ceremony `#[bif(typed)]` (inferred arity, zero dynamic atom interning, `&str`
 //!    borrows, leading `&mut BifCtx`, and `schedule = "dirty_cpu" | "dirty_io"`).
@@ -716,12 +716,16 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
     assert_eq!(early_res, Err("early_abort"));
     assert_eq!(early_stop, ShutdownOutcome::Drained);
 
-    // Also verify `dreamvm::CoreVm::run` drains cleanly on both `Ok` and `Err`:
-    let (core_ok, core_stop) = dreamvm::CoreVm::run(dreamvm::CoreVmConfig::default(), |_vm| {
-        Ok::<i64, &'static str>(99)
-    });
+    // Also verify `dreamvm_host_runtime::core_vm::CoreVm::run` drains cleanly on both `Ok` and `Err`:
+    let (core_ok, core_stop) = dreamvm_host_runtime::core_vm::CoreVm::run(
+        dreamvm_host_runtime::core_vm::CoreVmConfig::default(),
+        |_vm| Ok::<i64, &'static str>(99),
+    );
     assert_eq!(core_ok, Ok(99));
-    assert_eq!(core_stop, dreamvm::CoreVmShutdownOutcome::Drained);
+    assert_eq!(
+        core_stop,
+        dreamvm_host_runtime::core_vm::CoreVmShutdownOutcome::Drained
+    );
 
     // 2. Run full suite inside `Vm::run` (`Ok` path -> `ShutdownOutcome::Drained`):
     let (body_res, stop_res) = Vm::run(make_cfg(), async |node: Node| -> Result<u64, String> {
@@ -1304,8 +1308,8 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
         })
         .expect("with_turn_read");
 
-    // Part 3 (`[P0-1]` Bug B.2): `dreamvm::CoreVm` end-to-end execution of dirty `#[bif(typed)]`!
-    let mut core_vm = dreamvm::CoreVm::new();
+    // Part 3 (`[P0-1]` Bug B.2): `dreamvm_host_runtime::core_vm::CoreVm` end-to-end execution of dirty `#[bif(typed)]`!
+    let mut core_vm = dreamvm_host_runtime::core_vm::CoreVm::new();
     core_vm
         .load_bytes(&probe_beam, "f1_probe")
         .expect("load f1_probe into CoreVm");
@@ -1315,7 +1319,9 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
         .expect("CoreVm run_core_vm_dirty_roundtrip");
     assert_eq!(
         outcome,
-        dreamvm::CoreExecOutcome::Value(erly_etf::Term::Atom(Atom::known("ok")))
+        dreamvm_host_runtime::core_vm::CoreExecOutcome::Value(erly_etf::Term::Atom(Atom::known(
+            "ok"
+        )))
     );
 }
 

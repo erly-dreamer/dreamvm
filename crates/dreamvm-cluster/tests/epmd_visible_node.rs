@@ -5,9 +5,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dreamvm_cluster::CoreDreamNode;
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_cluster::CoreDreamNode;
 use dreamvm_test_support::epmd::{EpmdGuard, initiator_identity};
 use erly_dist::tokio::{ConnectOptions, connect};
 use erly_epmd::tokio::PortResponse;

@@ -317,7 +317,7 @@ fn cargo_toml(name: &str) -> String {
          publish = false\n\
          \n\
          [dependencies]\n\
-         dreamvm-native = {{ version = \"={version}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\", default-features = false, features = [\"native-processes\"] }}\n\
+         dreamvm = {{ version = \"={version}\", path = \".dreamvm/source/dreamvm/crates/dreamvm\", default-features = false, features = [\"actors\"] }}\n\
          \n\
          [dev-dependencies]\n\
          dreamvm-test = {{ version = \"={version}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-test\" }}\n"
@@ -328,7 +328,7 @@ fn test_rs(package_name: &str) -> String {
     let crate_name = package_name.replace('-', "_");
     format!(
         "use {crate_name}::{{Calculator, CalculatorCall, CalculatorReply}};\n\
-         use dreamvm_native::prelude::*;\n\
+         use dreamvm::prelude::*;\n\
          use dreamvm_test::LiveVm;\n\
          \n\
          #[test]\n\
@@ -372,7 +372,7 @@ fn readme(name: &str) -> String {
 
 const LIB_RS: &str = r#"//! A typed service running on DREAM's native process runtime.
 
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 /// Requests accepted by [`Calculator`].
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -473,7 +473,7 @@ fn native_cargo(name: &str) -> String {
          # bundled `.dreamvm/source` SDK so `rust-analyzer`, `cargo check`,\n\
          # `cargo clippy`, and `cargo test` work directly in this directory.\n\
          [dependencies]\n\
-         dreamvm-native = \"={version}\"\n"
+         dreamvm = \"={version}\"\n"
     )
 }
 
@@ -623,7 +623,7 @@ fn mixed_readme(name: &str, language: &str) -> String {
 
 const MIXED_NATIVE_RS: &str = r#"//! A typed Rust service called by the BEAM application.
 
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Clone, Decode, Encode, Request)]
 #[reply(CounterReply)]
@@ -660,7 +660,7 @@ impl HandleCall<CounterCall> for Counter {
     }
 }
 
-dreamvm_native::register_service!("dreamvm_counter", counter);
+dreamvm::register_service!("dreamvm_counter", counter);
 "#;
 
 const RUST_KEYWORDS: &[&str] = &[
@@ -686,8 +686,8 @@ mod tests {
     #[test]
     fn manifest_uses_only_project_local_dream_sources() {
         let manifest = cargo_toml("risk-engine");
-        assert!(manifest.contains("features = [\"native-processes\"]"));
-        assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm-native"));
+        assert!(manifest.contains("features = [\"actors\"]"));
+        assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm"));
         assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm-test"));
         assert!(!manifest.contains(env!("CARGO_MANIFEST_DIR")));
     }

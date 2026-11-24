@@ -1,7 +1,7 @@
 //! Restart strategy and intensity tracking for [`SupervisorHost`][crate::supervisor::SupervisorHost].
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The restart strategy for a [`SupervisorHost`][crate::supervisor::SupervisorHost].
 ///
@@ -60,8 +60,8 @@ pub enum AutoShutdown {
 pub(crate) struct IntensityTracker {
     max_restarts: u32,
     window: Duration,
-    /// Timestamps of recent restarts, oldest first.
-    history: VecDeque<Instant>,
+    /// Monotonic nanosecond timestamps of recent restarts, oldest first.
+    history: VecDeque<i64>,
 }
 
 impl IntensityTracker {
@@ -81,9 +81,11 @@ impl IntensityTracker {
     /// `{terminate, State}` branch keeps the evicted-but-not-prepended
     /// `restarts` list, so the over-limit `Now` never enters the history.
     pub(crate) fn record_restart(&mut self) -> bool {
-        let now = Instant::now();
+        let now = dreamvm_core_heap::clock::monotonic_time_ns();
+        let window_ns = self.window.as_nanos();
         while let Some(&oldest) = self.history.front() {
-            if now.duration_since(oldest) > self.window {
+            let elapsed_ns = (i128::from(now) - i128::from(oldest)).max(0) as u128;
+            if elapsed_ns > window_ns {
                 self.history.pop_front();
             } else {
                 break;

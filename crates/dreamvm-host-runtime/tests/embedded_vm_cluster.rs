@@ -1,11 +1,12 @@
 //! Two embedded host-runtime VMs run as a distributed full mesh in one process.
 
 #![cfg(feature = "cluster")]
+
 use std::time::Duration;
 
+use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
 use dreamvm_host_runtime::{Delivery, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
-use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
 use erly_symbols::{Atom, NodeName, Pid};
 
 const TIMEOUT: Duration = Duration::from_secs(10);

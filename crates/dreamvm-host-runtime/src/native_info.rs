@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `dreamvm:native_info/0,1`: which of a VM's processes are Rust, and what each
 //! one is.
 //!
@@ -21,10 +23,10 @@ use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_word::RawWord;
 
 use dreamvm_nif::imports::BeamImportRegistration;
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use dreamvm_nif::imports::registered_imports;
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use crate::core_host::lookup_atom_existing;
 use crate::native_children::NativeChildHost;
 
@@ -137,14 +139,14 @@ struct CodeDiagnostics {
 }
 
 /// Without BEAM execution no module is loaded, so nothing dangles or was intercepted.
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 fn code_diagnostics(_env: &CoreBifEnv<'_, '_, '_>) -> CodeDiagnostics {
     CodeDiagnostics::default()
 }
 
 /// An import is dangling once its module is loaded without the function; an
 /// import of a module that is not loaded yet is still pending, not dangling.
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn code_diagnostics(env: &CoreBifEnv<'_, '_, '_>) -> CodeDiagnostics {
     let Some(code) =
         NativeChildHost::for_vm(env.atoms).and_then(|host| host.node.core().current_code_server())

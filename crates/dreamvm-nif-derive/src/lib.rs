@@ -5,14 +5,14 @@
 //! Generates direct `Encode` (`BeamEncode`) and `Decode` (`BeamDecode`)
 //! implementations for Rust structs and enums, plus typed `Request` bindings,
 //! `#[resource]` registrations, and `#[beam_module]` imports. Each macro
-//! resolves its generated runtime paths through `dreamvm-native` when invoked
+//! resolves its generated runtime paths through `dreamvm` when invoked
 //! from the SDK facade or through `dreamvm-nif` / `dreamvm-resources` for
 //! direct component consumers, preserving Cargo dependency renames.
 //!
 //! # Quick start
 //!
 //! ```ignore
-//! use dreamvm_native::prelude::*;
+//! use dreamvm::prelude::*;
 //!
 //! #[derive(Encode, Decode)]
 //! struct Config {
@@ -56,9 +56,12 @@ enum ExpansionTarget {
 }
 
 fn native_facade_path() -> TokenStream2 {
-    crate_name("dreamvm-native")
-        .map(|found| found_crate_path(found, "dreamvm_native"))
-        .unwrap_or_else(|_| quote!(::dreamvm_native))
+    crate_name("dreamvm")
+        .map(|found| found_crate_path(found, "dreamvm"))
+        .or_else(|_| {
+            crate_name("dreamvm-native").map(|found| found_crate_path(found, "dreamvm_native"))
+        })
+        .unwrap_or_else(|_| quote!(::dreamvm))
 }
 
 fn dev_reload_crate_path(target: ExpansionTarget) -> Option<TokenStream2> {
@@ -66,9 +69,10 @@ fn dev_reload_crate_path(target: ExpansionTarget) -> Option<TokenStream2> {
         let facade = native_facade_path();
         return Some(quote!(#facade::__private::dev_reload));
     }
-    crate_name("dreamvm-dev-reload")
-        .ok()
-        .map(|found| found_crate_path(found, "dreamvm_dev_reload"))
+    crate_name("dreamvm-host-runtime").ok().map(|found| {
+        let hr = found_crate_path(found, "dreamvm_host_runtime");
+        quote!(#hr::dev_reload)
+    })
 }
 
 fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> TokenStream2 {

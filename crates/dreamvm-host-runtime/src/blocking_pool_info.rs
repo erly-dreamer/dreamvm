@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `dreamvm:blocking_pool_info/0`: how many OS threads the VM's `Thread` homes
 //! hold, against the ceiling.
 //!

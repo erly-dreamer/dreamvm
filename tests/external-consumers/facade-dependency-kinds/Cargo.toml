@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-sdk = { package = "dreamvm-native", path = "../../../crates/dreamvm-native" }
+sdk = { package = "dreamvm", path = "../../../crates/dreamvm" }
 
 [dev-dependencies]
 codec = { package = "dreamvm-nif", path = "../../../crates/dreamvm-nif" }

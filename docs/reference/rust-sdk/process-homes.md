@@ -31,7 +31,7 @@ request type declares its reply type, and the service implements one
 `HandleCall<Request>` per accepted request:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[derive(Debug, PartialEq, Encode, Decode)]
@@ -120,7 +120,7 @@ completion, list its request types with `async_calls![...]` and implement
 `AsyncHandleCall<Req>`:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
@@ -164,7 +164,7 @@ that fires reaches `handle_info` like any other plain message:
 
 ```rust
 # use std::time::Duration;
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Decode, Encode)]
 #[term(tuple)]
 struct Tick;
@@ -236,7 +236,7 @@ state shows as `'$opaque'`, which is also what `sys:get_state/1` returns.
 `sys:replace_state/2` fails, because a BEAM fun cannot rebuild Rust state, and
 `sys` debug requests answer `unknown_debug`.
 
-Use the raw `gen_server` API in `dreamvm_native::process::raw` instead when
+Use the raw `gen_server` API in `dreamvm::process::raw` instead when
 callbacks should see arbitrary Erlang terms rather than typed values. It
 implements OTP's callback, timeout, `{continue, Term}`, and `sys` message
 contract and starts through `ServiceSpec::gen_server`. Raw services also run
@@ -248,7 +248,7 @@ call returns `ImportError::Unavailable`.
 `ProcessSpec::async_task` runs an async receive loop:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[derive(Encode, Decode)]
@@ -316,7 +316,7 @@ VM stops.
 `ProcessSpec::thread` gives a blocking integration its own OS thread:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[derive(Encode, Decode, Request)]
@@ -365,7 +365,7 @@ at once. DREAM does not queue the spawn or start an unbounded extra thread.
 `ProcessSpec::fiber` runs a sequential body on a VM-owned coroutine stack:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[derive(Encode, Decode)]
@@ -420,7 +420,7 @@ body can, and because the caller's task polls it, it may borrow local and
 non-`Send` values:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[tokio::main]
@@ -506,8 +506,8 @@ A Rust supervisor can own any home. `Child::process` takes a factory because
 every restart needs a fresh spec and a fresh body:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+use dreamvm::prelude::*;
+use dreamvm::process::{Child, RestartType, SupervisorSpec};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start_blocking(VmConfig::new())?;

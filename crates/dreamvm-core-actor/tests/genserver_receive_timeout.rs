@@ -21,7 +21,6 @@ mod substrate_conformance;
 // `{timeout, Ref, $gen_timeout}`, which the test feeds back through `intercept`
 // exactly as a mailbox would.
 
-use erly_etf::Term;
 use dreamvm_core_actor::genserver::{
     ApplyResult, CallReply, CastReply, GenServer, InfoReply, TimeoutTimer, TimerVerdict,
     apply_outcome, dispatch_event, spawn_genserver,
@@ -29,8 +28,9 @@ use dreamvm_core_actor::genserver::{
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions, SpawnResponse, SubstrateEvent,
 };
-use substrate_conformance::{StubSubstrate, StubSubstrateOp};
+use erly_etf::Term;
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+use substrate_conformance::{StubSubstrate, StubSubstrateOp};
 
 const TIMEOUT_MS: u64 = 100;
 

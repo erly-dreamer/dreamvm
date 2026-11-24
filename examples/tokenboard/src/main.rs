@@ -9,7 +9,7 @@ use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use dreamvm_liveview::prelude::*;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 // A bounded observation of connected addresses for this single-counter demo.
 // It owns no view state. All assigns remain in the original Phoenix socket.

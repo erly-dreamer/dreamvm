@@ -37,7 +37,7 @@ application together.
 
 There are two DREAM dependencies, each with one job:
 
-- `dreamvm-native` is the runtime SDK used by the application.
+- `dreamvm` is the runtime SDK used by the application.
 - `dreamvm-build` is a build dependency that packages an already-compiled OTP
   application directory. It does not enter the runtime dependency graph.
 

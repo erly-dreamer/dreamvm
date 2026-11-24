@@ -1,6 +1,6 @@
 # `dreamvm-runner`
 
-Layer: 9
+Layer: 15 (`crates/xtask/src/check_layers.rs`)
 
 ## Responsibility
 
@@ -9,7 +9,7 @@ executables and runtime command dispatch. It executes `run_assembled(...)` for
 binaries produced by `dreamvm build` and hosts the shared runtime command
 surfaces consumed by [`dreamvm-cli`](dreamvm-cli.md) without pulling
 workstation authoring dependencies (`syn`, `proc-macro2`, `ureq`, `tar`, `zip`,
-`dreamvm-build`, `dreamvm-dev-reload`, or embedded SDK source archives) into
+`dreamvm-build`, `dev-reload-builder`, or embedded SDK source archives) into
 user-built executables.
 
 ## Owns
@@ -44,28 +44,31 @@ user-built executables.
   `alloc-mimalloc`) over `dreamvm-core-heap` origin accounting.
 - Optional workstation dev-mode hook registration (`DevModeHooks`) so
   `dreamvm-cli` can attach live hot-reload hooks without coupling deployed
-  binaries to `dreamvm-dev-reload`.
+  binaries to `dreamvm-host-runtime/dev-reload`.
 
 ## Does Not Own
 
 - Workstation authoring and build orchestration (`init`, `new`, `build`, `dev`,
   `lint`, `debug`, `mcp`, `test`), owned by [`dreamvm-cli`](dreamvm-cli.md) and
   [`dreamvm-build`](dreamvm-build.md).
-- Configuration schema parsing and 8-rung precedence resolution, owned by
-  [`dreamvm-config`](dreamvm-config.md).
-- Core virtual machine execution, scheduling, and subsystem wiring, owned by
-  [`dreamvm`](dreamvm.md) and [`dreamvm-node`](dreamvm-node.md).
+- Configuration schema parsing, logging/crashdump encoding, and core virtual
+  machine execution, owned by [`dreamvm-host-runtime`](dreamvm-host-runtime.md)
+  (`config`, `logging`, `core_vm`, `snapshot`).
+- Distributed Erlang wire framing and node coordination, owned by
+  [`dreamvm-cluster`](dreamvm-cluster.md).
 - Native JIT/AOT code generation and static `.text` entry wrappers, owned by
   [`dreamvm-core-jit`](dreamvm-core-jit.md).
 
 ## Feature Presets
 
-`dreamvm-runner` mirrors the composable feature matrix of [`dreamvm`](dreamvm.md):
+`dreamvm-runner` mirrors the composable feature matrix of [`dreamvm`](dreamvm.md)
+over [`dreamvm-host-runtime`](dreamvm-host-runtime.md):
 
-- `native-processes`, `beam-core`, `aot`, `jit`, `fiber`
+- `actors`, `beam-core`, `aot`, `jit`, `fiber`, `cluster`, `tls`, `quic`
 - Granular subsystem flags (`ets`, `fs`, `net`, `ports`, `crypto`, `asn1`,
-  `tls`, `password`, `json`, `zstd`, `os-mon`, `rustler-compat`, `logging`,
-  `distribution`, `dist-tls`, `dist-quic`, `c-openssl`, `c-pcre2`, `c-backends`)
-- Target presets (`beam-std`, `mobile-aot`, `server`)
+  `password`, `json`, `zstd`, `os-mon`, `rustler-compat`, `logging`, `config`,
+  `c-openssl`, `c-pcre2`, `c-backends`)
+- Target presets (`beam-std`, `mobile-aot`, `full`, plus compatibility aliases
+  `native-processes`, `beam`, `distribution`, `dist-tls`, `dist-quic`, `server`)
 - Binary-only backing allocators (`alloc-jemalloc`, `alloc-mimalloc`) and
   compile-time archive embeds (`embedded-otp`, `embedded-elixir`)

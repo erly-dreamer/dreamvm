@@ -11,14 +11,14 @@ mod substrate_conformance;
 // stub records the reply op the gen_server callback produced, and the test
 // asserts it landed.
 
-use erly_etf::Term;
 use dreamvm_core_actor::genserver::{
     ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, apply_outcome,
     dispatch_event, spawn_genserver,
 };
 use dreamvm_core_actor::substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
-use substrate_conformance::{StubSubstrate, StubSubstrateOp};
+use erly_etf::Term;
 use erly_symbols::{Atom, Pid, Ref};
+use substrate_conformance::{StubSubstrate, StubSubstrateOp};
 
 fn caller_pid() -> Pid {
     Pid::new(Atom::known("caller@stub"), 9, 0, 1)

@@ -50,10 +50,10 @@ explicit while matching OTP's finite grace-period behavior.
 The example uses the SDK's Rust-only process capability:
 
 ```toml
-dreamvm-native = {
-  path = "../../crates/dreamvm-native",
+dreamvm = {
+  path = "../../crates/dreamvm",
   default-features = false,
-  features = ["native-processes"]
+  features = ["actors"]
 }
 ```
 
@@ -63,6 +63,6 @@ implementations, ETS, ports, and distribution. `VmConfig::new()` therefore
 starts the native process kernel without an OTP bundle or filesystem code
 path, and the example needs no Erlang or Elixir installation.
 
-Use the default `dreamvm-native` features instead when the application loads
+Use the default `dreamvm` features instead when the application loads
 Erlang, Elixir, or Gleam code. [Coming from Rust](../../docs/guides/coming-from-rust.md)
 explains both feature sets and the available process APIs.

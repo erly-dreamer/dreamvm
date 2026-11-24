@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-sdk = { package = "dreamvm-native", path = "../../../crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+sdk = { package = "dreamvm", path = "../../../crates/dreamvm", default-features = false, features = ["native-processes"] }

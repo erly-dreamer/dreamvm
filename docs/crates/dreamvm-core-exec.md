@@ -1,6 +1,6 @@
 # `dreamvm-core-exec`
 
-Layer: 7 (same-layer peer depending on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-core-code`, and `dreamvm-core-actor`).
+Layer: 13 (`crates/xtask/src/check_layers.rs`; depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-core-actor`, and `erly-crashdump`).
 
 ## Purpose
 
@@ -248,8 +248,9 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `dreamvm-core-jit` (same layer, depending downward on `dreamvm-core-exec`
   for shared opcode semantics).
 - **CLI process lifecycle, distribution socket transport, and Tokio host
-  assembly.** Owned by higher host crates (`dreamvm-host-runtime`,
-  `dreamvm-distribution`, `dreamvm-node`, `dreamvm-cli`).
+  assembly.** Owned by higher host crates ([`dreamvm-cluster`](dreamvm-cluster.md),
+  [`dreamvm-host-runtime`](dreamvm-host-runtime.md), [`dreamvm`](dreamvm.md),
+  and [`dreamvm-cli`](dreamvm-cli.md)).
 
 ### Deferred (with engineering reason)
 
@@ -289,7 +290,7 @@ free.
 - `dream_max_heap_size_policy_diff` (the `persistent_*` release rows) and
   `dream_code_reload_literal_release_diff` (a process holding a purged module's
   literals) cover literal-area release against pinned OTP;
-  `crates/dreamvm/tests/literal_area_reclaim.rs` checks that reload cycles
+  `crates/dreamvm-host-runtime/tests/literal_area_reclaim.rs` checks that reload cycles
   through the real collector leave the literal arena its size.
 - `tests/wave_f_causal_and_lineage.rs` and `tests/rizer_23_chaos_suite.rs`
   verify `CausalToken` propagation, `StateLineage` state-mutation capture,

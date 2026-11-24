@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! BEAM support modules that every embedded VM running BEAM code loads.
 //!
 //! Each entry is a committed `.beam` built from `sources/` by
@@ -6,7 +8,7 @@
 
 /// The steps a fiber home runs as BEAM in its own process
 /// (`sources/__dreamvm_host.erl`).
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub(crate) const DREAMVM_HOST_BEAM: &[u8] = include_bytes!("../fixtures/__dreamvm_host.beam");
 
 /// `dreamvm:spawn_native/2,3` (`sources/dreamvm.erl`).
@@ -22,17 +24,17 @@ pub const DREAMVM_DEBUG_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm
 pub const DREAMVM_SIM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_sim.beam");
 
 /// The embedded `init` surrogate (`sources/dreamvm_host_init.erl`).
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub(crate) const DREAMVM_HOST_INIT_BEAM: &[u8] =
     include_bytes!("../fixtures/dreamvm_host_init.beam");
 
 /// The boot-script driver the `init` surrogate runs (`sources/dreamvm_boot_driver.erl`).
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub(crate) const DREAMVM_BOOT_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/dreamvm_boot_driver.beam");
 
 /// Support modules loaded into each embedded VM, after the core host modules.
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
     DREAMVM_MODULE_BEAM,
     DREAMVM_NATIVE_MODULE_BEAM,

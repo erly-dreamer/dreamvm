@@ -1,0 +1,1640 @@
+#![forbid(unsafe_code)]
+//! DREAM's structured crashdump model, encoders, and reader.
+//!
+//! [`CrashDump`] is defined in [`erly_crashdump::cbor`] and can be serialized
+//! to versioned CBOR for `dreamvm crashdump`, or mapped to OTP-shaped text
+//! through [`erly_crashdump::encode`]. Composition roots populate the model
+//! from live snapshots owned by the scheduler, process table, code server,
+//! ETS, ports, distribution, memory counters, and logging backend.
+
+use std::io::Write;
+use std::str::FromStr;
+
+pub use erly_crashdump::cbor::{
+    ApplicationBuildEntry, BuildInfoSection, CRASHDUMP_MAGIC, CRASHDUMP_VERSION, CrashDump,
+    CrashDumpError, EtsTableInfo, FlightEventEntry, FlightRingCoverage, IncidentAnnotationEntry,
+    IncidentEntry, IsolateForensicsSection, IsolateProcessForensics, LogEntry, MemoryStats,
+    ModuleInfo, NativeActorEntry, NativeCrateEntry, NodeInfo, PeerInfo, PortInfo, ProcessInfo,
+    SchedulerInfo, ShadowStackEntry, SnapshotPreface, SnapshotTier, TruncationMarker,
+    WaitProfileEntry, read_crashdump, truncate_diagnostic_str, write_crashdump,
+};
+use erly_crashdump::{
+    CrashDumpHeader, DistributionSummary, EtsTableEntry, LoadedModuleEntry, LoadedModulesSummary,
+    MemoryInfo, MfaArgs, MfaArgsKind, PortEntry, PortFlag, PortState, ProcessEntry, ProcessState,
+    SchedulerInfo as ErlySchedulerInfo,
+};
+use erly_symbols::{Atom, NodeName, Pid, Port};
+
+use crate::logging::event::LogEvent;
+use crate::logging::level::Level;
+
+/// Logging-ring capture extensions on [`CrashDump`].
+pub trait CrashDumpLogExt {
+    /// Fill `recent_log` from the current VM or standalone-test backend.
+    ///
+    /// Production capture sites should use [`Self::capture_recent_log_from`]
+    /// with their explicit scheduler backend.
+    fn capture_recent_log(&mut self);
+
+    /// Fill `recent_log` from an explicitly selected VM backend.
+    fn capture_recent_log_from(&mut self, backend: &crate::logging::Backend);
+}
+
+impl CrashDumpLogExt for CrashDump {
+    fn capture_recent_log(&mut self) {
+        self.recent_log = crate::logging::backend::recent_events()
+            .into_iter()
+            .map(LogEntry::from)
+            .collect();
+    }
+
+    fn capture_recent_log_from(&mut self, backend: &crate::logging::Backend) {
+        self.recent_log = backend
+            .recent_events()
+            .into_iter()
+            .map(LogEntry::from)
+            .collect();
+    }
+}
+
+/// Log-event reconstruction helpers on [`LogEntry`].
+pub trait LogEntryExt {
+    /// Reconstruct a [`LogEvent`] from this entry. Returns `None` if the level
+    /// name is not one of the eight OTP levels (a corrupt or future dump).
+    fn to_log_event(&self) -> Option<LogEvent>;
+}
+
+impl LogEntryExt for LogEntry {
+    fn to_log_event(&self) -> Option<LogEvent> {
+        let level = Level::from_atom_name(&self.level)?;
+        Some(LogEvent::new(
+            level,
+            self.message.clone(),
+            self.meta.clone(),
+        ))
+    }
+}
+
+impl From<LogEvent> for LogEntry {
+    fn from(e: LogEvent) -> Self {
+        LogEntry {
+            level: e.level.atom_name().to_string(),
+            message: e.message,
+            meta: e.meta,
+        }
+    }
+}
+
+/// Emit a [`CrashDump`] in the OTP text format understood by
+/// `crashdump_viewer:start/1` and `:recon` dump tools.
+///
+/// [`erly_crashdump::encode::encode`] is the OTP `erl_crash.dump` text-format
+/// encoder. This function maps DREAM's owned [`CrashDump`] model into the
+/// encoder's input via the producer builder
+/// ([`erly_crashdump::CrashDump::builder`]) and hands it to `encode`, so the
+/// format lives in exactly one place. The encoder owns section ordering, the
+/// mandatory `=memory` / `=loaded_modules` / `=atoms` frames, and the `=end`
+/// terminator.
+///
+/// # Errors
+///
+/// Any I/O failure is returned as a `String`, keeping the fatal-fault path
+/// allocation-light and panic-free.
+pub fn emit_text<W: Write>(dump: &CrashDump, w: &mut W) -> Result<(), String> {
+    let text = render_otp_text(dump);
+    w.write_all(text.as_bytes())
+        .map_err(|e| format!("crashdump text write failed: {e}"))
+}
+
+/// Convenience: render the OTP text crashdump to an owned `String`.
+///
+/// Useful for tests and for callers that need the text in memory before
+/// writing to disk (e.g. to check the budget before flushing).
+pub fn crashdump_to_text(dump: &CrashDump) -> String {
+    render_otp_text(dump)
+}
+
+/// Render the memory and allocator portion of a runtime diagnostic.
+///
+/// Unknown memory values are omitted, as in the crashdump schema. DREAM uses
+/// the Rust global allocator and does not expose ERTS allocated-area counters;
+/// their numeric fields remain absent instead of reporting zero bytes.
+#[doc(hidden)]
+pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u64)]) -> String {
+    use std::fmt::Write;
+    let mut output = String::from("=memory\n");
+    for (name, value) in [
+        ("total", memory.total),
+        ("processes", memory.processes),
+        ("processes_used", memory.processes_used),
+        ("system", memory.system),
+        ("atom", memory.atom),
+        ("atom_used", memory.atom_used),
+        ("binary", memory.binary),
+        ("code", memory.code),
+        ("ets", memory.ets),
+    ] {
+        if let Some(value) = value {
+            let _ = writeln!(output, "{name}: {value}");
+        }
+    }
+    output.push_str(
+        "=allocated_areas\n\
+         =allocator:sys_alloc\noption e: true\noption m: rust_global\n",
+    );
+    output.push_str("=dream_runtime\n");
+    for (name, value) in runtime_counts {
+        let _ = writeln!(output, "{name}: {value}");
+    }
+    output
+}
+
+/// Map DREAM's owned [`CrashDump`] into the erly producer builder and encode
+/// it to the OTP text format.
+///
+/// Table types and port driver names borrow the input dump through the
+/// synchronous encode call.
+fn render_otp_text(dump: &CrashDump) -> String {
+    let header = CrashDumpHeader {
+        // OTP's current crash-dump format version; `crashdump_viewer`
+        // accepts up to 0.5 (erl_crash_dump.c:566).
+        dump_version: "0.5".to_string(),
+        created: dump.created.clone(),
+        slogan: dump.slogan.clone(),
+        system_version: dump.system_version.clone(),
+        // The header carries a u32 count; DREAM's optional u64 saturates.
+        atom_count: dump
+            .atom_count
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+            .unwrap_or(0),
+        // OTP writes the scheduler number when capture begins on a scheduler
+        // and the host thread name otherwise. Preserve the observed value;
+        // `unknown` is honest for older or context-free CBOR dumps.
+        triggering_thread: dump
+            .triggering_thread
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string()),
+        // DREAM has no NIF/driver taint tracking; the line is absent.
+        taints: None,
+    };
+
+    let processes: Vec<ProcessEntry<'static>> =
+        dump.processes.iter().filter_map(map_process).collect();
+
+    let modules: Vec<LoadedModuleEntry> = dump
+        .modules
+        .iter()
+        .filter_map(|m| {
+            Some(LoadedModuleEntry {
+                module: Atom::from_str(&m.name).ok()?,
+                current_code_size: m.current_size_bytes.unwrap_or(0),
+                old_code_size: m.old_size_bytes,
+            })
+        })
+        .collect();
+    let loaded_modules = LoadedModulesSummary {
+        // OTP's `Current code:` total; DREAM has no separate aggregate, so
+        // sum the per-module current sizes.
+        total_bytes: modules.iter().map(|m| m.current_code_size).sum(),
+        old_total_bytes: None,
+        modules,
+    };
+
+    let ets_tables: Vec<EtsTableEntry<'_>> = dump
+        .ets_tables
+        .iter()
+        .map(|t| EtsTableEntry {
+            owner: Pid::from_str(&t.owner).ok(),
+            registered_name: Atom::from_str(&t.name).ok(),
+            table_type: t.table_type.as_str(),
+            size: t.object_count.unwrap_or(0),
+            // DREAM stores word count; the reader stores `Words * 8` and the
+            // encoder divides back, so feed words*8 to round-trip the count.
+            memory_bytes: t.words.unwrap_or(0).saturating_mul(8),
+            // DREAM does not capture protection; the encoder omits an empty
+            // `Protection:` line.
+            protection: "",
+            table_id: None,
+            buckets: None,
+            chain_length_avg: None,
+            chain_length_max: None,
+            chain_length_min: None,
+            chain_length_std_dev: None,
+            chain_length_expected_std_dev: None,
+            fixed: None,
+            compressed: None,
+            write_concurrency: None,
+            read_concurrency: None,
+        })
+        .collect();
+
+    let schedulers: Vec<ErlySchedulerInfo> = dump
+        .schedulers
+        .iter()
+        .map(|s| ErlySchedulerInfo {
+            scheduler_id: s.id,
+            sleep_info_flags: String::new(),
+            sleep_info_aux_work: String::new(),
+            current_port: None,
+            run_queue_max_length: None,
+            run_queue_high_length: None,
+            run_queue_normal_length: s
+                .run_queue_len
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            run_queue_low_length: None,
+            run_queue_port_length: None,
+            run_queue_flags: String::new(),
+            current_process: s
+                .current_process
+                .as_deref()
+                .and_then(|p| Pid::from_str(p).ok()),
+            current_process_state: None,
+            current_process_program_counter: None,
+        })
+        .collect();
+
+    let distribution = map_distribution(dump.node.as_ref());
+
+    // Omit malformed port headings; valid entries borrow the original name.
+    let ports: Vec<PortEntry<'_>> = dump
+        .ports
+        .iter()
+        .filter_map(|p| {
+            let port = Port::from_str(&p.id).ok()?;
+            let connected_pid = p
+                .connected_pid
+                .as_deref()
+                .and_then(|s| Pid::from_str(s).ok());
+            // OTP sets CONNECTED whenever the port has an owner process; every
+            // live DREAM port does. BINARY_IO mirrors the port's binary mode.
+            let mut flags = std::collections::BTreeSet::new();
+            if connected_pid.is_some() {
+                flags.insert(PortFlag::Connected);
+            }
+            if p.binary_mode {
+                flags.insert(PortFlag::BinaryIo);
+            }
+            Some(PortEntry {
+                port,
+                state: PortState { flags, raw: None },
+                connected_pid,
+                driver: p.name.as_deref().unwrap_or_default(),
+                // DREAM does not track these per-port in the crash dump; absent,
+                // not fabricated.
+                links: Vec::new(),
+                task_flags: None,
+                slot: p.slot,
+                monitors: Vec::new(),
+                suspended: Vec::new(),
+                registered_name: None,
+                input_bytes: p.input_bytes,
+                output_bytes: p.output_bytes,
+                queue_bytes: p.queue_bytes,
+                port_data: None,
+            })
+        })
+        .collect();
+
+    // Memory totals. Only the keys DREAM tracks are `Some`; the encoder omits
+    // a `None` key's line (honest absence, not a fabricated zero).
+    let memory = dump
+        .memory
+        .as_ref()
+        .map(|m| MemoryInfo {
+            total: m.total,
+            processes: m.processes,
+            processes_used: m.processes_used,
+            system: m.system,
+            atom: m.atom,
+            atom_used: m.atom_used,
+            binary: m.binary,
+            code: m.code,
+            ets: m.ets,
+            other: Vec::new(),
+        })
+        .unwrap_or_default();
+
+    // The local-node atom is informational for the built value (the encoder
+    // prints the local node as id 0 regardless). Carry the real node name when
+    // the node was distributed, else the `nonode@nohost` default.
+    let local_node = dump
+        .node
+        .as_ref()
+        .and_then(|n| Atom::from_str(&n.name).ok())
+        .unwrap_or_else(|| Atom::from_str("nonode@nohost").expect("nonode@nohost is a valid atom"));
+
+    // OTP's `dump_atoms` walks the atom table from the last index down, and
+    // `crashdump_viewer` numbers the lines it reads from `Atoms:` down to 1.
+    // The capture stores admission order, so reverse it here. A name that is
+    // not a valid atom cannot have come from the atom table, so it is dropped
+    // rather than fabricated.
+    let atoms: Vec<Atom> = dump
+        .atoms
+        .iter()
+        .rev()
+        .filter_map(|name| Atom::from_str(name).ok())
+        .collect();
+
+    let built = erly_crashdump::CrashDump::builder(header)
+        .atoms(atoms)
+        .processes(processes)
+        .loaded_modules(loaded_modules)
+        .ets_tables(ets_tables)
+        .ports(ports)
+        .memory(memory)
+        .schedulers(schedulers)
+        .distribution(distribution)
+        .local_node(local_node)
+        // DREAM's producer builds the whole dump in memory before writing, so
+        // it never emits a truncated dump; `false` keeps the `=end` marker.
+        .truncated(false)
+        .build();
+
+    erly_crashdump::encode::encode(&built)
+}
+
+/// Map one DREAM [`ProcessInfo`] to an erly [`ProcessEntry`]. Returns `None`
+/// when the pid string does not parse (a malformed identity is dropped rather
+/// than fabricated). Unknown counters stay absent so their text lines are omitted.
+fn map_process(p: &ProcessInfo) -> Option<ProcessEntry<'static>> {
+    Some(ProcessEntry {
+        pid: Pid::from_str(&p.pid).ok()?,
+        registered_name: p
+            .registered_name
+            .as_deref()
+            .and_then(|n| Atom::from_str(n).ok()),
+        state: map_process_state(&p.state),
+        spawned_as: p.spawned_as.as_deref().and_then(parse_mfa),
+        last_scheduled_in_for: None,
+        current_call: p.current_function.as_deref().and_then(parse_mfa),
+        message_queue_length: p
+            .message_queue_len
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        heap_fragment_count: None,
+        heap_fragment_data: None,
+        last_calls: Vec::new(),
+        heap_total_words: p.stack_heap_words,
+        // DREAM does not distinguish heap generations; no old-heap line.
+        old_heap_words: None,
+        links: Vec::new(),
+        monitors: Vec::new(),
+        reductions: p.reductions,
+        memory_bytes: None,
+        program_counter: None,
+        spawned_by: None,
+        internal_state: None,
+        heap_unused: None,
+        old_heap_unused: None,
+        bin_vheap: None,
+        old_bin_vheap: None,
+        bin_vheap_unused: None,
+        old_bin_vheap_unused: None,
+    })
+}
+
+/// Map DREAM's `State:` string to the erly [`ProcessState`] enum. The names
+/// match OTP's `dump_process_state` dumper output; an unrecognised string is
+/// carried verbatim as [`ProcessState::Other`].
+fn map_process_state(state: &str) -> ProcessState {
+    match state {
+        "Running" => ProcessState::Running,
+        "Scheduled" => ProcessState::Scheduled,
+        "Waiting" => ProcessState::Waiting,
+        "Suspended" => ProcessState::Suspended,
+        "Garbing" => ProcessState::Garbing,
+        "Exiting" => ProcessState::Exiting,
+        "Non Existing" => ProcessState::NonExisting,
+        "Undefined" => ProcessState::Undefined,
+        other => ProcessState::Other(other.to_string()),
+    }
+}
+
+/// Parse a `module:function/arity` string (DREAM's `spawned_as` /
+/// `current_function` shape) into [`MfaArgs`]. Returns `None` when the string
+/// is not in that canonical form, so a non-conforming value is dropped rather
+/// than emitted as a malformed `Spawned as:` line.
+fn parse_mfa(s: &str) -> Option<MfaArgs<'static>> {
+    let (mf, arity_str) = s.rsplit_once('/')?;
+    let arity: u8 = arity_str.trim().parse().ok()?;
+    let (module, function) = mf.split_once(':')?;
+    Some(MfaArgs {
+        module: Atom::from_str(module).ok()?,
+        function: Atom::from_str(function).ok()?,
+        args: MfaArgsKind::Arity(arity),
+    })
+}
+
+/// Map DREAM's optional [`NodeInfo`] to an erly [`DistributionSummary`].
+/// Absent node -> `no_distribution`. Peers are bucketed by their visibility
+/// string; unparseable node names are dropped.
+fn map_distribution(node: Option<&NodeInfo>) -> DistributionSummary {
+    let Some(node) = node else {
+        return DistributionSummary {
+            no_distribution: true,
+            ..DistributionSummary::default()
+        };
+    };
+    let mut dist = DistributionSummary {
+        local_node: NodeName::parse(&node.name).ok(),
+        ..DistributionSummary::default()
+    };
+    for peer in &node.peers {
+        let Ok(name) = NodeName::parse(&peer.name) else {
+            continue;
+        };
+        match peer.visibility.as_str() {
+            "visible" => dist.visible_nodes.push(name),
+            "hidden" => dist.hidden_nodes.push(name),
+            _ => dist.not_connected_nodes.push(name),
+        }
+    }
+    dist
+}
+
+/// Read a [`CrashDump`] back from CBOR on `r`, validating the magic tag and
+/// schema version.
+///
+/// Render a [`CrashDump`] to pretty (indented) JSON for operator consumption.
+///
+/// This is what `dreamvm crashdump <file>` prints. Serialisation of a plain data
+/// model to JSON cannot fail in practice; on the impossible error a diagnostic
+/// JSON object is returned rather than panicking on the reader path.
+pub fn crashdump_to_json(dump: &CrashDump) -> String {
+    serde_json::to_string_pretty(dump)
+        .unwrap_or_else(|e| format!("{{\"error\":\"crashdump JSON render failed: {e}\"}}"))
+}
+
+/// Render [`query_crashdump_value`] as pretty JSON.
+#[must_use]
+pub fn query_crashdump_json(
+    dump: &CrashDump,
+    tier: SnapshotTier,
+    sections: &[String],
+    max_items: Option<usize>,
+) -> String {
+    let val = query_crashdump_value(dump, tier, sections, max_items);
+    serde_json::to_string_pretty(&val)
+        .unwrap_or_else(|e| format!("{{\"error\":\"crashdump query JSON failed: {e}\"}}"))
+}
+
+/// Project a [`CrashDump`] into tiered JSON (`summary | section | full`) with optional
+/// section filtering (`processes`, `schedulers`, `memory`, `ets`, `modules`, `ports`,
+/// `flight_ring`, `wait_profiles`, `incidents`, `native_actors`, `shadow_stacks`, `recent_log`, `build_info`).
+///
+/// Shared across `dreamvm crashdump query` and `dreamvm mcp`.
+pub fn query_crashdump_value(
+    dump: &CrashDump,
+    tier: SnapshotTier,
+    sections: &[String],
+    max_items: Option<usize>,
+) -> serde_json::Value {
+    let limit = max_items.unwrap_or(match tier {
+        SnapshotTier::Summary => 10,
+        SnapshotTier::Section => 100,
+        SnapshotTier::Full => usize::MAX,
+    });
+    let wants = |name: &str| -> bool {
+        sections.is_empty() || sections.iter().any(|s| s == name || s == "all")
+    };
+
+    if tier == SnapshotTier::Summary && sections.is_empty() {
+        let mut top_reds: Vec<&ProcessInfo> = dump.processes.iter().collect();
+        top_reds.sort_by_key(|p| std::cmp::Reverse(p.reductions.unwrap_or(0)));
+        top_reds.truncate(limit.min(5));
+
+        let mut top_q: Vec<&ProcessInfo> = dump.processes.iter().collect();
+        top_q.sort_by_key(|p| std::cmp::Reverse(p.message_queue_len.unwrap_or(0)));
+        top_q.truncate(limit.min(5));
+
+        let incident_cards: Vec<serde_json::Value> = dump
+            .incidents
+            .iter()
+            .take(limit.min(5))
+            .map(|inc| {
+                serde_json::json!({
+                    "incident_id": inc.incident_id,
+                    "crashed_pid": inc.crashed_pid,
+                    "sched_id": inc.sched_id,
+                    "exit_reason": inc.exit_reason,
+                    "recent_senders": inc.recent_senders,
+                    "event_count": inc.events.len(),
+                })
+            })
+            .collect();
+
+        return serde_json::json!({
+            "magic": dump.magic,
+            "version": dump.version,
+            "tier": "summary",
+            "slogan": dump.slogan,
+            "created": dump.created,
+            "system_version": dump.system_version,
+            "triggering_thread": dump.triggering_thread,
+            "preface": dump.preface,
+            "counts": {
+                "schedulers": dump.schedulers.len(),
+                "processes": dump.processes.len(),
+                "native_actors": dump.native_actors.len(),
+                "modules": dump.modules.len(),
+                "ets_tables": dump.ets_tables.len(),
+                "ports": dump.ports.len(),
+                "flight_ring_events": dump.flight_ring.len(),
+                "wait_profiles": dump.wait_profiles.len(),
+                "incidents": dump.incidents.len(),
+                "recent_log": dump.recent_log.len(),
+                "truncations": dump.truncations.len(),
+            },
+            "memory": dump.memory,
+            "top_reductions_processes": top_reds,
+            "top_mailbox_processes": top_q,
+            "incidents": incident_cards,
+            "truncations": dump.truncations,
+        });
+    }
+
+    if tier == SnapshotTier::Full && sections.is_empty() {
+        return serde_json::to_value(dump).unwrap_or(serde_json::Value::Null);
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert("magic".into(), serde_json::json!(dump.magic));
+    map.insert("version".into(), serde_json::json!(dump.version));
+    map.insert("tier".into(), serde_json::json!(tier.as_str()));
+    if wants("summary") || wants("header") {
+        map.insert("slogan".into(), serde_json::json!(dump.slogan));
+        map.insert("created".into(), serde_json::json!(dump.created));
+        map.insert(
+            "system_version".into(),
+            serde_json::json!(dump.system_version),
+        );
+        map.insert("preface".into(), serde_json::json!(dump.preface));
+    }
+    let mut extra_truncations: Vec<TruncationMarker> = dump.truncations.clone();
+    macro_rules! insert_bounded_vec {
+        ($key:literal, $vec:expr) => {
+            if wants($key) {
+                let total = $vec.len();
+                let take_n = total.min(limit);
+                if total > take_n {
+                    extra_truncations.push(TruncationMarker {
+                        reason: concat!("section_", $key, "_max_items").to_string(),
+                        omitted_bytes: (total - take_n) as u64,
+                    });
+                }
+                let slice: Vec<_> = $vec.iter().take(take_n).collect();
+                map.insert($key.into(), serde_json::json!(slice));
+            }
+        };
+    }
+    insert_bounded_vec!("schedulers", dump.schedulers);
+    insert_bounded_vec!("processes", dump.processes);
+    insert_bounded_vec!("modules", dump.modules);
+    insert_bounded_vec!("ets_tables", dump.ets_tables);
+    if wants("ets") && !map.contains_key("ets_tables") {
+        let slice: Vec<_> = dump.ets_tables.iter().take(limit).collect();
+        map.insert("ets_tables".into(), serde_json::json!(slice));
+    }
+    insert_bounded_vec!("ports", dump.ports);
+    if wants("memory") {
+        map.insert("memory".into(), serde_json::json!(dump.memory));
+    }
+    if wants("node") || wants("distribution") {
+        map.insert("node".into(), serde_json::json!(dump.node));
+    }
+    if wants("build_info") {
+        map.insert("build_info".into(), serde_json::json!(dump.build_info));
+    }
+    insert_bounded_vec!("recent_log", dump.recent_log);
+    insert_bounded_vec!("flight_ring", dump.flight_ring);
+    insert_bounded_vec!("wait_profiles", dump.wait_profiles);
+    insert_bounded_vec!("incidents", dump.incidents);
+    insert_bounded_vec!("native_actors", dump.native_actors);
+    insert_bounded_vec!("shadow_stacks", dump.shadow_stacks);
+    if !extra_truncations.is_empty() {
+        map.insert("truncations".into(), serde_json::json!(extra_truncations));
+    }
+    serde_json::Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Serialize;
+
+    /// Build a representative dump exercising every section, including the
+    /// optional fields in both populated and absent forms.
+    fn representative_dump() -> CrashDump {
+        let mut dump = CrashDump::new(
+            "Received SIGUSR1",
+            "2026-05-29T12:34:56Z",
+            "DREAM 0.5.0 [erts-dream] [64-bit]",
+        );
+        dump.triggering_thread = Some("scheduler:1".to_string());
+        dump.atom_count = Some(12_345);
+        dump.node = Some(NodeInfo {
+            name: "dream@host".to_string(),
+            creation: Some(2),
+            peers: vec![PeerInfo {
+                name: "peer@host".to_string(),
+                visibility: "visible".to_string(),
+                creation: Some(3),
+            }],
+        });
+        dump.schedulers = vec![SchedulerInfo {
+            id: 1,
+            current_process: Some("<0.42.0>".to_string()),
+            run_queue_len: Some(0),
+        }];
+        dump.processes = vec![
+            ProcessInfo {
+                pid: "<0.42.0>".to_string(),
+                registered_name: Some("acceptance_counter".to_string()),
+                state: "Running".to_string(),
+                spawned_as: Some("acceptance:init/1".to_string()),
+                current_function: Some("acceptance:loop/1".to_string()),
+                reductions: Some(987_654),
+                stack_heap_words: Some(2_584),
+                message_queue_len: Some(3),
+            },
+            // A process with all-optional fields absent: proves the schema
+            // round-trips a sparse process without fabricating values.
+            ProcessInfo {
+                pid: "<0.43.0>".to_string(),
+                registered_name: None,
+                state: "Waiting".to_string(),
+                spawned_as: None,
+                current_function: None,
+                reductions: None,
+                stack_heap_words: None,
+                message_queue_len: None,
+            },
+        ];
+        dump.modules = vec![ModuleInfo {
+            name: "acceptance".to_string(),
+            current_size_bytes: Some(4_096),
+            old_size_bytes: None,
+        }];
+        dump.ets_tables = vec![EtsTableInfo {
+            owner: "<0.42.0>".to_string(),
+            name: "presence".to_string(),
+            table_type: "set".to_string(),
+            object_count: Some(7),
+            words: Some(512),
+        }];
+        dump.ports = vec![
+            PortInfo {
+                id: "#Port<dream@host.3>".to_string(),
+                slot: Some(3),
+                connected_pid: Some("<0.42.0>".to_string()),
+                name: Some("/bin/cat".to_string()),
+                binary_mode: true,
+                input_bytes: Some(128),
+                output_bytes: Some(64),
+                queue_bytes: Some(0),
+            },
+            // A ram_file driver port: owner + driver name, no byte counters.
+            PortInfo {
+                id: "#Port<dream@host.4>".to_string(),
+                slot: Some(4),
+                connected_pid: Some("<0.42.0>".to_string()),
+                name: Some("ram_file_drv".to_string()),
+                binary_mode: false,
+                input_bytes: None,
+                output_bytes: None,
+                queue_bytes: None,
+            },
+        ];
+        dump.memory = Some(MemoryStats {
+            processes: Some(2_584 * 8),
+            code: Some(4_096),
+            ..MemoryStats::default()
+        });
+        dump.recent_log = vec![
+            LogEntry {
+                level: "error".to_string(),
+                message: "supervisor: child terminated".to_string(),
+                meta: vec![("mfa".to_string(), "acceptance:loop/1".to_string())],
+            },
+            LogEntry {
+                level: "info".to_string(),
+                message: "application started".to_string(),
+                meta: Vec::new(),
+            },
+        ];
+        dump
+    }
+
+    #[test]
+    fn crashdump_text_preserves_unknown_zero_and_clamped_process_counters() {
+        let mut dump = representative_dump();
+        dump.processes[0].message_queue_len = Some(u64::MAX);
+        let text = crashdump_to_text(&dump);
+        let sparse_section = text
+            .split("=proc:<0.43.0>\n")
+            .nth(1)
+            .unwrap()
+            .split('=')
+            .next()
+            .unwrap();
+        for key in ["Reductions:", "Message queue length:", "Stack+heap:"] {
+            assert!(
+                !sparse_section.contains(key),
+                "invented {key}: {sparse_section}"
+            );
+        }
+        let parsed = erly_crashdump::from_bytes(text.as_bytes()).unwrap();
+        let sparse = &parsed.processes.processes[1];
+        assert_eq!(sparse.reductions, None);
+        assert_eq!(sparse.message_queue_length, None);
+        assert_eq!(sparse.heap_total_words, None);
+        assert_eq!(
+            parsed.processes.processes[0].message_queue_length,
+            Some(u32::MAX)
+        );
+
+        dump.processes[0].message_queue_len = Some(0);
+        dump.processes[0].reductions = Some(0);
+        dump.processes[0].stack_heap_words = Some(0);
+        let text = crashdump_to_text(&dump);
+        let parsed = erly_crashdump::from_bytes(text.as_bytes()).unwrap();
+        let zero = &parsed.processes.processes[0];
+        assert_eq!(zero.message_queue_length, Some(0));
+        assert_eq!(zero.reductions, Some(0));
+        assert_eq!(zero.heap_total_words, Some(0));
+    }
+
+    #[test]
+    fn scheduler_without_run_queue_len_omits_queue_lines() {
+        // A scheduler whose tracked normal length is unknown renders no
+        // Run Queue * Length: lines at all; a present length renders
+        // only the normal line, never the other four as invented 0s.
+        let mut dump = representative_dump();
+        dump.schedulers[0].run_queue_len = None;
+        let text = crashdump_to_text(&dump);
+        for key in [
+            "Run Queue Normal Length:",
+            "Run Queue Max Length:",
+            "Run Queue High Length:",
+            "Run Queue Low Length:",
+            "Run Queue Port Length:",
+        ] {
+            assert!(!text.contains(key), "invented {key}: {text}");
+        }
+
+        dump.schedulers[0].run_queue_len = Some(0);
+        let text = crashdump_to_text(&dump);
+        assert!(text.contains("Run Queue Normal Length: 0"), "{text}");
+        assert!(!text.contains("Run Queue Max Length:"), "{text}");
+        assert!(!text.contains("Run Queue High Length:"), "{text}");
+        assert!(!text.contains("Run Queue Low Length:"), "{text}");
+        assert!(!text.contains("Run Queue Port Length:"), "{text}");
+    }
+
+    #[test]
+    fn round_trips_through_cbor() {
+        // The spine: build -> write CBOR -> read back -> structural equality.
+        let dump = representative_dump();
+        let mut buf = Vec::new();
+        write_crashdump(&dump, &mut buf).expect("write");
+        assert!(!buf.is_empty(), "CBOR output should be non-empty");
+
+        let back = read_crashdump(buf.as_slice()).expect("read");
+        assert_eq!(back, dump, "round-tripped dump must equal the original");
+    }
+
+    #[test]
+    fn build_info_section_round_trips_and_renders() {
+        // The E3 native manifest: a generated binary's build_info survives the
+        // CBOR round trip and its crate names surface in the `dreamvm crashdump`
+        // JSON view -- "which native crate versions was this node running".
+        let mut dump = representative_dump();
+        dump.build_info = Some(BuildInfoSection {
+            generated: true,
+            runtime_profile: Some("elixir".to_string()),
+            otp_archive_sha256: Some("otpfeed".to_string()),
+            elixir_archive_sha256: Some("elixirfeed".to_string()),
+            rust_target: Some("x86_64-unknown-linux-gnu".to_string()),
+            manifest_sha256: Some("deadbeef".to_string()),
+            lockfile_sha256: Some("cafef00d".to_string()),
+            applications: vec![ApplicationBuildEntry {
+                name: "probe".to_string(),
+                version: "1.0.0".to_string(),
+                sha256: "appfeed".to_string(),
+            }],
+            application_bundle_sha256: Some("bundlefeed".to_string()),
+            natives: vec![NativeCrateEntry {
+                name: "ex_tokenize_native".to_string(),
+                source: "1.3.0".to_string(),
+                rustler_shim: true,
+            }],
+        });
+
+        let mut buf = Vec::new();
+        write_crashdump(&dump, &mut buf).expect("write");
+        let back = read_crashdump(buf.as_slice()).expect("read");
+        assert_eq!(
+            back.build_info, dump.build_info,
+            "the native build manifest must survive the CBOR round trip"
+        );
+
+        let json = crashdump_to_json(&dump);
+        assert!(json.contains("ex_tokenize_native"), "{json}");
+        assert!(json.contains("deadbeef"), "{json}");
+        assert!(json.contains("appfeed"), "{json}");
+        assert!(json.contains("bundlefeed"), "{json}");
+        assert!(json.contains("otpfeed"), "{json}");
+        assert!(json.contains("elixirfeed"), "{json}");
+        assert!(json.contains("\"rustler_shim\": true"), "{json}");
+    }
+
+    #[test]
+    fn older_schema_v1_native_entry_defaults_the_missing_shim_flag() {
+        #[derive(Serialize)]
+        struct OlderNativeCrateEntry<'a> {
+            name: &'a str,
+            source: &'a str,
+        }
+
+        let mut bytes = Vec::new();
+        ciborium::into_writer(
+            &OlderNativeCrateEntry {
+                name: "older-native",
+                source: "1.0.0",
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        let decoded: NativeCrateEntry = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.name, "older-native");
+        assert_eq!(decoded.source, "1.0.0");
+        assert!(!decoded.rustler_shim);
+    }
+
+    #[test]
+    fn json_render_exposes_key_fields() {
+        let dump = representative_dump();
+        let json = crashdump_to_json(&dump);
+        // General info.
+        assert!(json.contains("\"magic\""), "{json}");
+        assert!(json.contains(CRASHDUMP_MAGIC), "{json}");
+        assert!(json.contains("\"version\""), "{json}");
+        assert!(json.contains("Received SIGUSR1"), "{json}");
+        assert!(json.contains("2026-05-29T12:34:56Z"), "{json}");
+        // Per-process fields.
+        assert!(json.contains("acceptance_counter"), "{json}");
+        assert!(json.contains("<0.42.0>"), "{json}");
+        assert!(
+            json.contains("987654") || json.contains("987,654"),
+            "{json}"
+        );
+        // A null optional renders explicitly (the sparse process's reductions).
+        assert!(json.contains("null"), "{json}");
+        // Sections.
+        assert!(json.contains("presence"), "{json}");
+        assert!(json.contains("peer@host"), "{json}");
+        assert!(json.contains("supervisor: child terminated"), "{json}");
+    }
+
+    #[test]
+    fn read_rejects_non_crashdump_bytes() {
+        // Arbitrary CBOR that is not a CrashDump shape: decode fails.
+        let mut buf = Vec::new();
+        ciborium::into_writer(&vec![1u8, 2, 3], &mut buf).unwrap();
+        let err = read_crashdump(buf.as_slice()).unwrap_err();
+        assert!(matches!(err, CrashDumpError::Decode(_)), "{err}");
+    }
+
+    #[test]
+    fn read_rejects_bad_magic() {
+        // A CrashDump-shaped value with the wrong magic tag.
+        let mut dump = representative_dump();
+        dump.magic = "NOT_A_DREAM_DUMP".to_string();
+        let mut buf = Vec::new();
+        write_crashdump(&dump, &mut buf).unwrap();
+        let err = read_crashdump(buf.as_slice()).unwrap_err();
+        assert!(matches!(err, CrashDumpError::BadMagic { .. }), "{err}");
+    }
+
+    #[test]
+    fn read_rejects_future_version() {
+        let mut dump = representative_dump();
+        dump.version = CRASHDUMP_VERSION + 1;
+        let mut buf = Vec::new();
+        write_crashdump(&dump, &mut buf).unwrap();
+        let err = read_crashdump(buf.as_slice()).unwrap_err();
+        assert!(
+            matches!(err, CrashDumpError::UnsupportedVersion { found, supported }
+                if found == CRASHDUMP_VERSION + 1 && supported == CRASHDUMP_VERSION),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn log_entry_round_trips_to_log_event() {
+        let ev = LogEvent::new(
+            Level::Warning,
+            "careful",
+            vec![("k".to_string(), "v".to_string())],
+        );
+        let entry = LogEntry::from(ev.clone());
+        assert_eq!(entry.level, "warning");
+        assert_eq!(entry.to_log_event(), Some(ev));
+    }
+
+    #[test]
+    fn log_entry_with_unknown_level_does_not_reconstruct() {
+        let entry = LogEntry {
+            level: "bogus".to_string(),
+            message: "x".to_string(),
+            meta: Vec::new(),
+        };
+        assert_eq!(entry.to_log_event(), None);
+    }
+
+    #[test]
+    fn capture_recent_log_mirrors_the_ring_snapshot() {
+        let backend = crate::logging::Backend::default();
+        backend.emit(LogEvent::new(Level::Info, "dump marker", Vec::new()));
+        let snapshot = backend.recent_events();
+        let mut dump = CrashDump::new("test", "now", "DREAM test");
+        dump.capture_recent_log_from(&backend);
+
+        assert_eq!(dump.recent_log.len(), snapshot.len());
+        for (event, entry) in snapshot.iter().zip(dump.recent_log.iter()) {
+            assert_eq!(entry.level, event.level.atom_name());
+            assert_eq!(entry.message, event.message);
+            assert_eq!(entry.meta, event.meta);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // OTP text format tests
+    // -------------------------------------------------------------------------
+
+    /// `crashdump_to_text` emits the mandatory OTP header and terminator.
+    ///
+    /// The text format is consumed by `crashdump_viewer:start/1`
+    /// (`lib/observer/src/crashdump_viewer.erl`). The parser requires:
+    ///
+    /// - First line: `=erl_crash_dump:0.5` (the file magic).
+    /// - Last content line: `=end` (the `tag_to_atom("end") -> ?ende`
+    ///   clause in the parser -- `?ende` is the Erlang macro name; the on-disk
+    ///   text is `=end\n`).
+    ///
+    /// Sources: `erts/emulator/beam/erl_crash_dump.c::do_crash_dump` (header),
+    /// `lib/observer/src/crashdump_viewer.erl::tag_to_atom` (terminator).
+    #[test]
+    fn text_format_has_otp_header_and_terminator() {
+        let dump = representative_dump();
+        let text = crashdump_to_text(&dump);
+
+        // OTP magic: first line must be `=erl_crash_dump:0.5`.
+        let first_line = text.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line, "=erl_crash_dump:0.5",
+            "first line must be the OTP magic header; got: {first_line:?}"
+        );
+
+        // OTP terminator: last non-empty line must be `=end`.
+        // `crashdump_viewer.erl` tag_to_atom("end") -> ?ende.
+        let last_nonempty = text.lines().rfind(|l| !l.is_empty()).unwrap_or("");
+        assert_eq!(
+            last_nonempty, "=end",
+            "last non-empty line must be `=end`; got: {last_nonempty:?}"
+        );
+    }
+
+    /// `crashdump_to_text` emits at least one `=proc:<Pid>` section for each
+    /// process in the dump, and at least one `=mod:<name>` section for each
+    /// loaded module.
+    ///
+    /// Sources: `erts/emulator/beam/break.c::print_process_info` (`=proc:`),
+    /// `break.c` module loop (~line 521, `=mod:`).
+    #[test]
+    fn text_format_has_proc_and_mod_sections() {
+        let dump = representative_dump();
+        let text = crashdump_to_text(&dump);
+
+        // At least one =proc: section.
+        assert!(
+            text.contains("=proc:"),
+            "text dump must contain at least one =proc: section; got:\n{text}"
+        );
+        // All process pids appear as section headers.
+        for proc in &dump.processes {
+            let header = format!("=proc:{}", proc.pid);
+            assert!(
+                text.contains(&header),
+                "expected {header:?} in text dump; got:\n{text}"
+            );
+        }
+
+        // At least one =mod: section.
+        assert!(
+            text.contains("=mod:"),
+            "text dump must contain at least one =mod: section; got:\n{text}"
+        );
+        // All module names appear as section headers.
+        for module in &dump.modules {
+            let header = format!("=mod:{}", module.name);
+            assert!(
+                text.contains(&header),
+                "expected {header:?} in text dump; got:\n{text}"
+            );
+        }
+    }
+
+    /// `crashdump_to_text` emits OTP's field names inside `=proc:`
+    /// sections: State, Name (if registered), Spawned as, Current call,
+    /// Message queue length, Reductions, Stack+heap.
+    ///
+    /// Source: `erts/emulator/beam/break.c::print_process_info`.
+    #[test]
+    fn text_format_proc_fields_are_otp_faithful() {
+        let dump = representative_dump();
+        let text = crashdump_to_text(&dump);
+
+        // The representative dump has a process with registered_name "acceptance_counter".
+        assert!(text.contains("Name: acceptance_counter"), "{text}");
+        // Spawned as.
+        assert!(text.contains("Spawned as: acceptance:init/1"), "{text}");
+        // Current call.
+        assert!(text.contains("Current call: acceptance:loop/1"), "{text}");
+        // Message queue length.
+        assert!(text.contains("Message queue length: 3"), "{text}");
+        // Reductions.
+        assert!(text.contains("Reductions: 987654"), "{text}");
+        // Stack+heap.
+        assert!(text.contains("Stack+heap: 2584"), "{text}");
+        // DREAM does not track old-gen separately, so no `OldHeap:` line is
+        // emitted (the encoder writes it only when an old heap is present;
+        // the reader treats its absence as "no old heap", not an error).
+        assert!(!text.contains("OldHeap:"), "{text}");
+    }
+
+    /// `crashdump_to_text` emits `Current size:` for every `=mod:` section and
+    /// `Old size:` only for modules with old (not-yet-purged) code.
+    ///
+    /// The encoder's `Current size:` is a mandatory per-module line (the field
+    /// is a non-optional `u64`), so a module whose size DREAM did not capture
+    /// is rendered as `Current size: 0` rather than omitted. `Old size:` stays
+    /// optional, so a module without old code emits no `Old size:` line.
+    ///
+    /// Source: `erts/emulator/beam/break.c` module loop (~line 526).
+    #[test]
+    fn text_format_mod_section_has_size_fields() {
+        let mut dump = CrashDump::new("test", "now", "DREAM test");
+        dump.modules = vec![
+            ModuleInfo {
+                name: "mymod".to_string(),
+                current_size_bytes: Some(8192),
+                old_size_bytes: Some(4096),
+            },
+            ModuleInfo {
+                name: "nosize".to_string(),
+                current_size_bytes: None,
+                old_size_bytes: None,
+            },
+        ];
+        let text = crashdump_to_text(&dump);
+
+        assert!(text.contains("=mod:mymod"), "{text}");
+        assert!(text.contains("Current size: 8192"), "{text}");
+        assert!(text.contains("Old size: 4096"), "{text}");
+        assert!(text.contains("=mod:nosize"), "{text}");
+        // nosize has no captured size -> `Current size: 0` (the field is
+        // mandatory in the OTP format). Only `Old size:` stays optional.
+        assert!(text.contains("Current size: 0"), "{text}");
+        let old_size_count = text.matches("Old size:").count();
+        assert_eq!(
+            old_size_count, 1,
+            "exactly one Old size line (for mymod); got {old_size_count}"
+        );
+    }
+
+    /// `crashdump_to_text` on a minimal dump (no processes, no modules)
+    /// still produces a valid file with the required header and terminator.
+    #[test]
+    fn text_format_minimal_dump_is_valid() {
+        let dump = CrashDump::new("minimal", "2026-01-01T00:00:00Z", "DREAM test");
+        let text = crashdump_to_text(&dump);
+
+        assert!(text.starts_with("=erl_crash_dump:0.5\n"), "{text}");
+        assert!(text.contains("Slogan: minimal"), "{text}");
+        let last = text.lines().rfind(|l| !l.is_empty()).unwrap_or("");
+        assert_eq!(last, "=end", "{text}");
+    }
+
+    // -------------------------------------------------------------------------
+    // erly-crashdump round-trip: emit_text output must parse without error
+    // -------------------------------------------------------------------------
+
+    /// `emit_text` produces OTP text format that `erly_crashdump::from_bytes`
+    /// accepts without errors.
+    ///
+    /// This is the end-to-end round-trip: DREAM emits a text crash dump in the
+    /// format understood by OTP's `crashdump_viewer` and third-party readers
+    /// like `erly-crashdump`. If erly-crashdump rejects the output, operators
+    /// cannot use standard OTP tooling to inspect DREAM crash dumps.
+    ///
+    /// ## What erly-crashdump requires (from its `parse_header` source)
+    ///
+    /// The header parser at `erly-crashdump/src/parse/header.rs` treats the
+    /// following as mandatory (returns `MissingHeaderField` when absent and the
+    /// dump has an `=end` terminator):
+    ///
+    /// - `Slogan:` -- crash reason.
+    /// - `System version:` -- emulator version string.
+    /// - `Atoms: N` -- atom table size; must be a valid u32.
+    /// - `Calling Thread:` -- the scheduler/thread that triggered the dump.
+    ///
+    /// `emit_text` always supplies both fields, including an `Atoms: 0`
+    /// fallback when the live atom count is unavailable.
+    #[cfg(test)]
+    mod erly_roundtrip {
+        use super::*;
+
+        fn dump_with_atom_count() -> CrashDump {
+            let mut d = CrashDump::new(
+                "Received SIGUSR1",
+                "2026-06-07T00:00:00Z",
+                "DREAM 0.5.0 [erts-dream] [64-bit]",
+            );
+            d.atom_count = Some(42);
+            d.processes = vec![ProcessInfo {
+                pid: "<0.1.0>".to_string(),
+                registered_name: Some("init".to_string()),
+                state: "Waiting".to_string(),
+                spawned_as: Some("erl_init:start/2".to_string()),
+                current_function: Some("init:loop/1".to_string()),
+                reductions: Some(1000),
+                stack_heap_words: Some(233),
+                message_queue_len: Some(0),
+            }];
+            d.modules = vec![ModuleInfo {
+                name: "init".to_string(),
+                current_size_bytes: Some(4096),
+                old_size_bytes: None,
+            }];
+            d
+        }
+
+        /// The `=atoms` body carries the names, in OTP's descending order.
+        ///
+        /// `erl_crash_dump.c` writes `=atoms` and then calls `dump_atoms`,
+        /// which walks `erts_atom_table` from its last index down, one name
+        /// per line. `crashdump_viewer:get_atoms1/4` reads them back numbering
+        /// from `Atoms:` down to 1, so the last-admitted atom is the first
+        /// line. An empty body left the viewer's atom page blank.
+        #[test]
+        fn emit_text_writes_the_atom_table_in_otp_order() {
+            let mut dump = dump_with_atom_count();
+            dump.atom_count = Some(3);
+            dump.atoms = vec!["first".into(), "second".into(), "third".into()];
+
+            let text = crashdump_to_text(&dump);
+            let body = text
+                .split("=atoms\n")
+                .nth(1)
+                .expect("the =atoms section is present");
+            let lines: Vec<&str> = body
+                .lines()
+                .take_while(|line| !line.starts_with('='))
+                .collect();
+            assert_eq!(lines, vec!["third", "second", "first"]);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("erly-crashdump parses the populated =atoms section");
+            let parsed: Vec<&str> = cd.atoms.atoms.iter().map(|a| a.as_str()).collect();
+            assert_eq!(parsed, vec!["third", "second", "first"]);
+        }
+
+        /// The full round-trip: `emit_text` -> `erly_crashdump::from_bytes`.
+        ///
+        /// Verifies that erly-crashdump accepts DREAM's output without
+        /// returning a hard error (`MissingHeaderField`, `SectionShape`,
+        /// etc.), and that the fields that DREAM emits round-trip correctly.
+        #[test]
+        fn emit_text_round_trips_through_erly_crashdump() {
+            let dump = dump_with_atom_count();
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes()).unwrap_or_else(|e| {
+                panic!(
+                    "erly-crashdump rejected DREAM emit_text output: {e}\n\
+                     ---\n{text}\n---"
+                )
+            });
+
+            // Header fields that DREAM emits must survive the round-trip.
+            assert!(
+                cd.header.slogan.contains("Received SIGUSR1"),
+                "slogan must round-trip; got: {:?}",
+                cd.header.slogan
+            );
+            assert!(
+                cd.header.system_version.contains("DREAM 0.5.0"),
+                "system_version must round-trip; got: {:?}",
+                cd.header.system_version
+            );
+            assert_eq!(
+                cd.header.atom_count, 42,
+                "atom_count must round-trip through Atoms: field"
+            );
+
+            // The dump must parse as complete (=end marker is present).
+            assert!(
+                !cd.is_truncated(),
+                "DREAM emit_text must produce a complete (non-truncated) dump"
+            );
+        }
+
+        /// A minimal dump (no atom_count, no processes, no modules) still
+        /// round-trips through erly-crashdump.
+        ///
+        /// When `atom_count` is `None`, `emit_text` emits `Atoms: 0` so the
+        /// reader is satisfied.
+        #[test]
+        fn emit_text_minimal_round_trips_through_erly_crashdump() {
+            // Minimal: no atom_count set -> emits Atoms: 0.
+            let dump = CrashDump::new(
+                "minimal crash",
+                "2026-06-07T00:00:00Z",
+                "DREAM test [64-bit]",
+            );
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes()).unwrap_or_else(|e| {
+                panic!(
+                    "erly-crashdump rejected minimal DREAM emit_text output: {e}\n\
+                     ---\n{text}\n---"
+                )
+            });
+
+            assert!(
+                cd.header.slogan.contains("minimal crash"),
+                "minimal dump slogan must round-trip; got: {:?}",
+                cd.header.slogan
+            );
+            assert_eq!(
+                cd.header.atom_count, 0,
+                "atom_count=None maps to Atoms: 0; got: {}",
+                cd.header.atom_count
+            );
+            assert!(!cd.is_truncated(), "minimal dump must not be truncated");
+        }
+
+        /// The `=proc:<Pid>` section round-trips: erly-crashdump parses the
+        /// process and recovers the fields DREAM emits (state, registered name,
+        /// reductions, heap size, message-queue length).
+        #[test]
+        fn emit_text_proc_section_round_trips() {
+            let dump = dump_with_atom_count();
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("emit_text must produce erly-parseable output");
+
+            assert_eq!(
+                cd.processes.processes.len(),
+                1,
+                "one process must appear in the erly parse; got {}",
+                cd.processes.processes.len()
+            );
+            let proc = &cd.processes.processes[0];
+            assert_eq!(
+                proc.registered_name.as_ref().map(|a| a.as_str()),
+                Some("init"),
+                "registered_name must round-trip via erly; got: {:?}",
+                proc.registered_name
+            );
+            assert_eq!(proc.reductions, Some(1000), "reductions must round-trip");
+            assert_eq!(
+                proc.heap_total_words,
+                Some(233),
+                "heap_total_words must round-trip"
+            );
+            assert_eq!(
+                proc.message_queue_length,
+                Some(0),
+                "message_queue_length must round-trip"
+            );
+        }
+
+        /// The `=mod:<name>` section round-trips through erly-crashdump.
+        #[test]
+        fn emit_text_mod_section_round_trips() {
+            let dump = dump_with_atom_count();
+            let text = crashdump_to_text(&dump);
+
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("emit_text must produce erly-parseable output");
+
+            assert_eq!(
+                cd.loaded_modules.modules.len(),
+                1,
+                "one module must appear in the erly parse; got {}",
+                cd.loaded_modules.modules.len()
+            );
+            let module = &cd.loaded_modules.modules[0];
+            assert_eq!(
+                module.module.as_str(),
+                "init",
+                "module name must round-trip; got: {:?}",
+                module.module
+            );
+            assert_eq!(
+                module.current_code_size, 4096,
+                "current_code_size must round-trip"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Producer fidelity: DREAM model -> encoder -> reader round-trip
+    // -------------------------------------------------------------------------
+
+    /// The producer path -- DREAM's owned [`CrashDump`] mapped through the erly
+    /// builder and `erly_crashdump::encode::encode` -- round-trips: every field
+    /// the reader recovers carries the value DREAM put into the model.
+    ///
+    /// This is the regression fence that replaces the old emitter-vs-encoder
+    /// comparison. `emit_text` *is* the encoder now (it builds an
+    /// `erly_crashdump::CrashDump` via the producer builder and hands it to
+    /// `encode`), so the meaningful proof is no longer "two emitters agree" but
+    /// "the encoded text the producer emits parses back to the producer's own
+    /// values." When the encoder's input could only come from the reader, this
+    /// round-trip was impossible to write; the producer builder closed that gap.
+    mod fence {
+        use super::*;
+
+        /// `emit_text` output parses cleanly and recovers DREAM's source field
+        /// values across the header, processes, modules, ETS, and distribution
+        /// sections the producer mapped.
+        #[test]
+        fn producer_round_trips_through_reader() {
+            let dump = representative_dump();
+            let text = crashdump_to_text(&dump);
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .unwrap_or_else(|e| panic!("emit_text output must parse: {e}\n---\n{text}\n---"));
+
+            // Header: the values DREAM supplied survive the round-trip.
+            assert_eq!(cd.header.dump_version, "0.5");
+            assert_eq!(cd.header.slogan, dump.slogan);
+            assert_eq!(cd.header.system_version, dump.system_version);
+            assert_eq!(cd.header.atom_count as u64, dump.atom_count.unwrap());
+            assert_eq!(cd.header.triggering_thread, "scheduler:1");
+            assert!(!cd.is_truncated());
+
+            // Processes: count and populated diagnostic fields.
+            assert_eq!(cd.processes.processes.len(), dump.processes.len());
+            let p0 = &cd.processes.processes[0];
+            let src0 = &dump.processes[0];
+            assert_eq!(format!("<0.{}.{}>", p0.pid.id(), p0.pid.serial()), src0.pid);
+            assert_eq!(
+                p0.registered_name.as_ref().map(|a| a.as_str()),
+                src0.registered_name.as_deref()
+            );
+            assert_eq!(p0.state, ProcessState::Running);
+            assert_eq!(
+                p0.message_queue_length.map(u64::from),
+                src0.message_queue_len
+            );
+            assert_eq!(p0.reductions, src0.reductions);
+            assert_eq!(p0.heap_total_words, src0.stack_heap_words);
+            let mfa = p0.spawned_as.as_ref().expect("spawned_as survives");
+            assert_eq!(mfa.module.as_str(), "acceptance");
+            assert_eq!(mfa.function.as_str(), "init");
+            assert!(matches!(mfa.args, MfaArgsKind::Arity(1)));
+
+            // Loaded modules: name + current size from DREAM's ModuleInfo.
+            assert_eq!(cd.loaded_modules.modules.len(), dump.modules.len());
+            let m = &cd.loaded_modules.modules[0];
+            assert_eq!(m.module.as_str(), dump.modules[0].name);
+            assert_eq!(
+                m.current_code_size,
+                dump.modules[0].current_size_bytes.unwrap()
+            );
+
+            // ETS: owner, name, object count, and word count round-trip. The
+            // encoder emits `Words: memory_bytes / 8`, so the recovered word
+            // count (stored back as memory_bytes * 8 by the reader) equals
+            // DREAM's source word count times 8.
+            assert_eq!(cd.ets_tables.tables.len(), dump.ets_tables.len());
+            let t = &cd.ets_tables.tables[0];
+            let src_ets = &dump.ets_tables[0];
+            assert_eq!(
+                t.registered_name.as_ref().map(|a| a.as_str()),
+                Some(src_ets.name.as_str())
+            );
+            assert_eq!(t.table_type, src_ets.table_type);
+            assert_eq!(t.size, src_ets.object_count.unwrap());
+            assert_eq!(t.memory_bytes, src_ets.words.unwrap() * 8);
+
+            // Distribution: the local node name survives; the visible peer is
+            // bucketed by its visibility string.
+            let node = dump.node.as_ref().unwrap();
+            assert_eq!(
+                cd.distribution.local_node.as_ref().map(|n| n.as_str()),
+                Some(node.name.as_str())
+            );
+            assert!(
+                cd.distribution
+                    .visible_nodes
+                    .iter()
+                    .any(|n| n.as_str() == node.peers[0].name),
+                "visible peer must round-trip"
+            );
+
+            // Ports: both `=port:<Id>` blocks parse, and the
+            // fields DREAM populated (connected pid, driver name, slot, I/O
+            // counters, binary flag) survive the round-trip.
+            assert_eq!(
+                cd.ports.ports.len(),
+                dump.ports.len(),
+                "every port block must parse; got {}",
+                cd.ports.ports.len()
+            );
+            let spawn = &cd.ports.ports[0];
+            let src_spawn = &dump.ports[0];
+            assert_eq!(spawn.port.id(), 3, "port id must round-trip");
+            assert_eq!(
+                spawn.connected_pid.as_ref().map(fmt_pid_for_test),
+                src_spawn.connected_pid.clone(),
+                "connected pid must round-trip"
+            );
+            assert_eq!(spawn.driver, "/bin/cat", "driver name must round-trip");
+            assert_eq!(spawn.slot, src_spawn.slot, "slot must round-trip");
+            assert_eq!(
+                spawn.input_bytes, src_spawn.input_bytes,
+                "input bytes must round-trip"
+            );
+            assert_eq!(
+                spawn.output_bytes, src_spawn.output_bytes,
+                "output bytes must round-trip"
+            );
+            assert!(
+                spawn.state.flags.contains(&PortFlag::Connected),
+                "an owned port carries CONNECTED; got {:?}",
+                spawn.state.flags
+            );
+            assert!(
+                spawn.state.flags.contains(&PortFlag::BinaryIo),
+                "a binary-mode port carries BINARY_IO; got {:?}",
+                spawn.state.flags
+            );
+            let ram = &cd.ports.ports[1];
+            assert_eq!(ram.driver, "ram_file_drv", "ram_file driver round-trips");
+            assert!(
+                !ram.state.flags.contains(&PortFlag::BinaryIo),
+                "a non-binary port must not carry BINARY_IO"
+            );
+
+            // The driver line must carry a tag OTP's
+            // crashdump_viewer:get_portinfo/2 recognizes ("external process"
+            // / "linked-in driver" / "forker process" / ...), else the viewer
+            // logs it `unexpected` and drops the driver name. erly's reader
+            // keys off the generic `Port controls ` prefix, so the round-trip
+            // asserts above cannot catch a mis-tagged head; guard the raw
+            // emitted text directly.
+            assert!(
+                text.contains("Port controls external process: /bin/cat"),
+                "port driver line must use a get_portinfo-recognized tag; got:\n{text}"
+            );
+            assert!(
+                !text.contains("Port controls driver:"),
+                "the unrecognized `Port controls driver:` tag must not be emitted"
+            );
+
+            // Memory: the keys DREAM reports round-trip; the untracked keys are
+            // absent (not fabricated as zero).
+            let src_mem = dump.memory.as_ref().unwrap();
+            assert_eq!(
+                cd.memory.processes, src_mem.processes,
+                "processes memory must round-trip"
+            );
+            assert_eq!(cd.memory.code, src_mem.code, "code memory must round-trip");
+            assert_eq!(
+                cd.memory.total, None,
+                "total is honestly absent (DREAM has no full allocator accounting)"
+            );
+            assert_eq!(cd.memory.system, None, "system memory is honestly absent");
+            assert_eq!(cd.memory.binary, None, "binary memory is honestly absent");
+            assert_eq!(cd.memory.atom, None, "atom memory is honestly absent");
+        }
+
+        /// The erly reader formats a parsed pid back to DREAM's `<0.id.serial>`
+        /// display shape so `connected_pid` can be compared to the source
+        /// string.
+        fn fmt_pid_for_test(pid: &erly_symbols::Pid) -> String {
+            format!("<0.{}.{}>", pid.id(), pid.serial())
+        }
+
+        /// A `=memory` section with only the keys DREAM tracks still parses,
+        /// and the encoder omits the untracked keys entirely (no `total: 0`).
+        #[test]
+        fn memory_section_omits_untracked_keys() {
+            let mut dump = CrashDump::new("x", "now", "DREAM test");
+            dump.memory = Some(MemoryStats {
+                processes: Some(8_192),
+                code: Some(1_024),
+                ..MemoryStats::default()
+            });
+            let text = crashdump_to_text(&dump);
+
+            // The `=memory` section is present with exactly the reported keys.
+            assert!(text.contains("=memory\n"), "memory section must render");
+            assert!(text.contains("processes: 8192"), "processes line renders");
+            assert!(text.contains("code: 1024"), "code line renders");
+            assert!(
+                !text.contains("total:"),
+                "an untracked key must not render as a fabricated zero:\n{text}"
+            );
+            assert!(!text.contains("system:"), "system must not render");
+
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("memory section must parse");
+            assert_eq!(cd.memory.processes, Some(8_192));
+            assert_eq!(cd.memory.code, Some(1_024));
+            assert_eq!(cd.memory.total, None);
+        }
+
+        /// A port whose id string is malformed is dropped rather than emitted as
+        /// a broken `=port:` heading (no fabrication), and the remaining ports
+        /// keep their driver backing aligned.
+        #[test]
+        fn unparseable_port_id_is_dropped() {
+            let mut dump = CrashDump::new("x", "now", "DREAM test");
+            dump.ports = vec![
+                PortInfo {
+                    id: "not-a-port".to_string(),
+                    slot: Some(1),
+                    connected_pid: Some("<0.1.0>".to_string()),
+                    name: Some("dropped".to_string()),
+                    binary_mode: false,
+                    input_bytes: None,
+                    output_bytes: None,
+                    queue_bytes: None,
+                },
+                PortInfo {
+                    id: "#Port<dream@host.2>".to_string(),
+                    slot: Some(2),
+                    connected_pid: Some("<0.1.0>".to_string()),
+                    name: Some("kept".to_string()),
+                    binary_mode: false,
+                    input_bytes: None,
+                    output_bytes: None,
+                    queue_bytes: None,
+                },
+            ];
+            let text = crashdump_to_text(&dump);
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            assert_eq!(
+                cd.ports.ports.len(),
+                1,
+                "the port with an unparseable id must be dropped"
+            );
+            assert_eq!(
+                cd.ports.ports[0].driver, "kept",
+                "the surviving port keeps its own driver name (backing stays aligned)"
+            );
+        }
+
+        /// A node with no distribution maps to the `=no_distribution` sentinel,
+        /// which round-trips as `no_distribution`.
+        #[test]
+        fn absent_node_round_trips_as_no_distribution() {
+            let dump = CrashDump::new("boot crash", "now", "DREAM test");
+            assert!(dump.node.is_none());
+            let text = crashdump_to_text(&dump);
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            assert!(cd.distribution.no_distribution);
+        }
+
+        /// A process whose pid string is malformed is dropped rather than
+        /// emitted as a broken `=proc:` section (no fabrication).
+        #[test]
+        fn unparseable_pid_is_dropped() {
+            let mut dump = CrashDump::new("x", "now", "DREAM test");
+            dump.processes = vec![ProcessInfo {
+                pid: "not-a-pid".to_string(),
+                registered_name: None,
+                state: "Waiting".to_string(),
+                spawned_as: None,
+                current_function: None,
+                reductions: None,
+                stack_heap_words: None,
+                message_queue_len: None,
+            }];
+            let text = crashdump_to_text(&dump);
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            assert!(
+                cd.processes.processes.is_empty(),
+                "a process with an unparseable pid must not be emitted"
+            );
+        }
+    }
+}

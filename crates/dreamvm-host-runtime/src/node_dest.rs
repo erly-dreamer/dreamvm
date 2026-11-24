@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Where [`Node`] calls, sends, and casts go.
 //!
 //! A [`NodeDest`] names a process the way OTP's `gen_server:call/2` does: a

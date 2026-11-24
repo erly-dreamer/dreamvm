@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Feature-invariant errors for embedded runtime startup.
 
 use std::fmt;
@@ -61,6 +63,7 @@ pub enum BootError {
     BootPanicked,
 
     /// Tokio cancelled the blocking task which was constructing the VM.
+    #[cfg(feature = "tokio")]
     #[error("Tokio cancelled DREAM's startup task")]
     HostTaskCancelled {
         /// The original Tokio task failure.
@@ -69,6 +72,7 @@ pub enum BootError {
     },
 
     /// The blocking startup task panicked outside DREAM's boot boundary.
+    #[cfg(feature = "tokio")]
     #[error("DREAM's startup task panicked")]
     HostTaskPanicked {
         /// The original Tokio task failure.
@@ -106,7 +110,7 @@ impl From<CoreBootError> for BootError {
             CoreBootError::TokioRuntime(source) => Self::Runtime {
                 source: SchedulerRuntimeError::TokioRuntime(source.to_string()),
             },
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             CoreBootError::BeamLoad(load_err) => Self::Beam(Box::new(
                 BeamBootError::application_boot(BootExecError::Script(Box::new(
                     std::io::Error::other(format!("failed to load .beam module: {load_err:?}")),
@@ -137,7 +141,7 @@ pub struct BeamBootError {
     stage: BeamBootStage,
     detail: String,
     application_boot: Option<BootExecError>,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     kernel_app: Option<dreamvm_core_code::AppKeysLoadError>,
     invalid_app_name: Option<(String, AtomError)>,
     child_commands: Option<ChildCommandInstallError>,
@@ -152,7 +156,7 @@ impl BeamBootError {
             stage,
             detail: detail.into(),
             application_boot: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             kernel_app: None,
             invalid_app_name: None,
             child_commands: None,
@@ -171,7 +175,7 @@ impl BeamBootError {
             stage: BeamBootStage::RuntimeService,
             detail,
             application_boot: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             kernel_app: None,
             invalid_app_name: None,
             child_commands: None,
@@ -195,7 +199,7 @@ impl BeamBootError {
             stage: BeamBootStage::ApplicationBoot,
             detail,
             application_boot: Some(err),
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             kernel_app: None,
             invalid_app_name: None,
             child_commands: None,
@@ -203,8 +207,8 @@ impl BeamBootError {
         }
     }
 
-    /// Construct a `KernelApplication` failure (`feature = "beam"`).
-    #[cfg(feature = "beam")]
+    /// Construct a `KernelApplication` failure (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
     #[must_use]
     pub fn kernel_application(err: dreamvm_core_code::AppKeysLoadError) -> Self {
         let detail = err.to_string();
@@ -228,7 +232,7 @@ impl BeamBootError {
             stage: BeamBootStage::InvalidApplicationName,
             detail,
             application_boot: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             kernel_app: None,
             invalid_app_name: Some((name_str, err)),
             child_commands: None,
@@ -244,7 +248,7 @@ impl BeamBootError {
             stage: BeamBootStage::ChildCommands,
             detail,
             application_boot: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             kernel_app: None,
             invalid_app_name: None,
             child_commands: Some(err),
@@ -270,8 +274,8 @@ impl BeamBootError {
         self.application_boot.as_ref()
     }
 
-    /// Kernel `.app` load source, when `stage() == KernelApplication` (`feature = "beam"`).
-    #[cfg(feature = "beam")]
+    /// Kernel `.app` load source, when `stage() == KernelApplication` (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
     #[must_use]
     pub const fn as_kernel_application_source(
         &self,
@@ -312,7 +316,7 @@ impl std::error::Error for BeamBootError {
         if let Some(ref e) = self.application_boot {
             return Some(e);
         }
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         if let Some(ref e) = self.kernel_app {
             return Some(e);
         }

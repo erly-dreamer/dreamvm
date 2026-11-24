@@ -84,7 +84,7 @@ pub(super) fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf>
 /// Resolve the host part for qualifying a bare `-sname`/`-name` node name.
 pub(super) fn host_part_for_bare_name(
     mode: NodeNameMode,
-) -> Result<String, dreamvm_config::BareNameHostError> {
+) -> Result<String, dreamvm_host_runtime::config::BareNameHostError> {
     #[cfg(feature = "net")]
     let (raw_host, domain) = {
         let identity = dreamvm_bif_io::resolver_identity();
@@ -93,7 +93,7 @@ pub(super) fn host_part_for_bare_name(
     #[cfg(not(feature = "net"))]
     let (raw_host, domain) = ("localhost".to_owned(), None);
     let hostname = shell_hostname_fallback(raw_host);
-    dreamvm_config::bare_name_host_part(&hostname, &domain, mode)
+    dreamvm_host_runtime::config::bare_name_host_part(&hostname, &domain, mode)
 }
 
 /// `$HOSTNAME` then `"localhost"`, for a box whose kernel hostname is unreadable.

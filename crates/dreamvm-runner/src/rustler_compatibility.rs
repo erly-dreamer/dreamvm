@@ -50,7 +50,7 @@ pub(crate) fn executable_subject() -> Result<ExecutableSubject, String> {
 }
 
 fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
-    dreamvm::retain_core_bif_registrations();
+    dreamvm_host_runtime::core_vm::retain_core_bif_registrations();
     let rustler_modules: BTreeSet<(&'static str, &'static str)> =
         inventory::iter::<dreamvm_core_code::nif_interception::ModuleNifInterception>
             .into_iter()

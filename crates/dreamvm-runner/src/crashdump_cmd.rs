@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use dreamvm_logging::crashdump::{
+use dreamvm_host_runtime::logging::crashdump::{
     CrashDumpError, SnapshotTier, crashdump_to_json, query_crashdump_json, read_crashdump,
 };
 

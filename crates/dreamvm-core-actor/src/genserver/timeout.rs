@@ -23,8 +23,8 @@
 //! so a Rust gen_server that returns a timeout on them fails loud at
 //! [`TimeoutTimer::arm`] rather than silently dropping the requested timeout.
 
-use erly_etf::Term;
 use crate::substrate::{NodeSubstrate, SubstrateEvent, TimerError};
+use erly_etf::Term;
 use erly_symbols::{Atom, Pid, Ref};
 
 /// A gen_server receive-timeout, as returned by

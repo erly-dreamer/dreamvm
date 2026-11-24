@@ -6,6 +6,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dreamvm_cluster::core_dist::{CoreDistPeer, CoreMonitorTarget};
+use dreamvm_cluster::{
+    CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeTypeOpt, CoreNodesKind,
+    EpmdLease, EpmdStrategy,
+};
 use dreamvm_core_actor::kernel::{
     PidSlotDirectory, alloc_local_ref_on_owner, fold_signal_into_actor,
 };
@@ -15,11 +20,6 @@ use dreamvm_core_heap::region::{RegionOwner, TurnRead, decode_header_layout};
 use dreamvm_core_word::{
     AtomTable, BrandWord, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_LOCAL_REF, HDR_REFC_BIN,
     HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
-};
-use dreamvm_cluster::core_dist::{CoreDistPeer, CoreMonitorTarget};
-use dreamvm_cluster::{
-    CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeTypeOpt, CoreNodesKind,
-    EpmdLease, EpmdStrategy,
 };
 use dreamvm_test::toolchain::OtpInstallation;
 use erly_symbols::NodeName;
@@ -1104,8 +1104,8 @@ YZwfxoozZgj+sh4ieSpJuApxeCWzqOE56r1jLIFCCf6F914KyKIr59Qy
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure() {
-    use dreamvm_core_heap::term_cmp::map_get_general;
     use dreamvm_cluster::{CoreNodeError, CorePeerDirection};
+    use dreamvm_core_heap::term_cmp::map_get_general;
 
     let epmd = EpmdLease::start(
         EpmdStrategy::Embedded,
@@ -1386,8 +1386,8 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
 #[cfg(feature = "tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
-    use dreamvm_core_heap::term_cmp::map_get_general;
     use dreamvm_cluster::CoreTlsConfig;
+    use dreamvm_core_heap::term_cmp::map_get_general;
     use erly_dist::{DFlag, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

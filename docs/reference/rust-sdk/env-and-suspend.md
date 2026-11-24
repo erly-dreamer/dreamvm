@@ -28,7 +28,7 @@ A DREAM-native function receives the call context and its arguments, and
 returns a result or an error. Declare the BEAM arity explicitly:
 
 ```rust
-use dreamvm_native::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif};
+use dreamvm::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif};
 
 #[bif(module = "demo", arity = 1)]
 fn double<'ctx, 'call, 'vm>(
@@ -73,8 +73,8 @@ call:
 
 ```rust
 use std::time::Duration;
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::FiberProcessSpec;
+use dreamvm::prelude::*;
+use dreamvm::process::FiberProcessSpec;
 
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]

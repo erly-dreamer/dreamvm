@@ -70,17 +70,17 @@ pub use render::{
 };
 pub use view::*;
 
-use dreamvm_native::__private::core_bif::CoreBifEnv;
-use dreamvm_native::__private::core_heap::binary::{ON_HEAP_BIN_LIMIT, read_bits_be_u64};
-use dreamvm_native::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
-use dreamvm_native::__private::core_heap::hamt::{binary_key_hash, immediate_key_hash};
-use dreamvm_native::__private::core_heap::region::{OffHeapBinTable, TurnRead};
-use dreamvm_native::__private::core_word::{
+use dreamvm::__private::core_bif::CoreBifEnv;
+use dreamvm::__private::core_heap::binary::{ON_HEAP_BIN_LIMIT, read_bits_be_u64};
+use dreamvm::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
+use dreamvm::__private::core_heap::hamt::{binary_key_hash, immediate_key_hash};
+use dreamvm::__private::core_heap::region::{OffHeapBinTable, TurnRead};
+use dreamvm::__private::core_word::{
     AtomTable, BrandWord, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_HAMT_NODE, HDR_HEAP_BIN,
     HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK,
     TAG_TUPLE,
 };
-use dreamvm_native::prelude::{Atom, atom};
+use dreamvm::prelude::{Atom, atom};
 
 /// Maximum candidate pairs examined by one synchronous field lookup.
 pub const MAX_MAP_PAIRS: usize = 4096;
@@ -867,7 +867,7 @@ fn hamt_lookup_atom_budgeted<'a>(
     target_key: RawWord,
     work: &MapLookupBudget,
 ) -> Result<Option<RawWord>, ViewError> {
-    use dreamvm_native::__private::core_heap::hamt::{HamtNodeView, decode_hamt_node};
+    use dreamvm::__private::core_heap::hamt::{HamtNodeView, decode_hamt_node};
 
     let Some(hash) = immediate_key_hash(target_key) else {
         return Ok(None);
@@ -931,7 +931,7 @@ fn hamt_lookup_binary_budgeted<'a>(
     needle: &[u8],
     work: &MapLookupBudget,
 ) -> Result<Option<RawWord>, ViewError> {
-    use dreamvm_native::__private::core_heap::hamt::{HamtNodeView, decode_hamt_node};
+    use dreamvm::__private::core_heap::hamt::{HamtNodeView, decode_hamt_node};
 
     let hash = binary_key_hash(needle);
     let mut shift = 0u32;

@@ -305,10 +305,14 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // AC is canonical and its boot integration tests live in dreamvm).
         (
             "gen-application-oracle",
-            "dreamvm",
+            "dreamvm-host-runtime",
             verify_application_oracle,
         ),
-        ("gen-logger-oracle", "dreamvm-logging", gen_logger_oracle),
+        (
+            "gen-logger-oracle",
+            "dreamvm-host-runtime",
+            gen_logger_oracle,
+        ),
         // verify-only: regenerates jiffy_oracle.toml in memory by driving each
         // driveable entry's jiffy_expr through the real jiffy NIF (built from
         // source at the pinned tag) and compares byte-for-byte, never writes, so

@@ -18,8 +18,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::{
+use dreamvm::prelude::*;
+use dreamvm::process::{
     Child, RestartType, Shutdown, SupervisorChildStatus, SupervisorSpec,
 };
 

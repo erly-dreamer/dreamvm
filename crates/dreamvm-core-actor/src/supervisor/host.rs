@@ -4,16 +4,15 @@
 //! mailbox type `M` (the supervisor owns the registered pid's mailbox, which
 //! a substrate guard cannot always thread through the struct). Every
 //! substrate operation (spawn / monitor / demonitor / exit / register) goes
-//! through the trait, so the same supervisor serves `erly-node-blocking`,
-//! `erly-node-tokio`, and a bring-your-own cooperative scheduler.
+//! through the trait, so the same supervisor serves synchronous, async, and
+//! cooperative-scheduler runtimes.
 //!
 //! ## Closures live in the bridges
 //!
 //! The user-facing `start_fn` closure lives in the runtime bridges
-//! (`erly-supervisor-host-blocking` and `erly-supervisor-host-tokio`), not in
-//! this crate. Reason: the closure shape differs across runtimes (the blocking
-//! bridge's is a sync `Fn(&mut Node) -> Result<Pid, _>`; the tokio bridge's is
-//! an async `Fn(&Node) -> BoxFuture<Result<Pid, _>>`), and no single signature
+//! (such as `dreamvm-host-runtime`), not in
+//! this module. Reason: the closure shape differs across runtimes (a blocking
+//! bridge's is synchronous; an async bridge's returns a future), and no single signature
 //! works for both. The core is therefore closure-free: it stores metadata-only
 //! [`ChildSpec`]s and asks the bridge to start children via the
 //! [`next_pending_start`](SupervisorHost::next_pending_start) /
@@ -35,8 +34,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use erly_etf::Term;
 use crate::substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
+use erly_etf::Term;
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::supervisor::error::SupervisorHostError;
@@ -369,9 +368,9 @@ impl<M> SupervisorHost<M> {
     {
         // Acquire the monitor BEFORE mutating self.children: a
         // substrate.monitor failure must leave the supervisor in its
-        // pre-call state (no half-registered child). The shipped substrate
-        // impls (erly-node-blocking, erly-node-tokio) are infallible here;
-        // the atomicity matters for foreign substrates (DREAM, stubs).
+        // pre-call state (no half-registered child). In-memory substrate
+        // impls are infallible here;
+        // the atomicity matters for fallible substrates and test stubs.
         let ref_ = substrate
             .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
             .map_err(SupervisorHostError::Substrate)?;

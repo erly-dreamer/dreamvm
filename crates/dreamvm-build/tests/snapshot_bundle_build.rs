@@ -4,9 +4,9 @@
 
 use std::time::Duration;
 
-use dreamvm::CoreExecOutcome;
 use dreamvm_build::{capture_bundle_snapshot, capture_bundle_snapshot_rodata, pack_application};
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
+use dreamvm_host_runtime::core_vm::{CoreExecOutcome, CoreVm};
 use dreamvm_test::toolchain::OtpOraclePool;
 use erly_etf::Term;
 
@@ -63,7 +63,7 @@ fn pack_application_and_capture_bundle_snapshot_rodata_end_to_end() {
     std::thread::Builder::new()
         .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
-            let mut vm = dreamvm::CoreVm::from_snapshot(&image).expect("from_snapshot");
+            let mut vm = CoreVm::from_snapshot(&image).expect("from_snapshot");
             assert!(
                 vm.atoms()
                     .lookup("bundle_snap_app")

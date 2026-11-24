@@ -12,7 +12,9 @@ use std::process::{Command, ExitCode, Stdio};
 
 use clap::Args;
 use dreamvm_core_exec::sim_replay::{ReplayScenarioConfig, SimReplayEngine};
-use dreamvm_logging::sim_reproducer::{SimCounterexampleArtifact, read_sim_reproducer};
+use dreamvm_host_runtime::logging::sim_reproducer::{
+    SimCounterexampleArtifact, read_sim_reproducer,
+};
 use serde_json::json;
 
 use crate::test_sim_cmd::collect_beam_blobs;

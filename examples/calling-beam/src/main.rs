@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm_native::imports::{ImportError, beam_module};
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::{EvalError, Mfa, ProcessSpec};
-use dreamvm_native::resources::{Resource, resource};
+use dreamvm::imports::{ImportError, beam_module};
+use dreamvm::prelude::*;
+use dreamvm::process::{EvalError, Mfa, ProcessSpec};
+use dreamvm::resources::{Resource, resource};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 

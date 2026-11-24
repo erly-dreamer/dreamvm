@@ -2,10 +2,10 @@
 //! structural reply passes naturally into the bounded continuation callback.
 #![forbid(unsafe_code)]
 
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
+use dreamvm::process::ServiceStart;
 use dreamvm_liveview::prelude::*;
-use dreamvm_native::imports::beam_module;
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::ServiceStart;
 use std::collections::HashMap;
 use std::sync::{
     Arc,

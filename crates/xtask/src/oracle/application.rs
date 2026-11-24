@@ -65,7 +65,8 @@ use super::{
 /// The `dreamvm-application` crate was retired (ADR 0012): the OTP application
 /// controller is the canonical path, exercised by the AC-boot integration tests
 /// in the top-level `dreamvm` crate, which owns this oracle.
-const APPLICATION_ORACLE_REL: &str = "crates/dreamvm/tests/oracles/application_oracle.toml";
+const APPLICATION_ORACLE_REL: &str =
+    "crates/dreamvm-host-runtime/tests/oracles/application_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

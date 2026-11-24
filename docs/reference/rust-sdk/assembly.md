@@ -452,7 +452,7 @@ std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR")?).join("my_app.zip
 The root must contain `ebin/my_app.app`, compiled modules, and optional `priv`
 files. At runtime, include the archive and pass it through
 `EmbeddedApplication`, `ApplicationBundle`, and `RuntimeBundle` from the
-`dreamvm-native` facade. `minimal` is sufficient only when the complete
+`dreamvm` facade. `minimal` is sufficient only when the complete
 application graph needs no OTP library modules. Use `RuntimeBundle::otp` when
 the application calls modules such as `gen_server` or `application`.
 
@@ -521,12 +521,12 @@ It also refuses `panic = "abort"` in `RUSTFLAGS` or
 unwinding. See [Failures, exits, and cancellation](lifecycle.md).
 
 Native application code, including environment-aware BIFs, should depend on
-the public `dreamvm-native` facade. The
+the public `dreamvm` facade. The
 [native call-context guide](env-and-suspend.md) shows the one-dependency BIF
 surface and its scheduler rules.
 
 While DREAM's Rust packages remain unpublished, an external path-native crate
-resolves its exact `dreamvm-native` version from the source bundle carried by
+resolves its exact `dreamvm` version from the source bundle carried by
 the distribution CLI. The generator does not patch other DREAM crates;
 application code must not use this mechanism to reach runtime internals.
 

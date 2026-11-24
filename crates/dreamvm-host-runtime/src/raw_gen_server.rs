@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 //! ETF-level OTP `gen_server` callbacks for Rust services (`ServiceSpec::gen_server`).
 //!
 //! A raw service sees every request, cast, and info message as an
 //! [`EtfTerm`] and answers with the OTP `gen_server` return shapes: replies,
 //! receive timeouts, `{continue, Term}`, hibernation, and stops with any reason
 //! term. The callback, timeout, continue, and system-message vocabulary is
-//! `erly-genserver-core`'s; this module drives it over a DREAM process home.
+//! [`dreamvm_core_actor::genserver`]'s; this module drives it over a DREAM process home.
 //!
 //! The driver follows `gen_server.erl`:
 //!
@@ -28,6 +30,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::fiber_types::{FiberDest, FiberTimerProvider};
+pub use dreamvm_core_actor::genserver::{SysReply, SystemMessage, Timeout};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, SentTo, ServiceHomeObj, ServiceTurnStep,
     alloc_kernel_ref_id,
@@ -38,7 +42,6 @@ use dreamvm_core_word::{
     ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_TUPLE,
     erly_bridge::erly_pid_to_local_raw_word,
 };
-use dreamvm_fiber::{FiberDest, FiberTimerProvider};
 use dreamvm_nif::imports::{
     BeamImportRegistration, ImportArgBuilder, ImportArgPack, ImportArgumentEncoder, ImportError,
     ImportReply, PrepareProcessImportHost, ProcessImport, decode_import_reply,
@@ -47,7 +50,6 @@ use dreamvm_nif::imports::{
 use dreamvm_nif::{BeamException, ExceptionClass};
 use dreamvm_resources::core_resource::CoreResourceOwner;
 pub use erly_etf::Term as EtfTerm;
-pub use dreamvm_core_actor::genserver::{SysReply, SystemMessage, Timeout};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::core_host::homes::CoreNodeInner;
@@ -735,7 +737,7 @@ impl ImportArgumentEncoder for Context<'_> {
 /// A BEAM import needs the BEAM engine; a Rust-only VM refuses it before any
 /// call is prepared.
 impl PrepareProcessImportHost for Context<'_> {
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     fn check_process_import_available(&self) -> Result<(), ImportError> {
         if self.node.core.inner.code_server.is_some() {
             Ok(())
@@ -744,7 +746,7 @@ impl PrepareProcessImportHost for Context<'_> {
         }
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(not(feature = "beam-core"))]
     fn check_process_import_available(&self) -> Result<(), ImportError> {
         Err(ImportError::Unavailable)
     }

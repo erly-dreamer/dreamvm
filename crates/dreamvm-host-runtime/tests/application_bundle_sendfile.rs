@@ -1,5 +1,6 @@
-#![forbid(unsafe_code)]
 //! Immutable application assets use ordinary BEAM file and socket ownership.
+
+#![forbid(unsafe_code)]
 #![cfg(feature = "beam")]
 
 use std::io::{Cursor, Write};

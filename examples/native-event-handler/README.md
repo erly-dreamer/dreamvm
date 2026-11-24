@@ -38,7 +38,7 @@ crash reporting, so an error report can accompany the output above.
 
 Generated imports are isolated operator calls into the real OTP event manager.
 The Rust callback itself runs inside that manager's original process. The
-example depends only on `dreamvm-native`; filesystem OTP libraries supply
+example depends only on `dreamvm`; filesystem OTP libraries supply
 `gen_event` and its ordinary dependencies. The VM starts the `kernel`
 application, so OTP's crash report for the failing handler goes through a
 configured `logger`, as on a booted `erl`.

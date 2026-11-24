@@ -5,10 +5,10 @@ use std::time::Duration;
 use crate::{
     Assigns, Field, InternalRoute, LiveEvent, Payload, ProjectionBudget, Template, Value, ViewError,
 };
-use dreamvm_native::codec::{
+use dreamvm::codec::{
     BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
 };
-use dreamvm_native::prelude::Pid;
+use dreamvm::prelude::Pid;
 
 /// Optional acknowledgement of a client event.
 #[derive(Debug)]
@@ -198,9 +198,7 @@ impl HostService {
 /// Typed protocol to a finite set of compiled services in the executing VM.
 pub trait HostProtocol: Send + Sync + 'static {
     /// Native service request; its wire shape must match the bounded Field codec.
-    type Request: Field
-        + for<'a> Decode<'a>
-        + dreamvm_native::messaging::Request<Reply = Self::Reply>;
+    type Request: Field + for<'a> Decode<'a> + dreamvm::messaging::Request<Reply = Self::Reply>;
     /// Native service reply; projection happens before arbitrary decoding.
     type Reply: Field + Encode + for<'a> Decode<'a>;
     /// Finite serializable continuation enum, never a retained Rust closure.
@@ -270,11 +268,11 @@ impl<Q: Encode> Encode for HostEnvelope<Q> {
     }
 }
 
-impl<Q: dreamvm_native::messaging::Request> dreamvm_native::messaging::Request for HostEnvelope<Q> {
+impl<Q: dreamvm::messaging::Request> dreamvm::messaging::Request for HostEnvelope<Q> {
     type Reply = Q::Reply;
 }
 
-impl dreamvm_native::messaging::Request for Never {
+impl dreamvm::messaging::Request for Never {
     type Reply = Never;
 }
 

@@ -1,21 +1,26 @@
+#![forbid(unsafe_code)]
+
 //! The VM-side pieces a distribution layer needs to run a VM as a node.
 //!
-//! A distribution node (`dreamvm-node`) routes remote signals through the VM's
+//! A distribution node (`dreamvm-cluster`) routes remote signals through the VM's
 //! process directory, names its pids with the VM's identity, and sends local
 //! funs and `system_logger` reports the way the VM's code server describes
 //! them. [`CoreVm::distribution_parts`](crate::CoreVm::distribution_parts)
 //! gathers those pieces; [`local_fun_resolver`] and [`system_logger`] build the
-//! code-server lookups for any VM that has a [`CodeServerView`].
+//! code-server lookups for any VM that has a `CodeServerView`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 
 use dreamvm_core_actor::PidSlotDirectory;
+#[cfg(feature = "beam-core")]
 use dreamvm_core_code::{CLOSURE_FLAG_HAS_MOD_ID, FunCode};
+#[cfg(feature = "beam-core")]
 use dreamvm_core_exec::cluster::CodeServerView;
 use dreamvm_core_heap::etf_wire::{
     LocalFunEncoder, LocalFunWireMeta, SharedExportStubMaker, SharedLocalFunResolver, VmIdentity,
 };
+use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_resources::core_resource::CoreResourceOwnerRegistry;
 
@@ -23,8 +28,7 @@ use dreamvm_resources::core_resource::CoreResourceOwnerRegistry;
 pub type SystemLoggerLookup = Arc<dyn Fn() -> Option<RawWord> + Send + Sync>;
 
 /// Returns the VM's current global literal-pool snapshot (`SPACE_LITERAL`).
-pub type SharedLiteralResolver =
-    Arc<dyn Fn() -> dreamvm_core_heap::literal_pool::LiteralSnapshot + Send + Sync>;
+pub type SharedLiteralResolver = Arc<dyn Fn() -> LiteralSnapshot + Send + Sync>;
 
 /// What a distribution layer attaches to on one VM.
 pub struct DistributionParts {
@@ -48,16 +52,24 @@ pub struct DistributionParts {
     pub tokio: tokio::runtime::Handle,
 }
 
+#[derive(Clone)]
+enum IdentityStore {
+    #[cfg(feature = "beam-core")]
+    Beam(CodeServerView),
+    Native(Arc<RwLock<VmIdentity>>),
+}
+
 /// The name and creation a VM runs under, shared without holding the VM.
 #[derive(Clone)]
 pub struct VmIdentityCell {
     dir: Arc<PidSlotDirectory>,
-    code: CodeServerView,
+    store: IdentityStore,
     creation: Arc<AtomicU32>,
     owners: Arc<CoreResourceOwnerRegistry>,
 }
 
 impl VmIdentityCell {
+    #[cfg(feature = "beam-core")]
     pub(crate) const fn new(
         dir: Arc<PidSlotDirectory>,
         code: CodeServerView,
@@ -66,24 +78,41 @@ impl VmIdentityCell {
     ) -> Self {
         Self {
             dir,
-            code,
+            store: IdentityStore::Beam(code),
             creation,
             owners,
         }
     }
 
-    /// The identity BEAM code sees now.
+    pub(crate) fn new_native(
+        dir: Arc<PidSlotDirectory>,
+        initial: VmIdentity,
+        creation: Arc<AtomicU32>,
+        owners: Arc<CoreResourceOwnerRegistry>,
+    ) -> Self {
+        Self {
+            dir,
+            store: IdentityStore::Native(Arc::new(RwLock::new(initial))),
+            creation,
+            owners,
+        }
+    }
+
+    /// The identity processes see now.
     #[must_use]
     pub fn current(&self) -> VmIdentity {
-        self.code.current().local_vm_identity()
+        match &self.store {
+            #[cfg(feature = "beam-core")]
+            IdentityStore::Beam(code) => code.current().local_vm_identity(),
+            IdentityStore::Native(cell) => cell
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
     }
 
     /// Makes BEAM and Rust code run under `identity`: pids, ports, and
     /// references created afterwards carry its creation.
-    ///
-    /// The VM keeps the node name it booted with for its Rust-side
-    /// [`Node::name`](crate::Node::name); a distribution layer adopts a new
-    /// creation for that name, as EPMD registration assigns one.
     pub fn adopt(&self, identity: VmIdentity) {
         self.dir.set_local_node_atom(identity.node_atom_id);
         self.creation.store(identity.creation, Ordering::Release);
@@ -92,20 +121,67 @@ impl VmIdentityCell {
         } else {
             self.owners.set_creation(identity.creation);
         }
-        self.code.current().set_local_vm_identity(identity);
+        match &self.store {
+            #[cfg(feature = "beam-core")]
+            IdentityStore::Beam(code) => code.current().set_local_vm_identity(identity),
+            IdentityStore::Native(cell) => {
+                *cell
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = identity;
+            }
+        }
     }
 }
 
+struct NoopLocalFuns;
+
+impl LocalFunEncoder for NoopLocalFuns {
+    fn lambda(&self, _flags: u8, _packed: u64) -> Option<LocalFunWireMeta> {
+        None
+    }
+
+    fn creator(&self) -> Option<RawWord> {
+        Some(RawWord::pid(0, 0))
+    }
+}
+
+/// No-op local-fun wire encoder for pure-Rust native actor VMs without a `CodeServer`.
+#[must_use]
+pub fn native_local_fun_resolver() -> SharedLocalFunResolver {
+    Arc::new(NoopLocalFuns)
+}
+
+/// Empty literal-pool snapshot resolver for pure-Rust native actor VMs.
+#[must_use]
+pub fn native_literal_resolver() -> SharedLiteralResolver {
+    Arc::new(LiteralSnapshot::empty)
+}
+
+/// No-op export stub maker for pure-Rust native actor VMs.
+#[must_use]
+pub fn native_export_stub_maker() -> SharedExportStubMaker {
+    Arc::new(|_, _, _| {})
+}
+
+/// Registered `logger` process lookup for pure-Rust native actor VMs.
+#[must_use]
+pub fn native_system_logger(dir: Arc<PidSlotDirectory>, atoms: &AtomTable) -> SystemLoggerLookup {
+    let logger_atom = atoms.intern("logger");
+    Arc::new(move || dir.whereis_name(logger_atom))
+}
+
 /// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda
-/// metadata and, since OTP 27, the sending node's `init` process as creator
-/// (`erts/emulator/beam/external.c`).
+/// metadata and, since OTP 27, the sending node's `init` process as creator.
+#[cfg(feature = "beam-core")]
 #[must_use]
 pub fn local_fun_resolver(code: CodeServerView) -> SharedLocalFunResolver {
     Arc::new(VmLocalFuns(code))
 }
 
+#[cfg(feature = "beam-core")]
 struct VmLocalFuns(CodeServerView);
 
+#[cfg(feature = "beam-core")]
 impl LocalFunEncoder for VmLocalFuns {
     fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
         let code_server = self.0.current();
@@ -137,6 +213,7 @@ impl LocalFunEncoder for VmLocalFuns {
 }
 
 /// Snapshots the VM's current global literal pool (`CodeServer::global_literals`).
+#[cfg(feature = "beam-core")]
 #[must_use]
 pub fn literal_resolver(code: CodeServerView) -> SharedLiteralResolver {
     Arc::new(move || code.current().global_literals())
@@ -144,6 +221,7 @@ pub fn literal_resolver(code: CodeServerView) -> SharedLiteralResolver {
 
 /// The process `erlang:system_logger/1` names: the registered `logger` unless
 /// BEAM code chose another.
+#[cfg(feature = "beam-core")]
 #[must_use]
 pub fn system_logger(
     code: CodeServerView,
@@ -163,6 +241,7 @@ pub fn system_logger(
 
 /// Stages an export stub in `code`'s export table for `m:f/arity` (atom indices) that no
 /// loaded module exports and no public BIF provides (`erts_export_get_or_make_stub`).
+#[cfg(feature = "beam-core")]
 #[must_use]
 pub fn export_stub_maker(code: CodeServerView, atoms: Arc<AtomTable>) -> SharedExportStubMaker {
     Arc::new(move |m, f, arity| {

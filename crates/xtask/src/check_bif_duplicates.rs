@@ -27,7 +27,7 @@ use crate::workspace::{rust_files_where, workspace_root};
 /// directly linked into `xtask`.
 pub(crate) fn retain_linked_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_logging::core_bif_link_anchor()
+        + dreamvm_host_runtime::logging::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor()
         + dreamvm_ets::core_bif_link_anchor()

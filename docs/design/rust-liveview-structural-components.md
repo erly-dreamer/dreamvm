@@ -18,7 +18,7 @@ This extends [the current flat contract](rust-liveview.md). Read the scopes for
 [dreamvm-liveview](../crates/dreamvm-liveview.md),
 [its macro](../crates/dreamvm-liveview-macro.md),
 [dreamvm-core-heap](../crates/dreamvm-core-heap.md) and
-[the public SDK](../crates/dreamvm-native.md). The current scoped term and
+[the public SDK](../crates/dreamvm.md). The current scoped term and
 same-pid process contracts remain authoritative. This document is self-contained;
 its API is useful to ordinary embedded applications, with no application-specific
 operation, identity or evidence type.

@@ -5,8 +5,8 @@
 //! The export table must name every function the VM supplies, and a call must
 //! reach the VM's implementation rather than the stub's `nif_error(undefined)`.
 
-use dreamvm::{CoreExecOutcome, CoreVm};
 use dreamvm_core_bif::registry::CoreBifRegistry;
+use dreamvm_host_runtime::core_vm::{CoreExecOutcome, CoreVm};
 use erly_etf::Term;
 use erly_symbols::Atom;
 

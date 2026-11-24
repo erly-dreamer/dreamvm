@@ -3,11 +3,11 @@
 //!
 //! Implement the [`GenServer`] callback trait, then drive it over a
 //! substrate with [`spawn_genserver`], [`dispatch_event`], and
-//! [`apply_outcome`]. The crate is substrate-generic: it owns the callback
+//! [`apply_outcome`]. This module is substrate-generic: it owns the callback
 //! shapes, the event routing, and the reply application, with no runtime
-//! dependency. The `erly-genserver-blocking` and `erly-genserver-tokio`
-//! sibling crates supply ready-made drive loops over the shipped node
-//! runtimes; a bring-your-own-runtime caller links here directly.
+//! dependency. `dreamvm-host-runtime` (exposed via `dreamvm::process`) supplies
+//! ready-made drive loops over DREAM's process homes; a custom-substrate
+//! caller drives this module directly.
 //!
 //! ## Quick start
 //!
@@ -50,9 +50,9 @@
 //! )?;
 //! ```
 //!
-//! Use this core crate directly only with a custom substrate. For the
-//! shipped runtimes, prefer `erly-genserver-blocking` or
-//! `erly-genserver-tokio`, which own the wait loop for you.
+//! Use this module directly only with a custom substrate. For DREAM's
+//! shipped process homes, prefer `dreamvm-host-runtime` (`dreamvm::process`),
+//! which owns the wait loop for you.
 //!
 //! ## Background
 //!
@@ -105,27 +105,23 @@
 //! - [`GenServerError`] - typed errors from [`spawn_genserver`], generic
 //!   over the substrate's error type.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-genserver-blocking` - blocking drive loop over
-//!   `erly-node-blocking`.
-//! - `erly-genserver-tokio` - async drive loop over `erly-node-tokio`.
-//! - `erly-node-substrate` - the runtime abstraction this model is generic
-//!   over.
+//! - [`crate::substrate`] - the [`NodeSubstrate`] runtime abstraction this
+//!   model is generic over.
+//! - `dreamvm-host-runtime` (`dreamvm::process`) - blocking, async, and
+//!   scheduler-fiber `GenServer` drivers over DREAM's process homes.
 //!
 //! ## Runtime stance and limitations
 //!
 //! Substrate-generic and sans-io. No direct runtime dependency, no socket,
-//! no threads: the crate holds the callback shapes, the event routing, and
+//! no threads: the module holds the callback shapes, the event routing, and
 //! the reply application, and your drive loop owns the wait.
 //!
 //! The receive-timeout surface ([`Timeout`] / [`TimeoutTimer`]) requires a
-//! substrate that honours
-//! [`NodeSubstrate::start_timer`];
-//! the shipped erly node runtimes report timers as unsupported, so a
-//! callback that returns a timeout on them fails loud rather than silently
-//! dropping it.
-
+//! substrate that honours [`NodeSubstrate::start_timer`]; a substrate that
+//! reports timers as unsupported causes a callback returning a timeout to
+//! fail loud rather than silently dropping it.
 
 mod callback;
 mod dispatch;
@@ -153,9 +149,9 @@ pub use timeout::{Timeout, TimeoutTimer, TimerVerdict};
 // against this root -- so the vocabulary of the trait's own methods
 // comes with it: `LinkTarget`, `SendTarget`, `SpawnOptions`,
 // `SpawnResponse`, `TimerError`, `MonitorTarget` and `Ref`.
-pub use erly_etf::Term;
 pub use crate::substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
     SpawnResponse, SubstrateEvent, SystemMessage, TimerError,
 };
+pub use erly_etf::Term;
 pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};

@@ -19,17 +19,17 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         .workspace_root
         .join("tests/external-consumers/rustler-allocator-declined/Cargo.toml");
 
-    let native_only = HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
+    let native_only = HashSet::from([("dreamvm".to_owned(), DependencyKind::Normal)]);
     let embedded_rules = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm".to_owned(), DependencyKind::Normal),
         ("dreamvm-build".to_owned(), DependencyKind::Build),
     ]);
     let native_with_tokio = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm".to_owned(), DependencyKind::Normal),
         ("tokio".to_owned(), DependencyKind::Normal),
     ]);
     let interop_test = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm".to_owned(), DependencyKind::Normal),
         ("dreamvm-test".to_owned(), DependencyKind::Development),
     ]);
     let examples = [
@@ -47,7 +47,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "gleam-service",
             "dreamvm-gleam-service-example",
             HashSet::from([
-                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("dreamvm".to_owned(), DependencyKind::Normal),
                 ("dreamvm-build".to_owned(), DependencyKind::Build),
                 ("dreamvm-test".to_owned(), DependencyKind::Development),
                 ("tempfile".to_owned(), DependencyKind::Development),
@@ -57,7 +57,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "native-event-handler",
             "dreamvm-native-event-handler-example",
             HashSet::from([
-                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("dreamvm".to_owned(), DependencyKind::Normal),
                 (
                     "dreamvm-test-support".to_owned(),
                     DependencyKind::Development,
@@ -70,7 +70,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "tokenboard",
             "dreamvm-tokenboard-example",
             HashSet::from([
-                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("dreamvm".to_owned(), DependencyKind::Normal),
                 ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
                 ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
                 ("dreamvm-test".to_owned(), DependencyKind::Development),
@@ -216,18 +216,18 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
     };
     let native_dependencies = dependencies(native);
     let expected_native = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm".to_owned(), DependencyKind::Normal),
         ("dreamvm-test".to_owned(), DependencyKind::Development),
     ]);
     if native_dependencies != expected_native {
         return Err(format!(
-            "native SDK consumer dependencies must be exactly dreamvm-native plus the dreamvm-test dev dependency; found {native_dependencies:?}"
+            "native SDK consumer dependencies must be exactly dreamvm plus the dreamvm-test dev dependency; found {native_dependencies:?}"
         ));
     }
     if native
         .dependencies
         .iter()
-        .find(|dependency| dependency.name == "dreamvm-native")
+        .find(|dependency| dependency.name == "dreamvm")
         .and_then(|dependency| dependency.rename.as_deref())
         != Some("sdk")
     {
@@ -252,7 +252,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
 
     let kind_dependencies = dependencies(dependency_kinds);
     let expected_kinds = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm".to_owned(), DependencyKind::Normal),
         ("dreamvm-nif".to_owned(), DependencyKind::Development),
     ]);
     if kind_dependencies != expected_kinds {
@@ -262,24 +262,23 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
     }
 
     let capability_dependencies = dependencies(native_capability);
-    let expected_capability =
-        HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
+    let expected_capability = HashSet::from([("dreamvm".to_owned(), DependencyKind::Normal)]);
     if capability_dependencies != expected_capability {
         return Err(format!(
-            "native capability fixture must depend only on dreamvm-native; found {capability_dependencies:?}"
+            "native capability fixture must depend only on dreamvm; found {capability_dependencies:?}"
         ));
     }
     let native_sdk = native_capability
         .dependencies
         .iter()
-        .find(|dependency| dependency.name == "dreamvm-native")
-        .ok_or_else(|| "native capability fixture must depend on dreamvm-native".to_owned())?;
+        .find(|dependency| dependency.name == "dreamvm")
+        .ok_or_else(|| "native capability fixture must depend on dreamvm".to_owned())?;
     if native_sdk.rename.as_deref() != Some("sdk")
         || native_sdk.uses_default_features
-        || native_sdk.features != ["native-processes"]
+        || !matches!(native_sdk.features.as_slice(), [f] if f == "native-processes" || f == "actors")
     {
         return Err(format!(
-            "native capability fixture must rename the facade and request only native-processes; rename={:?}, default_features={}, features={:?}",
+            "native capability fixture must rename the facade and request only native-processes/actors; rename={:?}, default_features={}, features={:?}",
             native_sdk.rename, native_sdk.uses_default_features, native_sdk.features
         ));
     }
@@ -287,17 +286,19 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
     let beam_dependencies = dependencies(beam_capability);
     if beam_dependencies != expected_capability {
         return Err(format!(
-            "BEAM capability fixture must depend only on dreamvm-native; found {beam_dependencies:?}"
+            "BEAM capability fixture must depend only on dreamvm; found {beam_dependencies:?}"
         ));
     }
     let beam_sdk = beam_capability
         .dependencies
         .iter()
-        .find(|dependency| dependency.name == "dreamvm-native")
-        .ok_or_else(|| "BEAM capability fixture must depend on dreamvm-native".to_owned())?;
-    if beam_sdk.uses_default_features || beam_sdk.features != ["beam"] {
+        .find(|dependency| dependency.name == "dreamvm")
+        .ok_or_else(|| "BEAM capability fixture must depend on dreamvm".to_owned())?;
+    if beam_sdk.uses_default_features
+        || !matches!(beam_sdk.features.as_slice(), [f] if f == "beam" || f == "beam-core")
+    {
         return Err(format!(
-            "BEAM capability fixture must request only the additive beam feature; default_features={}, features={:?}",
+            "BEAM capability fixture must request only the additive beam/beam-core feature; default_features={}, features={:?}",
             beam_sdk.uses_default_features, beam_sdk.features
         ));
     }
@@ -482,11 +483,13 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             let sdk = example_package
                 .dependencies
                 .iter()
-                .find(|dependency| dependency.name == "dreamvm-native")
-                .ok_or_else(|| format!("{name} must depend on dreamvm-native"))?;
-            if sdk.uses_default_features || sdk.features != ["native-processes"] {
+                .find(|dependency| dependency.name == "dreamvm")
+                .ok_or_else(|| format!("{name} must depend on dreamvm"))?;
+            if sdk.uses_default_features
+                || !matches!(sdk.features.as_slice(), [f] if f == "native-processes" || f == "actors")
+            {
                 return Err(format!(
-                    "{name} must request only the explicit native-processes capability; default_features={}, features={:?}",
+                    "{name} must request only the explicit native-processes/actors capability; default_features={}, features={:?}",
                     sdk.uses_default_features, sdk.features
                 ));
             }
@@ -518,8 +521,9 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "native-counter" | "native-supervision" | "process-homes" | "tokio-host"
         ) {
             let forbidden_native_packages = [
-                "dreamvm",
                 "dreamvm-ets",
+                "dreamvm-cluster",
+                "dreamvm-bif-io",
                 "dreamvm-core-code",
                 "dreamvm-core-exec",
                 "dreamvm-core-jit",
@@ -639,7 +643,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "-p",
             "dreamvm-host-runtime",
             "-p",
-            "dreamvm-native",
+            "dreamvm",
             "--no-default-features",
             "--features",
             "native-processes",

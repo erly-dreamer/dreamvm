@@ -183,7 +183,7 @@ gate: _guard-cargo-target
     sweep_step "rustler serde tests" 's=0; cargo nextest run -p rustler --features serde --no-fail-fast || s=$?; cargo test --doc -p rustler --features serde --no-fail-fast || s=$?; exit $s'
     sweep_step "SDK consumers" 'cargo xtask check-sdk-consumer'
     sweep_step "gleam-cache oracle" 'cargo xtask check-gleam-cache-oracle'
-    sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm-native --no-fail-fast'
+    sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm --no-fail-fast'
     sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/gleam-service/src examples/gleam-service/tests examples/native-event-handler/src examples/native-event-handler/tests examples/tokenboard/src examples/tokenboard/tests crates/dreamvm-liveview/src crates/dreamvm-liveview/tests examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
     # Last because that is the honest reading order. It is expected to fail
     # until every corpus suite has a baseline, and it no longer has to be last
@@ -267,7 +267,7 @@ compat-cli: _guard-cargo-target
 # optimized bench profile. VM boot and service spawn are outside timed regions;
 # see docs/reference/rust-sdk/performance.md for the complete comparison boundary.
 native-boundary-bench: _guard-cargo-target
-    cargo bench -p dreamvm-native --bench native_boundary
+    cargo bench -p dreamvm --bench native_boundary
 
 # Run the full test suite.
 #

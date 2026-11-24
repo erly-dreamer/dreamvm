@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Unified Next-Gen VM (`CoreVm` / `CoreVmBuilder` / `CoreNode`) and all 5
 //! same-PID polyglot Rust process homes (`CoreAsyncCtx`, `CoreThreadCtx`,
 //! `CoreFiberCtx`, `CoreTypedService`, and the external `CoreAsyncCtx` of
@@ -10,15 +12,21 @@ use core::task::{Context, Poll};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "fiber")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "fiber")]
+use crate::fiber_types::{FiberCallError, FiberExit, ProcessEffectError};
+use crate::fiber_types::{FiberDest, FiberSendError, FiberTimerProvider};
+#[cfg(feature = "fiber")]
 use crate::process_effects::{
     EffectTarget, effect_target, exit_remote, link_remote, monitor_remote, unlink_remote,
 };
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam-core", feature = "ports"))]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
@@ -28,17 +36,18 @@ use dreamvm_core_actor::{
     rust_panic_exit_reason,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use dreamvm_core_bif::nif_rustler_bridge::{
     CoreVmRustlerCallbacks, CoreVmRustlerLease, attach_core_rustler_vm,
 };
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
     CodeModule, CodePath, CodeServer, EmbeddedFileType,
     beam_loader::{BeamLoadError, load_beam_module},
 };
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 use dreamvm_core_exec::cluster::{MultiSchedulerPool, SimCluster};
+#[cfg(feature = "fiber")]
 use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::RegionOwner;
@@ -46,13 +55,15 @@ use dreamvm_core_word::erly_bridge::{
     erly_pid_to_local_raw_word, local_raw_word_to_erly_pid, resolve_erly_atom,
 };
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_TRUE, AtomTable, HDR_LOCAL_REF,
-    HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_DOWN, ATOM_OK, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable,
+    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
+#[cfg(any(feature = "beam-core", feature = "fiber"))]
+use dreamvm_core_word::{ATOM_FALSE, ATOM_NORMAL, ATOM_TRUE};
+#[cfg(feature = "fiber")]
 use dreamvm_fiber::{
-    FiberBuild, FiberCallError, FiberDesire, FiberDest, FiberExit, FiberHostContext, FiberResume,
-    FiberSendError, FiberStepOutcome, FiberTerminal, FiberTimerProvider, PinnedCoroutine,
-    ProcessEffectError,
+    FiberBuild, FiberDesire, FiberHostContext, FiberResume, FiberStepOutcome, FiberTerminal,
+    PinnedCoroutine,
 };
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::core_codec::{
@@ -127,16 +138,16 @@ impl Drop for OwnerDownOnDrop {
 // Errors
 // ============================================================================
 
-#[cfg(feature = "beam")]
-pub use dreamvm::{
+#[cfg(feature = "beam-core")]
+pub use crate::core_vm::{
     CoreSliceBudgetHandle, CoreSlicePolicy, CoreSlicePolicyError, DEFAULT_SLICE_REDUCTIONS,
 };
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 /// Default preemption slice reduction budget per scheduler turn (`4000`).
 pub const DEFAULT_SLICE_REDUCTIONS: u32 = 4_000;
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 /// Per-VM scheduler preemption slice policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreSlicePolicy {
@@ -146,14 +157,14 @@ pub enum CoreSlicePolicy {
     Cooperative,
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 impl Default for CoreSlicePolicy {
     fn default() -> Self {
         Self::Preemptive(NonZeroU32::new(DEFAULT_SLICE_REDUCTIONS).expect("4000 is non-zero"))
     }
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 impl CoreSlicePolicy {
     /// Returns `true` when cooperative scheduling is selected.
     #[must_use]
@@ -179,21 +190,21 @@ impl CoreSlicePolicy {
     }
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 /// Thread-safe live handle governing scheduler preemption slice reductions (`0` = cooperative).
 #[derive(Clone, Debug)]
 pub struct CoreSliceBudgetHandle {
     raw: Arc<AtomicU32>,
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 impl Default for CoreSliceBudgetHandle {
     fn default() -> Self {
         Self::new(CoreSlicePolicy::default())
     }
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 impl CoreSliceBudgetHandle {
     /// Creates a new handle initialized from `policy`.
     #[must_use]
@@ -232,7 +243,7 @@ impl CoreSliceBudgetHandle {
     }
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(not(feature = "beam-core"))]
 /// Errors produced when configuring or updating a VM's [`CoreSlicePolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CoreSlicePolicyError {
@@ -256,8 +267,8 @@ pub enum CoreBootError {
     /// The process's OS signals could not be claimed.
     #[error(transparent)]
     OsSignals(dreamvm_resources::os_signal::ClaimError),
-    /// `.beam` module failed validation or translation during boot (`feature = "beam"`).
-    #[cfg(feature = "beam")]
+    /// `.beam` module failed validation or translation during boot (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
     #[error("failed to load .beam module: {0:?}")]
     BeamLoad(BeamLoadError),
 }
@@ -524,16 +535,18 @@ impl CoreProcessHandle {
 // ============================================================================
 
 pub(crate) enum CorePoolBackend {
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     Beam(Mutex<Option<MultiSchedulerPool>>),
     Native(Mutex<Option<NativeActorPool>>),
 }
 
+#[cfg(feature = "fiber")]
 struct FiberWakeInner {
     stopped: bool,
     deadlines: BinaryHeap<Reverse<(Instant, u64, u64)>>,
 }
 
+#[cfg(feature = "fiber")]
 pub(crate) struct FiberWakeQueue {
     seq: AtomicU64,
     state: Mutex<FiberWakeInner>,
@@ -541,6 +554,7 @@ pub(crate) struct FiberWakeQueue {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[cfg(feature = "fiber")]
 impl FiberWakeQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -962,9 +976,11 @@ pub(crate) struct CoreNodeInner {
     pub(crate) thread_pool: Arc<ThreadTierPool>,
     pub(crate) thread_acquire_timeout: Duration,
     pub(crate) stopped: AtomicBool,
+    #[cfg(feature = "fiber")]
     pub(crate) wake_queue: Arc<FiberWakeQueue>,
     pub(crate) timers: Arc<HostTimerService>,
     /// The Tokio runtime async and thread process bodies run inside.
+    #[cfg(feature = "tokio")]
     pub(crate) tokio: tokio::runtime::Handle,
     /// This VM's claim on the process's OS signals, released at shutdown.
     pub(crate) os_signals: Mutex<Option<dreamvm_resources::os_signal::OsSignalOwner>>,
@@ -972,25 +988,24 @@ pub(crate) struct CoreNodeInner {
     pub(crate) signal_traps: ProcessSignalTraps,
     /// `i64::MIN` until the VM halts itself.
     pub(crate) halt_status: std::sync::atomic::AtomicI64,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) attached_code_view: Option<dreamvm_core_exec::CodeServerView>,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) code_server: Option<Arc<CodeServer>>,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) code_path: Option<Arc<std::sync::RwLock<CodePath>>>,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) rustler_lease: Mutex<Option<Arc<dyn CoreVmRustlerLease>>>,
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam-core", feature = "ets"))]
     pub(crate) _ets_guard: Option<dreamvm_ets::core_rehost::CoreEtsBindingGuard>,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
-    #[cfg(feature = "beam")]
+    pub(crate) external_native_hooks: std::sync::OnceLock<()>,
     pub(crate) boot_reports: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
-    #[cfg(feature = "beam")]
     pub(crate) on_stop_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     pub(crate) backend: CorePoolBackend,
     pub(crate) slice_budget: CoreSliceBudgetHandle,
-    #[cfg_attr(not(feature = "beam"), allow(dead_code))]
+    #[cfg_attr(not(feature = "beam-core"), allow(dead_code))]
     pub(crate) initial_beam_slice_budget: u32,
     pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) cohort_accounts: Mutex<HashMap<u32, Arc<dreamvm_alloc::NativeAccount>>>,
@@ -1166,7 +1181,7 @@ impl CoreNodeInner {
     /// `gen:call` waits for `{[alias | Mref], Reply}`.
     pub(crate) fn reply_message(
         temp: &mut RegionOwner,
-        to: &dreamvm_fiber::ReplyTo,
+        to: &crate::fiber_types::ReplyTo,
         reply: RawWord,
     ) -> DetachedTerm {
         let tag = to.tag.materialize_into(temp);
@@ -1182,7 +1197,7 @@ impl CoreNodeInner {
 
     /// Where the reply to `to` goes, or `None` for a caller this VM cannot
     /// reach, whose reply is dropped as `gen:reply/2` drops one to a gone caller.
-    pub(crate) fn reply_route(&self, to: &dreamvm_fiber::ReplyTo) -> Option<ReplyRoute> {
+    pub(crate) fn reply_route(&self, to: &crate::fiber_types::ReplyTo) -> Option<ReplyRoute> {
         match to.tag_ref_id {
             Some(alias) if alias & ALIAS_REF_FLAG != 0 => Some(ReplyRoute::Alias(alias)),
             _ if to.raw_client.as_pid().is_some() => Some(ReplyRoute::Process(SendRoute::Local(
@@ -1307,7 +1322,7 @@ impl CoreNodeInner {
         &self,
         declarations: impl IntoIterator<Item = &'a dreamvm_nif::BeamModuleImportDeclaration>,
     ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         {
             let mut mismatches = Vec::new();
             for decl in declarations {
@@ -1323,7 +1338,7 @@ impl CoreNodeInner {
                 Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
             }
         }
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         {
             let cs_view: Option<Arc<dreamvm_core_code::CodeServer>> = match &self.backend {
                 CorePoolBackend::Beam(mtx) => mtx
@@ -1453,9 +1468,9 @@ impl CoreNodeInner {
     }
 
     /// Whether `module:function/arity` is a BIF or exported by loaded code.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) fn exported(&self, module: &str, function: &str, arity: usize) -> bool {
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         if u32::try_from(arity)
             .is_ok_and(|arity| dreamvm_bif_stdlib::is_canonical_bif(module, function, arity))
         {
@@ -1489,7 +1504,7 @@ impl CoreNodeInner {
             return CoreShutdownOutcome::Drained;
         }
         let drained = match &self.backend {
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             CorePoolBackend::Beam(mtx) => {
                 let mut pool_opt = mtx
                     .lock()
@@ -1517,24 +1532,26 @@ impl CoreNodeInner {
                 }
             }
         };
-        // Only a VM that installed its BEAM subsystems clears them; an attached
-        // host leaves the owning runtime's subsystems in place.
-        #[cfg(feature = "beam")]
-        {
-            let stop_hooks: Vec<Box<dyn FnOnce() + Send>> = core::mem::take(
-                &mut *self
-                    .on_stop_hooks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            for hook in stop_hooks {
-                hook();
-            }
-            if let Some(ref subs) = self.subsystems {
-                subs.close_all_on_vm_stop(&self.dir);
-                self.dir.set_subsystems(None);
-            }
+        let stop_hooks: Vec<Box<dyn FnOnce() + Send>> = core::mem::take(
+            &mut *self
+                .on_stop_hooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for hook in stop_hooks {
+            hook();
         }
+        // Only a VM that installed its subsystems clears them; an attached
+        // host leaves the owning runtime's subsystems in place.
+        #[cfg(feature = "beam-core")]
+        if let Some(ref subs) = self.subsystems {
+            subs.close_all_on_vm_stop(&self.dir);
+            self.dir.set_subsystems(None);
+        }
+        if self.external_native_hooks.get().is_some() {
+            self.dir.set_subsystems(None);
+        }
+        #[cfg(feature = "fiber")]
         self.wake_queue.shutdown_and_join();
         self.timers.shutdown_and_join();
         self.owners.stop_vm();
@@ -1547,7 +1564,7 @@ impl CoreNodeInner {
         for j in joins {
             let _ = j.join();
         }
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         {
             if let Some(lease) = self
                 .rustler_lease
@@ -1582,7 +1599,7 @@ impl CoreNodeInner {
     /// `halt(Status)` for an embedded VM: stops every process at once, as OTP's
     /// halt does, and records `status` for the owner's stop result. Runs on a
     /// host thread, never a scheduler.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) fn halt(&self, status: i32) {
         let _ = self.halt_status.compare_exchange(
             i64::MIN,
@@ -1629,7 +1646,7 @@ impl CoreNodeInner {
             };
             let mut message = RegionOwner::with_capacity(4, 0);
             if let Some(word) = message.try_alloc_tuple2(
-                RawWord::atom(inner.atoms.intern(dreamvm_fiber::SIGNAL_TAG)),
+                RawWord::atom(inner.atoms.intern(crate::fiber_types::SIGNAL_TAG)),
                 RawWord::atom(inner.atoms.intern(signal.name())),
             ) {
                 let payload = DetachedTerm::from_owner(&mut message, word);
@@ -1668,7 +1685,8 @@ impl CoreNodeInner {
             .map(|a| a.as_str().to_owned())
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
+    #[cfg(feature = "fiber")]
     fn kill_raw(&self, raw_pid: RawWord) {
         let _ = self.dir.send_signal(
             raw_pid,
@@ -1861,6 +1879,7 @@ impl CoreAsyncCtx {
         let home = AsyncFutureHome::new(raw_pid, dir, move |handle| {
             let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
             let poll_owner = owner.clone();
+            #[cfg(feature = "tokio")]
             let tokio = inner.tokio.clone();
             let ctx = CoreAsyncCtx {
                 handle,
@@ -1868,6 +1887,7 @@ impl CoreAsyncCtx {
                 owner,
             };
             EnterTokio {
+                #[cfg(feature = "tokio")]
                 handle: tokio,
                 origin_slot,
                 owner: Some(poll_owner),
@@ -1899,6 +1919,7 @@ impl CoreAsyncCtx {
             let cpid = CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
             let owner = inner.owners.owner_for(cpid);
             let poll_owner = owner.clone();
+            #[cfg(feature = "tokio")]
             let tokio = inner.tokio.clone();
             let ctx = CoreAsyncCtx {
                 handle,
@@ -1906,6 +1927,7 @@ impl CoreAsyncCtx {
                 owner,
             };
             EnterTokio {
+                #[cfg(feature = "tokio")]
                 handle: tokio,
                 origin_slot,
                 owner: Some(poll_owner),
@@ -2020,7 +2042,7 @@ impl CoreAsyncCtx {
     /// other sends.
     pub fn reply<R: NifBeamEncode>(
         &self,
-        to: &dreamvm_fiber::ReplyTo,
+        to: &crate::fiber_types::ReplyTo,
         reply: &R,
     ) -> Result<(), SendError> {
         let mut temp = RegionOwner::with_capacity(32, 8);
@@ -2199,12 +2221,12 @@ impl CoreAsyncCtx {
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         if module != "__dreamvm_host" {
             let _ = (function, args);
             return Err(EvalError::Unavailable);
         }
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
             let _ = (function, args);
             return Err(EvalError::Unavailable);
@@ -2228,12 +2250,12 @@ impl CoreAsyncCtx {
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         if module != "__dreamvm_host" {
             let _ = (function, args);
             return Err(EvalError::Unavailable);
         }
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
             let _ = (function, args);
             return Err(EvalError::Unavailable);
@@ -2262,12 +2284,12 @@ impl CoreAsyncCtx {
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         if module != "__dreamvm_host" {
             let _ = (function, args);
             return Err(EvalError::Unavailable);
         }
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
             let _ = (function, args);
             return Err(EvalError::Unavailable);
@@ -2308,9 +2330,9 @@ impl CoreAsyncCtx {
                 got: Args::ARITY as u32,
             })
         } else {
-            #[cfg(not(feature = "beam"))]
+            #[cfg(not(feature = "beam-core"))]
             let avail = module == "__dreamvm_host";
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             let avail = module == "__dreamvm_host"
                 || !matches!(self.inner.backend, CorePoolBackend::Native(_));
             if !avail {
@@ -2421,7 +2443,7 @@ impl CoreThreadCtx<'_> {
     /// other sends.
     pub fn reply<R: NifBeamEncode>(
         &mut self,
-        to: &dreamvm_fiber::ReplyTo,
+        to: &crate::fiber_types::ReplyTo,
         reply: &R,
     ) -> Result<(), SendError> {
         let mut temp = RegionOwner::with_capacity(32, 8);
@@ -2590,9 +2612,9 @@ impl CoreThreadCtx<'_> {
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         let available = false;
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         let available = !matches!(self.inner.backend, CorePoolBackend::Native(_));
         if !available {
             return Err(EvalError::Unavailable);
@@ -2629,9 +2651,9 @@ impl CoreThreadCtx<'_> {
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         let available = false;
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         let available = !matches!(self.inner.backend, CorePoolBackend::Native(_));
         if !available {
             let _ = (module, function, args);
@@ -2675,9 +2697,9 @@ impl CoreThreadCtx<'_> {
                 got: Args::ARITY as u32,
             });
         }
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         let available = false;
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         let available = !matches!(self.inner.backend, CorePoolBackend::Native(_));
         if !available {
             return Err(EvalError::Unavailable);
@@ -2705,8 +2727,10 @@ impl CoreThreadCtx<'_> {
 }
 
 /// Traps OS signals for fibers through their VM.
+#[cfg(feature = "fiber")]
 struct FiberSignals(Arc<CoreNodeInner>);
 
+#[cfg(feature = "fiber")]
 impl dreamvm_fiber::FiberSignalTrapper for FiberSignals {
     fn trap_signal(
         &self,
@@ -2731,7 +2755,7 @@ pub(crate) type ProcessSignalTraps = Arc<
 /// Sends `{notify, Signal}` to `erl_signal_server`, as OTP's
 /// `signal_notify_requested` does; nothing happens when no process has that
 /// name. Runs on the signal dispatcher thread and never waits.
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn notify_erl_signal_server(
     dir: &PidSlotDirectory,
     atoms: &AtomTable,
@@ -2757,10 +2781,11 @@ fn notify_erl_signal_server(
     );
 }
 
-/// Polls `future` inside the VM's Tokio runtime, so Tokio timers, I/O, and
-/// `spawn` work in an async process body. Their wakeups reschedule the actor
-/// through the waker it polls with; BEAM actors never pay for this.
+/// Polls `future` inside the VM's Tokio runtime when `feature = "tokio"` is active,
+/// so Tokio timers, I/O, and `spawn` work in an async process body. Their wakeups
+/// reschedule the actor through the waker it polls with; BEAM actors never pay for this.
 struct EnterTokio<F> {
+    #[cfg(feature = "tokio")]
     handle: tokio::runtime::Handle,
     origin_slot: u16,
     owner: Option<CoreResourceOwner>,
@@ -2772,6 +2797,7 @@ impl<F: Future> Future for EnterTokio<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
+        #[cfg(feature = "tokio")]
         let _entered = this.handle.enter();
         let _acct = dreamvm_alloc::enter_origin_slot(this.origin_slot);
         match &this.owner {
@@ -2994,6 +3020,7 @@ impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
 // Stackful `dreamvm_fiber::PinnedCoroutine` Driver (`ProcessSpec::fiber`)
 // ============================================================================
 
+#[cfg(feature = "fiber")]
 enum StackfulWaitState {
     Initial,
     Ready(FiberResume),
@@ -3012,7 +3039,7 @@ enum StackfulWaitState {
     WaitingApplyBeam {
         catch_exceptions: bool,
     },
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     WaitingEvalIsolated {
         runner_pid: RawWord,
         module: String,
@@ -3026,8 +3053,10 @@ enum StackfulWaitState {
     Done(RawWord),
 }
 
+#[cfg(feature = "fiber")]
 pub(crate) type FiberInitCallback = Box<dyn FnOnce(Result<(), FiberExit>) + Send>;
 
+#[cfg(feature = "fiber")]
 struct StackfulFiberDriver {
     // `cached_owner` precedes `coro` so `OwnerDownOnDrop` runs BEFORE `coro` drops
     // any `CoreResource` handles held on its coroutine stack!
@@ -3040,6 +3069,7 @@ struct StackfulFiberDriver {
     wait_state: StackfulWaitState,
 }
 
+#[cfg(feature = "fiber")]
 impl Drop for StackfulFiberDriver {
     fn drop(&mut self) {
         if let Some(cb) = self.on_init.take() {
@@ -3054,6 +3084,7 @@ fn raw_word_to_slab_on_owner(owner: &mut RegionOwner, raw: RawWord) -> Option<De
         .and_then(|(opt, _)| opt)
 }
 
+#[cfg_attr(not(any(feature = "fiber", feature = "beam-core")), allow(dead_code))]
 fn slab_to_raw_word_on_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -> Option<RawWord> {
     loop {
         let saved_top = owner.young_top;
@@ -3073,6 +3104,7 @@ fn slab_to_raw_word_on_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -
     }
 }
 
+#[cfg_attr(not(any(feature = "fiber", feature = "beam-core")), allow(dead_code))]
 fn slab_to_detached_term(slab: &DetachedTermSlab) -> Option<DetachedTerm> {
     let mut temp = RegionOwner::with_capacity(32, 8);
     let w = slab_to_raw_word_on_owner(&mut temp, slab)?;
@@ -3104,6 +3136,7 @@ pub(crate) fn import_pack_to_detached_terms(
     )
 }
 
+#[cfg(feature = "fiber")]
 impl StackfulFiberDriver {
     fn resolve_fiber_dest(&self, dest: &FiberDest) -> Option<RawWord> {
         self.inner.resolve_dest(&CoreDest::from(dest.clone()))
@@ -3226,6 +3259,7 @@ impl StackfulFiberDriver {
     }
 }
 
+#[cfg(feature = "fiber")]
 impl StackfulFiberDriver {
     /// `pid` on this VM, or why an effect cannot reach it.
     /// `link(Pid)` from the fiber process `me`.
@@ -3411,6 +3445,7 @@ impl StackfulFiberDriver {
     }
 }
 
+#[cfg(feature = "fiber")]
 impl FiberCoroutine for StackfulFiberDriver {
     #[allow(clippy::too_many_lines)]
     fn resume(&mut self, raw_ctx: &mut FiberCtx<'_>) -> FiberStep {
@@ -3422,11 +3457,11 @@ impl FiberCoroutine for StackfulFiberDriver {
             let cpid = CorePid::from_raw(raw_ctx.self_pid).unwrap_or_else(|| CorePid::new(0, 1));
             let owner = self.inner.owners.owner_for(cpid);
             let beam_enabled = {
-                #[cfg(feature = "beam")]
+                #[cfg(feature = "beam-core")]
                 {
                     matches!(self.inner.backend, CorePoolBackend::Beam(_))
                 }
-                #[cfg(not(feature = "beam"))]
+                #[cfg(not(feature = "beam-core"))]
                 {
                     false
                 }
@@ -3595,7 +3630,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                     }
                 }
-                #[cfg(feature = "beam")]
+                #[cfg(feature = "beam-core")]
                 StackfulWaitState::WaitingEvalIsolated {
                     runner_pid,
                     module,
@@ -3911,14 +3946,14 @@ impl FiberCoroutine for StackfulFiberDriver {
                         timeout,
                     } => {
                         self.notify_init_ready();
-                        #[cfg(not(feature = "beam"))]
+                        #[cfg(not(feature = "beam-core"))]
                         {
                             let _ = (module, function, args, timeout);
                             next_resume = FiberResume::ApplyResult(Err(
                                 dreamvm_fiber::FiberApplyError::BeamUnavailable,
                             ));
                         }
-                        #[cfg(feature = "beam")]
+                        #[cfg(feature = "beam-core")]
                         {
                             let det_args = import_pack_to_detached_terms(&args).unwrap_or_default();
                             let arity = det_args.len() as u32;
@@ -3971,7 +4006,7 @@ impl FiberCoroutine for StackfulFiberDriver {
 
 /// Polls `fut` on this host thread, parking between wakes, and once more when
 /// `deadline` passes so a body bounded by the same deadline can return.
-fn block_on_host_thread<F: Future>(fut: F, deadline: Option<Instant>) -> F::Output {
+pub(crate) fn block_on_host_thread<F: Future>(fut: F, deadline: Option<Instant>) -> F::Output {
     struct Unpark(std::thread::Thread);
     impl std::task::Wake for Unpark {
         fn wake(self: Arc<Self>) {
@@ -4156,6 +4191,7 @@ impl CoreProcessSpec {
     }
 
     /// Builds a straight-line stackful `dreamvm_fiber::Fiber` specification (`ADR 0033`).
+    #[cfg(feature = "fiber")]
     pub fn stackful_fiber<F>(stack_bytes: usize, body: F) -> Self
     where
         F: FnOnce(&mut dreamvm_fiber::Fiber<'_>) -> Result<(), FiberExit> + Send + 'static,
@@ -4163,6 +4199,7 @@ impl CoreProcessSpec {
         Self::stackful_fiber_with_init(stack_bytes, None, body)
     }
 
+    #[cfg(feature = "fiber")]
     pub(crate) fn stackful_fiber_with_init<F>(
         stack_bytes: usize,
         on_init: Option<FiberInitCallback>,
@@ -4271,7 +4308,7 @@ impl CoreNode {
     }
 
     /// The BEAM code server as of its latest change, or `None` before the pool starts.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
         if let Some(view) = &self.inner.attached_code_view {
             return Some(view.current());
@@ -4344,7 +4381,7 @@ impl CoreNode {
     }
 
     /// Returns the VM's [`CodePath`] handle when running in `beam` mode.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     #[inline(always)]
     #[must_use]
     pub fn code_path(&self) -> Option<&Arc<std::sync::RwLock<CodePath>>> {
@@ -4549,7 +4586,7 @@ impl CoreNode {
             return Err(CoreSlicePolicyError::VmStopped);
         }
         self.inner.slice_budget.store_policy(policy);
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         if let CorePoolBackend::Beam(pool) = &self.inner.backend
             && let Some(p) = pool
                 .lock()
@@ -4559,7 +4596,7 @@ impl CoreNode {
             let factory = (self.inner.slice_budget.load_turn_budget()
                 != self.inner.initial_beam_slice_budget)
                 .then(|| {
-                    dreamvm::make_live_interp_beam_factory(
+                    crate::core_vm::make_live_interp_beam_factory(
                         self.inner.slice_budget.clone(),
                         self.inner.initial_beam_slice_budget,
                     )
@@ -4573,7 +4610,43 @@ impl CoreNode {
 pub(crate) struct BirthMonitorSharedState {
     outcome: Mutex<Option<OwnedTerm>>,
     cvar: std::sync::Condvar,
+    #[cfg(feature = "tokio")]
     notify: tokio::sync::Notify,
+}
+
+fn wait_birth_monitor_blocking(
+    state: &BirthMonitorSharedState,
+    inner: &CoreNodeInner,
+    timeout: Option<Duration>,
+) -> Result<OwnedTerm, WaitError> {
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let mut guard = state
+        .outcome
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(reason) = guard.clone() {
+            return Ok(reason);
+        }
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(WaitError::VmStopped);
+        }
+        let slice = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(WaitError::Timeout);
+                }
+                (dl - now).min(Duration::from_millis(25))
+            }
+            None => Duration::from_millis(25),
+        };
+        let (next_guard, _) = state
+            .cvar
+            .wait_timeout(guard, slice)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next_guard;
+    }
 }
 
 pub(crate) struct BirthMonitorWatcher {
@@ -4693,28 +4766,41 @@ impl CoreBirthMonitorReceipt {
     ///
     /// Returns [`WaitError::VmStopped`] if the VM stops before the `'DOWN'` arrives.
     pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
-        loop {
-            let notified = self.state.notify.notified();
-            if let Some(reason) = self
-                .state
-                .outcome
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-            {
-                return Ok(reason);
-            }
-            if self.inner.stopped.load(Ordering::Acquire) {
-                return Err(WaitError::VmStopped);
-            }
-            tokio::select! {
-                () = notified => {}
-                () = tokio::time::sleep(Duration::from_millis(25)) => {
-                    if self.inner.stopped.load(Ordering::Acquire) {
-                        return Err(WaitError::VmStopped);
+        #[cfg(feature = "tokio")]
+        {
+            loop {
+                let notified = self.state.notify.notified();
+                if let Some(reason) = self
+                    .state
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
+                    return Ok(reason);
+                }
+                if self.inner.stopped.load(Ordering::Acquire) {
+                    return Err(WaitError::VmStopped);
+                }
+                tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                        if self.inner.stopped.load(Ordering::Acquire) {
+                            return Err(WaitError::VmStopped);
+                        }
                     }
                 }
             }
+        }
+        #[cfg(not(feature = "tokio"))]
+        {
+            let state = Arc::clone(&self.state);
+            let inner = Arc::clone(&self.inner);
+            crate::oneshot::spawn_blocking_async(move || {
+                wait_birth_monitor_blocking(&state, &inner, None)
+            })
+            .await
+            .map_err(|_| WaitError::VmStopped)?
         }
     }
 
@@ -4736,21 +4822,34 @@ impl CoreBirthMonitorReceipt {
         {
             return Ok(reason);
         }
-        match tokio::time::timeout(timeout, self.wait()).await {
-            Ok(res) => res,
-            Err(_) => {
-                if let Some(reason) = self
-                    .state
-                    .outcome
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-                {
-                    Ok(reason)
-                } else {
-                    Err(WaitError::Timeout)
+        #[cfg(feature = "tokio")]
+        {
+            match tokio::time::timeout(timeout, self.wait()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if let Some(reason) = self
+                        .state
+                        .outcome
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    {
+                        Ok(reason)
+                    } else {
+                        Err(WaitError::Timeout)
+                    }
                 }
             }
+        }
+        #[cfg(not(feature = "tokio"))]
+        {
+            let state = Arc::clone(&self.state);
+            let inner = Arc::clone(&self.inner);
+            crate::oneshot::spawn_blocking_async(move || {
+                wait_birth_monitor_blocking(&state, &inner, Some(timeout))
+            })
+            .await
+            .map_err(|_| WaitError::VmStopped)?
         }
     }
 
@@ -4760,7 +4859,7 @@ impl CoreBirthMonitorReceipt {
     ///
     /// Returns [`WaitError::VmStopped`] if the VM stops before the `'DOWN'` arrives.
     pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
-        self.wait_blocking_inner(None)
+        wait_birth_monitor_blocking(&self.state, &self.inner, None)
     }
 
     /// Blocking twin of [`Self::wait_timeout`].
@@ -4769,40 +4868,7 @@ impl CoreBirthMonitorReceipt {
     ///
     /// Returns [`WaitError::Timeout`] on deadline expiry or [`WaitError::VmStopped`] on shutdown.
     pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
-        self.wait_blocking_inner(Some(timeout))
-    }
-
-    fn wait_blocking_inner(&self, timeout: Option<Duration>) -> Result<OwnedTerm, WaitError> {
-        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
-        let mut guard = self
-            .state
-            .outcome
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(reason) = guard.clone() {
-                return Ok(reason);
-            }
-            if self.inner.stopped.load(Ordering::Acquire) {
-                return Err(WaitError::VmStopped);
-            }
-            let slice = match deadline {
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(WaitError::Timeout);
-                    }
-                    (dl - now).min(Duration::from_millis(25))
-                }
-                None => Duration::from_millis(25),
-            };
-            let (next_guard, _) = self
-                .state
-                .cvar
-                .wait_timeout(guard, slice)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next_guard;
-        }
+        wait_birth_monitor_blocking(&self.state, &self.inner, Some(timeout))
     }
 }
 
@@ -4821,6 +4887,7 @@ impl CoreNode {
         let state = Arc::new(BirthMonitorSharedState {
             outcome: Mutex::new(None),
             cvar: std::sync::Condvar::new(),
+            #[cfg(feature = "tokio")]
             notify: tokio::sync::Notify::new(),
         });
         let state_bg = Arc::clone(&state);
@@ -4842,8 +4909,10 @@ impl CoreNode {
                 pid: cpid,
                 _account: account,
             };
+            #[cfg(feature = "tokio")]
             let tokio = inner_bg.tokio.clone();
             EnterTokio {
+                #[cfg(feature = "tokio")]
                 handle: tokio,
                 origin_slot,
                 owner: None,
@@ -4864,6 +4933,7 @@ impl CoreNode {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owned);
                             state_bg.cvar.notify_all();
+                            #[cfg(feature = "tokio")]
                             state_bg.notify.notify_waiters();
                             return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
                         }
@@ -4965,6 +5035,7 @@ impl CoreNode {
                         pid: cpid,
                         _account: account,
                     };
+                    #[cfg(feature = "tokio")]
                     let tokio = inner.tokio.clone();
                     let ctx = CoreAsyncCtx {
                         handle,
@@ -4972,6 +5043,7 @@ impl CoreNode {
                         owner,
                     };
                     EnterTokio {
+                        #[cfg(feature = "tokio")]
                         handle: tokio,
                         origin_slot,
                         owner: Some(poll_owner),
@@ -5124,6 +5196,7 @@ impl CoreNode {
             .name(format!("dream-thread-home-{}", pid.0))
             .spawn(move || {
                 dreamvm_alloc::use_thread_caches();
+                #[cfg(feature = "tokio")]
                 let _tokio = inner.tokio.enter();
                 let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
                 let mut tctx = ThreadCtx::new(pid, Arc::clone(&thread_bridge), wake);
@@ -5391,6 +5464,7 @@ impl CoreNode {
             owner: owner_handle.clone(),
         };
         let mut body = EnterTokio {
+            #[cfg(feature = "tokio")]
             handle: self.inner.tokio.clone(),
             origin_slot,
             owner: Some(owner_handle),
@@ -5503,51 +5577,90 @@ impl CoreNode {
         if Instant::now() >= deadline {
             return Err(CallError::Timeout);
         }
-        let (mut tx, rx) = tokio::sync::oneshot::channel::<Result<DetachedTerm, CallError>>();
-        let node = self.clone();
-        self.inner.tokio.spawn(async move {
-            let fut = node.with_process(async move |ctx| {
-                if target_raw == ctx.handle.self_pid() {
-                    return Err(CallError::CallingSelf);
+        #[cfg(feature = "tokio")]
+        {
+            let (mut tx, rx) = tokio::sync::oneshot::channel::<Result<DetachedTerm, CallError>>();
+            let node = self.clone();
+            self.inner.tokio.spawn(async move {
+                let fut = node.with_process(async move |ctx| {
+                    if target_raw == ctx.handle.self_pid() {
+                        return Err(CallError::CallingSelf);
+                    }
+                    let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
+                    let mut sleep = Box::pin(tokio::time::sleep_until(
+                        tokio::time::Instant::from_std(deadline),
+                    ));
+                    core::future::poll_fn(|cx| {
+                        if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
+                            return Poll::Ready(match res {
+                                Ok(det) => Ok(det),
+                                Err(down_reason) => {
+                                    Err(CallError::ServerDown(ctx.inner.owned_term(&down_reason)))
+                                }
+                            });
+                        }
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(Err(CallError::Timeout));
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                });
+                tokio::select! {
+                    biased;
+                    out = fut => {
+                        let mapped = match out {
+                            Ok(res) => res,
+                            Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
+                            Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(CallError::VmStopped),
+                        };
+                        let _ = tx.send(mapped);
+                    }
+                    () = tx.closed() => {}
                 }
-                let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
-                let mut sleep = Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
-                    deadline,
-                )));
-                core::future::poll_fn(|cx| {
-                    if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
-                        return Poll::Ready(match res {
-                            Ok(det) => Ok(det),
-                            Err(down_reason) => {
-                                Err(CallError::ServerDown(ctx.inner.owned_term(&down_reason)))
-                            }
-                        });
-                    }
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(Err(CallError::Timeout));
-                    }
-                    Poll::Pending
-                })
-                .await
             });
-            tokio::select! {
-                biased;
-                out = fut => {
-                    let mapped = match out {
-                        Ok(res) => res,
-                        Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
-                        Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(CallError::VmStopped),
-                    };
-                    let _ = tx.send(mapped);
+            rx.await.unwrap_or(Err(CallError::VmStopped))
+        }
+        #[cfg(not(feature = "tokio"))]
+        {
+            let node = self.clone();
+            crate::oneshot::spawn_blocking_async(move || {
+                let fut = node.with_process(async move |ctx| {
+                    if target_raw == ctx.handle.self_pid() {
+                        return Err(CallError::CallingSelf);
+                    }
+                    let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
+                    core::future::poll_fn(|cx| {
+                        if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
+                            return Poll::Ready(match res {
+                                Ok(det) => Ok(det),
+                                Err(down_reason) => {
+                                    Err(CallError::ServerDown(ctx.inner.owned_term(&down_reason)))
+                                }
+                            });
+                        }
+                        if Instant::now() >= deadline {
+                            return Poll::Ready(Err(CallError::Timeout));
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                });
+                match block_on_host_thread(fut, Some(deadline)) {
+                    Ok(res) => res,
+                    Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
+                    Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => {
+                        Err(CallError::VmStopped)
+                    }
                 }
-                () = tx.closed() => {}
-            }
-        });
-        rx.await.unwrap_or(Err(CallError::VmStopped))
+            })
+            .await
+            .unwrap_or(Err(CallError::VmStopped))
+        }
     }
 
     /// Evaluates a pre-packed [`dreamvm_nif::imports::ImportArgPack`] on an isolated `.beam` runner actor.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub fn eval_packed_blocking(
         &self,
         module: &str,
@@ -5563,7 +5676,7 @@ impl CoreNode {
     }
 
     /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam` runner actor.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub fn eval_slab_blocking(
         &self,
         module: &str,
@@ -5582,7 +5695,7 @@ impl CoreNode {
         self.eval_detached_args_blocking(module, function, &det_args, timeout)
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     fn eval_detached_args_blocking(
         &self,
         module: &str,
@@ -5649,7 +5762,7 @@ impl CoreNode {
         }
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     fn reap_killed_eval_runner(&self, runner_pid: RawWord) {
         let reap_deadline = Instant::now() + Duration::from_millis(50);
         while self.inner.dir.is_alive(runner_pid)
@@ -5670,7 +5783,7 @@ impl CoreNode {
 
     /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam`
     /// runner actor bounded by [`crate::sdk::EntryBudget`].
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub fn eval_bounded_slab_blocking(
         &self,
         module: &str,
@@ -5804,8 +5917,8 @@ impl CoreNode {
         }
     }
 
-    /// Evaluates a loaded `.beam` `M:F(Args)` on an isolated runner actor (`feature = "beam"`).
-    #[cfg(feature = "beam")]
+    /// Evaluates a loaded `.beam` `M:F(Args)` on an isolated runner actor (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
     pub fn eval_beam_blocking<A, Resp>(
         &self,
         module: &str,
@@ -5828,7 +5941,7 @@ impl CoreNode {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn install_host_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<std::sync::RwLock<CodePath>>) {
     let cp_loader = Arc::clone(code_path);
     cs.set_autoloader(Arc::new(move |mod_name: &str, dyn_paths: &[String]| {
@@ -5886,14 +5999,15 @@ pub struct CoreVmConfig {
     process_limit: dreamvm_core_actor::ProcessLimit,
     atom_limit: dreamvm_core_word::AtomLimit,
     frozen_atoms: Option<Arc<dreamvm_core_word::FrozenAtomBase>>,
+    #[cfg(feature = "tokio")]
     tokio_handle: Option<tokio::runtime::Handle>,
     os_signals: bool,
     dev_reload: bool,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     beam_modules: Vec<Vec<u8>>,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     code_path: Option<CodePath>,
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     unicode_printable_range: bool,
     slice_policy: CoreSlicePolicy,
 }
@@ -5922,14 +6036,15 @@ impl CoreVmConfig {
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
             frozen_atoms: None,
+            #[cfg(feature = "tokio")]
             tokio_handle: None,
             os_signals: false,
             dev_reload: false,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             beam_modules: Vec::new(),
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             code_path: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             unicode_printable_range: false,
             slice_policy: CoreSlicePolicy::default(),
         }
@@ -6014,6 +6129,7 @@ impl CoreVmConfig {
 
     /// Lends a Tokio runtime to async and thread process bodies instead of the
     /// VM creating its own.
+    #[cfg(feature = "tokio")]
     #[must_use]
     pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.tokio_handle = Some(handle);
@@ -6059,16 +6175,16 @@ impl CoreVmConfig {
         &self.env_store
     }
 
-    /// Pre-loads a `.beam` module's raw bytes into `CodeServer` at VM boot (`feature = "beam"`).
-    #[cfg(feature = "beam")]
+    /// Pre-loads a `.beam` module's raw bytes into `CodeServer` at VM boot (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
     #[must_use]
     pub fn with_beam_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.beam_modules.push(bytes.into());
         self
     }
 
-    /// Configures a [`CodePath`] for lazy `.beam` autoloading and virtual archive reads (`feature = "beam"`).
-    #[cfg(feature = "beam")]
+    /// Configures a [`CodePath`] for lazy `.beam` autoloading and virtual archive reads (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
     #[must_use]
     pub fn with_code_path(mut self, path: CodePath) -> Self {
         self.code_path = Some(path);
@@ -6076,10 +6192,10 @@ impl CoreVmConfig {
     }
 
     /// Treats every Unicode character as printable when BEAM code formats or
-    /// tests lists as strings, as `erl +pc unicode` does (`feature = "beam"`).
+    /// tests lists as strings, as `erl +pc unicode` does (`feature = "beam-core"`).
     /// The default is OTP's `latin1` range, which `io:printable_range/0`
     /// reports.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     #[must_use]
     pub const fn unicode_printable_range(mut self, unicode: bool) -> Self {
         self.unicode_printable_range = unicode;
@@ -6170,8 +6286,8 @@ impl CoreVmBuilder {
         self
     }
 
-    /// Adds a `.beam` module byte slice to load at startup (`feature = "beam"`).
-    #[cfg(feature = "beam")]
+    /// Adds a `.beam` module byte slice to load at startup (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
     #[must_use]
     pub fn with_beam_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.config = self.config.with_beam_bytes(bytes);
@@ -6205,22 +6321,36 @@ impl CoreVmBuilder {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn retain_host_beam_bifs() -> usize {
-    dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_logging::core_bif_link_anchor()
+    #[allow(unused_mut)]
+    let mut count = dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor()
-        + dreamvm_bif_crypto::core_bif_link_anchor()
-        + dreamvm_bif_io::core_bif_link_anchor()
-        + dreamvm_ets::core_bif_link_anchor()
-        + crate::native_children::native_child_bif_link_anchor()
+        + crate::native_children::native_child_bif_link_anchor();
+    #[cfg(feature = "logging")]
+    {
+        count += crate::logging::core_bif_link_anchor();
+    }
+    #[cfg(any(feature = "crypto", feature = "password", feature = "zstd"))]
+    {
+        count += dreamvm_bif_crypto::core_bif_link_anchor();
+    }
+    #[cfg(any(feature = "fs", feature = "net", feature = "ports", feature = "os-mon"))]
+    {
+        count += dreamvm_bif_io::core_bif_link_anchor();
+    }
+    #[cfg(feature = "ets")]
+    {
+        count += dreamvm_ets::core_bif_link_anchor();
+    }
+    count
 }
 
 /// An atom, or a 2-tuple of atoms when the second name is present.
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 type AtomOrPair<'a> = (&'a str, Option<&'a str>);
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals());
     let pairs: [(AtomOrPair<'_>, AtomOrPair<'_>); 2] = [
@@ -6265,7 +6395,7 @@ fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
 /// Delivers `prim_tty` read readiness to the waiting process as
 /// `{select, Tty, Ref, ready_input}`, as `enif_select` does. The sink is
 /// process-global, so the most recently started VM receives it.
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) {
     use dreamvm_core_bif::RegionOwnerBifExt as _;
 
@@ -6301,11 +6431,15 @@ fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) 
     })));
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub(crate) struct HostBeamSubsystems {
+    #[cfg(feature = "ets")]
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    #[cfg(feature = "fs")]
     file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
+    #[cfg(feature = "net")]
     socket_registry: Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
+    #[cfg(feature = "ports")]
     port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     _dirty_bif_guard: dreamvm_nif::typed_bif::DirtyBifWakerGuard,
@@ -6325,7 +6459,7 @@ pub(crate) struct HostBeamSubsystems {
     tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 impl HostBeamSubsystems {
     fn with_ext<R>(
         &self,
@@ -6339,20 +6473,31 @@ impl HostBeamSubsystems {
     }
 
     fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
+        #[cfg_attr(
+            not(any(feature = "ets", feature = "fs", feature = "net", feature = "ports")),
+            allow(unused_variables)
+        )]
         for raw in dir.all_live_pids() {
+            #[cfg(feature = "ets")]
             let _ = self.ets_registry.notify_owner_exit(raw);
+            #[cfg(feature = "fs")]
             let _ = self.file_registry.on_process_exit(raw);
+            #[cfg(feature = "net")]
             let _ = self.socket_registry.on_process_exit(raw);
+            #[cfg(feature = "ports")]
             let _ = self
                 .port_host
                 .on_linked_process_exit(raw, &DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)));
         }
+        #[cfg(feature = "ports")]
         for port in self.port_host.live_ports() {
             let _ = self.port_host.close_port(port, ATOM_NORMAL);
         }
+        #[cfg(feature = "net")]
         let _ = self.socket_registry.cold_table().drain_finalizers();
     }
 
+    #[cfg(feature = "ports")]
     fn map_port_err(&self, err: dreamvm_bif_io::core_port_host::CorePortErr) -> u32 {
         use dreamvm_bif_io::core_port_host::CorePortErr;
         match err {
@@ -6374,12 +6519,14 @@ impl HostBeamSubsystems {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
     fn on_scheduler_thread_start(&self, sched_id: u16) {
+        #[cfg(feature = "fs")]
         dreamvm_bif_io::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
+        #[cfg(feature = "net")]
         dreamvm_bif_io::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
@@ -6391,13 +6538,16 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
+        #[cfg(feature = "fs")]
         dreamvm_bif_io::core_file::set_thread_core_file_registry(None);
+        #[cfg(feature = "net")]
         dreamvm_bif_io::core_inet::set_thread_core_socket_registry(None);
         dreamvm_resources::vm_settings::install(None);
         dreamvm_resources::os_signal::bind_thread_scope(None);
         dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(None);
     }
 
+    #[cfg(feature = "ports")]
     fn on_exit_close_ports(
         &self,
         dead_pid: RawWord,
@@ -6406,10 +6556,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         self.port_host.close_ports_of_exited(dead_pid, reason)
     }
 
+    #[cfg(feature = "ports")]
     fn deliver_port_notices(&self, notices: Vec<dreamvm_core_actor::io_port_driver::PortNotice>) {
         self.port_host.deliver_port_notices(notices);
     }
 
+    #[cfg(feature = "ets")]
     fn on_exit_release_tables(&self, dead_pid: RawWord) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
     }
@@ -6450,8 +6602,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(pid, _, _)| *pid != dead_pid);
+        #[cfg(feature = "fs")]
         let _ = self.file_registry.on_process_exit(dead_pid);
+        #[cfg(feature = "net")]
         let _ = self.socket_registry.on_process_exit(dead_pid);
+        #[cfg(feature = "ports")]
         self.port_host.on_process_exit(dead_pid);
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
@@ -6464,6 +6619,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         });
     }
 
+    #[cfg(feature = "ports")]
     fn open_port(
         &self,
         sched_home: u16,
@@ -6483,6 +6639,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         res.map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_command(
         &self,
         port: RawWord,
@@ -6496,6 +6653,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_close(
         &self,
         port: RawWord,
@@ -6514,6 +6672,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         }
     }
 
+    #[cfg(feature = "ports")]
     fn port_exit(
         &self,
         port: RawWord,
@@ -6526,6 +6685,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_connect(
         &self,
         port: RawWord,
@@ -6545,6 +6705,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         }
     }
 
+    #[cfg(feature = "ports")]
     fn port_control(
         &self,
         port: RawWord,
@@ -6558,20 +6719,24 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_control_returns_binary(&self, port: RawWord) -> bool {
         self.port_host.port_control_returns_binary(port)
     }
 
+    #[cfg(feature = "ports")]
     fn port_supports_force(&self, port: RawWord) -> bool {
         self.port_host.port_supports_force(port)
     }
 
+    #[cfg(feature = "ports")]
     fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         self.port_host
             .port_call(port, cmd, data)
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn port_info(
         &self,
         port: RawWord,
@@ -6692,10 +6857,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         Ok(cur)
     }
 
+    #[cfg(feature = "ports")]
     fn live_ports(&self) -> Vec<RawWord> {
         self.port_host.live_ports()
     }
 
+    #[cfg(feature = "ports")]
     fn port_set_data(&self, port: RawWord, data: DetachedTerm) -> Result<(), u32> {
         if self.port_host.set_port_data(port, data) {
             Ok(())
@@ -6704,6 +6871,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         }
     }
 
+    #[cfg(feature = "ports")]
     fn port_get_data(&self, port: RawWord, heap: &mut RegionOwner) -> Result<RawWord, u32> {
         self.port_host
             .with_port_data(port, |cell| match cell {
@@ -6713,14 +6881,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .ok_or(dreamvm_core_word::ATOM_BADARG)
     }
 
+    #[cfg(feature = "ports")]
     fn is_port_alive(&self, port: RawWord) -> bool {
         self.port_host.port_info(port).is_some()
     }
 
+    #[cfg(feature = "ports")]
     fn port_connected_owner(&self, port: RawWord) -> Option<RawWord> {
         self.port_host.port_info(port).map(|i| i.connected_owner)
     }
 
+    #[cfg(feature = "ports")]
     fn link_port(
         &self,
         port: RawWord,
@@ -6732,6 +6903,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn unlink_port(
         &self,
         port: RawWord,
@@ -6743,6 +6915,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .map_err(|e| self.map_port_err(e))
     }
 
+    #[cfg(feature = "ports")]
     fn set_port_tracing(
         &self,
         port: RawWord,
@@ -6754,14 +6927,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         self.port_host.set_tracing(port, session, on, mask, tracer)
     }
 
+    #[cfg(feature = "ports")]
     fn port_tracing(&self, port: RawWord) -> Option<Vec<PortTracer>> {
         self.port_host.tracing(port)
     }
 
+    #[cfg(feature = "ports")]
     fn clear_port_session_tracing(&self, session: i64) {
         self.port_host.clear_session_tracing(session);
     }
 
+    #[cfg(feature = "ports")]
     fn monitor_port(
         &self,
         port: RawWord,
@@ -6773,10 +6949,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .monitor_port(port, watcher_pid, mon_ref_id, name)
     }
 
+    #[cfg(feature = "ports")]
     fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
         self.port_host.demonitor_port(port, watcher_pid, mon_ref_id)
     }
 
+    #[cfg(feature = "net")]
     fn monitor_socket(
         &self,
         sock_word: RawWord,
@@ -6809,6 +6987,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         Ok((id.slot_idx, id.generation))
     }
 
+    #[cfg(feature = "net")]
     fn demonitor_socket(&self, sock_handle: (u32, u32), mon_ref_id: u64) {
         let id = dreamvm_core_heap::cold_resources::ColdHandleId {
             kind: dreamvm_core_heap::cold_resources::ColdKind::Resource,
@@ -6824,7 +7003,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
 }
 
 /// Shared state of a BEAM VM that [`CoreVm::attach`] hosts Rust processes on.
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub struct AttachedVm {
     /// Local node name, such as `nonode@nohost`.
     pub node_name: String,
@@ -6843,16 +7022,18 @@ pub struct AttachedVm {
 }
 
 /// Persistent owner of a Next-Gen DREAM virtual machine (`MultiSchedulerPool`
-/// when `beam` is enabled, or pure-Rust `NativeActorPool` in `native-processes` mode).
+/// when `beam-core` is enabled, or pure-Rust `NativeActorPool` in `actors` mode).
 pub struct CoreVm {
     node: CoreNode,
     drain_timeout: Duration,
     /// The Tokio runtime this VM created, when the host lent none.
+    #[cfg(feature = "tokio")]
     tokio_runtime: Option<tokio::runtime::Runtime>,
 }
 
 /// The lent Tokio handle, or a small multi-thread runtime the VM owns, whose
 /// threads drive Tokio timers and I/O for async process bodies.
+#[cfg(feature = "tokio")]
 fn vm_tokio(
     lent: Option<tokio::runtime::Handle>,
 ) -> Result<(tokio::runtime::Handle, Option<tokio::runtime::Runtime>), CoreBootError> {
@@ -6868,7 +7049,7 @@ fn vm_tokio(
     Ok((runtime.handle().clone(), Some(runtime)))
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 fn build_dirty_typed_park_module(atoms: &AtomTable) -> dreamvm_core_code::CodeModule {
     use dreamvm_core_code::{
         BifIC, CodeModule, FunLabelDesc, FunctionDesc, Insn, InsnTypeHints, JIT_STATE_REFUSED,
@@ -6932,6 +7113,7 @@ impl CoreVm {
             Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
             None => AtomTable::with_limit(config.atom_limit),
         });
+        #[cfg(feature = "tokio")]
         let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
         #[allow(unused_mut)]
         let mut os_signals: Option<dreamvm_resources::os_signal::OsSignalOwner> = None;
@@ -6941,9 +7123,10 @@ impl CoreVm {
         owners.set_node_identity(node_atom.clone(), config.creation);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
+        #[cfg(feature = "fiber")]
         let wake_queue = FiberWakeQueue::new();
 
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         let (dir, resources, cs_arc, cp_arc, rustler_lease, ets_guard, subsystems_opt, backend) = {
             let _ = retain_host_beam_bifs();
 
@@ -6984,7 +7167,8 @@ impl CoreVm {
 
             for support_beam in [
                 crate::support_modules::DREAMVM_HOST_BEAM,
-                dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
+                #[cfg(feature = "logging")]
+                crate::logging::DREAMVM_LOG_HANDLER_BEAM,
             ]
             .into_iter()
             .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
@@ -7016,14 +7200,19 @@ impl CoreVm {
             }
 
             let shared_resources = Arc::new(cs.resources.clone());
+            #[cfg_attr(not(any(feature = "ets", feature = "net")), allow(unused_variables))]
             let shared_lits = cs.global_literals();
+            #[cfg(feature = "ets")]
             let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
                 Arc::clone(&atoms),
             ));
+            #[cfg(feature = "ets")]
             let ets_guard = dreamvm_ets::core_rehost::bind_core_ets_registry(
                 &cs.ets,
                 Arc::clone(&ets_registry),
             );
+            #[cfg(not(feature = "ets"))]
+            let ets_guard = ();
             let cs_arc = Arc::new(cs);
             let sched_count = config.num_schedulers.max(1);
             let pool = MultiSchedulerPool::new(
@@ -7042,6 +7231,7 @@ impl CoreVm {
             let dir = Arc::clone(&pool.dir);
 
             // ETS host hooks (`give_away` / `heir` transfer messages).
+            #[cfg(feature = "ets")]
             {
                 let dir_alive = Arc::clone(&dir);
                 let dir_transfer = Arc::clone(&dir);
@@ -7094,8 +7284,9 @@ impl CoreVm {
             }
 
             // File virtual FS hooks (embedded archive reads/stats).
-            let file_registry = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
-            {
+            #[cfg(feature = "fs")]
+            let file_registry = {
+                let file_registry = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
                 let cp1 = Arc::clone(&cp);
                 let cp2 = Arc::clone(&cp);
                 let cp3 = Arc::clone(&cp);
@@ -7134,18 +7325,24 @@ impl CoreVm {
                             .materialize_embedded_file(path)
                     })),
                 });
-            }
+                file_registry
+            };
 
             // Socket notification sink.
-            let socket_registry = Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
-            {
+            #[cfg(feature = "net")]
+            let socket_registry = {
+                let socket_registry =
+                    Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
                 let dir_live = Arc::clone(&dir);
                 socket_registry
                     .set_process_liveness(Some(Arc::new(move |pid| dir_live.is_alive(pid))));
-                let files = Arc::clone(&file_registry);
-                socket_registry.set_sendfile_source_lookup(Some(Arc::new(move |file| {
-                    files.duplicate_sendfile_source(file)
-                })));
+                #[cfg(feature = "fs")]
+                {
+                    let files = Arc::clone(&file_registry);
+                    socket_registry.set_sendfile_source_lookup(Some(Arc::new(move |file| {
+                        files.duplicate_sendfile_source(file)
+                    })));
+                }
                 let dir_sink = Arc::clone(&dir);
                 let atoms_sink = Arc::clone(&atoms);
                 let lits_sink = shared_lits.clone();
@@ -7193,24 +7390,30 @@ impl CoreVm {
                         );
                     }
                 })));
-            }
+                socket_registry
+            };
 
             // Port host. Children start from the VM's environment table.
-            let port_code = pool.code_server_view();
-            let port_files = Arc::clone(&file_registry);
-            let port_host = Arc::new(
-                dreamvm_bif_io::core_port_host::CorePortHost::new(
+            #[cfg(feature = "ports")]
+            let port_host = {
+                let port_code = pool.code_server_view();
+                let host = dreamvm_bif_io::core_port_host::CorePortHost::new(
                     Arc::clone(&dir),
                     &atoms,
                     Arc::new(move || port_code.current()),
                     dreamvm_core_exec::beam_ops::default_port_limit(),
                     64 * 1024 * 1024,
                 )
-                .with_environment(Arc::clone(&env_store))
-                .with_sendfile_source_lookup(Arc::new(move |file| {
-                    port_files.duplicate_sendfile_source(file)
-                })),
-            );
+                .with_environment(Arc::clone(&env_store));
+                #[cfg(feature = "fs")]
+                let host = {
+                    let port_files = Arc::clone(&file_registry);
+                    host.with_sendfile_source_lookup(Arc::new(move |file| {
+                        port_files.duplicate_sendfile_source(file)
+                    }))
+                };
+                Arc::new(host)
+            };
 
             let dir_alive = Arc::clone(&dir);
             let dir_whereis = Arc::clone(&dir);
@@ -7330,9 +7533,13 @@ impl CoreVm {
                 }),
             );
             let subsystems = Arc::new(HostBeamSubsystems {
+                #[cfg(feature = "ets")]
                 ets_registry,
+                #[cfg(feature = "fs")]
                 file_registry,
+                #[cfg(feature = "net")]
                 socket_registry,
+                #[cfg(feature = "ports")]
                 port_host,
                 rustler_lease: lease.clone(),
                 _dirty_bif_guard: dirty_bif_guard,
@@ -7367,7 +7574,7 @@ impl CoreVm {
             )
         };
 
-        #[cfg(not(feature = "beam"))]
+        #[cfg(not(feature = "beam-core"))]
         let (dir, resources, backend) = {
             let resources = Arc::new(SharedColdResourceTable::new());
             let pool = NativeActorPool::new(
@@ -7387,6 +7594,9 @@ impl CoreVm {
                 CorePoolBackend::Native(Mutex::new(Some(pool))),
             )
         };
+
+        #[cfg(all(feature = "beam-core", not(feature = "ets")))]
+        let _ = ets_guard;
 
         let creation_cell = Arc::new(AtomicU32::new(config.creation));
         let timers = HostTimerService::new(
@@ -7408,27 +7618,28 @@ impl CoreVm {
             thread_pool,
             thread_acquire_timeout: config.thread_acquire_timeout,
             stopped: AtomicBool::new(false),
+            #[cfg(feature = "fiber")]
             wake_queue,
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
+            #[cfg(feature = "tokio")]
             tokio: tokio_handle.clone(),
             os_signals: Mutex::new(os_signals),
             signal_traps,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             attached_code_view: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             code_server: cs_arc,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             code_path: cp_arc,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             rustler_lease: Mutex::new(rustler_lease),
-            #[cfg(feature = "beam")]
+            #[cfg(all(feature = "beam-core", feature = "ets"))]
             _ets_guard: ets_guard,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             subsystems: subsystems_opt,
-            #[cfg(feature = "beam")]
+            external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
-            #[cfg(feature = "beam")]
             on_stop_hooks: Mutex::new(Vec::new()),
             backend,
             slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
@@ -7439,12 +7650,13 @@ impl CoreVm {
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
+            #[cfg(feature = "tokio")]
             tokio_runtime,
         })
     }
 
     /// Boots a pure-Rust [`NativeActorPool`]-backed [`CoreVm`] (usable even when
-    /// `feature = "beam"` is unified across a workspace).
+    /// `feature = "beam-core"` is unified across a workspace).
     pub fn start_native(config: CoreVmConfig) -> Result<Self, CoreBootError> {
         let node_atom = Atom::from_utf8(config.node_name.as_bytes())
             .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
@@ -7455,6 +7667,7 @@ impl CoreVm {
             Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
             None => AtomTable::with_limit(config.atom_limit),
         });
+        #[cfg(feature = "tokio")]
         let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
         let signal_traps = ProcessSignalTraps::default();
         // A native-only VM has no erl_signal_server; it claims for Rust traps.
@@ -7469,6 +7682,7 @@ impl CoreVm {
         owners.set_node_identity(node_atom.clone(), config.creation);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
+        #[cfg(feature = "fiber")]
         let wake_queue = FiberWakeQueue::new();
         let pool = NativeActorPool::new(
             config.num_schedulers,
@@ -7501,27 +7715,28 @@ impl CoreVm {
             thread_pool,
             thread_acquire_timeout: config.thread_acquire_timeout,
             stopped: AtomicBool::new(false),
+            #[cfg(feature = "fiber")]
             wake_queue,
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
+            #[cfg(feature = "tokio")]
             tokio: tokio_handle.clone(),
             os_signals: Mutex::new(os_signals),
             signal_traps,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             attached_code_view: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             code_server: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             code_path: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             rustler_lease: Mutex::new(None),
-            #[cfg(feature = "beam")]
+            #[cfg(all(feature = "beam-core", feature = "ets"))]
             _ets_guard: None,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             subsystems: None,
-            #[cfg(feature = "beam")]
+            external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
-            #[cfg(feature = "beam")]
             on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
             slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
@@ -7532,6 +7747,7 @@ impl CoreVm {
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
+            #[cfg(feature = "tokio")]
             tokio_runtime,
         })
     }
@@ -7543,9 +7759,10 @@ impl CoreVm {
     /// VM's BEAM processes. Stopping it stops only its own timers, thread homes,
     /// and resource owners; the owning runtime keeps its schedulers and BEAM
     /// subsystems.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "beam-core")]
     pub fn attach(vm: AttachedVm) -> Result<Self, CoreBootError> {
         let config = CoreVmConfig::new();
+        #[cfg(feature = "tokio")]
         let (tokio_handle, tokio_runtime) = vm_tokio(None)?;
         let os_signals = None;
         let signal_traps = ProcessSignalTraps::default();
@@ -7575,9 +7792,11 @@ impl CoreVm {
             thread_pool: ThreadTierPool::new(config.max_threads),
             thread_acquire_timeout: config.thread_acquire_timeout,
             stopped: AtomicBool::new(false),
+            #[cfg(feature = "fiber")]
             wake_queue: FiberWakeQueue::new(),
             timers,
             halt_status: std::sync::atomic::AtomicI64::new(i64::MIN),
+            #[cfg(feature = "tokio")]
             tokio: tokio_handle.clone(),
             os_signals: Mutex::new(os_signals),
             signal_traps,
@@ -7585,8 +7804,10 @@ impl CoreVm {
             code_server: None,
             code_path: None,
             rustler_lease: Mutex::new(None),
+            #[cfg(feature = "ets")]
             _ets_guard: None,
             subsystems: None,
+            external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
             on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Beam(Mutex::new(None)),
@@ -7598,6 +7819,7 @@ impl CoreVm {
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
+            #[cfg(feature = "tokio")]
             tokio_runtime,
         })
     }
@@ -7641,21 +7863,18 @@ impl CoreVm {
     }
 
     /// The process directory this VM's schedulers and Rust homes share.
-    #[cfg(feature = "beam")]
     #[must_use]
     pub fn dir(&self) -> &Arc<PidSlotDirectory> {
         &self.node.inner.dir
     }
 
     /// The VM's atom table.
-    #[cfg(feature = "beam")]
     #[must_use]
     pub fn atoms(&self) -> &Arc<AtomTable> {
         &self.node.inner.atoms
     }
 
     /// The VM's table of remote node identities.
-    #[cfg(feature = "beam")]
     #[must_use]
     pub fn nodes(&self) -> &Arc<NodeIdentityTable> {
         &self.node.inner.nodes
@@ -7667,11 +7886,11 @@ impl CoreVm {
     /// has booted with its name. Pids, ports, and references this VM creates
     /// afterwards carry the new creation, from Rust and BEAM code alike, as a
     /// node that goes alive with `net_kernel:start/2` does.
-    #[cfg(feature = "beam")]
     pub fn adopt_creation(&self, creation: u32) {
         let inner = &self.node.inner;
         inner.creation_cell.store(creation, Ordering::Release);
         inner.owners.set_creation(creation);
+        #[cfg(feature = "beam-core")]
         if let Some(cs) = &inner.code_server {
             cs.set_local_vm_identity(dreamvm_core_heap::etf_wire::VmIdentity::new(
                 &inner.atoms,
@@ -7683,41 +7902,76 @@ impl CoreVm {
 
     /// The pieces a distribution layer attaches to this VM with, or `None` for
     /// a VM attached to another runtime's schedulers.
-    #[cfg(feature = "beam")]
+    #[cfg(feature = "tokio")]
     #[must_use]
     pub fn distribution_parts(&self) -> Option<crate::distribution::DistributionParts> {
         let inner = &self.node.inner;
-        let CorePoolBackend::Beam(pool) = &inner.backend else {
-            return None;
-        };
-        let code = pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()?
-            .code_server_view();
-        Some(crate::distribution::DistributionParts {
-            dir: Arc::clone(&inner.dir),
-            atoms: Arc::clone(&inner.atoms),
-            nodes: Arc::clone(&inner.nodes),
-            identity: crate::distribution::VmIdentityCell::new(
-                Arc::clone(&inner.dir),
-                code.clone(),
-                Arc::clone(&inner.creation_cell),
-                Arc::clone(&inner.owners),
-            ),
-            local_fun_resolver: crate::distribution::local_fun_resolver(code.clone()),
-            literal_resolver: crate::distribution::literal_resolver(code.clone()),
-            export_stub_maker: crate::distribution::export_stub_maker(
-                code.clone(),
-                Arc::clone(&inner.atoms),
-            ),
-            system_logger: crate::distribution::system_logger(
-                code,
-                Arc::clone(&inner.dir),
-                &inner.atoms,
-            ),
-            tokio: inner.tokio.clone(),
-        })
+        match &inner.backend {
+            #[cfg(feature = "beam-core")]
+            CorePoolBackend::Beam(pool) => {
+                let code = pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()?
+                    .code_server_view();
+                Some(crate::distribution::DistributionParts {
+                    dir: Arc::clone(&inner.dir),
+                    atoms: Arc::clone(&inner.atoms),
+                    nodes: Arc::clone(&inner.nodes),
+                    identity: crate::distribution::VmIdentityCell::new(
+                        Arc::clone(&inner.dir),
+                        code.clone(),
+                        Arc::clone(&inner.creation_cell),
+                        Arc::clone(&inner.owners),
+                    ),
+                    local_fun_resolver: crate::distribution::local_fun_resolver(code.clone()),
+                    literal_resolver: crate::distribution::literal_resolver(code.clone()),
+                    export_stub_maker: crate::distribution::export_stub_maker(
+                        code.clone(),
+                        Arc::clone(&inner.atoms),
+                    ),
+                    system_logger: crate::distribution::system_logger(
+                        code,
+                        Arc::clone(&inner.dir),
+                        &inner.atoms,
+                    ),
+                    tokio: inner.tokio.clone(),
+                })
+            }
+            CorePoolBackend::Native(pool) => {
+                if pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_none()
+                {
+                    return None;
+                }
+                let initial = dreamvm_core_heap::etf_wire::VmIdentity::new(
+                    &inner.atoms,
+                    inner.node_atom.as_str(),
+                    inner.creation(),
+                );
+                Some(crate::distribution::DistributionParts {
+                    dir: Arc::clone(&inner.dir),
+                    atoms: Arc::clone(&inner.atoms),
+                    nodes: Arc::clone(&inner.nodes),
+                    identity: crate::distribution::VmIdentityCell::new_native(
+                        Arc::clone(&inner.dir),
+                        initial,
+                        Arc::clone(&inner.creation_cell),
+                        Arc::clone(&inner.owners),
+                    ),
+                    local_fun_resolver: crate::distribution::native_local_fun_resolver(),
+                    literal_resolver: crate::distribution::native_literal_resolver(),
+                    export_stub_maker: crate::distribution::native_export_stub_maker(),
+                    system_logger: crate::distribution::native_system_logger(
+                        Arc::clone(&inner.dir),
+                        &inner.atoms,
+                    ),
+                    tokio: inner.tokio.clone(),
+                })
+            }
+        }
     }
 
     /// Installs an upper layer's subsystem hooks, such as a distribution
@@ -7732,23 +7986,34 @@ impl CoreVm {
     /// Returns `hooks` unchanged when hooks are already installed, or when
     /// this VM is attached to another runtime's schedulers and has no hooks of
     /// its own.
-    #[cfg(feature = "beam")]
     pub fn install_external_subsystem_hooks(
         &self,
         hooks: Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>,
     ) -> Result<(), Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>> {
         let inner = &self.node.inner;
-        let Some(subsystems) = &inner.subsystems else {
-            return Err(hooks);
-        };
-        subsystems.external.set(hooks)?;
-        inner.dir.bump_subsystems_epoch();
-        Ok(())
+        match &inner.backend {
+            #[cfg(feature = "beam-core")]
+            CorePoolBackend::Beam(_) => {
+                let Some(subsystems) = &inner.subsystems else {
+                    return Err(hooks);
+                };
+                subsystems.external.set(hooks)?;
+                inner.dir.bump_subsystems_epoch();
+                Ok(())
+            }
+            CorePoolBackend::Native(_) => {
+                inner
+                    .external_native_hooks
+                    .set(())
+                    .map_err(|()| Arc::clone(&hooks))?;
+                inner.dir.set_subsystems(Some(hooks));
+                Ok(())
+            }
+        }
     }
 
     /// Records a typed boot report from an attached upper-layer subsystem (such
     /// as the EPMD address and ownership of a named distribution node).
-    #[cfg(feature = "beam")]
     pub fn record_boot_report<T: std::any::Any + Send + Sync>(&self, report: T) {
         self.node
             .inner
@@ -7759,7 +8024,6 @@ impl CoreVm {
     }
 
     /// Returns the first recorded `Copy` boot report of type `T`, if any.
-    #[cfg(feature = "beam")]
     #[must_use]
     pub fn boot_report<T: std::any::Any + Copy>(&self) -> Option<T> {
         self.node
@@ -7772,7 +8036,6 @@ impl CoreVm {
     }
 
     /// Registers a teardown hook executed once when this VM stops or drops.
-    #[cfg(feature = "beam")]
     pub fn on_vm_stop(&self, callback: impl FnOnce() + Send + 'static) {
         self.node
             .inner
@@ -7827,12 +8090,14 @@ impl CoreVm {
     where
         F: AsyncFnOnce(CoreNode) -> R,
     {
-        let vm = tokio::task::spawn_blocking(move || Self::start(config))
+        let vm = crate::oneshot::spawn_blocking_async(move || Self::start(config))
             .await
-            .expect("CoreVm::start task joined")?;
+            .map_err(|_| {
+                CoreBootError::TokioRuntime(std::io::Error::other("startup task failed"))
+            })??;
         let node = vm.node().clone();
         let out = body(node).await;
-        let shutdown = tokio::task::spawn_blocking(move || vm.stop())
+        let shutdown = crate::oneshot::spawn_blocking_async(move || vm.stop())
             .await
             .unwrap_or(CoreShutdownOutcome::TimedOut);
         Ok((out, shutdown))
@@ -7866,6 +8131,7 @@ impl CoreVm {
 impl Drop for CoreVm {
     fn drop(&mut self) {
         let _ = self.shutdown_inner(false);
+        #[cfg(feature = "tokio")]
         // A runtime cannot be dropped inside another runtime's context.
         if let Some(runtime) = self.tokio_runtime.take() {
             runtime.shutdown_background();
@@ -7874,14 +8140,14 @@ impl Drop for CoreVm {
 }
 
 /// Deterministic single-seed `SimCluster` wrapper for repeatable polyglot
-/// Rust + `.beam` tests (`feature = "beam"`).
-#[cfg(feature = "beam")]
+/// Rust + `.beam` tests (`feature = "beam-core"`).
+#[cfg(feature = "beam-core")]
 pub struct CoreSimVm {
     /// Underlying deterministic `SimCluster`.
     pub cluster: SimCluster,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 impl CoreSimVm {
     /// Creates a deterministic `CoreSimVm` with `num_schedulers` shards and `seed`.
     #[must_use]
@@ -7911,7 +8177,7 @@ impl CoreSimVm {
     }
 }
 
-#[cfg(all(test, feature = "beam"))]
+#[cfg(all(test, feature = "beam-core", feature = "fiber"))]
 mod tty_tests {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;

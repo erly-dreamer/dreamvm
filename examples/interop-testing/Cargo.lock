@@ -60,6 +60,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+
+[[package]]
 name = "arc-swap"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -130,29 +136,6 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
-
-[[package]]
-name = "aws-lc-rs"
-version = "1.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4342d8937fc7e5dd9b1c60292261c0670c882a2cd1719cfc11b1af41731e32ad"
-dependencies = [
- "aws-lc-sys",
- "zeroize",
-]
-
-[[package]]
-name = "aws-lc-sys"
-version = "0.42.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9ceb1da931507a12f4fccea479dccd00da1943e1b4ae72d8e502d707361444"
-dependencies = [
- "cc",
- "cmake",
- "dunce",
- "fs_extra",
- "pkg-config",
-]
 
 [[package]]
 name = "base16ct"
@@ -260,6 +243,9 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
+dependencies = [
+ "allocator-api2",
+]
 
 [[package]]
 name = "bytemuck"
@@ -388,15 +374,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -461,6 +438,143 @@ checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "cranelift-assembler-x64"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0aadfd45214f09461ba0406f7dacecce5cac39bf0bdb4890eeb468f4ef090e07"
+dependencies = [
+ "cranelift-assembler-x64-meta",
+]
+
+[[package]]
+name = "cranelift-assembler-x64-meta"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57069faede9bd1f926364b4cf69ccc9bebc6f4af5ab897083581b7bc991bf20a"
+dependencies = [
+ "cranelift-srcgen",
+]
+
+[[package]]
+name = "cranelift-bforest"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b1221450f2f9efaa996d916bf53a0a4d13346a4a75468afb828390209a4fdd4"
+dependencies = [
+ "cranelift-entity",
+ "wasmtime-internal-core",
+]
+
+[[package]]
+name = "cranelift-bitset"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97706f2b466d67bdf0f69d1cf5c5c4a5cd31087cf1fa2e8e5fe0450dddc8661d"
+dependencies = [
+ "wasmtime-internal-core",
+]
+
+[[package]]
+name = "cranelift-codegen"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "432246ee44b2fc0140b412dca55801d200d6fb25d2d7d18c44bb29e8cd71268b"
+dependencies = [
+ "bumpalo",
+ "cranelift-assembler-x64",
+ "cranelift-bforest",
+ "cranelift-bitset",
+ "cranelift-codegen-meta",
+ "cranelift-codegen-shared",
+ "cranelift-control",
+ "cranelift-entity",
+ "cranelift-isle",
+ "gimli",
+ "hashbrown 0.17.1",
+ "libm",
+ "log",
+ "regalloc2",
+ "rustc-hash",
+ "serde",
+ "smallvec",
+ "target-lexicon",
+ "wasmtime-internal-core",
+]
+
+[[package]]
+name = "cranelift-codegen-meta"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5aa51eff0949f06a5c8f3d5adefef94a12ea99f71cd8985047b91d45f367150"
+dependencies = [
+ "cranelift-assembler-x64-meta",
+ "cranelift-codegen-shared",
+ "cranelift-srcgen",
+ "heck",
+]
+
+[[package]]
+name = "cranelift-codegen-shared"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6095e7095930b6169490138b4262fe7ec24290d3f604d7fe62e1e3138e740daa"
+
+[[package]]
+name = "cranelift-control"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e61dfa0766c0eadf42b3febd145a35f81f31086e207f534e5fb406fc3d08fc47"
+dependencies = [
+ "arbitrary",
+]
+
+[[package]]
+name = "cranelift-entity"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e93867a79a06dd5d9ffeb96f7563dc7b6b142b5d89e42ab77e458a408a8aa9d5"
+dependencies = [
+ "cranelift-bitset",
+ "wasmtime-internal-core",
+]
+
+[[package]]
+name = "cranelift-frontend"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1991dc32fefa54f14d2a63570d1e963826257605e478558733f83450b7e7661"
+dependencies = [
+ "cranelift-codegen",
+ "hashbrown 0.17.1",
+ "log",
+ "smallvec",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-isle"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "784546de9988ff6e1df0fd4d2450760469a7607344156c661e69ec28082c5da4"
+
+[[package]]
+name = "cranelift-native"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7107a4ae4a2ba48b5df8648365e638b08322fa1da11e86206bf5eddb862b21dd"
+dependencies = [
+ "cranelift-codegen",
+ "libc",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-srcgen"
+version = "0.133.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b3f161aa81ee5dd8d7b0eb8828988f57baf2f78d288e62b6b3714b37aa6d6a1"
 
 [[package]]
 name = "crc32fast"
@@ -667,25 +781,20 @@ dependencies = [
 name = "dreamvm"
 version = "0.1.0-dev"
 dependencies = [
- "ciborium",
- "dreamvm-bif-erlang",
- "dreamvm-bif-lists",
- "dreamvm-bif-maps",
- "dreamvm-core-actor",
+ "dreamvm-bif-macro",
+ "dreamvm-cluster",
  "dreamvm-core-bif",
  "dreamvm-core-code",
- "dreamvm-core-exec",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-os-signal",
+ "dreamvm-fiber",
+ "dreamvm-host-runtime",
+ "dreamvm-nif",
+ "dreamvm-nif-derive",
  "dreamvm-resources",
- "erly-etf",
  "erly-symbols",
- "ring",
- "serde",
- "sha2",
- "thiserror",
- "tracing",
+ "inventory",
+ "tokio",
 ]
 
 [[package]]
@@ -693,7 +802,7 @@ name = "dreamvm-alloc"
 version = "0.1.0-dev"
 dependencies = [
  "allocator-api2",
- "hashbrown",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -857,6 +966,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-os-mon"
+version = "0.1.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-resources",
+ "erly-etf",
+ "erly-symbols",
+ "inventory",
+ "num-bigint",
+ "num-traits",
+ "rustix",
+]
+
+[[package]]
 name = "dreamvm-bif-password"
 version = "0.1.0-dev"
 dependencies = [
@@ -884,6 +1009,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-cluster"
+version = "0.1.0-dev"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-dist",
+ "erly-epmd",
+ "erly-etf",
+ "erly-symbols",
+ "num-bigint",
+ "num-traits",
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "dreamvm-core-actor"
 version = "0.1.0-dev"
 dependencies = [
@@ -892,6 +1038,9 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]
@@ -942,8 +1091,8 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-etf",
- "dreamvm-logging",
  "dreamvm-resources",
+ "erly-crashdump",
  "rustix",
  "tracing",
 ]
@@ -959,35 +1108,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-core-jit"
+version = "0.1.0-dev"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
+ "dreamvm-core-actor",
+ "dreamvm-core-code",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "memmap2",
+ "target-lexicon",
+]
+
+[[package]]
 name = "dreamvm-core-word"
 version = "0.1.0-dev"
 dependencies = [
  "erly-symbols",
-]
-
-[[package]]
-name = "dreamvm-dev-reload"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
- "libc",
- "rustix",
-]
-
-[[package]]
-name = "dreamvm-distribution"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-actor",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "erly-dist",
- "erly-epmd",
- "erly-symbols",
- "thiserror",
 ]
 
 [[package]]
@@ -1032,7 +1172,8 @@ dependencies = [
 name = "dreamvm-host-runtime"
 version = "0.1.0-dev"
 dependencies = [
- "dreamvm",
+ "arc-swap",
+ "ciborium",
  "dreamvm-alloc",
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
@@ -1043,85 +1184,49 @@ dependencies = [
  "dreamvm-bif-lists",
  "dreamvm-bif-macro",
  "dreamvm-bif-maps",
+ "dreamvm-bif-os-mon",
  "dreamvm-bif-password",
  "dreamvm-bif-zstd",
+ "dreamvm-cluster",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-exec",
  "dreamvm-core-heap",
+ "dreamvm-core-jit",
  "dreamvm-core-word",
- "dreamvm-dev-reload",
  "dreamvm-ets",
  "dreamvm-fiber",
- "dreamvm-logging",
  "dreamvm-nif",
  "dreamvm-os-signal",
  "dreamvm-port",
  "dreamvm-resources",
+ "erly-crashdump",
  "erly-etf",
- "erly-genserver-core",
- "erly-node-substrate",
- "erly-supervisor-host-core",
+ "erly-release",
  "erly-symbols",
  "futures-util",
  "inventory",
- "rustler",
- "tempfile",
+ "libc",
+ "log",
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "dreamvm-interop-testing-example"
 version = "0.0.0"
 dependencies = [
- "dreamvm-native",
+ "dreamvm",
  "dreamvm-test",
-]
-
-[[package]]
-name = "dreamvm-logging"
-version = "0.1.0-dev"
-dependencies = [
- "arc-swap",
- "ciborium",
- "dreamvm-bif-macro",
- "dreamvm-core-bif",
- "dreamvm-core-code",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
- "erly-crashdump",
- "erly-etf",
- "erly-symbols",
- "inventory",
- "log",
- "serde",
- "serde_json",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "dreamvm-native"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-bif-macro",
- "dreamvm-core-bif",
- "dreamvm-core-code",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-dev-reload",
- "dreamvm-fiber",
- "dreamvm-host-runtime",
- "dreamvm-nif",
- "dreamvm-nif-derive",
- "dreamvm-node",
- "dreamvm-resources",
- "erly-symbols",
- "inventory",
- "tokio",
 ]
 
 [[package]]
@@ -1148,25 +1253,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "dreamvm-node"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-actor",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-distribution",
- "dreamvm-host-runtime",
- "erly-dist",
- "erly-epmd",
- "erly-symbols",
- "rustls",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
 ]
 
 [[package]]
@@ -1206,28 +1292,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-rustler-macros"
-version = "0.1.0-dev"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "dreamvm-test"
 version = "0.1.0-dev"
 dependencies = [
- "dreamvm",
+ "dreamvm-cluster",
  "dreamvm-core-actor",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-host-runtime",
- "dreamvm-logging",
  "dreamvm-nif",
- "dreamvm-node",
  "dreamvm-resources",
  "dreamvm-test-macro",
  "erly-etf",
@@ -1249,12 +1323,6 @@ dependencies = [
  "quote",
  "syn",
 ]
-
-[[package]]
-name = "dunce"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
@@ -1392,16 +1460,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-genserver-core"
-version = "0.1.0-dev"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
 name = "erly-inspect"
 version = "0.1.0-dev"
 dependencies = [
@@ -1413,30 +1471,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-node-substrate"
-version = "0.1.0-dev"
-dependencies = [
- "erly-dist",
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
 name = "erly-release"
 version = "0.1.0-dev"
 dependencies = [
  "erly-beam",
  "erly-etf",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-supervisor-host-core"
-version = "0.1.0-dev"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
  "erly-symbols",
  "thiserror",
 ]
@@ -1551,10 +1590,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
-name = "fs_extra"
-version = "1.3.0"
+name = "foldhash"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "futures-core"
@@ -1664,6 +1703,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gimli"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
+dependencies = [
+ "fnv",
+ "hashbrown 0.16.1",
+ "indexmap",
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "glam"
 version = "0.34.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1693,11 +1744,18 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+
+[[package]]
+name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "allocator-api2",
+ "foldhash",
 ]
 
 [[package]]
@@ -1781,7 +1839,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
- "hashbrown",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -1998,6 +2056,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memmap2"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "723e3ebdcdc5c023db1df315364573789f8857c11b631a2fdfad7c00f5c046b4"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "memoffset"
@@ -2531,6 +2598,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "regalloc2"
+version = "0.15.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34f923657880712029496c2e68bb40bef163806b2011adde559b28bbcedc82ea"
+dependencies = [
+ "allocator-api2",
+ "bumpalo",
+ "hashbrown 0.17.1",
+ "log",
+ "rustc-hash",
+ "smallvec",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2601,6 +2682,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2632,29 +2719,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustler"
-version = "0.37.4"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-code",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-dev-reload",
- "dreamvm-etf",
- "dreamvm-resources",
- "dreamvm-rustler-macros",
- "erly-symbols",
- "inventory",
-]
-
-[[package]]
 name = "rustls"
 version = "0.23.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b92b125634d9b795e7beca796cc790df15a7fb38323bf3196fda83292d06b1f"
 dependencies = [
- "aws-lc-rs",
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -2678,7 +2747,6 @@ version = "0.103.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
 dependencies = [
- "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -2998,6 +3066,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
+name = "stable_deref_trait"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3024,6 +3098,12 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "target-lexicon"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "tempfile"
@@ -3423,6 +3503,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1b4cb0cc549fcf58d7dfc081778139b3d283a081644e833e84682ad71cea24"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasmtime-internal-core"
+version = "46.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93b097389e5fad89c8ff8ee0aeafd16447b5a288d52aa1131f17ab4c19fd5be3"
+dependencies = [
+ "hashbrown 0.17.1",
+ "libm",
 ]
 
 [[package]]

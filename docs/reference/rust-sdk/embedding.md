@@ -12,7 +12,7 @@ The default SDK includes the BEAM engine:
 
 ```toml
 [dependencies]
-dreamvm-native = { path = "../dreamvm/crates/dreamvm-native" }
+dreamvm = { path = "../dreamvm/crates/dreamvm" }
 ```
 
 For a Rust-only application, keep the process model without linking the BEAM
@@ -20,15 +20,15 @@ engine:
 
 ```toml
 [dependencies]
-dreamvm-native = {
-  path = "../dreamvm/crates/dreamvm-native",
+dreamvm = {
+  path = "../dreamvm/crates/dreamvm",
   default-features = false,
-  features = ["native-processes"]
+  features = ["actors"]
 }
 ```
 
 Both modes expose `Vm`, `VmConfig`, `Node`, native process homes,
-supervision, process introspection, and bounded shutdown. The default `beam`
+supervision, process introspection, and bounded shutdown. The default `full`
 feature additionally exposes code loading and evaluation, runtime bundles,
 the BEAM environment, imports, BIF authoring, and BEAM-facing native child
 registration.
@@ -40,7 +40,7 @@ source or path dependencies.
 
 ```rust
 use std::time::Duration;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start_blocking(VmConfig::new())?;
@@ -77,7 +77,7 @@ and `Vm::run_blocking` run a closure with `Node` and guarantee bounded graceful
 ShutdownOutcome)`:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (result, outcome) = Vm::run_blocking(VmConfig::new(), |node| -> Result<String, String> {
@@ -127,8 +127,8 @@ live boot driver fails, `as_application_boot_source` returns the complete
 `BootExecError`, including detached BEAM reason terms:
 
 ```rust
-use dreamvm_native::codec::OwnedTerm;
-use dreamvm_native::embed::{
+use dreamvm::codec::OwnedTerm;
+use dreamvm::embed::{
     BeamBootStage, BootError, BootExecError, SchedulerRuntimeError,
 };
 
@@ -167,7 +167,7 @@ contains application directories with `ebin` children:
 
 ```rust,no_run
 use std::time::Duration;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The path names a host OTP installation.
@@ -200,8 +200,8 @@ for generated rules, test protocols, and other source that does not need
 
 ```rust
 use std::time::Duration;
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::CompileError;
+use dreamvm::prelude::*;
+use dreamvm::process::CompileError;
 
 const SOURCE: &str = r#"
 -module(example_rules).
@@ -239,7 +239,7 @@ Name the applications the VM should boot before `Vm::start` returns:
 
 ```rust,no_run
 use std::time::Duration;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The paths name host OTP and Elixir installations.
@@ -290,8 +290,8 @@ The selection belongs to `VmConfig`; it is not process-global. Cloned
 bundles share immutable archive bytes. A minimal bundle only supplies code:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::embed::{ApplicationBundle, RuntimeBundle};
+use dreamvm::prelude::*;
+use dreamvm::embed::{ApplicationBundle, RuntimeBundle};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = RuntimeBundle::minimal(ApplicationBundle::empty());
@@ -305,8 +305,8 @@ An application archive enters the bundle through `EmbeddedApplication`, and
 `start_application` adds it to the profile's boot list:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::embed::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
+use dreamvm::prelude::*;
+use dreamvm::embed::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
 
 fn config(
     otp_zip: &'static [u8],
@@ -356,8 +356,8 @@ runs. Select an empty environment or a complete replacement when the VM should
 not inherit the host environment:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::embed::{BeamEnvironment, BeamEnvironmentError};
+use dreamvm::prelude::*;
+use dreamvm::embed::{BeamEnvironment, BeamEnvironmentError};
 
 let environment = BeamEnvironment::from_pairs([
     ("APP_MODE", "test"),
@@ -404,8 +404,8 @@ Give the VM a `ChildCommandPolicy` that routes those names back to the current
 executable:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::embed::{BeamEnvironment, ChildCommandPolicy};
+use dreamvm::prelude::*;
+use dreamvm::embed::{BeamEnvironment, ChildCommandPolicy};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start_blocking(
@@ -448,12 +448,12 @@ VM environment or a separate application policy.
 By default, each `Vm` creates and owns a Tokio runtime for async native
 processes and VM work. An async host can lend its current runtime with
 `VmConfig::tokio_handle`. The host needs its own Tokio dependency because
-`dreamvm-native` does not re-export Tokio.
+`dreamvm` does not re-export Tokio.
 
 Start, spawn, and stop operations have async forms for Tokio applications:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -520,8 +520,8 @@ tests:
 
 ```rust
 use std::time::Duration;
-use dreamvm_native::prelude::*;
-use dreamvm_native::distribution::{VmCluster, VmClusterConfig};
+use dreamvm::prelude::*;
+use dreamvm::distribution::{VmCluster, VmClusterConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -556,8 +556,8 @@ cluster's life.
 A single node uses `NamedVm` with a `NamedNodeConfig`:
 
 ```rust,no_run
-use dreamvm_native::prelude::*;
-use dreamvm_native::distribution::{EpmdStrategy, NamedNodeConfig, NamedVm};
+use dreamvm::prelude::*;
+use dreamvm::distribution::{EpmdStrategy, NamedNodeConfig, NamedVm};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Joins the EPMD other nodes on this host use.
@@ -607,8 +607,8 @@ cooperative turns (`u32::MAX` turn budget), and `Node::set_slice_reductions` or
 
 ```rust
 use std::num::NonZeroU32;
-use dreamvm_native::embed::SlicePolicy;
-use dreamvm_native::prelude::*;
+use dreamvm::embed::SlicePolicy;
+use dreamvm::prelude::*;
 
 let vm = Vm::start_blocking(
     VmConfig::new().slice_reductions(NonZeroU32::new(500).unwrap()),
@@ -629,7 +629,7 @@ assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 `VmConfig::process_limit` applies one live-process ceiling across the whole VM:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 let vm = Vm::start_blocking(
     VmConfig::new().process_limit(ProcessLimit::new(100_000)?),
@@ -656,7 +656,7 @@ rounds the value up to a power of two: `ProcessLimit::new(100_000)` admits
 `VmConfig::atom_limit` selects the table capacity before the VM loads code:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 let vm = Vm::start_blocking(
     VmConfig::new().atom_limit(AtomLimit::new(262_144)?),
@@ -684,7 +684,7 @@ arguments or waits for startup, such as the compiler and the scanner, then
 works as on a node started by `erl`:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 let vm = Vm::start_blocking(
     VmConfig::new()
@@ -721,8 +721,8 @@ changes nothing.
 Rust code can trap a signal on an owning VM:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::OsSignal;
+use dreamvm::prelude::*;
+use dreamvm::process::OsSignal;
 
 let vm = Vm::start_blocking(VmConfig::new().os_signals(true))?;
 let trap = vm.node().trap_signal(OsSignal::Term, |_| {
@@ -753,7 +753,7 @@ with `VmConfig::drain_timeout`:
 
 ```rust
 use std::time::Duration;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 let vm = Vm::start_blocking(
     VmConfig::new().drain_timeout(Duration::from_secs(5)),
@@ -772,7 +772,7 @@ variants retain the original task failure without requiring the application to
 name Tokio's error type:
 
 ```rust
-use dreamvm_native::embed::ShutdownError;
+use dreamvm::embed::ShutdownError;
 
 fn shutdown_task_source(
     error: &ShutdownError,
@@ -798,7 +798,7 @@ Dropping `Vm` stops it without waiting for the drain. The final binary must use 
 This section requires the default `beam` feature.
 
 When an application instantiates many short-lived or multi-tenant BEAM instances,
-`dreamvm_native::sandbox` provides `PrevalidatedBootImage` and `SnapshotVm`:
+`dreamvm::sandbox` provides `PrevalidatedBootImage` and `SnapshotVm`:
 
 - **Snapshot capture and sub-millisecond restore:** `capture_snapshot_before_listen`
   compacts quiescent actor heaps into read-only old-generation slices, seals boot
@@ -821,8 +821,8 @@ When an application instantiates many short-lived or multi-tenant BEAM instances
 
 ```rust
 use std::sync::Arc;
-use dreamvm_native::process::raw::EtfTerm;
-use dreamvm_native::sandbox::{
+use dreamvm::process::raw::EtfTerm;
+use dreamvm::sandbox::{
     AuditSink, CborVecAuditSink, ExhaustionPolicy, IsolateBridge, IsolateConfig, IsolateId,
     IsolateMemoryQuota, IsolateOutcome, SnapshotVm, VirtualIoRealm,
 };
@@ -864,7 +864,7 @@ ep_a.send(&EtfTerm::SmallInteger(7))?;
 - Embedded application startup runs ordered `ensure_all_started` requests, not
   arbitrary release boot scripts.
 - Plain `Vm` instances in one process are not security sandboxes or independent
-  crash domains; use `dreamvm_native::sandbox` for in-process memory, fuel, and
+  crash domains; use `dreamvm::sandbox` for in-process memory, fuel, and
   I/O capability isolation of pure BEAM workloads, and combine it with OS
   process or container boundaries when isolating native code or kernel faults.
 - Graceful shutdown does not promise termination callbacks for arbitrary

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dreamvm_build::pack_application;
-use dreamvm_config::unified::{
+use dreamvm_host_runtime::config::unified::{
     BeamProjectKind, BuildAllocator, BuildCodegen, ConfigRung, ProjectRuntime, RustBuildTool,
     SubcommandKind, TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedDreamToml,
     UnifiedEnvOverrides, UnifiedResolveInputs, resolve_unified,
@@ -239,7 +239,6 @@ pub(crate) struct CrateEntry {
     pub features: Vec<String>,
     pub default_features: bool,
     pub rustler_shim: bool,
-    pub uses_dreamvm_native: bool,
     pub uses_dreamvm_liveview: bool,
     pub uses_dreamvm: bool,
 }
@@ -673,7 +672,6 @@ pub(crate) fn discover_rust_crates(
                 features: manifest.rust.features.clone(),
                 default_features: manifest.rust.default_features,
                 rustler_shim: dep_usage.rustler,
-                uses_dreamvm_native: dep_usage.dreamvm_native,
                 uses_dreamvm_liveview: dep_usage.dreamvm_liveview,
                 uses_dreamvm: dep_usage.dreamvm,
             });
@@ -696,7 +694,6 @@ pub(crate) fn discover_rust_crates(
 #[derive(Default)]
 struct SdkDepUsage {
     rustler: bool,
-    dreamvm_native: bool,
     dreamvm_liveview: bool,
     dreamvm_nif: bool,
     dreamvm: bool,
@@ -704,11 +701,7 @@ struct SdkDepUsage {
 
 impl SdkDepUsage {
     fn any_dream_or_rustler(&self) -> bool {
-        self.rustler
-            || self.dreamvm_native
-            || self.dreamvm_liveview
-            || self.dreamvm_nif
-            || self.dreamvm
+        self.rustler || self.dreamvm_liveview || self.dreamvm_nif || self.dreamvm
     }
 }
 
@@ -751,10 +744,6 @@ fn inspect_package_sdk_usage(pkg_doc: &toml::Table, ws_deps: &toml::Table) -> Sd
             }
             match actual_pkg {
                 "rustler" => usage.rustler = true,
-                "dreamvm-native" => {
-                    usage.dreamvm_native = !is_path_dep;
-                    usage.dreamvm_nif = true;
-                }
                 "dreamvm-liveview" => {
                     usage.dreamvm_liveview = !is_path_dep;
                     usage.dreamvm_nif = true;
@@ -1574,11 +1563,6 @@ fn generate_cargo_toml_with_source_prefix(
         }
         None => true,
     };
-    let needs_native_patch = manifest
-        .native
-        .crates
-        .iter()
-        .any(|e| e.uses_dreamvm_native && is_external_entry(e));
     let needs_liveview_patch = manifest
         .native
         .crates
@@ -1595,13 +1579,6 @@ fn generate_cargo_toml_with_source_prefix(
         .iter()
         .any(|entry| entry.rustler_shim);
     let mut patch_body = String::new();
-    if needs_native_patch {
-        patch_body.push_str(&sdk_crate_patch(
-            "dreamvm-native",
-            "dreamvm-native",
-            source_prefix,
-        ));
-    }
     if needs_liveview_patch {
         patch_body.push_str(&sdk_crate_patch(
             "dreamvm-liveview",
@@ -2457,7 +2434,7 @@ fn seed_assembled_cargo_lock(
             };
             if matches!(
                 name,
-                "rustler" | "dreamvm" | "dreamvm-native" | "dreamvm-liveview" | "dreamvm-test"
+                "rustler" | "dreamvm" | "dreamvm-liveview" | "dreamvm-test"
             ) {
                 continue;
             }
@@ -3715,9 +3692,9 @@ mod tests {
     #[test]
     fn interpreter_otp_pin_matches_the_mise_pin() {
         assert_eq!(
-            dreamvm_config::pinned_otp_version(),
+            dreamvm_host_runtime::config::pinned_otp_version(),
             dreamvm_core_code::SUPPORTED_OTP_RELEASE,
-            "bump dreamvm-config's PINNED_OTP_VERSION together with mise.toml"
+            "bump dreamvm-host-runtime's PINNED_OTP_VERSION together with mise.toml"
         );
     }
 
@@ -3779,9 +3756,8 @@ mod tests {
                 features: vec!["unicode".to_owned()],
                 default_features: false,
                 rustler_shim: false,
-                uses_dreamvm_native: true,
                 uses_dreamvm_liveview: false,
-                uses_dreamvm: false,
+                uses_dreamvm: true,
             },
             CrateEntry {
                 name: "acme_hsm".to_owned(),
@@ -3792,9 +3768,8 @@ mod tests {
                 features: Vec::new(),
                 default_features: true,
                 rustler_shim: false,
-                uses_dreamvm_native: true,
                 uses_dreamvm_liveview: false,
-                uses_dreamvm: false,
+                uses_dreamvm: true,
             },
         ];
         m
@@ -4321,7 +4296,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("native/worker/Cargo.toml"),
-            "[package]\nname = \"local-worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm-native = \"=0.1.0-dev\"\n",
+            "[package]\nname = \"local-worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
         )
         .unwrap();
         std::fs::write(root.join("native/worker/src/lib.rs"), "").unwrap();
@@ -4343,7 +4318,7 @@ mod tests {
             manifest.native.crates[0].source_label(),
             "path:native/worker"
         );
-        assert!(manifest.native.crates[0].uses_dreamvm_native);
+        assert!(manifest.native.crates[0].uses_dreamvm);
         assert!(!manifest.native.crates[0].default_features);
         assert_eq!(manifest.native.crates[0].features, ["fast-path"]);
         assert_eq!(
@@ -4361,7 +4336,7 @@ mod tests {
         assert!(toml.contains("[patch.crates-io]"), "{toml}");
         assert!(
             toml.contains(
-                "dreamvm-native = { version = \"=0.1.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
+                "dreamvm = { version = \"=0.1.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm\" }"
             ),
             "{toml}"
         );
@@ -4397,14 +4372,14 @@ mod tests {
         discover_rust_crates(&mut manifest, root).unwrap();
         assert_eq!(manifest.native.crates.len(), 1);
         assert!(manifest.native.crates[0].rustler_shim);
-        assert!(!manifest.native.crates[0].uses_dreamvm_native);
+        assert!(!manifest.native.crates[0].uses_dreamvm);
 
         let toml = generate_cargo_toml(&manifest, root, &root.join("build/dreamvm"));
         assert!(toml.contains("[patch.crates-io]"));
         assert!(toml.contains(
             "rustler = { path = \".dreamvm/source/dreamvm/crates/dreamvm-rustler-shim\" }"
         ));
-        assert!(!toml.contains("dreamvm-native = {"));
+        assert!(!toml.contains("dreamvm = {"));
         assert!(toml.contains("ported-nif-rustler = { path = \"../../native/rustler\" }"));
 
         let main = generate_main_rs(
@@ -4478,7 +4453,7 @@ mod tests {
             "an ejected crate must not be captured by an ancestor workspace"
         );
         assert!(toml.contains(&format!(
-            "dreamvm-native = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }}",
+            "dreamvm = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm\" }}",
             env!("CARGO_PKG_VERSION")
         )));
     }

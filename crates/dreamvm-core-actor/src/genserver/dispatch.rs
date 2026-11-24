@@ -18,13 +18,15 @@
 //! shared routing out keeps the sync and async siblings on the same path: a
 //! bug fix or new reply variant changes one place.
 
-use erly_etf::Term;
 use crate::substrate::{
     GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions, SubstrateEvent, SystemMessage,
 };
+use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
-use crate::genserver::callback::{CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply};
+use crate::genserver::callback::{
+    CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply,
+};
 use crate::genserver::error::GenServerError;
 use crate::genserver::timeout::Timeout;
 
@@ -364,8 +366,8 @@ pub enum ContinueApply<S> {
 /// Map a [`ContinueReply`] into a [`ContinueApply`] verdict.
 ///
 /// The pure continue-reply-to-verdict translation, factored out of
-/// [`dispatch_continue`] so the async sibling in `erly-genserver-tokio` reuses
-/// the exact mapping after awaiting its own `handle_continue` future -- the same
+/// [`dispatch_continue`] so async drive loops reuse
+/// the exact mapping after awaiting their own `handle_continue` future -- the same
 /// shared-routing discipline as the `outcome_from_*` mappers keep the sync and
 /// async continue paths on one classification. Pure: no I/O, no callback
 /// invocation.
@@ -429,10 +431,9 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 /// whatever thread or task the runtime's driver owns. The substrate owns the
 /// concurrency contract; this function is substrate-generic and imposes none.
 ///
-/// For the blocking `Node` substrate: `Node` is `!Send` (its internals use
-/// `Rc<RefCell<...>>`), so the reply must happen on the `Node` owner's thread.
-/// The concrete `run_drive_loop` function in `erly-genserver-blocking` describes
-/// the single-threaded and deferred-reply integration patterns in detail.
+/// For a single-threaded `!Send` node substrate, the reply must happen on the
+/// substrate owner's thread; deferred-reply drivers hand the reply back to
+/// that thread before invoking `reply_gen_call`.
 ///
 /// # Returns
 ///

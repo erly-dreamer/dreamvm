@@ -39,9 +39,10 @@
 //! }
 //! ```
 //!
-//! The `blocking` and `tokio` sibling crates provide ready-made drive loops
-//! that own the user `start_fn` closures. Use this core crate directly only
-//! when you have a custom substrate.
+//! `dreamvm-host-runtime` (exposed via `dreamvm::process`) provides ready-made
+//! supervisor bridges that own the user `start_fn` closures across DREAM's
+//! process homes. Use [`SupervisorHost`] directly when driving a custom
+//! [`NodeSubstrate`].
 //!
 //! ## Background
 //!
@@ -88,15 +89,14 @@
 //! - [`WhichChild`] / [`ChildStatus`] / [`ChildCounts`] - snapshot types
 //!   matching OTP's `which_children/1` and `count_children/1`.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-supervisor-host-blocking` - blocking drive loop over
-//!   `erly-node-blocking`.
-//! - `erly-supervisor-host-tokio` - async drive loop over `erly-node-tokio`.
-//! - `erly-supervisor` - the client-side codec (queries a *remote* BEAM
-//!   node's supervisor).
-//! - `erly-node-substrate` - the runtime abstraction this host is generic
-//!   over.
+//! - [`crate::substrate`] - the [`NodeSubstrate`] runtime abstraction this
+//!   host is generic over.
+//! - `dreamvm-host-runtime` (`dreamvm::process`) - blocking, async, and
+//!   scheduler-fiber supervisor bridges over DREAM's process homes.
+//! - `erly-inspect` - client-side OTP `supervisor` query codecs for
+//!   inspecting a remote BEAM node's supervisor.
 //!
 //! ## Runtime stance
 //!
@@ -104,7 +104,6 @@
 //! (spawn, monitor, exit, demonitor, register) go through the
 //! [`NodeSubstrate`] trait. The crate is
 //! `forbid(unsafe_code)`.
-
 
 mod error;
 mod event;
@@ -131,9 +130,9 @@ pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown};
 // against this root -- so the vocabulary of the trait's own methods
 // comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
 // `SpawnOptions`, `SpawnResponse`, `TimerError` and `MonitorTarget`.
-pub use erly_etf::Term;
 pub use crate::substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
     SubstrateEvent, TimerError,
 };
+pub use erly_etf::Term;
 pub use erly_symbols::{Atom, MonitorTarget, Pid, Ref};

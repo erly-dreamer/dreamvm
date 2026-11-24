@@ -1,9 +1,9 @@
 //! Actual linked callbacks preserve scalar, tracking and event protocol boundaries.
 #![forbid(unsafe_code)]
 
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
-use dreamvm_native::imports::beam_module;
-use dreamvm_native::prelude::*;
 use std::collections::HashMap;
 use std::time::Duration;
 

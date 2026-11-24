@@ -1,4 +1,10 @@
-#![allow(dead_code, unused_imports, missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
+#![allow(
+    dead_code,
+    unused_imports,
+    missing_docs,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc
+)]
 //! Conformance battery and reference test double for the
 //! [`NodeSubstrate`] trait.
 //!
@@ -97,7 +103,6 @@
 //! [`run_timers`]; signal delivery is exercised by the real node
 //! crates' own test suites.
 
-
 mod battery;
 mod host;
 mod observe;
@@ -144,9 +149,9 @@ pub use subject::ConformanceSubject;
 // against this root -- so the vocabulary of the trait's own methods
 // comes with it: `GenCallEnvelope`, `LinkTarget`, `SendTarget`,
 // `SpawnOptions`, `SpawnResponse` and `TimerError`.
-pub use erly_etf::Term;
 pub use dreamvm_core_actor::substrate::{
     GenCallEnvelope, LinkTarget, MonitorDownTarget, NodeSubstrate, SendTarget, SpawnOptions,
     SpawnResponse, SubstrateEvent, TimerError,
 };
+pub use erly_etf::Term;
 pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};

@@ -97,57 +97,53 @@ same-layer peers, never upward. See the
 - [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md): build-time
   embedded OTP and Elixir runtime archives.
 
-### Layer 7
+### Layer 7 (`check-layers` 13)
 
-- [`dreamvm`](dreamvm.md) — `dreamvm` assembles the low-level bytecode VM.
-- [`dreamvm-bif-io`](dreamvm-bif-io.md) — modular OS I/O, filesystem (`fs`),
+- [`dreamvm-bif-io`](dreamvm-bif-io.md): modular OS I/O, filesystem (`fs`),
   networking (`net`), `os_mon`, and Erlang port driver (`ports`) BIFs.
-- [`dreamvm-config`](dreamvm-config.md) — `dreamvm-config` parses and combines
-  configuration used while a VM starts.
-- [`dreamvm-core-actor`](dreamvm-core-actor.md) — 128-byte cache-aligned
-  `ActorHot`, generational `PidSlotDirectory`, MPSC `SignalEnvelope` +
-  `SchedulerDoorbell`, `LocalTimerWheel`, `PortTable` + `IoTrapHost`, and
-  `FlightRing`.
-- [`dreamvm-core-exec`](dreamvm-core-exec.md) — single-loop `run_turn`
+- [`dreamvm-core-actor`](dreamvm-core-actor.md): 128-byte cache-aligned
+  `ActorHot`, generational `PidSlotDirectory`, MPSC `SignalEnvelope` and
+  `SchedulerDoorbell`, `LocalTimerWheel`, `PortTable` and `IoTrapHost`,
+  `FlightRing`, durable virtual actor substrate (`grain`), and sans-I/O OTP
+  protocol state machines (`substrate`, `genserver`, `supervisor`).
+- [`dreamvm-core-exec`](dreamvm-core-exec.md): single-loop `run_turn`
   bytecode interpreter, `MultiSchedulerPool` / `SimCluster` /
   `SchedulerRuntime`, and all 5 polyglot Rust process homes.
-- [`dreamvm-ets`](dreamvm-ets.md) — Erlang Term Storage for a DREAM VM.
-- [`dreamvm-fiber`](dreamvm-fiber.md) — `dreamvm-fiber` runs blocking-style
-  Rust process bodies on VM-owned coroutine stacks.
-- [`dreamvm-logging`](dreamvm-logging.md) — `dreamvm-logging` connects OTP's
-  logger to DREAM's host diagnostics.
+- [`dreamvm-ets`](dreamvm-ets.md): Erlang Term Storage for a DREAM VM.
+- [`dreamvm-fiber`](dreamvm-fiber.md): runs blocking-style Rust process bodies
+  on VM-owned coroutine stacks.
 
-### Layer 8
+### Layer 8 (`check-layers` 14)
 
-- [`dreamvm-build`](dreamvm-build.md) — `dreamvm-build` packages an
-  already-compiled OTP application directory for embedding in a Rust
-  executable.
-- [`dreamvm-core-jit`](dreamvm-core-jit.md) — Cranelift register-pinned JIT
-  compiler, zero-stackmap pre-callout sync, `ExportIC` native calls,
+- [`dreamvm-cluster`](dreamvm-cluster.md): Erlang distribution wire framing,
+  `CoreDreamNode` / `CoreDistributionRuntime`, EPMD service leasing, TLS CN/SAN
+  pinning, multi-stream QUIC transport, and optional 2PC cross-node `.beam` code
+  reload (`beam-reload`).
+- [`dreamvm-core-jit`](dreamvm-core-jit.md): Cranelift register-pinned JIT and
+  `.text` AOT compiler, zero-stackmap pre-callout sync, `ExportIC` native calls,
   `FuncJitSlot` warmup tiering, and audited W^X `safe_loader`.
-- [`dreamvm-distribution`](dreamvm-distribution.md) — DREAM's Erlang
-  distribution wire layer.
-- [`dreamvm-host-runtime`](dreamvm-host-runtime.md) — `dreamvm-host-runtime`
-  connects DREAM's scheduler-owned process state to Rust application code and
-  native host services.
 
-### Layer 9
+### Layer 9 (`check-layers` 15)
 
-- [`dreamvm-cli`](dreamvm-cli.md) — the `dreamvm` executable: DREAM's
-  process-level composition crate.
-- [`dreamvm-code-server-cluster`](dreamvm-code-server-cluster.md) — The
-  cross-node hot code reload coordinator: a two-phase-commit (2PC) protocol
-  that turns DREAM's per-node atomic module swap into a cluster-wide *eventual*
-  one.
-- [`dreamvm-node`](dreamvm-node.md) — `dreamvm-node` coordinates Erlang
-  distribution for one DREAM VM.
+- [`dreamvm-build`](dreamvm-build.md): packages compiled OTP applications and
+  build-time `.rodata` snapshots for embedding in a Rust executable.
+- [`dreamvm-host-runtime`](dreamvm-host-runtime.md): unified VM assembly,
+  Rust process homes, `TypedGenServer` and supervision, `CoreVm` (`core_vm`),
+  sandboxed isolates (`isolate`), `.rodata` boot snapshots (`snapshot`),
+  distributed `NamedVm` / `VmCluster` (`embedded_node`), configuration parsing
+  (`config`), structured logging and CBOR crashdumps (`logging`), and dev-only
+  pinned `dlopen` hot-reload (`dev_reload`).
+- [`dreamvm-runner`](dreamvm-runner.md): lean deployed runtime entrypoint,
+  compatibility launcher, and daemon runner for `dreamvm build` executables.
 
-### Layer 10
+### Layer 10 (`check-layers` 16)
 
-- [`dreamvm-liveview`](dreamvm-liveview.md) — The Rust surface for Phoenix
+- [`dreamvm`](dreamvm.md): DREAM's flagship public Rust SDK and embeddable BEAM
+  VM facade across the four canonical compilation profiles (`actors`,
+  `actors + cluster`, `beam-core`, and `full`).
+- [`dreamvm-cli`](dreamvm-cli.md): the `dreamvm` workstation CLI executable.
+- [`dreamvm-liveview`](dreamvm-liveview.md): the Rust surface for Phoenix
   LiveView applications whose application code is 100% Rust.
-- [`dreamvm-native`](dreamvm-native.md) — the public Rust SDK for native
-  services and embedded DREAM applications.
 
 ### Outside the layer graph
 

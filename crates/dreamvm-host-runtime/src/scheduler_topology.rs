@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Checked scheduler counts for an embedded BEAM VM.
 
 /// Largest scheduler set DREAM accepts for one VM.

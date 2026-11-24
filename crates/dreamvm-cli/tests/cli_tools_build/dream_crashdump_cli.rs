@@ -17,7 +17,7 @@ const PINNED_OTP_MINIMAL_DUMP: &[u8] =
 /// fresh temp file and return its path. Using the production writer keeps the
 /// CLI test honest end-to-end: it reads exactly what the VM would write.
 fn write_temp_crashdump() -> support::TempFile {
-    use dreamvm_logging::crashdump::{CrashDump, ProcessInfo, write_crashdump};
+    use dreamvm_host_runtime::logging::crashdump::{CrashDump, ProcessInfo, write_crashdump};
     let mut dump = CrashDump::new(
         "Received SIGUSR1",
         "2026-05-29T12:34:56Z",

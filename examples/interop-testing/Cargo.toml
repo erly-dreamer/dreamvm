@@ -8,7 +8,7 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
-dreamvm-native = { path = "../../crates/dreamvm-native" }
+dreamvm = { path = "../../crates/dreamvm" }
 
 [dev-dependencies]
 dreamvm-test = { path = "../../crates/dreamvm-test" }

@@ -50,7 +50,7 @@ pub mod resources {
 
 /// Dev-reload cross-`cdylib` reborrow helper re-exported for `#[rustler::resource_impl]`.
 #[doc(hidden)]
-pub use dreamvm_dev_reload as dev_reload;
+pub use dreamvm_host_runtime::dev_reload;
 
 /// Inventory submission macro re-export for generated items.
 #[doc(hidden)]

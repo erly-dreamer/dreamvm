@@ -144,7 +144,7 @@ fn runtime_profile_label(profile: dreamvm_core_code::RuntimeProfile) -> &'static
 fn build_cli_compat_report(
     bundle: &dreamvm_core_code::RuntimeBundle,
 ) -> dreamvm_host_runtime::compat_report::CompatReport {
-    let _ = dreamvm::retain_core_bif_registrations()
+    let _ = dreamvm_host_runtime::core_vm::retain_core_bif_registrations()
         + dreamvm_host_runtime::compat_report::retain_host_bif_registrations();
     let native_target = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
     dreamvm_host_runtime::compat_report::CompatReport::with_capabilities(
@@ -277,7 +277,7 @@ fn format_compat_report_human(
     let _ = writeln!(s, "Architectural boundaries:");
     let _ = writeln!(
         s,
-        "  c_nif_dlopen:                    {} (no C ErlNifEnv .so loading; link Rust via dreamvm-native or rustler)",
+        "  c_nif_dlopen:                    {} (no C ErlNifEnv .so loading; link Rust via dreamvm or rustler)",
         report.boundaries.c_nif_dlopen
     );
     let _ = writeln!(

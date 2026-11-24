@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use dreamvm_core_exec::incident_export::reconstruct_sim_scenario_from_incident;
-use dreamvm_logging::crashdump::read_crashdump;
-use dreamvm_logging::sim_reproducer::write_sim_reproducer;
+use dreamvm_host_runtime::logging::crashdump::read_crashdump;
+use dreamvm_host_runtime::logging::sim_reproducer::write_sim_reproducer;
 use serde_json::json;
 
 use crate::test_sim_cmd::collect_beam_blobs;

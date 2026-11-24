@@ -7,8 +7,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
-use dreamvm::{
-    CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError, PrevalidatedBootImage,
+#[cfg(feature = "distribution")]
+use dreamvm_cluster::{
+    BootNode, NodeBringup, NodeVmHooks, NodeVmIdentity, NodeVmParts, PreparedNode,
 };
 #[cfg(feature = "distribution")]
 use dreamvm_core_actor::CoreSubsystemHooks;
@@ -16,9 +17,10 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
 #[cfg(feature = "distribution")]
 use dreamvm_core_heap::etf_wire::VmIdentity;
+use dreamvm_host_runtime::core_vm::{
+    CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError, PrevalidatedBootImage,
+};
 use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
-#[cfg(feature = "distribution")]
-use dreamvm_cluster::{BootNode, NodeBringup, NodeVmHooks, NodeVmIdentity, NodeVmParts, PreparedNode};
 
 #[cfg(feature = "distribution")]
 use crate::daemon_cmd::DistBringup;
@@ -46,7 +48,7 @@ pub(crate) fn runner_support_modules_fingerprint() -> [u8; 32] {
     use sha2::{Digest as _, Sha256};
 
     let mut hasher = Sha256::new();
-    hasher.update(dreamvm::boot_support_modules_fingerprint());
+    hasher.update(dreamvm_host_runtime::core_vm::boot_support_modules_fingerprint());
     for blob in [
         dreamvm_host_runtime::DREAMVM_MODULE_BEAM,
         dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
@@ -253,17 +255,19 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
         &self,
         reduction_budget: u32,
     ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
-        self.multi_pool_beam_factory_with_handle(dreamvm::CoreSliceBudgetHandle::new(
-            std::num::NonZeroU32::new(reduction_budget).map_or(
-                dreamvm::CoreSlicePolicy::Cooperative,
-                dreamvm::CoreSlicePolicy::Preemptive,
+        self.multi_pool_beam_factory_with_handle(
+            dreamvm_host_runtime::core_vm::CoreSliceBudgetHandle::new(
+                std::num::NonZeroU32::new(reduction_budget).map_or(
+                    dreamvm_host_runtime::core_vm::CoreSlicePolicy::Cooperative,
+                    dreamvm_host_runtime::core_vm::CoreSlicePolicy::Preemptive,
+                ),
             ),
-        ))
+        )
     }
 
     fn multi_pool_beam_factory_with_handle(
         &self,
-        slice_budget: dreamvm::CoreSliceBudgetHandle,
+        slice_budget: dreamvm_host_runtime::core_vm::CoreSliceBudgetHandle,
     ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
         let initial_pool_budget = slice_budget.load_turn_budget();
         let grace = self.startup_grace.clone();
@@ -793,15 +797,19 @@ impl CoreJitBackend for AotOnlyCoreBackend {
 pub(crate) struct CoreVmLimits {
     pub process: dreamvm_core_actor::ProcessLimit,
     pub atom: dreamvm_core_word::AtomLimit,
-    pub slice_policy: dreamvm::CoreSlicePolicy,
+    pub slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy,
 }
 
 pub(crate) const fn core_slice_policy_from_config(
-    cfg: dreamvm_config::SlicePolicyConfig,
-) -> dreamvm::CoreSlicePolicy {
+    cfg: dreamvm_host_runtime::config::SlicePolicyConfig,
+) -> dreamvm_host_runtime::core_vm::CoreSlicePolicy {
     match cfg {
-        dreamvm_config::SlicePolicyConfig::Preemptive(n) => dreamvm::CoreSlicePolicy::Preemptive(n),
-        dreamvm_config::SlicePolicyConfig::Cooperative => dreamvm::CoreSlicePolicy::Cooperative,
+        dreamvm_host_runtime::config::SlicePolicyConfig::Preemptive(n) => {
+            dreamvm_host_runtime::core_vm::CoreSlicePolicy::Preemptive(n)
+        }
+        dreamvm_host_runtime::config::SlicePolicyConfig::Cooperative => {
+            dreamvm_host_runtime::core_vm::CoreSlicePolicy::Cooperative
+        }
     }
 }
 
@@ -836,7 +844,7 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
         schedulers: total,
         multi_threaded: total > 1,
         max_turns: usize::MAX,
-        unicode_stdio: dreamvm::host_locale_is_utf8(),
+        unicode_stdio: dreamvm_host_runtime::core_vm::host_locale_is_utf8(),
         seed: 0xC0DE_2905_2026,
         process_limit: limits.process,
         atom_limit: limits.atom,
@@ -880,7 +888,7 @@ pub(crate) fn build_core_vm_from_boot_snapshot(
         schedulers: total,
         multi_threaded: false,
         max_turns: usize::MAX,
-        unicode_stdio: dreamvm::host_locale_is_utf8(),
+        unicode_stdio: dreamvm_host_runtime::core_vm::host_locale_is_utf8(),
         seed: 0xC0DE_2905_2026,
         process_limit: limits.process,
         atom_limit: limits.atom,
@@ -1139,8 +1147,8 @@ pub(crate) fn install_core_vm_subsystems(
             code_server_view: Some(vm.code_server_view()),
         },
         VmNativeChildren {
-            types: &dreamvm::OS_MON_NATIVE_CHILD_TYPES,
-            start: dreamvm::os_mon_native_child,
+            types: &dreamvm_host_runtime::core_vm::OS_MON_NATIVE_CHILD_TYPES,
+            start: dreamvm_host_runtime::core_vm::os_mon_native_child,
         },
     )
     .expect("a CoreDreamNode name is a valid node name");
@@ -1171,7 +1179,7 @@ pub(crate) fn run_cmd_on_core_vm(
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
-    slice_policy: dreamvm::CoreSlicePolicy,
+    slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy,
 ) -> ExitCode {
     std::thread::scope(|s| {
         match std::thread::Builder::new()
@@ -1217,7 +1225,7 @@ fn run_cmd_on_core_vm_inner(
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
-    slice_policy: dreamvm::CoreSlicePolicy,
+    slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy,
 ) -> ExitCode {
     let Ok(arity_u8) = u8::try_from(arity) else {
         eprintln!("error: MFA arity {arity} exceeds maximum BEAM arity (255)");

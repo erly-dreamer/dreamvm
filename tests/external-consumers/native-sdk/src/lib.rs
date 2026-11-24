@@ -68,7 +68,7 @@ pub fn multi_scheduler_config(total: usize) -> Result<VmConfig, SchedulerTopolog
         .scheduler_topology(SchedulerTopology::new(total)?))
 }
 
-/// Exercise `dreamvm_native::dev` listener handoff and reload outcome vocabulary.
+/// Exercise `dreamvm::dev` listener handoff and reload outcome vocabulary.
 pub fn dev_reload_facade_contract(
     addr: std::net::SocketAddr,
 ) -> std::io::Result<(

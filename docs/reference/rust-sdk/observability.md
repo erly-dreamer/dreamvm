@@ -399,7 +399,7 @@ Use `OwnedTerm` when the result is intentionally open-ended:
 
 ```rust
 use std::time::Duration;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 # async fn query(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 let pool: OwnedTerm = node
@@ -418,7 +418,7 @@ let pool: OwnedTerm = node
 For common reads, stay in typed Rust:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # async fn query(node: &Node, process: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let Some(summary) = process.summary().await? else {
     // The process exited before the scheduler handled the query.

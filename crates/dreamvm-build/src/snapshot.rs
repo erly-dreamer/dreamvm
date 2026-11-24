@@ -4,9 +4,12 @@
 
 use std::path::Path;
 
-use dreamvm::{CoreVm, CoreVmConfig, CoreVmError, PrevalidatedBootImage, SnapshotCaptureError};
 use dreamvm_core_code::{CodePath, RuntimeBundle, RuntimeProfile};
 use dreamvm_core_exec::BEAM_INTERP_STACK_SIZE;
+use dreamvm_host_runtime::{
+    PrevalidatedBootImage, SnapshotCaptureError,
+    core_vm::{CoreVm, CoreVmConfig, CoreVmError},
+};
 
 /// Failure modes when capturing a build-time [`PrevalidatedBootImage`] from a [`RuntimeBundle`].
 #[derive(Debug, thiserror::Error)]

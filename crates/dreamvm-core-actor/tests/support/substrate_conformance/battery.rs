@@ -25,11 +25,11 @@
 //!   proves the supported path. Delivery and cancel-timing semantics
 //!   live in `tests/timer_delivery.rs`.
 
-use erly_etf::Term;
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
     SpawnResponse, TimerError,
 };
+use erly_etf::Term;
 use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 
 use super::{ConformanceSubject, DownTarget, Observed};

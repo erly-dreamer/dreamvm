@@ -10,7 +10,6 @@ description = "Test BEAM modules and native services inside an embedded DREAM VM
 [features]
 default = ["runtime"]
 runtime = [
-    "dep:dreamvm",
     "dep:dreamvm-core-word",
     "dep:dreamvm-core-heap",
     "dep:dreamvm-core-actor",
@@ -20,7 +19,6 @@ runtime = [
     "dep:dreamvm-test-macro",
     "dep:dreamvm-host-runtime",
     "dep:dreamvm-cluster",
-    "dep:dreamvm-logging",
     "dep:tracing",
     "dep:tracing-subscriber",
 ]
@@ -36,17 +34,15 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 
 # Optional embedded VM runtime surface (`feature = "runtime"`, default on).
-dreamvm = { path = "../dreamvm", default-features = false, optional = true }
+dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", optional = true }
 dreamvm-core-actor = { workspace = true, optional = true }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true, optional = true }
 dreamvm-core-word = { workspace = true, optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", optional = true }
-dreamvm-logging = { path = "../dreamvm-logging", optional = true }
-dreamvm-nif = { path = "../dreamvm-nif", optional = true }
-dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", optional = true }
-dreamvm-resources = { path = "../dreamvm-resources", optional = true }
-dreamvm-test-macro = { path = "../dreamvm-test-macro", optional = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", optional = true }
+dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev", optional = true }
+dreamvm-test-macro = { path = "../dreamvm-test-macro", version = "0.1.0-dev", optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 

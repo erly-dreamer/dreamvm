@@ -8,13 +8,13 @@ use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::process::Command;
 
-use dreamvm::CoreVm;
 use dreamvm_build::{
     AotBuildMode, AppArchiveInput, ShakeMode, build_bundle_aot_frozen_atoms,
     capture_bundle_snapshot, compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_modules_rs,
     emit_aot_modules_rs_with_frozen_atoms, pack_application, shake_bundle_archives,
 };
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile};
+use dreamvm_host_runtime::core_vm::CoreVm;
 use erly_beam::ParsedBeam;
 
 fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str]) {
@@ -295,13 +295,14 @@ never_called() ->
     let nosnap_rs = emit_aot_modules_rs_with_frozen_atoms(&nosnap_report.objects, true);
     assert!(nosnap_rs.contains("Some(include_bytes!("));
 
-    let static_snap: &'static dreamvm::PrevalidatedBootImage = Box::leak(Box::new(snap));
+    let static_snap: &'static dreamvm_host_runtime::core_vm::PrevalidatedBootImage =
+        Box::leak(Box::new(snap));
     let mut vm = CoreVm::from_snapshot(static_snap).expect("restore snapshot");
     let outcome = vm
         .run_scheduled_etf("shake_entry", "run_probe", &[])
         .expect("run shake_entry:run_probe/0 on deep-shaken snapshot");
     match outcome {
-        dreamvm::CoreExecOutcome::Value(val) => {
+        dreamvm_host_runtime::core_vm::CoreExecOutcome::Value(val) => {
             assert_eq!(val, erly_etf::Term::SmallInteger(147));
         }
         other => panic!("expected Value(147), got {other:?}"),

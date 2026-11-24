@@ -19,8 +19,8 @@ returns `Unavailable`.
 `beam_module` turns body-less Rust signatures into typed wrappers:
 
 ```rust
-use dreamvm_native::imports::beam_module;
-use dreamvm_native::prelude::*;
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
 
 #[derive(Decode, Encode)]
 #[term(tuple)]
@@ -41,8 +41,8 @@ code, call the generated function with a `Node`, the declared arguments, and a
 timeout:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }
 # #[beam_module("Elixir.MyApp.Pricing")]
 # mod pricing { #[import] pub fn quote(sku: String, quantity: u64) -> Quote; }
@@ -77,8 +77,8 @@ application's normal error result. If the BEAM function returns `{ok, Value}` or
 `{error, Reason}`, decode that shape into a Rust enum:
 
 ```rust
-# use dreamvm_native::imports::beam_module;
-# use dreamvm_native::prelude::*;
+# use dreamvm::imports::beam_module;
+# use dreamvm::prelude::*;
 #[derive(Decode)]
 #[term(tuple)]
 struct Product {
@@ -106,8 +106,8 @@ return shape produces `Err(ImportError::ResultDecode(DecodeFailure))` retaining
 the raw term and field path:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
 #[derive(Decode)]
 #[term(tag = "quote")]
 pub struct Quote {
@@ -168,8 +168,8 @@ There are two kinds of call:
 and failure boundary:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::EvalError;
+# use dreamvm::prelude::*;
+# use dreamvm::process::EvalError;
 async fn absolute(node: &Node) -> Result<i64, EvalError> {
     node.eval("erlang", "abs", vec![-42_i64], std::time::Duration::from_secs(2))
         .await
@@ -179,8 +179,8 @@ async fn absolute(node: &Node) -> Result<i64, EvalError> {
 When the same dynamic target is reused, parse it into an `Mfa` once:
 
 ```rust
-# use dreamvm_native::prelude::*;
-use dreamvm_native::process::Mfa;
+# use dreamvm::prelude::*;
+use dreamvm::process::Mfa;
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
@@ -211,7 +211,7 @@ A fiber calls the same kind of isolated MFA through its own handle, parking the
 coroutine instead of blocking the scheduler:
 
 ```rust
-use dreamvm_native::process::{Fiber, FiberApplyError};
+use dreamvm::process::{Fiber, FiberApplyError};
 
 fn absolute(fiber: &mut Fiber<'_>) -> Result<i64, FiberApplyError> {
     fiber.eval("erlang", "abs", &[-42_i64], std::time::Duration::from_secs(2))
@@ -235,9 +235,9 @@ as `eval`. They differ only in how the caller waits:
 | A fiber | `quote_fiber(fiber, …, timeout)` |
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::Fiber;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
+# use dreamvm::process::Fiber;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }
 # #[beam_module("Elixir.MyApp.Pricing")]
 # mod pricing { #[import] pub fn quote(sku: String, quantity: u64) -> Quote; }
@@ -274,9 +274,9 @@ Use `#[import(process)]` when BEAM code must use the caller's pid, mailbox,
 process dictionary, or links:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
-use dreamvm_native::process::AsyncCtx;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
+use dreamvm::process::AsyncCtx;
 
 #[beam_module("erlang")]
 mod process_beam {
@@ -327,8 +327,8 @@ unused `ProcessImport` runs nothing.
 Match `ImportError` rather than parsing its display text:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
 # #[derive(Debug, Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }
 # #[beam_module("Elixir.MyApp.Pricing")]
 # mod pricing { #[import] pub fn quote(sku: String, quantity: u64) -> Quote; }

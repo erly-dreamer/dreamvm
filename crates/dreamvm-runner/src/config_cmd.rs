@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use dreamvm_config::unified::{
+use dreamvm_host_runtime::config::unified::{
     SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides, load_and_resolve_unified,
 };
 

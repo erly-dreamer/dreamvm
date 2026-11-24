@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
-use dreamvm_config::{
+#[cfg(feature = "distribution")]
+use dreamvm_cluster::{EpmdLease, EpmdStrategy};
+use dreamvm_core_code::{EmbeddedArchive, RuntimeBundle};
+use dreamvm_host_runtime::config::{
     CliOverrides, DreamToml, EnvOverrides, EnvTuple, NodeNameMode, VmConfig, VmFlags,
     collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve, validate_mode_flag,
 };
 #[cfg(feature = "distribution")]
-use dreamvm_config::{CookieMode, EpmdMode};
-use dreamvm_core_code::{EmbeddedArchive, RuntimeBundle};
-#[cfg(feature = "distribution")]
-use dreamvm_cluster::{EpmdLease, EpmdStrategy};
+use dreamvm_host_runtime::config::{CookieMode, EpmdMode};
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
@@ -464,7 +464,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
 }
 
 /// Discover OTP `ebin` directories (including `erts-*/ebin` when on disk) and optional
-/// embedded OTP archive for [`dreamvm::CoreVm`].
+/// embedded OTP archive for [`dreamvm_host_runtime::core_vm::CoreVm`].
 pub(crate) fn discover_otp_ebins_for_core_vm(
     otp_root: Option<&str>,
     bundle: &RuntimeBundle,
@@ -658,16 +658,16 @@ fn run_inner(
 
     {
         let format = if config.logging.format.eq_ignore_ascii_case("json") {
-            dreamvm_logging::Format::Json
+            dreamvm_host_runtime::logging::Format::Json
         } else {
-            dreamvm_logging::Format::Text
+            dreamvm_host_runtime::logging::Format::Text
         };
         let default_directive = if notes_quiet() {
             "warn"
         } else {
             &config.logging.level
         };
-        dreamvm_logging::init_with_target(
+        dreamvm_host_runtime::logging::init_with_target(
             format,
             default_directive,
             crate::logging_file_target(&config.logging),

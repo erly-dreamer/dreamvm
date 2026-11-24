@@ -1,7 +1,7 @@
 //! Format command results through the VM's real OTP pretty printer.
 
-use dreamvm::{CoreExecOutcome, Vm};
 use dreamvm_core_code::{CodePath, CodePathSources, EmbeddedArchive};
+use dreamvm_host_runtime::core_vm::{CoreExecOutcome, Vm};
 use erly_etf::Term;
 
 /// Run `io_lib:format("~p~n", [Result])` after the user entry returns, taking a

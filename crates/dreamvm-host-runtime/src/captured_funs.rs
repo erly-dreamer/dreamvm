@@ -844,7 +844,7 @@ impl dreamvm_nif::imports::ImportArgumentEncoder for CallbackCtx {
 
 impl dreamvm_nif::imports::PrepareProcessImportHost for CallbackCtx {
     fn check_process_import_available(&self) -> Result<(), dreamvm_nif::ImportError> {
-        #[cfg(feature = "beam")]
+        #[cfg(feature = "beam-core")]
         {
             if !matches!(
                 self.node.core().inner.backend,
@@ -867,12 +867,12 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for CallbackCtx {
     + Send
     + '_ {
         async move {
-            #[cfg(not(feature = "beam"))]
+            #[cfg(not(feature = "beam-core"))]
             {
                 let _ = (registration, args);
                 Err(dreamvm_nif::ImportError::Unavailable)
             }
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "beam-core")]
             {
                 let reply = self
                     .core
@@ -1427,7 +1427,7 @@ impl Drop for ScopeLeaveGuard {
 struct ScopeCallReq {
     slot_idx: usize,
     arg_slabs: Vec<DetachedTermSlab>,
-    reply_tx: tokio::sync::oneshot::Sender<ScopeReply>,
+    reply_tx: crate::oneshot::OneshotSender<ScopeReply>,
     _leave: ScopeLeaveGuard,
 }
 
@@ -1628,7 +1628,7 @@ impl NativeCallableObj for ScopedProxyCallable {
             arg_slabs.push(slab);
         }
 
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = crate::oneshot::channel();
         if tx
             .send(ScopeEvent::Invoke(ScopeCallReq {
                 slot_idx: self.slot_idx,

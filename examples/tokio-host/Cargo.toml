@@ -8,5 +8,5 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
-dreamvm-native = { path = "../../crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["actors"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

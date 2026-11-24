@@ -20,7 +20,7 @@
 //! ```
 //!
 //! The runtime owns reduction accounting and panic isolation. Application
-//! crates that depend only on `dreamvm-native` or `rustler` have generated
+//! crates that depend only on `dreamvm` or `rustler` have generated
 //! runtime crate paths rewritten through the facade's `__private` module,
 //! including when Cargo renames that dependency.
 
@@ -127,7 +127,7 @@ pub fn bif_module(item: TokenStream) -> TokenStream {
     parsed.expand().into()
 }
 
-/// Route generated runtime paths through `dreamvm-native` or `rustler` when one
+/// Route generated runtime paths through `dreamvm` or `rustler` when one
 /// of those facades is the consumer's only DREAM dependency.
 fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
     if matches!(
@@ -137,7 +137,7 @@ fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
         return stream;
     }
 
-    for facade_pkg in ["dreamvm-native", "rustler"] {
+    for facade_pkg in ["dreamvm", "dreamvm-native", "rustler"] {
         match crate_name(facade_pkg) {
             Ok(FoundCrate::Name(name)) => {
                 let facade = Ident::new(&name, Span::call_site());

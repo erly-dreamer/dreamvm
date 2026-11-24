@@ -15,15 +15,15 @@ use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm_native::bif::{BifCtx, BifErr, BifRet, BifVal, bif};
-use dreamvm_native::codec::ExceptionClass;
-use dreamvm_native::process::{EvalError, ProcessSpec};
+use dreamvm::bif::{BifCtx, BifErr, BifRet, BifVal, bif};
+use dreamvm::codec::ExceptionClass;
+use dreamvm::process::{EvalError, ProcessSpec};
 
-use dreamvm_native::embed::{
+use dreamvm::embed::{
     ApplicationBundle, ApplicationBundleError, EmbeddedApplication, RuntimeBundle,
 };
-use dreamvm_native::imports::beam_module;
-use dreamvm_native::prelude::*;
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]

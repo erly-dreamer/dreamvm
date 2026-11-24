@@ -31,7 +31,7 @@ runtime.
 The manifest makes the boundary explicit:
 
 ```toml
-dreamvm-native = { path = "../../crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["native-processes"] }
 ```
 
 Run it from the DREAM repository root:

@@ -26,7 +26,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::snapshot_cbor::{SnapshotOptions, capture_live_crashdump};
-use dreamvm_logging::crashdump::write_crashdump;
+use dreamvm_host_runtime::logging::crashdump::write_crashdump;
 use serde_json::{Value, json};
 
 const REPLAY_BISECT_ERL: &str = r#"-module(wave_f_replay_mod).
@@ -600,7 +600,7 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
 
 #[test]
 fn multinode_step_cause_across_simulated_nodes_and_counterfactual_heal() {
-    use dreamvm_logging::sim_reproducer::{
+    use dreamvm_host_runtime::logging::sim_reproducer::{
         SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, SimFaultEntry,
         write_sim_reproducer,
     };
@@ -697,7 +697,7 @@ fn multinode_step_cause_across_simulated_nodes_and_counterfactual_heal() {
 #[test]
 fn selective_receive_step_cause_jumps_to_matched_sender_and_step_back_preserves_old_refc_bins() {
     use dreamvm_core_exec::sim_replay::{ReplayScenarioConfig, SimReplayEngine};
-    use dreamvm_logging::sim_reproducer::{
+    use dreamvm_host_runtime::logging::sim_reproducer::{
         SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, write_sim_reproducer,
     };
 

@@ -12,8 +12,8 @@ use dreamvm_build::{
     emit_aot_build_rs_with_frozen_atoms, emit_aot_modules_rs_with_frozen_atoms,
     parse_aot_target_triple,
 };
-use dreamvm_config::unified::BuildCodegen;
 use dreamvm_core_word::FrozenAtomBase;
+use dreamvm_host_runtime::config::unified::BuildCodegen;
 
 use super::BuildManifest;
 use super::snapshot::load_materialized_runtime_bundle;

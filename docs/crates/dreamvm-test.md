@@ -169,7 +169,7 @@ The stateless facade loads it directly; the persistent facade uses
 
 ## Hermetic in-process clusters
 
-`TestCluster` is the per-test wrapper over `dreamvm-node`'s `LocalCluster`
+`TestCluster` is the per-test wrapper over [`dreamvm-cluster`](dreamvm-cluster.md)'s `LocalCluster`
 (testing-experience pillar 1). It boots a startup-verified in-process full mesh
 of independent DREAM VMs, runs closures against individual members, kills and
 restarts members under a stable node identity, and tears everything down on

@@ -12,15 +12,15 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use dreamvm_config::{DistTlsVerify, NodeNameMode, VmConfig};
-use dreamvm_core_actor::PidSlotDirectory;
-use dreamvm_core_exec::CodeServerView;
-use dreamvm_core_heap::etf_wire::SharedLocalFunResolver;
-use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_cluster::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
 use dreamvm_cluster::{
     EpmdLease, NodeBringup, NodeStartError, NodeStartOptions, PreparedNode, StartedNode,
 };
+use dreamvm_core_actor::PidSlotDirectory;
+use dreamvm_core_exec::CodeServerView;
+use dreamvm_core_heap::etf_wire::SharedLocalFunResolver;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use dreamvm_host_runtime::config::{DistTlsVerify, NodeNameMode, VmConfig};
 use erly_symbols::NodeName;
 
 use super::{
@@ -74,17 +74,17 @@ impl DistBringup {
         let qualified = match name.split_once('@') {
             Some((_, "")) => return Err(INVALID),
             Some(_) => {
-                if dreamvm_config::node_name_contradicts_domain(name, mode) {
+                if dreamvm_host_runtime::config::node_name_contradicts_domain(name, mode) {
                     return Err(INVALID);
                 }
                 name.to_owned()
             }
             None => match host_part_for_bare_name(mode) {
                 Ok(host) => format!("{name}@{host}"),
-                Err(dreamvm_config::BareNameHostError::Short) => {
+                Err(dreamvm_host_runtime::config::BareNameHostError::Short) => {
                     return Err("Can't set short node name!\nPlease check your configuration\n");
                 }
-                Err(dreamvm_config::BareNameHostError::Long) => {
+                Err(dreamvm_host_runtime::config::BareNameHostError::Long) => {
                     return Err("Can't set long node name!\nPlease check your configuration\n");
                 }
             },

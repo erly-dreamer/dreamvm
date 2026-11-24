@@ -2,7 +2,7 @@
 
 //! Next-Gen zero-AST Erlang distribution wire engine (`core_dist`).
 //!
-//! Bridges `erly-erldist` (`DFlags`, `NodeDownReason`) and `NodeIdentityTable`
+//! Bridges `erly-dist` (`DFlags`, `NodeDownReason`) and `NodeIdentityTable`
 //! (`dreamvm_core_word::erly_bridge`) directly onto `dreamvm_core_heap::etf_wire`
 //! (`OutAtomCache`, `InAtomCache`, `DIST_HEADER (68)`, `FragmentFramer`,
 //! `FragmentReassembler`, `DetachedEtfSlab`) and `dreamvm_core_actor::PidSlotDirectory`

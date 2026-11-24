@@ -54,7 +54,7 @@ pub(super) fn trap_daemon_operator_signals(
     owner: &dreamvm_resources::os_signal::OsSignalOwner,
     crashdump_path: Option<std::path::PathBuf>,
     erl_crash_dump_seconds: Option<u64>,
-    crashdump_format: dreamvm_config::CrashdumpFormat,
+    crashdump_format: dreamvm_host_runtime::config::CrashdumpFormat,
 ) -> Vec<dreamvm_resources::os_signal::SignalTrap> {
     use dreamvm_resources::os_signal::{Disposition, OsSignal};
 
@@ -240,7 +240,7 @@ pub(super) fn trap_interrupt(
 /// VM-owned state made available to the process-wide panic hook.
 #[derive(Default)]
 pub(super) struct PanicCapture {
-    pub(super) logging_backend: std::sync::OnceLock<Arc<dreamvm_logging::Backend>>,
+    pub(super) logging_backend: std::sync::OnceLock<Arc<dreamvm_host_runtime::logging::Backend>>,
 }
 
 struct LiveVmCrashHandles {
@@ -271,7 +271,7 @@ pub(crate) fn register_live_crashdump_vm(
 pub(super) fn install_oom_hook(
     path: Option<&std::path::Path>,
     dump_seconds: Option<u64>,
-    format: dreamvm_config::CrashdumpFormat,
+    format: dreamvm_host_runtime::config::CrashdumpFormat,
 ) {
     let _ = (path, dump_seconds, format);
     tracing::trace!("OOM crashdump hook skipped on stable Rust");
@@ -282,11 +282,12 @@ pub(super) fn daemon_crash_reason(payload: &str) -> Option<String> {
     if dreamvm_resources::in_caught_dispatch() {
         return None;
     }
-    let reason =
-        match dreamvm_logging::capture_crash_backtrace(!dreamvm_resources::in_caught_dispatch()) {
-            Some(backtrace) => format!("Rust panic: {payload}\n{backtrace}"),
-            None => format!("Rust panic: {payload}"),
-        };
+    let reason = match dreamvm_host_runtime::logging::capture_crash_backtrace(
+        !dreamvm_resources::in_caught_dispatch(),
+    ) {
+        Some(backtrace) => format!("Rust panic: {payload}\n{backtrace}"),
+        None => format!("Rust panic: {payload}"),
+    };
     Some(reason)
 }
 
@@ -310,8 +311,8 @@ pub(super) fn crashdump_calling_thread() -> String {
 /// log lines, and build provenance.
 fn build_crashdump(
     slogan: &str,
-    logging_backend: Option<&dreamvm_logging::Backend>,
-) -> dreamvm_logging::CrashDump {
+    logging_backend: Option<&dreamvm_host_runtime::logging::Backend>,
+) -> dreamvm_host_runtime::logging::CrashDump {
     let created = {
         use std::time::{SystemTime, UNIX_EPOCH};
         let secs = SystemTime::now()
@@ -342,7 +343,7 @@ fn build_crashdump(
                 created,
                 system_version: format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
                 collection_mode: "crash_frozen_atomic".to_string(),
-                tier: dreamvm_logging::crashdump::SnapshotTier::Full,
+                tier: dreamvm_host_runtime::logging::crashdump::SnapshotTier::Full,
                 sections: Vec::new(),
                 max_procs: 16_384,
                 max_flight_events: 4_096,
@@ -357,7 +358,7 @@ fn build_crashdump(
                 &opts,
             )
         } else {
-            dreamvm_logging::CrashDump::new(
+            dreamvm_host_runtime::logging::CrashDump::new(
                 slogan,
                 created,
                 format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
@@ -367,11 +368,13 @@ fn build_crashdump(
     dump.triggering_thread = Some(crashdump_calling_thread());
 
     if let Some(backend) = logging_backend {
-        dreamvm_logging::crashdump::CrashDumpLogExt::capture_recent_log_from(&mut dump, backend);
+        dreamvm_host_runtime::logging::crashdump::CrashDumpLogExt::capture_recent_log_from(
+            &mut dump, backend,
+        );
     }
 
     dump.build_info = Some(match dreamvm_resources::build_info() {
-        Some(bi) => dreamvm_logging::crashdump::BuildInfoSection {
+        Some(bi) => dreamvm_host_runtime::logging::crashdump::BuildInfoSection {
             generated: true,
             runtime_profile: Some(bi.runtime_profile.clone()),
             otp_archive_sha256: bi.otp_archive_sha256.clone(),
@@ -382,26 +385,28 @@ fn build_crashdump(
             applications: bi
                 .applications
                 .iter()
-                .map(
-                    |application| dreamvm_logging::crashdump::ApplicationBuildEntry {
+                .map(|application| {
+                    dreamvm_host_runtime::logging::crashdump::ApplicationBuildEntry {
                         name: application.name.clone(),
                         version: application.version.clone(),
                         sha256: application.sha256.clone(),
-                    },
-                )
+                    }
+                })
                 .collect(),
             application_bundle_sha256: bi.application_bundle_sha256.clone(),
             natives: bi
                 .natives
                 .iter()
-                .map(|nc| dreamvm_logging::crashdump::NativeCrateEntry {
-                    name: nc.name.clone(),
-                    source: nc.source.clone(),
-                    rustler_shim: nc.rustler_shim,
-                })
+                .map(
+                    |nc| dreamvm_host_runtime::logging::crashdump::NativeCrateEntry {
+                        name: nc.name.clone(),
+                        source: nc.source.clone(),
+                        rustler_shim: nc.rustler_shim,
+                    },
+                )
                 .collect(),
         },
-        None => dreamvm_logging::crashdump::BuildInfoSection {
+        None => dreamvm_host_runtime::logging::crashdump::BuildInfoSection {
             generated: false,
             runtime_profile: None,
             otp_archive_sha256: None,
@@ -440,7 +445,7 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
     let Ok(mut file) = std::fs::File::create(&path) else {
         return;
     };
-    let text = dreamvm_logging::crashdump_to_text(&build_crashdump(slogan, None));
+    let text = dreamvm_host_runtime::logging::crashdump_to_text(&build_crashdump(slogan, None));
     let bytes = limit.map_or(text.as_bytes(), |n| &text.as_bytes()[..n.min(text.len())]);
     let _ = file.write_all(bytes);
     eprint!("done\r\n");
@@ -450,10 +455,10 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
 /// [crashdump] path` / the default `erl_crash.dump`.
 pub(crate) fn write_crashdump_now(
     slogan: &str,
-    logging_backend: Option<&dreamvm_logging::Backend>,
+    logging_backend: Option<&dreamvm_host_runtime::logging::Backend>,
     crashdump_path: Option<&std::path::Path>,
     erl_crash_dump_seconds: Option<u64>,
-    format: dreamvm_config::CrashdumpFormat,
+    format: dreamvm_host_runtime::config::CrashdumpFormat,
 ) {
     let _deadline = erl_crash_dump_seconds.and_then(|s| {
         if s == 0 {
@@ -487,7 +492,7 @@ pub(crate) fn write_crashdump_now(
         match std::fs::File::create(&text_path) {
             Ok(file) => {
                 let mut w = std::io::BufWriter::new(file);
-                match dreamvm_logging::emit_text(&dump, &mut w) {
+                match dreamvm_host_runtime::logging::emit_text(&dump, &mut w) {
                     Ok(()) => eprintln!(
                         "dreamvm: OTP text crashdump written to {}",
                         text_path.display()
@@ -513,7 +518,7 @@ pub(crate) fn write_crashdump_now(
                 return;
             }
         };
-        match dreamvm_logging::write_crashdump(&dump, std::io::BufWriter::new(file)) {
+        match dreamvm_host_runtime::logging::write_crashdump(&dump, std::io::BufWriter::new(file)) {
             Ok(()) => eprintln!(
                 "dreamvm: CBOR crashdump written to {} ({} processes, {} ETS tables)",
                 cbor_path.display(),

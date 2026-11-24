@@ -1,4 +1,4 @@
-//! Error type for `erly-genserver-core`.
+//! Error type for [`crate::genserver`].
 
 use thiserror::Error;
 

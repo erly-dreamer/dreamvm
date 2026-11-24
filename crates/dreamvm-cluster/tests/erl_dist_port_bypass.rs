@@ -4,9 +4,9 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dreamvm_cluster::{CoreDreamNode, CoreNodeError, CoreNodesKind};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_cluster::{CoreDreamNode, CoreNodeError, CoreNodesKind};
 use erly_symbols::NodeName;
 
 const COOKIE: &str = "erl_dist_port_cookie";

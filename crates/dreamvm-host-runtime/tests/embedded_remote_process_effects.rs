@@ -4,11 +4,12 @@
 //! before the target exits means no signal arrives.
 
 #![cfg(feature = "cluster")]
+
 use std::time::Duration;
 
+use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
 use dreamvm_host_runtime::{Delivery, FiberExit, Node, ProcessSpec, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
-use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
 use erly_symbols::{Atom, NodeName, Pid};
 use tokio::sync::mpsc;
 

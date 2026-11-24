@@ -219,7 +219,7 @@ fn collect_exec_modules(workspace_root: &Path) -> Result<HashSet<String>, String
     }
     modules.extend(extract_exec_module_guards(&exec_source));
 
-    let vm_src = workspace_root.join("crates/dreamvm/src");
+    let vm_src = workspace_root.join("crates/dreamvm-host-runtime/src");
     if vm_src.is_dir() {
         for file in rust_files_where(&vm_src, |_| true)? {
             if should_skip_path(&file) {
@@ -263,7 +263,7 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
     {
         modules.insert("heart".to_string());
     }
-    let core_vm_path = workspace_root.join("crates/dreamvm/src/core_vm.rs");
+    let core_vm_path = workspace_root.join("crates/dreamvm-host-runtime/src/core_vm.rs");
     if let Ok(core_vm) = std::fs::read_to_string(&core_vm_path)
         && core_vm.contains("ensure_kernel_io")
     {
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn extracts_bif_attr_default_and_core_table_modules() {
         let src = r#"
-dreamvm_native::bif::bif_module!("dreamvm_liveview");
+dreamvm::bif::bif_module!("dreamvm_liveview");
 
 #[dreamvm_bif_macro::bif(module = "math", name = "sin", arity = 1)]
 fn bif_sin() {}

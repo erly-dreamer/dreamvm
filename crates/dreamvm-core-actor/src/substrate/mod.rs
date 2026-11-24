@@ -26,20 +26,21 @@
 //! }
 //! ```
 //!
-//! Real substrates are provided by the Node crates; see *Related crates*
-//! below.
+//! Real substrates are provided by higher-level host and cluster crates;
+//! see *Related modules and crates* below.
 //!
 //! ## Background
 //!
 //! OTP service behaviours (supervisor, gen_server, pg, ...) need a
 //! small set of process operations: spawn a child, send a message,
-//! monitor, link, register a name, reply to a caller. erly's blocking
-//! and tokio Node crates expose those as concrete methods on `Node`.
-//! This crate lifts the operation set into a single trait so a host
-//! crate is generic over the runtime. The blocking Node calls the trait
-//! ops as direct state mutations; the tokio Node calls them on a guard
-//! obtained by awaiting a mutex; a bring-your-own cooperative scheduler
-//! maps them onto the VM's process table. One synchronous trait serves
+//! monitor, link, register a name, reply to a caller. Concrete blocking,
+//! async, and scheduler-backed node runtimes expose those operations on
+//! their own handles.
+//! This module lifts the operation set into a single trait so a host
+//! state machine is generic over the runtime. A synchronous driver calls
+//! the trait ops as direct state mutations; an async driver calls them on
+//! a guard obtained by awaiting a mutex; a cooperative scheduler maps
+//! them onto the VM's process table. One synchronous trait serves
 //! all three runtimes because no operation waits: the wait is the
 //! driver's job, not the trait's.
 //!
@@ -62,20 +63,17 @@
 //! - [`NodeDownCause`] / [`node_down_reason_term`] - peer-disconnect
 //!   vocabulary shared by every implementor.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-node-blocking` - the blocking Node impl. Trait ops are
-//!   direct `NodeCore` (`Rc<RefCell<...>>`) mutations.
-//! - `erly-node-tokio` - the tokio Node impl. Trait ops run on a
-//!   `NodeSubstrateGuard<'a>` obtained by awaiting the node mutex.
-//! - `erly-file-host-core`, `erly-genserver-core`,
-//!   `erly-supervisor-host-core`, `erly-pg-host-core`,
-//!   `erly-global-host-core`, `erly-erpc-host-core` - host crates
-//!   generic over this trait.
+//! - [`crate::genserver`] and [`crate::supervisor`] - OTP `gen_server`
+//!   and `supervisor` state machines generic over [`NodeSubstrate`].
+//! - `dreamvm-host-runtime` and `dreamvm-cluster` - DREAM process homes,
+//!   typed/raw service drivers, supervision bridges, and cluster hosts
+//!   (`pg`, `global`, `erpc`, `net_kernel`) built on these primitives.
 //! - `erly-symbols` - identity types (`Pid`, `Ref`, `Atom`,
 //!   `NodeName`).
 //! - `erly-etf` - the `Term` type carried in messages and reasons.
-//! - `erly-erldist` - the wire-level `NodeDownReason` that lowers to
+//! - `erly-dist` - the wire-level `NodeDownReason` that lowers to
 //!   [`NodeDownCause`] at the node boundary.
 //!
 //! ## Runtime stance and limitations
@@ -97,14 +95,13 @@
 //!   machine and completing it when the matching [`SubstrateEvent`]
 //!   arrives.
 
-
 mod event;
 mod events;
 mod options;
 mod spawn;
-mod substrate;
 mod system;
 mod timer;
+mod traits;
 mod value_types;
 
 // The protocol, term and identity vocabulary the substrate trait and its
@@ -119,12 +116,12 @@ pub use event::{MonitorDownTarget, SubstrateEvent, try_from_down_object};
 pub use events::{NodeDownCause, PeerDirection, node_down_reason_term};
 pub use options::SpawnOptions;
 pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
-pub use substrate::NodeSubstrate;
 pub use system::{
     DebugCmd, LogCmd, LogToFileCmd, StatsCmd, SystemMessage, SystemMessageEnvelope,
     classify_system_message, try_decode_system_message,
 };
 pub use timer::TimerError;
+pub use traits::NodeSubstrate;
 pub use value_types::{
     GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_down_target,
     monitor_target_to_term, try_strip_gen_cast,

@@ -1,11 +1,11 @@
 # Terms and the Rust codec
 
-`dreamvm-native` converts ordinary Rust values to ordinary BEAM terms. For most
+`dreamvm` converts ordinary Rust values to ordinary BEAM terms. For most
 application protocols, derive `Encode` and `Decode` and let calls, messages, and
 replies perform the conversion.
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Debug, PartialEq, Encode, Decode)]
 struct User {
@@ -21,8 +21,8 @@ This encodes as an Erlang map with atom keys:
 %{id: 42, display_name: "Ada", avatar: <<...>>}
 ```
 
-Most native code needs only `use dreamvm_native::prelude::*`. Less common
-codec types are available from `dreamvm_native::codec`.
+Most native code needs only `use dreamvm::prelude::*`. Less common
+codec types are available from `dreamvm::codec`.
 
 ## Choose a wire shape
 
@@ -30,7 +30,7 @@ Named structs default to maps. Maps are the forgiving choice for configuration
 and protocols that may gain fields over time:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Encode, Decode)]
 struct User {
     id: u64,
@@ -51,7 +51,7 @@ same map key, so a rename cannot silently overwrite another field.
 Use a tagged tuple when the protocol has a fixed, record-like layout:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Encode, Decode)]
 #[term(tag = "point")]
 struct Point {
@@ -69,7 +69,7 @@ checked before decoding the fields.
 Enums use familiar Erlang message shapes:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Encode, Decode)]
 enum Command {
     Stop,
@@ -148,7 +148,7 @@ rule applies only to derived structs and named enum payloads.
 `Vec<u8>` is a list of integers, not a binary. Use `Bytes` for an owned binary:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
 # let _ = payload;
 ```
@@ -159,7 +159,7 @@ really is a list of byte integers. Outside a derive, `ByteList` is the explicit
 byte-list type:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Encode, Decode)]
 struct Payload {
     body: Bytes,
@@ -178,7 +178,7 @@ be queried with an existing byte slice:
 ```rust
 use std::collections::HashMap;
 
-use dreamvm_native::codec::Bytes;
+use dreamvm::codec::Bytes;
 
 let labels = HashMap::from([(Bytes::from(b"ready".to_vec()), "ready")]);
 assert_eq!(labels.get(b"ready".as_slice()), Some(&"ready"));
@@ -199,7 +199,7 @@ as an evaluation result, and inspect it later with `as_atom`, `as_i64`, or
 
 ```rust
 # use std::time::Duration;
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn demo(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 let result: OwnedTerm = node.eval_blocking(
     "erlang",
@@ -218,7 +218,7 @@ keep an open payload beside typed fields, and a received term can be sent on
 unchanged:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Encode, Decode)]
 #[term(tuple)]
 struct Job {
@@ -238,7 +238,7 @@ Dynamic atoms use `Node::intern_atom`, and fresh references use
 correlation tag:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # async fn tag(node: &Node, worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let tag = node.make_ref()?;
 worker.send(tag).await?;
@@ -253,7 +253,7 @@ Most types derive both traits. A manual implementation writes into a
 the codec's own error types:
 
 ```rust
-use dreamvm_native::codec::{
+use dreamvm::codec::{
     BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
 };
 
@@ -289,7 +289,7 @@ Encoding, decoding, or cloning a `Resource<T>` shares one reference-counted
 allocation; it does not clone `T`.
 
 ```rust
-use dreamvm_native::resources::{Resource, ResourceError, resource};
+use dreamvm::resources::{Resource, ResourceError, resource};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[resource(name = "shared_counter")]
@@ -316,8 +316,8 @@ A type that implements `OnOwnerDown` can bind its cleanup hook to a process,
 which runs when that process exits:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::resources::{
+use dreamvm::prelude::*;
+use dreamvm::resources::{
     OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
 };
 

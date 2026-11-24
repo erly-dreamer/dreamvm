@@ -30,7 +30,7 @@
 //! results a reference OTP toolchain produced for them; replaying it against
 //! DREAM catches divergence from OTP behavior. This module owns the shared
 //! mechanics behind that replay: a [`Harness`] wrapping a fresh
-//! [`dreamvm::core_vm::CoreVm`], value and exception assertions over a
+//! [`dreamvm_host_runtime::core_vm::CoreVm`], value and exception assertions over a
 //! [`CallResult`], a TOML reader for oracle files, and the term-notation parser
 //! the oracle format stores its values in. Individual crates own their
 //! committed oracle files; the harness does not invoke OTP or generate fixtures.
@@ -66,9 +66,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 #[cfg(feature = "runtime")]
-use dreamvm::core_vm::CoreVm;
+use dreamvm_host_runtime::core_vm::CoreVm;
 #[cfg(feature = "runtime")]
-pub use dreamvm::core_vm::{CoreExecOutcome, CoreVmError};
+pub use dreamvm_host_runtime::core_vm::{CoreExecOutcome, CoreVmError};
 pub use erly_etf::Term;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use toml::de::Error as OracleParseError;
@@ -206,8 +206,8 @@ impl Harness {
     /// Snapshot the recent rendered log events recorded in the logging ring buffer.
     #[doc(hidden)]
     #[must_use]
-    pub fn recent_log_events(&self) -> Vec<dreamvm_logging::event::LogEvent> {
-        dreamvm_logging::backend::recent_events()
+    pub fn recent_log_events(&self) -> Vec<dreamvm_host_runtime::logging::event::LogEvent> {
+        dreamvm_host_runtime::logging::backend::recent_events()
     }
 
     /// Fluent entry point: bind `name` and return a [`ModuleContext`] for a

@@ -1,11 +1,17 @@
-#![cfg(feature = "cluster")]
-#![forbid(unsafe_code)]
 //! Multi-node `TopologyPolicy::HubTier` (`Core` full-mesh + `Worker` edge spokes)
 //! verification across both `LocalCluster` (`CoreDreamNode`) and `VmCluster` (real BEAM VMs).
+
+#![cfg(feature = "cluster")]
+#![forbid(unsafe_code)]
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use dreamvm_cluster::core_dist::CoreMonitorTarget;
+use dreamvm_cluster::{
+    CoreNodesKind, HubRole, LocalCluster, LocalClusterConfig, LocalClusterNodeConfig,
+    TopologyPolicy,
+};
 use dreamvm_core_actor::kernel::{
     DetachedTerm, PidSlotDirectory, SignalEnvelope, SignalFoldResult, fold_signal_into_actor,
 };
@@ -13,15 +19,10 @@ use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTi
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
-use dreamvm_cluster::core_dist::CoreMonitorTarget;
+use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
 use dreamvm_host_runtime::{Delivery, FiberExit, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
 use dreamvm_nif::Bytes;
 use dreamvm_nif::core_codec::OwnedTerm;
-use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
-use dreamvm_cluster::{
-    CoreNodesKind, HubRole, LocalCluster, LocalClusterConfig, LocalClusterNodeConfig,
-    TopologyPolicy,
-};
 use erly_symbols::{Atom, NodeName};
 
 const TIMEOUT: Duration = Duration::from_secs(10);

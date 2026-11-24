@@ -3,12 +3,16 @@ name = "dreamvm-build"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Build-time helpers for packaging BEAM applications for DREAM"
 
 [dependencies]
-dreamvm = { path = "../dreamvm", default-features = false, features = [
+dreamvm-core-code = { workspace = true }
+dreamvm-core-exec = { workspace = true }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, features = ["aot-emit"] }
+dreamvm-core-word = { workspace = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false, features = [
     "beam-std",
     "ports",
     "password",
@@ -16,10 +20,6 @@ dreamvm = { path = "../dreamvm", default-features = false, features = [
     "os-mon",
     "rustler-compat",
 ] }
-dreamvm-core-code = { workspace = true }
-dreamvm-core-exec = { workspace = true }
-dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, features = ["aot-emit"] }
-dreamvm-core-word = { workspace = true }
 erly-beam = { workspace = true, features = ["disasm"] }
 erly-etf = { workspace = true }
 erly-release = { workspace = true }

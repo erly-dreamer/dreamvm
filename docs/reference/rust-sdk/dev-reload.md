@@ -4,7 +4,7 @@
 under `dreamvm dev` and may change before 1.0.
 
 This page specifies the exact contracts for `VmConfig::enable_dev_reload`,
-`dreamvm_native::dev`, compile-time `LAYOUT_HASH` survival,
+`dreamvm::dev`, compile-time `LAYOUT_HASH` survival,
 `stale_dev_resource` errors, and `dreamvm:code_info/0,1`. For a step-by-step
 walkthrough, read [Interactive development and hot reload](../../guides/dev-workflow-and-hot-reload.md)
 first.
@@ -27,10 +27,10 @@ time:
 ## Public Rust SDK surface
 
 ```no_run
-use dreamvm_native::dev::{
+use dreamvm::dev::{
     ResourceReloadAction, ServiceReloadAction, take_or_bind_listener,
 };
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = take_or_bind_listener("127.0.0.1:0")?;
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   latest native generation while preserving `{:error, {:upgrade, ...}}` when
   dev reload is disabled.
 
-### `dreamvm_native::dev::take_or_bind_listener`
+### `dreamvm::dev::take_or_bind_listener`
 
 `pub fn take_or_bind_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener>`
 

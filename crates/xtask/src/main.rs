@@ -893,7 +893,7 @@ fn cmd_preflight() -> Result<(), String> {
         // calls, and clean shutdown without treating debug timings as data.
         (
             "native boundary benchmark smoke",
-            &["test", "--benches", "-p", "dreamvm-native"],
+            &["test", "--benches", "-p", "dreamvm"],
             None,
         ),
         (

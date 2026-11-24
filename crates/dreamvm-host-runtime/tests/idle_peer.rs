@@ -1,19 +1,20 @@
-#![cfg(feature = "cluster")]
-use dreamvm_host_runtime::VmNodeExt;
-#![forbid(unsafe_code)]
 //! An embedded VM must run, answer evals, receive, and drain just as fast with
 //! a connected-but-idle distribution peer as with no peer at all.
 
+#![cfg(feature = "cluster")]
+#![forbid(unsafe_code)]
+
+use dreamvm_host_runtime::VmNodeExt;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use dreamvm_cluster::{EpmdOwnership, EpmdStrategy};
+use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
 use dreamvm_host_runtime::{Delivery, ProcessSpec, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_nif::Bytes;
-use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
-use dreamvm_cluster::{EpmdOwnership, EpmdStrategy, VmNodeExt};
 use erly_dist::tokio::{
     ConnectOptions, DFlags, DistConnection, HandshakeIdentity, HandshakeRole, connect,
 };

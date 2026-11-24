@@ -1,8 +1,9 @@
+#![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 //! The polyglot Rust process homes and typed services, built on
 //! `dreamvm-core-{word,heap,bif,actor}`, `dreamvm-core-{code,exec}`
-//! (`feature = "beam"`), and `dreamvm_nif::core_codec`.
+//! (`feature = "beam-core"`), and `dreamvm_nif::core_codec`.
 
 pub mod gen_server;
 pub mod homes;
@@ -19,9 +20,9 @@ pub use gen_server::{
     CoreCallReply, CoreCastAction, CoreDeferredReply, CoreServiceCtx, CoreServiceInitCtx,
     CoreTypedService,
 };
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub(crate) use homes::lookup_atom_existing;
-#[cfg(feature = "beam")]
+#[cfg(feature = "beam-core")]
 pub use homes::{AttachedVm, CoreSimVm};
 pub use homes::{
     CoreAsyncCtx, CoreBirthMonitorReceipt, CoreBootError, CoreBoundaryOutcome, CoreCallFuture,

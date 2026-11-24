@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile};
-use dreamvm_native::embed::{BeamEnvironment, ChildCommandPolicy, ShutdownOutcome, Vm, VmConfig};
+use dreamvm::embed::{BeamEnvironment, ChildCommandPolicy, ShutdownOutcome, Vm, VmConfig};
 
 const PROBE: &str = r#"
 -module(child_tool_probe).

@@ -523,7 +523,7 @@ pub(super) fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>
 /// value that executable reports through `system_info(emu_type)`. Other values
 /// must stay loud because they request a different executable.
 pub(super) fn validate_emulator_selection(tokens: &[String]) -> Result<(), String> {
-    let mut emu_type = dreamvm_config::compiled_emulator_type();
+    let mut emu_type = dreamvm_host_runtime::config::compiled_emulator_type();
     let mut emu_flavor = "smp";
     let mut i = 0;
 
@@ -545,7 +545,7 @@ pub(super) fn validate_emulator_selection(tokens: &[String]) -> Result<(), Strin
         i += 1 + erlexec_value_skip(tokens, i);
     }
 
-    let current_type = dreamvm_config::compiled_emulator_type();
+    let current_type = dreamvm_host_runtime::config::compiled_emulator_type();
     if emu_type == current_type && emu_flavor == "smp" {
         Ok(())
     } else {
@@ -1165,8 +1165,10 @@ pub(super) fn is_scheduler_bind_type_value(value: &str) -> bool {
 pub(super) fn is_supported_glued_numeric_vm_flag(tok: &str) -> bool {
     glued_numeric_vm_flag_value(tok).is_some_and(|(prefix, value)| match prefix {
         "+P" | "+Q" | "+t" | "+zdbbl" => value.parse::<u64>().is_ok(),
-        "+S" | "+SDcpu" => dreamvm_config::parse_scheduler_arg(value).is_some(),
-        "+SP" | "+SDPcpu" => dreamvm_config::parse_scheduler_percentage_arg(value).is_some(),
+        "+S" | "+SDcpu" => dreamvm_host_runtime::config::parse_scheduler_arg(value).is_some(),
+        "+SP" | "+SDPcpu" => {
+            dreamvm_host_runtime::config::parse_scheduler_percentage_arg(value).is_some()
+        }
         "+SDio" => value
             .parse::<usize>()
             .is_ok_and(|n| (1..=1024).contains(&n)),

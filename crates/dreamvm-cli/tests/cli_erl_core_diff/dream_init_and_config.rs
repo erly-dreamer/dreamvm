@@ -16,7 +16,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
     std::fs::create_dir_all(root.join("native/src")).unwrap();
     std::fs::write(
         root.join("native/Cargo.toml"),
-        "[workspace]\n[package]\nname = \"billing_native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm-native = \"=0.1.0-dev\"\n",
+        "[workspace]\n[package]\nname = \"billing_native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
     )
     .unwrap();
     std::fs::write(root.join("native/src/lib.rs"), "").unwrap();
@@ -50,7 +50,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
 
     let cargo_cfg = std::fs::read_to_string(root.join("native/.cargo/config.toml")).unwrap();
     assert!(cargo_cfg.contains("[patch.crates-io"), "{cargo_cfg}");
-    assert!(cargo_cfg.contains("dreamvm-native"), "{cargo_cfg}");
+    assert!(cargo_cfg.contains("dreamvm ="), "{cargo_cfg}");
 
     // Second `dreamvm init` without `--force` must refuse to overwrite:
     dreamvm_cli()

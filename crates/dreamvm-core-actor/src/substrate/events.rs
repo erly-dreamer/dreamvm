@@ -2,9 +2,9 @@
 //! [`NodeSubstrate`](crate::substrate::NodeSubstrate) implementor.
 //!
 //! [`PeerDirection`] and [`NodeDownCause`] surface in the
-//! substrate-specific `NodeEvent` enum emitted by `erly-node-blocking::Node` and
-//! `erly-node-tokio::Node`; [`node_down_reason_term`] is the canonical lowering
-//! every host crate uses when re-surfacing a [`NodeDownCause`] inside a
+//! substrate-specific node lifecycle events emitted by concrete node drivers;
+//! [`node_down_reason_term`] is the canonical lowering
+//! every host uses when re-surfacing a [`NodeDownCause`] inside a
 //! [`SubstrateEvent::NodeDown`](crate::substrate::SubstrateEvent::NodeDown) (whose `reason`
 //! field is a substrate-neutral [`Term`]).
 
@@ -63,4 +63,3 @@ pub fn node_down_reason_term(reason: &NodeDownCause) -> Term {
     };
     Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
-

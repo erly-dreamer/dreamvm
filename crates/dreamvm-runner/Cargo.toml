@@ -19,8 +19,7 @@ native-processes = [
 ]
 beam-core = [
     "native-processes",
-    "dep:dreamvm",
-    "dreamvm/beam-core",
+    "dreamvm-host-runtime/beam-core",
     "dreamvm-core-actor/beam",
     "dep:dreamvm-bif-stdlib",
     "dep:dreamvm-core-bif",
@@ -37,42 +36,40 @@ beam-core = [
 ]
 aot = [
     "beam-core",
-    "dreamvm/aot",
+    "dreamvm-host-runtime/aot",
     "dep:dreamvm-core-jit",
     "dreamvm-core-jit/aot-runtime",
 ]
-jit = ["aot", "dreamvm/jit", "dreamvm-core-jit/jit"]
-fiber = ["dreamvm?/fiber"]
-ets = ["beam-core", "dreamvm/ets", "dep:dreamvm-ets"]
-fs = ["beam-core", "dreamvm/fs"]
-net = ["beam-core", "dreamvm/net", "dep:dreamvm-bif-io", "dreamvm-bif-io/net"]
-ports = ["beam-core", "dreamvm/ports", "dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
-crypto = ["beam-core", "dreamvm/crypto"]
-asn1 = ["beam-core", "dreamvm/asn1"]
-tls = ["asn1", "dreamvm/tls"]
-password = ["beam-core", "dreamvm/password"]
-json = ["beam-core", "dreamvm/json"]
-zstd = ["beam-core", "dreamvm/zstd"]
-os-mon = ["beam-core", "dreamvm/os-mon"]
+jit = ["aot", "dreamvm-host-runtime/jit", "dreamvm-core-jit/jit"]
+fiber = ["dreamvm-host-runtime/fiber"]
+ets = ["beam-core", "dreamvm-host-runtime/ets", "dep:dreamvm-ets"]
+fs = ["beam-core", "dreamvm-host-runtime/fs"]
+net = ["beam-core", "dreamvm-host-runtime/net", "dep:dreamvm-bif-io", "dreamvm-bif-io/net"]
+ports = ["beam-core", "dreamvm-host-runtime/ports", "dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
+crypto = ["beam-core", "dreamvm-host-runtime/crypto"]
+asn1 = ["beam-core", "dreamvm-host-runtime/asn1"]
+tls = ["asn1", "dreamvm-host-runtime/tls"]
+password = ["beam-core", "dreamvm-host-runtime/password"]
+json = ["beam-core", "dreamvm-host-runtime/json"]
+zstd = ["beam-core", "dreamvm-host-runtime/zstd"]
+os-mon = ["beam-core", "dreamvm-host-runtime/os-mon"]
 rustler-compat = [
     "beam-core",
-    "dreamvm/rustler-compat",
-    "dep:dreamvm-rustler-shim",
+    "dreamvm-host-runtime/rustler-compat",
 ]
-logging = ["beam-core", "dreamvm/logging", "dep:dreamvm-logging"]
+logging = ["beam-core", "dreamvm-host-runtime/logging"]
 distribution = [
     "beam-core",
-    "dreamvm/distribution",
+    "dreamvm-host-runtime/cluster",
     "dep:dreamvm-cluster",
     "dep:erly-dist",
     "erly-etf/ei",
 ]
-dist-tls = ["distribution", "tls", "dreamvm/dist-tls", "dreamvm-cluster?/tls"]
-dist-quic = ["distribution", "tls", "dreamvm/dist-quic", "dreamvm-cluster?/quic"]
+dist-tls = ["distribution", "tls", "dreamvm-host-runtime/tls", "dreamvm-cluster?/tls"]
+dist-quic = ["distribution", "tls", "dreamvm-host-runtime/quic", "dreamvm-cluster?/quic"]
 beam-std = [
     "beam-core",
-    "dreamvm/beam-std",
-    "dreamvm-host-runtime/beam",
+    "dreamvm-host-runtime/beam-std",
     "ets",
     "fs",
     "net",
@@ -81,10 +78,10 @@ beam-std = [
     "json",
     "logging",
 ]
-mobile-aot = ["beam-std", "aot", "tls"]
+mobile-aot = ["beam-std", "aot", "tls", "dreamvm-host-runtime/mobile-aot"]
 server = [
     "beam-std",
-    "dreamvm/server",
+    "dreamvm-host-runtime/full",
     "jit",
     "aot",
     "fiber",
@@ -105,18 +102,16 @@ embedded-otp = [
 embedded-elixir = ["embedded-otp", "dreamvm-embedded-bundles/embedded-elixir"]
 alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator", "dreamvm-alloc/jemalloc"]
-c-openssl = ["crypto", "dreamvm/c-openssl"]
-c-pcre2 = ["beam-core", "dreamvm/c-pcre2"]
+c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl"]
+c-pcre2 = ["beam-core", "dreamvm-host-runtime/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
-test-observability = ["dreamvm?/test-observability"]
+test-observability = ["dreamvm-host-runtime/test-observability"]
 
 [dependencies]
 clap = { workspace = true }
-dreamvm = { path = "../dreamvm", default-features = false, optional = true }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
 dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, features = ["regex"], optional = true }
-dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif", optional = true }
 dreamvm-core-code = { path = "../dreamvm-core-code", optional = true }
@@ -126,12 +121,9 @@ dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, opt
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["native-processes"] }
-dreamvm-logging = { path = "../dreamvm-logging", optional = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["native-processes", "config"] }
 dreamvm-cluster = { path = "../dreamvm-cluster", default-features = false, features = ["distribution"], optional = true }
-dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
 erly-beam = { workspace = true, optional = true }
 erly-crashdump = { workspace = true, features = ["serde"], optional = true }
 erly-dist = { workspace = true, features = ["tokio"], optional = true }

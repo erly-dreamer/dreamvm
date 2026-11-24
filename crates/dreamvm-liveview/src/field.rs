@@ -1,7 +1,7 @@
 //! Bounded typed values projected from the original socket terms.
 
 use crate::{MapValueRef, ProjectionBudget, ViewError};
-use dreamvm_native::prelude::atom;
+use dreamvm::prelude::atom;
 
 /// Owned, bounded callback output. Raw HTML is never a value variant.
 #[derive(Clone, Debug, PartialEq, Eq)]

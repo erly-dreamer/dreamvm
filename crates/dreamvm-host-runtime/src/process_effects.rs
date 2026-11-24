@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Links, monitors, exit signals, and timers for Rust process contexts.
 //!
 //! These follow `erlang:link/1`, `unlink/1`, `exit/2`, `monitor/2`,
@@ -16,13 +18,13 @@ use dreamvm_core_actor::{
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::RawWord;
 use dreamvm_core_word::erly_bridge::erly_pid_to_local_raw_word;
-use dreamvm_fiber::{FiberDest, FiberTimerProvider};
 use dreamvm_nif::core_codec::BeamEncode;
 use erly_symbols::{Pid, Ref};
 
 use crate::core_host::CoreDest;
 use crate::core_host::homes::{CoreNodeInner, detached_term_to_slab};
-pub use dreamvm_fiber::{IntoStopReason, ProcessEffectError, ProcessMonitor};
+use crate::fiber_types::{FiberDest, FiberTimerProvider};
+pub use crate::fiber_types::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 
 /// A Rust process context that can queue process effects.
 pub(crate) trait EffectHost {

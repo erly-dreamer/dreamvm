@@ -1,5 +1,5 @@
 //! The `sys`-protocol system message a host handles, plus the pure
-//! sans-io decoder shared by `erly-node-blocking` and `erly-node-tokio`.
+//! sans-io decoder shared across node substrates and service drivers.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
@@ -7,8 +7,6 @@ use erly_symbols::{Atom, Pid};
 /// A decoded inbound `sys` system message.
 ///
 /// Carried by [`SubstrateEvent::SysCall`](crate::substrate::SubstrateEvent::SysCall).
-/// The node-side `SystemMessageHandler` / `SystemMessageKind` (Node
-/// config / event-classifier types) stay in `erly-node-blocking`.
 ///
 /// Wire shape per `sys.erl:748-758`:
 /// `{system, {FromPid, Tag}, Request}`.
@@ -130,7 +128,7 @@ pub enum StatsCmd {
 }
 
 // ---------------------------------------------------------------------------
-// Shared sans-io decoder (used by both erly-node-blocking and erly-node-tokio)
+// Shared sans-io decoder
 // ---------------------------------------------------------------------------
 
 /// The decoded header fields from a `{system, {FromPid, Tag}, Request}` wire

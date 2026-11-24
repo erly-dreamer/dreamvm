@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
