@@ -247,3 +247,53 @@ fn connect_with_zero_creation_handshake_identity_returns_typed_error_not_panic()
         "zero-creation identity must map to a typed ZeroCreation error, not a panic"
     );
 }
+
+#[test]
+fn blocking_rpc_client_drives_borrowed_query_call() {
+    use erly_dist::blocking::rpc::{BlockingRpcClient, QueryCall, RpcCallEnvelope};
+
+    struct NodeQuery {
+        tag: u8,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct UnexpectedReply;
+
+    impl From<UnexpectedReply> for TestError {
+        fn from(_: UnexpectedReply) -> Self {
+            Self::RpcTimeout("decode")
+        }
+    }
+
+    impl QueryCall for NodeQuery {
+        type Output = erly_symbols::Atom;
+        type Error = UnexpectedReply;
+
+        fn encode(&self) -> RpcCallEnvelope {
+            RpcCallEnvelope {
+                module: atom("erlang"),
+                function: atom("node"),
+                args: vec![Term::SmallInteger(self.tag)],
+            }
+        }
+
+        fn decode(reply: Term) -> Result<Self::Output, Self::Error> {
+            match &reply {
+                Term::Atom(a) => Ok(a.clone()),
+                _ => Err(UnexpectedReply),
+            }
+        }
+    }
+
+    let (adapter, sent) = MockAdapter::new(vec![
+        Term::Atom(atom("peer@host")),
+        Term::Atom(atom("peer@host")),
+    ]);
+    let mut client: BlockingRpcClient<MockAdapter, TestError> =
+        BlockingRpcClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let query = NodeQuery { tag: 7 };
+
+    assert_eq!(client.call_query(&query).unwrap(), atom("peer@host"));
+    assert_eq!(client.call_stateless(&query).unwrap(), atom("peer@host"));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}

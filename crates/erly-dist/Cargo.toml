@@ -29,7 +29,7 @@ trait-variant = { workspace = true }
 
 bytes = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
-erly-epmd = { path = "../erly-epmd", default-features = false, optional = true }
+erly-epmd = { path = "../erly-epmd", version = "0.1.0-dev", default-features = false, optional = true }
 futures-util = { workspace = true, optional = true }
 if-addrs = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }

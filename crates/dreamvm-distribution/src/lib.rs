@@ -41,9 +41,9 @@
 //! - `DistTlsConfig`, `PeerVerifyMode`, and `cn_san_verifier::verify_node_name_pin`
 //!   (with feature `dist-tls`, enabled by default): PEM certificate loading,
 //!   mutual/one-way TLS configuration, and X.509 CN/SAN node-name pinning
-//!   re-exported from `erly-erldist-tls-tokio`.
+//!   re-exported from `erly_dist::tokio::tls`.
 //! - `quic_bridge` (with feature `dist-quic`): multi-stream QUIC distribution
-//!   (`64` causal actor lanes plus ephemeral bulk streams) over `erly-erldist-quic`.
+//!   (`64` causal actor lanes plus ephemeral bulk streams) over `erly_dist::tokio::quic`.
 //! - [`DistError`]: transport, EPMD, cookie, TLS, and QUIC configuration errors.
 
 #![forbid(unsafe_code)]
@@ -56,11 +56,11 @@ pub mod quic_bridge;
 pub mod stream_decode;
 pub mod topology;
 
-/// X.509 CN and SAN DNS/IP node-name pinning re-exported from `erly-erldist-tls-tokio`.
+/// X.509 CN and SAN DNS/IP node-name pinning re-exported from `erly_dist::tokio::tls`.
 #[cfg(feature = "dist-tls")]
 pub use erly_dist::tokio::tls::cn_san_verifier;
 
-/// PEM-file TLS configuration and verification modes re-exported from `erly-erldist-tls-tokio`.
+/// PEM-file TLS configuration and verification modes re-exported from `erly_dist::tokio::tls`.
 #[cfg(feature = "dist-tls")]
 pub mod tls_config {
     pub use erly_dist::tokio::tls::{ConfigError, DistTlsConfig, PeerVerifyMode};

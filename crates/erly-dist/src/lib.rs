@@ -71,9 +71,9 @@
 //! runtime neutrality: the same codec works under blocking I/O, tokio,
 //! or any custom transport.
 //!
-//! If you do not need direct protocol control, use `erly-erldist-blocking`
-//! (blocking) or `erly-erldist-tokio` (async), which own the transport
-//! and drive the codec for you.
+//! If you do not need direct protocol control, enable the `blocking`
+//! (`erly_dist::blocking`) or `tokio` (`erly_dist::tokio`) feature, which own
+//! the transport and drive the codec for you.
 //!
 //! ## Main types
 //!
@@ -90,17 +90,16 @@
 //! - [`HandshakeIdentity`] / [`HandshakeRole`] - local node name,
 //!   creation counter, and whether you are initiating or accepting.
 //! - [`Adapter`] / [`AsyncAdapter`] - the transport traits that the
-//!   `-blocking` and `-tokio` sibling crates implement.
+//!   `blocking` and `tokio` modules implement.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-erldist-blocking` - blocking dist adapter over TCP.
-//! - `erly-erldist-tokio` - async dist adapter over tokio TCP.
-//! - `erly-erldist-tls-blocking` / `erly-erldist-tls-tokio` - TLS
-//!   variants.
+//! - `blocking` (`feature = "blocking"`) - blocking dist adapter over TCP.
+//! - `tokio` (`feature = "tokio"`) - async dist adapter over tokio TCP.
+//! - `blocking::tls` / `tokio::tls` (`feature = "tls"`) - TLS variants.
 //! - `erly-etf` - the term format used inside dist messages.
-//! - `erly-rpc` - higher-level `rpc:call` / `erpc:call` state machine
-//!   layered on top of a established dist connection.
+//! - [`rpc`] - higher-level `rpc:call` / `erpc:call` state machine
+//!   layered on top of an established dist connection.
 //!
 //! ## Runtime stance
 //!

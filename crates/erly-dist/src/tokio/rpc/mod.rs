@@ -118,7 +118,7 @@ mod client;
 mod driver;
 pub mod error;
 
-pub use client::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
+pub use client::{AsyncClient, AsyncRpcClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 pub use driver::{
     AsyncRpcDriver, CallOutcome, CastFailure, DriverCmd, DriverConfig, DriverEvent,
     ProactiveCancel, StepResult, drive_loop,
@@ -126,11 +126,11 @@ pub use driver::{
 pub use error::{ClosedReason, DriveError, TryRpcCastError};
 
 // Re-export the core types callers need so they don't also have to depend on
-// erly-rpc / erly-erldist directly for the driver tier.
+// erly-etf / erly-symbols directly for the driver tier.
 pub use crate::AsyncAdapter;
 pub use crate::rpc::{
-    ErpcOptions, ErpcReply, PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, SpawnNotNegotiated,
-    Status,
+    ErpcOptions, ErpcReply, PendingId, QueryCall, Rpc, RpcCall, RpcCallEnvelope, RpcCast,
+    RpcEnvelope, SpawnNotNegotiated, StatelessRpcEnvelope, Status,
 };
 pub use erly_etf::Term;
 pub use erly_symbols::Atom;

@@ -5,21 +5,12 @@
 resolver = "3"
 members = [
     "crates/xtask",
-    # Consolidated L0-L3 erly foundation, format, release, syntax, source, and type crates.
-    "crates/erly-symbols",
-    "crates/erly-etf",
-    "crates/erly-beam",
-    "crates/erly-release",
-    "crates/erly-syntax",
-    "crates/erly-source",
-    "crates/erly-types",
-    "crates/erly-types-stdlib",
-    # Remaining erly forensics, storage, trace, epmd, dist, inspect, and host crates.
     "crates/erly-anchor",
     "crates/erly-anchor-tokio",
     "crates/erly-app-runtime",
     "crates/erly-app-runtime-blocking",
     "crates/erly-app-runtime-tokio",
+    "crates/erly-beam",
     "crates/erly-cluster",
     "crates/erly-cluster-blocking",
     "crates/erly-cluster-fanout",
@@ -33,33 +24,27 @@ members = [
     "crates/erly-code-host-tokio",
     "crates/erly-code-server-model",
     "crates/erly-code-tokio",
-    "crates/erly-companion-beams",
-    "crates/erly-config",
-    "crates/erly-core-erlang",
+    "crates/erly-cover-blocking",
+    "crates/erly-cover-tokio",
+    "crates/erly-cprof-blocking",
+    "crates/erly-cprof-tokio",
     "crates/erly-crashdump",
-    "crates/erly-dialect",
     "crates/erly-dist",
-    "crates/erly-edoc",
-    "crates/erly-ei-print",
-    "crates/erly-ei-term",
-    "crates/erly-elixir-dbgi",
-    "crates/erly-elixir-quoted",
-    "crates/erly-elixir-spec",
     "crates/erly-epmd",
-    "crates/erly-erl-ast",
-    "crates/erly-erl-rewrite",
-    "crates/erly-erl-term",
+    "crates/erly-eprof-blocking",
+    "crates/erly-eprof-tokio",
     "crates/erly-erpc-host-blocking",
     "crates/erly-erpc-host-core",
     "crates/erly-erpc-host-tokio",
     "crates/erly-etf",
-    "crates/erly-exdoc",
     "crates/erly-file",
     "crates/erly-file-blocking",
     "crates/erly-file-host-blocking",
     "crates/erly-file-host-core",
     "crates/erly-file-host-tokio",
     "crates/erly-file-tokio",
+    "crates/erly-fprof-blocking",
+    "crates/erly-fprof-tokio",
     "crates/erly-genserver-blocking",
     "crates/erly-genserver-core",
     "crates/erly-genserver-tokio",
@@ -74,7 +59,6 @@ members = [
     "crates/erly-io-host-blocking",
     "crates/erly-io-host-core",
     "crates/erly-io-host-tokio",
-    "crates/erly-io-lib",
     "crates/erly-msacc-blocking",
     "crates/erly-msacc-tokio",
     "crates/erly-net-kernel",
@@ -100,14 +84,8 @@ members = [
     "crates/erly-process-info",
     "crates/erly-process-info-blocking",
     "crates/erly-process-info-tokio",
-    "crates/erly-project",
-    "crates/erly-project-lock",
-    "crates/erly-project-probe",
     "crates/erly-release",
-    "crates/erly-relup",
     "crates/erly-source",
-    "crates/erly-spec",
-    "crates/erly-spec-lower",
     "crates/erly-storage",
     "crates/erly-supervisor",
     "crates/erly-supervisor-blocking",
@@ -115,103 +93,72 @@ members = [
     "crates/erly-supervisor-host-core",
     "crates/erly-supervisor-host-tokio",
     "crates/erly-supervisor-tokio",
+    "crates/erly-symbols",
+    "crates/erly-syntax",
     "crates/erly-sys",
     "crates/erly-sys-blocking",
     "crates/erly-sys-tokio",
     "crates/erly-system-info",
     "crates/erly-system-info-blocking",
     "crates/erly-system-info-tokio",
-    "crates/erly-term-hash",
     "crates/erly-trace",
     "crates/erly-trace-blocking",
     "crates/erly-trace-tokio",
     "crates/erly-tracer-client",
     "crates/erly-types",
     "crates/erly-types-stdlib",
-    # Isolated default-off allocation-origin provider qualification (ADR 0052).
-    "crates/dreamvm-alloc",
-    # Process-wide OS signal ownership and delivery (layer 4).
-    "crates/dreamvm-os-signal",
-    # Versioned, deterministic, sans-I/O envelope for pre-lowered runtime
-    # modules (layer 7). Runtime selection and admission remain downstream.
-    "crates/dreamvm-bif-erlang",
     "crates/dreamvm",
-    "crates/dreamvm-runner",
-    "crates/dreamvm-cli",
-    "crates/dreamvm-test-harness",
-    "crates/dreamvm-test-fixtures",
-    "crates/dreamvm-test-toolchain",
-    # Public embedded-VM test facade (out-of-tree native/NIF test story;
-    # test-infra, excluded from the layer map).
-    "crates/dreamvm-test",
-    "crates/dreamvm-test-macro",
-    # Shared private-EPMD harness for the node + distribution integration
-    # tests (test-infra; no runtime consumers, excluded from the layer map).
-    "crates/dreamvm-test-epmd",
-    "crates/dreamvm-bif-macro",
-    "crates/dreamvm-nif",
-    "crates/dreamvm-nif-derive",
-    "crates/dreamvm-fiber",
-    "crates/dreamvm-resources",
-    "crates/dreamvm-bif-lists",
-    "crates/dreamvm-bif-maps",
-    "crates/dreamvm-ets",
-    "crates/dreamvm-build",
-    "crates/dreamvm-port",
-    "crates/dreamvm-bif-crypto",
-    "crates/dreamvm-bif-zstd",
-    "crates/dreamvm-bif-jiffy",
-    "crates/dreamvm-distribution",
-    "crates/dreamvm-etf",
-    "crates/dreamvm-node",
-    "crates/dreamvm-bif-asn1",
-    "crates/dreamvm-bif-inet",
-    # ADR 0012: dreamvm-application removed from main; preserved on rust-ac branch.
-    "crates/dreamvm-config",
-    "crates/dreamvm-logging",
-    "crates/dreamvm-dev-reload",
-    "crates/dreamvm-host-runtime",
-    # v0.5 D2: cross-node hot reload 2PC coordinator (layer-9 sans-io state machine).
-    "crates/dreamvm-code-server-cluster",
-    # v0.8 C3b: the SDK assembly crate (layer-10 curated prelude re-exporting the
-    # whole native author surface behind one dependency; pure assembly, no logic).
-    "crates/dreamvm-native",
-    "crates/dreamvm-liveview",
-    "crates/dreamvm-liveview-macro",
-    # Whole-system acceptance harness (test-infra; spawns the dreamvm-cli
-    # binary as OS processes, links no runtime crate -- excluded from the layer map).
     "crates/dreamvm-acceptance",
-    # prim_file:* / erl_prim_loader:read_file/1 BIFs (file I/O,
-    # erly-first; consumes erly-file-host-core's fs_ops + posix directly).
+    "crates/dreamvm-alloc",
+    "crates/dreamvm-bif-asn1",
+    "crates/dreamvm-bif-crypto",
+    "crates/dreamvm-bif-erlang",
     "crates/dreamvm-bif-file",
-    # Native password-hashing surface (no-C-NIF-ABI strategy for Phoenix auth).
-    # Argon2id + bcrypt + scrypt with standard PHC/$2b$ output formats.
-    # This crate (layer 6) provides the primitives.
-    "crates/dreamvm-bif-password",
-    # Native-Rust /proc backend for OTP os_mon
-    # (cpu_sup/memsup load + memory metrics). Layer 6: BIF surface over
-    # std::fs /proc reads. LiveDashboard + Prometheus VM-metrics unblock.
+    "crates/dreamvm-bif-inet",
+    "crates/dreamvm-bif-jiffy",
+    "crates/dreamvm-bif-lists",
+    "crates/dreamvm-bif-macro",
+    "crates/dreamvm-bif-maps",
     "crates/dreamvm-bif-os-mon",
-    # Rustler drop-in compatibility shim (package name `rustler`) + its macro
-    # crate. A DREAM build patches an unmodified Rustler NIF crate to resolve
-    # `rustler` here, so the same native source runs on stock BEAM and DREAM.
-    # Compat crates, exempt from the layer map like the other proc-macro crates.
-    "crates/dreamvm-rustler-macros",
-    "crates/dreamvm-rustler-shim",
-    # Graduated Next-Gen Micro-Core crates (Layers 4..8).
-    "crates/dreamvm-core-word",
-    "crates/dreamvm-core-heap",
+    "crates/dreamvm-bif-password",
+    "crates/dreamvm-bif-zstd",
+    "crates/dreamvm-build",
+    "crates/dreamvm-cli",
+    "crates/dreamvm-code-server-cluster",
+    "crates/dreamvm-config",
+    "crates/dreamvm-core-actor",
     "crates/dreamvm-core-bif",
     "crates/dreamvm-core-code",
-    "crates/dreamvm-embedded-bundles",
-    "crates/dreamvm-core-actor",
     "crates/dreamvm-core-exec",
+    "crates/dreamvm-core-heap",
     "crates/dreamvm-core-jit",
-    # Runtime, binary, test-infrastructure, and build-time crates live in
-    # `crates/`; application examples can be workspace members under
-    # `examples/` for test ownership. Each runtime crate must also appear in
-    # the xtask layer map. Examples, build-time crates, and test-only crates
-    # are exempt through xtask's excluded set.
+    "crates/dreamvm-core-word",
+    "crates/dreamvm-dev-reload",
+    "crates/dreamvm-distribution",
+    "crates/dreamvm-embedded-bundles",
+    "crates/dreamvm-etf",
+    "crates/dreamvm-ets",
+    "crates/dreamvm-fiber",
+    "crates/dreamvm-host-runtime",
+    "crates/dreamvm-liveview",
+    "crates/dreamvm-liveview-macro",
+    "crates/dreamvm-logging",
+    "crates/dreamvm-native",
+    "crates/dreamvm-nif",
+    "crates/dreamvm-nif-derive",
+    "crates/dreamvm-node",
+    "crates/dreamvm-os-signal",
+    "crates/dreamvm-port",
+    "crates/dreamvm-resources",
+    "crates/dreamvm-runner",
+    "crates/dreamvm-rustler-macros",
+    "crates/dreamvm-rustler-shim",
+    "crates/dreamvm-test",
+    "crates/dreamvm-test-epmd",
+    "crates/dreamvm-test-fixtures",
+    "crates/dreamvm-test-harness",
+    "crates/dreamvm-test-macro",
+    "crates/dreamvm-test-toolchain",
 ]
 
 # cargo-fuzz targets require nightly Rust; exclude them from the stable
@@ -257,11 +204,6 @@ erly-types = { path = "crates/erly-types", version = "0.1.0-dev" }
 # Distribution cookie reader: reads ~/.erlang.cookie (OTP auth.erl semantics)
 # and creates one on first use via ensure_default. Consumed by dreamvm-cli
 # daemon to fall back when no cookie is configured explicitly.
-# Erlang cookie and EPMD client/host adapters.
-erly-epmd = { path = "crates/erly-epmd" }
-# io_lib:format/2 / fwrite/2 / write/1,2 renderer (boot-path I/O
-# primitive; supersedes the io_format.rs subset in dreamvm-bif-erlang).
-erly-io-lib = { path = "crates/erly-io-lib" }
 # erly-file's PosixError taxonomy + #file_info{} typed shapes
 # (consumed by dreamvm-bif-file for the prim_file:* reply construction).
 erly-file = { path = "crates/erly-file" }
@@ -271,14 +213,6 @@ erly-file-host-core = { path = "crates/erly-file-host-core" }
 # Phase 1 tempdir support for dreamvm-bif-file dev-deps.
 tempfile = "3"
 erly-system-info = { path = "crates/erly-system-info" }
-erly-erl-ast = { path = "crates/erly-erl-ast" }
-erly-types = { path = "crates/erly-types" }
-erly-spec = { path = "crates/erly-spec" }
-erly-spec-lower = { path = "crates/erly-spec-lower" }
-erly-elixir-dbgi = { path = "crates/erly-elixir-dbgi" }
-erly-elixir-spec = { path = "crates/erly-elixir-spec" }
-erly-gleam-cache = { path = "crates/erly-gleam-cache" }
-erly-behaviours = { path = "crates/erly-behaviours" }
 
 # Build-time and runtime workspace deps. New entries land here as
 # crates require them; pinning is policy and the rationale belongs in
@@ -329,9 +263,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 # Erlang distribution protocol, RPC, inet_opts, pools, and transports.
-erly-dist = { path = "crates/erly-dist" }
+erly-dist = { path = "crates/erly-dist", version = "0.1.0-dev" }
 # OTP erl_crash.dump text reader, encoder, and structured CBOR schemas.
-erly-crashdump = { path = "crates/erly-crashdump" }
+erly-crashdump = { path = "crates/erly-crashdump", version = "0.1.0-dev" }
 erly-node-substrate = { path = "crates/erly-node-substrate" }
 # Substrate-generic gen_server core. DREAM is a bring-your-own-
 # runtime consumer -- it links the core directly (NOT the erly-genserver-

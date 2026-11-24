@@ -782,3 +782,48 @@ mod stalled_peer {
         assert!(rx.await.is_ok(), "the waker is drained on close");
     }
 }
+
+#[tokio::test]
+async fn async_rpc_client_drives_borrowed_query_call_with_default_error() {
+    use erly_dist::tokio::rpc::{AsyncRpcClient, QueryCall, RpcCallEnvelope};
+
+    struct PingQuery;
+
+    #[derive(Debug)]
+    struct QueryDecodeError;
+
+    impl From<QueryDecodeError> for DriveError<erly_otp_harness::mock_async::MockAsyncError> {
+        fn from(_: QueryDecodeError) -> Self {
+            DriveError::DriverGone { label: "decode" }
+        }
+    }
+
+    impl QueryCall for PingQuery {
+        type Output = erly_symbols::Atom;
+        type Error = QueryDecodeError;
+
+        fn encode(&self) -> RpcCallEnvelope {
+            RpcCallEnvelope {
+                module: atom("net_adm"),
+                function: atom("ping"),
+                args: vec![],
+            }
+        }
+
+        fn decode(reply: Term) -> Result<Self::Output, Self::Error> {
+            match &reply {
+                Term::Atom(a) => Ok(a.clone()),
+                _ => Err(QueryDecodeError),
+            }
+        }
+    }
+
+    let (adapter, _sent) =
+        MockAsyncAdapter::new(vec![Term::Atom(atom("pong")), Term::Atom(atom("pong"))]);
+    let client: AsyncRpcClient<MockAsyncAdapter> = AsyncRpcClient::spawn(adapter, mock_rpc());
+    let query = PingQuery;
+
+    assert_eq!(client.call_query(&query).await.unwrap(), atom("pong"));
+    assert_eq!(client.call_stateless(&query).await.unwrap(), atom("pong"));
+    assert!(client.shutdown().await.clean);
+}

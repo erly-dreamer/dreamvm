@@ -38,9 +38,9 @@
 //! neutrality: the same codec works under blocking I/O, tokio, or any
 //! custom transport.
 //!
-//! If you do not need direct protocol control, use
-//! `erly-epmd-blocking` (blocking) or `erly-epmd-tokio` (async),
-//! which own the socket and drive the codec for you.
+//! If you do not need direct protocol control, enable the `blocking`
+//! ([`blocking`]) or `tokio` ([`tokio`]) feature, which own the socket
+//! and drive the codec for you.
 //!
 //! ## Main entry points
 //!
@@ -59,16 +59,16 @@
 //! - [`best_version`] - compute the negotiated distribution protocol
 //!   version from the local and peer version ranges.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-epmd-blocking` - blocking EPMD client over `std::net` TCP.
-//! - `erly-epmd-tokio` - async EPMD client over tokio TCP.
-//! - `erly-epmd-host-core` - the sans-io server-side EPMD daemon,
-//!   this crate's counterpart: it decodes the requests this crate
-//!   encodes and encodes the responses this crate decodes.
-//! - `erly-epmd-host-tokio` - tokio driver for that daemon: accepts
-//!   TCP connections, strips the length prefix, and drives it.
-//! - `erly-erldist` - the distribution protocol codec that consumes
+//! - [`blocking`] (`feature = "blocking"`) - blocking EPMD client over `std::net` TCP.
+//! - [`tokio`] (`feature = "tokio"`) - async EPMD client over tokio TCP.
+//! - [`host`] (`feature = "host"`) - the sans-io server-side EPMD daemon,
+//!   this module's counterpart: it decodes the requests the client codec
+//!   encodes and encodes the responses it decodes.
+//! - [`tokio::host`] (`features = ["host", "tokio"]`) - tokio driver for that
+//!   daemon: accepts TCP connections, strips the length prefix, and drives it.
+//! - `erly-dist` - the distribution protocol crate that consumes
 //!   the port and creation values this crate returns.
 //!
 //! ## Runtime stance

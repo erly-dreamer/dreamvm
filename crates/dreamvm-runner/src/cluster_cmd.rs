@@ -20,7 +20,7 @@
 //! - `cluster status <peer> --name <self> --cookie <c> [--epmd-address A]`
 //!   dials `<peer>` and queries it via OTP `rpc:call` for connected nodes, hidden
 //!   nodes, and uptime.
-//!   Uses `erly-rpc-tokio`'s `AsyncClient` to drive the dist connection directly
+//!   Uses `erly_dist::tokio::rpc::AsyncClient` to drive the dist connection directly
 //!   without a running DREAM scheduler, matching the `erly-code-tokio` pattern.
 //!
 //! Attaching to a live daemon to read its full pool (a control-plane RPC) is a
@@ -635,7 +635,7 @@ fn format_uptime(ms: u64) -> String {
 /// `cluster status`: connect to a peer and query it via OTP `rpc:call` for
 /// connected nodes, hidden nodes, and VM uptime.
 ///
-/// Uses `erly-rpc-tokio`'s `AsyncClient` to drive the dist connection directly
+/// Uses `erly_dist::tokio::rpc::AsyncClient` to drive the dist connection directly
 /// (no local DREAM scheduler required). Pattern mirrors `erly-code-tokio`.
 ///
 /// # OTP citations
@@ -648,7 +648,7 @@ fn format_uptime(ms: u64) -> String {
 async fn probe_status(args: ProbeArgs) -> u8 {
     // Connect as a hidden transient node (no Published flag, so the prober
     // does not pollute the peer's `nodes/0`) and drive the connection with the
-    // erly-rpc-tokio AsyncClient, bypassing DreamNode.
+    // erly_dist::tokio::rpc::AsyncClient, bypassing DreamNode.
     let client = match connect_rpc_client(
         &args.name,
         &args.peer,

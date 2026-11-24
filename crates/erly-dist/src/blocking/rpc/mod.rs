@@ -125,15 +125,17 @@ pub mod client;
 mod drive;
 
 pub use blocking_error::BlockingError;
-pub use client::{BlockingClient, DEFAULT_RPC_TIMEOUT, RunRpcError};
+pub use client::{BlockingClient, BlockingRpcClient, DEFAULT_RPC_TIMEOUT, RunRpcError};
 pub use drive::{DriveError, drive};
 
 // Re-export the types a wrapper crate is handed by this tier, so it does
-// not also have to depend on erly-rpc / erly-erldist /
-// erly-erldist-blocking / erly-etf / erly-symbols directly. Mirrors the
-// block `erly-rpc-tokio` already carries for the async driver tier.
+// not also have to depend on erly-etf / erly-symbols directly. Mirrors the
+// block `crate::tokio::rpc` carries for the async driver tier.
 pub use crate::blocking::{ConnectOptions, DistBlockingError, DistConnection};
-pub use crate::rpc::{PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, ZeroCreation};
+pub use crate::rpc::{
+    PendingId, QueryCall, Rpc, RpcCall, RpcCallEnvelope, RpcCast, RpcEnvelope,
+    StatelessRpcEnvelope, ZeroCreation,
+};
 pub use crate::{Adapter, HandshakeIdentity, PeerInfo};
 pub use erly_etf::Term;
 pub use erly_symbols::{NodeName, Pid};

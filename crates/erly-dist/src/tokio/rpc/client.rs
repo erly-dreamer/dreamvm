@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use crate::AsyncAdapter;
-use crate::rpc::{ErpcOptions, PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, Status};
+use crate::rpc::{ErpcOptions, PendingId, QueryCall, Rpc, RpcCall, RpcCast, RpcEnvelope, Status};
 use ::tokio::sync::{mpsc, oneshot};
 use ::tokio::task::JoinHandle;
 use erly_etf::Term;
@@ -47,6 +47,9 @@ where
     rpc_timeout: Duration,
     _marker: PhantomData<fn() -> (A, E)>,
 }
+
+/// Type alias for [`AsyncClient`], defaulting `E` to [`DriveError<A::Error>`].
+pub type AsyncRpcClient<A, E = DriveError<<A as AsyncAdapter>::Error>> = AsyncClient<A, E>;
 
 impl<A, E> AsyncClient<A, E>
 where
@@ -136,6 +139,54 @@ where
         let label = env.label;
         let reply = self.run_rpc_with_timeout(env, timeout).await?;
         C::decode_reply(reply, label).map_err(E::from)
+    }
+
+    /// Drive a borrowed stateless [`QueryCall`] round trip with the client's
+    /// configured [`rpc_timeout`](Self::rpc_timeout) and decode its reply.
+    pub async fn call_query<C>(&self, query: &C) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        self.call_query_with_timeout(query, self.rpc_timeout).await
+    }
+
+    /// Drive a borrowed stateless [`QueryCall`] round trip with an explicit
+    /// per-call `timeout` and decode its reply.
+    pub async fn call_query_with_timeout<C>(
+        &self,
+        query: &C,
+        timeout: Duration,
+    ) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        let env = query.encode().into_wire_envelope(query.label());
+        let reply = self.run_rpc_with_timeout(env, timeout).await?;
+        C::decode(reply).map_err(E::from)
+    }
+
+    /// Alias for [`AsyncClient::call_query`].
+    pub async fn call_stateless<C>(&self, query: &C) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        self.call_query(query).await
+    }
+
+    /// Alias for [`AsyncClient::call_query_with_timeout`].
+    pub async fn call_stateless_with_timeout<C>(
+        &self,
+        query: &C,
+        timeout: Duration,
+    ) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        self.call_query_with_timeout(query, timeout).await
     }
 
     /// Run one RPC round trip with an explicit per-call `timeout`.

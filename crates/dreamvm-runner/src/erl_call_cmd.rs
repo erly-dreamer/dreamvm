@@ -6,7 +6,7 @@
 //! it as the shell's way into a live BEAM: `erl_call -sname mynode -a 'erlang
 //! node []'`. DREAM reproduces the **command-line surface and behaviour**, not
 //! the C implementation: the connection is a real dist handshake driven by
-//! `erly-erldist-tokio`, and the request is a real `rex` `rpc:call`.
+//! `erly_dist::tokio`, and the request is a real `rex` `rpc:call`.
 //!
 //! Everything a script can observe is part of the contract, so all three
 //! channels are reproduced from `lib/erl_interface/src/prog/erl_call.c`:

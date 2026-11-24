@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use crate::blocking::{Adapter, ConnectOptions, DistConnection};
-use crate::rpc::{LocalCaller, Rpc, RpcCall, RpcCast, RpcEnvelope};
+use crate::rpc::{LocalCaller, QueryCall, Rpc, RpcCall, RpcCast, RpcEnvelope};
 use crate::{HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_symbols::{NodeName, Pid};
@@ -85,6 +85,9 @@ pub struct BlockingClient<A: Adapter, E: BlockingError> {
     // bounds on `E`.
     _marker: PhantomData<fn() -> E>,
 }
+
+/// Type alias for [`BlockingClient`].
+pub type BlockingRpcClient<A, E> = BlockingClient<A, E>;
 
 impl<E: BlockingError> BlockingClient<DistConnection, E> {
     /// Connect to a remote BEAM node and prepare for RPC.
@@ -206,6 +209,54 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
         let label = env.label;
         let reply = self.run_rpc_with_timeout(env, timeout)?;
         C::decode_reply(reply, label).map_err(E::from)
+    }
+
+    /// Drive a borrowed stateless [`QueryCall`] round-trip with the client's
+    /// configured [`BlockingClient::rpc_timeout`] and decode its reply.
+    pub fn call_query<C>(&mut self, query: &C) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        self.call_query_with_timeout(query, self.rpc_timeout)
+    }
+
+    /// Drive a borrowed stateless [`QueryCall`] round-trip with an explicit
+    /// per-call `timeout` and decode its reply.
+    pub fn call_query_with_timeout<C>(
+        &mut self,
+        query: &C,
+        timeout: Duration,
+    ) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        let env = query.encode().into_wire_envelope(query.label());
+        let reply = self.run_rpc_with_timeout(env, timeout)?;
+        C::decode(reply).map_err(E::from)
+    }
+
+    /// Alias for [`BlockingClient::call_query`].
+    pub fn call_stateless<C>(&mut self, query: &C) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        self.call_query(query)
+    }
+
+    /// Alias for [`BlockingClient::call_query_with_timeout`].
+    pub fn call_stateless_with_timeout<C>(
+        &mut self,
+        query: &C,
+        timeout: Duration,
+    ) -> Result<C::Output, E>
+    where
+        C: QueryCall,
+        E: From<C::Error>,
+    {
+        self.call_query_with_timeout(query, timeout)
     }
 
     /// Send a fire-and-forget legacy `rpc:cast` over the underlying adapter.

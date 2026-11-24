@@ -3,8 +3,8 @@
 //! Encodes typed RPC requests as [`crate::DistMessage`] values and
 //! matches inbound [`crate::DistEvent`] replies back to the pending
 //! caller. Owns no sockets, no timers, no runtime; the caller drives the
-//! underlying connection (typically via `erly-erldist-blocking` or
-//! `erly-erldist-tokio`) and feeds the codec dist events as they arrive.
+//! underlying connection (typically via [`crate::blocking`] or
+//! [`crate::tokio`]) and feeds the codec dist events as they arrive.
 //!
 //! ## Quick start
 //!
@@ -64,9 +64,9 @@
 //!
 //! If you are coming from Rust and have not worked with BEAM distribution:
 //! every wire value below is an Erlang term, modelled here by
-//! [`erly_etf::Term`]. The `DistMessage` and `DistEvent` types this crate
-//! produces and consumes are the same ones `erly-erldist` uses for raw
-//! node-to-node traffic; `erly-rpc` is a typed layer above them.
+//! [`erly_etf::Term`]. The `DistMessage` and `DistEvent` types this module
+//! produces and consumes are the same ones [`crate`] uses for raw
+//! node-to-node traffic; [`crate::rpc`] is a typed layer above them.
 //!
 //! ## Main types
 //!
@@ -86,11 +86,11 @@
 //! - [`is_badrpc`] - borrow OTP's `{badrpc, Reason}` envelope reason.
 //! - [`take_badrpc_reason`] - move the reason from an owned envelope.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-erldist` - the distribution protocol codec this crate builds on
+//! - [`crate`] - the distribution protocol codec this module builds on
 //!   (`DistMessage` / `DistEvent` / `Connection`).
-//! - `erly-erldist-blocking` / `erly-erldist-tokio` - runtime clients that
+//! - [`crate::blocking`] / [`crate::tokio`] - runtime clients that
 //!   drive a dist connection end-to-end.
 //! - `erly-supervisor` / `erly-net-kernel` / `erly-global` - sibling
 //!   BIF-codec crates whose encoders return [`RpcEnvelope`].
@@ -124,7 +124,9 @@ mod helpers;
 mod identity;
 mod state;
 
-pub use envelope::{RpcCall, RpcCast, RpcEnvelope};
+pub use envelope::{
+    QueryCall, RpcCall, RpcCallEnvelope, RpcCast, RpcEnvelope, StatelessRpcEnvelope,
+};
 pub use error::SpawnNotNegotiated;
 pub use helpers::{is_badrpc, take_badrpc_reason};
 pub use identity::{LocalCaller, ZeroCreation};

@@ -63,3 +63,79 @@ impl RpcCast for RpcEnvelope {
         self
     }
 }
+
+/// Borrowed stateless RPC call envelope carrying an argument list (`Vec<Term>`).
+///
+/// Used by [`QueryCall`] codecs whose arguments are built as a `Vec<Term>`
+/// rather than a pre-wrapped [`Term`] list. Converts into the wire
+/// [`RpcEnvelope`] via [`RpcCallEnvelope::into_wire_envelope`] or [`From`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcCallEnvelope {
+    /// The module to invoke on the remote node.
+    pub module: Atom,
+    /// The function to invoke.
+    pub function: Atom,
+    /// Call arguments in order (encoded as an Erlang proper list on the wire).
+    pub args: Vec<Term>,
+}
+
+/// Type alias for [`RpcCallEnvelope`].
+pub type StatelessRpcEnvelope = RpcCallEnvelope;
+
+impl RpcCallEnvelope {
+    /// Construct a new borrowed-query RPC envelope.
+    pub fn new(module: Atom, function: Atom, args: Vec<Term>) -> Self {
+        Self {
+            module,
+            function,
+            args,
+        }
+    }
+
+    /// Convert this `Vec<Term>` envelope into a wire [`RpcEnvelope`] with `label`.
+    pub fn into_wire_envelope(self, label: &'static str) -> RpcEnvelope {
+        let args = if self.args.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements: self.args,
+                tail: Box::new(Term::Nil),
+            }
+        };
+        RpcEnvelope {
+            module: self.module,
+            function: self.function,
+            args,
+            label,
+        }
+    }
+}
+
+impl From<RpcCallEnvelope> for RpcEnvelope {
+    fn from(value: RpcCallEnvelope) -> Self {
+        value.into_wire_envelope("rpc:call")
+    }
+}
+
+/// Borrowed stateless RPC query codec paired with a context-free reply decoder.
+///
+/// Unlike [`RpcCall`] (which consumes `self` and threads a static `label` into
+/// `decode_reply`), [`QueryCall`] borrows `&self` to produce an
+/// [`RpcCallEnvelope`] and decodes the reply [`Term`] directly.
+pub trait QueryCall {
+    /// Decoded value returned when the peer's reply matches the expected shape.
+    type Output;
+    /// Codec-level decode or `{badrpc, Reason}` error type.
+    type Error;
+
+    /// Diagnostic call label surfaced on transport/timeout errors.
+    fn label(&self) -> &'static str {
+        "rpc:call"
+    }
+
+    /// Encode this query into an [`RpcCallEnvelope`].
+    fn encode(&self) -> RpcCallEnvelope;
+
+    /// Decode the peer's reply [`Term`].
+    fn decode(reply: Term) -> Result<Self::Output, Self::Error>;
+}
