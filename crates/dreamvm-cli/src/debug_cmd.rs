@@ -463,6 +463,7 @@ pub(crate) fn dispatch(args: DebugArgs) -> ExitCode {
 struct DapSliceCheckpoint {
     turn: usize,
     is_breakpoint: bool,
+    in_place_valid: bool,
     world_fingerprint: u64,
     run_queue: VecDeque<u32>,
     timer_wheel: LocalTimerWheel,
@@ -771,29 +772,7 @@ impl DapSession {
                 self.step_and_emit_stop(&mut out);
             }
             "continue" | "next" => {
-                // Thaw active leases on the debugged actor and step!
-                let leases: Vec<u64> = self
-                    .cluster
-                    .dir
-                    .debug_freezes
-                    .active_leases()
-                    .into_iter()
-                    .map(|l| l.lease_id)
-                    .collect();
-                for lid in leases {
-                    if let Some(lease) = self.cluster.dir.debug_freezes.thaw_lease(lid) {
-                        let suspender =
-                            dreamvm_core_exec::dream_debug::lease_suspender_word(lease.lease_id);
-                        for p in lease.frozen_pids {
-                            let _ = self.cluster.dir.send_signal(
-                                p,
-                                dreamvm_core_actor::SignalEnvelope::Suspend(
-                                    dreamvm_core_actor::SuspendSignal::Demonitor { suspender },
-                                ),
-                            );
-                        }
-                    }
-                }
+                self.thaw_dap_suspensions();
                 let seq = self.next_seq();
                 out.push(json!({
                     "seq": seq,
@@ -971,19 +950,25 @@ impl DapSession {
 
     fn capture_dap_slice_checkpoint(&mut self, is_breakpoint_stop: bool) {
         let shard = &self.cluster.shards[0];
-        if shard.has_pending_inbox_work() || shard.has_pending_outbox() {
-            return;
-        }
+        let mut in_place_valid = !shard.has_pending_inbox_work() && !shard.has_pending_outbox();
         let mut actors = Vec::new();
-        for (slot_idx, slot_opt) in shard.slots.iter().enumerate() {
-            if let Some(actor) = slot_opt.as_ref() {
-                let Some(cp) = actor.capture_slice_checkpoint() else {
-                    return;
-                };
-                actors.push((slot_idx as u32, cp));
+        if in_place_valid {
+            for (slot_idx, slot_opt) in shard.slots.iter().enumerate() {
+                if let Some(actor) = slot_opt.as_ref() {
+                    if let Some(cp) = actor.capture_slice_checkpoint() {
+                        actors.push((slot_idx as u32, cp));
+                    } else {
+                        in_place_valid = false;
+                        actors.clear();
+                        break;
+                    }
+                }
+            }
+            if actors.is_empty() {
+                in_place_valid = false;
             }
         }
-        if actors.is_empty() {
+        if !in_place_valid && !is_breakpoint_stop {
             return;
         }
         let world_fingerprint = self.cluster.dir.world_state_fingerprint();
@@ -991,6 +976,7 @@ impl DapSession {
             && last.turn == self.dap_turn_cursor
         {
             last.is_breakpoint |= is_breakpoint_stop;
+            last.in_place_valid = in_place_valid;
             last.world_fingerprint = world_fingerprint;
             last.run_queue = shard.run_queue.clone();
             last.timer_wheel = shard.timer_wheel.clone();
@@ -1003,11 +989,64 @@ impl DapSession {
         self.dap_checkpoints.push(DapSliceCheckpoint {
             turn: self.dap_turn_cursor,
             is_breakpoint: is_breakpoint_stop,
+            in_place_valid,
             world_fingerprint,
             run_queue: shard.run_queue.clone(),
             timer_wheel: shard.timer_wheel.clone(),
             actors,
         });
+    }
+
+    fn thaw_dap_suspensions(&mut self) {
+        let leases: Vec<u64> = self
+            .cluster
+            .dir
+            .debug_freezes
+            .active_leases()
+            .into_iter()
+            .map(|l| l.lease_id)
+            .collect();
+        for lid in leases.iter().copied() {
+            if let Some(lease) = self.cluster.dir.debug_freezes.thaw_lease(lid) {
+                let suspender =
+                    dreamvm_core_exec::dream_debug::lease_suspender_word(lease.lease_id);
+                for p in lease.frozen_pids {
+                    let _ = self.cluster.dir.send_signal(
+                        p,
+                        dreamvm_core_actor::SignalEnvelope::Suspend(
+                            dreamvm_core_actor::SuspendSignal::Demonitor { suspender },
+                        ),
+                    );
+                }
+            }
+        }
+        self.active_leases.clear();
+
+        let mut extra_suspenders: Vec<(RawWord, RawWord)> = Vec::new();
+        for shard in &self.cluster.shards {
+            for actor in shard.slots.iter().flatten() {
+                if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+                    for &suspender in &cold.suspended_by {
+                        extra_suspenders.push((actor.hot.pid, suspender));
+                    }
+                }
+            }
+        }
+        for (pid, suspender) in &extra_suspenders {
+            let _ = self.cluster.dir.send_signal(
+                *pid,
+                dreamvm_core_actor::SignalEnvelope::Suspend(
+                    dreamvm_core_actor::SuspendSignal::Demonitor {
+                        suspender: *suspender,
+                    },
+                ),
+            );
+        }
+        if !leases.is_empty() || !extra_suspenders.is_empty() {
+            for shard in &mut self.cluster.shards {
+                shard.drain_spawns_and_signals();
+            }
+        }
     }
 
     fn restore_previous_dap_checkpoint(&mut self, breakpoint_only: bool) -> bool {
@@ -1039,8 +1078,8 @@ impl DapSession {
         }
         self.active_leases.clear();
 
-        let can_restore_in_place = self.cluster.dir.world_state_fingerprint()
-            == cp.world_fingerprint
+        let can_restore_in_place = cp.in_place_valid
+            && self.cluster.dir.world_state_fingerprint() == cp.world_fingerprint
             && !self.cluster.shards[0].has_pending_inbox_work()
             && !self.cluster.shards[0].has_pending_outbox()
             && self.cluster.shards[0]
@@ -1111,6 +1150,7 @@ impl DapSession {
         }
         self.dap_turn_cursor = 0;
         for _ in 0..cp.turn {
+            self.thaw_dap_suspensions();
             if !self.cluster.step_one_cluster_turn(1_000) {
                 break;
             }

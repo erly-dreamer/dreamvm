@@ -37,7 +37,7 @@ const REPLAY_BISECT_ERL: &str = r#"-module(wave_f_replay_mod).
     dap_stepping_entry/0,
     dap_helper/1,
     sim_peer_entry/0,
-    multinode_entry/0
+    multinode_entry/0, dap_spawning_entry/0
 ]).
 
 peer_responder() ->
@@ -104,6 +104,14 @@ multinode_entry() ->
     after 100 ->
         erlang:error(first_rpc_failed)
     end.
+
+dap_spawning_entry() ->
+    A = dap_helper(1),
+    _C1 = spawn(fun() -> ok end),
+    B = dap_helper(A + 2),
+    _C2 = spawn(fun() -> ok end),
+    C = dap_helper(B + 3),
+    C.
 "#;
 
 fn compile_erl_to_dir(erl_src: &str, mod_name: &str, out_dir: &Path) -> std::path::PathBuf {
@@ -287,7 +295,9 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         json!({ "seq": 5, "type": "request", "command": "continue", "arguments": {} }),
         json!({ "seq": 6, "type": "request", "command": "stepBack", "arguments": {} }),
         json!({ "seq": 7, "type": "request", "command": "stackTrace", "arguments": { "threadId": 1 } }),
-        json!({ "seq": 8, "type": "request", "command": "disconnect", "arguments": {} }),
+        json!({ "seq": 8, "type": "request", "command": "continue", "arguments": {} }),
+        json!({ "seq": 9, "type": "request", "command": "continue", "arguments": {} }),
+        json!({ "seq": 10, "type": "request", "command": "disconnect", "arguments": {} }),
     ];
     let mut stdin_payload = Vec::new();
     for req in &dap_requests {
@@ -322,6 +332,97 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
             .iter()
             .any(|f| f["command"] == "stepBack" && f["success"] == true),
         "DAP stepBack must succeed via ActorSliceCheckpoint restore: {dap_frames:?}"
+    );
+    let bp_stops = dap_frames
+        .iter()
+        .filter(|f| f["event"] == "stopped" && f["body"]["reason"] == "breakpoint")
+        .count();
+    assert_eq!(
+        bp_stops, 3,
+        "continue after in-place stepBack must thaw checkpoint-restored suspension and hit second breakpoint again: {dap_frames:?}"
+    );
+    let cont_after_step_back_idx = dap_frames
+        .iter()
+        .position(|f| f["type"] == "response" && f["request_seq"] == 8)
+        .expect("continue response for seq 8");
+    assert_eq!(
+        dap_frames[cont_after_step_back_idx + 1]["event"],
+        "stopped",
+        "frame right after post-stepBack continue must be stopped (not terminated): {dap_frames:?}"
+    );
+    assert_eq!(
+        dap_frames[cont_after_step_back_idx + 1]["body"]["reason"],
+        "breakpoint",
+        "post-stepBack continue must stop on breakpoint: {dap_frames:?}"
+    );
+
+    // 5. Verify DAP replay-from-launch fallback over intermediate breakpoints when world_state_fingerprint changes:
+    let fallback_requests = [
+        json!({ "seq": 1, "type": "request", "command": "initialize", "arguments": {} }),
+        json!({
+            "seq": 2,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "beamPath": tmp.path().to_str().unwrap(),
+                "module": "wave_f_replay_mod",
+                "function": "dap_spawning_entry"
+            }
+        }),
+        json!({
+            "seq": 3,
+            "type": "request",
+            "command": "setBreakpoints",
+            "arguments": {
+                "source": { "name": "wave_f_replay_mod.erl" },
+                "breakpoints": [{ "line": 48 }]
+            }
+        }),
+        json!({ "seq": 4, "type": "request", "command": "configurationDone", "arguments": {} }),
+        json!({ "seq": 5, "type": "request", "command": "continue", "arguments": {} }),
+        json!({ "seq": 6, "type": "request", "command": "continue", "arguments": {} }),
+        json!({ "seq": 7, "type": "request", "command": "stepBack", "arguments": {} }),
+        json!({ "seq": 8, "type": "request", "command": "continue", "arguments": {} }),
+        json!({ "seq": 9, "type": "request", "command": "continue", "arguments": {} }),
+        json!({ "seq": 10, "type": "request", "command": "disconnect", "arguments": {} }),
+    ];
+    let mut fb_stdin = Vec::new();
+    for req in &fallback_requests {
+        let body = serde_json::to_vec(req).unwrap();
+        fb_stdin.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        fb_stdin.extend_from_slice(&body);
+    }
+    let fb_out = cargo_bin_cmd!("dreamvm")
+        .args(["debug", "dap", "--stdio"])
+        .write_stdin(fb_stdin)
+        .output()
+        .expect("debug dap fallback");
+    assert!(
+        fb_out.status.success(),
+        "dap fallback stderr: {}",
+        String::from_utf8_lossy(&fb_out.stderr)
+    );
+    let mut fb_reader = Cursor::new(&fb_out.stdout);
+    let mut fb_frames = Vec::new();
+    while let Ok(Some(val)) = read_framed_json(&mut fb_reader) {
+        fb_frames.push(val);
+    }
+    let fb_bp_stops = fb_frames
+        .iter()
+        .filter(|f| f["event"] == "stopped" && f["body"]["reason"] == "breakpoint")
+        .count();
+    assert_eq!(
+        fb_bp_stops, 4,
+        "replay-from-launch fallback must thaw intermediate BP #1, land on BP #2, and hit BP #3 on continue: {fb_frames:?}"
+    );
+    let fb_term_resp_idx = fb_frames
+        .iter()
+        .position(|f| f["type"] == "response" && f["request_seq"] == 9)
+        .expect("final continue response for seq 9");
+    assert_eq!(
+        fb_frames[fb_term_resp_idx + 1]["event"],
+        "terminated",
+        "second continue after fallback stepBack to BP #2 must terminate after BP #3 (proving fallback did not stall on BP #1): {fb_frames:?}"
     );
 }
 
