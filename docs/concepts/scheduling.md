@@ -79,9 +79,10 @@ opaque until they return, so DREAM monitors them at the boundary:
 - Work that blocks or exceeds sub-millisecond latency belongs on a dirty
   scheduler, an async process, or a dedicated thread process.
 - For deterministic simulation (`dreamvm test --sim`), DREAM uses cooperative
-  virtual-clock scheduling (`IsolateFuelBudget` and fixed reduction rules)
-  without reading host wall clocks, and shrinks multi-node failure schedules via
-  `ddmin` and preemption coalescing.
+  virtual-clock scheduling (`SimCluster` and fixed reduction rules) without
+  reading host wall clocks, and shrinks multi-node failure schedules via `ddmin`
+  and preemption coalescing. Separate in-process `SandboxedIsolate` instances
+  enforce hard reduction caps through `IsolateFuelBudget`.
 
 ## Three homes because Rust suspends three ways
 

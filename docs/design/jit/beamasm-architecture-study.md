@@ -8,11 +8,11 @@ citations and transfer verdicts are unchanged reference. Treat "DREAM should
 adopt", "in-flight", and "#55" language as the study's recommendations at
 time of writing, not as a statement that the work has landed.
 
-Design study, 2026-07-10 (lane GD, task #71). Foundation for
-`gate2-capability-map.md` and `gate2-jit-program.md`. Every "BeamAsm does X"
-claim below is cited relative to the OTP source tree at `file:line`; the load-bearing
-GC claim (section 2) was independently re-verified against the source. No
-fabrication from memory (stewardship rule).
+Design study, 2026-07-10 (historical BeamAsm survey retained as OTP 29 JIT
+reference material). Every "BeamAsm does X" claim below is cited relative to the
+OTP source tree at `file:line`; the load-bearing GC claim (section 2) was
+independently re-verified against the source. No fabrication from memory
+(stewardship rule).
 
 Scope: BeamAsm is OTP 29's default amd64-Linux JIT (`emu_flavor=jit`,
 `emu_type=opt`), the actual reference every DREAM perf ratio is measured
@@ -218,7 +218,7 @@ GC to avoid arena exhaustion), DREAM would owe either a yield-before-exhaustion
 check (BeamAsm's fused `lea HTOP+N; cmp E; jbe` limit check, but yielding
 instead of collecting) or the full materialisation discipline. This is a real
 constraint on the module-level end-goal and is carried as a correctness gate in
-`gate2-jit-program.md`, not a blocker.
+`dreamvm-core-jit`, not a blocker.
 
 **Verdict: TRANSFERS, and DREAM's slot-boundary GC makes it a non-problem for
 the current region model.** The "GC safepoints" step in the crate doc's old
@@ -403,9 +403,9 @@ global epoch + baked-FuncId + whole-cache-clear:
   target's slot points at a JIT->interpreter trampoline (BeamAsm's `not_loaded`
   arm routes to `error_handler` the same way, `export.h:88`).
 
-This dispatch-table adoption is the FOUNDATION increment in
-`gate2-jit-program.md`, because the corpus data (section below and the capability
-map) says cross-module is 71.6% of what DREAM's JIT cannot admit.
+This dispatch-table adoption (`ExportIC` in `dreamvm-core-code`) is the
+foundation increment because the corpus data (section below) shows cross-module
+calls dominate real workloads.
 
 ---
 
