@@ -687,8 +687,12 @@ impl From<dreamvm_resources::os_signal::SetError> for TrapSignalError {
     fn from(error: dreamvm_resources::os_signal::SetError) -> Self {
         match error {
             dreamvm_resources::os_signal::SetError::NotOwner => Self::NotOwner,
-            dreamvm_resources::os_signal::SetError::Uncatchable(signal) => Self::Uncatchable(signal),
-            dreamvm_resources::os_signal::SetError::Unsupported(signal) => Self::Unsupported(signal),
+            dreamvm_resources::os_signal::SetError::Uncatchable(signal) => {
+                Self::Uncatchable(signal)
+            }
+            dreamvm_resources::os_signal::SetError::Unsupported(signal) => {
+                Self::Unsupported(signal)
+            }
             dreamvm_resources::os_signal::SetError::Install(error) => Self::Install(error),
         }
     }
@@ -1048,7 +1052,8 @@ where
                         .get(idx + 2)
                         .and_then(|w| w.as_atom())
                         .and_then(|id| atom_name_of(atoms, id))
-                    && let Some(signal) = dreamvm_resources::os_signal::OsSignal::from_set_signal_name(&name)
+                    && let Some(signal) =
+                        dreamvm_resources::os_signal::OsSignal::from_set_signal_name(&name)
                 {
                     return RawClass::Signal(signal);
                 }

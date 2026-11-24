@@ -420,10 +420,10 @@ rewrite_beam_batch(
     GrainType,
     Module,
     TargetSchema,
-    [{RawIdBin, Epoch, SnapOpt, JournalItems} | Rest],
+    [{RawIdBin, IdTerm, Epoch, SnapOpt, JournalItems} | Rest],
     Acc
 ) ->
-    case upcast_rewrite_item(Module, TargetSchema, SnapOpt, JournalItems) of
+    case upcast_rewrite_item(Module, IdTerm, TargetSchema, SnapOpt, JournalItems) of
         {ok, UpSnapOpt, UpJournal} ->
             case
                 '__bif_rewrite_commit_item__'(
@@ -441,11 +441,16 @@ rewrite_beam_batch(
             Err
     end.
 
-upcast_rewrite_item(Module, TargetSchema, SnapOpt, JournalItems) ->
+upcast_rewrite_item(Module, IdTerm, TargetSchema, SnapOpt, JournalItems) ->
     SnapRes =
         case SnapOpt of
-            none ->
+            none when JournalItems =:= [] ->
                 {ok, none};
+            none ->
+                case invoke_activate(Module, IdTerm, fresh) of
+                    {ok, InitState} -> {ok, {some, InitState}};
+                    {error, _} = E -> E
+                end;
             {some, SnapSchema, SnapTerm} ->
                 case upcast_state_chain(Module, SnapSchema, TargetSchema, SnapTerm) of
                     {ok, UpState} -> {ok, {some, UpState}};
@@ -741,6 +746,8 @@ actor_loop(InitToken, Module, ReentrancyMode) ->
                         stop -> ok
                     end;
                 stop ->
+                    ok;
+                stop_zombie ->
                     ok
             end;
         {'$dreamvm_grain_ctrl', evict_zombie} ->

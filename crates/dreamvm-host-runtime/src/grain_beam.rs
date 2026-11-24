@@ -982,9 +982,32 @@ fn deliver_reply_to_beam_caller(
     reply_ref: &DetachedTermSlab,
     outcome: &Result<Vec<u8>, GrainError>,
 ) -> Result<(), GrainError> {
+    deliver_reply_to_beam_caller_with_node(
+        &host.node_name_str(),
+        host.local_creation(),
+        atoms,
+        dir,
+        nodes,
+        caller_pid,
+        reply_ref,
+        outcome,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_reply_to_beam_caller_with_node(
+    node_name: &str,
+    creation: u32,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    caller_pid: RawWord,
+    reply_ref: &DetachedTermSlab,
+    outcome: &Result<Vec<u8>, GrainError>,
+) -> Result<(), GrainError> {
     let approx = outcome.as_ref().map_or(32, |b| b.len().saturating_add(32));
     let mut owner = RegionOwner::with_capacity(approx + reply_ref.words.len() + 32, 0);
-    let local_id = VmIdentity::new(atoms, &host.node_name_str(), host.local_creation());
+    let local_id = VmIdentity::new(atoms, node_name, creation);
 
     let (msg_res, overflow) = owner
         .with_heap_mut(|heap| -> Result<RawWord, GrainError> {
@@ -1804,73 +1827,31 @@ fn create_forwarding_responder(
     nodes: &NodeIdentityTable,
     caller: Option<PendingCaller>,
 ) -> ReplyResponder {
+    let _ = (atoms, dir, nodes);
     match caller {
         Some(PendingCaller::Host(r)) => r,
         Some(PendingCaller::Beam {
             caller_pid,
             reply_ref,
         }) => {
-            #[cfg(feature = "tokio")]
-            if let Some(th) = host.tokio_handle_opt() {
-                let (resp, rx) = ReplyResponder::new_async_pub();
-                let host_name = host.node_name_str();
-                let creation = host.local_creation();
-                let atoms_w = host
-                    .beam
-                    .atoms_weak
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                th.spawn(async move {
-                    if let Ok(res) = rx.await
-                        && let Some(aw) = atoms_w
-                        && let Some(at) = aw.upgrade()
-                        && let Some((_, d, _, n)) = lookup_beam_vm_attachment(&at)
-                    {
-                        let mut owner = RegionOwner::with_capacity(
-                            res.as_ref().map_or(32, |b| b.len() + 64),
-                            0,
-                        );
-                        let local_id = VmIdentity::new(&at, &host_name, creation);
-                        if let Some((Ok(msg_w), ov)) =
-                            owner.with_heap_mut(|heap| -> Result<RawWord, GrainError> {
-                                let ref_w = reply_ref
-                                    .copy_into_heap(heap)
-                                    .map_err(|_| GrainError::GrainNotFound)?;
-                                let val_w = match &res {
-                                    Ok(b) => {
-                                        decode_etf_v131_to_heap(
-                                            b,
-                                            heap,
-                                            &at,
-                                            &n,
-                                            &local_id,
-                                            None,
-                                            EtfDecodeOpts::default(),
-                                        )
-                                        .map_err(|_| GrainError::GrainNotFound)?
-                                        .root
-                                    }
-                                    Err(e) => alloc_error_on_heap_mut(heap, &at, e)?,
-                                };
-                                let tag = RawWord::atom(at.intern("$dreamvm_grain_reply"));
-                                Ok(heap.alloc_tuple(&[tag, ref_w, val_w]))
-                            })
-                        {
-                            let mut mw = msg_w;
-                            if ov.is_some() {
-                                owner.collect_minor(core::slice::from_mut(&mut mw), ov.as_ref());
-                            }
-                            let det = DetachedTerm::from_owner(&mut owner, mw);
-                            deliver_detached_to_pid(&d, caller_pid, det);
-                        }
-                    }
-                });
-                return resp;
-            }
-            let _ = (host, atoms, dir, nodes, caller_pid, reply_ref);
-            let (resp, _) = ReplyResponder::new_sync_pub();
-            resp
+            let host_name = host.node_name_str();
+            let creation = host.local_creation();
+            let atoms_w = host
+                .beam
+                .atoms_weak
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            ReplyResponder::from_callback(move |res| {
+                if let Some(aw) = atoms_w
+                    && let Some(at) = aw.upgrade()
+                    && let Some((_, d, _, n)) = lookup_beam_vm_attachment(&at)
+                {
+                    let _ = deliver_reply_to_beam_caller_with_node(
+                        &host_name, creation, &at, &d, &n, caller_pid, &reply_ref, &res,
+                    );
+                }
+            })
         }
         None => {
             let (resp, _) = ReplyResponder::new_sync_pub();
@@ -2398,7 +2379,6 @@ fn impl_bif_dispatch_call<'call>(
     target_actor
         .last_active_mono_ms
         .store(current_monotonic_ms(), Ordering::Release);
-    let env_id = host.next_seq();
     let caller_entry = PendingCaller::Beam {
         caller_pid: env.self_pid,
         reply_ref: reply_ref_arc,
@@ -2408,21 +2388,36 @@ fn impl_bif_dispatch_call<'call>(
             .cell
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        cell.envelopes.insert(
-            env_id,
-            BeamInboundKind::Call {
-                chain_id: cid,
-                request_id,
-                from_pid: Some(env.self_pid),
-                payload_etf: req_etf,
-                caller: Some(caller_entry),
-            },
-        );
-        if cell.ready {
-            drop(cell);
-            deliver_env_signal_to_actor(&atoms, &dir, target_actor.pid, cid, env_id);
+        if cell.forwarding.is_active() {
+            let env_id = host.next_seq();
+            cell.envelopes.insert(
+                env_id,
+                BeamInboundKind::Call {
+                    chain_id: cid,
+                    request_id,
+                    from_pid: Some(env.self_pid),
+                    payload_etf: req_etf,
+                    caller: Some(caller_entry),
+                },
+            );
+            if cell.ready {
+                drop(cell);
+                deliver_env_signal_to_actor(&atoms, &dir, target_actor.pid, cid, env_id);
+            } else {
+                cell.pre_ready_env_ids.push((cid, env_id));
+            }
         } else {
-            cell.pre_ready_env_ids.push((cid, env_id));
+            let resp = create_forwarding_responder(&host, &atoms, &dir, &nodes, Some(caller_entry));
+            drop(cell);
+            host.enqueue_envelope_to_beam_actor(
+                &target_actor,
+                GrainEnvelope::Call {
+                    chain_id: cid,
+                    request_id,
+                    payload: req_etf,
+                    reply: resp,
+                },
+            );
         }
     }
 
@@ -2512,21 +2507,32 @@ fn impl_bif_dispatch_cast<'call>(
     actor
         .last_active_mono_ms
         .store(current_monotonic_ms(), Ordering::Release);
-    let env_id = host.next_seq();
     {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        cell.envelopes.insert(
-            env_id,
-            BeamInboundKind::Cast {
-                chain_id: cid,
-                payload_etf: msg_etf,
-            },
-        );
-        if cell.ready {
-            drop(cell);
-            deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, env_id);
+        if cell.forwarding.is_active() {
+            let env_id = host.next_seq();
+            cell.envelopes.insert(
+                env_id,
+                BeamInboundKind::Cast {
+                    chain_id: cid,
+                    payload_etf: msg_etf,
+                },
+            );
+            if cell.ready {
+                drop(cell);
+                deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, env_id);
+            } else {
+                cell.pre_ready_env_ids.push((cid, env_id));
+            }
         } else {
-            cell.pre_ready_env_ids.push((cid, env_id));
+            drop(cell);
+            host.enqueue_envelope_to_beam_actor(
+                &actor,
+                GrainEnvelope::Cast {
+                    chain_id: Some(cid),
+                    payload: msg_etf,
+                },
+            );
         }
     }
     env.ret_atom_str("ok")
@@ -3410,13 +3416,16 @@ fn impl_bif_rewrite_page<'call>(
             }
             let j_list = env.alloc_proper_list(&j_items)?;
             let id_bin = env.alloc_bytes(&key.grain_id)?;
+            let id_term_w =
+                decode_grain_id_to_bif(env, &nodes, &node_name, creation, &key.grain_id)
+                    .map_err(|_| BifErr::BadArg)?;
             let ep_w = env.alloc_i64(loaded.epoch as i64);
             host.beam
                 .pending_rewrites
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert((key.clone(), loaded.epoch), loaded);
-            batch_items.push(env.alloc_tuple(&[id_bin, ep_w, snap_opt_w, j_list])?);
+            batch_items.push(env.alloc_tuple(&[id_bin, id_term_w, ep_w, snap_opt_w, j_list])?);
         }
 
         let batch_a = env.intern_atom("batch")?;
@@ -3479,15 +3488,24 @@ fn impl_bif_rewrite_commit_item<'call>(
 
     let node_name = host.node_name_str();
     let creation = host.local_creation();
-    let mut upcast_payloads: HashMap<u64, Vec<u8>> = HashMap::new();
-    for item in collect_raw_list(env, journal_raw).unwrap_or_default() {
-        if let Some([seq_w, up_w]) = tuple2(env, item)
-            && let Some(seq_i64) = env.as_i64(seq_w)
-            && seq_i64 >= 0
-            && let Ok(etf) = encode_word_to_etf(env, &nodes, &node_name, creation, up_w)
-        {
-            upcast_payloads.insert(seq_i64 as u64, etf);
+    let Some(journal_items) = collect_raw_list(env, journal_raw) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut upcast_payloads: HashMap<u64, Vec<u8>> = HashMap::with_capacity(journal_items.len());
+    for item in journal_items {
+        let Some([seq_w, up_w]) = tuple2(env, item) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let Some(seq_i64) = env.as_i64(seq_w) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        if seq_i64 < 0 {
+            return BifRet::err(BifErr::BadArg);
         }
+        let Ok(etf) = encode_word_to_etf(env, &nodes, &node_name, creation, up_w) else {
+            return env.ret_atom_str("skipped");
+        };
+        upcast_payloads.insert(seq_i64 as u64, etf);
     }
 
     if let Some([tag, state_w]) = tuple2(env, snap_raw)
@@ -4666,15 +4684,6 @@ fn impl_actor_begin_turn<'call>(
         }
     };
 
-    // Note on CachedHit above: let's check `dedup_ring.lookup` cleanly right before `in_flight_dedup`:
-    // Wait: if `dedup_req_id` was `Some(req_id)` and `caller_opt` was `None` because `admit_or_coalesce`
-    // returned `CachedHit`, we wouldn't have `caller`! Let's handle `CachedHit` BEFORE `admit_or_coalesce`!
-    // Wait — in the `if let Some(req_id) = request_id` block above, if `ring.lookup(req_id)` hits,
-    // `admit_or_coalesce` consumed `c`! Let's fix that right here before we even compile!
-    // Look: if `caller_opt.is_none()` and `dedup_req_id.is_some()` and `turn_kind == JournalTurnKind::Call`,
-    // that means either `CachedHit` or `ExecutePrimary` happened! Let's make sure `CachedHit` resolves `c`!
-    // Even cleaner: we'll do `ring.lookup(req_id)` BEFORE `inf.admit_or_coalesce(...)`! (Fixing inline right below!)
-
     let should_journal = !actor.is_stateless_worker
         && filter_should_journal(
             actor.options.durability,
@@ -4854,6 +4863,9 @@ fn impl_actor_commit_turn<'call>(
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
         return env.ret_atom_str("continue");
     };
+    if actor.zombie_killed.load(Ordering::Acquire) {
+        return env.ret_atom_str("stop_zombie");
+    }
 
     let with_state = matches!(
         commit_kind.as_str(),
@@ -4876,11 +4888,13 @@ fn impl_actor_commit_turn<'call>(
     // Pop matching frame & enforce `state_rev` lost-update protection!
     let (frame, conflict_err, remaining_depth, post_state_slab) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        let pos = cell
+        let Some(pos) = cell
             .turn_stack
             .iter()
             .rposition(|f| f.env_id == eid_i64 as u64)
-            .unwrap_or_else(|| cell.turn_stack.len().saturating_sub(1));
+        else {
+            return env.ret_atom_str("stop_zombie");
+        };
         let frame = cell.turn_stack.remove(pos);
 
         if with_state && frame.observed_rev != cell.state_rev {

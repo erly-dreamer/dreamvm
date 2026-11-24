@@ -225,9 +225,24 @@ handle_call(passivate_now, _From, S) ->
     {reply, {bye, self()}, S}.
 
 handle_cast({bonus, Extra}, #{items := Items} = S) ->
-    {noreply, S#{items := Items + Extra}}.
+    {noreply, S#{items := Items + Extra}};
+handle_cast(passivate_for_race, S) ->
+    ok = dreamvm_grain:passivate(),
+    {noreply, S}.
 
 passivate(S) ->
+    case persistent_term:get(passivate_race_hook, none) of
+        {DriverPid, GateRef} ->
+            persistent_term:erase(passivate_race_hook),
+            DriverPid ! {entered_passivate, GateRef, self()},
+            receive
+                {release_passivate, GateRef} -> ok
+            after 2000 ->
+                erlang:error(passivate_race_gate_timeout)
+            end;
+        none ->
+            ok
+    end,
     persistent_term:put(last_passivated_cart_items, maps:get(items, S)),
     {ok, S}.
 "#;
@@ -247,6 +262,17 @@ handle_call({mul, X}, _From, State) ->
     let driver_erl = r#"
 -module(core_grain_driver).
 -export([run_base/0, run_elixir/0]).
+
+wait_until_waiting(Pid, 0) ->
+    erlang:error({caller_not_waiting, erlang:process_info(Pid, status)});
+wait_until_waiting(Pid, Retries) ->
+    case erlang:process_info(Pid, status) of
+        {status, waiting} ->
+            ok;
+        _ ->
+            erlang:yield(),
+            wait_until_waiting(Pid, Retries - 1)
+    end.
 
 run_base() ->
     ok = dreamvm_grain:register_type(core_cart_grain, #{durability => snapshot}),
@@ -289,6 +315,40 @@ run_base() ->
     %% Re-activating spawns a fresh Actor PID with durable state 80 intact!
     {ok, 80, Pid2} = dreamvm_grain:call({core_cart_grain, <<"u-1">>}, get),
     true = (Pid2 =/= Pid1),
+
+    %% Regression: queued `dreamvm_grain:call` arriving during passivation freeze (`ReactivateLocal`)
+    %% delivers reply promptly on Tokio-free `beam-core,grains`!
+    DriverPid = self(),
+    GateRef = make_ref(),
+    persistent_term:put(passivate_race_hook, {DriverPid, GateRef}),
+    ok = dreamvm_grain:cast({core_cart_grain, <<"u-1">>}, passivate_for_race),
+    FreezingPid =
+        receive
+            {entered_passivate, GateRef, FPid} -> FPid
+        after 2000 ->
+            erlang:error(missing_entered_passivate)
+        end,
+    true = (FreezingPid =:= Pid2),
+    CallerPid = spawn(fun() ->
+        DriverPid ! {calling_during_freeze, GateRef},
+        Res = dreamvm_grain:call({core_cart_grain, <<"u-1">>}, {add_priced, <<"sku-1">>, 2}, 2000),
+        DriverPid ! {freeze_call_reply, GateRef, Res}
+    end),
+    receive
+        {calling_during_freeze, GateRef} -> ok
+    after 2000 ->
+        erlang:error(missing_calling_during_freeze)
+    end,
+    ok = wait_until_waiting(CallerPid, 10000),
+    FreezingPid ! {release_passivate, GateRef},
+    {ok, 130, Pid3} =
+        receive
+            {freeze_call_reply, GateRef, ReplyVal} -> ReplyVal
+        after 2000 ->
+            erlang:error(missing_freeze_call_reply)
+        end,
+    true = is_pid(Pid3),
+    true = (Pid3 =/= FreezingPid),
 
     %% StatelessWorker pool serves calls cleanly.
     {worker, WPid, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),
@@ -800,7 +860,7 @@ handle_call(checkpoint, _From, S) ->
 -export([activate/2, handle_call/3, upcast/2, upcast_entry/2]).
 
 activate(_Id, fresh) ->
-    {ok, #{ver => 2, bal => 0, currency => <<"EUR">>}};
+    {ok, #{ver => 2, bal => 10, currency => <<"EUR">>}};
 activate(_Id, {snapshot, S}) ->
     {ok, S}.
 
@@ -811,6 +871,25 @@ upcast_entry(1, {credit_v1, N}) ->
     {ok, {credit_v2, N, <<"EUR">>}};
 upcast_entry(1, checkpoint) ->
     {ok, checkpoint}.
+
+handle_call({credit_v2, N, Cur}, _From, #{bal := Bal} = S) ->
+    S1 = S#{bal := Bal + N, currency := Cur},
+    {reply, maps:get(bal, S1), S1};
+handle_call(checkpoint, _From, S) ->
+    {reply, persisted, S};
+handle_call(inspect, _From, S) ->
+    {reply, S}.
+"#;
+
+    let mig_v2_strict_erl = r#"
+-module(mig_acct_v2_strict).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) ->
+    {ok, #{ver => 2, bal => 10, currency => <<"EUR">>}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
 
 handle_call({credit_v2, N, Cur}, _From, #{bal := Bal} = S) ->
     S1 = S#{bal := Bal + N, currency := Cur},
@@ -881,7 +960,8 @@ seed_v1() ->
         durability => journal,
         schema => 1
     }),
-    %% Write v1 snapshot + trailing v1 journal call on 3 accounts!
+    %% Write v1 snapshot + trailing v1 journal call on 2 accounts, v1 snapshot-only on `a3`,
+    %% and journal-only (`snapshot == None`) v1 calls on `a4_journal_only`!
     30 = dreamvm_grain:call({mig_acct, <<"a1">>}, {credit_v1, 20}),
     persisted = dreamvm_grain:call({mig_acct, <<"a1">>}, checkpoint),
     37 = dreamvm_grain:call({mig_acct, <<"a1">>}, {credit_v1, 7}),
@@ -892,6 +972,9 @@ seed_v1() ->
 
     70 = dreamvm_grain:call({mig_acct, <<"a3">>}, {credit_v1, 60}),
     persisted = dreamvm_grain:call({mig_acct, <<"a3">>}, checkpoint),
+
+    25 = dreamvm_grain:call({mig_acct, <<"a4_journal_only">>}, {credit_v1, 15}),
+    31 = dreamvm_grain:call({mig_acct, <<"a4_journal_only">>}, {credit_v1, 6}),
     ok.
 
 upgrade_and_rewrite_v2() ->
@@ -904,12 +987,22 @@ upgrade_and_rewrite_v2() ->
     #{ver := 2, bal := 37, currency := <<"EUR">>} =
         dreamvm_grain:call({mig_acct, <<"a1">>}, inspect),
 
-    %% Background rewrite compacts non-resident `a2` and `a3` (`{ok, 2}`)!
-    {ok, 2} = dreamvm_grain:rewrite(mig_acct),
+    %% Background rewrite compacts non-resident `a2`, `a3`, and journal-only `a4_journal_only` (`{ok, 3}`)!
+    {ok, 3} = dreamvm_grain:rewrite(mig_acct),
+
+    %% Re-register with `mig_acct_v2_strict` (which exports NO `upcast/2` and NO `upcast_entry/2`!)
+    %% proving `rewrite/1` persisted schema-2 snapshots + journals so cold wake needs zero v1 upcasts!
+    ok = dreamvm_grain:register_type(mig_acct, #{
+        module => mig_acct_v2_strict,
+        durability => journal,
+        schema => 2
+    }),
     #{ver := 2, bal := 59, currency := <<"EUR">>} =
         dreamvm_grain:call({mig_acct, <<"a2">>}, inspect),
     #{ver := 2, bal := 70, currency := <<"EUR">>} =
         dreamvm_grain:call({mig_acct, <<"a3">>}, inspect),
+    #{ver := 2, bal := 31, currency := <<"EUR">>} =
+        dreamvm_grain:call({mig_acct, <<"a4_journal_only">>}, inspect),
     ok.
 
 arm_reminders() ->
@@ -962,6 +1055,7 @@ verify_storm_after_sweep() ->
         &[
             ("mig_acct_v1", mig_v1_erl),
             ("mig_acct_v2", mig_v2_erl),
+            ("mig_acct_v2_strict", mig_v2_strict_erl),
             ("beam_alarm_grain", rem_erl),
             ("storm_counter_grain", storm_erl),
             ("upcast_rem_storm_driver", driver_erl),
@@ -972,19 +1066,30 @@ verify_storm_after_sweep() ->
 
     // 1. Rolling v1 -> v2 upcast + upcast_entry + background rewrite/1:
     assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "seed_v1");
-    for id in ["a1", "a2", "a3"] {
+    for id in ["a1", "a2", "a3", "a4_journal_only"] {
         host.evict_without_passivate_blocking(
             &GrainKey::from_static("mig_acct", id),
             Duration::from_secs(2),
         );
     }
     assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "upgrade_and_rewrite_v2");
-    // Verify `a2` snapshot in storage now carries `schema == 2`!
-    let a2_loaded = host
-        .default_store()
-        .fence_bump_and_load(&GrainKey::from_static("mig_acct", "a2"), 1)
-        .unwrap();
-    assert_eq!(a2_loaded.snapshot.unwrap().schema, 2);
+    // Verify `a2` and `a4_journal_only` records in storage now carry `schema == 2` across snapshot and journal!
+    for id in ["a2", "a4_journal_only"] {
+        let loaded = host
+            .default_store()
+            .fence_bump_and_load(&GrainKey::from_static("mig_acct", id), 1)
+            .unwrap();
+        assert_eq!(loaded.snapshot.unwrap().schema, 2);
+        assert!(
+            !loaded.journal.is_empty(),
+            "expected rewritten journal entries for {id}"
+        );
+        for rec in &loaded.journal {
+            if let dreamvm_core_actor::grain::JournalRecord::TurnStart { schema, .. } = rec {
+                assert_eq!(*schema, 2, "stale journal schema for {id}");
+            }
+        }
+    }
 
     // 2. Durable `ReminderId` (`one_shot` & `repeating`) firing across passivation + `cancel_reminder/1`:
     assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "arm_reminders");

@@ -298,6 +298,7 @@ pub(crate) fn mint_128_token(seed_a: u64, seed_b: u64, seq: u64) -> u128 {
 type SyncReplySlot = Arc<(Mutex<Option<Result<Vec<u8>, GrainError>>>, Condvar)>;
 #[cfg(feature = "tokio")]
 type AsyncReplyTx = Mutex<Option<tokio::sync::oneshot::Sender<Result<Vec<u8>, GrainError>>>>;
+type ReplyCallback = Mutex<Option<Box<dyn FnOnce(Result<Vec<u8>, GrainError>) + Send>>>;
 type SyncResidentEntry = (GrainEpoch, Arc<dyn SyncInstanceDriver>);
 #[cfg(feature = "tokio")]
 type AsyncWorkerEntry = (StatelessWorkerPool, Vec<AsyncGrainHandle>);
@@ -307,6 +308,7 @@ struct ReplyResponderInner {
     sync_slot: Option<SyncReplySlot>,
     #[cfg(feature = "tokio")]
     async_tx: Option<AsyncReplyTx>,
+    callback: Option<ReplyCallback>,
 }
 
 impl Drop for ReplyResponderInner {
@@ -331,7 +333,15 @@ impl Drop for ReplyResponderInner {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
             {
-                let _ = tx.send(fallback);
+                let _ = tx.send(fallback.clone());
+            }
+            if let Some(cb_cell) = &self.callback
+                && let Some(cb) = cb_cell
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            {
+                cb(fallback);
             }
         }
     }
@@ -358,6 +368,7 @@ impl ReplyResponder {
                     sync_slot: Some(Arc::clone(&pair)),
                     #[cfg(feature = "tokio")]
                     async_tx: None,
+                    callback: None,
                 }),
             },
             pair,
@@ -367,6 +378,21 @@ impl ReplyResponder {
     #[cfg(feature = "beam-core")]
     pub(crate) fn new_sync_pub() -> (Self, SyncReplySlot) {
         Self::new_sync()
+    }
+
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn from_callback(
+        cb: impl FnOnce(Result<Vec<u8>, GrainError>) + Send + 'static,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ReplyResponderInner {
+                answered: AtomicBool::new(false),
+                sync_slot: None,
+                #[cfg(feature = "tokio")]
+                async_tx: None,
+                callback: Some(Mutex::new(Some(Box::new(cb)))),
+            }),
+        }
     }
 
     #[cfg(feature = "tokio")]
@@ -381,6 +407,7 @@ impl ReplyResponder {
                     answered: AtomicBool::new(false),
                     sync_slot: None,
                     async_tx: Some(Mutex::new(Some(tx))),
+                    callback: None,
                 }),
             },
             rx,
@@ -388,6 +415,7 @@ impl ReplyResponder {
     }
 
     #[cfg(all(feature = "beam-core", feature = "tokio"))]
+    #[allow(dead_code)]
     pub(crate) fn new_async_pub() -> (
         Self,
         tokio::sync::oneshot::Receiver<Result<Vec<u8>, GrainError>>,
@@ -412,7 +440,15 @@ impl ReplyResponder {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
         {
-            let _ = tx.send(res);
+            let _ = tx.send(res.clone());
+        }
+        if let Some(cb_cell) = &self.inner.callback
+            && let Some(cb) = cb_cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            cb(res);
         }
     }
 }
