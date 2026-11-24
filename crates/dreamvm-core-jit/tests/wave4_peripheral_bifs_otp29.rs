@@ -22,7 +22,6 @@ use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness};
 
 fn retain_all_wave4_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_logging::core_bif_link_anchor()
         + dreamvm_bif_io::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor()

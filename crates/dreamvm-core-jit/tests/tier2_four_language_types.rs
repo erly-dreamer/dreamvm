@@ -33,7 +33,6 @@ use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 
 fn retain_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_logging::core_bif_link_anchor()
         + dreamvm_bif_io::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor()
@@ -745,4 +744,104 @@ compile_loop(I, Count, TotalBytes) ->
         "[wave-f2-perf] loaded {loaded_count} OTP kernel+stdlib+compiler .beam modules in {load_ms:.1} ms; \
          self-hosted compile:forms/2 x6 produced {total_beam_bytes} B in {compile_ms:.1} ms ({turns} turns, {jit_units} JIT units)"
     );
+}
+
+#[test]
+fn spec_verified_module_retains_entry_guards_against_dynamic_apply_and_bad_args() {
+    let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _anchor = std::hint::black_box(retain_core_bifs());
+    let tmp = tempfile::tempdir().unwrap();
+    let atoms = AtomTable::with_bootstrap();
+    let mut server = CodeServer::new();
+    let mut jit = JitEngine::new(false).expect("host JitEngine");
+
+    let erl_src = r#"-module(t2_spec_verified_guard).
+-dreamvm_spec_verified(true).
+-export([
+    float_mul/1,
+    head_sum/1,
+    tup_sum/1,
+    call_float_ok/0,
+    call_float_apply_int/0,
+    call_float_ext_atom/0,
+    call_list_apply_int/0,
+    call_list_ext_empty/0,
+    call_tup_apply_int/0,
+    call_tup_ext_small/0
+]).
+
+-spec float_mul(float()) -> float().
+float_mul(X) -> X * 2.5.
+
+-spec head_sum(nonempty_list(integer())) -> integer().
+head_sum([H | _]) -> H + 1.
+
+-spec tup_sum({integer(), integer()}) -> integer().
+tup_sum(T) -> tuple_size(T) + element(2, T).
+
+call_float_ok() -> float_mul(3.0).
+call_float_apply_int() -> apply(?MODULE, float_mul, [42]).
+call_float_ext_atom() -> ?MODULE:float_mul(atom_bad).
+call_list_apply_int() -> apply(?MODULE, head_sum, [42]).
+call_list_ext_empty() -> ?MODULE:head_sum([]).
+call_tup_apply_int() -> apply(?MODULE, tup_sum, [42]).
+call_tup_ext_small() -> ?MODULE:tup_sum({only_one}).
+"#;
+
+    let beam = compile_erl(
+        tmp.path(),
+        "t2_spec_verified_guard",
+        erl_src,
+        &["+debug_info"],
+    );
+    let loaded = load_beam_module(&beam, &atoms).expect("load verified beam");
+    assert!(
+        loaded.is_spec_verified(Some(&atoms)),
+        "compiled beam must carry -dreamvm_spec_verified(true)"
+    );
+    server.register_module(loaded);
+    let mod_id = server
+        .active_id_of(atoms.intern("t2_spec_verified_guard"))
+        .unwrap();
+    let _ = server.global_literals();
+    jit.get_or_compile_with_atoms(&server, mod_id, Some(&atoms))
+        .expect("JIT compile spec_verified module");
+
+    for entry in [
+        "call_float_ok",
+        "call_float_apply_int",
+        "call_float_ext_atom",
+        "call_list_apply_int",
+        "call_list_ext_empty",
+        "call_tup_apply_int",
+        "call_tup_ext_small",
+    ] {
+        let jit_r = jit
+            .execute_beam_mfa(
+                &server,
+                &atoms,
+                "t2_spec_verified_guard",
+                entry,
+                &[],
+                2048,
+                256,
+            )
+            .unwrap()
+            .unwrap();
+        let interp_r = execute_beam_mfa(
+            &server,
+            &atoms,
+            "t2_spec_verified_guard",
+            entry,
+            &[],
+            2048,
+            256,
+        )
+        .unwrap();
+        let jit_s = summarize_exec_result(&jit_r, &atoms);
+        let interp_s = summarize_exec_result(&interp_r, &atoms);
+        let otp_s = eval_otp_oracle(&[tmp.path()], &format!("t2_spec_verified_guard:{entry}()"));
+        assert_eq!(jit_s, interp_s, "JIT vs interp mismatch for {entry}");
+        assert_eq!(jit_s, otp_s, "JIT vs OTP mismatch for {entry}");
+    }
 }

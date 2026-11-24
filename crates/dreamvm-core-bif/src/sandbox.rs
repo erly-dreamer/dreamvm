@@ -498,9 +498,12 @@ pub fn required_surface_for_module(module: &str) -> SandboxSurface {
         | "standard_error"
         | "group"
         | "dreamvm"
+        | "dreamvm_native"
         | "dreamvm_debug"
         | "dreamvm_sim"
         | "dreamvm_internal"
+        | "dreamvm_grain"
+        | "__dreamvm_host"
         | "prim_tty" => SandboxSurface::TrustedNode,
 
         // Ring 3: Virtualized I/O, filesystem, networking, host metrics, and logging.
@@ -861,6 +864,23 @@ mod tests {
         assert!(!m0.is_slot_allowed(1023));
         assert!(!m3.is_slot_allowed(1 << 22));
         assert!(m4.is_slot_allowed(1 << 22));
+
+        // DREAM internal/native host namespaces require TrustedNode.
+        for mod_name in [
+            "dreamvm",
+            "dreamvm_native",
+            "dreamvm_debug",
+            "dreamvm_sim",
+            "dreamvm_internal",
+            "dreamvm_grain",
+            "__dreamvm_host",
+        ] {
+            assert_eq!(
+                required_surface_for_module(mod_name),
+                SandboxSurface::TrustedNode,
+                "{mod_name} must require TrustedNode"
+            );
+        }
     }
 
     #[test]

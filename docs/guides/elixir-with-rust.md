@@ -26,10 +26,10 @@ its safe Rustler compatibility shim, and hot-reloads edits to `.ex`, `.heex`,
 
 ## Embedded Elixir wrappers and companion modules
 
-Elixir code running on DREAM can use the bundled `DreamVm.Native`,
-`DreamVm.Debug`, and `DreamVm.Sim` modules directly for typed service starting,
-build metadata, breakpoints, `ShadowRing` capture, and deterministic simulation
-faults:
+Elixir code running on DREAM can use the bundled `DreamVm`, `DreamVm.Native`,
+and `DreamVm.Sim` modules directly for typed service starting, build metadata,
+simulation faults, and Erlang-side `:dreamvm_debug` utilities such as
+`ShadowRing` capture and breakpoints:
 
 ```elixir
 {:ok, pid} = DreamVm.Native.spawn_link(:worker, [seed: 1], :worker_srv)

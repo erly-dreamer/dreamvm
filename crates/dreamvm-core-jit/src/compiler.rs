@@ -45,9 +45,7 @@ use dreamvm_core_actor::{
     XRegFile,
 };
 use dreamvm_core_actor::{ActorHot, INLINE_X_REGS};
-use dreamvm_core_code::type_table::{
-    NO_STRUCT_SHAPE, ParamTypeSummary, TypeSourceFlags, TypeTagBits,
-};
+use dreamvm_core_code::type_table::{NO_STRUCT_SHAPE, ParamTypeSummary, TypeTagBits};
 use dreamvm_core_code::{
     BS_START_PC24_RESUME, BsGeneralOp, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame,
     CatchFrame, CatchKind, CodeModule, ExportIC, ExtCallInlineKind, FAULT_BAD_INSN,
@@ -2230,30 +2228,9 @@ struct Tier2EntryTypePlan {
     func_start: usize,
     entry_pc: usize,
     func_end: usize,
-    param_guards: [Option<(EntryParamGuard, KnownRegType, bool)>; 6],
-}
-
-impl Tier2EntryTypePlan {
-    fn elides_all_guards(&self) -> bool {
-        let mut any = false;
-        for entry in self.param_guards.iter().flatten() {
-            any = true;
-            if !entry.2 {
-                return false;
-            }
-        }
-        any
-    }
-
-    fn init_types(&self) -> [KnownRegType; TRACKED_X_REGS] {
-        let mut init_types = [KnownRegType::Unknown; TRACKED_X_REGS];
-        for (idx, guard_opt) in self.param_guards.iter().enumerate() {
-            if let Some((_, kty, _)) = *guard_opt {
-                init_types[idx] = kty;
-            }
-        }
-        init_types
-    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    spec_verified: bool,
+    param_guards: [Option<(EntryParamGuard, KnownRegType)>; 6],
 }
 
 #[derive(Clone)]
@@ -3592,23 +3569,6 @@ fn classify_entry_param_guard(param: &ParamTypeSummary) -> Option<(EntryParamGua
     None
 }
 
-fn is_exact_single_tag_for_guard(param: &ParamTypeSummary, guard: EntryParamGuard) -> bool {
-    match guard {
-        EntryParamGuard::SmallI61 { .. } => {
-            param.tags == TypeTagBits::SMALL_I61
-                || (param.tags == TypeTagBits::INTEGER
-                    && param.bounds.lower().is_some_and(|lo| lo >= SMALL_MIN)
-                    && param.bounds.upper().is_some_and(|hi| hi <= SMALL_MAX))
-        }
-        EntryParamGuard::FiniteFloat => param.tags == TypeTagBits::FINITE_FLOAT,
-        EntryParamGuard::EmptyTuple => param.tags == TypeTagBits::EMPTY_TUPLE,
-        EntryParamGuard::TupleArity { .. } => param.tags == TypeTagBits::TUPLE,
-        EntryParamGuard::FlatMap => param.tags == TypeTagBits::FLAT_MAP,
-        EntryParamGuard::Cons => param.tags == TypeTagBits::CONS,
-        EntryParamGuard::Binary => param.tags == TypeTagBits::BINARY,
-    }
-}
-
 fn discover_tier2_entry_type_plan(
     module: &CodeModule,
     fd: &dreamvm_core_code::FunctionDesc,
@@ -3792,19 +3752,11 @@ fn discover_tier2_entry_type_plan(
     };
     let fn_sum = tbl.find_function(fd.fun_atom, fd.arity)?;
     let params = tbl.params_of(fn_sum);
-    let mut param_guards: [Option<(EntryParamGuard, KnownRegType, bool)>; 6] = [None; 6];
+    let mut param_guards: [Option<(EntryParamGuard, KnownRegType)>; 6] = [None; 6];
     let mut guard_mask: u8 = 0;
-    let verified_sources = TypeSourceFlags::SPEC_VERIFIED
-        | TypeSourceFlags::DRMT_CHUNK
-        | TypeSourceFlags::ERLANG_SPEC
-        | TypeSourceFlags::ELIXIR_SPEC;
     for (idx, p) in params.iter().enumerate().take(arity.min(6)) {
         if let Some((g, kty)) = classify_entry_param_guard(p) {
-            let can_elide = spec_verified
-                && ((fn_sum.source.0 & verified_sources.0) != 0
-                    || (p.source.0 & verified_sources.0) != 0)
-                && is_exact_single_tag_for_guard(p, g);
-            param_guards[idx] = Some((g, kty, can_elide));
+            param_guards[idx] = Some((g, kty));
             guard_mask |= 1u8 << idx;
         }
     }
@@ -3815,6 +3767,7 @@ fn discover_tier2_entry_type_plan(
         func_start: fs,
         entry_pc: ep,
         func_end: fe,
+        spec_verified,
         param_guards,
     })
 }
@@ -6009,12 +5962,7 @@ pub(crate) fn lower_pc_range_with_sandbox(
                 st.emit_tier2_self_loop_clone(bx, plan);
             } else if let Some(entry_plan) = tier2_entry_plans.get(&pc).cloned() {
                 bx.set_srcloc(SourceLoc::new(pc as u32));
-                if entry_plan.elides_all_guards() {
-                    st.known_x = entry_plan.init_types();
-                    st.block_types_in[rel] = Some(st.known_x);
-                } else {
-                    st.emit_tier2_entry_type_clone(bx, entry_plan);
-                }
+                st.emit_tier2_entry_type_clone(bx, entry_plan);
             }
         } else if block_terminated {
             // Unreachable non-leader instruction after an unconditional terminator.
@@ -6853,13 +6801,10 @@ impl<'m> LowerState<'m> {
 
         let mut init_types = [KnownRegType::Unknown; TRACKED_X_REGS];
         for (idx, guard_opt) in plan.param_guards.iter().enumerate() {
-            let Some((guard, kty, elide)) = *guard_opt else {
+            let Some((guard, kty)) = *guard_opt else {
                 continue;
             };
             init_types[idx] = kty;
-            if elide {
-                continue;
-            }
             let xv = bx.use_var(self.var_x[idx]);
             match guard {
                 EntryParamGuard::SmallI61 { min, max } => {
@@ -19054,6 +18999,7 @@ mod spec_verified_tier2_tests {
     use dreamvm_core_code::FunctionDesc;
     use dreamvm_core_code::type_table::{
         FuncTypeSummary, LazyTypeTable, ModuleTypeTable, NO_SPEC_TEXT, NO_STRING_IDX,
+        TypeSourceFlags,
     };
 
     fn to_code_slice<T: Copy>(
@@ -19120,7 +19066,7 @@ mod spec_verified_tier2_tests {
     }
 
     #[test]
-    fn spec_verified_elides_exact_single_tag_entry_guards_and_keeps_integer_bignum_guard() {
+    fn spec_verified_enables_entry_type_plan_and_retains_open_world_guards() {
         let atoms = AtomTable::new();
         let unverified = make_entry_type_module(
             &atoms,
@@ -19137,7 +19083,11 @@ mod spec_verified_tier2_tests {
             Some(&atoms),
         )
         .expect("unverified plan");
-        assert!(!plan_unv.elides_all_guards());
+        assert!(!plan_unv.spec_verified);
+        assert!(matches!(
+            plan_unv.param_guards[0],
+            Some((EntryParamGuard::FiniteFloat, KnownRegType::FiniteFloat))
+        ));
 
         let verified_float = make_entry_type_module(
             &atoms,
@@ -19154,9 +19104,12 @@ mod spec_verified_tier2_tests {
             Some(&atoms),
         )
         .expect("verified float plan");
-        assert!(plan_vf.elides_all_guards());
+        assert!(plan_vf.spec_verified);
+        assert!(matches!(
+            plan_vf.param_guards[0],
+            Some((EntryParamGuard::FiniteFloat, KnownRegType::FiniteFloat))
+        ));
 
-        // Unbounded `integer()` includes bignums, so `SmallI61` entry guard stays!
         let verified_int = make_entry_type_module(
             &atoms,
             true,
@@ -19172,6 +19125,10 @@ mod spec_verified_tier2_tests {
             Some(&atoms),
         )
         .expect("verified integer plan");
-        assert!(!plan_vi.elides_all_guards());
+        assert!(plan_vi.spec_verified);
+        assert!(matches!(
+            plan_vi.param_guards[0],
+            Some((EntryParamGuard::SmallI61 { .. }, KnownRegType::SmallI61))
+        ));
     }
 }

@@ -46,7 +46,6 @@ fn load_module(cs: &mut CodeServer, atoms: &AtomTable, beam_bytes: &[u8]) -> u32
 fn cranelift_jit_and_shared_jit_enforce_inline_self_node_send_and_ic_sandbox() {
     let _guard = SERIAL_JIT_SANDBOX.lock().unwrap_or_else(|e| e.into_inner());
     let _ = dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_logging::core_bif_link_anchor()
         + dreamvm_bif_io::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor();
@@ -253,7 +252,6 @@ hidden(X) -> X * X.
 fn pure_script_rejects_trusted_static_aot_and_cross_module_export_ic_leaks() {
     let _guard = SERIAL_JIT_SANDBOX.lock().unwrap_or_else(|e| e.into_inner());
     let _ = dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_logging::core_bif_link_anchor()
         + dreamvm_bif_io::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor();

@@ -2732,7 +2732,7 @@ fn resolve_companion_modules_for_manifest(
     if manifest.rust.companion_modules.is_empty() {
         return Ok(Vec::new());
     }
-    let crate_roots: Vec<PathBuf> = manifest
+    let mut crate_roots: Vec<PathBuf> = manifest
         .native
         .crates
         .iter()
@@ -2746,6 +2746,18 @@ fn resolve_companion_modules_for_manifest(
             })
         })
         .collect();
+    if let Some(ref rust_manifest) = manifest.rust.manifest {
+        let abs = if rust_manifest.is_absolute() {
+            rust_manifest.clone()
+        } else {
+            manifest_dir.join(rust_manifest)
+        };
+        if let Some(parent) = abs.parent()
+            && !crate_roots.contains(&parent.to_path_buf())
+        {
+            crate_roots.push(parent.to_path_buf());
+        }
+    }
     crate::companion_discovery::discover_companion_modules(
         &manifest.rust.companion_modules,
         &crate_roots,
@@ -5751,5 +5763,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn companion_modules_discovers_bifs_from_explicit_rust_manifest() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join("rust_bifs/src")).unwrap();
+        std::fs::write(
+            root.join("rust_bifs/Cargo.toml"),
+            "[package]\nname = \"rust_bifs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rust_bifs/src/lib.rs"),
+            "#[bif(module = \"explicit_mod\", arity = 2)]\nfn calc(_ctx: u8, _args: u8) {}\n",
+        )
+        .unwrap();
+
+        let manifest = BuildManifest::parse(
+            "[project]\nruntime = \"minimal\"\n[rust]\nmanifest = \"rust_bifs/Cargo.toml\"\ncompanion_modules = [\"explicit_mod\"]\n",
+        )
+        .unwrap();
+        let companions = resolve_companion_modules_for_manifest(&manifest, root).unwrap();
+        assert_eq!(companions.len(), 1);
+        assert_eq!(companions[0].module, "explicit_mod");
+        assert_eq!(companions[0].exports.len(), 1);
+        assert_eq!(companions[0].exports[0].name, "calc");
+        assert_eq!(companions[0].exports[0].arity, 2);
     }
 }
