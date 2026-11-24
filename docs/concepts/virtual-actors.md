@@ -62,7 +62,7 @@ modes appear.
 | **Topology-change migration storms** | Tying actor residence directly to a hash ring forces mass process kills or state migrations whenever a node joins or leaves. | **Authority** (Consistent-Hash Arbiter) is decoupled from **residence** (`GrainDirectory` cache): arbitership moves with the ring (adopting surviving grains in 1 RTT) while active grains stay put until idle passivation or planned `drain` / `migrate_to`. |
 | **Unfenced zombies and split-brain writes** | Partitioned or GC-stalled nodes keep running stale `gen_server` instances that overwrite external database rows after a replacement starts elsewhere; stale volatile reads persist until `net_ticktime`. | Monotonic `(grain_key, epoch, seq)` storage fencing rejects stale writers with `Err(StaleEpoch)` and evicts zombies immediately without running `on_passivate`; `Consistency` renews majority-quorum `lease_ttl` heartbeats, while `Availability` isolates minority branches for mandatory `merge`. |
 | **Call-cycle deadlocks and duplicate replay effects** | `gen_server:call` deadlocks on `A -> B -> A` cycles, and restarting a crashed workflow re-runs external HTTP or payment gateway calls. | `128`-bit `ChainId` enables causal `CallChain` reentrancy (checked at compile time in Rust via borrow-bounded closures and at runtime in BEAM via `state_rev`), `RequestId(u128)` deduplicates retries across snapshots, and `Journal` mode replays recorded `EffectCompletion` steps without re-executing I/O. |
-| **Serialization tax and memory footprint** | Checkpointing or migrating processes walks term graphs through `:erlang.term_to_binary/1`, and userland registry metadata inflates per-actor overhead. | Idle resident `Actor`s use roughly `1.5 to 2.5 KiB` of RAM, and `DREAM_GRAIN_SNAP_V1` packs pure-data BEAM heaps (`SPACE_LITERAL` included) into pointer-free `[RawWord]` slices for `< 50 us` `memcpy` checkpoint wakes and ETF-free live cluster teleportation. |
+| **Serialization tax and memory footprint** | Checkpointing or migrating processes walks term graphs through `:erlang.term_to_binary/1`, and userland registry metadata inflates per-actor overhead. | Each active grain has a `128 B` `ActorHot` scheduler prefix and compact `RegionOwner` young heap (measuring ~`2.1 KiB` PSS/process at `1,000` idle workers and ~`5.6 KiB` PSS/process at `100,000` idle workers on Linux `x86_64` `--release`, while passivated grains consume `0 B` of actor RAM), and `DREAM_GRAIN_SNAP_V1` packs pure-data BEAM heaps (`SPACE_LITERAL` included) into pointer-free `[RawWord]` slices for `< 50 us` `--release` `memcpy` restores on multi-kilobyte pure-data heaps and ETF-free live cluster teleportation. |
 
 ```mermaid
 flowchart LR
@@ -183,21 +183,24 @@ DREAM solves reentrancy and crash replay together:
   (`effect #1`), recovery replays `effect #0` from the log without calling the
   gateway again, then resumes `effect #1` live.
 
-### 5. Warm resident density and `< 50 us` `[RawWord]` slice teleportation
+### 5. Warm resident density and `[RawWord]` slice teleportation
 
-Because each DREAM `Actor` consists of a `128 B` cache-aligned hot prefix,
-compact execution state, and a small initial young region (`1.5 to 2.5 KiB` idle),
-a single node can keep millions of active grains warm in RAM while capping cold
-reconnect bursts through `ActivationSemaphore` (`DEFAULT_MAX_CONCURRENT_ACTIVATIONS = 256`).
+Each active grain runs on a `128 B` cache-aligned `ActorHot` scheduler prefix
+and a compact `RegionOwner` young heap (measuring roughly `2.1 KiB` PSS per
+process at `1,000` idle workers and `5.6 KiB` PSS per process at `100,000` idle
+workers on Linux `x86_64` `--release`), while passivated grains consume `0 B` of
+actor RAM. A single node can keep large working sets of active grains warm in
+memory while capping cold reconnect bursts through `ActivationSemaphore`
+(`DEFAULT_MAX_CONCURRENT_ACTIVATIONS = 256`).
 
 When pure-data BEAM grains checkpoint or migrate across nodes running the same
 code hash, `DREAM_GRAIN_SNAP_V1` exploits DREAM's pointer-free `(SpaceId, word_idx)`
 heap representation: it evacuates live terms (including cross-module
 `SPACE_LITERAL` constants) into a contiguous `[RawWord]` slice verified by
 `CRC32C` and safe bounds checks. Live cluster teleportation transmits only that
-`[RawWord]` slice without ETF graph encoding, and local wakes restore in under
-`50 us` while preserving a portable ETF payload on disk for cross-release
-`upcast` migrations.
+`[RawWord]` slice without ETF graph encoding, and `--release` restores of
+multi-kilobyte pure-data heaps complete in under `50 us` while preserving a
+portable ETF payload on disk for cross-release `upcast` migrations.
 
 ## Eight core use-case archetypes
 
