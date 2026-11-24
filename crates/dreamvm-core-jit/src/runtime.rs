@@ -250,13 +250,14 @@ impl CompiledModule {
     /// Wraps a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] (`0` runtime JIT, `0` `mmap`).
     #[must_use]
     pub fn from_static_aot(artifact: StaticNativeArtifact) -> Self {
+        let sandbox_surface = artifact.sandbox_surface();
         Self {
             artifact: CompiledArtifact::Static(artifact),
             disasm: String::new(),
             inline_fast_ops: 0,
             helper_callouts_emitted: 0,
             fast_func_offsets: Vec::new(),
-            sandbox_surface: dreamvm_core_code::SandboxSurface::TrustedNode,
+            sandbox_surface,
         }
     }
 
@@ -377,6 +378,13 @@ impl AotRuntimeEngine {
         expected_beam_sha256: [u8; 32],
         artifact: StaticNativeArtifact,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        let active_surface = code_server.sandbox_surface();
+        if (artifact.sandbox_surface() as u8) > (active_surface as u8) {
+            return Err(JitCompileError::CodegenError(format!(
+                "static AOT artifact surface {:?} exceeds active sandbox surface {active_surface:?}",
+                artifact.sandbox_surface()
+            )));
+        }
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
@@ -455,6 +463,9 @@ impl AotRuntimeEngine {
                     active_mod
                         .jit_keepalive_for_pc(actor.hot.pc)
                         .and_then(|any| any.downcast_ref::<CompiledModule>())
+                        .filter(|c| {
+                            (c.sandbox_surface as u8) <= (code_server.sandbox_surface() as u8)
+                        })
                 } else {
                     None
                 };
@@ -571,6 +582,9 @@ impl AotRuntimeEngine {
                         let Some(next_c) = next_mod
                             .jit_keepalive_for_pc(actor.hot.pc)
                             .and_then(|any| any.downcast_ref::<CompiledModule>())
+                            .filter(|c| {
+                                (c.sandbox_surface as u8) <= (code_server.sandbox_surface() as u8)
+                            })
                         else {
                             break p;
                         };

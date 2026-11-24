@@ -30,7 +30,7 @@ use target_lexicon::Triple;
 use crate::compiler::{
     ClosedCalleeSpec, ClosedExtCalleeMap, ClosedPureLeaf, PureBaseClause, detect_closed_pure_leaf,
     detect_pure_base_clause, is_fast_callable_func, is_whole_mod_module_info_or_dead,
-    lower_pc_range, make_entry_call_sig, make_fast_call_sig, target_call_conv,
+    lower_pc_range_with_sandbox, make_entry_call_sig, make_fast_call_sig, target_call_conv,
 };
 use crate::runtime::{JitCompileError, SafeLoaderError};
 
@@ -42,6 +42,8 @@ pub struct AotCompileOptions {
     /// Whether generated AOT code emits loop/call reduction preemption checks (`true` by default;
     /// `false` for [`dreamvm_core_actor::SlicePreemptionPolicy::Cooperative`]).
     pub preemption_enabled: bool,
+    /// Host capability surface under which inline BIF lowering is permitted.
+    pub sandbox_surface: dreamvm_core_code::SandboxSurface,
 }
 
 impl Default for AotCompileOptions {
@@ -49,6 +51,7 @@ impl Default for AotCompileOptions {
         Self {
             target_triple: None,
             preemption_enabled: true,
+            sandbox_surface: dreamvm_core_code::SandboxSurface::TrustedNode,
         }
     }
 }
@@ -347,7 +350,7 @@ pub fn compile_closed_world_aot_modules(
         frozen_atoms,
         &AotCompileOptions {
             target_triple,
-            preemption_enabled: true,
+            ..AotCompileOptions::default()
         },
     )
 }
@@ -395,7 +398,7 @@ pub fn compile_module_aot_object_with_world(
         closed_world,
         &AotCompileOptions {
             target_triple,
-            preemption_enabled: true,
+            ..AotCompileOptions::default()
         },
     )
 }
@@ -545,7 +548,7 @@ pub fn compile_module_aot_object_with_options(
     let pre_closed_entry = import_closed_ext(&mut obj_mod, &mut entry_func);
     let (mut inline_fast_ops, mut helper_callouts_emitted) = {
         let mut bx = FunctionBuilder::new(&mut entry_func, &mut fb_ctx);
-        let counts = lower_pc_range(
+        let counts = lower_pc_range_with_sandbox(
             &mut bx,
             code_mod,
             0,
@@ -561,6 +564,7 @@ pub fn compile_module_aot_object_with_options(
             Some(lit_words),
             entry_call_conv,
             preemption_enabled,
+            options.sandbox_surface,
         );
         bx.finalize();
         counts
@@ -578,7 +582,7 @@ pub fn compile_module_aot_object_with_options(
         let pre_closed_fast = import_closed_ext(&mut obj_mod, &mut ffunc);
         let (f_ops, f_calls) = {
             let mut bx = FunctionBuilder::new(&mut ffunc, &mut fb_ctx);
-            let counts = lower_pc_range(
+            let counts = lower_pc_range_with_sandbox(
                 &mut bx,
                 code_mod,
                 f_start,
@@ -594,6 +598,7 @@ pub fn compile_module_aot_object_with_options(
                 Some(lit_words),
                 entry_call_conv,
                 preemption_enabled,
+                options.sandbox_surface,
             );
             bx.finalize();
             counts

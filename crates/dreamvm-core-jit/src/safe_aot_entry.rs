@@ -20,6 +20,7 @@ pub type JitModuleEntryFn = for<'turn, 'code> unsafe extern "C" fn(
 pub struct StaticNativeArtifact {
     entry_fn: JitModuleEntryFn,
     fast_rx_addrs: Box<[u64]>,
+    sandbox_surface: dreamvm_core_code::SandboxSurface,
 }
 
 impl StaticNativeArtifact {
@@ -43,7 +44,25 @@ impl StaticNativeArtifact {
         Ok(Self {
             entry_fn,
             fast_rx_addrs,
+            sandbox_surface: dreamvm_core_code::SandboxSurface::TrustedNode,
         })
+    }
+
+    /// Stamps the [`dreamvm_core_code::SandboxSurface`] under which this AOT artifact was compiled.
+    #[must_use]
+    pub const fn with_sandbox_surface(
+        mut self,
+        sandbox_surface: dreamvm_core_code::SandboxSurface,
+    ) -> Self {
+        self.sandbox_surface = sandbox_surface;
+        self
+    }
+
+    /// Host capability surface under which this AOT artifact was lowered.
+    #[inline]
+    #[must_use]
+    pub const fn sandbox_surface(&self) -> dreamvm_core_code::SandboxSurface {
+        self.sandbox_surface
     }
 
     #[inline]

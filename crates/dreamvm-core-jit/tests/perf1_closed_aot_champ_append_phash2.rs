@@ -682,6 +682,6 @@ sum_down(N, Acc) -> sum_down(N - 1, Acc + cw_leaf:scale_add(N, cw_leaf:const_mag
     let shared_jit = SharedJitEngine::new(false)
         .unwrap()
         .with_static_aot_artifacts(map);
-    assert!(shared_jit.try_bind_static_aot(&fresh_entry));
+    assert!(shared_jit.try_bind_static_aot(&fresh_entry, shared_jit.sandbox_surface()));
     assert_eq!(shared_jit.live_worker_count(), 0);
 }

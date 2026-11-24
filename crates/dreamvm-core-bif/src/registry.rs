@@ -3053,6 +3053,9 @@ fn binary_to_term_impl<'call>(
     opts_list: Option<RawWord>,
 ) -> BifRet<'call> {
     let mut dec_opts = EtfDecodeOpts::default();
+    if env.sandbox_surface.forces_safe_binary_to_term() {
+        dec_opts.safe = true;
+    }
     if let Some(mut cur) = opts_list {
         while cur.tag() == TAG_CONS {
             let Some(pair) = env
@@ -4557,5 +4560,37 @@ mod adaptive_cost_tests {
         fn snapshot_costs_for_test(&self) -> (u16, u16) {
             Self::unpack_cost(self.packed_cost.load(Ordering::Relaxed))
         }
+    }
+
+    #[test]
+    fn binary_to_term_impl_enforces_safe_atoms_under_pure_script() {
+        use crate::sandbox::{BifVisibilityMask, SandboxSurface};
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+
+        // ETF encoding of an unseen atom `"s4a_registry_unseen_atom"`.
+        let mut etf = vec![131, 100, 0, 24];
+        etf.extend_from_slice(b"s4a_registry_unseen_atom");
+
+        let _ = owner.with_bif_ctx(|ctx| {
+            let bin = alloc_binary_raw(&mut ctx.heap, &etf);
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.sandbox_surface = SandboxSurface::PureScript;
+            env.bif_visibility = BifVisibilityMask::for_surface(SandboxSurface::PureScript);
+
+            let res = super::binary_to_term_impl(&mut env, bin, None);
+            assert!(matches!(res.into_result(), Err(BifErr::BadArg)));
+        });
+        assert!(atoms.lookup("s4a_registry_unseen_atom").is_none());
+
+        let _ = owner.with_bif_ctx(|ctx| {
+            let bin = alloc_binary_raw(&mut ctx.heap, &etf);
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            let res = super::binary_to_term_impl(&mut env, bin, None);
+            assert!(res.into_result().is_ok());
+        });
+        assert!(atoms.lookup("s4a_registry_unseen_atom").is_some());
     }
 }

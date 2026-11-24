@@ -5358,44 +5358,6 @@ fn range_needs_fast_mod_ptrs(
 pub(crate) type FastCalleeMap = HashMap<u32, (FuncRef, u8, Option<PureBaseClause>)>;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lower_pc_range(
-    bx: &mut FunctionBuilder<'_>,
-    module: &CodeModule,
-    range_start: usize,
-    range_end: usize,
-    fast_by_entry_pc: &HashMap<u32, (usize, u8, Option<PureBaseClause>)>,
-    fast_func_spec: Option<(u32, u8)>,
-    predeclared_fast_callees: Option<FastCalleeMap>,
-    predeclared_closed_ext: Option<ClosedExtCalleeMap>,
-    frozen_atom_limit: Option<u32>,
-    float_atom_id: Option<u32>,
-    phash2_atom_id: Option<u32>,
-    atoms: Option<&AtomTable>,
-    literal_words: Option<&[RawWord]>,
-    entry_call_conv: CallConv,
-    preemption_enabled: bool,
-) -> (usize, usize) {
-    lower_pc_range_with_sandbox(
-        bx,
-        module,
-        range_start,
-        range_end,
-        fast_by_entry_pc,
-        fast_func_spec,
-        predeclared_fast_callees,
-        predeclared_closed_ext,
-        frozen_atom_limit,
-        float_atom_id,
-        phash2_atom_id,
-        atoms,
-        literal_words,
-        entry_call_conv,
-        preemption_enabled,
-        dreamvm_core_code::SandboxSurface::TrustedNode,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_pc_range_with_sandbox(
     bx: &mut FunctionBuilder<'_>,
     module: &CodeModule,
@@ -17039,6 +17001,16 @@ impl JitEngine {
         expected_beam_sha256: [u8; 32],
         artifact: StaticNativeArtifact,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        let eff_surface = dreamvm_core_code::SandboxSurface::from_u8(
+            (code_server.sandbox_surface() as u8).min(self.compiler.sandbox_surface() as u8),
+        )
+        .unwrap_or(dreamvm_core_code::SandboxSurface::PureScript);
+        if (artifact.sandbox_surface() as u8) > (eff_surface as u8) {
+            return Err(JitCompileError::CodegenError(format!(
+                "static AOT artifact surface {:?} exceeds active sandbox surface {eff_surface:?}",
+                artifact.sandbox_surface()
+            )));
+        }
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
@@ -18430,18 +18402,28 @@ impl SharedJitEngine {
         self
     }
 
-    /// Attempts to bind a registered static `.text` AOT artifact onto `module` when not yet bound.
-    pub fn try_bind_static_aot(&self, module: &CodeModule) -> bool {
-        if !self.compiler.sandbox_surface().allows_self()
-            || module.jit_keepalive_ref().is_some()
-            || self.static_aot.is_empty()
-        {
+    /// Attempts to bind a registered static `.text` AOT artifact onto `module` when not yet bound
+    /// and its compiled [`dreamvm_core_code::SandboxSurface`] does not exceed `target_surface`.
+    pub fn try_bind_static_aot(
+        &self,
+        module: &CodeModule,
+        target_surface: dreamvm_core_code::SandboxSurface,
+    ) -> bool {
+        if module.jit_keepalive_ref().is_some() || self.static_aot.is_empty() {
             return false;
         }
+        let eff_surface = dreamvm_core_code::SandboxSurface::from_u8(
+            (target_surface as u8).min(self.compiler.sandbox_surface() as u8),
+        )
+        .unwrap_or(dreamvm_core_code::SandboxSurface::PureScript);
         let Some(&make_fn) = self.static_aot.get(&module.raw_sha256) else {
             return false;
         };
-        crate::runtime::bind_static_aot_module(module, module.raw_sha256, make_fn()).is_ok()
+        let artifact = make_fn();
+        if (artifact.sandbox_surface() as u8) > (eff_surface as u8) {
+            return false;
+        }
+        crate::runtime::bind_static_aot_module(module, module.raw_sha256, artifact).is_ok()
     }
 
     /// Number of OS background `dream-jit` worker threads currently alive (`0` until a tier-up
@@ -18728,10 +18710,8 @@ impl SharedJitEngine {
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                             break TurnOutcome::fault(FAULT_BAD_PC);
                         };
-                        if active_mod.jit_keepalive_ref().is_none()
-                            && cs.sandbox_surface().allows_self()
-                        {
-                            shared_c.try_bind_static_aot(active_mod);
+                        if active_mod.jit_keepalive_ref().is_none() {
+                            shared_c.try_bind_static_aot(active_mod, cs.sandbox_surface());
                         }
                         let boot_suppress = cs.boot_in_progress();
                         if !boot_suppress
@@ -18827,7 +18807,8 @@ impl SharedJitEngine {
                             if !cs.boot_in_progress() {
                                 if let Some(post_mod) = cs.get_by_id(post_id) {
                                     if post_mod.jit_keepalive_ref().is_none() {
-                                        shared_c.try_bind_static_aot(post_mod);
+                                        shared_c
+                                            .try_bind_static_aot(post_mod, cs.sandbox_surface());
                                     }
                                     if let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc) {
                                         shared_c.compile_in_background(cs, post_id, claim);
@@ -18935,10 +18916,8 @@ impl SharedJitEngine {
                                 let Some(next_mod) = cs.get_by_id(next_mod_id) else {
                                     break p;
                                 };
-                                if next_mod.jit_keepalive_ref().is_none()
-                                    && cs.sandbox_surface().allows_self()
-                                {
-                                    shared_c.try_bind_static_aot(next_mod);
+                                if next_mod.jit_keepalive_ref().is_none() {
+                                    shared_c.try_bind_static_aot(next_mod, cs.sandbox_surface());
                                 }
                                 let next_compiled = next_mod
                                     .jit_keepalive_for_pc(actor.hot.pc)

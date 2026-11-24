@@ -458,6 +458,7 @@ bs_unit3_tail(_) ->
                 &AotCompileOptions {
                     target_triple: Some(triple),
                     preemption_enabled: preemp,
+                    ..AotCompileOptions::default()
                 },
             )
             .unwrap_or_else(|e| {

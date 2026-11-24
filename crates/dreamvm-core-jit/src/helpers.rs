@@ -100,7 +100,19 @@ pub const EXPORT_IC_RX_FAST_TAG: u64 = 0b01;
 pub const EXPORT_IC_RX_SYSV_TAG: u64 = 0b10;
 
 #[inline]
-pub fn tagged_export_rx_for_pc(m: &CodeModule, entry_pc: u32, expected_arity: u8) -> u64 {
+pub fn tagged_export_rx_for_pc(
+    m: &CodeModule,
+    entry_pc: u32,
+    expected_arity: u8,
+    active_surface: dreamvm_core_code::SandboxSurface,
+) -> u64 {
+    let surface_ok = m
+        .jit_keepalive_for_pc(entry_pc)
+        .and_then(|any| any.downcast_ref::<crate::runtime::CompiledModule>())
+        .is_some_and(|c| (c.sandbox_surface as u8) <= (active_surface as u8));
+    if !surface_ok {
+        return 0;
+    }
     let fast = m.fast_rx_entry_for_pc(entry_pc, expected_arity);
     if fast != 0 {
         return (fast & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_FAST_TAG;
@@ -1291,7 +1303,7 @@ pub extern "C" fn rt_call_ext(
                 let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                 if let Some(hit) = ic.probe(mod_ep) {
                     if let Some(m) = cs.get_by_id(hit.0) {
-                        let rx = tagged_export_rx_for_pc(m, hit.1, ext.arity);
+                        let rx = tagged_export_rx_for_pc(m, hit.1, ext.arity, cs.sandbox_surface());
                         if rx != 0
                             && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) != rx
                         {
@@ -1322,7 +1334,9 @@ pub extern "C" fn rt_call_ext(
                 {
                     let rx_ptr = cs
                         .get_by_id(target_id)
-                        .map(|m| tagged_export_rx_for_pc(m, entry_pc, ext.arity))
+                        .map(|m| {
+                            tagged_export_rx_for_pc(m, entry_pc, ext.arity, cs.sandbox_surface())
+                        })
                         .unwrap_or(0);
                     ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
                     Some((target_id, entry_pc))
