@@ -935,6 +935,12 @@ fn encode_type_table(w: &mut Writer, tt: &crate::type_table::ModuleTypeTable) {
         w.bytes(bn);
     }
 
+    w.len(tt.behaviour_exports.len());
+    for &(ni, ar) in &tt.behaviour_exports {
+        w.u32(ni);
+        w.u32(ar);
+    }
+
     w.len(tt.callbacks.len());
     for cb in &tt.callbacks {
         w.u32(cb.fun_atom);
@@ -1056,6 +1062,12 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
         declared_behaviours.push((ba, bn));
     }
 
+    let be_len = r.len_elems(8)?;
+    let mut behaviour_exports = Vec::with_capacity(be_len);
+    for _ in 0..be_len {
+        behaviour_exports.push((r.u32()?, r.u32()?));
+    }
+
     let cb_len = r.len_elems(12)?;
     let mut callbacks = Vec::with_capacity(cb_len);
     for _ in 0..cb_len {
@@ -1089,6 +1101,7 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
                 alloc_code_slice(&declared_behaviours[i].1),
             )
         }),
+        behaviour_exports: alloc_code_slice(&behaviour_exports),
         callbacks: alloc_code_slice(&callbacks),
         strings: alloc_code_vec_with(strings.len(), |i| alloc_code_slice(&strings[i])),
     })

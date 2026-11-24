@@ -95,6 +95,10 @@ name = "tier2_loops_map_ic_and_perf_jit"
 required-features = ["jit"]
 
 [[test]]
+name = "tier2_four_language_types"
+required-features = ["jit"]
+
+[[test]]
 name = "bucket_c_dual_engine_oracle"
 required-features = ["jit"]
 

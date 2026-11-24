@@ -61,13 +61,19 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   block-hoisted `FlatMap` (`MapKeyIC`) shape guards across `BGetMapElements`,
   `BHasMapFields`, `MapGetAtomIc`, and `MapSize1` (checking `hdr` and literal
   `key_tuple` once per basic block so subsequent field projections compile to
-  single `[obj_ptr + 16 + idx * 8]` loads), Tier-2 self-tail-recursive loop
-  specialization (`Option B` type-guarded pre-headers keeping finite `f64`
-  accumulators unboxed in hardware FP registers across loop backedges with zero
-  per-iteration `HDR_FLOAT` heap allocations, fusing `erlang:float/1 + BFload`
-  into `fcvt_from_sint`, folding `BFload` float literals to `f64const`, eliding
-  redundant overflow checks on range-proven `i61` loop counters, and boxing
-  lazily only on loop exit, reduction yield, or cold callouts), intra-block
+  single `[obj_ptr + 16 + idx * 8]` loads, disambiguated across overlapping
+  map literals by `CodeModule::type_table` `StructShapeHint`s), open-world
+  entry-guarded Tier-2 parameter specialization (`Tier2EntryTypePlan` over
+  Erlang `-spec`, Elixir `@spec`/`%Struct{}`, Gleam `.cache`, and ancillary
+  `"DrmT"` metadata, branching cleanly to the generic Tier-1 entry block if any
+  dynamic caller violates a declared signature), Tier-2 self-tail-recursive loop
+  specialization (`Option B` type- and range-guarded pre-headers keeping finite
+  `f64` accumulators unboxed in hardware FP registers across loop backedges with
+  zero per-iteration `HDR_FLOAT` heap allocations, fusing `erlang:float/1 +
+  BFload` into `fcvt_from_sint`, folding `BFload` float literals to `f64const`,
+  eliding redundant overflow checks on range-proven and countdown `i61` loop
+  counters even without explicit `when` guards, and boxing lazily only on loop
+  exit, reduction yield, or cold callouts), intra-block
   verified heap slack (`block_verified_slack` from `BTestHeap`/`BAllocate`),
   scoped `BReturn` dispatch, inline `i61` overflow arithmetic (`BAdd`/`BSub`/
   `BMul`/`BDiv`/`BRem` plus `BBsl`/`BBsr` for shifts `0..58`), inline canonical
@@ -158,10 +164,12 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   code while a breakpoint that acts on every process's calls exists (`meta`,
   `call_count`, or an `erts_debug:breakpoint/2` mark): the interpreter's call
   seams hit those breakpoints. `SharedJitEngine` compiles every claimed module
-  or function lock-free on its background `dream-jit` and `dream-jit-fast`
-  (`<= 512`-instruction fast-lane) worker threads, never on a scheduler thread,
-  keeping turns interpreting until the native entry pointer is published into
-  `module_rx_entry_ptr` or `func_jit_slots[func_idx].rx_entry_ptr`.
+  or function lock-free on its parallel background `dream-jit` worker pool and
+  dedicated `dream-jit-fast` (`<= 512`-instruction fast-lane) thread, reusing
+  thread-local Cranelift `FunctionBuilderContext` and codegen `Context` state
+  and never blocking a scheduler thread, keeping turns interpreting until the
+  native entry pointer is published into `module_rx_entry_ptr` or
+  `func_jit_slots[func_idx].rx_entry_ptr`.
 
 ## Out of scope
 
@@ -205,6 +213,12 @@ happens on the engine's `dream-jit` threads.
   `f64` and `i61` loops, block-hoisted `FlatMap` (`MapKeyIC`) projections,
   `@safe_to_elide` container BIFs, and `perf-<pid>.map` + `jitdump` debug-line
   emission against `dreamvm-core-exec` and `erl`.
+- `tests/tier2_four_language_types.rs`: verifies 3-way parity (`JitEngine` vs
+  `dreamvm-core-exec` vs `erl`) across Erlang `-spec`, Elixir `@spec` +
+  `defstruct` `%Struct{}` shape disambiguation, Gleam `.cache` + `.beam`, and
+  `"DrmT"` chunks, adversarial lying-spec Tier-1 fallback safety (including
+  `SMALL_MIN - 1` `BigInt` promotion), and self-hosted OTP `compile:noenv_forms/2`
+  execution under `SharedJitEngine`.
 - `tests/safe_loader_wx_and_faults.rs`: verifies fail-closed rejection of
   empty, oversized, relocating, trapping, or stackmap-bearing code buffers and
   out-of-bounds entry offsets, plus W^X RX sealing.

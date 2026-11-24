@@ -3071,6 +3071,13 @@ impl CodeModule {
 
     #[inline]
     pub fn find_function_by_entry_pc(&self, entry_pc: u32) -> Option<&FunctionDesc> {
+        if self.functions_are_sorted() {
+            let idx = self
+                .functions
+                .binary_search_by_key(&entry_pc, |f| f.entry_pc)
+                .ok()?;
+            return Some(&self.functions[idx]);
+        }
         self.functions.iter().find(|f| f.entry_pc == entry_pc)
     }
 

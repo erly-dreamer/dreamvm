@@ -1,6 +1,6 @@
 # `dreamvm-core-code`
 
-Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, and `erly-{symbols,etf,beam-format,beam-disasm,app-resource,boot-script,config,system-info}`).
+Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, and `erly-{symbols,etf,beam-format,beam-disasm,erl-ast,types,spec,spec-lower,elixir-dbgi,elixir-spec,gleam-cache,behaviours,app-resource,boot-script,config,system-info}`).
 
 ## Purpose
 
@@ -145,6 +145,35 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `BDebugLineRestore`, as OTP's loader instruments `i_debug_line`; armed
   `(module, line)` breakpoints sit beside the function breakpoints and are
   forgotten with them when the module is reloaded or deleted.
+- **Four-language `ModuleTypeTable`, hot-reload signature contracts, narrow `-callback` checks, and cold EEP-54 diagnostics (`type_table`, `eep54`).**
+  `distill_beam_type_table` and `CodeModule::attach_gleam_cache[_with_deps]`
+  populate `CodeModule::type_table` (`ModuleTypeTable`, allocated inside
+  `OriginAlloc<Code>` and serialized through `snapshot_codec`) from four static
+  and gradual type channels plus the optional ancillary `"DrmT"` (`DreamType`
+  v1) `.beam` chunk (`encode_drmt_v1`, `append_drmt_chunk`, skipped harmlessly
+  if absent or malformed without altering `beamfile_module_md5`):
+  1. OTP 29 `.beam` `"Type"` chunk (`beam_ssa_type` parameter/register bounds),
+  2. Erlang `Dbgi` `abstract_code` (`erly-erl-ast` + `erly-spec` +
+     `erly-spec-lower` + `erly-types` `-spec`/`-type`/`-opaque` parameter/return
+     summaries and `IntBounds`),
+  3. Elixir `:elixir_v1` `Dbgi` (`erly-elixir-dbgi` + `erly-elixir-spec` `@spec`
+     and `defstruct` closed `FlatMap` `StructShapeHint` key tuples interned in
+     `SPACE_LITERAL`), and
+  4. Gleam `.cache` `ModuleInterface` (`erly-gleam-cache` custom ADT variant
+     arities, `Int`/`Float` signatures, and cross-module `references`).
+  Each typed export and `TypedImportContract` carries a canonical 64-bit SHA-256
+  structural signature fingerprint with De Bruijn type-variable normalization.
+  On hot reload (`stage_on_load` / `commit_on_load`), `CodeServer` verifies
+  live reverse-import contracts (`strict_reload_types = false` logs structured
+  `dreamvm::reload` warnings, records `reload_signature_warnings`, bumps
+  `ModuleEpoch`, and clears caller `ExportIC` targets; `strict_reload_types =
+  true` rejects incompatible reloads at staging with
+  `CodeLoadError::IncompatibleSignature` before mutating `curr`), runs
+  sub-50-microsecond `-behaviour` / `@behaviour` callback verification via
+  `erly-behaviours` (`validate_module_behaviours`), and exposes cold-path
+  EEP-54 expected-vs-actual argument mismatch diagnostics and `error_info`
+  `FlatMap` materialization (`eep54::diagnose_call_type_mismatch`,
+  `materialize_eep54_error_info_map`) with zero hot-path overhead.
 - **Category attribution, snapshot codecs, and isolate cloning (`snapshot_codec`).**
   Module instruction streams use `CodeSlice<T>` (`Static(&'static [T])`,
   `Shared(Arc<[T]>)`, or `Owned(Box<[T], OriginAlloc<Code>>)`) so `.rodata` boot
@@ -192,3 +221,8 @@ in-memory code registration.
   malformed `Recs` chunks.
 - `tests/code_origin_accounting.rs`: verifies `OriginAlloc<Code>` live-byte
   accounting and zero-leak cleanup on drop.
+- `tests/type_table_reload_and_behaviours.rs`: verifies 4-language + `"DrmT"`
+  `ModuleTypeTable` distillation, `beamfile_module_md5` invariance,
+  `snapshot_codec` round-trips, `strict_reload_types` `ExportIC` invalidation
+  and staging rejection, and sub-50-microsecond `erly-behaviours` callback
+  checks across Erlang, Elixir, and Gleam modules.

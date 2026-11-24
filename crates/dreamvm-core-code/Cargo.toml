@@ -28,6 +28,7 @@ erly-elixir-dbgi = { workspace = true }
 erly-elixir-spec = { workspace = true }
 erly-gleam-cache = { workspace = true }
 erly-behaviours = { workspace = true }
+flate2 = { workspace = true }
 inventory = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
@@ -36,7 +37,7 @@ tracing = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
-flate2 = { workspace = true }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 toml = { workspace = true }
 
 [lints]

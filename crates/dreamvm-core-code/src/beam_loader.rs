@@ -357,13 +357,9 @@ pub fn load_beam_module_with(
     let has_debug_table = debug_info.is_some();
     let cinf_source = extract_cinf_source(compile_info_etf.as_ref());
     let parsed_dbgi = match parsed.chunk(b"Dbgi") {
-        Some(raw_dbgi)
-            if crate::type_table::dbgi_bytes_have_type_or_behaviour_metadata(raw_dbgi.data)
-                || cinf_source.is_none() =>
-        {
-            parsed.dbgi().and_then(Result::ok)
-        }
-        _ => None,
+        Some(raw_dbgi) => crate::type_table::decode_slim_dbgi(raw_dbgi.data, cinf_source.is_none())
+            .or_else(|| parsed.dbgi().and_then(Result::ok)),
+        None => None,
     };
     let default_source =
         extract_non_erl_primary_source(&parsed, cinf_source.as_deref(), parsed_dbgi.as_ref())

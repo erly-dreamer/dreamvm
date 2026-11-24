@@ -1542,6 +1542,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
+ "dreamvm-test-toolchain",
  "erly-app-resource",
  "erly-beam-disasm",
  "erly-beam-format",

@@ -706,7 +706,13 @@ impl JitCompiler {
 
         let sig_entry = make_entry_call_sig();
 
-        let mut fb_ctx = FunctionBuilderContext::new();
+        std::thread_local! {
+            static TLS_FB_CTX: core::cell::RefCell<FunctionBuilderContext> =
+                core::cell::RefCell::new(FunctionBuilderContext::new());
+            static TLS_CODEGEN_CTX: core::cell::RefCell<Context> =
+                core::cell::RefCell::new(Context::new());
+        }
+
         let mut combined_code: Vec<u8> = Vec::new();
         let mut disasm = String::new();
         let mut pending_relocs: Vec<PendingUserReloc> = Vec::new();
@@ -735,97 +741,102 @@ impl JitCompiler {
             let base_off = combined_code.len();
             func_offsets.insert((ns, idx), base_off);
 
-            let mut ctx = Context::for_function(func);
-            ctx.set_disasm(self.want_disasm);
-            let mut ctrl = ControlPlane::default();
-            let compiled = ctx
-                .compile(&*self.isa, &mut ctrl)
-                .map_err(|e| JitCompileError::CodegenError(format!("{e:?}")))?;
+            TLS_CODEGEN_CTX.with(|cell| {
+                let mut ctx = cell.borrow_mut();
+                ctx.clear();
+                ctx.func = func;
+                ctx.set_disasm(self.want_disasm);
+                let mut ctrl = ControlPlane::default();
+                let compiled = ctx
+                    .compile(&*self.isa, &mut ctrl)
+                    .map_err(|e| JitCompileError::CodegenError(format!("{e:?}")))?;
 
-            let code_len = compiled.code_buffer().len();
-            combined_code.extend_from_slice(compiled.code_buffer());
-            if want_perf && code_len > 0 {
-                let mut lines = Vec::new();
-                let mut prev_loc: Option<(String, u32)> = None;
-                for sl in compiled.buffer.get_srclocs_sorted() {
-                    if sl.loc.is_default() {
-                        continue;
-                    }
-                    let beam_pc = sl.loc.bits();
-                    if let Some((file, line)) = module.location_at_pc(beam_pc, min_pc)
-                        && line > 0
-                    {
-                        let same = prev_loc
-                            .as_ref()
-                            .is_some_and(|(pf, pl)| pf == file && *pl == line);
-                        if !same {
-                            let f_owned = file.to_owned();
-                            lines.push(crate::perf_jit::PerfLineEntry {
-                                code_offset: sl.start,
-                                file: f_owned.clone(),
-                                line,
-                            });
-                            prev_loc = Some((f_owned, line));
+                let code_len = compiled.code_buffer().len();
+                combined_code.extend_from_slice(compiled.code_buffer());
+                if want_perf && code_len > 0 {
+                    let mut lines = Vec::new();
+                    let mut prev_loc: Option<(String, u32)> = None;
+                    for sl in compiled.buffer.get_srclocs_sorted() {
+                        if sl.loc.is_default() {
+                            continue;
+                        }
+                        let beam_pc = sl.loc.bits();
+                        if let Some((file, line)) = module.location_at_pc(beam_pc, min_pc)
+                            && line > 0
+                        {
+                            let same = prev_loc
+                                .as_ref()
+                                .is_some_and(|(pf, pl)| pf == file && *pl == line);
+                            if !same {
+                                let f_owned = file.to_owned();
+                                lines.push(crate::perf_jit::PerfLineEntry {
+                                    code_offset: sl.start,
+                                    file: f_owned.clone(),
+                                    line,
+                                });
+                                prev_loc = Some((f_owned, line));
+                            }
                         }
                     }
+                    pending_perf_fns.push(PendingPerfFn {
+                        base_off,
+                        code_len,
+                        perf_func_idx,
+                        is_fast,
+                        debug_lines: lines,
+                    });
                 }
-                pending_perf_fns.push(PendingPerfFn {
-                    base_off,
-                    code_len,
-                    perf_func_idx,
-                    is_fast,
-                    debug_lines: lines,
-                });
-            }
-            let raw_relocs: Vec<_> = compiled
-                .buffer
-                .relocs()
-                .iter()
-                .map(|rel| {
-                    let uref = match rel.target {
-                        FinalizedRelocTarget::ExternalName(ExternalName::User(u)) => Some(u),
-                        _ => None,
-                    };
-                    (rel.offset, rel.kind, rel.addend, uref)
-                })
-                .collect();
-            total_trap_count += compiled
-                .buffer
-                .traps()
-                .iter()
-                .filter(|t| {
-                    t.code != TrapCode::INTEGER_DIVISION_BY_ZERO
-                        && t.code != TrapCode::INTEGER_OVERFLOW
-                })
-                .count();
-            total_stackmap_count += compiled.buffer.user_stack_maps().len();
-            if let Some(vc) = &compiled.vcode {
-                if !disasm.is_empty() {
-                    disasm.push('\n');
+                let raw_relocs: Vec<_> = compiled
+                    .buffer
+                    .relocs()
+                    .iter()
+                    .map(|rel| {
+                        let uref = match rel.target {
+                            FinalizedRelocTarget::ExternalName(ExternalName::User(u)) => Some(u),
+                            _ => None,
+                        };
+                        (rel.offset, rel.kind, rel.addend, uref)
+                    })
+                    .collect();
+                total_trap_count += compiled
+                    .buffer
+                    .traps()
+                    .iter()
+                    .filter(|t| {
+                        t.code != TrapCode::INTEGER_DIVISION_BY_ZERO
+                            && t.code != TrapCode::INTEGER_OVERFLOW
+                    })
+                    .count();
+                total_stackmap_count += compiled.buffer.user_stack_maps().len();
+                if let Some(vc) = &compiled.vcode {
+                    if !disasm.is_empty() {
+                        disasm.push('\n');
+                    }
+                    disasm.push_str(vc);
                 }
-                disasm.push_str(vc);
-            }
-            for (offset, kind, addend, uref) in raw_relocs {
-                let target_user = uref.map(|u| {
-                    let uname = &ctx.func.params.user_named_funcs()[u];
-                    (uname.namespace, uname.index)
-                });
-                pending_relocs.push(PendingUserReloc {
-                    func_base: base_off,
-                    offset,
-                    kind,
-                    addend,
-                    target_user,
-                });
-            }
-            Ok(base_off)
+                for (offset, kind, addend, uref) in raw_relocs {
+                    let target_user = uref.map(|u| {
+                        let uname = &ctx.func.params.user_named_funcs()[u];
+                        (uname.namespace, uname.index)
+                    });
+                    pending_relocs.push(PendingUserReloc {
+                        func_base: base_off,
+                        offset,
+                        kind,
+                        addend,
+                        target_user,
+                    });
+                }
+                Ok(base_off)
+            })
         };
 
         let mut entry_func = Function::with_name_signature(
             cranelift_codegen::ir::UserFuncName::user(0, unit_ns.wrapping_add(module.name_atom)),
             sig_entry,
         );
-        let (mut inline_fast_ops, mut helper_callouts_emitted) = {
+        let (mut inline_fast_ops, mut helper_callouts_emitted) = TLS_FB_CTX.with(|cell| {
+            let mut fb_ctx = cell.borrow_mut();
             let mut bx = FunctionBuilder::new(&mut entry_func, &mut fb_ctx);
             let counts = lower_pc_range(
                 &mut bx,
@@ -841,7 +852,7 @@ impl JitCompiler {
             );
             bx.finalize();
             counts
-        };
+        });
         let entry_min_pc = single_func_idx
             .and_then(|fi| module.function_pc_range(fi).map(|(s, _)| s as u32))
             .unwrap_or(0);
@@ -865,7 +876,8 @@ impl JitCompiler {
                 cranelift_codegen::ir::UserFuncName::user(FAST_USER_NS, func_idx as u32),
                 make_fast_call_sig(),
             );
-            let (f_fast_ops, f_callouts) = {
+            let (f_fast_ops, f_callouts) = TLS_FB_CTX.with(|cell| {
+                let mut fb_ctx = cell.borrow_mut();
                 let mut bx = FunctionBuilder::new(&mut ffunc, &mut fb_ctx);
                 let counts = lower_pc_range(
                     &mut bx,
@@ -881,7 +893,7 @@ impl JitCompiler {
                 );
                 bx.finalize();
                 counts
-            };
+            });
             inline_fast_ops += f_fast_ops;
             helper_callouts_emitted += f_callouts;
             let off = emit_compiled_fn(
@@ -2146,12 +2158,46 @@ fn discover_tier2_self_loop(
         return None;
     }
 
-    // Identify temporary float X-registers (`arity..6`) written ONLY by `BFstore` and read ONLY
-    // by `BMove(X[k], X[tmp])` or `BFload(_, X[tmp])`.
+    let fn_params = module
+        .type_table
+        .find_function(fd.fun_atom, fd.arity)
+        .map(|fs_sum| module.type_table.params_of(fs_sum));
+    let mut spec_float_param_mask: u8 = 0;
+    if let Some(params) = fn_params {
+        for (idx, p) in params.iter().enumerate().take(arity) {
+            if p.tags == TypeTagBits::FINITE_FLOAT {
+                spec_float_param_mask |= 1u8 << idx;
+            }
+        }
+    }
+    let is_float_lit_op = |o: Op16| -> bool {
+        o.kind() == Op16::KIND_LIT14
+            && module
+                .root_literals
+                .get(o.payload_u16() as usize)
+                .is_some_and(|&w| {
+                    KnownRegType::from_literal_word(&module.literal_pool, w)
+                        == KnownRegType::FiniteFloat
+                })
+    };
+    let is_unboxed_float_binop_src = |o: Op16, fmask: u8| -> bool {
+        match o.kind() {
+            Op16::KIND_X => {
+                let xi = (o.payload_u16() as usize) & (MAX_X_REGS - 1);
+                xi < 6 && (fmask & (1u8 << xi)) != 0
+            }
+            _ => is_float_lit_op(o),
+        }
+    };
+
+    // Identify temporary float X-registers (`arity..6`) written ONLY by `BFstore` (or `BAdd`/`BSub`/`BMul`
+    // over `spec_float_param_mask` operands) and read ONLY by `BMove(X[k], X[tmp])`, `BFload(_, X[tmp])`,
+    // or float `BAdd`/`BSub`/`BMul`.
     let mut temp_float_mask: u8 = 0;
     for tmp in arity..pinned_x_count.min(6) {
         let mut saw_fstore = false;
         let mut ok_tmp = true;
+        let cand_fmask = spec_float_param_mask | temp_float_mask | (1u8 << tmp);
         for pc in ep..fe {
             if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
                 continue;
@@ -2163,6 +2209,22 @@ fn discover_tier2_self_loop(
                 if !d.is_y() && d.index() == tmp {
                     saw_fstore = true;
                     continue;
+                }
+            }
+            if (op == Opcode::BAdd as u8 || op == Opcode::BSub as u8 || op == Opcode::BMul as u8)
+                && spec_float_param_mask != 0
+            {
+                let d = insn.reg_a16();
+                let b_ok = is_unboxed_float_binop_src(insn.op_b16(), cand_fmask);
+                let c_ok = is_unboxed_float_binop_src(insn.op_c16(), cand_fmask);
+                if b_ok && c_ok && !d.is_y() && d.index() < 6 {
+                    if d.index() == tmp {
+                        saw_fstore = true;
+                        continue;
+                    }
+                    if (cand_fmask & (1u8 << d.index())) != 0 {
+                        continue;
+                    }
                 }
             }
             if let Some((dst_x, src_x)) = move_x_to_x(insn) {
@@ -2197,103 +2259,166 @@ fn discover_tier2_self_loop(
         }
     }
 
-    // Identify loop-carried unboxed `f64` parameters (`0..arity`).
-    let mut float_mask: u8 = 0;
-    for k in 0..arity {
-        let mut saw_float_use = false;
-        let mut ok_float = true;
-        for pc in ep..fe {
-            if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
-                let site = &module.bif_sites[module.insns[if fused_bfload_pcs.contains(&pc) {
-                    pc - 1
-                } else {
-                    pc
-                }]
-                .imm_u32() as usize];
-                if !site.dst.is_y() && site.dst.index() == k {
-                    ok_float = false;
-                    break;
-                }
-                if site.args[0].kind() == Op16::KIND_X
-                    && ((site.args[0].payload_u16() as usize) & (MAX_X_REGS - 1)) == k
-                {
-                    ok_float = false;
-                    break;
-                }
+    // Identify loop-carried unboxed `f64` parameters (`0..arity`), iterating to fixed point so
+    // coupled `-spec`/`@spec` `FINITE_FLOAT` parameters (`Acc + Step`) confirm one another!
+    let mut cand_param_fmask: u8 = (1u8 << arity) - 1;
+    let float_mask: u8 = loop {
+        let mut next_mask: u8 = 0;
+        let combined_cand = cand_param_fmask | temp_float_mask;
+        for k in 0..arity {
+            if (cand_param_fmask & (1u8 << k)) == 0 {
                 continue;
             }
-            let insn = module.insns[pc];
-            let op = insn.op_byte();
-            if op == Opcode::BFstore as u8 {
-                let d = insn.reg_a16();
-                if !d.is_y() && d.index() == k {
-                    saw_float_use = true;
-                    continue;
-                }
-            } else if op == Opcode::BFload as u8 || op == Opcode::BFconv as u8 {
-                let s = insn.op_b16();
-                if s.kind() == Op16::KIND_X && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == k
-                {
-                    saw_float_use = true;
-                    continue;
-                }
-            } else if op == Opcode::BIsType as u8 {
-                let s = insn.op_a16();
-                if s.kind() == Op16::KIND_X && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == k
-                {
-                    let Some(tk) = TypeTestKind::from_u8(insn.flags_u8()) else {
+            let is_spec_flt = (spec_float_param_mask & (1u8 << k)) != 0;
+            let mut saw_float_use = false;
+            let mut ok_float = true;
+            for pc in ep..fe {
+                if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
+                    let site = &module.bif_sites[module.insns[if fused_bfload_pcs.contains(&pc) {
+                        pc - 1
+                    } else {
+                        pc
+                    }]
+                    .imm_u32() as usize];
+                    if !site.dst.is_y() && site.dst.index() == k {
                         ok_float = false;
                         break;
-                    };
-                    if matches!(tk, TypeTestKind::Float | TypeTestKind::Number) {
-                        saw_float_use = true;
+                    }
+                    if site.args[0].kind() == Op16::KIND_X
+                        && ((site.args[0].payload_u16() as usize) & (MAX_X_REGS - 1)) == k
+                    {
+                        ok_float = false;
+                        break;
                     }
                     continue;
                 }
-            } else if let Some((dst_x, src_x)) = move_x_to_x(insn) {
-                let reads_k = src_x == k;
-                let writes_k = dst_x == k;
-                if reads_k {
-                    // Allow exit return move `Move/BMove X0, X[k]; BReturn`!
-                    if dst_x == 0
-                        && pc + 1 < fe
-                        && module.insns[pc + 1].op_byte() == Opcode::BReturn as u8
-                    {
-                        continue;
-                    }
-                    ok_float = false;
-                    break;
-                }
-                if writes_k {
-                    if src_x < 6 && (temp_float_mask & (1u8 << src_x)) != 0 {
+                let insn = module.insns[pc];
+                let op = insn.op_byte();
+                if op == Opcode::BFstore as u8 {
+                    let d = insn.reg_a16();
+                    if !d.is_y() && d.index() == k {
                         saw_float_use = true;
                         continue;
                     }
+                } else if op == Opcode::BFload as u8 || op == Opcode::BFconv as u8 {
+                    let s = insn.op_b16();
+                    if s.kind() == Op16::KIND_X
+                        && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == k
+                    {
+                        saw_float_use = true;
+                        continue;
+                    }
+                } else if is_spec_flt
+                    && (op == Opcode::BAdd as u8
+                        || op == Opcode::BSub as u8
+                        || op == Opcode::BMul as u8)
+                {
+                    let d = insn.reg_a16();
+                    let b = insn.op_b16();
+                    let c = insn.op_c16();
+                    let uses_k = (!d.is_y() && d.index() == k)
+                        || (b.kind() == Op16::KIND_X
+                            && ((b.payload_u16() as usize) & (MAX_X_REGS - 1)) == k)
+                        || (c.kind() == Op16::KIND_X
+                            && ((c.payload_u16() as usize) & (MAX_X_REGS - 1)) == k);
+                    if uses_k {
+                        let dst_ok = !d.is_y()
+                            && d.index() < 6
+                            && (combined_cand & (1u8 << d.index())) != 0
+                            && (d.index() >= arity
+                                || (spec_float_param_mask & (1u8 << d.index())) != 0);
+                        let b_spec_ok = is_unboxed_float_binop_src(
+                            b,
+                            (cand_param_fmask & spec_float_param_mask) | temp_float_mask,
+                        );
+                        let c_spec_ok = is_unboxed_float_binop_src(
+                            c,
+                            (cand_param_fmask & spec_float_param_mask) | temp_float_mask,
+                        );
+                        if dst_ok && b_spec_ok && c_spec_ok {
+                            saw_float_use = true;
+                            continue;
+                        }
+                        ok_float = false;
+                        break;
+                    }
+                } else if op == Opcode::BIsType as u8 {
+                    let s = insn.op_a16();
+                    if s.kind() == Op16::KIND_X
+                        && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == k
+                    {
+                        let Some(tk) = TypeTestKind::from_u8(insn.flags_u8()) else {
+                            ok_float = false;
+                            break;
+                        };
+                        if matches!(tk, TypeTestKind::Float | TypeTestKind::Number) {
+                            saw_float_use = true;
+                        }
+                        continue;
+                    }
+                } else if let Some((dst_x, src_x)) = move_x_to_x(insn) {
+                    let reads_k = src_x == k;
+                    let writes_k = dst_x == k;
+                    if reads_k {
+                        // Allow exit return move `Move/BMove X0, X[k]; BReturn`!
+                        if dst_x == 0
+                            && pc + 1 < fe
+                            && module.insns[pc + 1].op_byte() == Opcode::BReturn as u8
+                        {
+                            continue;
+                        }
+                        ok_float = false;
+                        break;
+                    }
+                    if writes_k {
+                        if src_x < 6 && (temp_float_mask & (1u8 << src_x)) != 0 {
+                            saw_float_use = true;
+                            continue;
+                        }
+                        ok_float = false;
+                        break;
+                    }
+                } else if op == Opcode::BReturn as u8 && k == 0 {
+                    continue;
+                }
+                if touches_x_reg(module, insn, k) {
                     ok_float = false;
                     break;
                 }
-            } else if op == Opcode::BReturn as u8 && k == 0 {
-                continue;
             }
-            if touches_x_reg(module, insn, k) {
-                ok_float = false;
-                break;
+            if saw_float_use && ok_float {
+                next_mask |= 1u8 << k;
             }
         }
-        if saw_float_use && ok_float {
-            float_mask |= 1u8 << k;
+        if next_mask == cand_param_fmask {
+            break next_mask;
         }
-    }
+        cand_param_fmask = next_mask;
+    };
 
-    // Re-filter `temp_float_mask`: keep only temps that actually copy into `float_mask`.
+    // Re-filter `temp_float_mask`: keep only temps that actually copy into `float_mask` (or feed a float op into `float_mask`).
     if temp_float_mask != 0 {
         for tmp in arity..6 {
             if (temp_float_mask & (1u8 << tmp)) == 0 {
                 continue;
             }
             let feeds_float = (ep..fe).any(|pc| {
-                move_x_to_x(module.insns[pc]).is_some_and(|(dst_x, src_x)| {
+                let insn = module.insns[pc];
+                move_x_to_x(insn).is_some_and(|(dst_x, src_x)| {
                     dst_x < 6 && (float_mask & (1u8 << dst_x)) != 0 && src_x == tmp
+                }) || ({
+                    let op = insn.op_byte();
+                    (op == Opcode::BAdd as u8
+                        || op == Opcode::BSub as u8
+                        || op == Opcode::BMul as u8)
+                        && {
+                            let d = insn.reg_a16();
+                            !d.is_y()
+                                && d.index() < 6
+                                && (float_mask & (1u8 << d.index())) != 0
+                                && (is_unboxed_float_binop_src(insn.op_b16(), 1u8 << tmp)
+                                    || is_unboxed_float_binop_src(insn.op_c16(), 1u8 << tmp))
+                        }
                 })
             });
             if !feeds_float {
@@ -2502,10 +2627,6 @@ fn discover_tier2_self_loop(
     // - `unmodified_so_far[s]`
     // - `min_bound[s]: Option<i64>` (proven `X[s] >= min`)
     // - `has_strict_small_upper[s]: bool` (proven `X[s] < ConstSmall` or `X[s] < X[lim]` in `unmodified_param_mask`)
-    let fn_params = module
-        .type_table
-        .find_function(fd.fun_atom, fd.arity)
-        .map(|fs_sum| module.type_table.params_of(fs_sum));
     let mut param_min_guards: [Option<i64>; 6] = [None; 6];
     let mut param_max_guards: [Option<i64>; 6] = [None; 6];
     let mut unmodified_so_far = [true; 6];
@@ -12245,6 +12366,81 @@ impl<'m> LowerState<'m> {
                     self.set_reg16_type(dst, KnownRegType::SmallI61);
                     return false;
                 }
+                if (x == Opcode::BAdd as u8 || x == Opcode::BSub as u8 || x == Opcode::BMul as u8)
+                    && !dst.is_y()
+                    && dst.index() < 6
+                    && let Some(fmask) = self
+                        .active_tier2
+                        .as_ref()
+                        .map(|t2| t2.plan.float_mask | t2.plan.temp_float_mask)
+                    && (fmask & (1u8 << dst.index())) != 0
+                {
+                    let read_unboxed_f64 =
+                        |st: &Self, bx: &mut FunctionBuilder<'_>, o: Op16| -> Option<Value> {
+                            match o.kind() {
+                                Op16::KIND_X => {
+                                    let xi = (o.payload_u16() as usize) & (MAX_X_REGS - 1);
+                                    (xi < 6 && (fmask & (1u8 << xi)) != 0)
+                                        .then(|| bx.use_var(st.var_loop_f64[xi]))
+                                }
+                                Op16::KIND_LIT14 => {
+                                    let rw =
+                                        *st.module.root_literals.get(o.payload_u16() as usize)?;
+                                    if rw.ptr_space() == SPACE_LITERAL && rw.tag() == TAG_BOXED {
+                                        let idx = rw.ptr_index();
+                                        let hdr = st.lit_words.get(idx)?.0;
+                                        if (hdr & HDR_SUBTAG_MASK) == HDR_FLOAT {
+                                            let bits = st.lit_words.get(idx + 1)?.0;
+                                            return Some(bx.ins().f64const(f64::from_bits(bits)));
+                                        }
+                                    }
+                                    None
+                                }
+                                _ => None,
+                            }
+                        };
+                    if let (Some(lhs_f), Some(rhs_f)) = (
+                        read_unboxed_f64(self, bx, op_b),
+                        read_unboxed_f64(self, bx, op_c),
+                    ) {
+                        let res = if x == Opcode::BAdd as u8 {
+                            bx.ins().fadd(lhs_f, rhs_f)
+                        } else if x == Opcode::BSub as u8 {
+                            bx.ins().fsub(lhs_f, rhs_f)
+                        } else {
+                            bx.ins().fmul(lhs_f, rhs_f)
+                        };
+                        let bits = bx.ins().bitcast(types::I64, MemFlags::new(), res);
+                        let exp_mask = 0x7FF0_0000_0000_0000u64 as i64;
+                        let exp = bx.ins().band_imm(bits, exp_mask);
+                        let non_finite = bx.ins().icmp_imm(IntCC::Equal, exp, exp_mask);
+                        let ok_f_blk = bx.create_block();
+                        let err_f_blk = bx.create_block();
+                        bx.ins().brif(non_finite, err_f_blk, &[], ok_f_blk, &[]);
+
+                        let saved_x = self.known_x;
+                        let saved_y = self.known_y;
+                        bx.switch_to_block(err_f_blk);
+                        let packed = bx
+                            .ins()
+                            .iconst(types::I64, ((pc as i64) << 32) | (x as i64));
+                        let raw_i = bx.ins().iconst(types::I64, insn.0 as i64);
+                        let r = self.emit_callout(bx, OFF_H_BODY_BINOP, packed, raw_i);
+                        self.emit_check_sentinel(bx, r, None);
+                        bx.ins().jump(self.fault_bad_pc_blk, &[]);
+
+                        bx.switch_to_block(ok_f_blk);
+                        self.known_x = saved_x;
+                        self.known_y = saved_y;
+                        let didx = dst.index();
+                        bx.def_var(self.var_loop_f64[didx], res);
+                        if let Some(t2) = &mut self.active_tier2 {
+                            t2.materialized_mask &= !(1u8 << didx);
+                        }
+                        self.set_x_type(didx, KnownRegType::FiniteFloat);
+                        return false;
+                    }
+                }
                 let both_int =
                     self.op_known_type(op_b).is_integer() && self.op_known_type(op_c).is_integer();
                 let lhs = self.read_op16(bx, op_b);
@@ -16219,7 +16415,16 @@ impl SharedJitEngine {
             settled: std::sync::Condvar::new(),
         });
         let sender = Arc::new(CompileSenderGuard(Arc::clone(&compiles)));
-        for (name, fast_lane_only) in [("dream-jit", false), ("dream-jit-fast", true)] {
+        let general_workers =
+            std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4));
+        let mut worker_specs: Vec<(String, bool)> = Vec::with_capacity(general_workers + 1);
+        worker_specs.push(("dream-jit".to_owned(), false));
+        for wi in 1..general_workers {
+            worker_specs.push((format!("dream-jit-{wi}"), false));
+        }
+        worker_specs.push(("dream-jit-fast".to_owned(), true));
+        let mut spawned_general = 0usize;
+        for (name, fast_lane_only) in worker_specs {
             compiles
                 .state
                 .lock()
@@ -16229,7 +16434,7 @@ impl SharedJitEngine {
             let worker_compiler = Arc::clone(&compiler);
             let worker_compiles = Arc::clone(&compiles);
             if let Err(e) = std::thread::Builder::new()
-                .name(name.to_owned())
+                .name(name.clone())
                 .spawn(move || {
                     let _worker_exit = WorkerExitGuard(&worker_compiles);
                     while let Some(job) = worker_compiles.pop_next(fast_lane_only) {
@@ -16241,9 +16446,11 @@ impl SharedJitEngine {
                 let mut st = compiles.state.lock().unwrap_or_else(|err| err.into_inner());
                 st.live_workers = st.live_workers.saturating_sub(1);
                 drop(st);
-                if !fast_lane_only {
+                if !fast_lane_only && spawned_general == 0 {
                     return Err(JitCompileError::CodegenError(format!("spawn {name}: {e}")));
                 }
+            } else if !fast_lane_only {
+                spawned_general += 1;
             }
         }
         Ok(Self {

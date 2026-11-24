@@ -204,3 +204,103 @@ fn quote_atom(text: &str) -> String {
         format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
     }
 }
+
+#[cfg(test)]
+mod eep54_tests {
+    use super::*;
+    use dreamvm_core_code::CALL_FRAME_BEAM_MARKER;
+    use dreamvm_core_code::beam_loader::load_beam_module;
+    use dreamvm_core_code::type_table::{
+        DrmtFunctionEntry, DrmtTypeDesc, append_drmt_chunk, encode_drmt_v1,
+    };
+    use dreamvm_core_heap::binary::alloc_binary_raw;
+
+    #[test]
+    fn cold_eep54_diagnostic_renders_expected_vs_actual_and_materializes_error_info_map() {
+        // Assemble a tiny real OTP `.beam` fixture from `dreamvm-test-fixtures` and attach a
+        // `DrmT` caller signature so `backtrace.rs` runs completely in-memory with zero external I/O!
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dreamvm-test-fixtures/fixtures/arith.beam");
+        let plain_bytes = std::fs::read(fixture_path).expect("read arith.beam fixture");
+        let atoms = AtomTable::with_bootstrap();
+        let probe_mod = load_beam_module(&plain_bytes, &atoms).unwrap();
+        let first_fn = &probe_mod.functions[0];
+        let fn_name = atoms.resolve(first_fn.fun_atom).unwrap();
+        let arity = first_fn.arity;
+
+        let drmt = encode_drmt_v1(
+            &[DrmtFunctionEntry {
+                name: fn_name.clone(),
+                arity,
+                params: (0..arity).map(|_| DrmtTypeDesc::Int).collect(),
+                ret: DrmtTypeDesc::Int,
+            }],
+            &[],
+            &[],
+        );
+        let annotated = append_drmt_chunk(&plain_bytes, &drmt).unwrap();
+        let caller_mod = load_beam_module(&annotated, &atoms).unwrap();
+        let caller_entry_pc = caller_mod.functions[0].entry_pc;
+
+        let mut server = CodeServer::new();
+        server.register_module(caller_mod);
+        let caller_mod_id = server
+            .active_id_of(probe_mod.name_atom)
+            .expect("registered caller mod_id");
+        let lit_snap = server.global_literals();
+
+        let mut heap = RegionOwner::with_literals(256, 64, lit_snap);
+        let bad_bin = heap
+            .with_heap_mut(|hm| alloc_binary_raw(hm, b"10"))
+            .unwrap()
+            .0;
+
+        let caller_ref = server.get_by_id(caller_mod_id).unwrap();
+        let frames = [CallFrame {
+            caller_mod_id,
+            ret_pc: caller_entry_pc + 1,
+            saved_base: 0,
+            ret_dst: CALL_FRAME_BEAM_MARKER,
+            saved_count: 0,
+        }];
+        let stack = StackView {
+            module: caller_ref,
+            pc: caller_entry_pc,
+            call_frames: &frames,
+            saved_words: &[],
+        };
+        let args = [RawWord::small(1), bad_bin];
+        let exc = ColdExceptionView {
+            reason_atom: "function_clause",
+            callee_mod_atom: atoms.intern("lists"),
+            callee_fun_atom: atoms.intern("seq"),
+            live_args: &args,
+            stack: &stack,
+        };
+
+        let rendered = render_eep54_exception(&exc, Some(&server), &heap, &atoms)
+            .expect("EEP-54 mismatch diagnostic must be produced for lists:seq(1, <<\"10\">>)");
+        assert!(rendered.contains("in function  lists:seq/2"), "{rendered}");
+        assert!(
+            rendered.contains("*** argument 2: expected integer(), got binary() (<<\"10\">>)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("in call from "), "{rendered}");
+        assert!(rendered.contains("spec: "), "{rendered}");
+
+        let err_map = build_cold_eep54_error_info_map(&exc, Some(&server), &mut heap, &atoms)
+            .expect("EEP-54 error_info FlatMap");
+        let printed_bytes = heap
+            .with_turn_read(err_map, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read, &atoms, None, err_map, 10_000, None,
+                )
+                .unwrap()
+            })
+            .unwrap();
+        let printed = String::from_utf8(printed_bytes).unwrap();
+        assert!(printed.contains("dreamvm_error_info"), "{printed}");
+        assert!(printed.contains("format_error"), "{printed}");
+        assert!(printed.contains("cause"), "{printed}");
+    }
+}
