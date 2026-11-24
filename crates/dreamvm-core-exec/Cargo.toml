@@ -24,6 +24,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # `erl_tracer:trace/5`'s `cpu_timestamp` reads the thread CPU clock.
 rustix = { workspace = true }
 [dev-dependencies]
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", default-features = false }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 
 [lints]

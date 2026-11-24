@@ -26,15 +26,15 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | Verb | Tier | Owning subsystem |
 | --- | --- | --- |
 | `dreamvm:blocking_pool_info/0` | `experimental` | `dreamvm-host-runtime` |
-| `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-stdlib` |
 | `dreamvm:code_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:code_info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:compat_report/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:incident_info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:native_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:native_info/1` | `experimental` | `dreamvm-host-runtime` |
-| `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-erlang` |
-| `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-erlang` |
+| `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-stdlib` |
+| `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:snapshot/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm_liveview:handle_event/4` | `internal` | `dreamvm-liveview` |

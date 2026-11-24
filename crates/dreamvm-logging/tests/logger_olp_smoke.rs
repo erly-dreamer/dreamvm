@@ -26,7 +26,7 @@ use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord};
 fn run_probe(fun_name: &str) {
     let _ = dreamvm_logging::core_bif_link_anchor()
         + dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_bif_erlang::core_bif_link_anchor();
+        + dreamvm_bif_stdlib::core_bif_link_anchor();
 
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let mut cs = CodeServer::new();

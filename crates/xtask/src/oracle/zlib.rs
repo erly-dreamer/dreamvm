@@ -7,7 +7,7 @@
 //! Like `gen-crypto-oracle` (and unlike the legacy spot-check it replaced),
 //! this generator drives the pinned OTP over the *entire committed input set*
 //! and rewrites the `compressed_hex` field in
-//! `crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml` from OTP's
+//! `crates/dreamvm-bif-stdlib/tests/oracles/zlib_oracle.toml` from OTP's
 //! actual binary output -- the generator, not a human, authors every
 //! compression byte sequence. That satisfies the ADR 0008 amendment
 //! ("Generator must regenerate; a narrow `curated` carve-out is the only
@@ -44,7 +44,7 @@ use super::{
 };
 
 /// The committed zlib oracle path, relative to the workspace root.
-const ZLIB_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml";
+const ZLIB_ORACLE_REL: &str = "crates/dreamvm-bif-stdlib/tests/oracles/zlib_oracle.toml";
 
 /// Which compression functions produce new bytes (and therefore need to drive OTP).
 const COMPRESSION_FUNS: &[&str] = &["compress", "gzip", "zip"];

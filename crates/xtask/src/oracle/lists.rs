@@ -51,7 +51,7 @@ use super::{
 };
 
 /// The committed lists oracle path, relative to the workspace root.
-const LISTS_ORACLE_REL: &str = "crates/dreamvm-bif-lists/tests/oracles/lists_oracle.toml";
+const LISTS_ORACLE_REL: &str = "crates/dreamvm-bif-stdlib/tests/oracles/lists_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

@@ -8,7 +8,8 @@ license.workspace = true
 description = "Native resource lifecycles and VM-owned coordination for DREAM"
 
 [features]
-default = []
+default = ["signal"]
+signal = ["dep:signal-hook"]
 fault-inject = []
 test-observability = []
 
@@ -18,6 +19,9 @@ dreamvm-core-heap = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 num-bigint = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true, optional = true }
 
 [target.'cfg(loom)'.dependencies]
 loom = { workspace = true }

@@ -20,7 +20,7 @@ bytecode. Their functions use `os_mon:call/3` to talk to registered workers,
 just as they do on C BEAM. DREAM replaces the workers rather than the public
 API: [`dreamvm-host-runtime`](../../crates/dreamvm-host-runtime.md) hosts native
 services that implement the same request and reply protocols with readers from
-[`dreamvm-bif-os-mon`](../../crates/dreamvm-bif-os-mon.md).
+[`dreamvm-bif-io`](../../crates/dreamvm-bif-io.md) (`os-mon` feature).
 
 OTP normally combines Erlang gen_servers with two private C port programs and,
 for `disksup`, a shell command running `df`. DREAM does not include those port
@@ -183,7 +183,7 @@ percentage, while disksup's threshold rounds.
 
 The main ownership points are:
 
-- [`crates/dreamvm-bif-os-mon`](../../../crates/dreamvm-bif-os-mon) contains the
+- [`crates/dreamvm-bif-io/src/os_mon`](../../../crates/dreamvm-bif-io/src/os_mon) contains the
   `/proc` parsers, utilization math, disk enumeration, term builders, and the
   native `os_mon` BIFs.
 - [`CoreVm`](../../../crates/dreamvm/src/core_vm.rs) hosts `CoreOsMonService`
@@ -205,7 +205,7 @@ relevant upstream sources are:
 Run the focused checks with:
 
 ```bash
-cargo test -p dreamvm-bif-os-mon
+cargo test -p dreamvm-bif-io --features os-mon
 ```
 
 This command covers fixed snapshots, `/proc` parsing, and OTP term shaping.

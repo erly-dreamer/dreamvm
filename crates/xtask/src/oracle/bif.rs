@@ -52,7 +52,7 @@ use super::{
 };
 
 /// The committed BIF oracle path, relative to the workspace root.
-const BIF_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml";
+const BIF_ORACLE_REL: &str = "crates/dreamvm-bif-stdlib/tests/oracles/bif_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

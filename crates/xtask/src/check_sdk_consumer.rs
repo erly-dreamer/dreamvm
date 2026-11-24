@@ -520,8 +520,6 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             let forbidden_native_packages = [
                 "dreamvm",
                 "dreamvm-ets",
-                "dreamvm-distribution",
-                "dreamvm-port",
                 "dreamvm-core-code",
                 "dreamvm-core-exec",
                 "dreamvm-core-jit",

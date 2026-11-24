@@ -4,7 +4,7 @@
 //! # What it does
 //!
 //! Unlike the spot-check generators, this one fully (re)generates
-//! `crates/dreamvm-bif-asn1/tests/oracles/asn1_ber_oracle.toml` from a fixed
+//! `crates/dreamvm-bif-stdlib/tests/oracles/asn1_ber_oracle.toml` from a fixed
 //! table of fixture inputs by calling OTP's
 //! `asn1rt_nif:encode_per_complete/1`, `asn1rt_nif:decode_ber_tlv/1`, and
 //! `asn1rt_nif:encode_ber_tlv/1` via `erl -noshell`. The committed file thus
@@ -86,7 +86,7 @@ struct EncodeCase {
 }
 
 /// The committed asn1 oracle path, relative to the workspace root.
-const ASN1_ORACLE_REL: &str = "crates/dreamvm-bif-asn1/tests/oracles/asn1_ber_oracle.toml";
+const ASN1_ORACLE_REL: &str = "crates/dreamvm-bif-stdlib/tests/oracles/asn1_ber_oracle.toml";
 
 /// The rendered oracle plus metadata: `(toml, otp_version, (per, decode,
 /// roundtrip, decode_error, encode) entry counts)`.

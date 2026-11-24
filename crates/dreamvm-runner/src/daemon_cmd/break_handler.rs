@@ -21,7 +21,7 @@ use dreamvm_config::BreakMode;
 use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory, SignalEnvelope};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_os_signal::{Disposition, OsSignal, OsSignalOwner, SignalTrap};
+use dreamvm_resources::os_signal::{Disposition, OsSignal, OsSignalOwner, SignalTrap};
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 
 const HELP: &str = "BREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info (i)nfo\n       (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution\n";
@@ -34,7 +34,7 @@ pub(crate) struct BreakVm {
     #[cfg(feature = "ets")]
     pub(crate) ets: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
     #[cfg(feature = "ports")]
-    pub(crate) ports: Arc<dreamvm_port::core_port_host::CorePortHost>,
+    pub(crate) ports: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
 }
 
 struct BreakState {
@@ -108,7 +108,7 @@ pub(super) fn install(
 const ERTS_INTR_EXIT_STATUS: i32 = 0;
 
 fn exit(code: i32) -> ! {
-    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+    dreamvm_bif_stdlib::prim_tty::force_restore_tty();
     dreamvm_resources::process_exit::exit(code)
 }
 
@@ -122,7 +122,7 @@ fn break_thread(state: &BreakState) {
             }
             *pending = false;
         }
-        dreamvm_bif_erlang::prim_tty::set_break_active(true);
+        dreamvm_bif_stdlib::prim_tty::set_break_active(true);
         let stdin = rustix::stdio::stdin();
         let saved = state.initial_tty.as_ref().and_then(|initial| {
             let current = termios::tcgetattr(stdin).ok()?;
@@ -134,7 +134,7 @@ fn break_thread(state: &BreakState) {
         if let Some(saved) = saved {
             let _ = termios::tcsetattr(stdin, OptionalActions::Now, &saved);
         }
-        dreamvm_bif_erlang::prim_tty::set_break_active(false);
+        dreamvm_bif_stdlib::prim_tty::set_break_active(false);
     }
 }
 
@@ -203,7 +203,7 @@ fn do_break(state: &BreakState) {
                     dreamvm_config::CrashdumpFormat::Text,
                 );
                 // ERTS_ERROR_EXIT: the crash dump, then abort().
-                dreamvm_bif_erlang::prim_tty::force_restore_tty();
+                dreamvm_bif_stdlib::prim_tty::force_restore_tty();
                 dreamvm_resources::process_exit::abort();
             }
             b'c' | b'm' => return,

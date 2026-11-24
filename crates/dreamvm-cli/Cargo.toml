@@ -27,7 +27,7 @@ dreamvm-core-exec = { path = "../dreamvm-core-exec" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-dev-reload = { workspace = true }
-dreamvm-embedded-bundles = { workspace = true, default-features = false }
+dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["beam"] }
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-resources = { path = "../dreamvm-resources" }
@@ -57,6 +57,7 @@ default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc
 test-observability = ["dreamvm-runner/test-observability"]
 embedded-otp = [
     "dreamvm-runner/embedded-otp",
+    "dep:dreamvm-embedded-bundles",
     "dreamvm-embedded-bundles/embedded-otp",
 ]
 embedded-elixir = [

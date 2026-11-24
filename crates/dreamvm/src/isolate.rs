@@ -14,13 +14,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 #[cfg(feature = "fs")]
-pub use dreamvm_bif_file::core_file::BoundedMemFs;
+pub use dreamvm_bif_io::core_file::BoundedMemFs;
 #[cfg(feature = "fs")]
-use dreamvm_bif_file::core_file::CoreVfsPolicy;
+use dreamvm_bif_io::core_file::CoreVfsPolicy;
 #[cfg(feature = "net")]
-use dreamvm_bif_inet::core_inet::CoreNetPolicy;
+use dreamvm_bif_io::core_inet::CoreNetPolicy;
 #[cfg(feature = "net")]
-pub use dreamvm_bif_inet::core_inet::IpCidr;
+pub use dreamvm_bif_io::core_inet::IpCidr;
+#[cfg(feature = "ports")]
+use dreamvm_bif_io::core_port_host::CorePortPolicy;
 use dreamvm_core_actor::SignalEnvelope;
 use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
 #[cfg(feature = "logging")]
@@ -44,8 +46,6 @@ use dreamvm_logging::crashdump::{
     CrashDump, IsolateForensicsSection, IsolateProcessForensics, MemoryStats, ModuleInfo,
     ProcessInfo, SchedulerInfo,
 };
-#[cfg(feature = "ports")]
-use dreamvm_port::core_port_host::CorePortPolicy;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
@@ -1110,7 +1110,7 @@ impl ActiveIsolateState {
                         path: path.to_string_lossy().into_owned(),
                     });
                 })
-                    as dreamvm_bif_file::core_file::VfsAuditCallback)
+                    as dreamvm_bif_io::core_file::VfsAuditCallback)
             };
             let vfs_policy = match &self.config.io_realm.vfs {
                 VfsProvider::DenyAll => CoreVfsPolicy::DenyAll { audit: vfs_audit },
@@ -1147,7 +1147,7 @@ impl ActiveIsolateState {
                         target: target.to_owned(),
                     });
                 })
-                    as dreamvm_bif_inet::core_inet::NetAuditCallback)
+                    as dreamvm_bif_io::core_inet::NetAuditCallback)
             };
             let net_policy = match &self.config.io_realm.net {
                 SocketProvider::DenyAll | SocketProvider::VirtualPipes { .. } => {
@@ -1181,14 +1181,14 @@ impl ActiveIsolateState {
                         target: target.to_owned(),
                     });
                 })
-                    as dreamvm_port::core_port_host::PortAuditCallback)
+                    as dreamvm_bif_io::core_port_host::PortAuditCallback)
             };
             let virtual_ports = match &self.config.io_realm.ports {
                 PortCapability::DenySubprocess => None,
                 PortCapability::VirtualRustPorts { registry } => {
                     let reg = Arc::clone(registry);
                     Some(Arc::new(move |cmd: &str| reg.instantiate(cmd))
-                        as dreamvm_port::core_port_host::VirtualPortFactory)
+                        as dreamvm_bif_io::core_port_host::VirtualPortFactory)
                 }
             };
             vm.port_host().set_port_policy(CorePortPolicy::Sandboxed {

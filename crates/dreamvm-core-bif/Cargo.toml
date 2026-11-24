@@ -11,10 +11,7 @@ description = "Single-register BIF ABI, core BIF registry, yielding BIFs, and NI
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 erly-symbols = { workspace = true }
-flate2 = { workspace = true }
 inventory = { workspace = true }
-libm = { workspace = true }
-memchr = "2"
 
 [dev-dependencies]
 dreamvm-test = { path = "../dreamvm-test", default-features = false }

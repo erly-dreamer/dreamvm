@@ -4,10 +4,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use crate::stdlib_ext::EXT_STDLIB_BIF_TABLE;
 use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::binary::{
@@ -163,6 +161,74 @@ pub struct CoreBifRegistration {
 }
 
 inventory::collect!(CoreBifRegistration);
+
+/// Static `&'static [CoreBifEntry]` slice contributed by an upper-layer crate
+/// (such as `dreamvm-bif-stdlib`).
+#[derive(Clone, Copy)]
+pub struct CoreBifTableContribution {
+    /// Deterministic merge order (`0` before `1`, etc.).
+    pub priority: u8,
+    /// Static BIF entry slice.
+    pub entries: &'static [CoreBifEntry],
+}
+
+inventory::collect!(CoreBifTableContribution);
+
+/// Compression callback signature for [`EtfZlibCodec`].
+pub type EtfZlibCompressFn = fn(input: &[u8], level: u8) -> Option<Vec<u8>>;
+/// Decompression callback signature for [`EtfZlibCodec`].
+pub type EtfZlibDecompressFn =
+    fn(input: &[u8], expected_uncompressed_len: usize) -> Option<(Vec<u8>, usize)>;
+
+/// Optional zlib codec hook for `term_to_binary/2 [compressed]` and compressed `binary_to_term/1,2`,
+/// registered by `dreamvm-bif-stdlib`.
+#[derive(Clone, Copy)]
+pub struct EtfZlibCodec {
+    /// Compresses `input` at `level` (`1..=9`) with zlib framing.
+    pub compress: EtfZlibCompressFn,
+    /// Decompresses `input` into a buffer starting with `ETF_VERSION_MAGIC`, verifying exact
+    /// `expected_uncompressed_len`, returning `(decompressed_with_magic, bytes_consumed)`.
+    pub decompress: EtfZlibDecompressFn,
+}
+
+static ETF_ZLIB_CODEC: OnceLock<EtfZlibCodec> = OnceLock::new();
+
+/// Registers the process-wide zlib codec used by `term_to_binary/2` / `binary_to_term/1,2`.
+pub fn register_etf_zlib_codec(codec: EtfZlibCodec) {
+    let _ = ETF_ZLIB_CODEC.set(codec);
+}
+
+/// Optional yielding-BIF hooks registered by `dreamvm-bif-stdlib` for large
+/// `erlang:iolist_to_binary/1`, `lists:reverse/2`, and `maps:merge/2` inputs.
+#[derive(Clone, Copy)]
+pub struct CoreYieldingHooks {
+    pub is_whole_byte_bitstring: fn(&dreamvm_core_heap::region::HeapMut<'_>, RawWord) -> bool,
+    pub list_to_binary: for<'call> fn(&mut BifCtx<'call>, RawWord) -> BifRet<'call>,
+    pub lists_reverse: for<'call> fn(&mut BifCtx<'call>, RawWord, RawWord) -> BifRet<'call>,
+    pub maps_merge_builds_in_slices:
+        fn(&dreamvm_core_heap::region::HeapMut<'_>, RawWord, RawWord) -> bool,
+    pub maps_merge_start: for<'call> fn(&mut BifCtx<'call>, RawWord, RawWord) -> BifRet<'call>,
+}
+
+static CORE_YIELDING_HOOKS: OnceLock<CoreYieldingHooks> = OnceLock::new();
+
+/// Registers cooperative yielding implementations for `iolist_to_binary/1`, `lists:reverse/2`,
+/// and `maps:merge/2`.
+pub fn register_core_yielding_hooks(hooks: CoreYieldingHooks) {
+    let _ = CORE_YIELDING_HOOKS.set(hooks);
+}
+
+static CONTRIB_CORE_BIFS: LazyLock<Vec<CoreBifEntry>> = LazyLock::new(|| {
+    let mut contribs: Vec<&CoreBifTableContribution> = inventory::iter::<CoreBifTableContribution>
+        .into_iter()
+        .collect();
+    contribs.sort_by_key(|c| (c.priority, c.entries.first().map_or("", |e| e.module)));
+    let mut out = Vec::new();
+    for c in contribs {
+        out.extend_from_slice(c.entries);
+    }
+    out
+});
 
 pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
     // --- `erlang:*` ---
@@ -671,37 +737,29 @@ static INVENTORY_CORE_BIFS: LazyLock<Vec<&'static CoreBifRegistration>> = LazyLo
 
 fn build_core_bif_index(include_private: bool) -> HashMap<(&'static str, &'static str, u8), usize> {
     let base1 = CORE_BIF_TABLE.len();
-    let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
-    let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
-    let total = base3 + INVENTORY_CORE_BIFS.len();
+    let base2 = base1 + CONTRIB_CORE_BIFS.len();
+    let total = base2 + INVENTORY_CORE_BIFS.len();
     let mut map = HashMap::with_capacity(total);
     for (pos, e) in INVENTORY_CORE_BIFS.iter().enumerate() {
         if (include_private || e.is_public)
             && e.module == "ets"
             && let Ok(ar) = u8::try_from(e.arity)
         {
-            map.entry((e.module, e.function, ar)).or_insert(base3 + pos);
+            map.entry((e.module, e.function, ar)).or_insert(base2 + pos);
         }
     }
     for (pos, e) in CORE_BIF_TABLE.iter().enumerate() {
         map.entry((e.module, e.name, e.arity)).or_insert(pos);
     }
-    for (pos, e) in EXT_STDLIB_BIF_TABLE.iter().enumerate() {
+    for (pos, e) in CONTRIB_CORE_BIFS.iter().enumerate() {
         map.entry((e.module, e.name, e.arity))
             .or_insert(base1 + pos);
-    }
-    for (pos, e) in crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE
-        .iter()
-        .enumerate()
-    {
-        map.entry((e.module, e.name, e.arity))
-            .or_insert(base2 + pos);
     }
     for (pos, e) in INVENTORY_CORE_BIFS.iter().enumerate() {
         if (include_private || e.is_public)
             && let Ok(ar) = u8::try_from(e.arity)
         {
-            map.entry((e.module, e.function, ar)).or_insert(base3 + pos);
+            map.entry((e.module, e.function, ar)).or_insert(base2 + pos);
         }
     }
     map
@@ -1161,11 +1219,10 @@ pub const fn compute_adaptive_reds(base_cost: u16, per_kb_cost: u16, w_bytes: u6
 
 static STATIC_ADAPTIVE_SLOTS: LazyLock<Box<[AdaptiveBifSlot]>> = LazyLock::new(|| {
     let base1 = CORE_BIF_TABLE.len();
-    let base2 = base1 + EXT_STDLIB_BIF_TABLE.len();
-    let base3 = base2 + crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
-    let total = base3 + INVENTORY_CORE_BIFS.len();
+    let base2 = base1 + CONTRIB_CORE_BIFS.len();
+    let total = base2 + INVENTORY_CORE_BIFS.len();
     let mut vec = Vec::with_capacity(total);
-    for _ in 0..base3 {
+    for _ in 0..base2 {
         vec.push(AdaptiveBifSlot::new(1, false, false, 0));
     }
     for inv in INVENTORY_CORE_BIFS.iter() {
@@ -1401,14 +1458,16 @@ impl CoreBifRegistry {
             .flatten()
     }
 
+    /// Returns the static table entries contributed by companion BIF crates.
+    #[must_use]
+    pub fn contrib_bif_entries() -> &'static [CoreBifEntry] {
+        &CONTRIB_CORE_BIFS
+    }
+
     /// Collects all unique public `(function, arity)` entries registered for `module`.
     pub fn public_exports_for_module(module: &str) -> Vec<(&'static str, u8)> {
         let mut out = Vec::new();
-        for e in CORE_BIF_TABLE
-            .iter()
-            .chain(EXT_STDLIB_BIF_TABLE.iter())
-            .chain(crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.iter())
-        {
+        for e in CORE_BIF_TABLE.iter().chain(CONTRIB_CORE_BIFS.iter()) {
             if e.module == module && !out.contains(&(e.name, e.arity)) {
                 out.push((e.name, e.arity));
             }
@@ -1467,15 +1526,11 @@ impl CoreBifRegistry {
         if let Some(e) = CORE_BIF_TABLE.get(slot) {
             return Some((e.module, e.name, e.arity));
         }
-        let ext_idx = slot - CORE_BIF_TABLE.len();
-        if let Some(e) = EXT_STDLIB_BIF_TABLE.get(ext_idx) {
+        let contrib_idx = slot - CORE_BIF_TABLE.len();
+        if let Some(e) = CONTRIB_CORE_BIFS.get(contrib_idx) {
             return Some((e.module, e.name, e.arity));
         }
-        let ora_idx = ext_idx - EXT_STDLIB_BIF_TABLE.len();
-        if let Some(e) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) {
-            return Some((e.module, e.name, e.arity));
-        }
-        let inv_idx = ora_idx - crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+        let inv_idx = contrib_idx - CONTRIB_CORE_BIFS.len();
         let inv = INVENTORY_CORE_BIFS.get(inv_idx)?;
         let arity = u8::try_from(inv.arity).unwrap_or(u8::MAX);
         Some((inv.module, inv.function, arity))
@@ -1764,15 +1819,11 @@ impl CoreBifRegistry {
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
             return (entry.func)(env, args);
         }
-        let ext_idx = slot - CORE_BIF_TABLE.len();
-        if let Some(ext_entry) = EXT_STDLIB_BIF_TABLE.get(ext_idx) {
-            return (ext_entry.func)(env, args);
+        let contrib_idx = slot - CORE_BIF_TABLE.len();
+        if let Some(contrib_entry) = CONTRIB_CORE_BIFS.get(contrib_idx) {
+            return (contrib_entry.func)(env, args);
         }
-        let ora_idx = ext_idx - EXT_STDLIB_BIF_TABLE.len();
-        if let Some(ora_entry) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) {
-            return (ora_entry.func)(env, args);
-        }
-        let inv_idx = ora_idx - crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.len();
+        let inv_idx = contrib_idx - CONTRIB_CORE_BIFS.len();
         let Some(inv_entry) = INVENTORY_CORE_BIFS.get(inv_idx) else {
             return BifRet::err(BifErr::BadArg);
         };
@@ -2089,14 +2140,64 @@ fn cbif_erlang_iolist_to_binary<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let root = args[0].raw();
-    // OTP returns a bitstring of whole bytes itself, at any bit offset.
-    if crate::yielding_iodata::is_whole_byte_bitstring(&env.ctx.heap, root) {
+    if let Some(hooks) = CORE_YIELDING_HOOKS.get() {
+        // OTP returns a bitstring of whole bytes itself, at any bit offset.
+        if (hooks.is_whole_byte_bitstring)(&env.ctx.heap, root) {
+            return BifRet::ok(args[0]);
+        }
+        if !root.is_nil() && root.tag() != TAG_CONS {
+            return BifRet::err(BifErr::BadArg);
+        }
+        return (hooks.list_to_binary)(env.ctx, root);
+    }
+    if root.is_nil() {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(alloc_binary_raw(
+            &mut env.ctx.heap,
+            &[],
+        )));
+    }
+    let read = env.turn_read();
+    if read_binary(&read, read.brand(root)).is_some() {
         return BifRet::ok(args[0]);
     }
-    if !root.is_nil() && root.tag() != TAG_CONS {
+    if root.tag() != TAG_CONS {
         return BifRet::err(BifErr::BadArg);
     }
-    crate::yielding_iodata::list_to_binary(env.ctx, root)
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if cur.is_nil() {
+            continue;
+        }
+        if let Some(b) = cur.as_small().and_then(|v| u8::try_from(v).ok()) {
+            out.push(b);
+            continue;
+        }
+        if let Some(bv) = read_binary(&read, read.brand(cur)) {
+            out.extend_from_slice(bv.as_slice());
+            continue;
+        }
+        if cur.tag() == TAG_CONS
+            && let Some((h, t)) = read.as_cons(read.brand(cur))
+        {
+            let hr = h.raw();
+            let tr = t.raw();
+            if !tr.is_nil() {
+                stack.push(tr);
+            }
+            if let Some(b) = hr.as_small().and_then(|v| u8::try_from(v).ok()) {
+                out.push(b);
+            } else {
+                stack.push(hr);
+            }
+            continue;
+        }
+        return BifRet::err(BifErr::BadArg);
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_binary_raw(
+        &mut env.ctx.heap,
+        &out,
+    )))
 }
 
 // ============================================================================
@@ -2185,7 +2286,28 @@ fn reverse_with_tail<'call>(
     list: RawWord,
     tail: RawWord,
 ) -> BifRet<'call> {
-    crate::yielding_lists::reverse(env.ctx, list, tail)
+    if let Some(hooks) = CORE_YIELDING_HOOKS.get() {
+        return (hooks.lists_reverse)(env.ctx, list, tail);
+    }
+    let mut cur = list;
+    let mut acc = tail;
+    while cur.tag() == TAG_CONS {
+        let Some(&[h, t]) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        acc = env.ctx.heap.alloc_cons(h, acc);
+        cur = t;
+    }
+    if cur.is_nil() {
+        BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    } else {
+        BifRet::err(BifErr::BadArg)
+    }
 }
 
 fn cbif_lists_member<'call>(
@@ -2520,8 +2642,10 @@ fn cbif_maps_merge<'call>(
     if n1 == 0 {
         return BifRet::ok(args[1]);
     }
-    if crate::yielding_maps::merge_builds_in_slices(&env.ctx.heap, m1, m2) {
-        return crate::yielding_maps::Merge::start(env.ctx, m1, m2);
+    if let Some(hooks) = CORE_YIELDING_HOOKS.get()
+        && (hooks.maps_merge_builds_in_slices)(&env.ctx.heap, m1, m2)
+    {
+        return (hooks.maps_merge_start)(env.ctx, m1, m2);
     }
     let merged = {
         let read = env.turn_read();
@@ -2846,15 +2970,10 @@ pub fn term_to_binary_with_fun_resolver<'call>(
             let Ok(uncomp_len32) = u32::try_from(body.len()) else {
                 return BifRet::err(BifErr::SystemLimit);
             };
-            let mut zenc =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(lvl));
-            if zenc.write_all(body).is_err() {
-                return BifRet::err(BifErr::BadArg);
-            }
-            let Ok(zbytes) = zenc.finish() else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            if 5 + zbytes.len() < body.len() {
+            if let Some(codec) = ETF_ZLIB_CODEC.get()
+                && let Some(zbytes) = (codec.compress)(body, lvl.min(9) as u8)
+                && 5 + zbytes.len() < body.len()
+            {
                 let mut out = Vec::with_capacity(6 + zbytes.len());
                 out.push(ETF_VERSION_MAGIC);
                 out.push(ETF_TAG_COMPRESSED);
@@ -2935,19 +3054,16 @@ fn binary_to_term_impl<'call>(
         if uncomp_len > dec_opts.max_bytes {
             return BifRet::err(BifErr::BadArg);
         }
-        let mut zdec = flate2::read::ZlibDecoder::new(&bytes[6..]);
-        let mut inflated = Vec::with_capacity(1 + uncomp_len.min(65_536));
-        inflated.push(ETF_VERSION_MAGIC);
-        if zdec
-            .by_ref()
-            .take((uncomp_len as u64).saturating_add(1))
-            .read_to_end(&mut inflated)
-            .is_err()
-            || inflated.len() != 1 + uncomp_len
-        {
+        let Some(codec) = ETF_ZLIB_CODEC.get() else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let Some((inflated, total_in)) = (codec.decompress)(&bytes[6..], uncomp_len) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        if inflated.len() != 1 + uncomp_len || inflated.first() != Some(&ETF_VERSION_MAGIC) {
             return BifRet::err(BifErr::BadArg);
         }
-        let inner_used = 6 + (zdec.total_in() as usize);
+        let inner_used = 6 + total_in;
         let mut inner_opts = dec_opts;
         inner_opts.used = false;
         return match decode_etf_v131_to_heap(

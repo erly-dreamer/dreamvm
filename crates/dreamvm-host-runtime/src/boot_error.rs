@@ -91,9 +91,9 @@ pub enum BootError {
     /// another VM in this process owns them ([`ClaimError::AlreadyOwned`]),
     /// or the signal dispatcher could not start.
     ///
-    /// [`ClaimError::AlreadyOwned`]: dreamvm_os_signal::ClaimError::AlreadyOwned
+    /// [`ClaimError::AlreadyOwned`]: dreamvm_resources::os_signal::ClaimError::AlreadyOwned
     #[error("cannot claim OS signals: {0}")]
-    OsSignals(#[source] dreamvm_os_signal::ClaimError),
+    OsSignals(#[source] dreamvm_resources::os_signal::ClaimError),
 }
 
 impl From<CoreBootError> for BootError {

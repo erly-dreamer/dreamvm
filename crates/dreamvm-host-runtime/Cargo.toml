@@ -13,21 +13,13 @@ native-processes = []
 beam = [
     "native-processes",
     "dep:dreamvm",
-    "dep:dreamvm-bif-asn1",
     "dep:dreamvm-bif-crypto",
-    "dep:dreamvm-bif-erlang",
-    "dep:dreamvm-bif-file",
-    "dep:dreamvm-bif-inet",
-    "dep:dreamvm-bif-jiffy",
-    "dep:dreamvm-bif-lists",
-    "dep:dreamvm-bif-maps",
-    "dep:dreamvm-bif-password",
-    "dep:dreamvm-bif-zstd",
+    "dep:dreamvm-bif-io",
+    "dep:dreamvm-bif-stdlib",
     "dep:dreamvm-core-code",
     "dep:dreamvm-core-exec",
     "dep:dreamvm-ets",
     "dep:dreamvm-logging",
-    "dep:dreamvm-port",
     "dep:dreamvm-rustler-shim",
     "dep:dreamvm-bif-macro",
     "dep:inventory",
@@ -43,19 +35,11 @@ dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false,
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
 dreamvm = { path = "../dreamvm", default-features = false, optional = true }
-dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1", optional = true }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", optional = true }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
-dreamvm-bif-file = { path = "../dreamvm-bif-file", optional = true }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
-dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy", optional = true }
-dreamvm-bif-lists = { path = "../dreamvm-bif-lists", optional = true }
-dreamvm-bif-maps = { path = "../dreamvm-bif-maps", optional = true }
-dreamvm-bif-password = { path = "../dreamvm-bif-password", optional = true }
-dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd", optional = true }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev", optional = true }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", optional = true }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", optional = true }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
-dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-resources = { path = "../dreamvm-resources" }
@@ -72,7 +56,6 @@ erly-symbols = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
-dreamvm-os-signal = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]

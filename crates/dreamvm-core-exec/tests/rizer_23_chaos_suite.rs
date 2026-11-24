@@ -866,6 +866,7 @@ struct CompiledFixtures {
 }
 
 fn fixtures() -> &'static CompiledFixtures {
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
     static FIXTURES: OnceLock<CompiledFixtures> = OnceLock::new();
     FIXTURES.get_or_init(|| {
         let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");

@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use super::{mise_in_workspace, read_oracle_preamble, verify_oracle_output, write_oracle_output};
 
 /// The committed zstd oracle path, relative to the workspace root.
-const ZSTD_ORACLE_REL: &str = "crates/dreamvm-bif-zstd/tests/oracles/zstd_oracle.toml";
+const ZSTD_ORACLE_REL: &str = "crates/dreamvm-bif-crypto/tests/oracles/zstd_oracle.toml";
 
 /// One parsed oracle entry: the curated fields the generator needs to build
 /// this entry's Erlang expression.

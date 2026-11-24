@@ -10,7 +10,14 @@
 /// Assembly copies these bytes into generated crates so rebuilding an ejected
 /// project does not rediscover or repack an OTP installation from the host.
 pub(crate) fn embedded_otp_zip() -> Option<&'static [u8]> {
-    dreamvm_embedded_bundles::embedded_otp_zip()
+    #[cfg(feature = "embedded-otp")]
+    {
+        dreamvm_embedded_bundles::embedded_otp_zip()
+    }
+    #[cfg(not(feature = "embedded-otp"))]
+    {
+        None
+    }
 }
 
 /// The embedded OTP set for this build, or `None` when built without the
@@ -19,7 +26,14 @@ pub(crate) fn embedded_otp_zip() -> Option<&'static [u8]> {
 /// Cheap and idempotent: the returned handle is `Arc`-backed and cached inside
 /// `dreamvm-embedded-bundles`.
 pub(crate) fn embedded_otp() -> Option<dreamvm_core_code::EmbeddedArchive> {
-    dreamvm_embedded_bundles::embedded_otp()
+    #[cfg(feature = "embedded-otp")]
+    {
+        dreamvm_embedded_bundles::embedded_otp()
+    }
+    #[cfg(not(feature = "embedded-otp"))]
+    {
+        None
+    }
 }
 
 #[cfg(all(test, feature = "embedded-otp"))]

@@ -1,0 +1,68 @@
+[package]
+name = "dreamvm-bif-stdlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Erlang, stdlib, lists, maps, binary, unicode, math, re, zlib, asn1, and JSON BIF implementations for DREAM"
+
+[features]
+default = ["regex", "asn1", "json"]
+regex = ["dep:fancy-regex"]
+# Use PCRE2 for pattern features that the default pure-Rust backend cannot
+# represent faithfully, including recursion, subroutine calls, duplicate names,
+# and several newline modes. The safe `pcre2` wrapper contains the FFI; see ADR
+# 0021 and `src/re_pcre2.rs`.
+c-pcre2 = ["regex", "dep:pcre2"]
+asn1 = []
+json = ["dep:num-bigint"]
+
+[dependencies]
+adler = { workspace = true }
+chrono = { workspace = true }
+crc32fast = { workspace = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-code = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-word = { workspace = true }
+dreamvm-resources = { path = "../dreamvm-resources" }
+erly-beam = { workspace = true }
+erly-etf = { workspace = true, features = ["packet"] }
+erly-symbols = { workspace = true }
+fancy-regex = { workspace = true, optional = true }
+inventory = { workspace = true }
+# Zone transitions and DST flags behind local/universal time conversion.
+jiff = { workspace = true }
+libc = "0.2"
+libm = { workspace = true }
+memchr = { workspace = true }
+num-bigint = { workspace = true, optional = true }
+pcre2 = { version = "0.2", optional = true }
+rustix = { workspace = true }
+terminfo = "0.9"
+unicode-width = "0.2"
+zlib-rs = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
+serde = { workspace = true }
+toml = { workspace = true }
+
+# The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
+# necessary-FFI blocks for the locale query (`locale_ffi.rs`) and the TIOCSTI
+# terminal-input ioctl (`display_string_ffi.rs`), while all `zlib` streaming and
+# codecs are 100% safe pure Rust over `zlib-rs`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

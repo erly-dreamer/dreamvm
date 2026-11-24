@@ -41,7 +41,7 @@
 //!
 //! ## Related crates
 //!
-//! `dreamvm-bif-erlang` holds the `erlang:*` BIF family and follows the same
+//! `dreamvm-bif-stdlib` holds the `erlang:*` and stdlib BIF family and follows the same
 //! registry and dispatch shape. The VM runtime (`dreamvm-node`) and the
 //! embedding facade (`dreamvm-native`) consume the active stateless inventory
 //! at startup. Loaded OTP `ssl.beam` calls the `crypto.beam` and
@@ -77,28 +77,78 @@
 //! `crypto:supports/*` output are BEAM-visible contracts preserved against the
 //! pinned OTP release.
 
+#[cfg(feature = "crypto")]
 mod backend;
+#[cfg(feature = "crypto")]
 mod certificate_result;
+#[cfg(feature = "crypto")]
 mod cipher_selected;
+#[cfg(feature = "crypto")]
 #[doc(hidden)]
 pub mod core_bifs;
+#[cfg(feature = "crypto")]
 mod der;
+#[cfg(feature = "crypto")]
 mod generate_key;
+#[cfg(feature = "crypto")]
 mod hash_equals;
+#[cfg(feature = "crypto")]
 mod info;
+#[cfg(feature = "crypto")]
 mod mac;
+#[cfg(feature = "crypto")]
 mod mldsa;
+#[cfg(feature = "crypto")]
 mod mlkem;
+#[cfg(feature = "crypto")]
 mod pbkdf2;
+#[cfg(feature = "crypto")]
 mod pkey_selected;
+#[cfg(feature = "crypto")]
 mod pki_selected;
+#[cfg(feature = "crypto")]
 mod rand_selected;
+#[cfg(feature = "crypto")]
 mod rsa_crypt_selected;
+#[cfg(feature = "crypto")]
 mod streaming;
+#[cfg(feature = "crypto")]
 mod supports;
 
-pub use core_bifs::*;
+#[cfg(feature = "password")]
+pub mod password;
+#[cfg(feature = "zstd")]
+pub mod zstd;
+
+#[cfg(feature = "crypto")]
 pub use pki_selected::decode_otp_certificate_deep_etf;
+
+#[cfg(feature = "password")]
+pub use password::{
+    Argon2idParams, PasswordError, ScryptParams, hash_argon2id, hash_bcrypt, hash_scrypt,
+    verify_argon2id, verify_bcrypt, verify_scrypt,
+};
 
 /// Whether the optional OpenSSL 3.x C backend (`c-openssl`) is enabled in this build.
 pub const C_OPENSSL_ENABLED: bool = cfg!(feature = "c-openssl");
+
+/// Link anchor retaining all enabled `dreamvm-bif-crypto` `CoreBifRegistration`s.
+#[doc(hidden)]
+#[must_use]
+pub fn core_bif_link_anchor() -> usize {
+    #[allow(unused_mut)]
+    let mut total = 0usize;
+    #[cfg(feature = "crypto")]
+    {
+        total += core_bifs::core_bif_link_anchor();
+    }
+    #[cfg(feature = "password")]
+    {
+        total += password::core_bif_link_anchor();
+    }
+    #[cfg(feature = "zstd")]
+    {
+        total += zstd::core_bif_link_anchor();
+    }
+    total
+}

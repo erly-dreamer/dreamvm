@@ -48,6 +48,8 @@ pub mod native_panic;
 pub mod native_registration;
 mod nif_resource;
 pub mod os_monitor;
+#[cfg(feature = "signal")]
+pub mod os_signal;
 #[doc(hidden)]
 pub mod process_exit;
 pub mod sendfile_source;

@@ -60,19 +60,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../../licenses/elixir");
     println!("cargo:rerun-if-env-changed=PATH");
 
-    let otp_release = pinned_tool_version("erlang")
-        .expect("dreamvm-embedded-bundles: mise.toml must pin the supported Erlang release");
-    println!("cargo:rustc-env=DREAM_SUPPORTED_OTP_RELEASE={otp_release}");
-    // The producer-tool pins `dreamvm build` verifies, read once here so the
-    // library never re-parses `mise.toml`. An absent pin is the empty string.
-    for key in ["rebar", "gleam"] {
-        println!(
-            "cargo:rustc-env=DREAM_MISE_PIN_{}={}",
-            key.to_ascii_uppercase(),
-            pinned_tool_version(key).unwrap_or_default()
-        );
-    }
-
     embed_otp();
     embed_elixir();
     embed_frozen_atoms();

@@ -2018,7 +2018,7 @@ fn prewarm_boot_and_elixir_modules(
     if boot_uses_standard_clean_script(boot_args) {
         let script_rel = format!(
             "releases/{}/no_dot_erlang.script",
-            dreamvm_embedded_bundles::SUPPORTED_OTP_RELEASE
+            dreamvm_core_code::SUPPORTED_OTP_RELEASE
         );
         let script_path = Path::new(otp_root_str).join(script_rel);
         let script_cow = code_path

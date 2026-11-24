@@ -1,0 +1,584 @@
+#![forbid(unsafe_code)]
+#![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
+//! Differential & integration tests for `dreamvm-bif-file::core_file` against pinned OTP 29.0.5.
+
+use std::os::unix::ffi::OsStrExt;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use dreamvm_bif_io::core_file::{
+    CoreDirtyIoOp, CoreFileBifRegistry, CoreFileRegistry, set_core_file_dirty_offload_threshold,
+    take_pending_dirty_io, with_core_file_registry,
+};
+use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
+use dreamvm_core_heap::ets::EtsRegistry;
+use dreamvm_core_heap::region::{RegionOwner, TurnRead};
+use dreamvm_core_word::{ATOM_OK, ATOM_TRUE, AtomTable, RawWord, TAG_CONS};
+use dreamvm_test::toolchain::OtpInstallation;
+
+fn run_erl_eval(otp: &OtpInstallation, expr: &str) -> String {
+    let erl = otp.executable("erl").expect("erl executable");
+    let out = Command::new(erl)
+        .stdin(Stdio::null())
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .args(["-noshell", "-eval", expr])
+        .output()
+        .expect("run erl");
+    assert!(
+        out.status.success(),
+        "erl failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf8 stdout")
+}
+
+fn call_file(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    ets: &EtsRegistry,
+    module: &str,
+    name: &str,
+    arity: u8,
+    build_args: impl FnOnce(&mut BifCtx<'_>) -> Vec<RawWord>,
+) -> RawWord {
+    let slot = CoreFileBifRegistry::resolve_by_names(module, name, arity)
+        .unwrap_or_else(|| panic!("missing core_file entry {module}:{name}/{arity}"));
+    let (res, _) = owner
+        .with_bif_ctx(|ctx| {
+            let raws = build_args(ctx);
+            let branded: Vec<BifVal<'_>> = raws.into_iter().map(|r| ctx.brand_raw(r)).collect();
+            let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, atoms, ets);
+            CoreFileBifRegistry::call(slot, &mut cenv, &branded)
+                .into_result()
+                .unwrap()
+                .raw()
+        })
+        .unwrap();
+    res
+}
+
+fn alloc_atom_list(ctx: &mut BifCtx<'_>, atoms: &AtomTable, names: &[&str]) -> RawWord {
+    let mut list = RawWord::NIL;
+    for name in names.iter().rev() {
+        let a = ctx.brand_raw(RawWord::atom(atoms.intern(name)));
+        let t = ctx.brand_raw(list);
+        list = ctx.cons(a, t).raw();
+    }
+    list
+}
+
+#[test]
+fn core_file_full_lifecycle_and_otp29_posix_parity() {
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP 29.0.5");
+
+    let dir = tempfile::tempdir().unwrap();
+    let otp_probe = dir.path().join("otp_probe.bin");
+    let dream_a = dir.path().join("dream_a.bin");
+    let dream_b = dir.path().join("dream_b.bin");
+
+    // 1. Differential oracle in OTP 29.0.5 `prim_file`
+    let otp_stdout = run_erl_eval(
+        &otp,
+        &format!(
+            concat!(
+                "P = <<\"{}\">>, ",
+                "{{ok, Fd}} = prim_file:open(P, [read, write, binary]), ",
+                "ok = prim_file:write(Fd, <<\"hello-otp29-payload\">>), ",
+                "{{ok, <<\"otp29\">>}} = prim_file:pread(Fd, 6, 5), ",
+                "ok = prim_file:close(Fd), ",
+                "{{ok, Info}} = prim_file:read_file_info(P), ",
+                "Sz = element(2, Info), Ty = element(3, Info), ",
+                "Missing = prim_file:delete(<<\"{}/missing.bin\">>), ",
+                "io:format(\"~p|~p|~p~n\", [Sz, Ty, Missing]), halt()."
+            ),
+            otp_probe.display(),
+            dir.path().display()
+        ),
+    );
+    assert_eq!(otp_stdout.trim(), "19|regular|{error,enoent}");
+
+    // 2. Identical lifecycle & POSIX error atom on DREAM `core_file`
+    let reg = Arc::new(CoreFileRegistry::new());
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+
+    with_core_file_registry(Arc::clone(&reg), || {
+        let p_a = dream_a.as_os_str().as_bytes().to_vec();
+        let p_b = dream_b.as_os_str().as_bytes().to_vec();
+        let dir_b = dir.path().as_os_str().as_bytes().to_vec();
+
+        let open_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "open_nif",
+            2,
+            |ctx| {
+                let pb = alloc_binary_raw(&mut ctx.heap, &p_a);
+                let modes = alloc_atom_list(ctx, &atoms, &["read", "write", "binary"]);
+                vec![pb, modes]
+            },
+        );
+        assert_eq!(owner.young[open_w.ptr_index() + 1], RawWord::atom(ATOM_OK));
+        let fd = owner.young[open_w.ptr_index() + 2];
+
+        let wr_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "write_nif",
+            2,
+            |ctx| vec![fd, alloc_binary_raw(&mut ctx.heap, b"hello-otp29-payload")],
+        );
+        assert_eq!(wr_w, RawWord::atom(ATOM_OK));
+
+        let pr_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "pread_nif",
+            3,
+            |_| vec![fd, RawWord::small(6), RawWord::small(5)],
+        );
+        let pr_bin = owner.young[pr_w.ptr_index() + 2];
+        let read = TurnRead::new([&owner.young, &owner.old, &owner.lit, &[]], &owner.bins);
+        assert_eq!(
+            read_binary(&read, read.brand(pr_bin)).unwrap().as_slice(),
+            b"otp29"
+        );
+
+        let cl_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "close_nif",
+            1,
+            |_| vec![fd],
+        );
+        assert_eq!(cl_w, RawWord::atom(ATOM_OK));
+
+        let info_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "read_info_nif",
+            2,
+            |ctx| {
+                vec![
+                    alloc_binary_raw(&mut ctx.heap, &p_a),
+                    RawWord::atom(ATOM_TRUE),
+                ]
+            },
+        );
+        let idx = info_w.ptr_index();
+        assert_eq!(owner.young[idx + 2], RawWord::small(19));
+        assert_eq!(owner.young[idx + 3], RawWord::atom(atoms.intern("regular")));
+
+        // list_dir_nif contains dream_a.bin and otp_probe.bin
+        let ld_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "list_dir_nif",
+            1,
+            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &dir_b)],
+        );
+        assert_eq!(owner.young[ld_w.ptr_index() + 1], RawWord::atom(ATOM_OK));
+
+        // rename + del_file + enoent parity
+        let ren_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "rename_nif",
+            2,
+            |ctx| {
+                vec![
+                    alloc_binary_raw(&mut ctx.heap, &p_a),
+                    alloc_binary_raw(&mut ctx.heap, &p_b),
+                ]
+            },
+        );
+        assert_eq!(ren_w, RawWord::atom(ATOM_OK));
+
+        let del_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "del_file_nif",
+            1,
+            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &p_b)],
+        );
+        assert_eq!(del_w, RawWord::atom(ATOM_OK));
+
+        let miss_w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "del_file_nif",
+            1,
+            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &p_b)],
+        );
+        assert_eq!(
+            owner.young[miss_w.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[miss_w.ptr_index() + 2],
+            RawWord::atom(atoms.intern("enoent"))
+        );
+    });
+}
+
+fn call_file_ret(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    ets: &EtsRegistry,
+    self_pid: RawWord,
+    (module, name, arity): (&str, &str, u8),
+    build_args: impl FnOnce(&mut BifCtx<'_>) -> Vec<RawWord>,
+) -> BifRet<'static> {
+    let slot = CoreFileBifRegistry::resolve_by_names(module, name, arity)
+        .unwrap_or_else(|| panic!("missing core_file entry {module}:{name}/{arity}"));
+    let (raw_bits, _) = owner
+        .with_bif_ctx(|ctx| {
+            let raws = build_args(ctx);
+            let branded: Vec<BifVal<'_>> = raws.into_iter().map(|r| ctx.brand_raw(r)).collect();
+            let mut cenv = CoreBifEnv::with_defaults(ctx, self_pid, atoms, ets);
+            let ret = CoreFileBifRegistry::call(slot, &mut cenv, &branded);
+            if ret.is_cold_outcome() {
+                return Err(255u8);
+            }
+            match ret.into_result() {
+                Ok(v) => Ok(v.raw()),
+                Err(e) => Err(e as u8),
+            }
+        })
+        .unwrap();
+    match raw_bits {
+        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+        Err(255) => BifRet::cold_outcome(),
+        Err(code) => BifRet::err(BifErr::from_code(code)),
+    }
+}
+
+#[test]
+fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP 29.0.5");
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("cal.bin");
+    std::fs::write(
+        &probe,
+        [
+            0u8, 0, 0, 5, // size = 5 (BE u32)
+            0, 0, 0, 8, // ptr  = 8 (BE u32)
+            b'd', b'r', b'e', b'a', b'm', // 5-byte payload at offset 8
+        ],
+    )
+    .unwrap();
+
+    // 1. Live OTP 29.0.5 oracle for internal_name2native, eisdir,
+    //    read_file_info {time, bogus} ordering, altname, and ipread_s32bu_p32bu.
+    let otp_stdout = run_erl_eval(
+        &otp,
+        &format!(
+            concat!(
+                "N1 = prim_file:internal_name2native(\"abc\"), ",
+                "NAtom = (catch prim_file:internal_name2native(foo)), ",
+                "NNul = (catch prim_file:internal_name2native(<<\"a\",0,\"b\">>)), ",
+                "Back = prim_file:internal_native2name(N1), ",
+                "DirErr = prim_file:open(\"{d}\", [read]), ",
+                "RfiMiss = prim_file:read_file_info(\"{d}/nope.bin\", [{{time, bogus}}]), ",
+                "RfiExist = prim_file:read_file_info(\"{p}\", [{{time, bogus}}]), ",
+                "RfAtom = prim_file:read_file(foo), ",
+                "RfNul = prim_file:read_file(\"a\\0b\"), ",
+                "Alt = prim_file:altname(\"{p}\"), ",
+                "{{ok, Fd}} = prim_file:open(\"{p}\", [read, binary]), ",
+                "IpOk = prim_file:ipread_s32bu_p32bu(Fd, 0, 100), ",
+                "IpMax = prim_file:ipread_s32bu_p32bu(Fd, 0, 3), ",
+                "ok = prim_file:close(Fd), ",
+                "io:format(\"RESULT:~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p~n\", [",
+                "N1, element(1, NAtom), element(1, NNul), Back, DirErr, ",
+                "RfiMiss, RfiExist, RfAtom, RfNul, Alt, {{IpOk, IpMax}}]), halt()."
+            ),
+            p = probe.display(),
+            d = dir.path().display()
+        ),
+    );
+    let result_line = otp_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("RESULT:"))
+        .expect("RESULT line from erl");
+    assert_eq!(
+        result_line.trim(),
+        "<<97,98,99,0>>|'EXIT'|'EXIT'|[97,98,99,0]|{error,eisdir}|{error,enoent}|{error,badarg}|{error,badarg}|{error,badarg}|{error,enotsup}|{{ok,{5,8,<<\"dream\">>}},eof}"
+    );
+
+    // 2. Mirror every single case on DREAM `core_file`
+    let reg = Arc::new(CoreFileRegistry::new());
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(8192, 512);
+    let pid_owner = RawWord::local_pid(0, 1, 7);
+
+    with_core_file_registry(Arc::clone(&reg), || {
+        // internal_name2native("abc") == <<97,98,99,0>>; atom & embedded NUL raise BadArg!
+        let n1 = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "internal_name2native",
+            1,
+            |ctx| {
+                let mut l = RawWord::NIL;
+                for &b in b"abc".iter().rev() {
+                    let h = ctx.brand_raw(RawWord::small(i64::from(b)));
+                    let t = ctx.brand_raw(l);
+                    l = ctx.cons(h, t).raw();
+                }
+                vec![l]
+            },
+        );
+        {
+            let read = TurnRead::new([&owner.young, &owner.old, &owner.lit, &[]], &owner.bins);
+            assert_eq!(
+                read_binary(&read, read.brand(n1)).unwrap().as_slice(),
+                &[97, 98, 99, 0]
+            );
+        }
+
+        assert_eq!(
+            call_file_ret(
+                &mut owner,
+                &atoms,
+                &ets,
+                pid_owner,
+                ("prim_file", "internal_name2native", 1),
+                |_| vec![RawWord::atom(atoms.intern("foo"))]
+            )
+            .into_result()
+            .unwrap_err(),
+            BifErr::BadArg
+        );
+        assert_eq!(
+            call_file_ret(
+                &mut owner,
+                &atoms,
+                &ets,
+                pid_owner,
+                ("prim_file", "internal_name2native", 1),
+                |ctx| vec![alloc_binary_raw(&mut ctx.heap, b"a\0b")]
+            )
+            .into_result()
+            .unwrap_err(),
+            BifErr::BadArg
+        );
+
+        // internal_native2name(<<97,98,99,0>>) == [97,98,99,0]
+        let back = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "internal_native2name",
+            1,
+            |_| vec![n1],
+        );
+        let mut chars = Vec::new();
+        let mut cur = back;
+        while cur.tag() == TAG_CONS {
+            chars.push(owner.young[cur.ptr_index()].as_small().unwrap());
+            cur = owner.young[cur.ptr_index() + 1];
+        }
+        assert_eq!(chars, vec![97, 98, 99, 0]);
+
+        // open_nif(internal_name2native(probe), [read, binary]) roundtrips NUL-terminated binary!
+        let probe_bytes = probe.as_os_str().as_bytes().to_vec();
+        let native_probe = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "internal_name2native",
+            1,
+            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &probe_bytes)],
+        );
+        let open_res = call_file_ret(
+            &mut owner,
+            &atoms,
+            &ets,
+            pid_owner,
+            ("prim_file", "open_nif", 2),
+            |ctx| {
+                let modes =
+                    alloc_atom_list(ctx, &atoms, &["read", "binary", "unknown_ignored_opt"]);
+                vec![native_probe, modes]
+            },
+        )
+        .into_result()
+        .unwrap()
+        .raw();
+        let fd = owner.young[open_res.ptr_index() + 2];
+        assert_eq!(reg.open_handle_count(), 1);
+
+        // read_info_nif with integer FollowLinks = 1 (what prim_file.beam passes!)
+        let info_nif = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "read_info_nif",
+            2,
+            |_| vec![native_probe, RawWord::small(1)],
+        );
+        assert_eq!(owner.young[info_nif.ptr_index() + 2], RawWord::small(13));
+
+        // ipread_s32bu_p32bu_nif -> {ok, {5, 8, <<"dream">>}} & eof when size > max_sz
+        let ip_ok = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "ipread_s32bu_p32bu_nif",
+            3,
+            |_| vec![fd, RawWord::small(0), RawWord::small(100)],
+        );
+        assert_eq!(owner.young[ip_ok.ptr_index() + 1], RawWord::atom(ATOM_OK));
+        let inner = owner.young[ip_ok.ptr_index() + 2];
+        assert_eq!(owner.young[inner.ptr_index() + 1], RawWord::small(5));
+        assert_eq!(owner.young[inner.ptr_index() + 2], RawWord::small(8));
+        let ip_eof = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "ipread_s32bu_p32bu_nif",
+            3,
+            |_| vec![fd, RawWord::small(0), RawWord::small(3)],
+        );
+        assert_eq!(ip_eof, RawWord::atom(atoms.intern("eof")));
+
+        // Owner exit automatically closes & retires owned handles (`open_handle_count() == 0`)!
+        assert_eq!(reg.on_process_exit(pid_owner), 1);
+        assert_eq!(reg.open_handle_count(), 0);
+
+        // GC retirement (`ColdResourceTable::retire_handle` + `drain_finalizers` without explicit close)
+        // ALSO decrements `open_handle_count()` to 0 via `Drop for CoreFileResource`!
+        let open_gc = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "open_nif",
+            2,
+            |ctx| {
+                let modes = alloc_atom_list(ctx, &atoms, &["read", "binary"]);
+                vec![native_probe, modes]
+            },
+        );
+        let fd_gc = owner.young[open_gc.ptr_index() + 2];
+        assert_eq!(reg.open_handle_count(), 1);
+        let handle_id = owner
+            .with_bif_ctx(|ctx| read_cold_handle_in_heap(&ctx.heap, fd_gc).unwrap())
+            .unwrap()
+            .0;
+        assert!(reg.cold_table().retire_handle(handle_id));
+        reg.cold_table().drain_finalizers();
+        assert_eq!(reg.open_handle_count(), 0);
+
+        let miss_bytes = dir.path().join("nope.bin").as_os_str().as_bytes().to_vec();
+        let atom_error = RawWord::atom(atoms.intern("error"));
+
+        // prim_file:open(Dir, [read]) -> {error, eisdir}
+        let dir_bytes = dir.path().as_os_str().as_bytes().to_vec();
+        let dir_err = call_file(&mut owner, &atoms, &ets, "prim_file", "open", 2, |ctx| {
+            vec![
+                alloc_binary_raw(&mut ctx.heap, &dir_bytes),
+                alloc_atom_list(ctx, &atoms, &["read"]),
+            ]
+        });
+        assert_eq!(owner.young[dir_err.ptr_index() + 1], atom_error);
+        assert_eq!(
+            owner.young[dir_err.ptr_index() + 2],
+            RawWord::atom(atoms.intern("eisdir"))
+        );
+
+        // read_file_info/2 {time, bogus}: missing -> {error, enoent}, existing -> {error, badarg}
+        let rfi_miss = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "read_file_info",
+            2,
+            |ctx| {
+                let p = alloc_binary_raw(&mut ctx.heap, &miss_bytes);
+                let tup = ctx.heap.alloc_tuple2(
+                    RawWord::atom(atoms.intern("time")),
+                    RawWord::atom(atoms.intern("bogus")),
+                );
+                let opts = ctx.heap.alloc_cons(tup, RawWord::NIL);
+                vec![p, opts]
+            },
+        );
+        assert_eq!(
+            owner.young[rfi_miss.ptr_index() + 2],
+            RawWord::atom(atoms.intern("enoent"))
+        );
+        let rfi_exist = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "read_file_info",
+            2,
+            |ctx| {
+                let p = alloc_binary_raw(&mut ctx.heap, &probe_bytes);
+                let tup = ctx.heap.alloc_tuple2(
+                    RawWord::atom(atoms.intern("time")),
+                    RawWord::atom(atoms.intern("bogus")),
+                );
+                let opts = ctx.heap.alloc_cons(tup, RawWord::NIL);
+                vec![p, opts]
+            },
+        );
+        assert_eq!(
+            owner.young[rfi_exist.ptr_index() + 2],
+            RawWord::atom(atoms.intern("badarg"))
+        );
+
+        // Pre-read metadata dirty-I/O offload check (`Major #5`)
+        set_core_file_dirty_offload_threshold(Some(4));
+        let cold_ret = call_file_ret(
+            &mut owner,
+            &atoms,
+            &ets,
+            pid_owner,
+            ("prim_file", "read_file", 1),
+            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &probe_bytes)],
+        );
+        set_core_file_dirty_offload_threshold(None);
+        assert!(cold_ret.is_cold_outcome());
+        let desc = take_pending_dirty_io().expect("expected ReadFile dirty-IO descriptor");
+        assert_eq!(desc.op, CoreDirtyIoOp::ReadFile);
+        assert_eq!(desc.byte_len, 13);
+    });
+}

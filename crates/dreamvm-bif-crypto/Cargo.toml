@@ -5,28 +5,95 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "DREAM's native crypto and public_key BIF implementations"
+description = "DREAM's native crypto, public_key, password-hashing, and zstd BIF implementations"
 
 [features]
-default = []
+default = ["crypto", "password", "zstd"]
+crypto = [
+    "dep:dreamvm-core-bif",
+    "dep:dreamvm-core-heap",
+    "dep:dreamvm-core-word",
+    "dep:dreamvm-resources",
+    "dep:erly-symbols",
+    "dep:inventory",
+    "dep:aes",
+    "dep:blake2",
+    "dep:blowfish",
+    "dep:chacha20",
+    "dep:chacha20poly1305",
+    "dep:cmac",
+    "dep:ctr",
+    "dep:des",
+    "dep:digest",
+    "dep:ed25519-dalek",
+    "dep:erly-etf",
+    "dep:ghash",
+    "dep:hmac",
+    "dep:k256",
+    "dep:md-5",
+    "dep:md4",
+    "dep:ml-dsa",
+    "dep:ml-kem",
+    "dep:num-bigint",
+    "dep:num-traits",
+    "dep:p256",
+    "dep:p384",
+    "dep:p521",
+    "dep:pbkdf2",
+    "dep:poly1305",
+    "dep:rand",
+    "dep:rc2",
+    "dep:ring",
+    "dep:ripemd",
+    "dep:rsa",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:sha3",
+    "dep:sm3",
+    "dep:sm4",
+    "dep:x25519-dalek",
+    "dep:x448",
+    "dep:x509-parser",
+]
+password = [
+    "dep:dreamvm-core-bif",
+    "dep:dreamvm-core-heap",
+    "dep:dreamvm-core-word",
+    "dep:erly-symbols",
+    "dep:inventory",
+    "dep:argon2",
+    "dep:base64",
+    "dep:bcrypt",
+    "dep:password-hash",
+    "dep:scrypt",
+]
+zstd = [
+    "dep:dreamvm-core-bif",
+    "dep:dreamvm-core-heap",
+    "dep:dreamvm-core-word",
+    "dep:dreamvm-resources",
+    "dep:erly-symbols",
+    "dep:inventory",
+    "dep:zstd",
+]
 # Default-off C crypto backend. Requires libssl/libcrypto (OpenSSL 3.x) + a C
 # toolchain at build time. Purely additive: it only fills sites that return
 # `notsup` in the default build. ADR 0026.
-c-openssl = ["dep:openssl"]
+c-openssl = ["crypto", "dep:openssl"]
 
 [dependencies]
-dreamvm-core-bif = { workspace = true }
-dreamvm-core-heap = { workspace = true }
-dreamvm-core-word = { workspace = true }
-dreamvm-resources = { path = "../dreamvm-resources" }
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-inventory = { workspace = true }
-ring = { workspace = true }
+dreamvm-core-bif = { workspace = true, optional = true }
+dreamvm-core-heap = { workspace = true, optional = true }
+dreamvm-core-word = { workspace = true, optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", optional = true }
+erly-symbols = { workspace = true, optional = true }
+erly-etf = { workspace = true, optional = true }
+inventory = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
 # MD5 -- ring 0.17 does not expose MD5 (dropped as too-weak-for-ring's threat model).
 # md-5 is the RustCrypto crate used by the wider ecosystem.
 # OTP source: lib/crypto/c_src/crypto.c uses OpenSSL's EVP_md5.
-md-5 = { workspace = true }
+md-5 = { workspace = true, optional = true }
 # RustCrypto ecosystem crates sharing digest 0.10.
 # sha2: SHA-224, SHA-384, SHA-512/224, SHA-512/256 (ring exposes 256/512 only).
 # sha3: the SHA-3 family (SHA3-224/256/384/512) and SHAKE128/256. ring 0.17
@@ -35,27 +102,27 @@ md-5 = { workspace = true }
 # sm3: Chinese national standard SM3. OTP 25+: lib/crypto/c_src/hash.c EVP_sm3 path.
 # hmac: HMAC over any digest 0.10 hash. OTP: lib/crypto/c_src/mac.c HMAC path.
 # digest: DynDigest trait for type-erased streaming hash state in hash_init/update/final.
-sha2 = { workspace = true }
-sha3 = { workspace = true }
-ripemd = { workspace = true }
-sm3 = { workspace = true }
-hmac = { workspace = true }
-digest = { workspace = true }
-pbkdf2 = { workspace = true }
+sha2 = { workspace = true, optional = true }
+sha3 = { workspace = true, optional = true }
+ripemd = { workspace = true, optional = true }
+sm3 = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+digest = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
 # Additional AEAD, stream, and block cipher backends.
-blake2 = { workspace = true }
+blake2 = { workspace = true, optional = true }
 # ghash: GHASH universal hash for AES-GCM non-96-bit-IV J0 derivation.
 # The RustCrypto AES-GCM AEAD interface is structurally fixed at U12 nonces;
 # direct use of ghash + the aes block cipher lets us compute the J0 pre-counter
 # block for arbitrary IV lengths per NIST SP 800-38D Section 7.1.
-ghash = { workspace = true }
-chacha20poly1305 = { workspace = true }
-chacha20 = { workspace = true }
-aes = { workspace = true }
-ctr = { workspace = true }
+ghash = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+chacha20 = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
 # 3-key Triple-DES: backs crypto:crypto_one_time(des_ede3_cbc, ...), the cipher
 # beam_lib uses for encrypted debug_info (CBC chaining hand-rolled in cipher.rs).
-des = { workspace = true }
+des = { workspace = true, optional = true }
 # Legacy block ciphers OTP 29 exposes in crypto:supports(ciphers) -- single-DES
 # (des_cbc/ecb/cfb) and des_ede3_cfb ride the existing `des` crate; blowfish/sm4/rc2
 # add their block functions. All three are pinned at the cipher-0.4 trait ecosystem
@@ -63,31 +130,31 @@ des = { workspace = true }
 # CBC/ECB/CFB/OFB/CTR mode loops are hand-rolled over the raw block function in
 # cipher.rs (the cbc/cfb/ofb/ctr mode crates jumped to cipher 0.5). Direct deps
 # (not workspace) to keep the cipher-0.4 pin local to this crate.
-blowfish = "0.9"
-sm4 = "0.5"
-rc2 = "0.8"
-poly1305 = { workspace = true }
-cmac = { workspace = true }
-rsa = { workspace = true }
-p256 = { workspace = true }
-p384 = { workspace = true }
-p521 = { workspace = true }
+blowfish = { version = "0.9", optional = true }
+sm4 = { version = "0.5", optional = true }
+rc2 = { version = "0.8", optional = true }
+poly1305 = { workspace = true, optional = true }
+cmac = { workspace = true, optional = true }
+rsa = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
+p521 = { workspace = true, optional = true }
 # secp256k1 (Koblitz) ECDSA + ECDH -- crypto:sign/verify(ecdsa, _, _, [_, secp256k1])
 # and generate_key/compute_key(ecdh, secp256k1). Same RustCrypto 0.13 stack as p256.
-k256 = { workspace = true }
+k256 = { workspace = true, optional = true }
 # X25519 ECDH (crypto:generate_key(ecdh, x25519) + crypto:compute_key(ecdh, ...)).
 # x25519-dalek 2.x is the well-maintained dalek X25519 implementation; its raw
 # 32-byte little-endian key/secret encoding matches OTP's wire format byte-for-byte
 # (RFC 7748). `static_secrets` exposes StaticSecret for re-derivable private keys;
 # `getrandom` seeds fresh secret generation.
 # OTP source: lib/crypto/c_src/ec.c (X25519 EVP_PKEY_X25519 path).
-x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"], optional = true }
 # Ed25519 signature verification (crypto:verify(eddsa, none, Msg, Sig, [Pub, ed25519])).
 # ed25519-dalek 2.x is the maintained dalek Ed25519 implementation, sharing the
 # curve25519-dalek backend already pulled by x25519-dalek. Pure Ed25519 (RFC 8032):
 # 32-byte public key, 64-byte signature, SHA-512 internal hash over the whole message.
 # OTP source: lib/crypto/c_src/pkey.c (EVP_PKEY_ED25519 verify path).
-ed25519-dalek = { version = "2" }
+ed25519-dalek = { version = "2", optional = true }
 # X448 ECDH (crypto:generate_key/compute_key(ecdh|eddh, x448)). The `x448` crate
 # is the mature, widely-deployed pure-Rust X448 (RFC 7748) implementation: a
 # stable (non-pre-release) 0.6.0 release of a fixed primitive, ~1.9M downloads.
@@ -98,34 +165,47 @@ ed25519-dalek = { version = "2" }
 # 0.14.x, is still pre-release and fails the workspace maturity bar -- see the
 # root Cargo.toml ml-dsa note and ADR 0026.) Direct dep (not workspace),
 # mirroring x25519-dalek/ed25519-dalek. OTP source: lib/crypto/c_src/ec.c.
-x448 = "0.6"
-num-bigint = { workspace = true }
-num-traits = { workspace = true }
+x448 = { version = "0.6", optional = true }
+num-bigint = { workspace = true, optional = true }
+num-traits = { workspace = true, optional = true }
 # rand 0.8 is needed for RSA 0.9 randomized encrypt/decrypt operations.
-rand = "0.8"
-sha1 = { workspace = true }
-md4 = { workspace = true }
+rand = { version = "0.8", optional = true }
+sha1 = { workspace = true, optional = true }
+md4 = { workspace = true, optional = true }
 # Native public_key:der_decode/2 and certificate DER helpers.
 # x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
-x509-parser = { workspace = true }
+x509-parser = { workspace = true, optional = true }
 # ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
 # crypto:encapsulate_key/2, crypto:decapsulate_key/3.
-ml-kem = { workspace = true }
+ml-kem = { workspace = true, optional = true }
 # ML-DSA (FIPS 204 post-quantum signature): crypto:sign/verify(mldsa44|65|87),
 # crypto:generate_key(mldsaNN, []). Stable RustCrypto release, signature sibling
 # of ml-kem. See the workspace-root maturity note. src/mldsa.rs.
-ml-dsa = { workspace = true }
+ml-dsa = { workspace = true, optional = true }
+# Password hashing (`password` feature).
+argon2 = { workspace = true, optional = true }
+scrypt = { workspace = true, optional = true }
+password-hash = { workspace = true, optional = true }
+bcrypt = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+# libzstd NIF primitives (`zstd` feature).
+zstd = { workspace = true, optional = true }
 # OPTIONAL C backend (ADR 0026): the `c-openssl` feature binds OpenSSL 3.x to
 # close the exotic OTP-29 parity tail that no mature pure-Rust crate reaches
 # (brainpool + binary EC curves, Ed448, DSS/DSA, SRP). DEFAULT-OFF: the default
 # build links no C, needs no toolchain, and keeps the pure-Rust surface.
 # The `openssl` crate is a safe wrapper (its FFI unsafe is internal + audited
-# upstream), so this crate keeps `unsafe_code = "forbid"`. See src/backend.rs.
+# upstream). See src/backend.rs.
 openssl = { version = "0.10", optional = true }
+
+[[test]]
+name = "pki_deep_certificate_diff"
+required-features = ["crypto"]
 
 [dev-dependencies]
 # Direct host certificate differential; resolve the pinned OTP without a VM facade.
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
+hex = "0.4"
 # Parse PEM fixtures for DER and entry unit tests. Production PEM scanning
 # belongs to OTP's pubkey_pem BEAM module.
 rustls-pemfile = { workspace = true }
@@ -134,5 +214,15 @@ tempfile = { workspace = true }
 # the byte-exact encapsulation KAT; only ever used in tests.
 ml-kem = { workspace = true, features = ["hazmat"] }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

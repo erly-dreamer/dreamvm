@@ -172,19 +172,19 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // (writing) regenerator. Error and decompression-only entries are
         // read through verbatim (curated -- the exception type/reason is
         // OTP-stable and not driven by the compression path).
-        ("gen-zlib-oracle", "dreamvm-bif-erlang", verify_zlib_oracle),
+        ("gen-zlib-oracle", "dreamvm-bif-stdlib", verify_zlib_oracle),
         // verify-only: regenerates zstd_oracle.toml in memory from OTP's own
         // `zstd` module (frame bytes + frame header projection, parameter
         // reads and their error shapes, dictionary ids) and compares
         // byte-for-byte, never writes. `gen-zstd-oracle` remains the real
         // (writing) regenerator. No curated carve-out: every authored field is
         // driven.
-        ("gen-zstd-oracle", "dreamvm-bif-zstd", verify_zstd_oracle),
+        ("gen-zstd-oracle", "dreamvm-bif-crypto", verify_zstd_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // erlang:Function(Args)) and compares byte-for-byte, never writes, so
         // the aggregate sweep does not dirty the worktree. `gen-bif-oracle`
         // remains the real (writing) regenerator.
-        ("gen-bif-oracle", "dreamvm-bif-erlang", verify_bif_oracle),
+        ("gen-bif-oracle", "dreamvm-bif-stdlib", verify_bif_oracle),
         // verify-only: regenerates counters_oracle.toml in memory from OTP
         // (driving each entry's otp_expr -- fresh counter ref + mutate + scalar
         // projection) and compares byte-for-byte, never writes, so the aggregate
@@ -194,7 +194,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // expected_exception entries) are read through verbatim.
         (
             "gen-counters-oracle",
-            "dreamvm-bif-erlang",
+            "dreamvm-bif-stdlib",
             verify_counters_oracle,
         ),
         // verify-only: regenerates in memory from OTP (driving the committed
@@ -234,13 +234,17 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // apply(lists,'F',[Args])) and compares byte-for-byte, never writes, so
         // the aggregate sweep does not dirty the worktree. `gen-lists-oracle`
         // remains the real (writing) regenerator.
-        ("gen-lists-oracle", "dreamvm-bif-lists", verify_lists_oracle),
+        (
+            "gen-lists-oracle",
+            "dreamvm-bif-stdlib",
+            verify_lists_oracle,
+        ),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // otp_expr) and compares byte-for-byte, never writes, so the aggregate
         // sweep does not dirty the worktree. `gen-maps-oracle` remains the real
         // (writing) regenerator. The 6 ho_skip entries are the curated carve-out
         // -- their fun is not stored in the TOML.
-        ("gen-maps-oracle", "dreamvm-bif-maps", verify_maps_oracle),
+        ("gen-maps-oracle", "dreamvm-bif-stdlib", verify_maps_oracle),
         // verify-only: regenerates persistent_term_oracle.toml in memory from
         // OTP (driving each entry's otp_expr -- isolated put/get/erase calls
         // using unique tuple keys) and compares byte-for-byte, never writes, so
@@ -287,7 +291,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // the aggregate sweep does not dirty the worktree (the other
         // generators are already read-only spot-checks). `gen-asn1-oracle`
         // remains the real regenerator.
-        ("gen-asn1-oracle", "dreamvm-bif-asn1", verify_asn1_oracle),
+        ("gen-asn1-oracle", "dreamvm-bif-stdlib", verify_asn1_oracle),
         // verify-only: PARTIAL regenerator. The deterministic, environment-
         // independent subset (app-not-loaded / not-started paths + self-contained
         // set_env round-trips) is regenerated in memory by driving each entry's
@@ -314,7 +318,11 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // value-only harness cannot represent a raise) are read through verbatim.
         // Conditionally-live: skips gracefully (Ok) when the NIF-build toolchain
         // (git + cc + mise/erl) is unavailable.
-        ("gen-jiffy-oracle", "dreamvm-bif-jiffy", verify_jiffy_oracle),
+        (
+            "gen-jiffy-oracle",
+            "dreamvm-bif-stdlib",
+            verify_jiffy_oracle,
+        ),
     ];
 
     let mut runs: Vec<OracleRun> = Vec::with_capacity(generators.len());

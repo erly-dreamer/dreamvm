@@ -1224,17 +1224,9 @@ name = "dreamvm"
 version = "0.1.0-dev"
 dependencies = [
  "ciborium",
- "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
- "dreamvm-bif-erlang",
- "dreamvm-bif-file",
- "dreamvm-bif-inet",
- "dreamvm-bif-jiffy",
- "dreamvm-bif-lists",
- "dreamvm-bif-maps",
- "dreamvm-bif-os-mon",
- "dreamvm-bif-password",
- "dreamvm-bif-zstd",
+ "dreamvm-bif-io",
+ "dreamvm-bif-stdlib",
  "dreamvm-config",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
@@ -1245,8 +1237,6 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-ets",
  "dreamvm-logging",
- "dreamvm-os-signal",
- "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-test",
  "dreamvm-test-support",
@@ -1296,20 +1286,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-bif-asn1"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
-]
-
-[[package]]
 name = "dreamvm-bif-crypto"
 version = "0.1.0-dev"
 dependencies = [
  "aes",
+ "argon2",
+ "base64",
+ "bcrypt",
  "blake2",
  "blowfish",
  "chacha20 0.9.1",
@@ -1327,6 +1310,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "ghash",
+ "hex",
  "hmac",
  "inventory",
  "k256",
@@ -1340,6 +1324,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
+ "password-hash",
  "pbkdf2",
  "poly1305 0.9.0",
  "rand 0.8.6",
@@ -1348,6 +1333,7 @@ dependencies = [
  "ripemd",
  "rsa",
  "rustls-pemfile",
+ "scrypt",
  "sha1",
  "sha2",
  "sha3 0.10.9",
@@ -1357,95 +1343,36 @@ dependencies = [
  "x25519-dalek",
  "x448",
  "x509-parser",
+ "zstd",
 ]
 
 [[package]]
-name = "dreamvm-bif-erlang"
+name = "dreamvm-bif-io"
 version = "0.1.0-dev"
 dependencies = [
- "adler",
  "chrono",
- "crc32fast",
- "dreamvm-bif-macro",
+ "command-fds",
+ "criterion 0.8.2",
+ "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-os-signal",
+ "dreamvm-etf",
  "dreamvm-resources",
- "erly-beam",
+ "dreamvm-test",
  "erly-etf",
- "erly-symbols",
- "fancy-regex",
- "flate2",
- "inventory",
- "jiff",
- "libc",
- "libz-sys",
- "pcre2",
- "rustix",
- "serde",
- "terminfo",
- "toml 0.8.23",
- "unicode-width",
-]
-
-[[package]]
-name = "dreamvm-bif-file"
-version = "0.1.0-dev"
-dependencies = [
- "chrono",
- "criterion 0.8.2",
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
- "dreamvm-test",
  "erly-inspect",
- "erly-symbols",
- "inventory",
- "rustix",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "dreamvm-bif-inet"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-actor",
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
- "dreamvm-test",
  "erly-symbols",
  "inventory",
  "libc",
  "nix",
+ "num-bigint",
+ "num-traits",
  "rustix",
  "socket2 0.5.10",
-]
-
-[[package]]
-name = "dreamvm-bif-jiffy"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
- "num-bigint",
-]
-
-[[package]]
-name = "dreamvm-bif-lists"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1463,57 +1390,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-bif-maps"
+name = "dreamvm-bif-stdlib"
 version = "0.1.0-dev"
 dependencies = [
+ "adler",
+ "chrono",
+ "crc32fast",
+ "dreamvm-bif-macro",
  "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
-]
-
-[[package]]
-name = "dreamvm-bif-os-mon"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
+ "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
+ "dreamvm-test",
+ "erly-beam",
  "erly-etf",
  "erly-symbols",
+ "fancy-regex",
  "inventory",
+ "jiff",
+ "libc",
+ "libm",
+ "memchr",
  "num-bigint",
- "num-traits",
+ "pcre2",
  "rustix",
-]
-
-[[package]]
-name = "dreamvm-bif-password"
-version = "0.1.0-dev"
-dependencies = [
- "argon2",
- "base64",
- "bcrypt",
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "hex",
- "inventory",
- "password-hash",
- "scrypt",
-]
-
-[[package]]
-name = "dreamvm-bif-zstd"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
- "inventory",
- "zstd",
+ "serde",
+ "terminfo",
+ "toml 0.8.23",
+ "unicode-width",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1639,10 +1545,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-test",
  "erly-symbols",
- "flate2",
  "inventory",
- "libm",
- "memchr",
 ]
 
 [[package]]
@@ -1676,6 +1579,7 @@ name = "dreamvm-core-exec"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm-alloc",
+ "dreamvm-bif-stdlib",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
@@ -1709,15 +1613,9 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
- "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
- "dreamvm-bif-erlang",
- "dreamvm-bif-jiffy",
- "dreamvm-bif-lists",
- "dreamvm-bif-maps",
- "dreamvm-bif-os-mon",
- "dreamvm-bif-password",
- "dreamvm-bif-zstd",
+ "dreamvm-bif-io",
+ "dreamvm-bif-stdlib",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
@@ -1828,7 +1726,6 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-nif",
- "dreamvm-os-signal",
  "dreamvm-resources",
  "erly-symbols",
  "thiserror",
@@ -1840,17 +1737,10 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm",
  "dreamvm-alloc",
- "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
- "dreamvm-bif-erlang",
- "dreamvm-bif-file",
- "dreamvm-bif-inet",
- "dreamvm-bif-jiffy",
- "dreamvm-bif-lists",
+ "dreamvm-bif-io",
  "dreamvm-bif-macro",
- "dreamvm-bif-maps",
- "dreamvm-bif-password",
- "dreamvm-bif-zstd",
+ "dreamvm-bif-stdlib",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
@@ -1862,8 +1752,6 @@ dependencies = [
  "dreamvm-fiber",
  "dreamvm-logging",
  "dreamvm-nif",
- "dreamvm-os-signal",
- "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-test",
  "dreamvm-test-support",
@@ -1908,8 +1796,8 @@ version = "0.1.0-dev"
 dependencies = [
  "arc-swap",
  "ciborium",
- "dreamvm-bif-erlang",
  "dreamvm-bif-macro",
+ "dreamvm-bif-stdlib",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
@@ -2011,31 +1899,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-os-signal"
-version = "0.1.0-dev"
-dependencies = [
- "signal-hook",
-]
-
-[[package]]
-name = "dreamvm-port"
-version = "0.1.0-dev"
-dependencies = [
- "command-fds",
- "dreamvm-bif-inet",
- "dreamvm-core-actor",
- "dreamvm-core-code",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-etf",
- "dreamvm-resources",
- "dreamvm-test",
- "erly-etf",
- "libc",
- "rustix",
-]
-
-[[package]]
 name = "dreamvm-resources"
 version = "0.1.0-dev"
 dependencies = [
@@ -2046,6 +1909,7 @@ dependencies = [
  "inventory",
  "loom",
  "num-bigint",
+ "signal-hook",
 ]
 
 [[package]]
@@ -2055,8 +1919,8 @@ dependencies = [
  "clap",
  "dreamvm",
  "dreamvm-alloc",
- "dreamvm-bif-erlang",
- "dreamvm-bif-inet",
+ "dreamvm-bif-io",
+ "dreamvm-bif-stdlib",
  "dreamvm-config",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
@@ -2070,8 +1934,6 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-logging",
  "dreamvm-node",
- "dreamvm-os-signal",
- "dreamvm-port",
  "dreamvm-resources",
  "dreamvm-test-support",
  "erly-beam",
@@ -2593,7 +2455,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
- "libz-sys",
  "miniz_oxide",
  "zlib-rs",
 ]
@@ -3278,17 +3139,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
-]
-
-[[package]]
-name = "libz-sys"
-version = "1.1.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85bc9657773828b90eeb625adff10eeac83cc21bbfd8e23a03eaa8a33c9e28d9"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
 ]
 
 [[package]]
@@ -6046,17 +5896,9 @@ version = "0.1.0-dev"
 dependencies = [
  "cargo_metadata",
  "digest 0.10.7",
- "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
- "dreamvm-bif-erlang",
- "dreamvm-bif-file",
- "dreamvm-bif-inet",
- "dreamvm-bif-jiffy",
- "dreamvm-bif-lists",
- "dreamvm-bif-maps",
- "dreamvm-bif-os-mon",
- "dreamvm-bif-password",
- "dreamvm-bif-zstd",
+ "dreamvm-bif-io",
+ "dreamvm-bif-stdlib",
  "dreamvm-core-bif",
  "dreamvm-ets",
  "dreamvm-logging",
@@ -6221,9 +6063,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.8"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

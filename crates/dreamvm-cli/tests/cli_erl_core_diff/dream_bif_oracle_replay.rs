@@ -18,7 +18,7 @@ use support::{otp_root, result_lines, run_dream_escript, run_otp_escript};
 
 const ORACLES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../dreamvm-bif-erlang/tests/oracles"
+    "/../dreamvm-bif-stdlib/tests/oracles"
 );
 const FORMATTER: &str = include_str!("../../../xtask/src/oracle/dream_oracle_fmt.erl");
 

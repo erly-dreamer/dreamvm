@@ -114,12 +114,11 @@ callers such as `dreamvm-cli` map them to OTP-compatible exit codes.
   [`dreamvm-core-bif`](dreamvm-core-bif.md), [`dreamvm-core-code`](dreamvm-core-code.md),
   [`dreamvm-core-actor`](dreamvm-core-actor.md), [`dreamvm-core-exec`](dreamvm-core-exec.md),
   and [`dreamvm-core-jit`](dreamvm-core-jit.md): the sole VM execution spine.
-- First-party BIF, ETS, port, and logging providers: `dreamvm-bif-asn1`,
-  `dreamvm-bif-crypto`, `dreamvm-bif-erlang`, `dreamvm-bif-file`,
-  `dreamvm-bif-inet`, `dreamvm-bif-jiffy`, `dreamvm-bif-lists`,
-  `dreamvm-bif-maps`, `dreamvm-bif-os-mon`, `dreamvm-bif-password`,
-  `dreamvm-bif-zstd`, [`dreamvm-ets`](dreamvm-ets.md),
-  [`dreamvm-port`](dreamvm-port.md), and [`dreamvm-logging`](dreamvm-logging.md).
+- First-party BIF, ETS, I/O, port, and logging providers:
+  [`dreamvm-bif-stdlib`](dreamvm-bif-stdlib.md),
+  [`dreamvm-bif-crypto`](dreamvm-bif-crypto.md),
+  [`dreamvm-bif-io`](dreamvm-bif-io.md),
+  [`dreamvm-ets`](dreamvm-ets.md), and [`dreamvm-logging`](dreamvm-logging.md).
 - `erly-etf` and `erly-symbols` for external term boundaries and canonical
   identities.
 

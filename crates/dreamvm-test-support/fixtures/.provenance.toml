@@ -7,8 +7,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-24T07:50:30Z"
-git_commit       = "117d8945696220e0a321501504dc4b62d85fa4ae"
+generated_at     = "2026-11-24T13:01:40Z"
+git_commit       = "67eea38d85ea1ae387bac46510c7be13d89a4827"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -206,7 +206,7 @@ r3_relup_app = "031e2e6c321566e3e8cf21eb5a08c3f39c4a263aefeb483c8155ae87886f4238
 r3_relup_server = "67c6f943006b31147fbd1c712171167702dedf12d7fe4e6604e9092399e973e7"
 r3_relup_server_v2 = "8972f01ed7cf1ee64780da32b085043d653fb091bd130c819d4d99f1024e6e10"
 r3_relup_sup = "fa47b496e217e839941c98f758b5b1ecf4cb484c6013d919c05c65201afcfb4b"
-r4_releases_lifecycle_driver = "217664c842f8085d9fdef5359dc3d84152be50b162331a56ee3d4263add08acd"
+r4_releases_lifecycle_driver = "5cc37af08c8555a28784d5c2843fee38634d231eb9f106c3bff42b165bdc4034"
 r5_dist_app = "d847da0a28d48047fa5979cb79b32ddcaa0d75380bac9db6db3be726ffcb137e"
 r5_dist_app_server = "0daed17c3894d692de0c4ba7be6d0f0e83572b797705485ce8b8957ca6c58413"
 r5_dist_app_sup = "5e48fa574d0a3438c7d83136efe5dcf8db8db2b57a86063b7313aa938bc80abf"

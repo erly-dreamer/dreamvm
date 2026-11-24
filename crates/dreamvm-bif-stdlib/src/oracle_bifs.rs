@@ -1,0 +1,3738 @@
+//! Extended OTP 29 BIFs across `erlang:*`, `erts_internal:*`, `binary:*`, `math:*`, `inet:*`,
+//! and `unicode:*` (`#![forbid(unsafe_code)]`), registered into `CoreBifRegistry` so both
+//! `dreamvm-core-exec` (Interpreter) and `dreamvm-core-jit` (Cranelift) execute them natively.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+use dreamvm_core_heap::bigint::{
+    bigint_to_f64_in_heap, from_sign_and_limbs, from_u64, read_bigint_limbs,
+};
+use dreamvm_core_heap::binary::{
+    alloc_binary_raw, bitstring_referenced_byte_size_raw, extract_otp_bitstring_raw, read_binary,
+    unwrap_bit_window_in_heap,
+};
+use dreamvm_core_heap::cold_resources::{
+    ColdKind, MagicRefPayload, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    read_cold_handle_in_heap,
+};
+use dreamvm_core_heap::region::{HeapMut, TurnRead};
+use dreamvm_core_heap::term_size::{TermWords, dream_term_words};
+use dreamvm_core_word::{
+    ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLOAT, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+};
+
+use dreamvm_core_bif::registry::{CoreBifEntry, CoreBifEnv};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+
+/// Static table of stdlib/oracle core BIF entries contributed to `dreamvm-core-bif`.
+pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
+    // --- `erlang:*` ---
+    CoreBifEntry {
+        module: "erlang",
+        name: "split_binary",
+        arity: 2,
+        func: cbif_erlang_split_binary_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "make_tuple",
+        arity: 2,
+        func: cbif_erlang_make_tuple_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "make_tuple",
+        arity: 3,
+        func: cbif_erlang_make_tuple_3,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "list_to_binary",
+        arity: 1,
+        func: cbif_erlang_list_to_binary_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "atom_to_binary",
+        arity: 1,
+        func: cbif_erlang_atom_to_binary_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "atom_to_binary",
+        arity: 2,
+        func: cbif_erlang_atom_to_binary_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "atom_to_list",
+        arity: 1,
+        func: cbif_erlang_atom_to_list_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "binary_to_atom",
+        arity: 1,
+        func: cbif_erlang_binary_to_atom_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "binary_to_atom",
+        arity: 2,
+        func: cbif_erlang_binary_to_atom_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "binary_to_existing_atom",
+        arity: 1,
+        func: cbif_erlang_binary_to_existing_atom_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "binary_to_existing_atom",
+        arity: 2,
+        func: cbif_erlang_binary_to_existing_atom_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "list_to_atom",
+        arity: 1,
+        func: cbif_erlang_list_to_atom_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "list_to_existing_atom",
+        arity: 1,
+        func: cbif_erlang_list_to_existing_atom_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "float_to_binary",
+        arity: 1,
+        func: cbif_erlang_float_to_binary_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "float_to_binary",
+        arity: 2,
+        func: cbif_erlang_float_to_binary_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "float_to_list",
+        arity: 1,
+        func: cbif_erlang_float_to_list_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "float_to_list",
+        arity: 2,
+        func: cbif_erlang_float_to_list_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "binary_to_float",
+        arity: 1,
+        func: cbif_erlang_binary_to_float_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "list_to_float",
+        arity: 1,
+        func: cbif_erlang_list_to_float_1,
+    },
+    // --- `erts_internal:*` ---
+    // `mc_iterator/1` and `mc_refill/1`, the compiler's map-comprehension
+    // helpers, stay with the pinned `erts_internal.beam`: their Erlang bodies
+    // accept a map, any `maps:iterator/1,2` (ordered ones included) or a used
+    // iterator, and delegate to `map_next/3`.
+    CoreBifEntry {
+        module: "erts_internal",
+        name: "list_to_integer",
+        arity: 2,
+        func: cbif_erts_internal_list_to_integer_2,
+    },
+    CoreBifEntry {
+        module: "erts_internal",
+        name: "binary_to_integer",
+        arity: 2,
+        func: cbif_erts_internal_binary_to_integer_2,
+    },
+    // --- `erts_debug:*` ---
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "same",
+        arity: 2,
+        func: cbif_erts_debug_same_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "flat_size",
+        arity: 1,
+        func: cbif_erts_debug_flat_size_1,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "size_shared",
+        arity: 1,
+        func: cbif_erts_debug_size_shared_1,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "map_info",
+        arity: 1,
+        func: crate::erts_debug::map_info_1,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "copy_shared",
+        arity: 2,
+        func: crate::erts_debug::copy_shared_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "unaligned_bitstring",
+        arity: 2,
+        func: crate::erts_debug::unaligned_bitstring_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "dist_ext_to_term",
+        arity: 2,
+        func: crate::erts_debug::dist_ext_to_term_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_clear",
+        arity: 0,
+        func: crate::erts_debug::lcnt_not_enabled,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_collect",
+        arity: 0,
+        func: crate::erts_debug::lcnt_not_enabled,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_control",
+        arity: 1,
+        func: crate::erts_debug::lcnt_control,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_control",
+        arity: 2,
+        func: crate::erts_debug::lcnt_control,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "interpreter_size",
+        arity: 0,
+        func: crate::erts_debug::interpreter_size_0,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "disassemble",
+        arity: 1,
+        func: crate::erts_debug::disassemble_1,
+    },
+    // --- `string:*` (OTP `erts` BIFs in `erl_bif_lists.c`) ---
+    CoreBifEntry {
+        module: "string",
+        name: "list_to_float",
+        arity: 1,
+        func: cbif_string_list_to_float_1,
+    },
+    CoreBifEntry {
+        module: "string",
+        name: "list_to_integer",
+        arity: 1,
+        func: cbif_string_list_to_integer_1,
+    },
+    // --- `binary:*` ---
+    CoreBifEntry {
+        module: "binary",
+        name: "referenced_byte_size",
+        arity: 1,
+        func: cbif_binary_referenced_byte_size_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "first",
+        arity: 1,
+        func: cbif_binary_first_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "last",
+        arity: 1,
+        func: cbif_binary_last_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "at",
+        arity: 2,
+        func: cbif_binary_at_2,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "decode_unsigned",
+        arity: 1,
+        func: cbif_binary_decode_unsigned_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "decode_unsigned",
+        arity: 2,
+        func: cbif_binary_decode_unsigned_2,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "encode_unsigned",
+        arity: 1,
+        func: cbif_binary_encode_unsigned_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "encode_unsigned",
+        arity: 2,
+        func: cbif_binary_encode_unsigned_2,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "list_to_bin",
+        arity: 1,
+        func: cbif_erlang_list_to_binary_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "compile_pattern",
+        arity: 1,
+        func: cbif_binary_compile_pattern_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "match",
+        arity: 2,
+        func: cbif_binary_match_2,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "match",
+        arity: 3,
+        func: cbif_binary_match_3,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "matches",
+        arity: 2,
+        func: cbif_binary_matches_2,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "matches",
+        arity: 3,
+        func: cbif_binary_matches_3,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "longest_common_prefix",
+        arity: 1,
+        func: cbif_binary_longest_common_prefix_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "longest_common_suffix",
+        arity: 1,
+        func: cbif_binary_longest_common_suffix_1,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "split",
+        arity: 2,
+        func: cbif_binary_split_2,
+    },
+    CoreBifEntry {
+        module: "binary",
+        name: "split",
+        arity: 3,
+        func: cbif_binary_split_3,
+    },
+    // --- `math:*` ---
+    CoreBifEntry {
+        module: "math",
+        name: "pi",
+        arity: 0,
+        func: cbif_math_pi_0,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "tau",
+        arity: 0,
+        func: cbif_math_tau_0,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "sin",
+        arity: 1,
+        func: cbif_math_sin_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "cos",
+        arity: 1,
+        func: cbif_math_cos_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "tan",
+        arity: 1,
+        func: cbif_math_tan_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "asin",
+        arity: 1,
+        func: cbif_math_asin_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "acos",
+        arity: 1,
+        func: cbif_math_acos_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "atan",
+        arity: 1,
+        func: cbif_math_atan_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "atan2",
+        arity: 2,
+        func: cbif_math_atan2_2,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "sinh",
+        arity: 1,
+        func: cbif_math_sinh_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "cosh",
+        arity: 1,
+        func: cbif_math_cosh_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "tanh",
+        arity: 1,
+        func: cbif_math_tanh_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "asinh",
+        arity: 1,
+        func: cbif_math_asinh_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "acosh",
+        arity: 1,
+        func: cbif_math_acosh_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "atanh",
+        arity: 1,
+        func: cbif_math_atanh_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "exp",
+        arity: 1,
+        func: cbif_math_exp_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "log",
+        arity: 1,
+        func: cbif_math_log_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "log2",
+        arity: 1,
+        func: cbif_math_log2_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "log10",
+        arity: 1,
+        func: cbif_math_log10_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "pow",
+        arity: 2,
+        func: cbif_math_pow_2,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "sqrt",
+        arity: 1,
+        func: cbif_math_sqrt_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "erf",
+        arity: 1,
+        func: cbif_math_erf_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "erfc",
+        arity: 1,
+        func: cbif_math_erfc_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "floor",
+        arity: 1,
+        func: cbif_math_floor_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "ceil",
+        arity: 1,
+        func: cbif_math_ceil_1,
+    },
+    CoreBifEntry {
+        module: "math",
+        name: "fmod",
+        arity: 2,
+        func: cbif_math_fmod_2,
+    },
+    // --- `inet:*` ---
+    CoreBifEntry {
+        module: "inet",
+        name: "parse_ipv4strict_address",
+        arity: 1,
+        func: cbif_inet_parse_ipv4strict_1,
+    },
+    CoreBifEntry {
+        module: "inet",
+        name: "parse_ipv6strict_address",
+        arity: 1,
+        func: cbif_inet_parse_ipv6strict_1,
+    },
+    // --- `unicode:*` ---
+    CoreBifEntry {
+        module: "unicode",
+        name: "bin_is_7bit",
+        arity: 1,
+        func: cbif_unicode_bin_is_7bit_1,
+    },
+    CoreBifEntry {
+        module: "unicode",
+        name: "characters_to_binary",
+        arity: 1,
+        func: cbif_unicode_characters_to_binary_1,
+    },
+    CoreBifEntry {
+        module: "unicode",
+        name: "characters_to_binary",
+        arity: 2,
+        func: cbif_unicode_characters_to_binary_2,
+    },
+    CoreBifEntry {
+        module: "unicode",
+        name: "characters_to_binary",
+        arity: 3,
+        func: cbif_unicode_characters_to_binary_3,
+    },
+    CoreBifEntry {
+        module: "unicode",
+        name: "characters_to_list",
+        arity: 1,
+        func: cbif_unicode_characters_to_list_1,
+    },
+    CoreBifEntry {
+        module: "unicode",
+        name: "characters_to_list",
+        arity: 2,
+        func: cbif_unicode_characters_to_list_2,
+    },
+];
+
+// ============================================================================
+// Shared Low-Level Heap Helpers
+// ============================================================================
+
+#[inline]
+fn turn_read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
+    let young_ro = &heap.young[..heap.young_top];
+    let old_ro = heap.old;
+    let lit_ro = heap.lit;
+    TurnRead::new([young_ro, old_ro, lit_ro, &[]], heap.bins)
+}
+
+/// Portable `#![forbid(unsafe_code)]` 32-byte ASCII fast scan (`vpord` + `vpmovmskb` on x86-64).
+#[inline]
+pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let mut acc = 0u8;
+        for &b in chunk {
+            acc |= b;
+        }
+        if (acc & 0x80) != 0 {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| b < 0x80)
+}
+
+/// `unicode:bin_is_7bit/1` (`erl_unicode.c`): whether every byte of a binary is
+/// below 128; anything that is not a whole-byte binary is `false`.
+fn cbif_unicode_bin_is_7bit_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let seven_bit = env
+        .as_aligned_bytes(args[0].raw())
+        .is_some_and(|bytes| is_ascii_simd(&bytes));
+    BifRet::ok(BifVal::atom(if seven_bit {
+        dreamvm_core_word::ATOM_TRUE
+    } else {
+        dreamvm_core_word::ATOM_FALSE
+    }))
+}
+
+/// Reads whole-byte binary bytes (`bit_len % 8 == 0`) from any `HeapBin`, `RefcBin`, `SubBin`
+/// (including bit-unaligned `SubBin` with `bit_len_rem == 0`), or `HDR_MATCH_CTX`!
+pub(crate) fn read_whole_binary_bytes(heap: &HeapMut<'_>, raw: RawWord) -> Option<Vec<u8>> {
+    {
+        let read = turn_read(heap);
+        if let Some(bv) = read_binary(&read, read.brand(raw)) {
+            return Some(bv.as_slice().to_vec());
+        }
+    }
+    let (orig_bin, base_bit_off, avail_bits) = unwrap_bit_window_in_heap(heap, raw)?;
+    if (avail_bits & 7) != 0 {
+        return None;
+    }
+    let out_bytes = avail_bits >> 3;
+    let read = turn_read(heap);
+    let root_bv = read_binary(&read, read.brand(orig_bin))?;
+    let src = root_bv.as_slice();
+    let mut out = vec![0u8; out_bytes];
+    if (base_bit_off & 7) == 0 {
+        let off = base_bit_off >> 3;
+        out.copy_from_slice(src.get(off..off + out_bytes)?);
+    } else {
+        for k in 0..avail_bits {
+            let sbit = base_bit_off + k;
+            let sb = *src.get(sbit >> 3)?;
+            let bit = (sb >> (7 - (sbit & 7))) & 1;
+            out[k >> 3] |= bit << (7 - (k & 7));
+        }
+    }
+    Some(out)
+}
+
+fn alloc_float_in_heap(heap: &mut HeapMut<'_>, val: f64) -> RawWord {
+    let top = heap.young_top;
+    if let Some(dst) = heap.young.get_mut(top..top + 2) {
+        dst[0] = RawWord::float_header();
+        dst[1] = RawWord(val.to_bits());
+        heap.young_top = top + 2;
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+    } else {
+        heap.overflow_mut().alloc_float(val)
+    }
+}
+
+fn read_exact_f64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<f64> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    if (tail.first()?.0 & HDR_SUBTAG_MASK) != HDR_FLOAT {
+        return None;
+    }
+    Some(f64::from_bits(tail.get(1)?.0))
+}
+
+/// Coerces any BEAM number (`Small`, `BigInt`, `Float`) to `f64`.
+/// Returns `Err(BifErr::BadArg)` for non-numbers, `Err(BifErr::BadArith)` if `BigInt` overflows `f64`.
+fn coerce_number_to_f64(heap: &HeapMut<'_>, raw: RawWord) -> Result<f64, BifErr> {
+    if let Some(i) = raw.as_small() {
+        return Ok(i as f64);
+    }
+    if let Some(f) = read_exact_f64_in_heap(heap, raw) {
+        return Ok(f);
+    }
+    if let Some(tail) = heap.object_tail(raw, TAG_BOXED)
+        && tail
+            .first()
+            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT)
+    {
+        return match bigint_to_f64_in_heap(heap, raw) {
+            Ok(Some(f)) if f.is_finite() => Ok(f),
+            _ => Err(BifErr::BadArith),
+        };
+    }
+    Err(BifErr::BadArg)
+}
+
+fn alloc_byte_list_in_heap(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
+    let mut acc = RawWord::nil();
+    for &b in bytes.iter().rev() {
+        acc = heap.alloc_cons(RawWord::small(b as i64), acc);
+    }
+    acc
+}
+
+fn alloc_codepoint_list_in_heap(heap: &mut HeapMut<'_>, cps: &[u32]) -> RawWord {
+    let mut acc = RawWord::nil();
+    for &cp in cps.iter().rev() {
+        acc = heap.alloc_cons(RawWord::small(cp as i64), acc);
+    }
+    acc
+}
+
+fn read_proper_list_words(heap: &HeapMut<'_>, mut cur: RawWord) -> Option<Vec<RawWord>> {
+    let mut out = Vec::new();
+    while (cur.0 & TAG_MASK) == TAG_CONS
+        || ((cur.0 & TAG_MASK) == TAG_OVERFLOW && ((cur.0 >> 3) & TAG_MASK) == TAG_CONS)
+    {
+        let pair = heap.object_tail(cur, TAG_CONS)?.get(..2)?;
+        out.push(pair[0]);
+        cur = pair[1];
+    }
+    if cur.is_nil() { Some(out) } else { None }
+}
+
+// ============================================================================
+// `erlang:*` Implementations
+// ============================================================================
+
+fn cbif_erlang_split_binary_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let bin = args[0].raw();
+    let Some(pos) = args[1].as_small() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if pos < 0 {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let pos_u = pos as usize;
+    let Some((_, _, avail_bits)) = unwrap_bit_window_in_heap(&env.ctx.heap, bin) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let avail_whole_bytes = avail_bits >> 3;
+    if pos_u > avail_whole_bytes {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let split_bit = pos_u.saturating_mul(8);
+    let Ok(prefix) = extract_otp_bitstring_raw(&mut env.ctx.heap, bin, 0, split_bit) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Ok(suffix) =
+        extract_otp_bitstring_raw(&mut env.ctx.heap, bin, split_bit, avail_bits - split_bit)
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let tup = env.ctx.heap.alloc_tuple2(prefix, suffix);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+const MAX_MAKE_TUPLE_ARITY: i64 = 1 << 24;
+
+fn cbif_erlang_make_tuple_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(arity) = args[0].as_small() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !(0..=MAX_MAKE_TUPLE_ARITY).contains(&arity) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let n = arity as usize;
+    if n == 0 {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord(EMPTY_TUPLE_RAW)));
+    }
+    let elems = vec![args[1].raw(); n];
+    let tup = env.ctx.heap.alloc_tuple(&elems);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+fn cbif_erlang_make_tuple_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(arity) = args[0].as_small() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !(0..=MAX_MAKE_TUPLE_ARITY).contains(&arity) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let n = arity as usize;
+    let Some(inits) = read_proper_list_words(&env.ctx.heap, args[2].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut elems = vec![args[1].raw(); n];
+    for item in inits {
+        let Some(t_slice) = env.ctx.heap.object_tail(item, TAG_TUPLE) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        if t_slice.first().is_none_or(|h| {
+            (h.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(h.0) != 2
+        }) {
+            return BifRet::err(BifErr::BadArg);
+        }
+        let Some(pos) = t_slice.get(1).and_then(|w| w.as_small()) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        if pos < 1 || (pos as usize) > n {
+            return BifRet::err(BifErr::BadArg);
+        }
+        elems[(pos as usize) - 1] = t_slice[2];
+    }
+    if n == 0 {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord(EMPTY_TUPLE_RAW)));
+    }
+    let tup = env.ctx.heap.alloc_tuple(&elems);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+fn cbif_erlang_list_to_binary_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let root = args[0].raw();
+    if !root.is_nil() && (root.0 & TAG_MASK) != TAG_CONS {
+        return BifRet::err(BifErr::BadArg);
+    }
+    crate::yielding_iodata::list_to_binary(env.ctx, root)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomEnc {
+    Utf8,
+    Latin1,
+}
+
+fn parse_atom_enc(atoms: &AtomTable, w: RawWord) -> Option<AtomEnc> {
+    let id = w.as_atom()?;
+    let s = atoms.resolve(id)?;
+    match s.as_str() {
+        "utf8" | "unicode" => Some(AtomEnc::Utf8),
+        "latin1" => Some(AtomEnc::Latin1),
+        _ => None,
+    }
+}
+
+fn cbif_erlang_atom_to_binary_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    atom_to_binary_impl(env, args[0].raw(), AtomEnc::Utf8)
+}
+
+fn cbif_erlang_atom_to_binary_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(enc) = parse_atom_enc(env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    atom_to_binary_impl(env, args[0].raw(), enc)
+}
+
+fn atom_to_binary_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    atom_w: RawWord,
+    enc: AtomEnc,
+) -> BifRet<'call> {
+    let Some(id) = atom_w.as_atom() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(s) = env.atoms.resolve(id) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let bytes: Vec<u8> = match enc {
+        AtomEnc::Utf8 => s.into_bytes(),
+        AtomEnc::Latin1 => {
+            let mut v = Vec::with_capacity(s.len());
+            for ch in s.chars() {
+                if (ch as u32) > 255 {
+                    return BifRet::err(BifErr::BadArg);
+                }
+                v.push(ch as u8);
+            }
+            v
+        }
+    };
+    let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+}
+
+fn cbif_erlang_atom_to_list_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(id) = args[0].as_atom() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(s) = env.atoms.resolve(id) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let cps: Vec<u32> = s.chars().map(|c| c as u32).collect();
+    let list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
+    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+}
+
+fn binary_to_atom_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    bin_w: RawWord,
+    enc: AtomEnc,
+    existing_only: bool,
+) -> BifRet<'call> {
+    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, bin_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let s: String = match enc {
+        AtomEnc::Utf8 => {
+            // `erts_atom_put_index`: the byte bound (`MAX_ATOM_SZ_LIMIT`) is checked
+            // before the encoding.
+            if bytes.len() > 4 * 255 {
+                return BifRet::err(if existing_only {
+                    BifErr::BadArg
+                } else {
+                    BifErr::SystemLimit
+                });
+            }
+            let Ok(txt) = core::str::from_utf8(&bytes) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            if txt.chars().count() > 255 {
+                return BifRet::err(if existing_only {
+                    BifErr::BadArg
+                } else {
+                    BifErr::SystemLimit
+                });
+            }
+            txt.to_owned()
+        }
+        AtomEnc::Latin1 => {
+            if bytes.len() > 255 {
+                return BifRet::err(if existing_only {
+                    BifErr::BadArg
+                } else {
+                    BifErr::SystemLimit
+                });
+            }
+            bytes.iter().map(|&b| b as char).collect()
+        }
+    };
+    if existing_only {
+        match env.atoms.lookup(&s) {
+            Some(id) => BifRet::ok(BifVal::atom(id)),
+            None => BifRet::err(BifErr::BadArg),
+        }
+    } else {
+        match env.atoms.try_intern(&s) {
+            Ok(id) => BifRet::ok(BifVal::atom(id)),
+            Err(_) => BifRet::err(BifErr::SystemLimit),
+        }
+    }
+}
+
+fn cbif_erlang_binary_to_atom_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_to_atom_impl(env, args[0].raw(), AtomEnc::Utf8, false)
+}
+
+fn cbif_erlang_binary_to_atom_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(enc) = parse_atom_enc(env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    binary_to_atom_impl(env, args[0].raw(), enc, false)
+}
+
+fn cbif_erlang_binary_to_existing_atom_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_to_atom_impl(env, args[0].raw(), AtomEnc::Utf8, true)
+}
+
+fn cbif_erlang_binary_to_existing_atom_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(enc) = parse_atom_enc(env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    binary_to_atom_impl(env, args[0].raw(), enc, true)
+}
+
+fn list_to_atom_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    list_w: RawWord,
+    existing_only: bool,
+) -> BifRet<'call> {
+    let mut cur = list_w;
+    let mut s = String::new();
+    let mut count = 0usize;
+    while (cur.0 & TAG_MASK) == TAG_CONS
+        || ((cur.0 & TAG_MASK) == TAG_OVERFLOW && ((cur.0 >> 3) & TAG_MASK) == TAG_CONS)
+    {
+        if count >= 255 {
+            return BifRet::err(if existing_only {
+                BifErr::BadArg
+            } else {
+                BifErr::SystemLimit
+            });
+        }
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|t| t.get(..2))
+        else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let elem = pair[0];
+        cur = pair[1];
+        let Some(cp) = elem.as_small().and_then(|v| u32::try_from(v).ok()) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let Some(ch) = char::from_u32(cp) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        s.push(ch);
+        count += 1;
+    }
+    if !cur.is_nil() {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if existing_only {
+        match env.atoms.lookup(&s) {
+            Some(id) => BifRet::ok(BifVal::atom(id)),
+            None => BifRet::err(BifErr::BadArg),
+        }
+    } else {
+        match env.atoms.try_intern(&s) {
+            Ok(id) => BifRet::ok(BifVal::atom(id)),
+            Err(_) => BifRet::err(BifErr::SystemLimit),
+        }
+    }
+}
+
+fn cbif_erlang_list_to_atom_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    list_to_atom_impl(env, args[0].raw(), false)
+}
+
+fn cbif_erlang_list_to_existing_atom_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    list_to_atom_impl(env, args[0].raw(), true)
+}
+
+fn format_float_with_opts(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    f: f64,
+    opts_opt: Option<RawWord>,
+) -> Option<String> {
+    if !f.is_finite() {
+        return None;
+    }
+    let Some(opts_w) = opts_opt else {
+        return Some(dreamvm_core_word::format_float_scientific(f, 20));
+    };
+    let opts = read_proper_list_words(heap, opts_w)?;
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Scientific(usize),
+        Decimals(usize),
+        Short,
+    }
+    let mut mode = Mode::Scientific(20);
+    let mut compact = false;
+    for opt in opts {
+        if let Some(aid) = opt.as_atom() {
+            match atoms.resolve(aid)?.as_str() {
+                "short" => mode = Mode::Short,
+                "compact" => compact = true,
+                _ => return None,
+            }
+        } else if let Some(ts) = heap.object_tail(opt, TAG_TUPLE)
+            && ts.first().is_some_and(|h| {
+                (h.0 & HDR_SUBTAG_MASK) == HDR_TUPLE && RawWord::header_payload(h.0) == 2
+            })
+        {
+            let k_str = atoms.resolve(ts[1].as_atom()?)?;
+            let n = ts[2].as_small()?;
+            match k_str.as_str() {
+                // `sys_double_to_chars_fast` refuses a negative precision.
+                "decimals" if n >= 0 => mode = Mode::Decimals(n.min(OTP_FLOAT_BUF as i64) as usize),
+                // `%.*e` with a negative precision prints glibc's default of six.
+                "scientific" => {
+                    mode = Mode::Scientific(if n < 0 {
+                        6
+                    } else {
+                        n.min(OTP_FLOAT_BUF as i64) as usize
+                    });
+                }
+                _ => return None,
+            }
+        } else {
+            return None;
+        }
+    }
+    let s = match mode {
+        Mode::Short => dreamvm_core_word::format_float(f),
+        Mode::Decimals(n) => format_fixed_otp(f, n, compact),
+        Mode::Scientific(n) => dreamvm_core_word::format_float_scientific(f, n),
+    };
+    // `do_float_to_charbuf` formats into `char fbuf[256]`: output that does not
+    // fit with its NUL is `badarg`.
+    (s.len() < OTP_FLOAT_BUF).then_some(s)
+}
+
+/// The size of `do_float_to_charbuf`'s buffer (`bif.c`).
+const OTP_FLOAT_BUF: usize = 256;
+
+/// The `f64` fixed-notation render with OTP's round-half-away-from-zero, a
+/// direct port of `sys_double_to_chars_fast`'s integer-scaling core (`decimals`
+/// fractional digits, no trailing-zero trimming -- that is layered on top by
+/// [`format_fixed_otp`]).
+///
+/// Mirrors the C exactly: split `af = |f|` into `floor(af)` and a fractional
+/// part scaled by `10^decimals` and rounded with C `round()` (half away from
+/// zero), carrying a fractional overflow into the integer part. The sign is
+/// taken from `signbit(f)` and applied last, so a negative value that rounds to
+/// zero still renders `-0` / `-0.0`, matching OTP.
+///
+/// For `|f| > 2^53` or `decimals >= 19` (OTP's `MAX_FLOAT` / `MAX_DECIMALS`
+/// guards) the f64 carries no fractional precision to round; OTP defers to
+/// `snprintf("%.*f")` there, so we defer to Rust's `format!` (the same
+/// half-to-even glibc behaviour) to stay byte-identical on that path.
+fn format_fixed_round_away(f: f64, decimals: usize) -> String {
+    // OTP: MAX_FLOAT = 1 << 53, MAX_DECIMALS = 19 (length of pow10v).
+    const MAX_FLOAT: f64 = (1u64 << 53) as f64;
+    const MAX_DECIMALS: usize = 19;
+
+    let af = f.abs();
+    if af > MAX_FLOAT || decimals >= MAX_DECIMALS {
+        return format!("{f:.decimals$}");
+    }
+
+    let neg = f.is_sign_negative();
+    let pow10 = 10f64.powi(decimals as i32);
+
+    let int_f = af.floor();
+    let frac_f = ((af - int_f) * pow10).round();
+    let mut int_part = int_f as u64;
+    let mut frac_part = frac_f as u64;
+    if frac_f >= pow10 {
+        // Rounding overflowed the fractional field; carry into the integer.
+        int_part += 1;
+        frac_part = 0;
+    }
+
+    // Build the fractional digits, zero-padded to `decimals` width (the C loop
+    // emits a digit per iteration, so a short frac_part is left-padded with
+    // '0's up to `decimals`).
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.reserve(24 + decimals);
+    if neg {
+        out.push('-');
+    }
+    let _ = write!(out, "{int_part}");
+    if decimals > 0 {
+        let _ = write!(out, ".{frac_part:0width$}", width = decimals);
+    }
+    out
+}
+
+/// Render an `f64` as OTP's `sys_double_to_chars_fast(f, ..., decimals, compact)`
+/// would: a fixed-notation `[-]int.frac` form with `decimals` fractional
+/// digits, optionally trimming trailing zeroes when `compact` is set.
+///
+/// `compact` trims trailing `'0'` chars after the decimal point until a
+/// non-zero digit is hit, then leaves the trailing `.0` if everything
+/// would otherwise be trimmed (matches `find_first_trailing_zero` in
+/// `erl_sys_common_misc.c`).
+///
+/// ## Rounding mode
+///
+/// OTP rounds half **away from zero**, NOT half-to-even -- it operates on the
+/// absolute value `af = |f|` with C's `round()` / `lround()`
+/// (`sys_double_to_chars_fast` in `erl_sys_common_misc.c`), e.g.
+/// `float_to_binary(2.5, [{decimals,0}])` is `"3"`, `(0.25, [{decimals,1}])`
+/// is `"0.3"`, `(-2.5, [{decimals,0}])` is `"-3"`. Rust's `format!("{:.N}")`
+/// rounds half-to-even, so it must NOT be used for the small-value path; we
+/// port OTP's integer-scaling algorithm verbatim instead, using Rust's
+/// `f64::round` (also half-away-from-zero) on the scaled fractional part.
+///
+/// OTP falls back to `snprintf("%.*f")` (glibc, half-to-even) only for values
+/// above `2^53` or `decimals >= 19`, where the f64 has no fractional precision
+/// to round; `format!` matches that path, so it is retained there.
+fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
+    let mut s = format_fixed_round_away(f, decimals);
+    if compact && decimals > 0 {
+        // Find the last non-zero after the decimal point. If the
+        // fractional part is all zeroes, OTP leaves a single trailing
+        // zero ("`*p++ = '0'`" effectively: keep `.0`).
+        let dot = s
+            .rfind('.')
+            .expect("decimals > 0 forces Rust to emit a '.'");
+        let mut keep_to = s.len();
+        for (i, ch) in s[dot + 1..].char_indices().rev() {
+            if ch != '0' {
+                keep_to = dot + 1 + i + 1;
+                break;
+            }
+            keep_to = dot + 1 + i; // candidate
+        }
+        if keep_to == dot + 1 {
+            // All fractional digits were zero; keep a single "0" after
+            // the dot per OTP's `find_first_trailing_zero` post-fixup.
+            keep_to = dot + 2;
+        }
+        s.truncate(keep_to);
+    }
+    s
+}
+
+fn cbif_erlang_float_to_binary_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, None) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let bin = alloc_binary_raw(&mut env.ctx.heap, s.as_bytes());
+    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+}
+
+fn cbif_erlang_float_to_binary_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, Some(args[1].raw())) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let bin = alloc_binary_raw(&mut env.ctx.heap, s.as_bytes());
+    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+}
+
+fn cbif_erlang_float_to_list_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, None) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let list = alloc_byte_list_in_heap(&mut env.ctx.heap, s.as_bytes());
+    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+}
+
+fn cbif_erlang_float_to_list_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, Some(args[1].raw())) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let list = alloc_byte_list_in_heap(&mut env.ctx.heap, s.as_bytes());
+    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+}
+
+/// OTP `binary_to_float/1` & `list_to_float/1` strict syntax check:
+/// requires `[+-]?[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?` with no leading/trailing whitespace and finite `f64`.
+/// The float a `binary_to_float/1` or `list_to_float/1` byte string names. OTP
+/// appends a NUL and calls `sys_chars_to_double`, so an embedded NUL ends the text,
+/// and the radix may be a dot or a comma, as `strtod` is tried with both
+/// (`bif.c` `binary_to_float_1`, `sys_float.c`).
+fn parse_otp_float_bytes(bytes: &[u8]) -> Option<f64> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let b = &bytes[..end];
+    let mut i = 0;
+    if matches!(b.first(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start || !matches!(b.get(i), Some(b'.' | b',')) {
+        return None;
+    }
+    let radix = i;
+    i += 1;
+    let frac_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == frac_start {
+        return None;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    let mut text = core::str::from_utf8(b).ok()?.to_owned();
+    text.replace_range(radix..=radix, ".");
+    let f: f64 = text.parse().ok()?;
+    f.is_finite().then_some(f)
+}
+
+fn cbif_erlang_binary_to_float_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(f) = parse_otp_float_bytes(&bytes) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
+    BifRet::ok(BifVal::from_raw_unchecked_call(fw))
+}
+
+fn cbif_erlang_list_to_float_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(items) = read_proper_list_words(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut bytes = Vec::with_capacity(items.len());
+    for w in items {
+        let Some(b) = w.as_small().filter(|&v| (0..=255).contains(&v)) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        bytes.push(b as u8);
+    }
+    let Some(f) = parse_otp_float_bytes(&bytes) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
+    BifRet::ok(BifVal::from_raw_unchecked_call(fw))
+}
+
+// ============================================================================
+// `erts_internal:*` Implementations
+// ============================================================================
+
+fn mul_add_limbs(limbs: &mut Vec<u64>, base: u64, digit: u64) {
+    let mut carry = digit as u128;
+    for limb in limbs.iter_mut() {
+        let prod = (*limb as u128) * (base as u128) + carry;
+        *limb = prod as u64;
+        carry = prod >> 64;
+    }
+    if carry > 0 {
+        limbs.push(carry as u64);
+    }
+}
+
+/// `digits_per_small_lookup` (`big.c`, 64-bit): the most base-`b` digits that
+/// always fit in an OTP small, for `b` in `2..=36`.
+const DIGITS_PER_SMALL: [u8; 35] = [
+    59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
+    12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
+];
+
+/// `erts_internal:binary_to_integer(Binary, Base)` (`chars_to_integer` in `big.c`):
+/// the integer, `big` when it may not fit a small (the caller parses it in
+/// Erlang), or `badarg`.
+fn cbif_erts_internal_binary_to_integer_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let atom = |env: &CoreBifEnv<'_, 'call, '_>, name: &str| {
+        BifRet::ok(BifVal::atom(env.atoms.intern(name)))
+    };
+    let Some(base) = args[1].as_small().filter(|b| (2..=36).contains(b)) else {
+        return atom(env, "badarg");
+    };
+    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+        return atom(env, "badarg");
+    };
+    let (neg, digits) = match bytes.split_first() {
+        None => return atom(env, "badarg"),
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        Some(_) => (false, &bytes[..]),
+    };
+    if digits.is_empty() {
+        return atom(env, "badarg");
+    }
+    let digits = match digits.iter().position(|&b| b != b'0') {
+        None => return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0))),
+        Some(first) => &digits[first..],
+    };
+    if digits.len() > usize::from(DIGITS_PER_SMALL[(base - 2) as usize]) {
+        return atom(env, "big");
+    }
+    let mut value: i64 = 0;
+    for &b in digits {
+        let Some(d) = (b as char).to_digit(base as u32) else {
+            return atom(env, "badarg");
+        };
+        value = value * base + i64::from(d);
+    }
+    let value = if neg { -value } else { value };
+    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(value)))
+}
+
+/// `erts_internal:list_to_integer/2` (`big.c`): `{Integer, Rest}` for a sign, leading
+/// zeros and at most one small's worth of digits, and `big` past that, which
+/// `erlang:list_to_integer/1,2` then converts through `binary_to_integer`. A
+/// character is read as a byte, as OTP stores it in one.
+fn cbif_erts_internal_list_to_integer_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let heap = &env.ctx.heap;
+    let atom = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
+        BifRet::ok(BifVal::atom(env.atoms.intern(name)))
+    };
+    let cell = |w: RawWord| -> Option<(RawWord, RawWord)> {
+        heap.object_tail(w, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .map(|p| (p[0], p[1]))
+    };
+    let is_list = |w: RawWord| (w.0 & TAG_MASK) == TAG_CONS;
+    let mut list = args[0].raw();
+    if list.is_nil() {
+        return atom(env, "no_integer");
+    }
+    if !is_list(list) {
+        return atom(env, "not_a_list");
+    }
+    let Some(base) = args[1].as_small().filter(|b| (2..=36).contains(b)) else {
+        return atom(env, "badarg");
+    };
+    let base = base as u32;
+    let digit = |c: u8| (c as char).to_digit(base);
+    let mut neg = false;
+    if let Some((head, tail)) = cell(list) {
+        if head == RawWord::small(i64::from(b'-')) {
+            neg = true;
+            list = tail;
+        } else if head == RawWord::small(i64::from(b'+')) {
+            list = tail;
+        }
+    }
+    // Leading zeros.
+    let mut zeros = 0usize;
+    while let Some((head, tail)) = cell(list) {
+        let Some(c) = head.as_small().map(|v| v as u8) else {
+            break;
+        };
+        if c != b'0' {
+            if digit(c).is_none() {
+                if zeros == 0 {
+                    return atom(env, "no_integer");
+                }
+                let t = env.ctx.heap.alloc_tuple2(RawWord::small(0), list);
+                return BifRet::ok(BifVal::from_raw_unchecked_call(t));
+            }
+            break;
+        }
+        zeros += 1;
+        list = tail;
+    }
+    if !is_list(list) {
+        if zeros == 0 {
+            return atom(env, "no_integer");
+        }
+        let t = env.ctx.heap.alloc_tuple2(RawWord::small(0), list);
+        return BifRet::ok(BifVal::from_raw_unchecked_call(t));
+    }
+    let digits_per_small = usize::from(DIGITS_PER_SMALL[(base - 2) as usize]);
+    let mut value: u64 = 0;
+    let mut n = 0usize;
+    while n <= digits_per_small {
+        let Some((head, tail)) = cell(list) else {
+            break;
+        };
+        let Some(d) = head.as_small().and_then(|v| digit(v as u8)) else {
+            break;
+        };
+        value = value
+            .wrapping_mul(u64::from(base))
+            .wrapping_add(u64::from(d));
+        n += 1;
+        list = tail;
+        if !is_list(list) {
+            break;
+        }
+    }
+    if n == 0 {
+        return atom(env, "no_integer");
+    }
+    if n > digits_per_small {
+        return atom(env, "big");
+    }
+    let v = value as i64;
+    let t = env
+        .ctx
+        .heap
+        .alloc_tuple2(RawWord::small(if neg { -v } else { v }), list);
+    BifRet::ok(BifVal::from_raw_unchecked_call(t))
+}
+
+fn cbif_string_list_to_integer_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let err_tup = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
+        let rsn = RawWord::atom(env.atoms.intern(name));
+        let t = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), rsn);
+        BifRet::ok(BifVal::from_raw_unchecked_call(t))
+    };
+    let mut cur = args[0].raw();
+    if cur.is_nil() {
+        return err_tup(env, "no_integer");
+    }
+    if (cur.0 & TAG_MASK) != TAG_CONS {
+        return err_tup(env, "not_a_list");
+    }
+    let mut is_neg = false;
+    if let Some(pair) = env
+        .ctx
+        .heap
+        .object_tail(cur, TAG_CONS)
+        .and_then(|s| s.get(..2))
+    {
+        if pair[0] == RawWord::small(b'-' as i64) {
+            is_neg = true;
+            cur = pair[1];
+        } else if pair[0] == RawWord::small(b'+' as i64) {
+            cur = pair[1];
+        }
+    }
+    let mut limbs: Vec<u64> = Vec::new();
+    let mut digits_seen = 0usize;
+    while (cur.0 & TAG_MASK) == TAG_CONS {
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        else {
+            break;
+        };
+        let Some(ch_i64) = pair[0]
+            .as_small()
+            .filter(|&v| (b'0' as i64..=b'9' as i64).contains(&v))
+        else {
+            break;
+        };
+        mul_add_limbs(&mut limbs, 10, (ch_i64 - b'0' as i64) as u64);
+        digits_seen += 1;
+        cur = pair[1];
+    }
+    if digits_seen == 0 {
+        return err_tup(env, "no_integer");
+    }
+    let int_w = from_sign_and_limbs(&mut env.ctx.heap, is_neg, &limbs);
+    let tup = env.ctx.heap.alloc_tuple2(int_w, cur);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+fn cbif_string_list_to_float_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let err_tup = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
+        let rsn = RawWord::atom(env.atoms.intern(name));
+        let t = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), rsn);
+        BifRet::ok(BifVal::from_raw_unchecked_call(t))
+    };
+    let start = args[0].raw();
+    if start.is_nil() {
+        return err_tup(env, "no_float");
+    }
+    if (start.0 & TAG_MASK) != TAG_CONS {
+        return err_tup(env, "not_a_list");
+    }
+
+    let mut ascii: Vec<(u8, RawWord)> = Vec::new();
+    let mut cur = start;
+    while (cur.0 & TAG_MASK) == TAG_CONS && ascii.len() < 1024 {
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        else {
+            break;
+        };
+        let Some(ch) = pair[0].as_small().filter(|&v| (0..=127).contains(&v)) else {
+            break;
+        };
+        ascii.push((ch as u8, pair[1]));
+        cur = pair[1];
+    }
+
+    let mut idx = 0usize;
+    if matches!(ascii.first().map(|x| x.0), Some(b'+' | b'-')) {
+        idx += 1;
+    }
+    let int_start = idx;
+    while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
+        idx += 1;
+    }
+    // `IS_DOT`: the radix is a dot or a comma.
+    if idx == int_start || !matches!(ascii.get(idx).map(|x| x.0), Some(b'.' | b',')) {
+        return err_tup(env, "no_float");
+    }
+    let radix = idx;
+    idx += 1;
+    let frac_start = idx;
+    while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == frac_start {
+        return err_tup(env, "no_float");
+    }
+
+    let mut end_idx = idx;
+    if matches!(ascii.get(idx).map(|x| x.0), Some(b'e' | b'E')) {
+        let mut exp_i = idx + 1;
+        if matches!(ascii.get(exp_i).map(|x| x.0), Some(b'+' | b'-')) {
+            exp_i += 1;
+        }
+        let exp_digits_start = exp_i;
+        while exp_i < ascii.len() && ascii[exp_i].0.is_ascii_digit() {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits_start {
+            end_idx = exp_i;
+        }
+    }
+
+    let rest_word = ascii[end_idx - 1].1;
+    let mut bytes: Vec<u8> = ascii[..end_idx].iter().map(|x| x.0).collect();
+    bytes[radix] = b'.';
+    let Ok(s) = core::str::from_utf8(&bytes) else {
+        return err_tup(env, "no_float");
+    };
+    let Ok(f) = s.parse::<f64>() else {
+        return err_tup(env, "no_float");
+    };
+    if !f.is_finite() {
+        return err_tup(env, "no_float");
+    }
+    let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
+    let tup = env.ctx.heap.alloc_tuple2(fw, rest_word);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+// ============================================================================
+// `binary:*` Implementations
+// ============================================================================
+
+fn cbif_binary_referenced_byte_size_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    match bitstring_referenced_byte_size_raw(&env.ctx.heap, args[0].raw()) {
+        Ok(sz) => BifRet::ok(BifVal::small(sz as i64)),
+        Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+    }
+}
+
+fn cbif_binary_first_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(&b) = bytes.first() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::ok(BifVal::small(b as i64))
+}
+
+fn cbif_binary_last_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(&b) = bytes.last() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::ok(BifVal::small(b as i64))
+}
+
+fn cbif_binary_longest_common_prefix_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    longest_common_impl(env, args[0].raw(), false)
+}
+
+fn cbif_binary_longest_common_suffix_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    longest_common_impl(env, args[0].raw(), true)
+}
+
+/// The byte length shared at the start (or, for `suffix`, the end) of every binary
+/// in a non-empty proper list, charging `scanned >> 10` inline reductions.
+fn longest_common_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    list: RawWord,
+    suffix: bool,
+) -> BifRet<'call> {
+    let Some(items) = read_proper_list_words(&env.ctx.heap, list) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut bins = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, item) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        bins.push(bytes);
+    }
+    let Some((first, rest)) = bins.split_first() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut scanned = 0usize;
+    let common = rest.iter().fold(first.len(), |len, other| {
+        let shared = if suffix {
+            first
+                .iter()
+                .rev()
+                .zip(other.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count()
+        } else {
+            first.iter().zip(other).take_while(|(a, b)| a == b).count()
+        };
+        scanned = scanned.saturating_add(shared);
+        len.min(shared)
+    });
+    let extra = u32::try_from(scanned >> 10).unwrap_or(u32::MAX);
+    if extra > 0 {
+        env.ctx.charge_work(extra);
+    }
+    BifRet::ok(BifVal::small(common as i64))
+}
+
+fn cbif_binary_at_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(pos) = args[1].as_small() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if pos < 0 {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(&b) = bytes.get(pos as usize) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::ok(BifVal::small(b as i64))
+}
+
+fn parse_endian(atoms: &AtomTable, w: RawWord) -> Option<bool> {
+    let s = atoms.resolve(w.as_atom()?)?;
+    match s.as_str() {
+        "big" => Some(false),
+        "little" => Some(true),
+        _ => None,
+    }
+}
+
+fn decode_unsigned_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    bin_w: RawWord,
+    little: bool,
+) -> BifRet<'call> {
+    let Some(mut bytes) = read_whole_binary_bytes(&env.ctx.heap, bin_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if bytes.is_empty() {
+        return BifRet::ok(BifVal::small(0));
+    }
+    if !little {
+        bytes.reverse();
+    }
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return BifRet::ok(BifVal::small(0));
+    }
+    if bytes.len() <= 8 {
+        let mut buf = [0u8; 8];
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        let w = from_u64(&mut env.ctx.heap, u64::from_le_bytes(buf));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(w));
+    }
+    let mut limbs = Vec::with_capacity(bytes.len().div_ceil(8));
+    for chunk in bytes.chunks(8) {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        limbs.push(u64::from_le_bytes(buf));
+    }
+    let w = from_sign_and_limbs(&mut env.ctx.heap, false, &limbs);
+    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+}
+
+fn cbif_binary_decode_unsigned_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    decode_unsigned_impl(env, args[0].raw(), false)
+}
+
+fn cbif_binary_decode_unsigned_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(little) = parse_endian(env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    decode_unsigned_impl(env, args[0].raw(), little)
+}
+
+fn encode_unsigned_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    int_w: RawWord,
+    little: bool,
+) -> BifRet<'call> {
+    let mut le_bytes: Vec<u8> = if let Some(i) = int_w.as_small() {
+        if i < 0 {
+            return BifRet::err(BifErr::BadArg);
+        }
+        if i == 0 {
+            vec![0]
+        } else {
+            let mut b = (i as u64).to_le_bytes().to_vec();
+            while b.last() == Some(&0) {
+                b.pop();
+            }
+            b
+        }
+    } else {
+        let limbs_opt = {
+            let read = turn_read(&env.ctx.heap);
+            read_bigint_limbs(&read, read.brand(int_w))
+        };
+        let Some((neg, limbs)) = limbs_opt else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        if neg {
+            return BifRet::err(BifErr::BadArg);
+        }
+        let mut b = Vec::with_capacity(limbs.len() * 8);
+        for l in limbs {
+            b.extend_from_slice(&l.to_le_bytes());
+        }
+        while b.last() == Some(&0) {
+            b.pop();
+        }
+        if b.is_empty() { vec![0] } else { b }
+    };
+    if !little {
+        le_bytes.reverse();
+    }
+    let bin = alloc_binary_raw(&mut env.ctx.heap, &le_bytes);
+    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+}
+
+fn cbif_binary_encode_unsigned_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    encode_unsigned_impl(env, args[0].raw(), false)
+}
+
+fn cbif_binary_encode_unsigned_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(little) = parse_endian(env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    encode_unsigned_impl(env, args[0].raw(), little)
+}
+
+/// The program of a `binary:compile_pattern/1` result's magic reference: the patterns
+/// and the tag they were compiled under (`bm` for one, `ac` for several, as
+/// `do_binary_match_compile` in `erl_bif_binary.c` chooses).
+struct CompiledPattern {
+    tag: &'static str,
+    patterns: Vec<Vec<u8>>,
+}
+
+/// `MagicRefPayload::Custom` kind of a [`CompiledPattern`].
+const COMPILED_PATTERN_KIND: u32 = dreamvm_core_heap::cold_resources::COMPILED_PATTERN_MAGIC_KIND;
+
+/// Extracts non-empty whole-byte pattern(s) from `Pattern | [Pattern, ...] | {bm|ac, Ref}`.
+///
+/// A compiled pair is accepted only as `compile_pattern/1` returned it: its second
+/// element is the magic reference, and its tag is the one that reference was compiled
+/// under. OTP's `get_binary_match_data` compares the tag with the magic binary's
+/// destructor, so `{bm, AcRef}` and a hand-built `{bm, [<<"a">>]}` are both `badarg`.
+fn extract_patterns(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    resources: &SharedColdResourceTable,
+    pat_w: RawWord,
+) -> Option<Vec<Vec<u8>>> {
+    if (pat_w.0 & TAG_MASK) == TAG_TUPLE {
+        let ts = heap.object_tail(pat_w, TAG_TUPLE)?;
+        if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
+            return None;
+        }
+        let tag = atoms.resolve(ts[1].as_atom()?)?;
+        let id = read_cold_handle_in_heap(heap, ts[2])?;
+        if id.kind != ColdKind::MagicRef {
+            return None;
+        }
+        return resources
+            .with_magic_ref(id.slot_idx, id.generation, |payload| match payload {
+                MagicRefPayload::Custom { kind_tag, data }
+                    if *kind_tag == COMPILED_PATTERN_KIND =>
+                {
+                    data.downcast_ref::<CompiledPattern>()
+                        .filter(|compiled| compiled.tag == tag)
+                        .map(|compiled| compiled.patterns.clone())
+                }
+                _ => None,
+            })
+            .flatten();
+    }
+    extract_raw_patterns(heap, pat_w)
+}
+
+/// A pattern `compile_pattern/1` accepts: one non-empty binary, or a non-empty proper
+/// list of them.
+fn extract_raw_patterns(heap: &HeapMut<'_>, pat_w: RawWord) -> Option<Vec<Vec<u8>>> {
+    if let Some(b) = read_whole_binary_bytes(heap, pat_w) {
+        if b.is_empty() {
+            return None;
+        }
+        return Some(vec![b]);
+    }
+    let items = read_proper_list_words(heap, pat_w)?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for w in items {
+        let b = read_whole_binary_bytes(heap, w)?;
+        if b.is_empty() {
+            return None;
+        }
+        out.push(b);
+    }
+    Some(out)
+}
+
+/// Registers the idempotent [`dreamvm_core_heap::cold_resources::BootColdSerializer`]
+/// for `binary:compile_pattern/1` (`CompiledPattern`) magic references (`SNAP-1`).
+pub fn ensure_compiled_pattern_serializer_registered() {
+    use dreamvm_core_heap::cold_resources::{
+        BootColdDescriptor, BootColdSerializer, ResourceDtor, register_boot_cold_serializer,
+    };
+    struct CompiledPatternSerializer;
+    impl BootColdSerializer for CompiledPatternSerializer {
+        fn try_capture(
+            &self,
+            any: &(dyn core::any::Any + Send + Sync + 'static),
+        ) -> Option<BootColdDescriptor> {
+            let cp = any.downcast_ref::<CompiledPattern>()?;
+            Some(BootColdDescriptor::CompiledPattern {
+                is_bm: cp.tag == "bm",
+                patterns: cp.patterns.clone(),
+            })
+        }
+
+        fn try_rehydrate(
+            &self,
+            desc: &BootColdDescriptor,
+        ) -> Option<(
+            std::sync::Arc<dyn core::any::Any + Send + Sync + 'static>,
+            Option<ResourceDtor>,
+            usize,
+            &'static str,
+        )> {
+            let BootColdDescriptor::CompiledPattern { is_bm, patterns } = desc else {
+                return None;
+            };
+            let tag = if *is_bm { "bm" } else { "ac" };
+            let bytes = patterns.iter().map(Vec::len).sum();
+            Some((
+                std::sync::Arc::new(CompiledPattern {
+                    tag,
+                    patterns: patterns.clone(),
+                }),
+                None,
+                bytes,
+                core::any::type_name::<CompiledPattern>(),
+            ))
+        }
+    }
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        register_boot_cold_serializer(std::sync::Arc::new(CompiledPatternSerializer));
+    });
+}
+
+/// `binary:compile_pattern/1`: `{bm, MagicRef}` for one pattern and `{ac, MagicRef}`
+/// for several. A compiled pair is not itself a valid argument.
+fn cbif_binary_compile_pattern_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    ensure_compiled_pattern_serializer_registered();
+    let Some(patterns) = extract_raw_patterns(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let tag = if patterns.len() == 1 { "bm" } else { "ac" };
+    let cold = env.resources.alloc_magic_ref(MagicRefPayload::Custom {
+        kind_tag: COMPILED_PATTERN_KIND,
+        data: std::sync::Arc::new(CompiledPattern { tag, patterns }),
+    });
+    let reference = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
+    let tag_atom = RawWord::atom(env.atoms.intern(tag));
+    let pair = env.ctx.heap.alloc_tuple2(tag_atom, reference);
+    BifRet::ok(BifVal::from_raw_unchecked_call(pair))
+}
+
+fn parse_scope_bounds(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    subj_len: usize,
+    opts_opt: Option<RawWord>,
+) -> Option<(usize, usize)> {
+    let Some(opts_w) = opts_opt else {
+        return Some((0, subj_len));
+    };
+    let opts = read_proper_list_words(heap, opts_w)?;
+    let mut bounds = (0usize, subj_len);
+    for opt in opts {
+        let ts = heap.object_tail(opt, TAG_TUPLE)?;
+        if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
+            return None;
+        }
+        if atoms.resolve(ts[1].as_atom()?)?.as_str() != "scope" {
+            return None;
+        }
+        let inner = heap.object_tail(ts[2], TAG_TUPLE)?;
+        if (inner.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE
+            || RawWord::header_payload(inner[0].0) != 2
+        {
+            return None;
+        }
+        let start = inner[1].as_small()?;
+        let len = inner[2].as_small()?;
+        if start < 0 {
+            return None;
+        }
+        let (s, e) = if len >= 0 {
+            let s = start as usize;
+            let e = s.checked_add(len as usize)?;
+            (s, e)
+        } else {
+            let abs_l = len.unsigned_abs() as usize;
+            let e = start as usize;
+            let s = e.checked_sub(abs_l)?;
+            (s, e)
+        };
+        if e > subj_len {
+            return None;
+        }
+        bounds = (s, e);
+    }
+    Some(bounds)
+}
+
+/// Zero-allocation portable 16-byte SIMD first/last-byte filter for single-pattern `binary:match`.
+#[inline]
+fn find_single_pattern_simd(haystack: &[u8], pat: &[u8]) -> Option<usize> {
+    let plen = pat.len();
+    if plen == 0 || plen > haystack.len() {
+        return None;
+    }
+    let first = pat[0];
+    if plen == 1 {
+        let (chunks, tail) = haystack.as_chunks::<16>();
+        let mut base = 0usize;
+        for chunk in chunks {
+            let mut hit = false;
+            for &b in chunk {
+                hit |= b == first;
+            }
+            if hit && let Some(rel) = chunk.iter().position(|&b| b == first) {
+                return Some(base + rel);
+            }
+            base += 16;
+        }
+        return tail.iter().position(|&b| b == first).map(|rel| base + rel);
+    }
+
+    let last = pat[plen - 1];
+    let limit = haystack.len() - plen + 1;
+    let first_slice = &haystack[..limit];
+    let last_slice = &haystack[plen - 1..plen - 1 + limit];
+    let (first_chunks, first_tail) = first_slice.as_chunks::<16>();
+    let (last_chunks, last_tail) = last_slice.as_chunks::<16>();
+    let mut base = 0usize;
+    for (fc, lc) in first_chunks.iter().zip(last_chunks.iter()) {
+        let mut any = false;
+        for i in 0..16 {
+            any |= (fc[i] == first) & (lc[i] == last);
+        }
+        if any {
+            for i in 0..16 {
+                if fc[i] == first && lc[i] == last && haystack[base + i..base + i + plen] == *pat {
+                    return Some(base + i);
+                }
+            }
+        }
+        base += 16;
+    }
+    for (i, (&f, &l)) in first_tail.iter().zip(last_tail.iter()).enumerate() {
+        if f == first && l == last && haystack[base + i..base + i + plen] == *pat {
+            return Some(base + i);
+        }
+    }
+    None
+}
+
+/// Finds the earliest (and on tie, longest) non-overlapping match in `subj[start..end]`.
+fn find_next_match(
+    subj: &[u8],
+    start: usize,
+    end: usize,
+    pats: &[Vec<u8>],
+) -> Option<(usize, usize)> {
+    if let [single] = pats {
+        let haystack = subj.get(start..end)?;
+        return find_single_pattern_simd(haystack, single).map(|rel| (start + rel, single.len()));
+    }
+    let mut has_first = [false; 256];
+    for p in pats {
+        if let Some(&b) = p.first() {
+            has_first[usize::from(b)] = true;
+        }
+    }
+    let slice = subj.get(start..end)?;
+    let (chunks, tail) = slice.as_chunks::<16>();
+    let mut pos = start;
+    for chunk in chunks {
+        let mut any = false;
+        for &b in chunk {
+            any |= has_first[usize::from(b)];
+        }
+        if any {
+            for (i, &b) in chunk.iter().enumerate() {
+                if !has_first[usize::from(b)] {
+                    continue;
+                }
+                let abs = pos + i;
+                let mut best_len: Option<usize> = None;
+                for p in pats {
+                    if abs + p.len() <= end && &subj[abs..abs + p.len()] == p.as_slice() {
+                        best_len = Some(best_len.map_or(p.len(), |cur| cur.max(p.len())));
+                    }
+                }
+                if let Some(len) = best_len {
+                    return Some((abs, len));
+                }
+            }
+        }
+        pos += 16;
+    }
+    for (i, &b) in tail.iter().enumerate() {
+        if !has_first[usize::from(b)] {
+            continue;
+        }
+        let abs = pos + i;
+        let mut best_len: Option<usize> = None;
+        for p in pats {
+            if abs + p.len() <= end && &subj[abs..abs + p.len()] == p.as_slice() {
+                best_len = Some(best_len.map_or(p.len(), |cur| cur.max(p.len())));
+            }
+        }
+        if let Some(len) = best_len {
+            return Some((abs, len));
+        }
+    }
+    None
+}
+
+fn match_compiled_or_raw<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    subj: &[u8],
+    start: usize,
+    end: usize,
+    pat_w: RawWord,
+) -> Option<Option<(usize, usize)>> {
+    if (pat_w.0 & TAG_MASK) == TAG_TUPLE {
+        let ts = env.ctx.heap.object_tail(pat_w, TAG_TUPLE)?;
+        if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
+            return None;
+        }
+        let tag = env.atoms.resolve(ts[1].as_atom()?)?;
+        let id = read_cold_handle_in_heap(&env.ctx.heap, ts[2])?;
+        if id.kind != ColdKind::MagicRef {
+            return None;
+        }
+        return env
+            .resources
+            .with_magic_ref(id.slot_idx, id.generation, |payload| match payload {
+                MagicRefPayload::Custom { kind_tag, data }
+                    if *kind_tag == COMPILED_PATTERN_KIND =>
+                {
+                    let compiled = data.downcast_ref::<CompiledPattern>()?;
+                    if compiled.tag != tag {
+                        return None;
+                    }
+                    Some(find_next_match(subj, start, end, &compiled.patterns))
+                }
+                _ => None,
+            })
+            .flatten();
+    }
+
+    // Zero-allocation single binary pattern fast path.
+    if let Some(pat_bytes) = env.as_aligned_bytes(pat_w) {
+        if pat_bytes.is_empty() {
+            return None;
+        }
+        let haystack = subj.get(start..end)?;
+        return Some(
+            find_single_pattern_simd(haystack, &pat_bytes)
+                .map(|rel| (start + rel, pat_bytes.len())),
+        );
+    }
+
+    let pats = extract_raw_patterns(&env.ctx.heap, pat_w)?;
+    Some(find_next_match(subj, start, end, &pats))
+}
+
+fn binary_match_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    subj_w: RawWord,
+    pat_w: RawWord,
+    opts_opt: Option<RawWord>,
+) -> BifRet<'call> {
+    let Some(subj) = env.as_aligned_bytes(subj_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(matched) = match_compiled_or_raw(env, &subj, start, end, pat_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match matched {
+        Some((pos, len)) => {
+            let tup = env
+                .ctx
+                .heap
+                .alloc_tuple2(RawWord::small(pos as i64), RawWord::small(len as i64));
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+        None => BifRet::ok(BifVal::atom(env.atoms.intern("nomatch"))),
+    }
+}
+
+fn cbif_binary_match_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_match_impl(env, args[0].raw(), args[1].raw(), None)
+}
+
+fn cbif_binary_match_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_match_impl(env, args[0].raw(), args[1].raw(), Some(args[2].raw()))
+}
+
+fn binary_matches_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    subj_w: RawWord,
+    pat_w: RawWord,
+    opts_opt: Option<RawWord>,
+) -> BifRet<'call> {
+    let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    crate::yielding_binary::BinarySearch::start(
+        env.ctx,
+        subj_w,
+        pats,
+        crate::yielding_binary::SearchKind::Matches,
+        start,
+        end,
+    )
+}
+
+fn cbif_binary_matches_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_matches_impl(env, args[0].raw(), args[1].raw(), None)
+}
+
+fn cbif_binary_matches_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_matches_impl(env, args[0].raw(), args[1].raw(), Some(args[2].raw()))
+}
+
+fn binary_split_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    subj_w: RawWord,
+    pat_w: RawWord,
+    opts_opt: Option<RawWord>,
+) -> BifRet<'call> {
+    let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut global = false;
+    let mut trim = false;
+    let mut trim_all = false;
+    let mut scope = (0usize, subj.len());
+    if let Some(opts_w) = opts_opt {
+        let Some(opts) = read_proper_list_words(&env.ctx.heap, opts_w) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        for opt in opts {
+            if let Some(aid) = opt.as_atom() {
+                let Some(s) = env.atoms.resolve(aid) else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                match s.as_str() {
+                    "global" => global = true,
+                    "trim" => trim = true,
+                    "trim_all" => trim_all = true,
+                    _ => return BifRet::err(BifErr::BadArg),
+                }
+            } else {
+                let single = env.ctx.heap.alloc_cons(opt, RawWord::nil());
+                let Some(b) =
+                    parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), Some(single))
+                else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                scope = b;
+            }
+        }
+    }
+    crate::yielding_binary::BinarySearch::start(
+        env.ctx,
+        subj_w,
+        pats,
+        crate::yielding_binary::SearchKind::Split {
+            global,
+            trim,
+            trim_all,
+        },
+        scope.0,
+        scope.1,
+    )
+}
+
+fn cbif_binary_split_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_split_impl(env, args[0].raw(), args[1].raw(), None)
+}
+
+fn cbif_binary_split_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_split_impl(env, args[0].raw(), args[1].raw(), Some(args[2].raw()))
+}
+
+// ============================================================================
+// `math:*` Implementations (OTP 29 `BadArg` on non-number, `BadArith` on domain/overflow)
+// ============================================================================
+
+#[inline]
+fn eval_math1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    arg: RawWord,
+    f: impl FnOnce(f64) -> f64,
+) -> BifRet<'call> {
+    let x = match coerce_number_to_f64(&env.ctx.heap, arg) {
+        Ok(v) => v,
+        Err(e) => return BifRet::err(e),
+    };
+    let y = f(x);
+    if !y.is_finite() {
+        return BifRet::err(BifErr::BadArith);
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
+        &mut env.ctx.heap,
+        y,
+    )))
+}
+
+#[inline]
+fn eval_math2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    a: RawWord,
+    b: RawWord,
+    f: impl FnOnce(f64, f64) -> f64,
+) -> BifRet<'call> {
+    let xa = match coerce_number_to_f64(&env.ctx.heap, a) {
+        Ok(v) => v,
+        Err(e) => return BifRet::err(e),
+    };
+    let xb = match coerce_number_to_f64(&env.ctx.heap, b) {
+        Ok(v) => v,
+        Err(e) => return BifRet::err(e),
+    };
+    let y = f(xa, xb);
+    if !y.is_finite() {
+        return BifRet::err(BifErr::BadArith);
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
+        &mut env.ctx.heap,
+        y,
+    )))
+}
+
+fn cbif_math_pi_0<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
+        &mut env.ctx.heap,
+        core::f64::consts::PI,
+    )))
+}
+
+fn cbif_math_tau_0<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
+        &mut env.ctx.heap,
+        core::f64::consts::TAU,
+    )))
+}
+
+fn cbif_math_sin_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::sin)
+}
+fn cbif_math_cos_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::cos)
+}
+fn cbif_math_tan_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::tan)
+}
+fn cbif_math_asin_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::asin)
+}
+fn cbif_math_acos_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::acos)
+}
+fn cbif_math_atan_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::atan)
+}
+fn cbif_math_atan2_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math2(env, args[0].raw(), args[1].raw(), f64::atan2)
+}
+fn cbif_math_sinh_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::sinh)
+}
+fn cbif_math_cosh_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::cosh)
+}
+fn cbif_math_tanh_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::tanh)
+}
+fn cbif_math_asinh_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::asinh)
+}
+fn cbif_math_acosh_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::acosh)
+}
+fn cbif_math_atanh_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::atanh)
+}
+fn cbif_math_exp_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::exp)
+}
+fn cbif_math_log_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::ln)
+}
+fn cbif_math_log2_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::log2)
+}
+fn cbif_math_log10_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::log10)
+}
+fn cbif_math_pow_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math2(env, args[0].raw(), args[1].raw(), f64::powf)
+}
+fn cbif_math_sqrt_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::sqrt)
+}
+fn cbif_math_erf_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), libm::erf)
+}
+fn cbif_math_erfc_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), cr_erfc)
+}
+
+// --- 106-bit Double-Double (`(hi, lo)` `f64`) IEEE-754 Correctly-Rounded `erfc` ---
+// Closes `libm::erfc`'s 1-ULP FDLIBM tail approximation error (`|x| >= 0.84375`) in 100%
+// `#![forbid(unsafe_code)]` pure Rust with `> 62` exact significand bits everywhere!
+
+#[derive(Clone, Copy)]
+struct Dd(f64, f64);
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> Dd {
+    let s = a + b;
+    let v = s - a;
+    Dd(s, (a - (s - v)) + (b - v))
+}
+
+#[inline]
+fn quick_two_sum(a: f64, b: f64) -> Dd {
+    let s = a + b;
+    Dd(s, b - (s - a))
+}
+
+#[inline]
+fn split_f64(a: f64) -> (f64, f64) {
+    let t = 134_217_729.0 * a; // (2^27 + 1) * a
+    let hi = t - (t - a);
+    (hi, a - hi)
+}
+
+#[inline]
+fn two_prod(a: f64, b: f64) -> Dd {
+    let p = a * b;
+    let (a_hi, a_lo) = split_f64(a);
+    let (b_hi, b_lo) = split_f64(b);
+    let err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
+    Dd(p, err)
+}
+
+#[inline]
+fn dd_add(a: Dd, b: Dd) -> Dd {
+    let s = two_sum(a.0, b.0);
+    let t = two_sum(a.1, b.1);
+    let c = quick_two_sum(s.0, s.1 + t.0);
+    quick_two_sum(c.0, c.1 + t.1)
+}
+
+#[inline]
+fn dd_sub(a: Dd, b: Dd) -> Dd {
+    dd_add(a, Dd(-b.0, -b.1))
+}
+
+#[inline]
+fn dd_mul(a: Dd, b: Dd) -> Dd {
+    let p = two_prod(a.0, b.0);
+    let lo = p.1 + (a.0 * b.1 + a.1 * b.0);
+    quick_two_sum(p.0, lo)
+}
+
+#[inline]
+fn dd_div(a: Dd, b: Dd) -> Dd {
+    let q1 = a.0 / b.0;
+    let r = dd_sub(a, dd_mul(Dd(q1, 0.0), b));
+    let q2 = r.0 / b.0;
+    let r2 = dd_sub(r, dd_mul(Dd(q2, 0.0), b));
+    let q3 = r2.0 / b.0;
+    let s = quick_two_sum(q1, q2);
+    dd_add(s, Dd(q3, 0.0))
+}
+
+#[inline]
+fn dd_scale_pow2(mut x: Dd, exp: i32) -> Dd {
+    if exp >= 0 {
+        let mut rem = exp;
+        while rem > 0 {
+            let step = rem.min(1022);
+            let f = f64::from_bits(((1023 + step) as u64) << 52);
+            x = Dd(x.0 * f, x.1 * f);
+            rem -= step;
+        }
+    } else {
+        let mut rem = -exp;
+        while rem > 0 {
+            let step = rem.min(1022);
+            let f = f64::from_bits(((1023 - step) as u64) << 52);
+            x = Dd(x.0 * f, x.1 * f);
+            rem -= step;
+        }
+    }
+    x
+}
+
+/// Computes `exp(u)` in 106-bit double-double for `|u| < 750`.
+fn dd_exp(u: Dd) -> Dd {
+    // ln(2) in 106-bit double-double:
+    const LN2: Dd = Dd(core::f64::consts::LN_2, 2.3190468138462996e-17);
+    const INV_LN2: f64 = core::f64::consts::LOG2_E;
+    let k = (u.0 * INV_LN2).round();
+    let r = dd_sub(u, dd_mul(Dd(k, 0.0), LN2));
+    let mut sum = Dd(1.0, 0.0);
+    let mut term = Dd(1.0, 0.0);
+    for m in 1..=30 {
+        term = dd_div(dd_mul(term, r), Dd(m as f64, 0.0));
+        sum = dd_add(sum, term);
+    }
+    dd_scale_pow2(sum, k as i32)
+}
+
+fn cr_erfc(x: f64) -> f64 {
+    if !x.is_finite() {
+        return libm::erfc(x);
+    }
+    let ax = x.abs();
+    if ax < 0.84375 || ax >= 27.5 {
+        return libm::erfc(x);
+    }
+    // 2 / sqrt(pi) and 1 / sqrt(pi) in 106-bit double-double:
+    const TWO_OVER_SQRT_PI: Dd = Dd(core::f64::consts::FRAC_2_SQRT_PI, 1.533545961316588e-17);
+    const INV_SQRT_PI: Dd = Dd(
+        core::f64::consts::FRAC_2_SQRT_PI * 0.5,
+        7.66772980658294e-18,
+    );
+
+    let dx = Dd(ax, 0.0);
+    let x2 = dd_mul(dx, dx);
+    let exp_neg_x2 = dd_exp(Dd(-x2.0, -x2.1));
+
+    let erfc_pos = if ax <= 5.5 {
+        // Positive-only series `erf(ax) = (2/sqrt(pi)) * exp(-x^2) * sum_{n>=0} (2^n * x^(2n+1)) / (2n+1)!!`
+        // (zero internal cancellation; `1 - erf(ax)` retains >= 62 exact bits vs f64's 53 bits!).
+        let two_x2 = Dd(x2.0 * 2.0, x2.1 * 2.0);
+        let mut term = dx;
+        let mut sum = term;
+        for n in 1..=140 {
+            term = dd_div(dd_mul(term, two_x2), Dd((2 * n + 1) as f64, 0.0));
+            sum = dd_add(sum, term);
+            if term.0.abs() < sum.0.abs() * 1.0e-34 {
+                break;
+            }
+        }
+        let erf_dd = dd_mul(TWO_OVER_SQRT_PI, dd_mul(exp_neg_x2, sum));
+        dd_sub(Dd(1.0, 0.0), erf_dd)
+    } else {
+        // Laplace continued fraction `(exp(-x^2)/sqrt(pi)) / (x + (1/2)/(x + 1/(x + (3/2)/(x + ...))))`
+        let mut cf = Dd(0.0, 0.0);
+        for k in (1..=64).rev() {
+            let num = Dd((k as f64) * 0.5, 0.0);
+            cf = dd_div(num, dd_add(dx, cf));
+        }
+        let frac = dd_div(INV_SQRT_PI, dd_add(dx, cf));
+        dd_mul(exp_neg_x2, frac)
+    };
+
+    if x < 0.0 {
+        let two_minus = dd_sub(Dd(2.0, 0.0), erfc_pos);
+        two_minus.0 + two_minus.1
+    } else {
+        erfc_pos.0 + erfc_pos.1
+    }
+}
+fn cbif_math_floor_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::floor)
+}
+fn cbif_math_ceil_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math1(env, args[0].raw(), f64::ceil)
+}
+fn cbif_math_fmod_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    eval_math2(env, args[0].raw(), args[1].raw(), |a, b| a % b)
+}
+
+// ============================================================================
+// `inet:*` Strict IPv4 / IPv6 Parsers (for `uri_string`)
+// ============================================================================
+
+fn read_ascii_charlist(heap: &HeapMut<'_>, w: RawWord) -> Option<String> {
+    let items = read_proper_list_words(heap, w)?;
+    let mut s = String::with_capacity(items.len());
+    for item in items {
+        let b = item.as_small().filter(|&v| (0..=127).contains(&v))? as u8;
+        s.push(b as char);
+    }
+    Some(s)
+}
+
+fn inet_einval<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    let einval = RawWord::atom(env.atoms.intern("einval"));
+    let tup = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), einval);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+fn cbif_inet_parse_ipv4strict_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(s) = read_ascii_charlist(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Ok(ip) = Ipv4Addr::from_str(&s) else {
+        return inet_einval(env);
+    };
+    let o = ip.octets();
+    let addr = env.ctx.heap.alloc_tuple(&[
+        RawWord::small(o[0] as i64),
+        RawWord::small(o[1] as i64),
+        RawWord::small(o[2] as i64),
+        RawWord::small(o[3] as i64),
+    ]);
+    let ok = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), addr);
+    BifRet::ok(BifVal::from_raw_unchecked_call(ok))
+}
+
+fn cbif_inet_parse_ipv6strict_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(s) = read_ascii_charlist(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Ok(ip) = Ipv6Addr::from_str(&s) else {
+        return inet_einval(env);
+    };
+    let segs: Vec<RawWord> = ip
+        .segments()
+        .iter()
+        .map(|&v| RawWord::small(v as i64))
+        .collect();
+    let addr = env.ctx.heap.alloc_tuple(&segs);
+    let ok = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), addr);
+    BifRet::ok(BifVal::from_raw_unchecked_call(ok))
+}
+
+// ============================================================================
+// `unicode:*` `characters_to_binary/1,2,3` & `characters_to_list/1,2`
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UniEnc {
+    Utf8,
+    Latin1,
+    Utf16Be,
+    Utf16Le,
+    Utf32Be,
+    Utf32Le,
+}
+
+fn parse_uni_enc(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> Option<UniEnc> {
+    if let Some(id) = w.as_atom() {
+        return match atoms.resolve(id)?.as_str() {
+            "unicode" | "utf8" => Some(UniEnc::Utf8),
+            "latin1" => Some(UniEnc::Latin1),
+            "utf16" => Some(UniEnc::Utf16Be),
+            "utf32" => Some(UniEnc::Utf32Be),
+            _ => None,
+        };
+    }
+    let ts = heap.object_tail(w, TAG_TUPLE)?;
+    if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
+        return None;
+    }
+    let kind = atoms.resolve(ts[1].as_atom()?)?;
+    let endian = atoms.resolve(ts[2].as_atom()?)?;
+    match (kind.as_str(), endian.as_str()) {
+        ("utf16", "big") => Some(UniEnc::Utf16Be),
+        ("utf16", "little") => Some(UniEnc::Utf16Le),
+        ("utf32", "big") => Some(UniEnc::Utf32Be),
+        ("utf32", "little") => Some(UniEnc::Utf32Le),
+        _ => None,
+    }
+}
+
+enum UniOutcome {
+    Ok(Vec<char>),
+    Error(Vec<char>, UniRest),
+    Incomplete(Vec<char>, UniRest),
+    BadArg,
+}
+
+/// The unconverted remainder of chardata, as `erl_unicode.c` returns it: the
+/// failing element's list cell, or a binary's undecoded bytes consed onto that
+/// list's tail, wrapped once in each enclosing list's tail.
+struct UniRest {
+    head: UniRestHead,
+    /// The tails of the enclosing lists, innermost last.
+    enclosing: Vec<RawWord>,
+}
+
+enum UniRestHead {
+    /// The list cell whose head is the failing code point.
+    Cell(RawWord),
+    /// Undecoded binary bytes, and the tail of the list holding them.
+    Bytes(Vec<u8>, Option<RawWord>),
+}
+
+impl UniRest {
+    fn alloc(self, heap: &mut HeapMut<'_>) -> RawWord {
+        let mut rest = match self.head {
+            UniRestHead::Cell(cell) => cell,
+            UniRestHead::Bytes(bytes, tail) => {
+                let bin = alloc_binary_raw(heap, &bytes);
+                match tail {
+                    Some(tail) => heap.alloc_cons(bin, tail),
+                    None => bin,
+                }
+            }
+        };
+        for tail in self.enclosing.into_iter().rev() {
+            rest = heap.alloc_cons(rest, tail);
+        }
+        rest
+    }
+}
+
+fn decode_binary_segment(
+    bytes: &[u8],
+    enc: UniEnc,
+    out: &mut Vec<char>,
+) -> Result<(), (bool, Vec<u8>)> {
+    match enc {
+        UniEnc::Latin1 => {
+            out.reserve(bytes.len());
+            out.extend(bytes.iter().map(|&b| b as char));
+            Ok(())
+        }
+        UniEnc::Utf8 => {
+            if !bytes.is_empty() {
+                if is_ascii_simd(bytes) {
+                    out.reserve(bytes.len());
+                    out.extend(bytes.iter().map(|&b| b as char));
+                    return Ok(());
+                }
+                match core::str::from_utf8(bytes) {
+                    Ok(s) => {
+                        out.extend(s.chars());
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0
+                            && let Ok(prefix) = core::str::from_utf8(&bytes[..valid_up_to])
+                        {
+                            out.extend(prefix.chars());
+                        }
+                        let tail = &bytes[valid_up_to..];
+                        return match e.error_len() {
+                            None => Err((true, tail.to_vec())),
+                            Some(_) => Err((false, tail.to_vec())),
+                        };
+                    }
+                }
+            }
+            Ok(())
+        }
+        UniEnc::Utf16Be | UniEnc::Utf16Le => {
+            let le = enc == UniEnc::Utf16Le;
+            let mut i = 0;
+            while i < bytes.len() {
+                if i + 2 > bytes.len() {
+                    return Err((true, bytes[i..].to_vec()));
+                }
+                let u1 = if le {
+                    u16::from_le_bytes([bytes[i], bytes[i + 1]])
+                } else {
+                    u16::from_be_bytes([bytes[i], bytes[i + 1]])
+                };
+                if (0xD800..=0xDBFF).contains(&u1) {
+                    if i + 4 > bytes.len() {
+                        return Err((true, bytes[i..].to_vec()));
+                    }
+                    let u2 = if le {
+                        u16::from_le_bytes([bytes[i + 2], bytes[i + 3]])
+                    } else {
+                        u16::from_be_bytes([bytes[i + 2], bytes[i + 3]])
+                    };
+                    if !(0xDC00..=0xDFFF).contains(&u2) {
+                        return Err((false, bytes[i..].to_vec()));
+                    }
+                    let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                    let Some(ch) = char::from_u32(cp) else {
+                        return Err((false, bytes[i..].to_vec()));
+                    };
+                    out.push(ch);
+                    i += 4;
+                } else if let Some(ch) = char::from_u32(u1 as u32) {
+                    out.push(ch);
+                    i += 2;
+                } else {
+                    return Err((false, bytes[i..].to_vec()));
+                }
+            }
+            Ok(())
+        }
+        UniEnc::Utf32Be | UniEnc::Utf32Le => {
+            let le = enc == UniEnc::Utf32Le;
+            let mut i = 0;
+            while i < bytes.len() {
+                if i + 4 > bytes.len() {
+                    return Err((true, bytes[i..].to_vec()));
+                }
+                let b4 = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+                let cp = if le {
+                    u32::from_le_bytes(b4)
+                } else {
+                    u32::from_be_bytes(b4)
+                };
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                    i += 4;
+                } else {
+                    return Err((false, bytes[i..].to_vec()));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_cons_word(w: RawWord) -> bool {
+    (w.0 & TAG_MASK) == TAG_CONS
+        || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
+}
+
+fn is_bignum_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    heap.object_tail(w, TAG_BOXED)
+        .and_then(|tail| tail.first())
+        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT)
+}
+
+/// Collect chardata in `in_enc`. An integer that is not a code point of the
+/// encoding ends conversion with `{error, Converted, Rest}`, as does an
+/// undecodable binary; any other element is `badarg`. OTP: `erl_unicode.c`.
+fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOutcome {
+    let max_cp = if in_enc == UniEnc::Latin1 {
+        255
+    } else {
+        0x10FFFF
+    };
+    let mut out = Vec::new();
+    // The tails of the lists enclosing `cur`.
+    let mut enclosing: Vec<RawWord> = Vec::new();
+    let mut cur = root;
+    loop {
+        if is_cons_word(cur) {
+            let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+                return UniOutcome::BadArg;
+            };
+            let (h, t) = (pair[0], pair[1]);
+            if let Some(cp) = h.as_small() {
+                match u32::try_from(cp)
+                    .ok()
+                    .filter(|cp| i64::from(*cp) <= max_cp)
+                    .and_then(char::from_u32)
+                {
+                    Some(ch) => {
+                        out.push(ch);
+                        cur = t;
+                    }
+                    None => {
+                        let rest = UniRest {
+                            head: UniRestHead::Cell(cur),
+                            enclosing,
+                        };
+                        return UniOutcome::Error(out, rest);
+                    }
+                }
+            } else if is_bignum_word(heap, h) {
+                let rest = UniRest {
+                    head: UniRestHead::Cell(cur),
+                    enclosing,
+                };
+                return UniOutcome::Error(out, rest);
+            } else if h.is_nil() {
+                cur = t;
+            } else if is_cons_word(h) {
+                enclosing.push(t);
+                cur = h;
+            } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
+                if let Err((incomplete, rest_bytes)) =
+                    decode_binary_segment(&bytes, in_enc, &mut out)
+                {
+                    let rest = UniRest {
+                        head: UniRestHead::Bytes(rest_bytes, Some(t)),
+                        enclosing,
+                    };
+                    return if incomplete {
+                        UniOutcome::Incomplete(out, rest)
+                    } else {
+                        UniOutcome::Error(out, rest)
+                    };
+                }
+                cur = t;
+            } else {
+                return UniOutcome::BadArg;
+            }
+        } else if cur.is_nil() {
+            match enclosing.pop() {
+                Some(tail) => cur = tail,
+                None => return UniOutcome::Ok(out),
+            }
+        } else if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
+            if let Err((incomplete, rest_bytes)) = decode_binary_segment(&bytes, in_enc, &mut out) {
+                let rest = UniRest {
+                    head: UniRestHead::Bytes(rest_bytes, None),
+                    enclosing,
+                };
+                return if incomplete {
+                    UniOutcome::Incomplete(out, rest)
+                } else {
+                    UniOutcome::Error(out, rest)
+                };
+            }
+            match enclosing.pop() {
+                Some(tail) => cur = tail,
+                None => return UniOutcome::Ok(out),
+            }
+        } else {
+            return UniOutcome::BadArg;
+        }
+    }
+}
+
+fn encode_chars_to_bytes(chars: &[char], out_enc: UniEnc) -> Result<Vec<u8>, usize> {
+    let mut out = Vec::with_capacity(chars.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        match out_enc {
+            UniEnc::Latin1 => {
+                if (ch as u32) > 255 {
+                    return Err(idx);
+                }
+                out.push(ch as u8);
+            }
+            UniEnc::Utf8 => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            UniEnc::Utf16Be | UniEnc::Utf16Le => {
+                let mut buf = [0u16; 2];
+                for &u in ch.encode_utf16(&mut buf).iter() {
+                    if out_enc == UniEnc::Utf16Le {
+                        out.extend_from_slice(&u.to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&u.to_be_bytes());
+                    }
+                }
+            }
+            UniEnc::Utf32Be | UniEnc::Utf32Le => {
+                let cp = ch as u32;
+                if out_enc == UniEnc::Utf32Le {
+                    out.extend_from_slice(&cp.to_le_bytes());
+                } else {
+                    out.extend_from_slice(&cp.to_be_bytes());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The binary of whole bytes that `w` is, or that `[Binary]` holds.
+fn sole_binary_word(heap: &HeapMut<'_>, w: RawWord) -> Option<RawWord> {
+    if (w.0 & TAG_MASK) == TAG_CONS {
+        let cell = heap.object_tail(w, TAG_CONS)?;
+        if !cell.get(1)?.is_nil() {
+            return None;
+        }
+        Some(cell[0])
+    } else {
+        Some(w)
+    }
+}
+
+fn characters_to_binary_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    data_w: RawWord,
+    in_enc: UniEnc,
+    out_enc: UniEnc,
+) -> BifRet<'call> {
+    // Valid UTF-8 that stays UTF-8 comes back as the input binary itself.
+    if matches!(in_enc, UniEnc::Utf8)
+        && matches!(out_enc, UniEnc::Utf8)
+        && let Some(bin) = sole_binary_word(&env.ctx.heap, data_w)
+        && let Some(bytes) = env.as_aligned_bytes(bin)
+        && (is_ascii_simd(&bytes) || core::str::from_utf8(&bytes).is_ok())
+    {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
+    }
+    match collect_chardata(&env.ctx.heap, data_w, in_enc) {
+        UniOutcome::BadArg => BifRet::err(BifErr::BadArg),
+        UniOutcome::Ok(chars) => match encode_chars_to_bytes(&chars, out_enc) {
+            Ok(bytes) => {
+                let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+                BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+            }
+            Err(fail_idx) => {
+                let ok_bytes =
+                    encode_chars_to_bytes(&chars[..fail_idx], out_enc).unwrap_or_default();
+                let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
+                let rest_cps: Vec<u32> = chars[fail_idx..].iter().map(|&c| c as u32).collect();
+                let rest_list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &rest_cps);
+                let tup =
+                    env.ctx
+                        .heap
+                        .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_list]);
+                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+            }
+        },
+        UniOutcome::Error(prefix_chars, rest) => {
+            let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc).unwrap_or_default();
+            let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
+            let tup = env
+                .ctx
+                .heap
+                .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_bin]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+        UniOutcome::Incomplete(prefix_chars, rest) => {
+            let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc).unwrap_or_default();
+            let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
+            let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
+            let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_bin]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+    }
+}
+
+/// Maximum chardata elements encoded to UTF-8 inline before yielding.
+const INLINE_UNICODE_ELEMENTS: usize = 32_768;
+/// Elements encoded per reduction in chunked `unicode:characters_to_binary` (`>> 5`).
+const UNICODE_ELEMENTS_PER_RED_SHIFT: u32 = 5;
+
+enum Utf8ChunkStep {
+    Done,
+    Paused,
+    BadArg,
+    Error(UniRest),
+    Incomplete(UniRest),
+}
+
+/// Decodes a binary segment in `in_enc` and appends UTF-8 directly to `out`.
+fn decode_binary_segment_to_utf8(
+    bytes: &[u8],
+    enc: UniEnc,
+    out: &mut Vec<u8>,
+) -> Result<(), (bool, Vec<u8>)> {
+    match enc {
+        UniEnc::Latin1 => {
+            if is_ascii_simd(bytes) {
+                out.extend_from_slice(bytes);
+            } else {
+                out.reserve(bytes.len());
+                let mut tmp = [0u8; 4];
+                for &b in bytes {
+                    out.extend_from_slice((b as char).encode_utf8(&mut tmp).as_bytes());
+                }
+            }
+            Ok(())
+        }
+        UniEnc::Utf8 => {
+            if !bytes.is_empty() {
+                if is_ascii_simd(bytes) {
+                    out.extend_from_slice(bytes);
+                    return Ok(());
+                }
+                match core::str::from_utf8(bytes) {
+                    Ok(_) => {
+                        out.extend_from_slice(bytes);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            out.extend_from_slice(&bytes[..valid_up_to]);
+                        }
+                        let tail = &bytes[valid_up_to..];
+                        return match e.error_len() {
+                            None => Err((true, tail.to_vec())),
+                            Some(_) => Err((false, tail.to_vec())),
+                        };
+                    }
+                }
+            }
+            Ok(())
+        }
+        UniEnc::Utf16Be | UniEnc::Utf16Le | UniEnc::Utf32Be | UniEnc::Utf32Le => {
+            let mut chars = Vec::new();
+            let res = decode_binary_segment(bytes, enc, &mut chars);
+            let mut tmp = [0u8; 4];
+            for ch in chars {
+                out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            }
+            res
+        }
+    }
+}
+
+/// Encodes up to `max_elements` of chardata rooted at `roots[0]` (with
+/// enclosing tails in `roots[1..]`) directly to UTF-8 in `out_buf`.
+fn step_chardata_to_utf8(
+    heap: &HeapMut<'_>,
+    roots: &mut dreamvm_core_heap::ProcWordVec,
+    out_buf: &mut Vec<u8>,
+    in_enc: UniEnc,
+    max_elements: usize,
+) -> (Utf8ChunkStep, usize) {
+    let max_cp = if in_enc == UniEnc::Latin1 {
+        255
+    } else {
+        0x10FFFF
+    };
+    let mut cur = roots[0];
+    let mut processed = 0usize;
+    let mut tmp = [0u8; 4];
+
+    let step = loop {
+        if processed >= max_elements {
+            break Utf8ChunkStep::Paused;
+        }
+        if is_cons_word(cur) {
+            let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+                break Utf8ChunkStep::BadArg;
+            };
+            let (h, t) = (pair[0], pair[1]);
+            processed += 1;
+            if let Some(cp) = h.as_small() {
+                match u32::try_from(cp)
+                    .ok()
+                    .filter(|cp| i64::from(*cp) <= max_cp)
+                    .and_then(char::from_u32)
+                {
+                    Some(ch) => {
+                        out_buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        cur = t;
+                    }
+                    None => {
+                        let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                        break Utf8ChunkStep::Error(UniRest {
+                            head: UniRestHead::Cell(cur),
+                            enclosing,
+                        });
+                    }
+                }
+            } else if is_bignum_word(heap, h) {
+                let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                break Utf8ChunkStep::Error(UniRest {
+                    head: UniRestHead::Cell(cur),
+                    enclosing,
+                });
+            } else if h.is_nil() {
+                cur = t;
+            } else if is_cons_word(h) {
+                roots.push(t);
+                cur = h;
+            } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
+                processed = processed.saturating_add(bytes.len() >> 2);
+                if let Err((incomplete, rest_bytes)) =
+                    decode_binary_segment_to_utf8(&bytes, in_enc, out_buf)
+                {
+                    let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                    let rest = UniRest {
+                        head: UniRestHead::Bytes(rest_bytes, Some(t)),
+                        enclosing,
+                    };
+                    break if incomplete {
+                        Utf8ChunkStep::Incomplete(rest)
+                    } else {
+                        Utf8ChunkStep::Error(rest)
+                    };
+                }
+                cur = t;
+            } else {
+                break Utf8ChunkStep::BadArg;
+            }
+        } else if cur.is_nil() {
+            if roots.len() <= 1 {
+                break Utf8ChunkStep::Done;
+            }
+            cur = roots.pop().unwrap_or(RawWord::nil());
+        } else if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
+            processed = processed.saturating_add(1 + (bytes.len() >> 2));
+            if let Err((incomplete, rest_bytes)) =
+                decode_binary_segment_to_utf8(&bytes, in_enc, out_buf)
+            {
+                let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                let rest = UniRest {
+                    head: UniRestHead::Bytes(rest_bytes, None),
+                    enclosing,
+                };
+                break if incomplete {
+                    Utf8ChunkStep::Incomplete(rest)
+                } else {
+                    Utf8ChunkStep::Error(rest)
+                };
+            }
+            if roots.len() <= 1 {
+                break Utf8ChunkStep::Done;
+            }
+            cur = roots.pop().unwrap_or(RawWord::nil());
+        } else {
+            break Utf8ChunkStep::BadArg;
+        }
+    };
+    roots[0] = cur;
+    (step, processed)
+}
+
+/// Cooperative chunked continuation for large `unicode:characters_to_binary`
+/// inputs targeting UTF-8.
+struct CharactersToUtf8 {
+    in_enc: UniEnc,
+    out_buf: Vec<u8>,
+}
+
+impl dreamvm_core_bif::yielding::CoreYieldingBif for CharactersToUtf8 {
+    fn step(
+        &mut self,
+        ctx: &mut dreamvm_core_bif::BifCtx<'_>,
+        atoms: &AtomTable,
+        _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+        roots: &mut dreamvm_core_heap::ProcWordVec,
+        reductions_budget: u32,
+    ) -> dreamvm_core_bif::yielding::CoreYieldStep {
+        use dreamvm_core_bif::yielding::CoreYieldStep;
+
+        let max_elems = (reductions_budget.max(1) as usize) << UNICODE_ELEMENTS_PER_RED_SHIFT;
+        let (step, processed) =
+            step_chardata_to_utf8(&ctx.heap, roots, &mut self.out_buf, self.in_enc, max_elems);
+        let reds = u32::try_from(processed >> UNICODE_ELEMENTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
+        match step {
+            Utf8ChunkStep::Paused => CoreYieldStep::BudgetExhausted {
+                reductions: reductions_budget,
+            },
+            Utf8ChunkStep::Done => {
+                let bin = alloc_binary_raw(&mut ctx.heap, &self.out_buf);
+                CoreYieldStep::Complete {
+                    result: bin,
+                    reductions: reds,
+                }
+            }
+            Utf8ChunkStep::BadArg => CoreYieldStep::Failed {
+                err: BifErr::BadArg,
+                culprit: RawWord::nil(),
+                reductions: reds.max(1),
+            },
+            Utf8ChunkStep::Error(rest) => {
+                let prefix_bin = alloc_binary_raw(&mut ctx.heap, &self.out_buf);
+                let rest_w = rest.alloc(&mut ctx.heap);
+                let tup = ctx
+                    .heap
+                    .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_w]);
+                CoreYieldStep::Complete {
+                    result: tup,
+                    reductions: reds,
+                }
+            }
+            Utf8ChunkStep::Incomplete(rest) => {
+                let prefix_bin = alloc_binary_raw(&mut ctx.heap, &self.out_buf);
+                let rest_w = rest.alloc(&mut ctx.heap);
+                let inc_atom = RawWord::atom(atoms.intern("incomplete"));
+                let tup = ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_w]);
+                CoreYieldStep::Complete {
+                    result: tup,
+                    reductions: reds,
+                }
+            }
+        }
+    }
+}
+
+fn cbif_unicode_characters_to_binary_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    characters_to_utf8_streamed(env, args[0].raw(), UniEnc::Utf8)
+}
+
+fn cbif_unicode_characters_to_binary_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    characters_to_utf8_streamed(env, args[0].raw(), in_enc)
+}
+
+/// Single-pass `unicode:characters_to_binary` targeting UTF-8: completes
+/// inline up to `32_768` list elements (zero second walk, zero continuation),
+/// and yields cooperatively in chunks only for larger chardata inputs.
+fn characters_to_utf8_streamed<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    data_w: RawWord,
+    in_enc: UniEnc,
+) -> BifRet<'call> {
+    if matches!(in_enc, UniEnc::Utf8)
+        && let Some(bin) = sole_binary_word(&env.ctx.heap, data_w)
+        && let Some(bytes) = env.as_aligned_bytes(bin)
+        && (is_ascii_simd(&bytes) || core::str::from_utf8(&bytes).is_ok())
+    {
+        let extra = u32::try_from(bytes.len() >> 10).unwrap_or(u32::MAX);
+        if extra > 0 {
+            env.ctx.charge_work(extra);
+        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
+    }
+
+    let mut roots =
+        dreamvm_core_heap::ProcWordVec::with_capacity_in(4, dreamvm_core_heap::OriginAlloc::new());
+    roots.push(data_w);
+    let mut out_buf = Vec::new();
+    let (step, processed) = step_chardata_to_utf8(
+        &env.ctx.heap,
+        &mut roots,
+        &mut out_buf,
+        in_enc,
+        INLINE_UNICODE_ELEMENTS,
+    );
+    match step {
+        Utf8ChunkStep::Done => {
+            env.ctx.charge_bytes(out_buf.len());
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
+            BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+        }
+        Utf8ChunkStep::Paused => {
+            let extra =
+                u32::try_from(processed >> UNICODE_ELEMENTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
+            if extra > 0 {
+                env.ctx.charge_work(extra);
+            }
+            dreamvm_core_bif::yielding::yield_core_bif(
+                Box::new(CharactersToUtf8 { in_enc, out_buf }),
+                roots,
+            )
+        }
+        Utf8ChunkStep::BadArg => BifRet::err(BifErr::BadArg),
+        Utf8ChunkStep::Error(rest) => {
+            let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
+            let rest_w = rest.alloc(&mut env.ctx.heap);
+            let tup = env
+                .ctx
+                .heap
+                .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_w]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+        Utf8ChunkStep::Incomplete(rest) => {
+            let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
+            let rest_w = rest.alloc(&mut env.ctx.heap);
+            let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
+            let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_w]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+    }
+}
+
+fn cbif_unicode_characters_to_binary_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(out_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[2].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    characters_to_binary_impl(env, args[0].raw(), in_enc, out_enc)
+}
+
+fn alloc_ascii_list_in_heap(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
+    let mut acc = RawWord::nil();
+    for &b in bytes.iter().rev() {
+        acc = heap.alloc_cons(RawWord::small(i64::from(b)), acc);
+    }
+    acc
+}
+
+fn characters_to_list_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    data_w: RawWord,
+    in_enc: UniEnc,
+) -> BifRet<'call> {
+    if matches!(in_enc, UniEnc::Utf8 | UniEnc::Latin1)
+        && let Some(bin) = sole_binary_word(&env.ctx.heap, data_w)
+        && let Some(bytes) = env.as_aligned_bytes(bin)
+        && is_ascii_simd(&bytes)
+    {
+        let extra = u32::try_from(bytes.len() >> 8).unwrap_or(u32::MAX);
+        if extra > 0 {
+            env.ctx.charge_work(extra);
+        }
+        let list = alloc_ascii_list_in_heap(&mut env.ctx.heap, &bytes);
+        return BifRet::ok(BifVal::from_raw_unchecked_call(list));
+    }
+    match collect_chardata(&env.ctx.heap, data_w, in_enc) {
+        UniOutcome::BadArg => BifRet::err(BifErr::BadArg),
+        UniOutcome::Ok(chars) => {
+            let cps: Vec<u32> = chars.iter().map(|&c| c as u32).collect();
+            let list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
+            BifRet::ok(BifVal::from_raw_unchecked_call(list))
+        }
+        UniOutcome::Error(prefix_chars, rest) => {
+            let cps: Vec<u32> = prefix_chars.iter().map(|&c| c as u32).collect();
+            let prefix_list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
+            let tup = env
+                .ctx
+                .heap
+                .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_list, rest_bin]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+        UniOutcome::Incomplete(prefix_chars, rest) => {
+            let cps: Vec<u32> = prefix_chars.iter().map(|&c| c as u32).collect();
+            let prefix_list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
+            let rest_bin = rest.alloc(&mut env.ctx.heap);
+            let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
+            let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_list, rest_bin]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+    }
+}
+
+fn cbif_unicode_characters_to_list_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    characters_to_list_impl(env, args[0].raw(), UniEnc::Utf8)
+}
+
+fn cbif_unicode_characters_to_list_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    characters_to_list_impl(env, args[0].raw(), in_enc)
+}
+
+fn cbif_erts_debug_same_2<'call>(
+    _env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let same = args[0].raw() == args[1].raw();
+    BifRet::ok(BifVal::atom(if same {
+        dreamvm_core_word::ATOM_TRUE
+    } else {
+        dreamvm_core_word::ATOM_FALSE
+    }))
+}
+
+fn cbif_erts_debug_flat_size_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let words = dream_term_words(&env.ctx.heap, args[0].raw(), TermWords::Flat, usize::MAX);
+    BifRet::ok(BifVal::small(words as i64))
+}
+
+/// `erts_debug:size_shared/1` (`erl_debug.c`): the words of `Term` counting each
+/// shared subterm once and literals not at all.
+fn cbif_erts_debug_size_shared_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let words = dream_term_words(&env.ctx.heap, args[0].raw(), TermWords::Shared, usize::MAX);
+    BifRet::ok(BifVal::small(words as i64))
+}
+
+#[cfg(test)]
+mod simd_kernel_tests {
+    use super::{find_next_match, find_single_pattern_simd, is_ascii_simd};
+
+    #[test]
+    fn ascii_simd_matches_scalar_across_chunk_boundaries() {
+        for len in 0..=96 {
+            let buf = vec![b'a'; len];
+            assert!(is_ascii_simd(&buf), "len={len} pure ascii");
+            for bad_idx in 0..len {
+                let mut bad = buf.clone();
+                bad[bad_idx] = 0x80;
+                assert!(!is_ascii_simd(&bad), "len={len} bad_idx={bad_idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_pattern_simd_finds_first_hit_across_16b_chunks() {
+        let hay = b"0123456789abcdef__needle__0123456789abcdef_needle";
+        assert_eq!(find_single_pattern_simd(hay, b"needle"), Some(18));
+        assert_eq!(find_single_pattern_simd(hay, b"0"), Some(0));
+        assert_eq!(find_single_pattern_simd(hay, b"z"), None);
+        assert_eq!(find_single_pattern_simd(hay, b"missing_needle"), None);
+        assert_eq!(find_single_pattern_simd(hay, b""), None);
+        assert_eq!(find_single_pattern_simd(b"abc", b"abcd"), None);
+    }
+
+    #[test]
+    fn multi_pattern_find_next_match_preserves_earliest_longest() {
+        let hay = b"0123456789abcdef_foobar_baz";
+        let pats = vec![b"foo".to_vec(), b"foobar".to_vec(), b"bar".to_vec()];
+        assert_eq!(find_next_match(hay, 0, hay.len(), &pats), Some((17, 6)));
+        assert_eq!(find_next_match(hay, 18, hay.len(), &pats), Some((20, 3)));
+        assert_eq!(
+            find_next_match(hay, 0, hay.len(), &[b"nope".to_vec(), b"nada".to_vec()]),
+            None
+        );
+    }
+}

@@ -1220,7 +1220,7 @@ impl RuntimeBundleProvider {
 #[doc(hidden)]
 pub fn with_tty_restore(f: impl FnOnce() -> ExitCode) -> ExitCode {
     let code = f();
-    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+    dreamvm_bif_stdlib::prim_tty::force_restore_tty();
     code
 }
 

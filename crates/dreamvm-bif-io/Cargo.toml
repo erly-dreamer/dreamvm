@@ -1,0 +1,88 @@
+[package]
+name = "dreamvm-bif-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Filesystem, networking, os_mon, and Erlang port BIF implementations for DREAM"
+
+[features]
+default = ["fs", "net", "os-mon", "ports"]
+fs = ["dep:dreamvm-core-bif", "dep:dreamvm-core-heap", "dep:dreamvm-core-word", "dep:dreamvm-resources", "dep:erly-symbols", "dep:inventory", "dep:rustix", "dep:chrono", "dep:erly-inspect"]
+net = ["dep:dreamvm-core-bif", "dep:dreamvm-core-heap", "dep:dreamvm-core-word", "dep:dreamvm-resources", "dep:erly-symbols", "dep:inventory", "dep:rustix", "dep:socket2", "dep:libc", "dep:nix"]
+os-mon = ["dep:dreamvm-core-bif", "dep:dreamvm-core-heap", "dep:dreamvm-core-word", "dep:dreamvm-resources", "dep:erly-symbols", "dep:inventory", "dep:rustix", "dep:erly-etf", "dep:num-bigint", "dep:num-traits"]
+ports = [
+    "net",
+    "dep:dreamvm-core-actor",
+    "dep:dreamvm-core-code",
+    "dep:dreamvm-etf",
+    "dep:erly-etf",
+    "dep:libc",
+    "dep:command-fds",
+    "dep:rustix",
+]
+
+[dependencies]
+chrono = { workspace = true, optional = true }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"], optional = true }
+dreamvm-core-bif = { workspace = true, optional = true }
+dreamvm-core-code = { workspace = true, optional = true }
+dreamvm-core-heap = { workspace = true, optional = true }
+dreamvm-core-word = { workspace = true, optional = true }
+dreamvm-etf = { path = "../dreamvm-etf", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", optional = true }
+erly-etf = { workspace = true, features = ["packet"], optional = true }
+erly-inspect = { workspace = true, optional = true }
+erly-symbols = { workspace = true, optional = true }
+inventory = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+nix = { version = "0.31", features = ["feature", "net", "uio"], optional = true }
+num-bigint = { workspace = true, optional = true }
+num-traits = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["system"], optional = true }
+socket2 = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+command-fds = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+dreamvm-core-actor = { workspace = true }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[[test]]
+name = "core_file_otp29"
+required-features = ["fs"]
+
+[[test]]
+name = "core_inet_otp29"
+required-features = ["net"]
+
+[[test]]
+name = "core_port_e2e"
+required-features = ["ports"]
+
+[[bench]]
+name = "dirty_offload"
+harness = false
+required-features = ["fs"]
+
+# The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
+# necessary-FFI blocks inside `fs/adopt_fd.rs`, `net/raw_sockopt.rs`, and
+# `net/net_nif.rs` (ADR 0021); keep the lint at `deny` and open it only in
+# those audited modules.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

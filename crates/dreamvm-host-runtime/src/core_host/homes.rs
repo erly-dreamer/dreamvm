@@ -255,7 +255,7 @@ pub enum CoreBootError {
     TokioRuntime(#[source] std::io::Error),
     /// The process's OS signals could not be claimed.
     #[error(transparent)]
-    OsSignals(dreamvm_os_signal::ClaimError),
+    OsSignals(dreamvm_resources::os_signal::ClaimError),
     /// `.beam` module failed validation or translation during boot (`feature = "beam"`).
     #[cfg(feature = "beam")]
     #[error("failed to load .beam module: {0:?}")]
@@ -967,7 +967,7 @@ pub(crate) struct CoreNodeInner {
     /// The Tokio runtime async and thread process bodies run inside.
     pub(crate) tokio: tokio::runtime::Handle,
     /// This VM's claim on the process's OS signals, released at shutdown.
-    pub(crate) os_signals: Mutex<Option<dreamvm_os_signal::OsSignalOwner>>,
+    pub(crate) os_signals: Mutex<Option<dreamvm_resources::os_signal::OsSignalOwner>>,
     /// OS signals trapped by this VM's processes.
     pub(crate) signal_traps: ProcessSignalTraps,
     /// `i64::MIN` until the VM halts itself.
@@ -1338,7 +1338,7 @@ impl CoreNodeInner {
 
             let mut mismatches = Vec::new();
             for decl in declarations {
-                if dreamvm_bif_erlang::is_canonical_bif(decl.module, decl.function, decl.arity)
+                if dreamvm_bif_stdlib::is_canonical_bif(decl.module, decl.function, decl.arity)
                     || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
                         .into_iter()
                         .any(|r| {
@@ -1457,7 +1457,7 @@ impl CoreNodeInner {
     pub(crate) fn exported(&self, module: &str, function: &str, arity: usize) -> bool {
         #[cfg(feature = "beam")]
         if u32::try_from(arity)
-            .is_ok_and(|arity| dreamvm_bif_erlang::is_canonical_bif(module, function, arity))
+            .is_ok_and(|arity| dreamvm_bif_stdlib::is_canonical_bif(module, function, arity))
         {
             return true;
         }
@@ -1604,15 +1604,15 @@ impl CoreNodeInner {
     pub(crate) fn trap_signal_for(
         self: &Arc<Self>,
         pid: RawWord,
-        signal: dreamvm_os_signal::OsSignal,
-    ) -> Result<(), dreamvm_os_signal::SetError> {
+        signal: dreamvm_resources::os_signal::OsSignal,
+    ) -> Result<(), dreamvm_resources::os_signal::SetError> {
         let owner = self
             .os_signals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let owner = owner
             .as_ref()
-            .ok_or(dreamvm_os_signal::SetError::NotOwner)?;
+            .ok_or(dreamvm_resources::os_signal::SetError::NotOwner)?;
         let mut traps = self
             .signal_traps
             .lock()
@@ -2711,8 +2711,8 @@ impl dreamvm_fiber::FiberSignalTrapper for FiberSignals {
     fn trap_signal(
         &self,
         pid: RawWord,
-        signal: dreamvm_os_signal::OsSignal,
-    ) -> Result<(), dreamvm_os_signal::SetError> {
+        signal: dreamvm_resources::os_signal::OsSignal,
+    ) -> Result<(), dreamvm_resources::os_signal::SetError> {
         self.0.trap_signal_for(pid, signal)
     }
 }
@@ -2722,8 +2722,8 @@ pub(crate) type ProcessSignalTraps = Arc<
     Mutex<
         Vec<(
             RawWord,
-            dreamvm_os_signal::OsSignal,
-            dreamvm_os_signal::SignalTrap,
+            dreamvm_resources::os_signal::OsSignal,
+            dreamvm_resources::os_signal::SignalTrap,
         )>,
     >,
 >;
@@ -2735,7 +2735,7 @@ pub(crate) type ProcessSignalTraps = Arc<
 fn notify_erl_signal_server(
     dir: &PidSlotDirectory,
     atoms: &AtomTable,
-    signal: dreamvm_os_signal::OsSignal,
+    signal: dreamvm_resources::os_signal::OsSignal,
 ) {
     let Some(server) = dir.whereis_name(atoms.intern("erl_signal_server")) else {
         return;
@@ -6209,17 +6209,10 @@ impl CoreVmBuilder {
 fn retain_host_beam_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
         + dreamvm_logging::core_bif_link_anchor()
-        + dreamvm_bif_lists::core_bif_link_anchor()
-        + dreamvm_bif_maps::core_bif_link_anchor()
-        + dreamvm_bif_asn1::core_bif_link_anchor()
-        + dreamvm_bif_password::core_bif_link_anchor()
-        + dreamvm_bif_zstd::core_bif_link_anchor()
-        + dreamvm_bif_jiffy::core_bif_link_anchor()
+        + dreamvm_bif_stdlib::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
-        + dreamvm_bif_erlang::core_bif_link_anchor()
+        + dreamvm_bif_io::core_bif_link_anchor()
         + dreamvm_ets::core_bif_link_anchor()
-        + dreamvm_bif_file::core_bif_link_anchor()
-        + dreamvm_bif_inet::core_bif_link_anchor()
         + crate::native_children::native_child_bif_link_anchor()
 }
 
@@ -6278,7 +6271,7 @@ fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) 
 
     let dir = Arc::downgrade(dir);
     let atoms = Arc::clone(atoms);
-    dreamvm_bif_erlang::prim_tty_nif::set_select_sink(Some(Arc::new(move |ready| {
+    dreamvm_bif_stdlib::prim_tty_nif::set_select_sink(Some(Arc::new(move |ready| {
         let Some(dir) = dir.upgrade() else {
             return;
         };
@@ -6311,9 +6304,9 @@ fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) 
 #[cfg(feature = "beam")]
 pub(crate) struct HostBeamSubsystems {
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
-    file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
-    socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
-    port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
+    file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
+    socket_registry: Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
+    port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     _dirty_bif_guard: dreamvm_nif::typed_bif::DirtyBifWakerGuard,
     atoms: Arc<AtomTable>,
@@ -6325,11 +6318,11 @@ pub(crate) struct HostBeamSubsystems {
     /// Settings, services, accounting, and environment this VM's code reads.
     vm_context: Arc<dreamvm_resources::vm_settings::VmContext>,
     /// Bound on each scheduler thread when this VM owns the OS signals.
-    os_signal_scope: Option<dreamvm_os_signal::OsSignalScope>,
+    os_signal_scope: Option<dreamvm_resources::os_signal::OsSignalScope>,
     /// Process signal traps, dropped as their processes exit.
     signal_traps: ProcessSignalTraps,
     /// Where `prim_tty` writes on this VM's scheduler threads: the host writer.
-    tty_output: dreamvm_bif_erlang::prim_tty_nif::TtyOutput,
+    tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
 }
 
 #[cfg(feature = "beam")]
@@ -6360,8 +6353,8 @@ impl HostBeamSubsystems {
         let _ = self.socket_registry.cold_table().drain_finalizers();
     }
 
-    fn map_port_err(&self, err: dreamvm_port::core_port_host::CorePortErr) -> u32 {
-        use dreamvm_port::core_port_host::CorePortErr;
+    fn map_port_err(&self, err: dreamvm_bif_io::core_port_host::CorePortErr) -> u32 {
+        use dreamvm_bif_io::core_port_host::CorePortErr;
         match err {
             CorePortErr::BadArg | CorePortErr::NotOwner | CorePortErr::Closed => {
                 dreamvm_core_word::ATOM_BADARG
@@ -6384,25 +6377,25 @@ impl HostBeamSubsystems {
 #[cfg(feature = "beam")]
 impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
     fn on_scheduler_thread_start(&self, sched_id: u16) {
-        dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
+        dreamvm_bif_io::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
-        dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
+        dreamvm_bif_io::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
         dreamvm_resources::vm_settings::install(Some(Arc::clone(&self.vm_context)));
-        dreamvm_os_signal::bind_thread_scope(self.os_signal_scope.clone());
-        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
+        dreamvm_resources::os_signal::bind_thread_scope(self.os_signal_scope.clone());
+        dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
-        dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
-        dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
+        dreamvm_bif_io::core_file::set_thread_core_file_registry(None);
+        dreamvm_bif_io::core_inet::set_thread_core_socket_registry(None);
         dreamvm_resources::vm_settings::install(None);
-        dreamvm_os_signal::bind_thread_scope(None);
-        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
+        dreamvm_resources::os_signal::bind_thread_scope(None);
+        dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(None);
     }
 
     fn on_exit_close_ports(
@@ -6941,7 +6934,7 @@ impl CoreVm {
         });
         let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
         #[allow(unused_mut)]
-        let mut os_signals: Option<dreamvm_os_signal::OsSignalOwner> = None;
+        let mut os_signals: Option<dreamvm_resources::os_signal::OsSignalOwner> = None;
         let signal_traps = ProcessSignalTraps::default();
         let nodes = Arc::new(NodeIdentityTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
@@ -7102,14 +7095,14 @@ impl CoreVm {
             }
 
             // File virtual FS hooks (embedded archive reads/stats).
-            let file_registry = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
+            let file_registry = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
             {
                 let cp1 = Arc::clone(&cp);
                 let cp2 = Arc::clone(&cp);
                 let cp3 = Arc::clone(&cp);
                 let cp4 = Arc::clone(&cp);
                 let cp5 = Arc::clone(&cp);
-                file_registry.set_virtual_fs(dreamvm_bif_file::core_file::CoreVirtualFsHooks {
+                file_registry.set_virtual_fs(dreamvm_bif_io::core_file::CoreVirtualFsHooks {
                     owns: Some(Arc::new(move |path| {
                         cp1.read()
                             .unwrap_or_else(|e| e.into_inner())
@@ -7145,7 +7138,7 @@ impl CoreVm {
             }
 
             // Socket notification sink.
-            let socket_registry = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
+            let socket_registry = Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
             {
                 let dir_live = Arc::clone(&dir);
                 socket_registry
@@ -7160,19 +7153,19 @@ impl CoreVm {
                 let socket_table = socket_registry.cold_table().clone();
                 socket_registry.set_notification_sink(Some(Arc::new(move |note| {
                     let (target_pid, from_pid) = match note {
-                        dreamvm_bif_inet::core_inet::CoreSocketNotification::Select {
+                        dreamvm_bif_io::core_inet::CoreSocketNotification::Select {
                             target_pid,
                             ..
                         }
-                        | dreamvm_bif_inet::core_inet::CoreSocketNotification::Abort {
+                        | dreamvm_bif_io::core_inet::CoreSocketNotification::Abort {
                             target_pid,
                             ..
                         }
-                        | dreamvm_bif_inet::core_inet::CoreSocketNotification::Down {
+                        | dreamvm_bif_io::core_inet::CoreSocketNotification::Down {
                             target_pid,
                             ..
                         } => (target_pid, RawWord::nil()),
-                        dreamvm_bif_inet::core_inet::CoreSocketNotification::Registry {
+                        dreamvm_bif_io::core_inet::CoreSocketNotification::Registry {
                             from_pid,
                             ..
                         } => {
@@ -7184,7 +7177,7 @@ impl CoreVm {
                         }
                     };
                     let mut owner = RegionOwner::with_literals(128, 32, lits_sink.clone());
-                    let msg_w = dreamvm_bif_inet::core_inet::build_socket_notification_on_owner(
+                    let msg_w = dreamvm_bif_io::core_inet::build_socket_notification_on_owner(
                         &mut owner,
                         &atoms_sink,
                         &socket_table,
@@ -7207,7 +7200,7 @@ impl CoreVm {
             let port_code = pool.code_server_view();
             let port_files = Arc::clone(&file_registry);
             let port_host = Arc::new(
-                dreamvm_port::core_port_host::CorePortHost::new(
+                dreamvm_bif_io::core_port_host::CorePortHost::new(
                     Arc::clone(&dir),
                     &atoms,
                     Arc::new(move || port_code.current()),
@@ -7310,7 +7303,7 @@ impl CoreVm {
                 let dir_weak = Arc::downgrade(&dir);
                 let atoms_signal = Arc::clone(&atoms);
                 os_signals = Some(
-                    dreamvm_os_signal::claim(move |signal| {
+                    dreamvm_resources::os_signal::claim(move |signal| {
                         if let Some(dir) = dir_weak.upgrade() {
                             notify_erl_signal_server(&dir, &atoms_signal, signal);
                         }
@@ -7351,7 +7344,7 @@ impl CoreVm {
                 vm_context,
                 os_signal_scope: os_signals
                     .as_ref()
-                    .map(dreamvm_os_signal::OsSignalOwner::scope),
+                    .map(dreamvm_resources::os_signal::OsSignalOwner::scope),
                 signal_traps: Arc::clone(&signal_traps),
                 tty_output: {
                     let cs = Arc::clone(&cs_arc);
@@ -7467,7 +7460,7 @@ impl CoreVm {
         let signal_traps = ProcessSignalTraps::default();
         // A native-only VM has no erl_signal_server; it claims for Rust traps.
         let os_signals = if config.os_signals {
-            Some(dreamvm_os_signal::claim(|_| {}).map_err(CoreBootError::OsSignals)?)
+            Some(dreamvm_resources::os_signal::claim(|_| {}).map_err(CoreBootError::OsSignals)?)
         } else {
             None
         };
@@ -7946,12 +7939,12 @@ mod tty_tests {
         let (tx, rx) = mpsc::channel();
         // A fiber runs on its scheduler thread, where the binding lives.
         node.spawn_process_blocking(ProcessSpec::fiber(move |_fiber| {
-            let bound = dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
+            let bound = dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(None);
             if let Some(output) = &bound {
                 output(false, b"through the host");
             }
             let _ = tx.send(bound.is_some());
-            dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(bound);
+            dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(bound);
             Ok(())
         }))
         .expect("fiber starts");

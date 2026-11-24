@@ -17,17 +17,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use dreamvm_core_code::EmbeddedArchive;
+pub use dreamvm_core_code::{
+    EmbeddedArchive, MISE_PIN_GLEAM, MISE_PIN_REBAR, SUPPORTED_OTP_RELEASE,
+};
 pub use dreamvm_core_word::FrozenAtomBase;
-
-/// The OTP release version pinned in the workspace `mise.toml`.
-pub const SUPPORTED_OTP_RELEASE: &str = env!("DREAM_SUPPORTED_OTP_RELEASE");
-
-/// The Rebar version pinned in the workspace `mise.toml`, or empty when unset.
-pub const MISE_PIN_REBAR: &str = env!("DREAM_MISE_PIN_REBAR");
-
-/// The Gleam version pinned in the workspace `mise.toml`, or empty when unset.
-pub const MISE_PIN_GLEAM: &str = env!("DREAM_MISE_PIN_GLEAM");
 
 /// The ZIP compression policy recorded for the embedded OTP archive when
 /// `embedded-otp` is enabled (`"boot-beams-stored"` or `"deflated"`).

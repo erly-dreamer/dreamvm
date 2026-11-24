@@ -24,7 +24,7 @@ fn every_ho_only_entry_matches_the_pinned_otp_oracle() {
     init_tracing();
 
     let oracle: ListsOracleFile = toml::from_str(include_str!(
-        "../../../dreamvm-bif-lists/tests/oracles/lists_oracle.toml"
+        "../../../dreamvm-bif-stdlib/tests/oracles/lists_oracle.toml"
     ))
     .expect("committed lists oracle must parse");
     assert_eq!(

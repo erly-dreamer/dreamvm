@@ -29,18 +29,10 @@ members = [
     "crates/dreamvm",
     "crates/dreamvm-acceptance",
     "crates/dreamvm-alloc",
-    "crates/dreamvm-bif-asn1",
     "crates/dreamvm-bif-crypto",
-    "crates/dreamvm-bif-erlang",
-    "crates/dreamvm-bif-file",
-    "crates/dreamvm-bif-inet",
-    "crates/dreamvm-bif-jiffy",
-    "crates/dreamvm-bif-lists",
+    "crates/dreamvm-bif-io",
     "crates/dreamvm-bif-macro",
-    "crates/dreamvm-bif-maps",
-    "crates/dreamvm-bif-os-mon",
-    "crates/dreamvm-bif-password",
-    "crates/dreamvm-bif-zstd",
+    "crates/dreamvm-bif-stdlib",
     "crates/dreamvm-build",
     "crates/dreamvm-cli",
     "crates/dreamvm-code-server-cluster",
@@ -66,8 +58,6 @@ members = [
     "crates/dreamvm-nif",
     "crates/dreamvm-nif-derive",
     "crates/dreamvm-node",
-    "crates/dreamvm-os-signal",
-    "crates/dreamvm-port",
     "crates/dreamvm-resources",
     "crates/dreamvm-runner",
     "crates/dreamvm-rustler-macros",
@@ -109,7 +99,6 @@ dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.1.0-dev"
 dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.1.0-dev" }
 dreamvm-dev-reload = { path = "crates/dreamvm-dev-reload", version = "0.1.0-dev" }
 dreamvm-runner = { path = "crates/dreamvm-runner", version = "0.1.0-dev" }
-dreamvm-os-signal = { path = "crates/dreamvm-os-signal", version = "0.1.0-dev" }
 # Consolidated L0-L3 erly foundation, format, release, syntax, type, forensics, wire, and inspection crates.
 erly-symbols = { path = "crates/erly-symbols", version = "0.1.0-dev" }
 erly-etf = { path = "crates/erly-etf", version = "0.1.0-dev" }
@@ -328,22 +317,12 @@ memmap2 = "=0.2.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ciborium = "0.2"
-# zlib compression for `term_to_binary/2 [compressed]` and the `zlib:*` BIF
-# surface. Matches OTP's COMPRESSED_EXT (131 prefix -> zlib deflate wrapper ->
-# raw ETF bytes).
-#
-# Backend = `zlib` (the canonical zlib C library via libz-sys), NOT the
-# pure-Rust `zlib-rs` / `miniz_oxide` backends. OTP links the same canonical
-# zlib, so its deflate match-finding produces a specific byte stream. zlib-rs
-# (zlib-ng-compatible) matches on small inputs but diverges on larger data,
-# making DREAM's `zlib:compress/gzip/zip` -- and therefore `beam_lib:strip/1`'s
-# gzip-wrapped output and `term_to_binary [compressed]` -- byte-differ from
-# C BEAM. BEAM-compat requires byte-identity here, so DREAM links the same
-# zlib OTP does. Both backends expose `Compress::set_dictionary` /
-# `Decompress::set_dictionary` for the `zlib:deflateSetDictionary/2` /
-# `zlib:inflateSetDictionary/2` BIFs. Guarded by the
-# `zlib_oracle_compression_output_is_byte_exact_with_otp` differential test.
-flate2 = { version = "1", features = ["zlib"], default-features = false }
+# zlib compression for `term_to_binary/2 [compressed]` and `.beam`/`.ez` zip
+# archives. Matches OTP's COMPRESSED_EXT (131 prefix -> zlib deflate wrapper
+# -> raw ETF bytes) using 100% safe pure-Rust `zlib-rs` (0 `libz-sys`).
+flate2 = { version = "1", features = ["zlib-rs"], default-features = false }
+zlib-rs = "0.6.9"
+memchr = "2"
 tar = "0.4"
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 # ZIP archive reader for `.ez` (OTP application bundles). Used by

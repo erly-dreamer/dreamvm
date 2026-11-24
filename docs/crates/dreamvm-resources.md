@@ -68,8 +68,8 @@ The crate has two related jobs:
 
 `sendfile_source` defines `SendfileSource` (`OsFd(OwnedFd)` or
 `ImmutableBytes(Arc<[u8]>)`), `SendfileSourceLookup`, and the `12`-byte
-immutable handle token used by `dreamvm-bif-file`, `dreamvm-bif-inet`, and
-`dreamvm-port` so `file:sendfile/2,5` and `socket:sendfile/5` transfer both host
+immutable handle token used by `dreamvm-bif-io`'s file, inet, and port
+subsystems so `file:sendfile/2,5` and `socket:sendfile/5` transfer both host
 descriptors and immutable bundled archive assets without introducing a
 file/socket dependency cycle. The enum contains no socket, resource registry, or
 direct I/O implementation, and dropping a retained source releases its
@@ -1181,3 +1181,16 @@ onto `dreamvm-core-heap`'s generational `ColdResourceTable` and two-word
 `KeepGuard` leases defer finalizer execution past GC retirement until the last
 Rust handle drops, and queued destructors and owner-down callbacks drain
 outside table locks under `catch_unwind`.
+
+## OS signal ownership (`os_signal`, `signal` feature)
+
+Behind the default `signal` feature (`signal-hook` on Unix), `os_signal` owns
+the OS process's signal dispositions (`claim`, `OsSignalOwner`, thread-scoped
+`scope()` / `set_signal`, and Rust `trap` observers for SIGINT and daemon
+operator signals) without depending on terms, processes, or schedulers. On
+Unix, managed signals install a conditional `signal-hook` iterator and default
+action so `Default`, `Ignore` (dropped in-handler rather than `SIG_IGN` so
+children do not inherit it and `SIGCHLD` waits continue working), and `Handle`
+preserve OTP `os:set_signal/2` semantics; on non-Unix targets claims succeed
+while dispositions and traps return `SetError::Unsupported`. Disabling default
+features compiles `dreamvm-resources` without `signal-hook`.

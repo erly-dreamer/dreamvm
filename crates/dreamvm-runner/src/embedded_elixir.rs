@@ -10,7 +10,14 @@
 /// Assembly copies these bytes into generated crates so rebuilding an ejected
 /// project does not depend on an Elixir installation on the host.
 pub(crate) fn embedded_elixir_zip() -> Option<&'static [u8]> {
-    dreamvm_embedded_bundles::embedded_elixir_zip()
+    #[cfg(feature = "embedded-elixir")]
+    {
+        dreamvm_embedded_bundles::embedded_elixir_zip()
+    }
+    #[cfg(not(feature = "embedded-elixir"))]
+    {
+        None
+    }
 }
 
 /// The embedded Elixir set for this build, or `None` when built without the
@@ -19,5 +26,12 @@ pub(crate) fn embedded_elixir_zip() -> Option<&'static [u8]> {
 /// Cheap and idempotent: the returned handle is `Arc`-backed and cached inside
 /// `dreamvm-embedded-bundles`.
 pub(crate) fn embedded_elixir() -> Option<dreamvm_core_code::EmbeddedArchive> {
-    dreamvm_embedded_bundles::embedded_elixir()
+    #[cfg(feature = "embedded-elixir")]
+    {
+        dreamvm_embedded_bundles::embedded_elixir()
+    }
+    #[cfg(not(feature = "embedded-elixir"))]
+    {
+        None
+    }
 }

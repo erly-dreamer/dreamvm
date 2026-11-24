@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use dreamvm_core_bif::{CORE_BIF_TABLE, CoreBifRegistration, EXT_STDLIB_BIF_TABLE};
+use dreamvm_core_bif::{CORE_BIF_TABLE, CoreBifRegistration, CoreBifRegistry};
 
 use crate::check_bif_duplicates::{
     exec_port_intercept_mfas, read_exec_sources, retain_linked_core_bifs,
@@ -174,7 +174,7 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
             modules.insert(entry.module.to_string());
         }
     }
-    for entry in EXT_STDLIB_BIF_TABLE {
+    for entry in CoreBifRegistry::contrib_bif_entries() {
         if is_erlang_module_name(entry.module) {
             modules.insert(entry.module.to_string());
         }
@@ -186,7 +186,7 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
     }
     // `gen_tcp`, `gen_udp` and the long-tail `prim_socket` entrypoints are table-only:
     // dispatched from this table and never submitted to the inventory.
-    for entry in dreamvm_bif_inet::CORE_INET_BIF_TABLE {
+    for entry in dreamvm_bif_io::core_inet::CORE_INET_BIF_TABLE {
         if is_erlang_module_name(entry.module) {
             modules.insert(entry.module.to_string());
         }

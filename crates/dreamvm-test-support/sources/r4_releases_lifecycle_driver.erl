@@ -104,7 +104,7 @@ run(RelDir) ->
 %% `file_io_server` gap -- this smoke check exercises the rename step R4
 %% itself does not). `file:make_link/2` has no release_handler call site in
 %% OTP's sasl app; it is proven callable here purely for coverage, per the
-%% task's ask -- both BIFs already exist in `dreamvm-bif-file`, this just
+%% task's ask -- both BIFs already exist in `dreamvm-bif-io`, this just
 %% asserts they answer in the RELEASES-directory context release_handler
 %% code runs in.
 rename_and_link_smoke(RelDir) ->
@@ -127,7 +127,7 @@ rename_and_link_smoke(RelDir) ->
 %% file:open(File, [write, {encoding, utf8}]) -- a NON-raw open, which on OTP
 %% returns a file_io_server pid that io:format/3 talks to over the io_request
 %% protocol. DREAM's file_io_server streaming device is deferred (see
-%% docs/crates/dreamvm-bif-file.md), so io:format/3 to that device currently
+%% docs/crates/dreamvm-bif-io.md), so io:format/3 to that device currently
 %% mis-routes to stdout, leaving the file empty -- an orthogonal substrate gap,
 %% filed separately, NOT folded into R4. Going through io_lib:format/2 (the
 %% byte-differential surface: ~tp term-formatting) + file:write_file/2 (a working

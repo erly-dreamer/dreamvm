@@ -72,6 +72,7 @@ pub(super) fn emit_aot_artifacts(
     let (frozen_atoms, standalone_frozen) = match snapshot_frozen_atoms {
         Some(snap) => (snap, false),
         None => {
+            #[cfg(feature = "embedded-otp")]
             let base_opt = matches!(
                 manifest.runtime.profile,
                 super::ManifestRuntimeProfile::Otp | super::ManifestRuntimeProfile::Elixir
@@ -79,6 +80,8 @@ pub(super) fn emit_aot_artifacts(
             .then(dreamvm_embedded_bundles::embedded_frozen_atoms_bytes)
             .flatten()
             .and_then(|bytes| FrozenAtomBase::from_static_bytes(bytes).ok());
+            #[cfg(not(feature = "embedded-otp"))]
+            let base_opt: Option<FrozenAtomBase> = None;
             let built = build_bundle_aot_frozen_atoms(&runtime_bundle, base_opt.as_ref())
                 .map_err(|e| e.to_string())?;
             (built, true)

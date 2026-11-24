@@ -116,7 +116,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "zstd",
         modules: &["zstd"],
         so_basename: "zstd",
-        native_impl: "dreamvm-bif-zstd",
+        native_impl: "dreamvm-bif-crypto",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
@@ -128,7 +128,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "zlib",
         modules: &["zlib"],
         so_basename: "zlib",
-        native_impl: "dreamvm-bif-erlang",
+        native_impl: "dreamvm-bif-stdlib",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
@@ -140,7 +140,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "asn1",
         modules: &["asn1rt_nif"],
         so_basename: "asn1rt_nif",
-        native_impl: "dreamvm-bif-asn1",
+        native_impl: "dreamvm-bif-stdlib",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
@@ -152,7 +152,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "bcrypt_elixir",
         modules: &["Elixir.Bcrypt.Base"],
         so_basename: "bcrypt_nif",
-        native_impl: "dreamvm-bif-password",
+        native_impl: "dreamvm-bif-crypto",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
@@ -164,7 +164,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "argon2_elixir",
         modules: &["Elixir.Argon2.Base"],
         so_basename: "argon2_nif",
-        native_impl: "dreamvm-bif-password",
+        native_impl: "dreamvm-bif-crypto",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
@@ -176,7 +176,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "prim_tty",
         modules: &["prim_tty"],
         so_basename: "prim_tty",
-        native_impl: "dreamvm-bif-erlang",
+        native_impl: "dreamvm-bif-stdlib",
         functions: &[],
         fake_load: FakeLoad::Reload,
         verified_against: VerifiedAgainst {
@@ -188,7 +188,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "prim_net",
         modules: &["prim_net"],
         so_basename: "net",
-        native_impl: "dreamvm-bif-inet",
+        native_impl: "dreamvm-bif-io",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
@@ -200,7 +200,7 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         package: "prim_socket",
         modules: &["prim_socket"],
         so_basename: "prim_socket",
-        native_impl: "dreamvm-bif-inet",
+        native_impl: "dreamvm-bif-io",
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {

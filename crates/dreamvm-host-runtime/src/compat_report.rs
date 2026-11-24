@@ -142,7 +142,7 @@ impl CompatReport {
         #[cfg(feature = "beam")]
         let (c_openssl, c_pcre2) = (
             dreamvm_bif_crypto::C_OPENSSL_ENABLED,
-            dreamvm_bif_erlang::C_PCRE2_ENABLED,
+            dreamvm_bif_stdlib::C_PCRE2_ENABLED,
         );
         #[cfg(not(feature = "beam"))]
         let (c_openssl, c_pcre2) = (false, false);
@@ -324,11 +324,11 @@ fn live_linked_bif_counts() -> (usize, usize, usize) {
         mfas.insert((entry.module, entry.name, u32::from(entry.arity)));
         modules.insert(entry.module);
     }
-    for entry in dreamvm_core_bif::EXT_STDLIB_BIF_TABLE {
+    for entry in dreamvm_core_bif::CoreBifRegistry::contrib_bif_entries() {
         mfas.insert((entry.module, entry.name, u32::from(entry.arity)));
         modules.insert(entry.module);
     }
-    for entry in dreamvm_bif_inet::CORE_INET_BIF_TABLE {
+    for entry in dreamvm_bif_io::core_inet::CORE_INET_BIF_TABLE {
         mfas.insert((entry.module, entry.name, u32::from(entry.arity)));
         modules.insert(entry.module);
     }
@@ -526,16 +526,9 @@ pub fn retain_host_bif_registrations() -> usize {
     #[cfg(feature = "beam")]
     {
         crate::native_children::native_child_bif_link_anchor()
-            + dreamvm_bif_asn1::core_bif_link_anchor()
             + dreamvm_bif_crypto::core_bif_link_anchor()
-            + dreamvm_bif_erlang::core_bif_link_anchor()
-            + dreamvm_bif_file::core_bif_link_anchor()
-            + dreamvm_bif_inet::core_bif_link_anchor()
-            + dreamvm_bif_jiffy::core_bif_link_anchor()
-            + dreamvm_bif_lists::core_bif_link_anchor()
-            + dreamvm_bif_maps::core_bif_link_anchor()
-            + dreamvm_bif_password::core_bif_link_anchor()
-            + dreamvm_bif_zstd::core_bif_link_anchor()
+            + dreamvm_bif_stdlib::core_bif_link_anchor()
+            + dreamvm_bif_io::core_bif_link_anchor()
             + dreamvm_ets::core_bif_link_anchor()
             + dreamvm_logging::core_bif_link_anchor()
             + dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
@@ -596,7 +589,7 @@ mod tests {
             );
             assert_eq!(
                 report.capabilities.c_pcre2,
-                dreamvm_bif_erlang::C_PCRE2_ENABLED
+                dreamvm_bif_stdlib::C_PCRE2_ENABLED
             );
         }
         assert!(!report.boundaries.c_nif_dlopen);

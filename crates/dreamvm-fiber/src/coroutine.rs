@@ -137,13 +137,13 @@ pub trait FiberSignalTrapper: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`dreamvm_os_signal::SetError`] when the VM does not own the
+    /// Returns [`dreamvm_resources::os_signal::SetError`] when the VM does not own the
     /// signals or cannot trap `signal`.
     fn trap_signal(
         &self,
         pid: RawWord,
-        signal: dreamvm_os_signal::OsSignal,
-    ) -> Result<(), dreamvm_os_signal::SetError>;
+        signal: dreamvm_resources::os_signal::OsSignal,
+    ) -> Result<(), dreamvm_resources::os_signal::SetError>;
 }
 
 impl FiberHostContext {

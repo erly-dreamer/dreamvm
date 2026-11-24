@@ -28,18 +28,10 @@ use crate::workspace::{rust_files_where, workspace_root};
 pub(crate) fn retain_linked_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
         + dreamvm_logging::core_bif_link_anchor()
-        + dreamvm_bif_os_mon::core_bif_link_anchor()
-        + dreamvm_bif_lists::core_bif_link_anchor()
-        + dreamvm_bif_maps::core_bif_link_anchor()
-        + dreamvm_bif_asn1::core_bif_link_anchor()
-        + dreamvm_bif_password::core_bif_link_anchor()
-        + dreamvm_bif_zstd::core_bif_link_anchor()
-        + dreamvm_bif_jiffy::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
-        + dreamvm_bif_erlang::core_bif_link_anchor()
+        + dreamvm_bif_stdlib::core_bif_link_anchor()
         + dreamvm_ets::core_bif_link_anchor()
-        + dreamvm_bif_file::core_bif_link_anchor()
-        + dreamvm_bif_inet::core_bif_link_anchor()
+        + dreamvm_bif_io::core_bif_link_anchor()
 }
 
 /// Entry point for `cargo xtask check-bif-duplicates`.

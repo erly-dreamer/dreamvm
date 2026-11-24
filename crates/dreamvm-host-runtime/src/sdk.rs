@@ -79,7 +79,7 @@ pub enum TryRecvError {
     Closed,
 }
 
-pub use dreamvm_os_signal::{OsSignal, SignalTrap};
+pub use dreamvm_resources::os_signal::{OsSignal, SignalTrap};
 
 /// Signals from [`Node::trap_signal_stream`]; dropping it removes the trap.
 pub struct SignalStream {

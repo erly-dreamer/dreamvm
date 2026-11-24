@@ -23,10 +23,10 @@ layers above them rather than redefining the lower tiers.
 
 | Layer | Responsibility | Representative crates |
 | --- | --- | --- |
-| 4 | Tagged words, identity tables, allocation accounting, and OS signal ownership | `dreamvm-core-word`, `dreamvm-alloc`, `dreamvm-os-signal` |
-| 5 | Generational process heaps, ETF boundary, typed codecs, and resources | `dreamvm-core-heap`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
-| 6 | BIF ABI, `.beam` loader and code server, embedded runtime archives, and BIF families | `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-embedded-bundles`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
-| 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
+| 4 | Tagged words, identity tables, and allocation accounting | `dreamvm-core-word`, `dreamvm-alloc` |
+| 5 | Generational process heaps, BIF ABI, ETF boundary, typed codecs, OS signal ownership, and resources | `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
+| 6 | `.beam` loader and code server, embedded runtime archives, and pure-Rust stdlib/crypto BIFs | `dreamvm-core-code`, `dreamvm-embedded-bundles`, `dreamvm-bif-stdlib`, `dreamvm-bif-crypto` |
+| 7 | Actor runtime, bytecode interpreter, fibers, I/O/port BIFs, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm-ets`, `dreamvm-bif-io`, `dreamvm-config`, `dreamvm-logging` |
 | 8 | Tiered JIT and `.text` AOT runtime, protocol adapters, and dev hot-reload boundary | `dreamvm-core-jit`, `dreamvm-dev-reload`, `dreamvm-distribution` |
 | 9 | Embeddable VM facade, host and build support, deployed runner, and workstation CLI | `dreamvm`, `dreamvm-host-runtime`, `dreamvm-build`, `dreamvm-node`, `dreamvm-runner`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
 | 10 | External Rust SDK facade | `dreamvm-native`, `dreamvm-liveview` |
@@ -145,10 +145,10 @@ or copy directly at send time without cross-actor heap pointers. Public Rust
 uses scoped borrows or explicit `OwnedTerm` values.
 
 All scheduler shards in a VM share `CodeServer`, `AtomTable`, `PidSlotDirectory`,
-and VM-owned subsystem registries (`dreamvm-ets`, `dreamvm-port`, file and
-socket tables), while keeping run queues, timer wheels, and turn execution
-shard-local. Multiple `Vm` instances have separate state and lifecycle, even
-when they borrow the same host Tokio runtime.
+and VM-owned subsystem registries (`dreamvm-ets`, `dreamvm-bif-io` file,
+socket, and port tables), while keeping run queues, timer wheels, and turn
+execution shard-local. Multiple `Vm` instances have separate state and
+lifecycle, even when they borrow the same host Tokio runtime.
 
 Scheduler fibers are different from host async tasks: a fiber's coroutine body
 runs and is destroyed on its scheduler thread through `dreamvm-fiber`. It

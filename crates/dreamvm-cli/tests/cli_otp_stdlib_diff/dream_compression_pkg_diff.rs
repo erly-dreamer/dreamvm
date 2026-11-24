@@ -1,14 +1,17 @@
 //! Differential: the compression surfaces real workloads lean on, `zstd`
 //! (OTP 28+ stdlib module; DREAM ships a native Rust kernel) and `zlib`
-//! (deflate, raw deflate, and gzip), against OTP 29.0.5.
+//! (deflate, raw deflate, and gzip backed by pure-Rust `zlib-rs`), against
+//! the pinned OTP.
 //!
-//! DREAM serves the `zstd` module's `compress` / `decompress` from
-//! `dreamvm-bif-zstd` (the same native kernel that shadows the `ezstd` hex
-//! package's NIF), and `zlib` through the pinned preloaded BEAM wrappers and
-//! selected private NIFs. Both are checked two ways: a round-trip and a SHA-256
-//! of the compressed bytes. This asserts the byte-identical stream OTP produces
-//! at the same level. A drifting frame header, dictionary, or level default would surface
-//! as a compressed-SHA mismatch even when the round-trip still succeeds.
+//! DREAM serves `zstd` from `dreamvm-bif-crypto` (`zstd` feature) and `zlib`
+//! through the pinned preloaded BEAM wrappers and selected private NIFs in
+//! `dreamvm-bif-stdlib` over safe `zlib-rs`. Because `zlib-rs` is an
+//! independent RFC 1950/1951/1952 implementation, `zlib` assertions validate
+//! observable contracts (round-trips, zlib CMF/FLG check bits, gzip header +
+//! CRC32/ISIZE trailer, `Z_SYNC_FLUSH` markers, preset-dictionary Adler-32
+//! checksums, error tuples, live decoder windows, and cross-VM
+//! interoperability in both directions) while `zstd` also preserves exact
+//! compressed SHA parity.
 //!
 //! The battery runs identically under OTP escript and `dreamvm escript`; the
 //! `tag|value` projection must match line for line.
@@ -51,20 +54,27 @@ zstd(Data) ->
 %% zlib deflate (zlib:compress / uncompress -- a zlib-wrapped deflate stream).
 zlib_deflate(Data) ->
     C = b(zlib:compress(Data)),
-    emit("zlib_roundtrip", atom_to_list(b(zlib:uncompress(C)) =:= Data)),
-    emit("zlib_compressed_sha", hex(crypto:hash(sha256, C))).
+    <<CMF:8, FLG:8, _/binary>> = C,
+    ValidHeader = (CMF band 16#0f) =:= 8 andalso (CMF bsr 4) =< 7 andalso ((CMF * 256 + FLG) rem 31) =:= 0,
+    emit("zlib_header_valid", atom_to_list(ValidHeader)),
+    emit("zlib_shrinks", atom_to_list(byte_size(C) < byte_size(Data))),
+    emit("zlib_roundtrip", atom_to_list(b(zlib:uncompress(C)) =:= Data)).
 
 %% zlib gzip (the .gz framing HTTP content-encoding / Plug.Static use).
 zlib_gzip(Data) ->
     Gz = b(zlib:gzip(Data)),
-    emit("gzip_roundtrip", atom_to_list(b(zlib:gunzip(Gz)) =:= Data)),
-    emit("gzip_compressed_sha", hex(crypto:hash(sha256, Gz))).
+    <<16#1f, 16#8b, 8, _/binary>> = Gz,
+    <<Crc:32/little, ISize:32/little>> = binary:part(Gz, byte_size(Gz) - 8, 8),
+    ExpectedCrc = erlang:crc32(Data),
+    ExpectedISize = byte_size(Data) band 16#ffffffff,
+    emit("gzip_framing_valid", atom_to_list(Crc =:= ExpectedCrc andalso ISize =:= ExpectedISize)),
+    emit("gzip_roundtrip", atom_to_list(b(zlib:gunzip(Gz)) =:= Data)).
 
 %% Raw deflate, as used by zip members.
 zlib_raw(Data) ->
     Z = b(zlib:zip(Data)),
-    emit("zip_roundtrip", atom_to_list(b(zlib:unzip(Z)) =:= Data)),
-    emit("zip_compressed_sha", hex(crypto:hash(sha256, Z))).
+    emit("zip_shrinks", atom_to_list(byte_size(Z) < byte_size(Data))),
+    emit("zip_roundtrip", atom_to_list(b(zlib:unzip(Z)) =:= Data)).
 
 %% Preserve public result shape and errors, rather than flattening the output.
 zlib_wrapper_contracts() ->
@@ -72,7 +82,8 @@ zlib_wrapper_contracts() ->
     ok = zlib:deflateInit(Z),
     Deflated = zlib:deflate(Z, <<"hello">>, finish),
     true = is_list(Deflated),
-    emit("deflate_term", hex(term_to_binary(Deflated))),
+    emit("deflate_term_is_list", atom_to_list(is_list(Deflated))),
+    emit("deflate_term_roundtrip", atom_to_list(b(zlib:uncompress(Deflated)) =:= <<"hello">>)),
     ok = zlib:deflateEnd(Z),
     ok = zlib:close(Z),
     {error, data_error} = UncompressError =
@@ -110,10 +121,7 @@ zlib_large() ->
         byte_size(Gz) > 65536 andalso byte_size(Z) > 65536)),
     emit("large_zlib_roundtrip", atom_to_list(b(zlib:uncompress(C)) =:= Data)),
     emit("large_gzip_roundtrip", atom_to_list(b(zlib:gunzip(Gz)) =:= Data)),
-    emit("large_zip_roundtrip", atom_to_list(b(zlib:unzip(Z)) =:= Data)),
-    emit("large_zlib_sha", hex(crypto:hash(sha256, C))),
-    emit("large_gzip_sha", hex(crypto:hash(sha256, Gz))),
-    emit("large_zip_sha", hex(crypto:hash(sha256, Z))).
+    emit("large_zip_roundtrip", atom_to_list(b(zlib:unzip(Z)) =:= Data)).
 
 %% A parameter change must preserve one live deflate stream and its bytes.
 zlib_params() ->
@@ -122,14 +130,15 @@ zlib_params() ->
     Z = zlib:open(),
     ok = zlib:deflateInit(Z, best_compression),
     A = b(zlib:deflate(Z, First, sync)),
+    SyncSuffix = binary:part(A, byte_size(A) - 4, 4) =:= <<0, 0, 255, 255>>,
     ok = zlib:deflateParams(Z, best_speed, huffman_only),
     B = b(zlib:deflate(Z, Second, finish)),
     ok = zlib:deflateEnd(Z),
     ok = zlib:close(Z),
     Compressed = <<A/binary, B/binary>>,
+    emit("params_sync_marker", atom_to_list(SyncSuffix)),
     emit("params_roundtrip", atom_to_list(
-        zlib:uncompress(Compressed) =:= <<First/binary, Second/binary>>)),
-    emit("params_compressed_sha", hex(crypto:hash(sha256, Compressed))).
+        zlib:uncompress(Compressed) =:= <<First/binary, Second/binary>>)).
 
 %% inflateGetDictionary reads the live decoder window, not just a preset.
 zlib_dictionary_window() ->
@@ -142,7 +151,6 @@ zlib_dictionary_window() ->
     Window = zlib:inflateGetDictionary(Z),
     emit("inflate_dict_partial", atom_to_list(
         byte_size(Partial) > 0 andalso Window =:= Partial)),
-    emit("inflate_dict_sha", hex(crypto:hash(sha256, Window))),
     ok = zlib:close(Z).
 
 %% Both private setters inspect nested iodata and retain one live stream.
@@ -173,9 +181,7 @@ zlib_memlevel() ->
     emit("memlevel_roundtrip", atom_to_list(
         zlib:uncompress(Low) =:= Data andalso
         zlib:uncompress(High) =:= Data)),
-    emit("memlevel_distinct", atom_to_list(Low =/= High)),
-    emit("memlevel_low_sha", hex(crypto:hash(sha256, Low))),
-    emit("memlevel_high_sha", hex(crypto:hash(sha256, High))).
+    emit("memlevel_distinct", atom_to_list(Low =/= High)).
 
 compress_memlevel(Data, MemLevel) ->
     Z = zlib:open(),
@@ -186,9 +192,47 @@ compress_memlevel(Data, MemLevel) ->
     Bytes.
 "##;
 
-/// `zstd` and `zlib` (zlib, raw deflate, and gzip) round-trip cleanly AND produce
-/// byte-identical compressed output on DREAM (native kernels) and OTP 29.0.5.
-/// A divergence routes into `dreamvm-bif-zstd` / DREAM's native zlib.
+const CROSS_INTEROP: &str = r##"#!/usr/bin/env escript
+%%! -noshell
+main(["compress"]) ->
+    Data = iolist_to_binary([binary:copy(<<"DREAM cross-VM zlib interop. ">>, 128), lists:seq(0, 255)]),
+    Z = base64:encode(zlib:compress(Data)),
+    Gz = base64:encode(zlib:gzip(Data)),
+    Raw = base64:encode(zlib:zip(Data)),
+    Dict = <<"interop-preset-dict">>,
+    ZD = zlib:open(),
+    ok = zlib:deflateInit(ZD),
+    _ = zlib:deflateSetDictionary(ZD, Dict),
+    DictComp = base64:encode(iolist_to_binary(zlib:deflate(ZD, <<"interop-preset-dict payload">>, finish))),
+    ok = zlib:deflateEnd(ZD),
+    ok = zlib:close(ZD),
+    io:format("z|~s~ngz|~s~nraw|~s~ndict|~s~n", [Z, Gz, Raw, DictComp]);
+main(["verify", ZB64, GzB64, RawB64, DictB64]) ->
+    Data = iolist_to_binary([binary:copy(<<"DREAM cross-VM zlib interop. ">>, 128), lists:seq(0, 255)]),
+    true = zlib:uncompress(base64:decode(ZB64)) =:= Data,
+    true = zlib:gunzip(base64:decode(GzB64)) =:= Data,
+    true = zlib:unzip(base64:decode(RawB64)) =:= Data,
+    Dict = <<"interop-preset-dict">>,
+    I = zlib:open(),
+    ok = zlib:inflateInit(I),
+    {need_dictionary, _, []} = zlib:safeInflate(I, base64:decode(DictB64)),
+    ok = zlib:inflateSetDictionary(I, Dict),
+    Out = iolist_to_binary(zlib:inflate(I, <<>>)),
+    ok = zlib:close(I),
+    true = Out =:= <<"interop-preset-dict payload">>,
+    io:format("cross_ok|true~n").
+"##;
+
+fn parse_kv(lines: &[String]) -> std::collections::BTreeMap<String, String> {
+    lines
+        .iter()
+        .filter_map(|l| l.split_once('|').map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .collect()
+}
+
+/// `zstd` and `zlib` (zlib, raw deflate, and gzip) match OTP observable semantics
+/// and interoperate wire-for-wire in both directions (`OTP -> DREAM` and
+/// `DREAM -> OTP`).
 #[test]
 fn dream_compression_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -199,18 +243,21 @@ fn dream_compression_matches_otp() {
     std::fs::write(&script, BATTERY).expect("write compression battery");
 
     let otp = result_lines(&run_otp_escript(&otp_root, &script, &[]));
-    // Sanity gate: the oracle must round-trip everything (not error out) so the
-    // compressed-SHA comparison is meaningful.
     assert!(
         otp.iter().any(|l| l == "iolist_size|200000")
             && otp.iter().any(|l| l == "zstd_roundtrip|true")
+            && otp.iter().any(|l| l == "zlib_header_valid|true")
             && otp.iter().any(|l| l == "zlib_roundtrip|true")
+            && otp.iter().any(|l| l == "gzip_framing_valid|true")
             && otp.iter().any(|l| l == "gzip_roundtrip|true")
             && otp.iter().any(|l| l == "zip_roundtrip|true")
+            && otp.iter().any(|l| l == "deflate_term_is_list|true")
+            && otp.iter().any(|l| l == "deflate_term_roundtrip|true")
             && otp.iter().any(|l| l == "large_over_64k|true")
             && otp.iter().any(|l| l == "large_zlib_roundtrip|true")
             && otp.iter().any(|l| l == "large_gzip_roundtrip|true")
             && otp.iter().any(|l| l == "large_zip_roundtrip|true")
+            && otp.iter().any(|l| l == "params_sync_marker|true")
             && otp.iter().any(|l| l == "params_roundtrip|true")
             && otp.iter().any(|l| l == "inflate_dict_fresh|true")
             && otp.iter().any(|l| l == "inflate_dict_partial|true")
@@ -218,15 +265,52 @@ fn dream_compression_matches_otp() {
             && otp.iter().any(|l| l == "memlevel_roundtrip|true")
             && otp.iter().any(|l| l == "memlevel_distinct|true")
             && otp.iter().any(|l| l == "zstd_shrinks|true"),
-        "OTP 29.0.5 compression oracle did not round-trip cleanly:\n{}",
+        "pinned OTP compression oracle did not round-trip cleanly:\n{}",
         otp.join("\n")
     );
 
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
     assert_eq!(
         dream, otp,
-        "DREAM compression diverged from OTP 29.0.5: a compressed-SHA mismatch \
-         means DREAM's native zstd/zlib kernel emits a different stream than \
-         OTP's at the same level"
+        "DREAM compression diverged from pinned OTP observable behavior"
     );
+
+    // Cross-VM wire interop: OTP compresses -> DREAM verifies, DREAM compresses -> OTP verifies.
+    let interop = dir.join("compression_interop.escript");
+    std::fs::write(&interop, CROSS_INTEROP).expect("write cross-VM interop escript");
+    let otp_packed = parse_kv(&result_lines(&run_otp_escript(
+        &otp_root,
+        &interop,
+        &["compress"],
+    )));
+    let dream_verify = result_lines(&run_dream_escript(
+        &otp_root,
+        &interop,
+        &[
+            "verify",
+            &otp_packed["z"],
+            &otp_packed["gz"],
+            &otp_packed["raw"],
+            &otp_packed["dict"],
+        ],
+    ));
+    assert_eq!(dream_verify, vec!["cross_ok|true"]);
+
+    let dream_packed = parse_kv(&result_lines(&run_dream_escript(
+        &otp_root,
+        &interop,
+        &["compress"],
+    )));
+    let otp_verify = result_lines(&run_otp_escript(
+        &otp_root,
+        &interop,
+        &[
+            "verify",
+            &dream_packed["z"],
+            &dream_packed["gz"],
+            &dream_packed["raw"],
+            &dream_packed["dict"],
+        ],
+    ));
+    assert_eq!(otp_verify, vec!["cross_ok|true"]);
 }

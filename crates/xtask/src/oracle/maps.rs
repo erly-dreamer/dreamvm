@@ -63,7 +63,7 @@ use super::{
 };
 
 /// The committed maps oracle path, relative to the workspace root.
-const MAPS_ORACLE_REL: &str = "crates/dreamvm-bif-maps/tests/oracles/maps_oracle.toml";
+const MAPS_ORACLE_REL: &str = "crates/dreamvm-bif-stdlib/tests/oracles/maps_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

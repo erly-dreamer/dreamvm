@@ -18,7 +18,7 @@
 //! - `memsup:get_memory_data/0` `Worst` field is `undefined` in DREAM.
 //!   OTP with the gen_server running returns `{WorstPid, WorstBytes}`.
 //!   DREAM serves the `memsup_system_only` shape; this is documented in
-//!   `docs/crates/dreamvm-bif-os-mon.md` and `docs/process/backlog.md`.
+//!   `docs/crates/dreamvm-bif-io.md` and `docs/process/backlog.md`.
 //!   The test probes the shape with `application:ensure_all_started(os_mon)`
 //!   and asserts the triple arity + that Total and Allocated are plausible;
 //!   Worst is not compared across OTP/DREAM.

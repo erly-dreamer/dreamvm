@@ -1,17 +1,19 @@
 # `dreamvm-core-bif`
 
-Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, and `erly-symbols`).
+Layer: 5 (`11` in `crates/xtask/src/check_layers.rs`; depends only on
+`dreamvm-core-word`, `dreamvm-core-heap`, `erly-symbols`, and `inventory`).
 
 ## Purpose
 
 `dreamvm-core-bif` provides DREAM's zero-`dyn`, register-returned BEAM BIF
 calling convention (`BifCtx<'call>`, `BifVal<'call>`, `BifRet<'call>`), the
-static core and extended stdlib BIF dispatch tables (`CORE_BIF_TABLE`,
-`EXT_STDLIB_BIF_TABLE`), inline-cached BIF slot identifiers (`Bif1Id`,
-`Bif2Id`, `Bif3Id` backing `BifIC`), and the zero-copy Rustler `0.37.4` NIF
-compatibility bridge (`nif_rustler_bridge`). It sits between `dreamvm-core-heap`
-and the `.beam` code/execution layers so BIFs and NIFs allocate directly into
-the caller's `Young` heap without intermediate `OwnedTerm` staging.
+core BIF dispatch table (`CORE_BIF_TABLE`) plus `inventory`-collected
+`CoreBifTableContribution` slices from higher-layer stdlib crates, inline-cached
+BIF slot identifiers (`Bif1Id`, `Bif2Id`, `Bif3Id` backing `BifIC`), and the
+zero-copy Rustler `0.37.4` NIF compatibility bridge (`nif_rustler_bridge`). It
+sits immediately above `dreamvm-core-heap` with no compression, math, or
+text-search crate dependencies so BIFs and NIFs allocate directly into the
+caller's `Young` heap without intermediate `OwnedTerm` staging.
 
 ## Scope
 
@@ -30,14 +32,21 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   `RegionOwnerBifExt::with_bif_ctx_below` opens the context with its heap cut
   off above a process's stack and redzone, so a result that does not fit there
   spills, as OTP's `HAlloc` sends it to a heap fragment.
-- **Static BIF dispatch registries, `BifIC` targets, and adaptive reduction slots (`registry`, `stdlib_ext`).**
-  `CoreBifRegistry`, `ExtStdlibBifRegistry`, `BifDeclaration`, and
-  `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed dispatch for `erlang`,
-  `lists`, `maps`, `binary`, `ets`, `persistent_term` (`persistent_term_bifs`),
-  and `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT
-  `BifIC` sites, alongside the Rustler scheduler-context TLS marker
-  (`scheduler_thread`). Each registered slot across static, inventory,
-  dev-reload, and external tables owns a `64 B`-aligned `AdaptiveBifSlot`
+- **Static BIF dispatch registries, `BifIC` targets, hook slots, and adaptive
+  reduction slots (`registry`, `yielding`).** `CoreBifRegistry`,
+  `CoreBifTableContribution`, `BifDeclaration`, and
+  `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed dispatch for core
+  `erlang`, `lists`, `maps`, `ets`, and `persistent_term` (`persistent_term_bifs`)
+  BIFs alongside contributed stdlib tables registered via
+  `inventory::collect!(CoreBifTableContribution)`. Pluggable
+  `register_etf_zlib_codec` (`EtfZlibCodec`) and `register_core_yielding_hooks`
+  (`CoreYieldingHooks`) allow higher-layer `dreamvm-bif-stdlib` to supply
+  safe `zlib-rs` ETF `[compressed]` codecs and large-input cooperative chunked
+  walkers (`yielding_lists`, `yielding_maps`, `yielding_iodata`,
+  `yielding_binary`, `oracle_bifs`, `erts_debug`) while keeping compact safe
+  inline fallbacks when `dreamvm-bif-stdlib` is not linked.
+  Each registered slot across static, contributed, inventory, dev-reload, and
+  external tables owns a `64 B`-aligned `AdaptiveBifSlot`
   tracking `(base_cost, per_kb_cost)` over shallow `O(1)` argument byte-weights
   (`shallow_args_byte_weight`, `compute_adaptive_reds`), exponential cold-start
   `warmup_stage` (`0..=8`), `12.5%` steady-state write deadbands, 2-sample
@@ -56,45 +65,21 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   send to `P` arrive first. Outside a turn (a dirty NIF, a resource callback)
   the send leaves at once. A turn that ends with sends still queued trips a
   debug assertion.
-- **`erts_debug` term BIFs (`erts_debug`).** `map_info/1`, `copy_shared/2`,
-  `unaligned_bitstring/2` and `dist_ext_to_term/2` over the caller's heap,
-  and the answers of an emulator without lock counting or an interpreter loop
-  (`lcnt_*`, `interpreter_size/0`, `disassemble/1`). They register in
-  `oracle_bifs`' table beside `same/2`, `flat_size/1` and `size_shared/1`.
-- **BIFs that continue in Erlang code (`yielding::trap_to`).** A BIF
-  that OTP finishes in an Erlang function (`BIF_TRAP` to an export) returns
-  `BifColdOutcome::Trap` with that function and its arguments; the runtime
-  calls it through the export in the BIF's place, so it returns to the BIF's
-  caller. A global `re:run/3` continues in `re:grun/3` this way.
-- **Cooperative chunked BIFs (`yielding_lists`, `yielding_maps`,
-  `yielding_iodata`, `yielding_binary`, `oracle_bifs`).** Bulk BIFs complete
-  inline with zero continuation allocation below generous power-of-two
-  thresholds (`16,384` cells or bytes for `lists:reverse/1,2` and
-  `erlang:binary_to_list/1,3`; `64 KiB` for `iolist_to_binary/1`,
-  `list_to_binary/1`, `binary:split/2,3`, `binary:matches/2,3`, and streaming
-  checksums; `512` pairs for `maps:from_list/1`, `maps:from_keys/2`,
-  `maps:merge/2`, `maps:keys/1`, and `maps:values/1`; `32,768` elements for
-  `unicode:characters_to_binary/1,2`). Larger inputs enter a
-  `CoreYieldingBif` continuation (`yield_core_bif`) that keeps all live heap
-  words in its GC-traced `roots`, bills power-of-two `work >> K` reductions,
-  and reports the real public BIF MFA rather than synthetic trap names.
-  `BinarySearch` uses SIMD `memchr::memmem::Finder`, `binary_to_list/1,3`
-  bulk-writes cons cells directly into `young` or a single pre-reserved
-  `overflow` span without intermediate `Vec`s, and `phash2`, `binary:copy`,
-  and `binary:longest_common_{prefix,suffix}` complete inline in a single pass
-  with O(1) reduction charges. `CoreBifRegistry::declines_to_erlang` marks
-  native fast paths (`lists:seq/2,3` and `counters:{add,sub,get,put}`) that
-  decline invalid or oversized calls to their BEAM modules via `decline_call`
-  so OTP `error_info` formatting stays intact.
-  `erts_internal:map_next/3` over a trie walks `HamtWalk` in chunks so
-  `maps:fold` and iterators stay linear. `CANONICAL_BIFS` serves
-  `erlang:is_builtin/3` only.
+- **Extended stdlib, `erts_debug`, and cooperative chunked walkers.**
+  Owned by [`dreamvm-bif-stdlib`](dreamvm-bif-stdlib.md) (Layer 6), registered
+  via `CoreBifTableContribution`, `EtfZlibCodec`, and `CoreYieldingHooks`,
+  keeping `flate2`, `libm`, and `memchr` out of `dreamvm-core-bif`.
+- **`CORE_BIF_TABLE` fallback hooks and `CANONICAL_BIFS`.** `CoreYieldingBif`
+  continuation infrastructure (`yield_core_bif`) and `CoreBifRegistry::declines_to_erlang`
+  live here while bulk cooperative walkers (`yielding_lists`, `yielding_maps`,
+  `yielding_iodata`, `yielding_binary`, `oracle_bifs`, `erts_debug`) live in
+  `dreamvm-bif-stdlib`. `CANONICAL_BIFS` serves `erlang:is_builtin/3` only.
 - **Pending distribution entries (`dist_entries`).** The per-VM state behind
   `erts_internal:new_connection/1` and `abort_pending_connection/2`: a node's
   entry is idle or pending under a connection id, and a dist handle
   `{ConnId, Ref}` resolves against it. The state lives in the VM's
   `NodeIdentityTable` (reached through its atom table), so it ends with the
-  VM. The `dist_ctrl_*` BIFs in `dreamvm-bif-erlang` read the same table.
+  VM. The `dist_ctrl_*` BIFs in `dreamvm-bif-stdlib` read the same table.
 - **Zero-cost Rustler `0.37.4` bridge (`nif_rustler_bridge`).** Implements
   Rustler-compatible `Env<'a>`, `Term<'a>` (16-byte `Copy`), `OwnedEnv`
   (backed by a `SPACE_DETACHED` `DetachedArena`), `NewBinary`,

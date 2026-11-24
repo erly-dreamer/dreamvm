@@ -61,15 +61,9 @@ dreamvm-core-exec = { workspace = true }
 [dev-dependencies]
 libc = "0.2"
 tempfile = { workspace = true }
-dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
-dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
-dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
-dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
-dreamvm-bif-password = { path = "../dreamvm-bif-password" }
-dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev" }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev" }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }

@@ -283,6 +283,7 @@ check_reply_demonitor_prio_cleanup() ->
 
 #[test]
 fn alias_demonitor_explicit_unalias_priority_cleanup_and_map_dedup_match_otp29() {
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
     let scratch = std::env::temp_dir().join(format!("dreamvm_alias_parity_{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let src = scratch.join("alias_demonitor_parity.erl");

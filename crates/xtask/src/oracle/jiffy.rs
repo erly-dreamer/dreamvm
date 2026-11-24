@@ -75,7 +75,7 @@ use super::{
 const JIFFY_PINNED_TAG: &str = "2.0.1";
 
 /// The committed jiffy oracle path, relative to the workspace root.
-const JIFFY_ORACLE_REL: &str = "crates/dreamvm-bif-jiffy/tests/oracles/jiffy_oracle.toml";
+const JIFFY_ORACLE_REL: &str = "crates/dreamvm-bif-stdlib/tests/oracles/jiffy_oracle.toml";
 
 // ---------------------------------------------------------------------------
 // Parsed entry model

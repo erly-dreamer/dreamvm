@@ -3716,7 +3716,7 @@ mod tests {
     fn interpreter_otp_pin_matches_the_mise_pin() {
         assert_eq!(
             dreamvm_config::pinned_otp_version(),
-            dreamvm_embedded_bundles::SUPPORTED_OTP_RELEASE,
+            dreamvm_core_code::SUPPORTED_OTP_RELEASE,
             "bump dreamvm-config's PINNED_OTP_VERSION together with mise.toml"
         );
     }

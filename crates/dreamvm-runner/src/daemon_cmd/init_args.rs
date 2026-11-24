@@ -87,7 +87,7 @@ pub(super) fn host_part_for_bare_name(
 ) -> Result<String, dreamvm_config::BareNameHostError> {
     #[cfg(feature = "net")]
     let (raw_host, domain) = {
-        let identity = dreamvm_bif_inet::resolver_identity();
+        let identity = dreamvm_bif_io::resolver_identity();
         (identity.hostname, identity.domain)
     };
     #[cfg(not(feature = "net"))]

@@ -1,6 +1,10 @@
 # `dreamvm-core-code`
 
-Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, `erly-inspect`, and `erly-{symbols,etf,beam-format,beam-disasm,erl-ast,types,spec,spec-lower,elixir-dbgi,elixir-spec,gleam-cache,behaviours,app-resource,boot-script,config}`).
+Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `erly-symbols`, and `erly-etf`; with the default `loader` feature enabled, also depends on `dreamvm-resources`, `erly-inspect`, `erly-beam`, `erly-release`, `erly-syntax`, and `erly-types`).
+
+## Feature gate (`loader`)
+
+`default = ["loader"]` enables `.beam` chunk loading (`beam_loader`, `debug_info`, `cpu_topology`), bundle/archive/boot-script loaders (`bundle`), and lazy type-table distillation (`type_table`'s `loader_distill`). With `--no-default-features`, AOT/snapshot consumers still keep `CodeServer`, `CodeModule`, `BytecodeStream`, `Insn`, `snapshot_codec`, `nif_interception`, and pinned toolchain constants (`SUPPORTED_OTP_RELEASE`, `MISE_PIN_REBAR`, `MISE_PIN_GLEAM`, sourced from `mise.toml` in `build.rs` so `dreamvm-embedded-bundles` re-exports them without upward dependency leaks) without pulling `.beam` parser, `flate2`, or `zip` dependencies.
 
 ## Purpose
 
@@ -213,19 +217,6 @@ in-memory code registration.
 
 - Unit tests in `src/lib.rs` verify `JumpTableDesc` layouts and `CodeServer`
   `DropGuard` rollback on aborted `on_load`.
-- `tests/bucket_c_otp29_fixtures_load.rs`: loads real OTP 29 `.beam` fixtures
-  through `load_beam_module` and verifies exports, literals, and lowered code.
-- `tests/adversarial_beam_resilience.rs`: verifies typed error rejection
-  (`BeamLoadError`) on truncated, malformed, and out-of-range `.beam` inputs.
-- `tests/malformed_beam_rejection.rs`: assembles one-instruction modules and
-  verifies each loader rejection path: allocation lists, instruction-field
-  limits, odd pair lists, registers, labels, arities, unknown opcodes, FunT
-  rows (and their duplicate folding), missing record definitions, and
-  malformed `Recs` chunks.
-- `tests/code_origin_accounting.rs`: verifies `OriginAlloc<Code>` live-byte
-  accounting and zero-leak cleanup on drop.
-- `tests/type_table_reload_and_behaviours.rs`: verifies 4-language + `"DrmT"`
-  `ModuleTypeTable` distillation, `beamfile_module_md5` invariance,
-  `snapshot_codec` round-trips, `strict_reload_types` `ExportIC` invalidation
-  and staging rejection, and sub-50-microsecond `erly-syntax::behaviours` callback
-  checks across Erlang, Elixir, and Gleam modules.
+- Integration tests verify `load_beam_module`, malformed `.beam` rejection,
+  `OriginAlloc<Code>` accounting, and 4-language + `"DrmT"` type-table
+  distillation and `snapshot_codec` round-trips across OTP 29 fixtures.

@@ -15,34 +15,21 @@ use core::marker::PhantomData;
 pub mod canonical_bifs;
 pub mod declaration;
 pub mod dist_entries;
-mod erts_debug;
 pub mod match_spec;
-pub mod oracle_bifs;
 pub mod persistent_term_bifs;
 pub mod registry;
 #[doc(hidden)]
 pub mod scheduler_thread;
-pub mod stdlib_ext;
 pub mod term_ops;
 pub mod turn_signals;
 pub mod yielding;
-pub mod yielding_binary;
-pub mod yielding_iodata;
-pub mod yielding_lists;
-pub mod yielding_maps;
 pub use declaration::BifDeclaration;
 pub use registry::{
     AdaptiveBifStats, CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration,
-    CoreBifRegistry, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS,
-    TARGET_NS_PER_RED, WARMUP_STAGE_WARMED, term_to_binary_with_fun_resolver,
-};
-pub use stdlib_ext::{
-    EXT_STDLIB_BIF_TABLE, ExtStdlibBifRegistry, bif_binary_to_integer, bif_binary_to_integer_base,
-    bif_binary_to_list, bif_binary_to_list_range, bif_erts_internal_map_next,
-    bif_integer_to_binary, bif_integer_to_binary_10, bif_integer_to_list, bif_integer_to_list_10,
-    bif_iolist_size, bif_list_to_integer, bif_list_to_integer_base, bif_list_to_tuple,
-    bif_lists_append, bif_lists_flatten, bif_maps_from_list, bif_maps_keys, bif_maps_to_list,
-    bif_maps_values, bif_tuple_to_list,
+    CoreBifRegistry, CoreBifTableContribution, CoreYieldingHooks, EtfZlibCodec,
+    FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED,
+    WARMUP_STAGE_WARMED, register_core_yielding_hooks, register_etf_zlib_codec,
+    term_to_binary_with_fun_resolver,
 };
 
 pub mod nif_rustler_bridge;

@@ -354,7 +354,7 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   VM-supplied functions), `dreamvm_native` (`get_state/1,2`),
   `dreamvm_host_init` and `dreamvm_boot_driver`. `dreamvm_user_io` comes from
   [`dreamvm-core-exec`](dreamvm-core-exec.md)'s fixtures. `dreamvm:build_info/0` and `resource_info/0,1`
-  are implemented in [`dreamvm-bif-erlang`](dreamvm-bif-erlang.md).
+  are implemented in [`dreamvm-bif-stdlib`](dreamvm-bif-stdlib.md).
 - `dev_handoff.rs` (`pub mod dev`) provides safe POSIX `SCM_RIGHTS` listener
   registration and handoff (`take_or_bind_listener`, `send_listener_scm_rights`,
   `recv_listener_scm_rights`) across outer host rebuilds in both `native-processes`
@@ -497,7 +497,7 @@ stop.
 - **Distribution, EPMD, and named embedded VMs.**
   [`dreamvm-node`](dreamvm-node.md).
 - **Native `os_mon` workers.** Provided by [`dreamvm`](dreamvm.md) and
-  [`dreamvm-bif-os-mon`](dreamvm-bif-os-mon.md) through
+  [`dreamvm-bif-io`](dreamvm-bif-io.md) (`os-mon` feature) through
   `NativeChildAttachment`.
 - **The public SDK facade.** [`dreamvm-native`](dreamvm-native.md).
 - **`pg` and `global`.** OTP's own `pg.beam` and `global.beam` serve them

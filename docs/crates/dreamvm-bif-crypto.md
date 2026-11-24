@@ -4,16 +4,34 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 
 ## Purpose
 
-`dreamvm-bif-crypto` implements the native NIF leaves behind OTP 29's `crypto`
-and `public_key` modules on `dreamvm-core-bif` (`src/core_bifs.rs`). Loaded OTP
-`crypto.beam` and `public_key.beam` run unmodified as BEAM bytecode, delegating
-hashing, MACs, CSPRNG, symmetric and AEAD ciphers, PBKDF2, RSA/EC/Edwards/DH
-public-key operations, post-quantum ML-KEM (FIPS 203) and ML-DSA (FIPS 204),
-and X.509 certificate helpers to this crate without loading OpenSSL C NIFs.
+`dreamvm-bif-crypto` implements DREAM's cryptographic, password-hashing, and
+Zstandard capabilities behind modular opt-in features
+(`default = ["crypto", "password", "zstd"]`):
 
-`dreamvm-core-code` intercepts `crypto:on_load/0`'s `erlang:load_nif/2` call so
-`crypto.beam` commits cleanly (ADR 0025), and VM composition roots retain all
-registrations via `dreamvm_bif_crypto::core_bif_link_anchor()`.
+- **`crypto` (`src/core_bifs.rs`, `#![forbid(unsafe_code)]`)**: implements the
+  native NIF leaves behind OTP 29's `crypto` and `public_key` modules on
+  `dreamvm-core-bif`. Loaded OTP `crypto.beam` and `public_key.beam` run
+  unmodified as BEAM bytecode, delegating hashing, MACs, CSPRNG, symmetric and
+  AEAD ciphers, PBKDF2, RSA/EC/Edwards/DH public-key operations, post-quantum
+  ML-KEM (FIPS 203) and ML-DSA (FIPS 204), and X.509 certificate helpers to
+  this crate without loading OpenSSL C NIFs.
+- **`password` (`src/password/`)**: backs `Elixir.Bcrypt.Base`
+  (`bcrypt_elixir` 3.3.2) and `Elixir.Argon2.Base` (`argon2_elixir` 4.1.3) in
+  pure safe Rust (`argon2`, `bcrypt`, `scrypt`, `password-hash`) and provides
+  synchronous Rust password helpers (`hash_argon2id`, `verify_argon2id`,
+  `hash_bcrypt`, `verify_bcrypt`, `hash_scrypt`, `verify_scrypt`). Argon2 direct
+  MFA calls support versions `0x10` (16) and `0x13` (19); unused `{RawHex,
+  Encoded}` slots return `[]` rather than uninitialized stack bytes.
+- **`zstd` (`src/zstd/`)**: implements the 24 private `-nifs([...])` primitives
+  behind OTP's `zstd` stdlib module over `libzstd` (`zstd` crate), backing
+  one-shot/streaming compression, dictionaries, parameters, and frame-header
+  introspection while `zstd.beam` drives orchestration.
+
+`dreamvm-core-code` intercepts `on_load` `erlang:load_nif/2` calls for
+`crypto`, `zstd`, `bcrypt_nif`, and `argon2_nif` (ADR 0025), and VM
+composition roots retain all registrations via
+`dreamvm_bif_crypto::core_bif_link_anchor()`. With `--no-default-features`,
+`dreamvm-bif-crypto` compiles as a zero-dependency link-anchor stub.
 
 ## Surface organization
 
@@ -66,8 +84,19 @@ byte-slice cryptographic backends:
 
 ## Safety and current limitations
 
-The crate enforces `unsafe_code = "forbid"` (workspace lints) in both default
-and `c-openssl` builds, using `zeroize` to wipe cached key material.
+### `zstd` (`zstd` feature) and `get_parameter/2` fidelity
+
+`src/zstd/backend.rs` wraps `libzstd` through `zstd::zstd_safe` (`experimental`
+feature) and opens a single audited `#[allow(unsafe_code)]` function
+(`get_frame_header`, ADR 0021) because `zstd_safe` does not expose a safe
+wrapper for `ZSTD_getFrameHeader`. `src/zstd/core_bifs.rs` enforces
+`#![forbid(unsafe_code)]`. `get_parameter/2` preserves OTP 29's tracked-default
+and boolean-flag readback behavior (see
+[`upstream-issues.md`](../process/upstream-issues.md#otp-zstd-boolean-parameter-readback)).
+
+The crate sets `unsafe_code = "deny"` and keeps all `crypto` and `password`
+modules safe (`#![forbid(unsafe_code)]` on `core_bifs.rs` and `password/`),
+using `zeroize` to wipe cached key material.
 
 Remaining parity items tracked in [`docs/process/backlog.md`](../process/backlog.md):
 

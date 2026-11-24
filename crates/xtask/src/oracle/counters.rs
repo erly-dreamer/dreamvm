@@ -38,7 +38,7 @@ use super::{
 };
 
 /// The committed counters oracle path, relative to the workspace root.
-const COUNTERS_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/counters_oracle.toml";
+const COUNTERS_ORACLE_REL: &str = "crates/dreamvm-bif-stdlib/tests/oracles/counters_oracle.toml";
 
 /// A parsed oracle entry (the fields the generator needs to drive OTP +
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.

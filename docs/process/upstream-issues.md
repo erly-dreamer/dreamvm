@@ -295,7 +295,7 @@ false = zstd:get_parameter(C0, checksumFlag).
 
 DREAM matches the pinned behavior because ordinary OTP bytecode can observe
 it. The compatibility implementation is documented in the
-[`dreamvm-bif-zstd` scope](../crates/dreamvm-bif-zstd.md#get_parameter2-fidelity-otp-29-oracle-verified).
+[`dreamvm-bif-crypto` scope](../crates/dreamvm-bif-crypto.md#zstd-zstd-feature-and-get_parameter2-fidelity).
 
 No public issue URL was found when this register was created. The earlier
 compatibility-matrix claim that it had been filed was therefore removed.
@@ -415,7 +415,7 @@ that returned range. DREAM uses that deterministic shape and does not
 synthesize the corrupted result. Its compatibility differential
 uses the raw socket option for deterministic descriptor evidence and documents
 the named-getter limitation in the
-[`dreamvm-bif-inet` scope](../crates/dreamvm-bif-inet.md#classic-inet-behavior).
+[`dreamvm-bif-io` scope](../crates/dreamvm-bif-io.md#architecture-and-compatibility-notes).
 
 <a id="otp-gen-udp-socket-getstat-unknown"></a>
 

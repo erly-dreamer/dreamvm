@@ -22,11 +22,10 @@ beam-core = [
     "dep:dreamvm",
     "dreamvm/beam-core",
     "dreamvm-core-actor/beam",
-    "dep:dreamvm-bif-erlang",
+    "dep:dreamvm-bif-stdlib",
     "dep:dreamvm-core-bif",
     "dep:dreamvm-core-code",
     "dep:dreamvm-core-exec",
-    "dep:dreamvm-embedded-bundles",
     "dep:erly-beam",
     "dep:erly-crashdump",
     "dep:erly-release",
@@ -46,8 +45,8 @@ jit = ["aot", "dreamvm/jit", "dreamvm-core-jit/jit"]
 fiber = ["dreamvm?/fiber"]
 ets = ["beam-core", "dreamvm/ets", "dep:dreamvm-ets"]
 fs = ["beam-core", "dreamvm/fs"]
-net = ["beam-core", "dreamvm/net", "dep:dreamvm-bif-inet"]
-ports = ["beam-core", "dreamvm/ports", "dep:dreamvm-port"]
+net = ["beam-core", "dreamvm/net", "dep:dreamvm-bif-io", "dreamvm-bif-io/net"]
+ports = ["beam-core", "dreamvm/ports", "dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
 crypto = ["beam-core", "dreamvm/crypto"]
 asn1 = ["beam-core", "dreamvm/asn1"]
 tls = ["asn1", "dreamvm/tls"]
@@ -115,8 +114,8 @@ test-observability = ["dreamvm?/test-observability"]
 clap = { workspace = true }
 dreamvm = { path = "../dreamvm", default-features = false, optional = true }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, features = ["regex"], optional = true }
 dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif", optional = true }
@@ -130,7 +129,6 @@ dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["native-processes"] }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-node = { path = "../dreamvm-node", optional = true }
-dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
 erly-beam = { workspace = true, optional = true }
@@ -156,7 +154,6 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-dreamvm-os-signal = { workspace = true }
 nix = { version = "0.31", default-features = false, features = ["hostname", "signal"] }
 signal-hook = { workspace = true }
 

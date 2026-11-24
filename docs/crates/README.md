@@ -61,8 +61,6 @@ same-layer peers, never upward. See the
 
 - [`dreamvm-alloc`](dreamvm-alloc.md): counts each VM's heap allocations by
   memory category for `erlang:memory`.
-- [`dreamvm-os-signal`](dreamvm-os-signal.md): the process-wide owner of OS
-  signal dispositions, its dispatcher thread, and Rust signal traps.
 - [`dreamvm-core-word`](dreamvm-core-word.md) — canonical 64-bit tagged words,
   space tags, boxed headers, VM atom and node-identity tables, and the
   `erly-symbols` identity bridge.
@@ -73,50 +71,37 @@ same-layer peers, never upward. See the
   `RegionOwner` Cheney GC, `OriginAlloc`, `FlatMap`/`HAMT`, binaries and
   `BsCreateBin`, `BigInt`, OTP 29 term comparison, cold resources,
   `SPACE_DETACHED` ETS, and zero-AST `etf_wire`.
+- [`dreamvm-core-bif`](dreamvm-core-bif.md) — zero-`dyn`, single-register
+  `BifRet<'call>` ABI, `CORE_BIF_TABLE`, `CoreBifTableContribution` collection,
+  and zero-copy Rustler `0.37.4` bridge.
 - [`dreamvm-etf`](dreamvm-etf.md) — DREAM's boundary for the Erlang external
   term format (ETF).
 - [`dreamvm-nif`](dreamvm-nif.md) — DREAM's typed Rust/BEAM conversion layer.
 - [`dreamvm-resources`](dreamvm-resources.md) — the sans-I/O home for native
-  resource lifecycles and small pieces of VM-owned coordination state that
-  several higher layers share.
+  resource lifecycles, OS signal disposition ownership (`os_signal`, `signal`
+  feature), and shared VM coordination state.
 
 ### Layer 6
 
-- [`dreamvm-bif-asn1`](dreamvm-bif-asn1.md) — Provides the three BIF entry
-  points that OTP's `asn1rt_nif.so` NIF normally supplies.
-- [`dreamvm-bif-crypto`](dreamvm-bif-crypto.md) — the native leaves behind
-  OTP's `crypto` and `public_key` modules.
-- [`dreamvm-bif-erlang`](dreamvm-bif-erlang.md) — BEAM built-in functions for
-  `erlang` and the closely related runtime modules that share its term,
-  process, and resource machinery.
-- [`dreamvm-bif-file`](dreamvm-bif-file.md) — DREAM's native `prim_file`
-  boundary.
-- [`dreamvm-bif-inet`](dreamvm-bif-inet.md) — DREAM's native host for Erlang's
-  socket APIs.
-- [`dreamvm-bif-jiffy`](dreamvm-bif-jiffy.md) — a Rust implementation of the
-  public `jiffy:encode/{1,2}` and `jiffy:decode/{1,2}` interface.
-- [`dreamvm-bif-lists`](dreamvm-bif-lists.md) — the native `lists:*` operations
-  DREAM needs in addition to the ordinary Erlang code in `lists.beam`.
-- [`dreamvm-bif-maps`](dreamvm-bif-maps.md) — the native `maps:*` operations
-  and the `erts_internal:*` iterator primitives consumed by `maps.beam`.
-- [`dreamvm-bif-os-mon`](dreamvm-bif-os-mon.md) — the native metric readers and
-  OTP application bridge behind `os_mon`.
-- [`dreamvm-bif-password`](dreamvm-bif-password.md) — This crate lets the
-  standard `bcrypt_elixir` and `argon2_elixir` wrappers run without a C NIF.
-- [`dreamvm-bif-zstd`](dreamvm-bif-zstd.md) — The OTP `zstd` stdlib module,
-  answered natively over libzstd.
-- [`dreamvm-core-bif`](dreamvm-core-bif.md) — zero-`dyn`, single-register
-  `BifRet<'call>` ABI, `CORE_BIF_TABLE` / `EXT_STDLIB_BIF_TABLE`, and zero-copy
-  Rustler `0.37.4` bridge.
-- [`dreamvm-core-code`](dreamvm-core-code.md) — OTP 29 `.beam` chunk loader,
-  `BytecodeStream`, `SPACE_LITERAL` materializer, 24-byte `ExportIC`/`MapKeyIC`,
-  and 2-generation `(curr, old, pending)` `CodeServer`.
+- [`dreamvm-bif-crypto`](dreamvm-bif-crypto.md) — native `crypto`,
+  `public_key`, `password` (`bcrypt_elixir` / `argon2_elixir`), and `zstd`
+  BIF/NIF leaves behind modular features (`crypto`, `password`, `zstd`).
+- [`dreamvm-bif-stdlib`](dreamvm-bif-stdlib.md) — `erlang`, `lists`, `maps`,
+  `erts_internal`, `erts_debug`, `os`, `code`, `re`, safe pure-Rust `zlib-rs`
+  `zlib` codecs, `asn1`, `json` (`jiffy`), `atomics`, `prim_buffer`, and
+  `prim_tty` BIF implementations.
+- [`dreamvm-core-code`](dreamvm-core-code.md) — OTP 29 `.beam` chunk loader
+  (gated behind `default = ["loader"]`), `BytecodeStream`, `SPACE_LITERAL`
+  materializer, 24-byte `ExportIC`/`MapKeyIC`, 2-generation `(curr, old,
+  pending)` `CodeServer`, and canonical `mise.toml` toolchain pins.
 - [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md): build-time
-  embedded OTP and Elixir runtime archives and `mise.toml` toolchain pins.
+  embedded OTP and Elixir runtime archives.
 
 ### Layer 7
 
 - [`dreamvm`](dreamvm.md) — `dreamvm` assembles the low-level bytecode VM.
+- [`dreamvm-bif-io`](dreamvm-bif-io.md) — modular OS I/O, filesystem (`fs`),
+  networking (`net`), `os_mon`, and Erlang port driver (`ports`) BIFs.
 - [`dreamvm-config`](dreamvm-config.md) — `dreamvm-config` parses and combines
   configuration used while a VM starts.
 - [`dreamvm-core-actor`](dreamvm-core-actor.md) — 128-byte cache-aligned
@@ -131,8 +116,6 @@ same-layer peers, never upward. See the
   Rust process bodies on VM-owned coroutine stacks.
 - [`dreamvm-logging`](dreamvm-logging.md) — `dreamvm-logging` connects OTP's
   logger to DREAM's host diagnostics.
-- [`dreamvm-port`](dreamvm-port.md) — Erlang ports: the BEAM boundary for child
-  processes, inherited file descriptors, and linked-in drivers.
 
 ### Layer 8
 

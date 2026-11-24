@@ -195,7 +195,7 @@ pub enum Delivery<T> {
         pids: Vec<ErlPid>,
     },
     /// An OS signal this process trapped with its context's `trap_signal`.
-    Signal(dreamvm_os_signal::OsSignal),
+    Signal(dreamvm_resources::os_signal::OsSignal),
     /// Message that did not match `T` or any recognized system envelope.
     Foreign(OwnedTerm),
 }
@@ -523,22 +523,26 @@ pub enum TrapSignalError {
     NotOwner,
     /// No process can catch the signal (`SIGSTOP`).
     #[error("{0:?} cannot be caught")]
-    Uncatchable(dreamvm_os_signal::OsSignal),
+    Uncatchable(dreamvm_resources::os_signal::OsSignal),
     /// This system cannot manage the signal.
     #[error("{0:?} is not supported here")]
-    Unsupported(dreamvm_os_signal::OsSignal),
+    Unsupported(dreamvm_resources::os_signal::OsSignal),
     /// The operating system refused the handler.
     #[error("cannot install the signal handler: {0}")]
     Install(#[source] std::io::Error),
 }
 
-impl From<dreamvm_os_signal::SetError> for TrapSignalError {
-    fn from(error: dreamvm_os_signal::SetError) -> Self {
+impl From<dreamvm_resources::os_signal::SetError> for TrapSignalError {
+    fn from(error: dreamvm_resources::os_signal::SetError) -> Self {
         match error {
-            dreamvm_os_signal::SetError::NotOwner => Self::NotOwner,
-            dreamvm_os_signal::SetError::Uncatchable(signal) => Self::Uncatchable(signal),
-            dreamvm_os_signal::SetError::Unsupported(signal) => Self::Unsupported(signal),
-            dreamvm_os_signal::SetError::Install(error) => Self::Install(error),
+            dreamvm_resources::os_signal::SetError::NotOwner => Self::NotOwner,
+            dreamvm_resources::os_signal::SetError::Uncatchable(signal) => {
+                Self::Uncatchable(signal)
+            }
+            dreamvm_resources::os_signal::SetError::Unsupported(signal) => {
+                Self::Unsupported(signal)
+            }
+            dreamvm_resources::os_signal::SetError::Install(error) => Self::Install(error),
         }
     }
 }
@@ -830,7 +834,7 @@ where
         },
         Info(M),
         Kernel(Delivery<M>),
-        Signal(dreamvm_os_signal::OsSignal),
+        Signal(dreamvm_resources::os_signal::OsSignal),
         Foreign,
     }
 
@@ -910,7 +914,8 @@ where
                         .get(idx + 2)
                         .and_then(|w| w.as_atom())
                         .and_then(|id| atom_name_of(atoms, id))
-                    && let Some(signal) = dreamvm_os_signal::OsSignal::from_set_signal_name(&name)
+                    && let Some(signal) =
+                        dreamvm_resources::os_signal::OsSignal::from_set_signal_name(&name)
                 {
                     return RawClass::Signal(signal);
                 }
@@ -1074,7 +1079,10 @@ impl<'y> Fiber<'y> {
     ///
     /// Returns [`TrapSignalError::NotOwner`] unless the VM owns the OS signals,
     /// and [`TrapSignalError::Uncatchable`] for SIGSTOP.
-    pub fn trap_signal(&self, signal: dreamvm_os_signal::OsSignal) -> Result<(), TrapSignalError> {
+    pub fn trap_signal(
+        &self,
+        signal: dreamvm_resources::os_signal::OsSignal,
+    ) -> Result<(), TrapSignalError> {
         let signals = self
             .host
             .signals

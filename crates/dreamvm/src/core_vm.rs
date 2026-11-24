@@ -64,37 +64,15 @@ pub fn boot_support_modules_fingerprint() -> [u8; 32] {
 
 /// Retains all linked `CoreBifRegistration` slices across peripheral BIF crates.
 pub fn retain_core_bif_registrations() -> usize {
-    dreamvm_core_bif::oracle_bifs::ensure_compiled_pattern_serializer_registered();
+    dreamvm_bif_stdlib::ensure_compiled_pattern_serializer_registered();
     #[allow(unused_mut)]
     let mut total = dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_bif_lists::core_bif_link_anchor()
-        + dreamvm_bif_maps::core_bif_link_anchor()
-        + dreamvm_bif_erlang::core_bif_link_anchor();
+        + dreamvm_bif_stdlib::core_bif_link_anchor();
     #[cfg(feature = "logging")]
     {
         total += dreamvm_logging::core_bif_link_anchor();
     }
-    #[cfg(feature = "os-mon")]
-    {
-        total += dreamvm_bif_os_mon::core_bif_link_anchor();
-    }
-    #[cfg(feature = "asn1")]
-    {
-        total += dreamvm_bif_asn1::core_bif_link_anchor();
-    }
-    #[cfg(feature = "password")]
-    {
-        total += dreamvm_bif_password::core_bif_link_anchor();
-    }
-    #[cfg(feature = "zstd")]
-    {
-        total += dreamvm_bif_zstd::core_bif_link_anchor();
-    }
-    #[cfg(feature = "json")]
-    {
-        total += dreamvm_bif_jiffy::core_bif_link_anchor();
-    }
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "crypto", feature = "password", feature = "zstd"))]
     {
         total += dreamvm_bif_crypto::core_bif_link_anchor();
     }
@@ -102,13 +80,9 @@ pub fn retain_core_bif_registrations() -> usize {
     {
         total += dreamvm_ets::core_bif_link_anchor();
     }
-    #[cfg(feature = "fs")]
+    #[cfg(any(feature = "fs", feature = "net", feature = "os-mon"))]
     {
-        total += dreamvm_bif_file::core_bif_link_anchor();
-    }
-    #[cfg(feature = "net")]
-    {
-        total += dreamvm_bif_inet::core_bif_link_anchor();
+        total += dreamvm_bif_io::core_bif_link_anchor();
     }
     total
 }
@@ -616,11 +590,11 @@ pub struct CoreVm {
     #[cfg(feature = "ets")]
     _ets_guard: dreamvm_ets::core_rehost::CoreEtsBindingGuard,
     #[cfg(feature = "fs")]
-    file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
+    file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     #[cfg(feature = "net")]
-    socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
+    socket_registry: Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
     #[cfg(feature = "ports")]
-    port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
+    port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     subsystems: Arc<CoreVmSubsystems>,
     jit_backend: Option<Box<dyn CoreJitBackend>>,
@@ -628,7 +602,7 @@ pub struct CoreVm {
     slice_budget: CoreSliceBudgetHandle,
     initial_multi_slice_budget: u32,
     kernel_io_ready: bool,
-    os_signals: Option<dreamvm_os_signal::OsSignalOwner>,
+    os_signals: Option<dreamvm_resources::os_signal::OsSignalOwner>,
     isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
 }
 
@@ -830,14 +804,14 @@ impl CoreVm {
 
         #[cfg(feature = "fs")]
         let file_registry = {
-            let reg = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
+            let reg = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
             install_file_virtual_fs_hooks(&reg, &code_path);
             reg
         };
 
         #[cfg(feature = "net")]
         let socket_registry = {
-            let reg = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
+            let reg = Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
             install_socket_notification_sink(&reg, &dir, &atoms, &shared_lits);
             #[cfg(feature = "fs")]
             {
@@ -859,7 +833,7 @@ impl CoreVm {
         #[cfg(feature = "ports")]
         let port_host = {
             let port_code = code_view.clone();
-            let host = dreamvm_port::core_port_host::CorePortHost::new(
+            let host = dreamvm_bif_io::core_port_host::CorePortHost::new(
                 Arc::clone(&dir),
                 &atoms,
                 Arc::new(move || port_code.current()),
@@ -971,14 +945,14 @@ impl CoreVm {
 
         #[cfg(feature = "fs")]
         let file_registry = {
-            let reg = Arc::new(dreamvm_bif_file::core_file::CoreFileRegistry::new());
+            let reg = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
             install_file_virtual_fs_hooks(&reg, &code_path);
             reg
         };
 
         #[cfg(feature = "net")]
         let socket_registry = {
-            let reg = Arc::new(dreamvm_bif_inet::core_inet::CoreSocketRegistry::new());
+            let reg = Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
             install_socket_notification_sink(&reg, &dir, &atoms, &shared_lits);
             #[cfg(feature = "fs")]
             {
@@ -996,7 +970,7 @@ impl CoreVm {
         #[cfg(feature = "ports")]
         let port_host = {
             let port_code = code_view.clone();
-            let host = dreamvm_port::core_port_host::CorePortHost::new(
+            let host = dreamvm_bif_io::core_port_host::CorePortHost::new(
                 Arc::clone(&dir),
                 &atoms,
                 Arc::new(move || port_code.current()),
@@ -1167,24 +1141,24 @@ impl CoreVm {
         &self.ets_registry
     }
 
-    /// Returns the per-VM [`dreamvm_bif_file::core_file::CoreFileRegistry`].
+    /// Returns the per-VM [`dreamvm_bif_io::core_file::CoreFileRegistry`].
     #[cfg(feature = "fs")]
     #[must_use]
-    pub fn file_registry(&self) -> &Arc<dreamvm_bif_file::core_file::CoreFileRegistry> {
+    pub fn file_registry(&self) -> &Arc<dreamvm_bif_io::core_file::CoreFileRegistry> {
         &self.file_registry
     }
 
-    /// Returns the per-VM [`dreamvm_bif_inet::core_inet::CoreSocketRegistry`].
+    /// Returns the per-VM [`dreamvm_bif_io::core_inet::CoreSocketRegistry`].
     #[cfg(feature = "net")]
     #[must_use]
-    pub fn socket_registry(&self) -> &Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry> {
+    pub fn socket_registry(&self) -> &Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry> {
         &self.socket_registry
     }
 
-    /// Returns the per-VM [`dreamvm_port::core_port_host::CorePortHost`].
+    /// Returns the per-VM [`dreamvm_bif_io::core_port_host::CorePortHost`].
     #[cfg(feature = "ports")]
     #[must_use]
-    pub fn port_host(&self) -> &Arc<dreamvm_port::core_port_host::CorePortHost> {
+    pub fn port_host(&self) -> &Arc<dreamvm_bif_io::core_port_host::CorePortHost> {
         &self.port_host
     }
 
@@ -1224,12 +1198,12 @@ impl CoreVm {
     /// thread cannot start.
     pub fn claim_os_signals(
         &mut self,
-        undelivered: impl Fn(dreamvm_os_signal::OsSignal) + Send + Sync + 'static,
+        undelivered: impl Fn(dreamvm_resources::os_signal::OsSignal) + Send + Sync + 'static,
     ) -> Result<(), CoreVmError> {
         if self.os_signals.is_none() {
             let dir = Arc::downgrade(&self.dir);
             let atoms = Arc::clone(&self.atoms);
-            let owner = dreamvm_os_signal::claim(move |signal| {
+            let owner = dreamvm_resources::os_signal::claim(move |signal| {
                 let delivered = dir
                     .upgrade()
                     .is_some_and(|dir| notify_erl_signal_server(&dir, &atoms, signal));
@@ -1238,8 +1212,10 @@ impl CoreVm {
                 }
             })
             .map_err(|error| match error {
-                dreamvm_os_signal::ClaimError::AlreadyOwned => CoreVmError::OsSignalsOwned,
-                dreamvm_os_signal::ClaimError::Dispatcher(error) => {
+                dreamvm_resources::os_signal::ClaimError::AlreadyOwned => {
+                    CoreVmError::OsSignalsOwned
+                }
+                dreamvm_resources::os_signal::ClaimError::Dispatcher(error) => {
                     CoreVmError::OsSignalDispatcher(error)
                 }
             })?;
@@ -1256,7 +1232,7 @@ impl CoreVm {
 
     /// The OS signal claim, when [`Self::claim_os_signals`] has succeeded.
     #[must_use]
-    pub fn os_signals(&self) -> Option<&dreamvm_os_signal::OsSignalOwner> {
+    pub fn os_signals(&self) -> Option<&dreamvm_resources::os_signal::OsSignalOwner> {
         self.os_signals.as_ref()
     }
 
@@ -1543,7 +1519,7 @@ impl CoreVm {
     ) -> Result<(), CoreBeamExportVerificationError> {
         let mut mismatches = Vec::new();
         for (module, function, arity) in declarations {
-            if dreamvm_bif_erlang::is_canonical_bif(module, function, arity)
+            if dreamvm_bif_stdlib::is_canonical_bif(module, function, arity)
                 || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
                     .into_iter()
                     .any(|r| {
@@ -3259,7 +3235,7 @@ fn install_ets_host_hooks(
 
 #[cfg(feature = "fs")]
 fn install_file_virtual_fs_hooks(
-    file_registry: &Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
+    file_registry: &Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     code_path: &Arc<RwLock<CodePath>>,
 ) {
     let cp1 = Arc::clone(code_path);
@@ -3267,7 +3243,7 @@ fn install_file_virtual_fs_hooks(
     let cp3 = Arc::clone(code_path);
     let cp4 = Arc::clone(code_path);
     let cp5 = Arc::clone(code_path);
-    file_registry.set_virtual_fs(dreamvm_bif_file::core_file::CoreVirtualFsHooks {
+    file_registry.set_virtual_fs(dreamvm_bif_io::core_file::CoreVirtualFsHooks {
         owns: Some(Arc::new(move |path| {
             cp1.read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3312,7 +3288,7 @@ fn install_tty_select_sink(
 
     let dir = Arc::downgrade(dir);
     let atoms = Arc::clone(atoms);
-    dreamvm_bif_erlang::prim_tty_nif::set_select_sink(Some(Arc::new(move |ready| {
+    dreamvm_bif_stdlib::prim_tty_nif::set_select_sink(Some(Arc::new(move |ready| {
         let Some(dir) = dir.upgrade() else {
             return;
         };
@@ -3344,7 +3320,7 @@ fn install_tty_select_sink(
 
 #[cfg(feature = "net")]
 fn install_socket_notification_sink(
-    socket_registry: &Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
+    socket_registry: &Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
     shared_lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
@@ -3357,12 +3333,12 @@ fn install_socket_notification_sink(
     let socket_table = socket_registry.cold_table().clone();
     socket_registry.set_notification_sink(Some(Arc::new(move |note| {
         let (target_pid, from_pid) = match note {
-            dreamvm_bif_inet::core_inet::CoreSocketNotification::Select { target_pid, .. }
-            | dreamvm_bif_inet::core_inet::CoreSocketNotification::Abort { target_pid, .. }
-            | dreamvm_bif_inet::core_inet::CoreSocketNotification::Down { target_pid, .. } => {
+            dreamvm_bif_io::core_inet::CoreSocketNotification::Select { target_pid, .. }
+            | dreamvm_bif_io::core_inet::CoreSocketNotification::Abort { target_pid, .. }
+            | dreamvm_bif_io::core_inet::CoreSocketNotification::Down { target_pid, .. } => {
                 (target_pid, RawWord::nil())
             }
-            dreamvm_bif_inet::core_inet::CoreSocketNotification::Registry { from_pid, .. } => {
+            dreamvm_bif_io::core_inet::CoreSocketNotification::Registry { from_pid, .. } => {
                 let reg_atom = atoms_sink.intern("socket_registry");
                 let Some(reg_pid) = dir_sink.whereis_name(reg_atom) else {
                     return;
@@ -3371,7 +3347,7 @@ fn install_socket_notification_sink(
             }
         };
         let mut owner = RegionOwner::with_literals(128, 32, lits_sink.clone());
-        let msg_w = dreamvm_bif_inet::core_inet::build_socket_notification_on_owner(
+        let msg_w = dreamvm_bif_io::core_inet::build_socket_notification_on_owner(
             &mut owner,
             &atoms_sink,
             &socket_table,
@@ -3527,7 +3503,7 @@ fn attach_rustler_lease_to_core_vm(
 fn notify_erl_signal_server(
     dir: &dreamvm_core_actor::PidSlotDirectory,
     atoms: &AtomTable,
-    signal: dreamvm_os_signal::OsSignal,
+    signal: dreamvm_resources::os_signal::OsSignal,
 ) -> bool {
     let Some(server) = dir.whereis_name(atoms.intern("erl_signal_server")) else {
         return false;
@@ -3555,11 +3531,11 @@ struct CoreVmSubsystems {
     #[cfg(feature = "ets")]
     ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
     #[cfg(feature = "fs")]
-    file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
+    file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     #[cfg(feature = "net")]
-    socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
+    socket_registry: Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
     #[cfg(feature = "ports")]
-    port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
+    port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     #[cfg(feature = "ports")]
     atoms: Arc<AtomTable>,
@@ -3568,15 +3544,15 @@ struct CoreVmSubsystems {
     /// so every process exit reads them without a lock.
     ext_hooks: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
     /// Set once this VM claims the process's OS signals.
-    os_signal_scope: RwLock<Option<dreamvm_os_signal::OsSignalScope>>,
+    os_signal_scope: RwLock<Option<dreamvm_resources::os_signal::OsSignalScope>>,
     /// Settings, services, accounting, and environment this VM's code reads.
     vm_context: Arc<dreamvm_resources::vm_settings::VmContext>,
     /// Where `prim_tty:write_nif/2` sends this VM's output: its host writer.
-    tty_output: dreamvm_bif_erlang::prim_tty_nif::TtyOutput,
+    tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
 }
 
 impl CoreVmSubsystems {
-    fn os_signal_scope(&self) -> Option<dreamvm_os_signal::OsSignalScope> {
+    fn os_signal_scope(&self) -> Option<dreamvm_resources::os_signal::OsSignalScope> {
         self.os_signal_scope
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -3587,7 +3563,7 @@ impl CoreVmSubsystems {
         let with_net = || {
             #[cfg(feature = "net")]
             {
-                dreamvm_bif_inet::core_inet::with_core_socket_registry(
+                dreamvm_bif_io::core_inet::with_core_socket_registry(
                     Arc::clone(&self.socket_registry),
                     f,
                 )
@@ -3600,7 +3576,7 @@ impl CoreVmSubsystems {
         let with_fs = || {
             #[cfg(feature = "fs")]
             {
-                dreamvm_bif_file::core_file::with_core_file_registry(
+                dreamvm_bif_io::core_file::with_core_file_registry(
                     Arc::clone(&self.file_registry),
                     with_net,
                 )
@@ -3620,8 +3596,8 @@ impl CoreVmSubsystems {
                 with_fs()
             }
         };
-        dreamvm_os_signal::with_thread_scope(self.os_signal_scope(), || {
-            dreamvm_bif_erlang::prim_tty_nif::with_thread_output(
+        dreamvm_resources::os_signal::with_thread_scope(self.os_signal_scope(), || {
+            dreamvm_bif_stdlib::prim_tty_nif::with_thread_output(
                 Some(Arc::clone(&self.tty_output)),
                 with_ets,
             )
@@ -3629,8 +3605,8 @@ impl CoreVmSubsystems {
     }
 
     #[cfg(feature = "ports")]
-    fn map_port_err(&self, err: dreamvm_port::core_port_host::CorePortErr) -> u32 {
-        use dreamvm_port::core_port_host::CorePortErr;
+    fn map_port_err(&self, err: dreamvm_bif_io::core_port_host::CorePortErr) -> u32 {
+        use dreamvm_bif_io::core_port_host::CorePortErr;
         match err {
             CorePortErr::BadArg | CorePortErr::NotOwner | CorePortErr::Closed => {
                 dreamvm_core_word::ATOM_BADARG
@@ -3664,28 +3640,28 @@ impl CoreVmSubsystems {
 impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
     fn on_scheduler_thread_start(&self, sched_id: u16) {
         #[cfg(feature = "fs")]
-        dreamvm_bif_file::core_file::set_thread_core_file_registry(Some(Arc::clone(
+        dreamvm_bif_io::core_file::set_thread_core_file_registry(Some(Arc::clone(
             &self.file_registry,
         )));
         #[cfg(feature = "net")]
-        dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
+        dreamvm_bif_io::core_inet::set_thread_core_socket_registry(Some(Arc::clone(
             &self.socket_registry,
         )));
-        dreamvm_os_signal::bind_thread_scope(self.os_signal_scope());
+        dreamvm_resources::os_signal::bind_thread_scope(self.os_signal_scope());
         dreamvm_resources::vm_settings::install(Some(Arc::clone(&self.vm_context)));
-        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
+        dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
         #[cfg(feature = "fs")]
-        dreamvm_bif_file::core_file::set_thread_core_file_registry(None);
+        dreamvm_bif_io::core_file::set_thread_core_file_registry(None);
         #[cfg(feature = "net")]
-        dreamvm_bif_inet::core_inet::set_thread_core_socket_registry(None);
-        dreamvm_os_signal::bind_thread_scope(None);
+        dreamvm_bif_io::core_inet::set_thread_core_socket_registry(None);
+        dreamvm_resources::os_signal::bind_thread_scope(None);
         dreamvm_resources::vm_settings::install(None);
-        dreamvm_bif_erlang::prim_tty_nif::bind_thread_output(None);
+        dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(None);
     }
 
     fn on_exit_close_ports(
@@ -4212,7 +4188,7 @@ enum CoreOsMonKind {
 struct CoreOsMonService {
     kind: CoreOsMonKind,
     atoms: Arc<AtomTable>,
-    cpu_clients: std::collections::HashMap<u64, Arc<[dreamvm_bif_os_mon::CpuStat]>>,
+    cpu_clients: std::collections::HashMap<u64, Arc<[dreamvm_bif_io::os_mon::CpuStat]>>,
 }
 
 #[cfg(feature = "os-mon")]
@@ -4299,24 +4275,24 @@ impl CoreOsMonService {
         match self.kind {
             CoreOsMonKind::Cpu => {
                 if let Ok(cmd) = erly_etf::decode_string(&request) {
-                    let load = || dreamvm_bif_os_mon::read_loadavg().ok();
+                    let load = || dreamvm_bif_io::os_mon::read_loadavg().ok();
                     return match cmd.as_str() {
                         "n" => (Self::uint_etf(load().map_or(0, |s| s.total)), None),
                         "1" => (
                             Self::sint_etf(
-                                load().map_or(0, |s| dreamvm_bif_os_mon::sunify(s.load1)),
+                                load().map_or(0, |s| dreamvm_bif_io::os_mon::sunify(s.load1)),
                             ),
                             None,
                         ),
                         "5" => (
                             Self::sint_etf(
-                                load().map_or(0, |s| dreamvm_bif_os_mon::sunify(s.load5)),
+                                load().map_or(0, |s| dreamvm_bif_io::os_mon::sunify(s.load5)),
                             ),
                             None,
                         ),
                         "f" => (
                             Self::sint_etf(
-                                load().map_or(0, |s| dreamvm_bif_os_mon::sunify(s.load15)),
+                                load().map_or(0, |s| dreamvm_bif_io::os_mon::sunify(s.load15)),
                             ),
                             None,
                         ),
@@ -4350,25 +4326,26 @@ impl CoreOsMonService {
                         .cpu_clients
                         .entry(client_pid.0)
                         .or_insert_with(|| Arc::from([]));
-                    let reply = dreamvm_bif_os_mon::cpu_sup_util_for_process(Some(&opts_etf), prev)
-                        .unwrap_or_else(|_| {
-                            EtfTerm::Tuple(vec![
-                                Self::atom_etf("all"),
-                                EtfTerm::SmallInteger(0),
-                                EtfTerm::SmallInteger(0),
-                                EtfTerm::Nil,
-                            ])
-                        });
+                    let reply =
+                        dreamvm_bif_io::os_mon::cpu_sup_util_for_process(Some(&opts_etf), prev)
+                            .unwrap_or_else(|_| {
+                                EtfTerm::Tuple(vec![
+                                    Self::atom_etf("all"),
+                                    EtfTerm::SmallInteger(0),
+                                    EtfTerm::SmallInteger(0),
+                                    EtfTerm::Nil,
+                                ])
+                            });
                     return (reply, None);
                 }
                 (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")))
             }
             CoreOsMonKind::Disk => match &request {
                 EtfTerm::Atom(a) if a.as_str() == "get_disk_data" => {
-                    (dreamvm_bif_os_mon::disksup_disk_data(), None)
+                    (dreamvm_bif_io::os_mon::disksup_disk_data(), None)
                 }
                 EtfTerm::Atom(a) if a.as_str() == "get_disk_info" => {
-                    (dreamvm_bif_os_mon::disksup_disk_info(), None)
+                    (dreamvm_bif_io::os_mon::disksup_disk_info(), None)
                 }
                 EtfTerm::Atom(a) if a.as_str() == "get_check_interval" => {
                     let ms = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
@@ -4389,7 +4366,7 @@ impl CoreOsMonService {
                     let Ok(path) = erly_etf::decode_string(&parts[1]) else {
                         return (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")));
                     };
-                    (dreamvm_bif_os_mon::disksup_disk_info_path(&path), None)
+                    (dreamvm_bif_io::os_mon::disksup_disk_info_path(&path), None)
                 }
                 EtfTerm::Tuple(parts)
                     if parts.len() == 2
@@ -4435,7 +4412,7 @@ impl CoreOsMonService {
             },
             CoreOsMonKind::Mem => match &request {
                 EtfTerm::Atom(a) if a.as_str() == "get_system_memory_data" => {
-                    (dreamvm_bif_os_mon::memsup_system_memory_data(), None)
+                    (dreamvm_bif_io::os_mon::memsup_system_memory_data(), None)
                 }
                 EtfTerm::Atom(a) if a.as_str() == "get_memory_data" => {
                     let sys_only = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
@@ -4449,7 +4426,10 @@ impl CoreOsMonService {
                             Self::uint_etf(Processes::live_bytes() as u64),
                         ])
                     };
-                    (dreamvm_bif_os_mon::memsup_memory_data_tuple(worst), None)
+                    (
+                        dreamvm_bif_io::os_mon::memsup_memory_data_tuple(worst),
+                        None,
+                    )
                 }
                 EtfTerm::Atom(a) if a.as_str() == "get_os_wordsize" => {
                     (Self::uint_etf(u64::from(usize::BITS)), None)

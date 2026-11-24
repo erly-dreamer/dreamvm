@@ -14,10 +14,10 @@ use super::*;
 /// `dreamvm daemon` leaves SIGUSR1 at `default` instead, so its operator
 /// trap writes a live crashdump; see [`trap_daemon_operator_signals`].
 pub(super) fn set_otp_boot_dispositions(
-    owner: &dreamvm_os_signal::OsSignalOwner,
+    owner: &dreamvm_resources::os_signal::OsSignalOwner,
     daemon: bool,
 ) -> Result<(), DaemonError> {
-    use dreamvm_os_signal::{Disposition, OsSignal};
+    use dreamvm_resources::os_signal::{Disposition, OsSignal};
 
     let usr1 = if daemon {
         Disposition::Default
@@ -31,7 +31,7 @@ pub(super) fn set_otp_boot_dispositions(
         (OsSignal::Quit, Disposition::Handle),
     ] {
         match owner.set_disposition(signal, disposition) {
-            Ok(()) | Err(dreamvm_os_signal::SetError::Unsupported(_)) => {}
+            Ok(()) | Err(dreamvm_resources::os_signal::SetError::Unsupported(_)) => {}
             Err(error) => {
                 return Err(DaemonError::load(format!(
                     "cannot set the boot disposition of {}: {error}",
@@ -51,12 +51,12 @@ pub(super) fn set_otp_boot_dispositions(
 /// with `os:set_signal/2`, the BEAM disposition decides. The `erl` launchers
 /// install none of these and keep OTP's default actions.
 pub(super) fn trap_daemon_operator_signals(
-    owner: &dreamvm_os_signal::OsSignalOwner,
+    owner: &dreamvm_resources::os_signal::OsSignalOwner,
     crashdump_path: Option<std::path::PathBuf>,
     erl_crash_dump_seconds: Option<u64>,
     crashdump_format: dreamvm_config::CrashdumpFormat,
-) -> Vec<dreamvm_os_signal::SignalTrap> {
-    use dreamvm_os_signal::{Disposition, OsSignal};
+) -> Vec<dreamvm_resources::os_signal::SignalTrap> {
+    use dreamvm_resources::os_signal::{Disposition, OsSignal};
 
     let traps = [
         owner.trap(OsSignal::Usr1, move |_, disposition| {
@@ -183,8 +183,8 @@ pub(super) fn set_undelivered_sigterm(action: UndeliveredSigterm) {
 }
 
 /// The CLI VM's answer to a handled signal no `erl_signal_server` received.
-pub(crate) fn undelivered_os_signal(signal: dreamvm_os_signal::OsSignal) {
-    if signal != dreamvm_os_signal::OsSignal::Term {
+pub(crate) fn undelivered_os_signal(signal: dreamvm_resources::os_signal::OsSignal) {
+    if signal != dreamvm_resources::os_signal::OsSignal::Term {
         return;
     }
     let action = UNDELIVERED_SIGTERM
@@ -211,13 +211,13 @@ pub(crate) fn undelivered_os_signal(signal: dreamvm_os_signal::OsSignal) {
 /// second during that shutdown exits at once, as a second break request does
 /// in OTP (`sys.c::break_requested`).
 pub(super) fn trap_interrupt(
-    owner: &dreamvm_os_signal::OsSignalOwner,
+    owner: &dreamvm_resources::os_signal::OsSignalOwner,
     stop_flag: &Arc<AtomicBool>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
-) -> Option<dreamvm_os_signal::SignalTrap> {
+) -> Option<dreamvm_resources::os_signal::SignalTrap> {
     let stop_flag = Arc::clone(stop_flag);
     let dir = Arc::downgrade(dir);
-    let trap = owner.trap(dreamvm_os_signal::OsSignal::Int, move |_, _| {
+    let trap = owner.trap(dreamvm_resources::os_signal::OsSignal::Int, move |_, _| {
         if stop_flag.swap(true, Ordering::AcqRel) {
             daemon_enote!("dreamvm daemon: second shutdown signal -- forcing exit");
             dreamvm_resources::process_exit::exit(130);

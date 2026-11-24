@@ -10,10 +10,22 @@
 //! directly into `SPACE_LITERAL`, `OriginAlloc<Code>`-accounted `CodeModule`, and
 //! transactional `CodeServer` `on_load` staging powered by Rust `1.100.0` `std::mem::DropGuard`.
 
+/// The OTP release version pinned in the workspace `mise.toml`.
+pub const SUPPORTED_OTP_RELEASE: &str = env!("DREAM_SUPPORTED_OTP_RELEASE");
+
+/// The Rebar version pinned in the workspace `mise.toml`, or empty when unset.
+pub const MISE_PIN_REBAR: &str = env!("DREAM_MISE_PIN_REBAR");
+
+/// The Gleam version pinned in the workspace `mise.toml`, or empty when unset.
+pub const MISE_PIN_GLEAM: &str = env!("DREAM_MISE_PIN_GLEAM");
+
+#[cfg(feature = "loader")]
 pub mod beam_loader;
 pub mod breakpoints;
+#[cfg(feature = "loader")]
 pub mod bundle;
 pub mod cpu_topology;
+#[cfg(feature = "loader")]
 pub mod debug_info;
 pub mod debugger;
 pub mod eep54;
@@ -29,46 +41,61 @@ pub use eep54::{
     describe_actual_word, diagnose_call_type_mismatch, materialize_eep54_error_info_map,
 };
 pub use type_table::{
-    AdtVariantHint, BehaviourCheckWarning, BoundReverseImport, CallbackEntry, DRMT_CHUNK_ID,
-    DrmtFunctionEntry, DrmtImportEntry, DrmtTypeDesc, FuncTypeSummary, IncompatibleSignatureError,
-    IntBounds, ModuleTypeTable, NO_ADT_TAG, NO_ROOT_LIT_IDX, NO_SPEC_TEXT, NO_STRUCT_SHAPE,
-    ParamTypeSummary, SpecTextEntry, StructShapeHint, TypeSourceFlags, TypeTagBits,
-    TypedImportContract, UNTYPED_SIG_FINGERPRINT, append_drmt_chunk, encode_drmt_v1,
+    AdtVariantHint, BehaviourCheckWarning, BoundReverseImport, CallbackEntry, FuncTypeSummary,
+    IncompatibleSignatureError, IntBounds, ModuleTypeTable, NO_ADT_TAG, NO_ROOT_LIT_IDX,
+    NO_SPEC_TEXT, NO_STRUCT_SHAPE, ParamTypeSummary, SpecTextEntry, StructShapeHint,
+    TypeSourceFlags, TypeTagBits, TypedImportContract, UNTYPED_SIG_FINGERPRINT,
     gleam_constructor_to_erlang_atom, gleam_module_to_beam_name,
 };
+#[cfg(feature = "loader")]
+pub use type_table::{
+    DRMT_CHUNK_ID, DrmtFunctionEntry, DrmtImportEntry, DrmtTypeDesc, append_drmt_chunk,
+    encode_drmt_v1,
+};
 
+#[cfg(feature = "loader")]
 pub use app_descriptor::{
     AppCallback, AppKeys, AppKeysLoadError, MaxLimit as AppMaxLimit,
     kernel_app_keys_from_code_path, load_app_keys_from_bytes, pack_app_descriptor_etf,
 };
+#[cfg(feature = "loader")]
 pub use application_bundle::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
     EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
     MAX_APPLICATION_TOTAL_BYTES, validate_application_archive, validate_application_identity,
 };
+#[cfg(feature = "loader")]
 pub use archive_entry::MAX_ARCHIVE_ENTRY_BYTES;
+#[cfg(feature = "loader")]
 pub use artifacts::{
     App, AppResourceError, SysConfig, SysConfigError, VmArgs, VmArgsError, parse_app_resource,
     parse_sys_config, parse_vm_args, vm_args_code_dirs,
 };
+#[cfg(feature = "loader")]
 pub use boot::{
     ApplyEntry, BootInstruction, BootScript, BootScriptError, KernelProcessEntry, ResolveError,
     parse_boot_script,
 };
+#[cfg(feature = "loader")]
 pub(crate) use bundle::archive_entry;
+#[cfg(feature = "loader")]
 pub use bundle::{
     app_descriptor, application_bundle, artifacts, boot, code_path, embedded, erts_bindir,
     ez_archive, runtime_bundle,
 };
+#[cfg(feature = "loader")]
 pub use code_path::{
     CodePath, CodePathSources, ModuleReadError, ModuleReadErrorKind, ModuleSourceKind,
     OBJFILE_EXTENSION, ResolvedModule,
 };
+#[cfg(feature = "loader")]
 pub use embedded::{
     EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
     EmbeddedFileType,
 };
+#[cfg(feature = "loader")]
 pub use erts_bindir::otp_bindir;
+#[cfg(feature = "loader")]
 pub use runtime_bundle::{
     RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeBundleProvenance,
     RuntimeProfile, RuntimeProfileParseError,
@@ -2205,6 +2232,7 @@ pub enum StagedImage {
 
 impl StagedImage {
     /// The module, decoding the bytes with `options` when the image is not yet decoded.
+    #[cfg(feature = "loader")]
     pub fn into_module(
         self,
         atoms: &dreamvm_core_word::AtomTable,
@@ -3330,6 +3358,7 @@ impl CodeModule {
     }
 
     /// Attaches a Gleam `1.19.2+` `.cache` `ModuleInterface` sidecar onto `self.type_table`.
+    #[cfg(feature = "loader")]
     pub fn attach_gleam_cache(
         &mut self,
         cache_bytes: &[u8],
@@ -3340,6 +3369,7 @@ impl CodeModule {
 
     /// Attaches a Gleam `1.19.2+` `.cache` sidecar together with dependency `.cache` payloads so
     /// cross-module `references.value_references` populate static `TypedImportContract`s.
+    #[cfg(feature = "loader")]
     pub fn attach_gleam_cache_with_deps(
         &mut self,
         cache_bytes: &[u8],
@@ -3557,11 +3587,14 @@ pub struct CodeServerShared {
         std::sync::RwLock<HashMap<(u32, u32, u8), Vec<type_table::BoundReverseImport>>>,
     reload_signature_warnings: std::sync::Mutex<Vec<type_table::IncompatibleSignatureError>>,
     behaviour_warnings: std::sync::Mutex<Vec<type_table::BehaviourCheckWarning>>,
+    #[cfg(feature = "loader")]
     prelowered_modules: std::sync::Mutex<PreloweredModuleMap>,
+    #[cfg(feature = "loader")]
     has_prelowered_modules: core::sync::atomic::AtomicBool,
     from_boot_snapshot: core::sync::atomic::AtomicBool,
 }
 
+#[cfg(feature = "loader")]
 type PreloweredModuleMap = HashMap<[u8; 32], (beam_loader::LoadOptions, Box<CodeModule>)>;
 
 const NUM_OTP_HEAP_SIZES: usize = 137;
@@ -3813,7 +3846,9 @@ impl CodeServer {
                 reverse_import_contracts: std::sync::RwLock::new(HashMap::new()),
                 reload_signature_warnings: std::sync::Mutex::new(Vec::new()),
                 behaviour_warnings: std::sync::Mutex::new(Vec::new()),
+                #[cfg(feature = "loader")]
                 prelowered_modules: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "loader")]
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(false),
             }),
@@ -4155,7 +4190,9 @@ impl CodeServer {
                 reverse_import_contracts: std::sync::RwLock::new(HashMap::new()),
                 reload_signature_warnings: std::sync::Mutex::new(Vec::new()),
                 behaviour_warnings: std::sync::Mutex::new(Vec::new()),
+                #[cfg(feature = "loader")]
                 prelowered_modules: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(feature = "loader")]
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(true),
             }),
@@ -5023,6 +5060,7 @@ impl CodeServer {
 
     /// How a module loaded now is lowered: with line-breakpoint instrumentation
     /// while debugger support and its line breakpoints are on.
+    #[cfg(feature = "loader")]
     pub fn load_options(&self) -> beam_loader::LoadOptions {
         beam_loader::LoadOptions {
             line_breakpoints: self.debugger.enabled() && self.debugger.line_breakpoints(),
@@ -5037,6 +5075,7 @@ impl CodeServer {
     }
 
     /// Inserts pre-lowered `CodeModule`s keyed by `raw_sha256` for `O(1)` activation on demand.
+    #[cfg(feature = "loader")]
     pub fn insert_prelowered_modules(
         &self,
         options: beam_loader::LoadOptions,
@@ -5055,6 +5094,7 @@ impl CodeServer {
     }
 
     /// Takes a pre-lowered `CodeModule` matching `bytes` and `options` in `O(1)`, or returns `None`.
+    #[cfg(feature = "loader")]
     #[inline]
     pub fn take_prelowered_for_bytes(
         &self,
@@ -5084,6 +5124,7 @@ impl CodeServer {
     }
 
     /// Reclaims all unused pre-lowered `CodeModule`s and shrinks the backing table.
+    #[cfg(feature = "loader")]
     pub fn clear_prelowered_modules(&self) -> usize {
         if !self.has_prelowered_modules.load(Ordering::Acquire) {
             return 0;
@@ -5099,6 +5140,7 @@ impl CodeServer {
     }
 
     /// Number of unused pre-lowered `CodeModule`s currently buffered.
+    #[cfg(feature = "loader")]
     pub fn prelowered_module_count(&self) -> usize {
         if !self.has_prelowered_modules.load(Ordering::Acquire) {
             return 0;
@@ -5110,6 +5152,7 @@ impl CodeServer {
     }
 
     /// Lowers `.beam` byte slices in parallel across scoped worker threads into the `prelowered` cache.
+    #[cfg(feature = "loader")]
     pub fn prewarm_beam_slices_parallel(
         &self,
         atoms: &dreamvm_core_word::AtomTable,
@@ -5620,6 +5663,7 @@ impl CodeServer {
 
         // Run narrow load-time `-behaviour` / `@behaviour` callback verification (`<= 50 µs`)
         // outside `init:boot/1` whenever `"Attr"` declares at least one behaviour!
+        #[cfg(feature = "loader")]
         if !self.boot_in_progress() {
             if module.type_table.has_declared_behaviours_fast() {
                 let beh_warnings = type_table::validate_module_behaviours(

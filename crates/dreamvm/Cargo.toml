@@ -15,16 +15,16 @@ aot = ["beam-core", "dep:dreamvm-core-jit", "dreamvm-core-jit/aot-runtime"]
 jit = ["aot", "dreamvm-core-jit/jit"]
 fiber = []
 ets = ["dep:dreamvm-ets"]
-fs = ["dep:dreamvm-bif-file"]
-net = ["dep:dreamvm-bif-inet"]
-ports = ["dep:dreamvm-port"]
-crypto = ["dep:dreamvm-bif-crypto"]
-asn1 = ["dep:dreamvm-bif-asn1"]
+fs = ["dep:dreamvm-bif-io", "dreamvm-bif-io/fs"]
+net = ["dep:dreamvm-bif-io", "dreamvm-bif-io/net"]
+ports = ["dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
+crypto = ["dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/crypto"]
+asn1 = ["dreamvm-bif-stdlib/asn1"]
 tls = ["asn1"]
-password = ["dep:dreamvm-bif-password"]
-json = ["dep:dreamvm-bif-jiffy"]
-zstd = ["dep:dreamvm-bif-zstd"]
-os-mon = ["dep:dreamvm-bif-os-mon"]
+password = ["dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/password"]
+json = ["dreamvm-bif-stdlib/json"]
+zstd = ["dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/zstd"]
+os-mon = ["dep:dreamvm-bif-io", "dreamvm-bif-io/os-mon"]
 rustler-compat = []
 logging = ["dep:dreamvm-logging"]
 distribution = []
@@ -57,22 +57,14 @@ server = [
 ]
 test-observability = []
 c-openssl = ["crypto", "dreamvm-bif-crypto/c-openssl"]
-c-pcre2 = ["dreamvm-bif-erlang/c-pcre2"]
+c-pcre2 = ["dreamvm-bif-stdlib/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
 ciborium = { workspace = true }
-dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1", optional = true }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", optional = true }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-bif-file = { path = "../dreamvm-bif-file", optional = true }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
-dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy", optional = true }
-dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
-dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
-dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", optional = true }
-dreamvm-bif-password = { path = "../dreamvm-bif-password", optional = true }
-dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd", optional = true }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, features = ["regex"] }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }
@@ -82,8 +74,6 @@ dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, opt
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
-dreamvm-os-signal = { workspace = true }
-dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
