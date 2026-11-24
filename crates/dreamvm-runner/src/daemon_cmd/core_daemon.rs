@@ -1031,7 +1031,7 @@ fn assemble_core_init_args(
 
     let mut boot_args = Vec::new();
     for (name, values) in pairs {
-        if name.starts_with('-') && name.len() > 1 {
+        if name.starts_with('-') {
             boot_args.push(name);
             boot_args.extend(values);
         }
@@ -1159,24 +1159,31 @@ type InitFlagGroup = (String, Vec<Vec<String>>);
 /// the Rust `code` intercepts that read `-root` and `-elixir_root`.
 fn init_flag_groups(boot_args: &[String]) -> (Vec<InitFlagGroup>, Vec<String>) {
     let mut groups: Vec<InitFlagGroup> = Vec::new();
+    let mut plain_args: Vec<String> = Vec::new();
     let mut at = 0;
     while at < boot_args.len() {
         let arg = boot_args[at].as_str();
         if arg == "-extra" {
-            return (groups, boot_args[at + 1..].to_vec());
+            plain_args.extend(boot_args[at + 1..].iter().cloned());
+            return (groups, plain_args);
+        }
+        if arg == "-S" && !boot_args[at + 1..].iter().any(|value| value == "--") {
+            return (groups, plain_args);
         }
         let values_end = boot_args[at + 1..]
             .iter()
             .position(|value| value.starts_with('-'))
             .map_or(boot_args.len(), |offset| at + 1 + offset);
-        if let Some(flag) = arg.strip_prefix('-')
-            && !matches!(flag, "s" | "run" | "eval" | "S" | "-" | "")
+        if arg == "--" {
+            plain_args.extend(boot_args[at + 1..values_end].iter().cloned());
+        } else if let Some(flag) = arg.strip_prefix('-')
+            && !matches!(flag, "s" | "run" | "eval" | "S" | "-")
         {
             append_init_flag_group(&mut groups, flag, boot_args[at + 1..values_end].to_vec());
         }
         at = values_end;
     }
-    (groups, Vec::new())
+    (groups, plain_args)
 }
 
 fn append_init_flag_group(list: &mut Vec<InitFlagGroup>, key: &str, vals: Vec<String>) {

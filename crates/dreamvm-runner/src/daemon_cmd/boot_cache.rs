@@ -57,6 +57,7 @@ pub(super) struct ParsedBootArgs {
     pub(super) raw_flags: Vec<(String, Vec<String>)>,
     pub(super) start_instructions: Vec<ErlStartInstruction>,
     pub(super) plain_args: Vec<String>,
+    pub(super) empty_terminal_s: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +258,7 @@ pub(super) fn parse_boot_args_for_cache(boot_args: &[String]) -> ParsedBootArgs 
     let mut raw_flags: Vec<(String, Vec<String>)> = Vec::new();
     let mut start_instructions: Vec<ErlStartInstruction> = Vec::new();
     let mut plain_args: Vec<String> = Vec::new();
+    let mut empty_terminal_s = false;
 
     let mut i = 0usize;
     while i < boot_args.len() {
@@ -304,46 +306,41 @@ pub(super) fn parse_boot_args_for_cache(boot_args: &[String]) -> ParsedBootArgs 
             continue;
         }
         if tok == "-S" {
-            let has_end = boot_args[i + 1..]
-                .iter()
-                .take_while(|a| a.as_str() != "-extra")
-                .any(|a| a.as_str() == "--");
+            let has_end = boot_args[i + 1..].iter().any(|a| a.as_str() == "--");
             if has_end {
                 let (vals, next) = collect_flag_values(boot_args, i + 1);
                 raw_flags.push(("S".to_owned(), vals));
                 i = next;
-            } else {
-                let mut end = i + 1;
-                let mut rest = Vec::new();
-                while end < boot_args.len() && boot_args[end].as_str() != "-extra" {
-                    let arg = boot_args[end].as_str();
-                    if arg == "\\--" {
-                        rest.push("--".to_owned());
-                    } else if arg != "--" {
-                        rest.push(arg.to_owned());
-                    }
-                    end += 1;
-                }
-                if let Some(module) = rest.first() {
-                    let function = rest.get(1).cloned().unwrap_or_else(|| "start".to_owned());
-                    let args = if rest.len() > 2 {
-                        rest[2..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    start_instructions.push(ErlStartInstruction::TerminalS {
-                        module: module.clone(),
-                        function,
-                        args,
-                    });
-                }
-                i = end;
+                continue;
             }
-            continue;
+            let rest: Vec<String> = boot_args[i + 1..]
+                .iter()
+                .map(|arg| {
+                    if arg == "\\--" {
+                        "--".to_owned()
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect();
+            if let Some(module) = rest.first() {
+                let function = rest.get(1).cloned().unwrap_or_else(|| "start".to_owned());
+                let args = if rest.len() > 2 {
+                    rest[2..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                start_instructions.push(ErlStartInstruction::TerminalS {
+                    module: module.clone(),
+                    function,
+                    args,
+                });
+            } else {
+                empty_terminal_s = true;
+            }
+            break;
         }
-        if let Some(flag_name) = tok.strip_prefix('-')
-            && !flag_name.is_empty()
-        {
+        if let Some(flag_name) = tok.strip_prefix('-') {
             let (vals, next) = collect_flag_values(boot_args, i + 1);
             raw_flags.push((flag_name.to_owned(), vals));
             i = next;
@@ -357,6 +354,7 @@ pub(super) fn parse_boot_args_for_cache(boot_args: &[String]) -> ParsedBootArgs 
         raw_flags,
         start_instructions,
         plain_args,
+        empty_terminal_s,
     }
 }
 
@@ -367,7 +365,7 @@ fn collect_flag_values(boot_args: &[String], mut i: usize) -> (Vec<String>, usiz
         if tok == "--" {
             return (vals, i + 1);
         }
-        if tok == "-extra" || (tok.starts_with('-') && tok.len() > 1) {
+        if tok == "-extra" || tok.starts_with('-') {
             break;
         }
         vals.push(boot_args[i].clone());
@@ -466,6 +464,9 @@ pub(super) fn select_boot_cache(
     }
 
     let parsed = parse_boot_args_for_cache(boot_args);
+    if parsed.empty_terminal_s {
+        return None;
+    }
     let embedded_elixir_ebin = Path::new(EMBEDDED_ELIXIR_ROOT)
         .join("lib")
         .join("elixir")
@@ -769,26 +770,40 @@ mod tests {
     #[test]
     fn parse_boot_args_keeps_pre_extra_plain_args_lone_dash_and_terminal_s() {
         let args: Vec<String> = [
-            "-noshell", "--", "alpha", "-", "beta", "-S", "my_tool", "run", "arg1", "\\--", "arg2",
+            "-noshell", "--", "alpha", "-", "beta", "-S", "my_tool", "run", "arg1", "\\--",
+            "-extra", "arg2",
         ]
         .into_iter()
         .map(str::to_owned)
         .collect();
 
         let parsed = parse_boot_args_for_cache(&args);
-        assert_eq!(parsed.raw_flags, vec![("noshell".to_owned(), vec![])]);
         assert_eq!(
-            parsed.plain_args,
-            vec!["alpha".to_owned(), "-".to_owned(), "beta".to_owned()]
+            parsed.raw_flags,
+            vec![
+                ("noshell".to_owned(), vec![]),
+                ("".to_owned(), vec!["beta".to_owned()]),
+            ]
         );
+        assert_eq!(parsed.plain_args, vec!["alpha".to_owned()]);
+        assert!(!parsed.empty_terminal_s);
         assert_eq!(
             parsed.start_instructions,
             vec![ErlStartInstruction::TerminalS {
                 module: "my_tool".to_owned(),
                 function: "run".to_owned(),
-                args: vec!["arg1".to_owned(), "--".to_owned(), "arg2".to_owned()],
+                args: vec![
+                    "arg1".to_owned(),
+                    "--".to_owned(),
+                    "-extra".to_owned(),
+                    "arg2".to_owned(),
+                ],
             }]
         );
+
+        let bare_s = parse_boot_args_for_cache(&["-noshell".to_owned(), "-S".to_owned()]);
+        assert!(bare_s.empty_terminal_s);
+        assert!(bare_s.start_instructions.is_empty());
     }
 
     #[test]

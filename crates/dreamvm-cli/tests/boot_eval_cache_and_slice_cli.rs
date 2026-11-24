@@ -373,9 +373,20 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
         r#"["alpha","beta"]"#
     );
 
-    // 2. Terminal `-S Mod Fun` passes a single charlist list argument (arity 1).
+    // 2. Terminal `-S Mod Fun` passes a single charlist list argument (arity 1)
+    // and consumes trailing `-extra` literally into the `-S` arg list.
     let term_s = Command::new(DREAMVM_BIN)
-        .args(["erl", "-noshell", "-S", "init", "get_status"])
+        .args([
+            "erl",
+            "-noshell",
+            "--",
+            "plain1",
+            "-S",
+            "init",
+            "get_status",
+            "-extra",
+            "foo",
+        ])
         .env("XDG_CACHE_HOME", cache_home.path())
         .env_remove("DREAM_NO_BOOT_CACHE")
         .output()
@@ -383,8 +394,34 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
     assert!(!term_s.status.success());
     let term_s_err = String::from_utf8_lossy(&term_s.stderr);
     assert!(
-        term_s_err.contains("init:get_status/1"),
-        "expected arity-1 -S call in stderr: {term_s_err}"
+        term_s_err.contains("init:get_status/1") && term_s_err.contains(r#"[["-extra","foo"]]"#),
+        "expected arity-1 -S call with literal [\"-extra\",\"foo\"] in stderr: {term_s_err}"
+    );
+
+    // 2b. Lone `-` before `-extra` is empty-atom flag `''`, leaving pre-`-` tokens in plain args.
+    let lone_dash = Command::new(DREAMVM_BIN)
+        .args([
+            "erl",
+            "-noshell",
+            "--",
+            "alpha",
+            "-",
+            "beta",
+            "-eval",
+            r#"io:format("~p|~p~n", [init:get_plain_arguments(), init:get_argument('')]), halt(0)."#,
+        ])
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAM_NO_BOOT_CACHE")
+        .output()
+        .expect("run lone dash");
+    assert!(
+        lone_dash.status.success(),
+        "lone dash failed: {}",
+        String::from_utf8_lossy(&lone_dash.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&lone_dash.stdout).trim(),
+        r#"["alpha"]|{ok,[["beta"]]}"#
     );
 
     // 3. `-home <DIR>` with `.erlang` bypasses boot cache and evaluates `.erlang`.
