@@ -5295,6 +5295,16 @@ pub fn try_eval_port_bif<'code>(
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
             }
+            if kctx.events.is_empty()
+                && *kctx.gates == 0
+                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
+                && let Some(msgs) = slot.try_drain_messages_only()
+            {
+                for payload in msgs {
+                    let msg_w = env.materialize_message(payload);
+                    env.mailbox.push_back(msg_w);
+                }
+            }
             match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
@@ -5321,6 +5331,16 @@ pub fn try_eval_port_bif<'code>(
             );
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
+            }
+            if kctx.events.is_empty()
+                && *kctx.gates == 0
+                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
+                && let Some(msgs) = slot.try_drain_messages_only()
+            {
+                for payload in msgs {
+                    let msg_w = env.materialize_message(payload);
+                    env.mailbox.push_back(msg_w);
+                }
             }
             match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
@@ -5357,6 +5377,16 @@ pub fn try_eval_port_bif<'code>(
             );
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
+            }
+            if kctx.events.is_empty()
+                && *kctx.gates == 0
+                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
+                && let Some(msgs) = slot.try_drain_messages_only()
+            {
+                for payload in msgs {
+                    let msg_w = env.materialize_message(payload);
+                    env.mailbox.push_back(msg_w);
+                }
             }
             match res {
                 Ok(out_bytes) if subs.port_control_returns_binary(port_w) => {
@@ -5400,6 +5430,16 @@ pub fn try_eval_port_bif<'code>(
             let res = subs.port_call(port_w, cmd, &bytes);
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
+            }
+            if kctx.events.is_empty()
+                && *kctx.gates == 0
+                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
+                && let Some(msgs) = slot.try_drain_messages_only()
+            {
+                for payload in msgs {
+                    let msg_w = env.materialize_message(payload);
+                    env.mailbox.push_back(msg_w);
+                }
             }
             match res {
                 Ok(out_bytes) => match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
@@ -13354,7 +13394,11 @@ impl SimCluster {
     ) -> RawWord {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let (sched_id, pid, slot_idx) = if mem_opts.system {
+            self.dir.reserve_pid_local_or_round_robin(0)
+        } else {
+            self.dir.reserve_pid_round_robin()
+        };
         if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir.slot_for_pid(pid)) {
             slot.set_initial_call(mod_atom, fun_atom, arity);
         }
@@ -13734,11 +13778,19 @@ impl SimCluster {
             };
             let mut moved_to_on_load = false;
             if let Some(bytes) = self.code_server.fetch_autoload_bytes(mod_atom, &mod_name) {
-                match dreamvm_core_code::beam_loader::load_beam_module_with(
-                    &bytes,
-                    &self.atoms,
-                    self.code_server.load_options(),
-                ) {
+                let load_opts = self.code_server.load_options();
+                let decoded = self
+                    .code_server
+                    .take_prelowered_for_bytes(&bytes, load_opts)
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        dreamvm_core_code::beam_loader::load_beam_module_with(
+                            &bytes,
+                            &self.atoms,
+                            load_opts,
+                        )
+                    });
+                match decoded {
                     Ok(code_mod) => {
                         if code_mod.name_atom != mod_atom {
                             self.code_server.mark_autoload_failed(mod_atom);
@@ -14328,9 +14380,245 @@ fn actor_holds_code_gen(cs: &CodeServer, actor: &Actor, mod_atom: u32, code_gen:
 
 const NO_HALT_STATUS: i64 = i64::MIN;
 
-/// Production multi-scheduler runtime spawning `N` real OS worker threads, each owning a
-/// shard-local `SchedulerShard` and waking via `SchedulerDoorbell` on cross-scheduler MPSC
-/// spawns/signals, with lock-free `CodeServer` snapshot publishing and per-thread JIT runners.
+struct PoolWorkerHandles {
+    shutdown: bool,
+    handles: Vec<JoinHandle<()>>,
+}
+
+struct PoolWorkerSpawner {
+    count: usize,
+    reduction_budget: u32,
+    dir: Arc<PidSlotDirectory>,
+    atoms: Arc<AtomTable>,
+    flight_ring: Arc<FlightRing>,
+    default_gates: Arc<AtomicU32>,
+    latest_cs: Arc<RwLock<Arc<CodeServer>>>,
+    cs_version: Arc<AtomicU64>,
+    code_coord: Arc<Mutex<Vec<ActiveOnLoad>>>,
+    has_active_on_loads: Arc<AtomicBool>,
+    beam_factory: Arc<RwLock<Option<CustomBeamFactory>>>,
+    factory_version: Arc<AtomicU64>,
+    halt_status: Arc<AtomicI64>,
+    target_actor: Arc<AtomicU64>,
+    done_pair: Arc<(Mutex<()>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    results: SharedCompletedRecords,
+    state: Mutex<PoolWorkerHandles>,
+}
+
+impl PoolWorkerSpawner {
+    fn spawn_worker(&self, i: usize) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown || !self.dir.shards[i].mark_worker_started() {
+            return;
+        }
+        let count = self.count;
+        let reduction_budget = self.reduction_budget;
+        let dir_c = Arc::clone(&self.dir);
+        let init_cs = Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()));
+        let latest_cs_c = Arc::clone(&self.latest_cs);
+        let cs_ver_c = Arc::clone(&self.cs_version);
+        let coord_c = Arc::clone(&self.code_coord);
+        let has_on_loads_c = Arc::clone(&self.has_active_on_loads);
+        let factory_c = Arc::clone(&self.beam_factory);
+        let factory_ver_c = Arc::clone(&self.factory_version);
+        let halt_c = Arc::clone(&self.halt_status);
+        let target_c = Arc::clone(&self.target_actor);
+        let done_c = Arc::clone(&self.done_pair);
+        let atoms_c = Arc::clone(&self.atoms);
+        let ring_c = Arc::clone(&self.flight_ring);
+        let gates_c = Arc::clone(&self.default_gates);
+        let shutdown_c = Arc::clone(&self.shutdown);
+        let results_c = Arc::clone(&self.results);
+        let handle = thread::Builder::new()
+            .name(format!("dream-sched-{i}"))
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(move || {
+                let mut shard = SchedulerShard::with_observability(
+                    i as u16,
+                    dir_c.current_clock_ms(),
+                    Arc::clone(&dir_c),
+                    init_cs,
+                    Arc::clone(&atoms_c),
+                    ring_c,
+                    gates_c,
+                    Some(Arc::clone(&results_c)),
+                );
+                shard.code_publication = Some(CodePublication {
+                    latest: Arc::clone(&latest_cs_c),
+                    version: Arc::clone(&cs_ver_c),
+                    seen: 0,
+                });
+                dreamvm_core_actor::kernel::scheduler_thread::enter(i as u32 + 1);
+                let mut local_factory_ver = 0u64;
+                let mut local_subs_epoch = 0u64;
+                let mut local_runner: Option<CustomBeamRunner> = None;
+                let mut code_ev_buf: Vec<(u8, u32, bool)> = Vec::with_capacity(8);
+
+                while !shutdown_c.load(Ordering::Acquire) {
+                    let se = dir_c.subsystems_epoch();
+                    if se != local_subs_epoch {
+                        if let Some(subs) = dir_c.subsystems() {
+                            subs.on_scheduler_thread_start(i as u16);
+                        }
+                        local_subs_epoch = se;
+                    }
+
+                    let fv = factory_ver_c.load(Ordering::Acquire);
+                    if fv != local_factory_ver {
+                        local_runner = factory_c
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .map(|f| f());
+                        local_factory_ver = fv;
+                    }
+
+                    shard.refresh_code_view();
+
+                    if dir_c.shards[i].has_pending_code_events() {
+                        shard.refresh_code_view();
+                        code_ev_buf.clear();
+                        dir_c.shards[i].drain_code_events(&mut code_ev_buf);
+                        for &(kind, mod_atom, flag) in &code_ev_buf {
+                            match kind {
+                                0 => shard.wake_autoload_waiters(mod_atom, flag),
+                                1 => shard.wake_load_binary_waiters(mod_atom, flag),
+                                _ => shard.wake_on_load_waiters(mod_atom),
+                            }
+                        }
+                    }
+
+                    if shard.code_server.resources.pending_count() > 0 {
+                        drain_resource_finalizers(&dir_c, &shard.code_server.resources);
+                    }
+
+                    let next_bif = dir_c.next_bif_timer_deadline_ms();
+                    let next_local = shard.timer_wheel.next_deadline_hint_ms;
+                    if next_bif != u64::MAX || next_local != u64::MAX {
+                        let now_ms = dir_c.current_clock_ms();
+                        if next_bif <= now_ms {
+                            let _ = dir_c.advance_bif_timers_to(now_ms);
+                        }
+                        if next_local <= now_ms {
+                            shard.advance_timers_to(now_ms);
+                        }
+                    }
+
+                    let prev_terminated = shard.terminated_count;
+                    let stepped = shard.step_one_turn_with(
+                        reduction_budget,
+                        local_runner
+                            .as_deref_mut()
+                            .map(|r| r as &mut CustomBeamFn<'_>),
+                    );
+
+                    if let Some(code) = shard.halt_status {
+                        let _ = halt_c.compare_exchange(
+                            NO_HALT_STATUS,
+                            i64::from(code),
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                        let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
+                        done_c.1.notify_all();
+                    }
+
+                    if shard.terminated_count != prev_terminated {
+                        let tgt = target_c.load(Ordering::Acquire);
+                        if tgt != 0
+                            && results_c
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(RawWord(tgt))
+                                .is_some()
+                        {
+                            let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
+                            done_c.1.notify_all();
+                        }
+                    }
+
+                    let needs_code_service = !shard.autoload_waiters.is_empty()
+                        || shard.deferred_spawns.iter().any(|&(m, _)| {
+                            !(shard.code_server.get_active(m).is_none()
+                                && shard.code_server.has_pending_on_load(m))
+                        })
+                        || shard.code_server.has_staged_binary_loads()
+                        || shard.code_server.has_staged_code_ops()
+                        || has_on_loads_c.load(Ordering::Acquire);
+
+                    if needs_code_service {
+                        pool_service_code_traps(
+                            &mut shard,
+                            &dir_c,
+                            &atoms_c,
+                            &latest_cs_c,
+                            &cs_ver_c,
+                            &coord_c,
+                            &has_on_loads_c,
+                            &results_c,
+                        );
+                    }
+
+                    if stepped || shard.has_work() {
+                        continue;
+                    }
+
+                    if count > 1 && !dir_c.statistics.msacc_enabled() {
+                        let mut woke_on_spin = false;
+                        for _ in 0..32 {
+                            core::hint::spin_loop();
+                            if shard.has_work()
+                                || dir_c.shards[i].has_pending_code_events()
+                                || shutdown_c.load(Ordering::Relaxed)
+                            {
+                                woke_on_spin = true;
+                                break;
+                            }
+                        }
+                        if woke_on_spin {
+                            continue;
+                        }
+                    }
+
+                    if shard.code_server.resources.pending_count() > 0 {
+                        drain_resource_finalizers(&dir_c, &shard.code_server.resources);
+                    }
+
+                    let wheel_min = shard.timer_wheel.earliest_active_deadline();
+                    dir_c.shards[i].set_timer_wheel_deadline_hint(wheel_min.unwrap_or(u64::MAX));
+                    let earliest = match (wheel_min, dir_c.earliest_bif_timer_deadline()) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let wait_ms = if let Some(d) = earliest {
+                        let now_ms = dir_c.current_clock_ms();
+                        if d <= now_ms {
+                            continue;
+                        }
+                        d.saturating_sub(now_ms).clamp(1, 25)
+                    } else {
+                        25
+                    };
+                    dir_c.shards[i].park(
+                        Duration::from_millis(wait_ms),
+                        dir_c.statistics.msacc_enabled(),
+                    );
+                }
+                shard.slots.clear();
+                if let Some(subs) = dir_c.subsystems() {
+                    subs.on_scheduler_thread_stop(i as u16);
+                }
+            })
+            .expect("spawn scheduler OS thread");
+        guard.handles.push(handle);
+    }
+}
+
+/// Production multi-scheduler runtime spawning `dream-sched-0` eagerly and secondary
+/// `dream-sched-1..N` OS worker threads lazily on first work routed to each shard.
 pub struct MultiSchedulerPool {
     pub code_server: Arc<CodeServer>,
     pub atoms: Arc<AtomTable>,
@@ -14347,7 +14635,7 @@ pub struct MultiSchedulerPool {
     done_pair: Arc<(Mutex<()>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     results: SharedCompletedRecords,
-    workers: Vec<JoinHandle<()>>,
+    worker_spawner: Arc<PoolWorkerSpawner>,
 }
 
 impl MultiSchedulerPool {
@@ -14380,212 +14668,44 @@ impl MultiSchedulerPool {
         let shutdown = Arc::new(AtomicBool::new(false));
         let results: SharedCompletedRecords = Arc::default();
 
-        let mut workers = Vec::with_capacity(count);
-        for i in 0..count {
-            let dir_c = Arc::clone(&dir);
-            let cs_c = Arc::clone(&code_server);
-            let latest_cs_c = Arc::clone(&latest_cs);
-            let cs_ver_c = Arc::clone(&cs_version);
-            let coord_c = Arc::clone(&code_coord);
-            let has_on_loads_c = Arc::clone(&has_active_on_loads);
-            let factory_c = Arc::clone(&beam_factory);
-            let factory_ver_c = Arc::clone(&factory_version);
-            let halt_c = Arc::clone(&halt_status);
-            let target_c = Arc::clone(&target_actor);
-            let done_c = Arc::clone(&done_pair);
-            let atoms_c = Arc::clone(&atoms);
-            let ring_c = Arc::clone(&flight_ring);
-            let gates_c = Arc::clone(&default_gates);
-            let shutdown_c = Arc::clone(&shutdown);
-            let results_c = Arc::clone(&results);
-            let handle = thread::Builder::new()
-                .name(format!("dream-sched-{i}"))
-                .stack_size(crate::BEAM_INTERP_STACK_SIZE)
-                .spawn(move || {
-                    let mut shard = SchedulerShard::with_observability(
-                        i as u16,
-                        dir_c.current_clock_ms(),
-                        Arc::clone(&dir_c),
-                        cs_c,
-                        Arc::clone(&atoms_c),
-                        ring_c,
-                        gates_c,
-                        Some(Arc::clone(&results_c)),
-                    );
-                    shard.code_publication = Some(CodePublication {
-                        latest: Arc::clone(&latest_cs_c),
-                        version: Arc::clone(&cs_ver_c),
-                        seen: 1,
-                    });
-                    dreamvm_core_actor::kernel::scheduler_thread::enter(i as u32 + 1);
-                    let mut local_factory_ver = 0u64;
-                    let mut local_subs_epoch = 0u64;
-                    let mut local_runner: Option<CustomBeamRunner> = None;
-                    let mut code_ev_buf: Vec<(u8, u32, bool)> = Vec::with_capacity(8);
+        let worker_spawner = Arc::new(PoolWorkerSpawner {
+            count,
+            reduction_budget,
+            dir: Arc::clone(&dir),
+            atoms: Arc::clone(&atoms),
+            flight_ring: Arc::clone(&flight_ring),
+            default_gates: Arc::clone(&default_gates),
+            latest_cs: Arc::clone(&latest_cs),
+            cs_version: Arc::clone(&cs_version),
+            code_coord: Arc::clone(&code_coord),
+            has_active_on_loads,
+            beam_factory: Arc::clone(&beam_factory),
+            factory_version: Arc::clone(&factory_version),
+            halt_status: Arc::clone(&halt_status),
+            target_actor: Arc::clone(&target_actor),
+            done_pair: Arc::clone(&done_pair),
+            shutdown: Arc::clone(&shutdown),
+            results: Arc::clone(&results),
+            state: Mutex::new(PoolWorkerHandles {
+                shutdown: false,
+                handles: Vec::with_capacity(count.min(4)),
+            }),
+        });
 
-                    while !shutdown_c.load(Ordering::Acquire) {
-                        let se = dir_c.subsystems_epoch();
-                        if se != local_subs_epoch {
-                            if let Some(subs) = dir_c.subsystems() {
-                                subs.on_scheduler_thread_start(i as u16);
-                            }
-                            local_subs_epoch = se;
-                        }
-
-                        let fv = factory_ver_c.load(Ordering::Acquire);
-                        if fv != local_factory_ver {
-                            local_runner = factory_c
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_ref()
-                                .map(|f| f());
-                            local_factory_ver = fv;
-                        }
-
-                        shard.refresh_code_view();
-
-                        if dir_c.shards[i].has_pending_code_events() {
-                            shard.refresh_code_view();
-                            code_ev_buf.clear();
-                            dir_c.shards[i].drain_code_events(&mut code_ev_buf);
-                            for &(kind, mod_atom, flag) in &code_ev_buf {
-                                match kind {
-                                    0 => shard.wake_autoload_waiters(mod_atom, flag),
-                                    1 => shard.wake_load_binary_waiters(mod_atom, flag),
-                                    _ => shard.wake_on_load_waiters(mod_atom),
-                                }
-                            }
-                        }
-
-                        if shard.code_server.resources.pending_count() > 0 {
-                            drain_resource_finalizers(&dir_c, &shard.code_server.resources);
-                        }
-
-                        let next_bif = dir_c.next_bif_timer_deadline_ms();
-                        let next_local = shard.timer_wheel.next_deadline_hint_ms;
-                        if next_bif != u64::MAX || next_local != u64::MAX {
-                            let now_ms = dir_c.current_clock_ms();
-                            if next_bif <= now_ms {
-                                let _ = dir_c.advance_bif_timers_to(now_ms);
-                            }
-                            if next_local <= now_ms {
-                                shard.advance_timers_to(now_ms);
-                            }
-                        }
-
-                        let prev_terminated = shard.terminated_count;
-                        let stepped = shard.step_one_turn_with(
-                            reduction_budget,
-                            local_runner
-                                .as_deref_mut()
-                                .map(|r| r as &mut CustomBeamFn<'_>),
-                        );
-
-                        if let Some(code) = shard.halt_status {
-                            let _ = halt_c.compare_exchange(
-                                NO_HALT_STATUS,
-                                i64::from(code),
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            );
-                            let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
-                            done_c.1.notify_all();
-                        }
-
-                        if shard.terminated_count != prev_terminated {
-                            let tgt = target_c.load(Ordering::Acquire);
-                            if tgt != 0
-                                && results_c
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get(RawWord(tgt))
-                                    .is_some()
-                            {
-                                let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
-                                done_c.1.notify_all();
-                            }
-                        }
-
-                        let needs_code_service = !shard.autoload_waiters.is_empty()
-                            || shard.deferred_spawns.iter().any(|&(m, _)| {
-                                !(shard.code_server.get_active(m).is_none()
-                                    && shard.code_server.has_pending_on_load(m))
-                            })
-                            || shard.code_server.has_staged_binary_loads()
-                            || shard.code_server.has_staged_code_ops()
-                            || has_on_loads_c.load(Ordering::Acquire);
-
-                        if needs_code_service {
-                            pool_service_code_traps(
-                                &mut shard,
-                                &dir_c,
-                                &atoms_c,
-                                &latest_cs_c,
-                                &cs_ver_c,
-                                &coord_c,
-                                &has_on_loads_c,
-                                &results_c,
-                            );
-                        }
-
-                        if stepped || shard.has_work() {
-                            continue;
-                        }
-
-                        if count > 1 && !dir_c.statistics.msacc_enabled() {
-                            let mut woke_on_spin = false;
-                            for _ in 0..32 {
-                                core::hint::spin_loop();
-                                if shard.has_work()
-                                    || dir_c.shards[i].has_pending_code_events()
-                                    || shutdown_c.load(Ordering::Relaxed)
-                                {
-                                    woke_on_spin = true;
-                                    break;
-                                }
-                            }
-                            if woke_on_spin {
-                                continue;
-                            }
-                        }
-
-                        if shard.code_server.resources.pending_count() > 0 {
-                            drain_resource_finalizers(&dir_c, &shard.code_server.resources);
-                        }
-
-                        let wheel_min = shard.timer_wheel.earliest_active_deadline();
-                        dir_c.shards[i]
-                            .set_timer_wheel_deadline_hint(wheel_min.unwrap_or(u64::MAX));
-                        let bif_min = dir_c.earliest_bif_timer_deadline();
-                        let earliest = match (wheel_min, bif_min) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
-                        let wait_ms = if let Some(d) = earliest {
-                            let now_ms = dir_c.current_clock_ms();
-                            if d <= now_ms {
-                                continue;
-                            }
-                            d.saturating_sub(now_ms).clamp(1, 25)
-                        } else {
-                            25
-                        };
-                        dir_c.shards[i].park(
-                            Duration::from_millis(wait_ms),
-                            dir_c.statistics.msacc_enabled(),
-                        );
-                    }
-                    // Final drain on shutdown so any remaining actors/slabs and TLS bindings drop cleanly!
-                    shard.slots.clear();
-                    if let Some(subs) = dir_c.subsystems() {
-                        subs.on_scheduler_thread_stop(i as u16);
-                    }
-                })
-                .expect("spawn scheduler OS thread");
-            workers.push(handle);
+        let spawner_cb: Arc<dyn Fn(u16) + Send + Sync> = {
+            let weak_ws = Arc::downgrade(&worker_spawner);
+            Arc::new(move |sched_id: u16| {
+                if let Some(ws) = weak_ws.upgrade()
+                    && (sched_id as usize) < ws.count
+                {
+                    ws.spawn_worker(sched_id as usize);
+                }
+            })
+        };
+        for shard_dir in &dir.shards {
+            shard_dir.set_lazy_spawner(Arc::clone(&spawner_cb));
         }
+        worker_spawner.spawn_worker(0);
 
         Self {
             code_server,
@@ -14603,7 +14723,7 @@ impl MultiSchedulerPool {
             done_pair,
             shutdown,
             results,
-            workers,
+            worker_spawner,
         }
     }
 
@@ -14711,7 +14831,7 @@ impl MultiSchedulerPool {
                 let _ = Arc::make_mut(&mut working).purge(mod_atom, |_| 0);
             }
             if let Some(epc) = mod_in.on_load_entry_pc {
-                let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
+                let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_local_or_round_robin(0);
                 self.watch_result(owner_pid);
                 let staged = Arc::make_mut(&mut working).stage_on_load(mod_in, owner_pid);
                 match staged {
@@ -14827,7 +14947,11 @@ impl MultiSchedulerPool {
     ) -> RawWord {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let (sched_id, pid, slot_idx) = if mem_opts.system {
+            self.dir.reserve_pid_local_or_round_robin(0)
+        } else {
+            self.dir.reserve_pid_round_robin()
+        };
         if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir.slot_for_pid(pid)) {
             slot.set_initial_call(mod_atom, fun_atom, arity);
         }
@@ -15112,11 +15236,20 @@ impl MultiSchedulerPool {
     }
 
     pub fn shutdown_and_join(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        let handles = {
+            let mut guard = self
+                .worker_spawner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            self.shutdown.store(true, Ordering::Release);
+            core::mem::take(&mut guard.handles)
+        };
         for shard in &self.dir.shards {
             shard.doorbell.notify();
         }
-        for handle in self.workers.drain(..) {
+        for handle in handles {
             let _ = handle.join();
         }
     }
@@ -15230,7 +15363,8 @@ fn pool_service_code_traps(
                     }
                 }
             } else if let Some(epc) = code_mod.on_load_entry_pc {
-                let (sched_id, owner_pid, slot_idx) = dir.reserve_pid_round_robin();
+                let (sched_id, owner_pid, slot_idx) =
+                    dir.reserve_pid_local_or_round_robin(shard.sched_id);
                 results
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -15346,16 +15480,20 @@ fn pool_service_code_traps(
         };
         let mut moved_to_on_load = false;
         if let Some(bytes) = working_cs.fetch_autoload_bytes(mod_atom, &mod_name) {
-            match dreamvm_core_code::beam_loader::load_beam_module_with(
-                &bytes,
-                atoms,
-                working_cs.load_options(),
-            ) {
+            let load_opts = working_cs.load_options();
+            let decoded = working_cs
+                .take_prelowered_for_bytes(&bytes, load_opts)
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, load_opts)
+                });
+            match decoded {
                 Ok(code_mod) => {
                     if code_mod.name_atom != mod_atom {
                         working_cs.mark_autoload_failed(mod_atom);
                     } else if let Some(epc) = code_mod.on_load_entry_pc {
-                        let (sched_id, owner_pid, slot_idx) = dir.reserve_pid_round_robin();
+                        let (sched_id, owner_pid, slot_idx) =
+                            dir.reserve_pid_local_or_round_robin(shard.sched_id);
                         results
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())

@@ -412,6 +412,15 @@ fn run_core_node_inner(
 
     let (init_flags, plain_args) = init_flag_groups(&boot_args);
     vm.set_init_args(init_flags, plain_args);
+    prewarm_boot_and_elixir_modules(
+        &vm,
+        &code_path,
+        &otp_root_str,
+        &boot_args,
+        launch_state.elixir_cli_startup
+            && effective_vm_args.is_none()
+            && config.code_paths.is_empty(),
+    );
     vm.boot_through_init(&boot_args)
         .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
 
@@ -1432,6 +1441,8 @@ pub(super) fn extract_async_threads(
 pub(super) fn resolved_async_threads(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
+    is_daemon: bool,
+    is_distributed: bool,
 ) -> Result<usize, DaemonError> {
     if let Some(requested) = extract_async_threads(args, effective_vm_args)? {
         if !(1..=1024).contains(&requested) {
@@ -1451,8 +1462,259 @@ pub(super) fn resolved_async_threads(
     } else {
         None
     };
-    let configured = overlay.or(inherited.as_deref());
-    Ok(configured.map_or(1, otp_async_threads_from_env))
+    if let Some(configured) = overlay.or(inherited.as_deref()) {
+        return Ok(otp_async_threads_from_env(configured));
+    }
+    if !is_daemon && !is_distributed {
+        return Ok(2.min(std::thread::available_parallelism().map_or(1, usize::from)));
+    }
+    Ok(1)
+}
+
+const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
+    "unicode_util",
+    "elixir_parser",
+    "elixir_expand",
+    "Elixir.Enum",
+    "Elixir.Kernel",
+    "erl_scan",
+    "elixir_tokenizer",
+    "epp",
+    "string",
+    "Elixir.Code",
+    "Elixir.Kernel.CLI",
+    "elixir_config",
+    "elixir_sup",
+    "elixir_code_server",
+    "elixir_erl",
+    "elixir_erl_pass",
+    "elixir_erl_var",
+    "elixir_dispatch",
+    "elixir_env",
+    "elixir_utils",
+    "elixir_interpolation",
+    "elixir_aliases",
+    "elixir_rewrite",
+    "Elixir.Application",
+    "Elixir.Supervisor",
+    "Elixir.Supervisor.Default",
+    "Elixir.Keyword",
+    "Elixir.Access",
+    "Elixir.Map",
+    "Elixir.List.Chars",
+    "Elixir.System",
+    "Elixir.IO",
+    "Elixir.Logger",
+    "Elixir.Logger.App",
+    "Elixir.Logger.Formatter",
+    "Elixir.Logger.Utils",
+    "Elixir.Regex",
+    "re",
+    "ordsets",
+    "eval_bits",
+    "erl_anno",
+    "erl_internal",
+    "elixir",
+    "Elixir.Macro.Env",
+    "Elixir.String.Tokenizer",
+    "Elixir.List.Chars.List",
+    "logger_proxy",
+    "logger_olp",
+    "queue",
+    "proplists",
+    "os",
+    "peer",
+    "beam_lib",
+    "Elixir.Module.ParallelChecker",
+    "elixir_clauses",
+    "elixir_erl_clauses",
+    "elixir_erl_for",
+];
+
+const PRELOADED_BOOT_SKIP: &[&str] = &[
+    "atomics",
+    "counters",
+    "erl_init",
+    "erl_prim_loader",
+    "erl_tracer",
+    "erlang",
+    "erts_code_purger",
+    "erts_dirty_process_signal_handler",
+    "erts_internal",
+    "erts_literal_area_collector",
+    "erts_trace_cleaner",
+    "init",
+    "persistent_term",
+    "prim_buffer",
+    "prim_eval",
+    "prim_file",
+    "prim_inet",
+    "prim_net",
+    "prim_socket",
+    "prim_tty",
+    "prim_zip",
+    "zlib",
+];
+
+fn boot_uses_standard_clean_script(boot_args: &[String]) -> bool {
+    let mut it = boot_args
+        .iter()
+        .map(String::as_str)
+        .take_while(|&a| a != "-extra");
+    while let Some(tok) = it.next() {
+        if tok == "-boot"
+            && let Some(val) = it.next()
+        {
+            let stem = Path::new(val)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(val);
+            if !matches!(stem, "no_dot_erlang" | "start_clean") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn parse_no_dot_primload_modules(script: &str, out: &mut Vec<String>) {
+    let needle = "{primLoad,";
+    let mut rest = script;
+    while let Some(pos) = rest.find(needle) {
+        rest = &rest[pos + needle.len()..];
+        let Some(start) = rest.find('[') else {
+            break;
+        };
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find(']') else {
+            break;
+        };
+        for tok in rest[..end].split(',').map(str::trim) {
+            if !tok.is_empty() && PRELOADED_BOOT_SKIP.binary_search(&tok).is_err() {
+                out.push(tok.to_owned());
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+}
+
+fn prewarm_boot_and_elixir_modules(
+    vm: &dreamvm::CoreVm,
+    code_path: &dreamvm_core_code::CodePath,
+    otp_root_str: &str,
+    boot_args: &[String],
+    include_elixir_cohort: bool,
+) {
+    if vm.code_server().is_from_boot_snapshot() {
+        return;
+    }
+    let max_workers = std::thread::available_parallelism().map_or(1, usize::from);
+    if max_workers <= 1 {
+        return;
+    }
+
+    let mut wanted: Vec<String> = Vec::with_capacity(224);
+    let mut seen = std::collections::HashSet::with_capacity(256);
+
+    if boot_uses_standard_clean_script(boot_args) {
+        let script_rel = format!(
+            "releases/{}/no_dot_erlang.script",
+            dreamvm_embedded_bundles::SUPPORTED_OTP_RELEASE
+        );
+        let script_path = Path::new(otp_root_str).join(script_rel);
+        let script_cow = code_path
+            .read_loader_virtual_file_cow(&script_path)
+            .or_else(|| {
+                std::fs::read(&script_path)
+                    .ok()
+                    .map(std::borrow::Cow::Owned)
+            });
+        if let Some(bytes) = script_cow
+            && let Ok(text) = core::str::from_utf8(&bytes)
+        {
+            let mut prim_mods = Vec::with_capacity(192);
+            parse_no_dot_primload_modules(text, &mut prim_mods);
+            for m in prim_mods {
+                if seen.insert(m.clone()) {
+                    wanted.push(m);
+                }
+            }
+        }
+    }
+
+    if include_elixir_cohort {
+        for &m in ELIXIR_STARTUP_PREWARM_COHORT {
+            if seen.insert(m.to_owned()) {
+                wanted.push(m.to_owned());
+            }
+        }
+    }
+
+    if wanted.len() < 8 {
+        return;
+    }
+
+    let mut resolved_cows: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(wanted.len());
+    for mod_name in &wanted {
+        if let Ok(Some((_, bytes))) = code_path.resolve_module_name_cow(mod_name) {
+            resolved_cows.push(bytes);
+        }
+    }
+    if resolved_cows.len() < 8 {
+        return;
+    }
+
+    let cs = vm.code_server();
+    let atoms = vm.atoms();
+    let options = cs.load_options();
+    let workers = (resolved_cows.len() / 12).clamp(2, max_workers.min(8));
+    let cursor = core::sync::atomic::AtomicUsize::new(0);
+    let slices_ref = resolved_cows.as_slice();
+
+    let batches: Vec<Vec<dreamvm_core_code::CodeModule>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            let cursor_ref = &cursor;
+            handles.push(scope.spawn(move || {
+                dreamvm_alloc::use_thread_caches();
+                let mut local = Vec::with_capacity(slices_ref.len() / workers + 2);
+                loop {
+                    let idx = cursor_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let Some(cow) = slices_ref.get(idx) else {
+                        break;
+                    };
+                    if let Ok(m) =
+                        dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options)
+                    {
+                        local.push(m);
+                    }
+                }
+                local
+            }));
+        }
+        let mut main_batch = Vec::with_capacity(slices_ref.len() / workers + 2);
+        loop {
+            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let Some(cow) = slices_ref.get(idx) else {
+                break;
+            };
+            if let Ok(m) =
+                dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options)
+            {
+                main_batch.push(m);
+            }
+        }
+        let mut all = Vec::with_capacity(workers);
+        all.push(main_batch);
+        for h in handles {
+            if let Ok(v) = h.join() {
+                all.push(v);
+            }
+        }
+        all
+    });
+
+    cs.insert_prelowered_modules(options, batches.into_iter().flatten());
 }
 
 fn otp_async_threads_from_env(value: &str) -> usize {

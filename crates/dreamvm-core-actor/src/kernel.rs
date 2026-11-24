@@ -1906,6 +1906,35 @@ impl PidSlot {
             *guard = Vec::new_in(OriginAlloc::new());
         }
     }
+
+    /// Drains queued signals in-turn iff `!is_killed` and every queued signal is an ordinary
+    /// [`SignalEnvelope::Message`] (preserving strict FIFO causal ordering with exits/monitors).
+    pub fn try_drain_messages_only(&self) -> Option<Vec<DetachedTerm>> {
+        if !self.has_signals.load(Ordering::Acquire) || self.is_killed() {
+            return None;
+        }
+        let mut guard = self.inbox.lock().unwrap();
+        if guard.is_empty()
+            || self.is_killed()
+            || !guard
+                .iter()
+                .all(|s| matches!(s, SignalEnvelope::Message { .. }))
+        {
+            return None;
+        }
+        self.pending_signals.store(0, Ordering::Release);
+        self.has_signals.store(false, Ordering::Release);
+        self.clear_dirty_queued();
+        let taken = core::mem::replace(&mut *guard, Vec::new_in(OriginAlloc::new()));
+        drop(guard);
+        let mut out = Vec::with_capacity(taken.len());
+        for sig in taken {
+            if let SignalEnvelope::Message { payload, .. } = sig {
+                out.push(payload);
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Store-buffering-safe (`SeqCst`) scheduler wakeup parker: `notify()` is a single atomic
@@ -1971,6 +2000,8 @@ pub struct SchedulerShardDir {
     /// `has_spawns`, as control work does.
     immigrants: Mutex<Vec<crate::Actor>>,
     next_timer_wheel_deadline_ms: AtomicU64,
+    worker_started: AtomicBool,
+    lazy_spawner: std::sync::OnceLock<Arc<dyn Fn(u16) + Send + Sync>>,
     pub doorbell: SchedulerDoorbell,
     /// Counters `erlang:statistics/1` reads; only this shard's scheduler writes them.
     pub stats: ShardStatistics,
@@ -2317,8 +2348,45 @@ impl SchedulerShardDir {
             control: Mutex::new(Vec::new()),
             immigrants: Mutex::new(Vec::new()),
             next_timer_wheel_deadline_ms: AtomicU64::new(u64::MAX),
+            worker_started: AtomicBool::new(false),
+            lazy_spawner: std::sync::OnceLock::new(),
             doorbell: SchedulerDoorbell::new(),
             stats: ShardStatistics::default(),
+        }
+    }
+
+    /// Marks this shard's OS worker thread as started, returning `true` on the `false -> true` transition.
+    #[inline]
+    pub fn mark_worker_started(&self) -> bool {
+        self.worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Whether this shard's OS worker thread has been started.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_worker_started(&self) -> bool {
+        self.worker_started.load(Ordering::Acquire)
+    }
+
+    /// Registers a lazy OS worker spawner invoked on first work routed to this shard.
+    pub fn set_lazy_spawner(&self, spawner: Arc<dyn Fn(u16) + Send + Sync>) {
+        let _ = self.lazy_spawner.set(spawner);
+    }
+
+    #[inline(always)]
+    pub fn ensure_worker_started(&self) {
+        if !self.worker_started.load(Ordering::Acquire) {
+            self.start_worker_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn start_worker_cold(&self) {
+        if let Some(spawner) = self.lazy_spawner.get() {
+            spawner(self.sched_id);
         }
     }
 
@@ -2476,6 +2544,7 @@ impl SchedulerShardDir {
             guard.push(req);
             self.has_spawns.store(true, Ordering::Release);
         }
+        self.ensure_worker_started();
         self.doorbell.notify();
     }
 
@@ -2491,6 +2560,7 @@ impl SchedulerShardDir {
             .unwrap_or_else(|e| e.into_inner())
             .push(item);
         self.has_spawns.store(true, Ordering::Release);
+        self.ensure_worker_started();
         self.doorbell.notify();
     }
 
@@ -2508,6 +2578,7 @@ impl SchedulerShardDir {
             .unwrap_or_else(|e| e.into_inner())
             .push(immigrant);
         self.has_spawns.store(true, Ordering::Release);
+        self.ensure_worker_started();
         self.doorbell.notify();
     }
 
@@ -2526,6 +2597,9 @@ impl SchedulerShardDir {
     }
 
     pub fn push_code_event(&self, kind: u8, mod_atom: u32, moved_to_on_load: bool) {
+        if self.lazy_spawner.get().is_some() && !self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
         {
             let mut guard = self.code_events.lock().unwrap();
             guard.push((kind, mod_atom, moved_to_on_load));
@@ -3438,6 +3512,18 @@ struct BifTimerShardInner {
 }
 
 impl BifTimerShardInner {
+    fn compact_if_needed(&mut self) {
+        if self.entries.is_empty() {
+            self.heap.clear();
+        } else if self.heap.len() > self.entries.len().saturating_mul(4).max(64) {
+            self.heap = self
+                .entries
+                .iter()
+                .map(|(&ref_id, t)| Reverse((t.deadline_ms, ref_id)))
+                .collect();
+        }
+    }
+
     fn peek_live_deadline(&mut self) -> u64 {
         while let Some(&Reverse((deadline_ms, ref_id))) = self.heap.peek() {
             if let Some(entry) = self.entries.get(&ref_id)
@@ -3885,7 +3971,9 @@ impl PidSlotDirectory {
                 let wake_idx = if self.per_shard_threads.load(Ordering::Relaxed) {
                     dest.as_pid()
                         .map(|(sched, _, _)| sched as usize)
-                        .filter(|&idx| idx < self.shards.len())
+                        .filter(|&idx| {
+                            idx < self.shards.len() && self.shards[idx].is_worker_started()
+                        })
                         .unwrap_or(0)
                 } else {
                     0
@@ -3921,6 +4009,7 @@ impl PidSlotDirectory {
             });
             if guard.entries.len() != before {
                 removed_any = true;
+                guard.compact_if_needed();
                 let live_min = guard.peek_live_deadline();
                 shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
             }
@@ -3970,6 +4059,7 @@ impl PidSlotDirectory {
         let (deadline_ms, was_earliest) = {
             let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.entries.remove(&ref_id)?;
+            guard.compact_if_needed();
             let prev_shard_min = shard.next_deadline_ms.load(Ordering::Relaxed);
             let live_min = guard.peek_live_deadline();
             shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
@@ -4008,6 +4098,7 @@ impl PidSlotDirectory {
                 }
                 Some(p) => {
                     guard.entries.retain(|_, t| t.dest != p);
+                    guard.compact_if_needed();
                 }
             }
             dropped += before.saturating_sub(guard.entries.len());
@@ -4352,6 +4443,27 @@ impl PidSlotDirectory {
     /// with a caller to fail (boot roots, `-on_load` owners, test fixtures) use this.
     pub fn reserve_pid_round_robin(&self) -> (u16, RawWord, u32) {
         self.reserve_pid_on(self.next_round_robin_scheduler())
+    }
+
+    /// Reserves a VM-owned pid on `preferred_sched` when its run queue is shallow (`<= 2`),
+    /// spilling across online peer schedulers when busy.
+    pub fn reserve_pid_local_or_round_robin(&self, preferred_sched: u16) -> (u16, RawWord, u32) {
+        let online = self.online_schedulers();
+        let target = if (preferred_sched as usize) < online
+            && self.shards[preferred_sched as usize]
+                .stats
+                .run_queue_length()
+                <= 2
+        {
+            preferred_sched
+        } else {
+            let mut pick = self.next_round_robin_scheduler();
+            if online > 1 && pick == preferred_sched {
+                pick = ((pick as usize + 1) % online) as u16;
+            }
+            pick
+        };
+        self.reserve_pid_on(target)
     }
 
     /// Reserves a pid on `sched_id` without consulting the process limit.

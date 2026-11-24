@@ -320,6 +320,7 @@ const _: () = assert!(core::mem::size_of::<TimerEntry>() == 32);
 pub struct TimerBucket {
     entries: Vec<TimerEntry>,
     free_head: u32,
+    active_in_bucket: u32,
 }
 
 /// OTP's rounding of a relative timeout onto a millisecond clock
@@ -357,9 +358,12 @@ pub mod timeout {
     }
 }
 
+const WHEEL_MASK_WORDS: usize = WHEEL_SLOTS / 64;
+
 #[derive(Clone)]
 pub struct LocalTimerWheel {
     buckets: Box<[TimerBucket; WHEEL_SLOTS]>,
+    non_empty_mask: Box<[u64; WHEEL_MASK_WORDS]>,
     pub current_ms: u64,
     pub next_deadline_hint_ms: u64,
     active_count: usize,
@@ -374,6 +378,7 @@ impl LocalTimerWheel {
             .map(|_| TimerBucket {
                 entries: Vec::new(),
                 free_head: NO_FREE,
+                active_in_bucket: 0,
             })
             .collect();
         let buckets = match buckets_vec.into_boxed_slice().try_into() {
@@ -382,6 +387,7 @@ impl LocalTimerWheel {
         };
         Self {
             buckets,
+            non_empty_mask: Box::new([0u64; WHEEL_MASK_WORDS]),
             current_ms: now_ms,
             next_deadline_hint_ms: u64::MAX,
             active_count: 0,
@@ -435,6 +441,10 @@ impl LocalTimerWheel {
         );
         let slot = (deadline_ms as usize) & WHEEL_MASK;
         let bucket = &mut self.buckets[slot];
+        if bucket.active_in_bucket == 0 {
+            self.non_empty_mask[slot >> 6] |= 1u64 << (slot & 63);
+        }
+        bucket.active_in_bucket = bucket.active_in_bucket.saturating_add(1);
         let free_idx = bucket.free_head;
         if let Some(entry) = bucket.entries.get_mut(free_idx as usize) {
             bucket.free_head = entry.next_free;
@@ -470,13 +480,18 @@ impl LocalTimerWheel {
     pub fn cancel(&mut self, token: TimerToken) -> Option<u64> {
         let (slot, idx, generation) = token.unpack();
         let now = self.now();
-        let bucket = &mut self.buckets[slot & WHEEL_MASK];
+        let slot_masked = slot & WHEEL_MASK;
+        let bucket = &mut self.buckets[slot_masked];
         let entry = bucket.entries.get_mut(idx)?;
         if entry.active != 0 && entry.generation == generation {
             let cancelled_deadline = entry.deadline_ms;
             entry.active = 0;
             entry.next_free = bucket.free_head;
             bucket.free_head = idx as u32;
+            bucket.active_in_bucket = bucket.active_in_bucket.saturating_sub(1);
+            if bucket.active_in_bucket == 0 {
+                self.non_empty_mask[slot_masked >> 6] &= !(1u64 << (slot_masked & 63));
+            }
             self.active_count = self.active_count.saturating_sub(1);
             if self.active_count == 0 {
                 self.next_deadline_hint_ms = u64::MAX;
@@ -494,10 +509,16 @@ impl LocalTimerWheel {
             return None;
         }
         let mut best = u64::MAX;
-        for bucket in self.buckets.iter() {
-            for e in &bucket.entries {
-                if e.active != 0 {
-                    best = select_unpredictable(e.deadline_ms < best, e.deadline_ms, best);
+        for (word_idx, &word) in self.non_empty_mask.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = (word_idx << 6) | bit;
+                for e in &self.buckets[slot].entries {
+                    if e.active != 0 {
+                        best = select_unpredictable(e.deadline_ms < best, e.deadline_ms, best);
+                    }
                 }
             }
         }
@@ -519,14 +540,26 @@ impl LocalTimerWheel {
                 self.current_ms + step
             };
             let slot = (tick as usize) & WHEEL_MASK;
+            let bit_mask = 1u64 << (slot & 63);
+            if (self.non_empty_mask[slot >> 6] & bit_mask) == 0 {
+                continue;
+            }
             let bucket = &mut self.buckets[slot];
+            let mut expired_in_bucket = 0u32;
             for (idx, entry) in bucket.entries.iter_mut().enumerate() {
                 if entry.active != 0 && entry.deadline_ms <= target_ms {
                     entry.active = 0;
                     entry.next_free = bucket.free_head;
                     bucket.free_head = idx as u32;
+                    expired_in_bucket += 1;
                     self.active_count = self.active_count.saturating_sub(1);
                     expired_pids.push(RawWord(entry.target_pid));
+                }
+            }
+            if expired_in_bucket > 0 {
+                bucket.active_in_bucket = bucket.active_in_bucket.saturating_sub(expired_in_bucket);
+                if bucket.active_in_bucket == 0 {
+                    self.non_empty_mask[slot >> 6] &= !bit_mask;
                 }
             }
         }
@@ -541,14 +574,30 @@ impl LocalTimerWheel {
     /// Drops active wheel timers matching `pid_filter` (`None` drops all timers on this wheel).
     pub fn clear_timers(&mut self, pid_filter: Option<RawWord>) -> usize {
         let mut dropped = 0usize;
-        for bucket in self.buckets.iter_mut() {
-            for (idx, entry) in bucket.entries.iter_mut().enumerate() {
-                if entry.active != 0 && pid_filter.is_none_or(|p| entry.target_pid == p.0) {
-                    entry.active = 0;
-                    entry.next_free = bucket.free_head;
-                    bucket.free_head = idx as u32;
-                    self.active_count = self.active_count.saturating_sub(1);
-                    dropped += 1;
+        for (word_idx, mask_word) in self.non_empty_mask.iter_mut().enumerate() {
+            let mut bits = *mask_word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = (word_idx << 6) | bit;
+                let bucket = &mut self.buckets[slot];
+                let mut cleared_in_bucket = 0u32;
+                for (idx, entry) in bucket.entries.iter_mut().enumerate() {
+                    if entry.active != 0 && pid_filter.is_none_or(|p| entry.target_pid == p.0) {
+                        entry.active = 0;
+                        entry.next_free = bucket.free_head;
+                        bucket.free_head = idx as u32;
+                        cleared_in_bucket += 1;
+                        self.active_count = self.active_count.saturating_sub(1);
+                        dropped += 1;
+                    }
+                }
+                if cleared_in_bucket > 0 {
+                    bucket.active_in_bucket =
+                        bucket.active_in_bucket.saturating_sub(cleared_in_bucket);
+                    if bucket.active_in_bucket == 0 {
+                        *mask_word &= !(1u64 << bit);
+                    }
                 }
             }
         }

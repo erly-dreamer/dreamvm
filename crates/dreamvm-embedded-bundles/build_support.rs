@@ -11,10 +11,8 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) enum OtpZipPolicy {
     /// Compress every archive entry. This remains the explicit compact opt-out.
     Deflated,
-    /// Store only the BEAM files eagerly loaded by `no_dot_erlang.script`.
-    ///
-    /// This is the measured production default; every other entry remains
-    /// Deflated.
+    /// Store the boot BEAMs (`no_dot_erlang.script` `primLoad`), `.boot` and
+    /// `.app` metadata, and the OTP startup/compiler BEAM spine uncompressed.
     BootBeamsStored,
 }
 
@@ -40,6 +38,104 @@ impl OtpZipPolicy {
     }
 }
 
+/// The source-tree packing policy for the embedded Elixir ZIP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ElixirZipPolicy {
+    /// Compress every archive entry (`DREAM_EMBED_ELIXIR_ZIP_POLICY=deflated`).
+    Deflated,
+    /// Store all `lib/*/ebin/*.{beam,app}` entries uncompressed for zero-copy startup.
+    EbinStored,
+}
+
+impl ElixirZipPolicy {
+    pub(crate) const DEFAULT: Self = Self::EbinStored;
+
+    pub(crate) fn parse(value: Option<&OsStr>) -> Result<Self, String> {
+        match value {
+            None => Ok(Self::DEFAULT),
+            Some(value) if value == "deflated" => Ok(Self::Deflated),
+            Some(value) if value == "ebin-stored" => Ok(Self::EbinStored),
+            Some(value) => Err(format!(
+                "unknown DREAM_EMBED_ELIXIR_ZIP_POLICY {value:?}; expected \"deflated\" or \"ebin-stored\""
+            )),
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deflated => "deflated",
+            Self::EbinStored => "ebin-stored",
+        }
+    }
+}
+
+/// Sorted OTP startup/eval/compiler BEAM module stems marked `Stored` alongside `no_dot_erlang`.
+pub(crate) const OTP_EXTRA_STORED_BEAM_STEMS: &[&str] = &[
+    "beam_asm",
+    "beam_dict",
+    "beam_lib",
+    "beam_validator",
+    "compile",
+    "epp",
+    "erl_anno",
+    "erl_internal",
+    "erl_lint",
+    "erl_parse",
+    "erl_scan",
+    "eval_bits",
+    "logger_olp",
+    "logger_proxy",
+    "ordsets",
+    "os",
+    "peer",
+    "proplists",
+    "queue",
+    "re",
+    "string",
+    "unicode_util",
+    "v3_core",
+];
+
+/// True when an OTP archive relative entry name is additionally `Stored` under [`OtpZipPolicy::BootBeamsStored`].
+pub(crate) fn is_otp_extra_stored_entry(name: &str) -> bool {
+    let mut parts = name.split('/');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("bin"), Some(file), None, None, None) => file.ends_with(".boot"),
+        (Some("releases"), Some(rel), Some(file), None, None) => {
+            !rel.is_empty() && file.ends_with(".boot")
+        }
+        (Some("lib"), Some(app), Some("ebin"), Some(file), None) if !app.is_empty() => {
+            if file.ends_with(".app") {
+                return true;
+            }
+            if let Some(stem) = file.strip_suffix(".beam") {
+                return app == "compiler"
+                    || app.starts_with("compiler-")
+                    || stem.starts_with("beam_ssa")
+                    || OTP_EXTRA_STORED_BEAM_STEMS.binary_search(&stem).is_ok();
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// True when an Elixir archive relative entry name is `Stored` under [`ElixirZipPolicy::EbinStored`].
+pub(crate) fn is_elixir_stored_entry(name: &str) -> bool {
+    let mut parts = name.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("lib"), Some(app), Some("ebin"), Some(file), None)
+            if !app.is_empty() && (file.ends_with(".beam") || file.ends_with(".app"))
+    )
+}
+
 /// Aggregate ZIP metadata used to identify a measured archive exactly.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MethodStats {
@@ -54,6 +150,19 @@ pub(crate) struct ArchiveStats {
     pub(crate) deflated: MethodStats,
 }
 
+pub(crate) fn archive_stamp_named(
+    script_hash: u64,
+    root: &Path,
+    version: &str,
+    licenses_mtime: u128,
+    policy_str: &str,
+) -> String {
+    format!(
+        "h{script_hash:016x}\n{}\n{version}\n{licenses_mtime}\n{policy_str}\n",
+        root.display(),
+    )
+}
+
 /// Include the policy in the incremental archive identity.
 pub(crate) fn archive_stamp(
     script_hash: u64,
@@ -62,11 +171,7 @@ pub(crate) fn archive_stamp(
     licenses_mtime: u128,
     policy: OtpZipPolicy,
 ) -> String {
-    format!(
-        "h{script_hash:016x}\n{}\n{version}\n{licenses_mtime}\n{}\n",
-        root.display(),
-        policy.as_str()
-    )
+    archive_stamp_named(script_hash, root, version, licenses_mtime, policy.as_str())
 }
 
 /// Per-application directories packed whole, beside the flat `ebin`.
@@ -105,11 +210,33 @@ pub(crate) fn pack_tree(
     archive_license_subdir: &str,
     policy: OtpZipPolicy,
 ) -> std::io::Result<Vec<u8>> {
-    let stored_entries = match policy {
+    let boot_beams = match policy {
         OtpZipPolicy::Deflated => BTreeSet::new(),
         OtpZipPolicy::BootBeamsStored => boot_resident_beams(root)?,
     };
+    pack_tree_with_selector(root, repo_licenses, archive_license_subdir, |rel, name| {
+        policy == OtpZipPolicy::BootBeamsStored
+            && (boot_beams.contains(rel) || is_otp_extra_stored_entry(name))
+    })
+}
 
+pub(crate) fn pack_elixir_tree(
+    root: &Path,
+    repo_licenses: &Path,
+    archive_license_subdir: &str,
+    policy: ElixirZipPolicy,
+) -> std::io::Result<Vec<u8>> {
+    pack_tree_with_selector(root, repo_licenses, archive_license_subdir, |_, name| {
+        policy == ElixirZipPolicy::EbinStored && is_elixir_stored_entry(name)
+    })
+}
+
+fn pack_tree_with_selector(
+    root: &Path,
+    repo_licenses: &Path,
+    archive_license_subdir: &str,
+    mut should_store: impl FnMut(&Path, &str) -> bool,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
@@ -123,7 +250,7 @@ pub(crate) fn pack_tree(
                 if ebin.is_dir() {
                     for file in sorted_dir(&ebin)? {
                         if file.is_file() {
-                            add_file(&mut zip, root, &file, &stored_entries)?;
+                            add_file_selected(&mut zip, root, &file, &mut should_store)?;
                         }
                     }
                 }
@@ -145,7 +272,7 @@ pub(crate) fn pack_tree(
                 }
                 for file in sorted_dir(&rel)? {
                     if is_boot_artifact(&file) || is_release_metadata(&file) {
-                        add_file(&mut zip, root, &file, &BTreeSet::new())?;
+                        add_file_selected(&mut zip, root, &file, &mut should_store)?;
                     }
                 }
             }
@@ -159,7 +286,7 @@ pub(crate) fn pack_tree(
                     .extension()
                     .is_some_and(|extension| extension == "boot")
                 {
-                    add_file(&mut zip, root, &file, &BTreeSet::new())?;
+                    add_file_selected(&mut zip, root, &file, &mut should_store)?;
                 }
             }
         }
@@ -287,7 +414,12 @@ pub(crate) fn classify_otp_archive_policy(bytes: &[u8]) -> Result<OtpZipPolicy, 
         .map_err(|error| format!("embedded no-dot script is not UTF-8 text: {error}"))?;
     let modules = parse_prim_load_modules(&script).map_err(|error| error.to_string())?;
     let ebin_dirs = parse_boot_paths(&script).map_err(|error| error.to_string())?;
-    let expected = boot_beam_names_from_entries(&names, &modules, &ebin_dirs)?;
+    let mut expected = boot_beam_names_from_entries(&names, &modules, &ebin_dirs)?;
+    for name in &names {
+        if is_otp_extra_stored_entry(name) {
+            expected.insert(name.clone());
+        }
+    }
     if stored != expected {
         let missing: Vec<_> = expected.difference(&stored).cloned().collect();
         let extra: Vec<_> = stored.difference(&expected).cloned().collect();
@@ -296,6 +428,38 @@ pub(crate) fn classify_otp_archive_policy(bytes: &[u8]) -> Result<OtpZipPolicy, 
         ));
     }
     Ok(OtpZipPolicy::BootBeamsStored)
+}
+
+/// Classify an Elixir archive from its actual methods and entry-name set.
+pub(crate) fn classify_elixir_archive_policy(bytes: &[u8]) -> Result<ElixirZipPolicy, String> {
+    let stats = inspect_archive(bytes)?;
+    if stats.stored.entries == 0 {
+        return Ok(ElixirZipPolicy::Deflated);
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("not a readable ZIP: {error}"))?;
+    let mut stored = BTreeSet::new();
+    let mut expected = BTreeSet::new();
+    for index in 0..archive.len() {
+        let file = archive
+            .by_index_raw(index)
+            .map_err(|error| format!("cannot inspect ZIP entry {index}: {error}"))?;
+        let name = file.name().to_string();
+        if file.compression() == zip::CompressionMethod::Stored {
+            stored.insert(name.clone());
+        }
+        if is_elixir_stored_entry(&name) {
+            expected.insert(name);
+        }
+    }
+    if stored != expected {
+        let missing: Vec<_> = expected.difference(&stored).cloned().collect();
+        let extra: Vec<_> = stored.difference(&expected).cloned().collect();
+        return Err(format!(
+            "Elixir Stored entries do not match ebin set (must be Stored: {missing:?}; unexpected Stored: {extra:?})"
+        ));
+    }
+    Ok(ElixirZipPolicy::EbinStored)
 }
 
 /// Resolve an optional explicit selector against an archive's classified bytes.
@@ -569,12 +733,21 @@ fn add_file<W: std::io::Write + std::io::Seek>(
     file: &Path,
     stored_entries: &BTreeSet<PathBuf>,
 ) -> std::io::Result<()> {
+    add_file_selected(zip, root, file, |rel, _| stored_entries.contains(rel))
+}
+
+fn add_file_selected<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    root: &Path,
+    file: &Path,
+    mut should_store: impl FnMut(&Path, &str) -> bool,
+) -> std::io::Result<()> {
     let relative = file
         .strip_prefix(root)
         .expect("file is under root")
         .to_path_buf();
     let name = relative.to_string_lossy().replace('\\', "/");
-    let method = if stored_entries.contains(&relative) {
+    let method = if should_store(&relative, &name) {
         zip::CompressionMethod::Stored
     } else {
         zip::CompressionMethod::Deflated

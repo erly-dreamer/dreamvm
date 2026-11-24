@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 #[path = "build_support.rs"]
 mod build_support;
 
-use build_support::OtpZipPolicy;
+use build_support::{ElixirZipPolicy, OtpZipPolicy};
 
 fn main() {
     // Re-run when this script, the pins, or the license dirs change.
@@ -174,6 +174,7 @@ fn embed_otp() {
 /// pin (whose mise `-otp-<major>` suffix is stripped before comparing).
 fn embed_elixir() {
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_ELIXIR_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=DREAM_EMBED_ELIXIR_ZIP_POLICY");
     println!("cargo:rerun-if-env-changed=DREAM_ELIXIR_ROOT");
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_ELIXIR_ROOT");
 
@@ -182,10 +183,19 @@ fn embed_elixir() {
         return;
     }
 
+    let requested_policy = std::env::var_os("DREAM_EMBED_ELIXIR_ZIP_POLICY")
+        .as_deref()
+        .map(|value| {
+            ElixirZipPolicy::parse(Some(value))
+                .unwrap_or_else(|error| panic!("dreamvm-embedded-bundles: {error}"))
+        });
+
     if let Some(path) = configured_archive("DREAM_EMBED_ELIXIR_ARCHIVE") {
-        install_archive(&ELIXIR, &path, None);
+        install_elixir_archive(&ELIXIR, &path, requested_policy);
         return;
     }
+
+    let policy = requested_policy.unwrap_or(ElixirZipPolicy::DEFAULT);
 
     let root = match discover_elixir_root() {
         Some(r) => r,
@@ -216,9 +226,7 @@ fn embed_elixir() {
         ),
     }
 
-    // The selective Stored policy is defined only by OTP's no-dot boot script.
-    // Elixir has no equivalent selector and remains an all-Deflated payload.
-    write_embed(&ELIXIR, &root, &version, OtpZipPolicy::Deflated);
+    write_elixir_embed(&ELIXIR, &root, &version, policy);
 }
 
 /// Pack `root` into `cfg`'s archive, short-circuiting when the cached zip's
@@ -292,6 +300,117 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPoli
         emit_size_note(cfg.kind, &zip_out);
     }
     write_if_changed(&stamp_out, want_stamp.as_bytes());
+}
+
+fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: ElixirZipPolicy) {
+    use sha2::{Digest, Sha256};
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let zip_out = out_dir.join(cfg.zip_name);
+    let sha_out = out_dir.join(format!("{}.sha256", cfg.zip_name));
+    let stamp_out = out_dir.join(cfg.stamp_name);
+
+    let script_hash = build_script_hash();
+    let licenses_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../licenses/{}", cfg.license_subdir));
+    let licenses_mtime = newest_mtime(&licenses_dir);
+    let want_stamp = build_support::archive_stamp_named(
+        script_hash,
+        root,
+        version,
+        licenses_mtime,
+        policy.as_str(),
+    );
+    let zip_ready = std::fs::metadata(&zip_out).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let sha_ready = std::fs::metadata(&sha_out).is_ok_and(|m| m.is_file() && m.len() == 32);
+    if zip_ready
+        && sha_ready
+        && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
+    {
+        println!(
+            "cargo:rustc-env=DREAM_EMBED_ELIXIR_ZIP_POLICY={}",
+            policy.as_str()
+        );
+        return;
+    }
+
+    let zip_bytes =
+        build_support::pack_elixir_tree(root, &licenses_dir, cfg.license_subdir, policy)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "dreamvm-embedded-bundles: failed to pack {} from {}: {e}",
+                    cfg.kind,
+                    root.display()
+                )
+            });
+    let digest = Sha256::digest(&zip_bytes);
+    let changed = write_if_changed(&zip_out, &zip_bytes);
+    write_if_changed(&sha_out, digest.as_slice());
+    let actual_policy = build_support::classify_elixir_archive_policy(&zip_bytes)
+        .unwrap_or_else(|error| panic!("classify {} policy: {error}", cfg.zip_name));
+    assert_eq!(
+        actual_policy, policy,
+        "{} ZIP method set does not match requested policy",
+        cfg.kind
+    );
+    if changed {
+        emit_size_note(cfg.kind, &zip_out);
+    }
+    println!(
+        "cargo:rustc-env=DREAM_EMBED_ELIXIR_ZIP_POLICY={}",
+        actual_policy.as_str()
+    );
+    write_if_changed(&stamp_out, want_stamp.as_bytes());
+}
+
+fn install_elixir_archive(
+    cfg: &EmbedConfig,
+    source: &Path,
+    requested_policy: Option<ElixirZipPolicy>,
+) {
+    use sha2::{Digest, Sha256};
+
+    println!("cargo:rerun-if-changed={}", source.display());
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let output = out_dir.join(cfg.zip_name);
+    let sha_out = out_dir.join(format!("{}.sha256", cfg.zip_name));
+    let stamp_out = out_dir.join(cfg.stamp_name);
+
+    let (bytes, _) = build_support::read_configured_archive(source).unwrap_or_else(|error| {
+        panic!(
+            "dreamvm-embedded-bundles: configured {} archive {} is invalid: {error}",
+            cfg.kind,
+            source.display()
+        )
+    });
+    let actual = build_support::classify_elixir_archive_policy(&bytes).unwrap_or_else(|error| {
+        panic!(
+            "dreamvm-embedded-bundles: configured {} archive {} has no supported policy: {error}",
+            cfg.kind,
+            source.display()
+        )
+    });
+    if let Some(req) = requested_policy
+        && req != actual
+    {
+        panic!(
+            "dreamvm-embedded-bundles: DREAM_EMBED_ELIXIR_ZIP_POLICY {} conflicts with configured archive {} ({})",
+            req.as_str(),
+            source.display(),
+            actual.as_str()
+        );
+    }
+    let digest = Sha256::digest(&bytes);
+    let changed = write_if_changed(&output, &bytes);
+    write_if_changed(&sha_out, digest.as_slice());
+    if changed {
+        emit_size_note(cfg.kind, &output);
+    }
+    println!(
+        "cargo:rustc-env=DREAM_EMBED_ELIXIR_ZIP_POLICY={}",
+        actual.as_str()
+    );
+    let _ = std::fs::remove_file(&stamp_out);
 }
 
 fn configured_archive(key: &str) -> Option<PathBuf> {

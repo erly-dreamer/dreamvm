@@ -798,7 +798,8 @@ pub struct AdaptiveBifSlot {
     packed_cost: AtomicU32,
     warmup_stage: AtomicU8,
     is_rustler_nif: AtomicBool,
-    _pad0: [u8; 2],
+    is_user_native: AtomicBool,
+    _pad0: [u8; 1],
     overrun_count: AtomicU32,
     ewma_cpu_ns: AtomicU64,
     max_cpu_ns: AtomicU64,
@@ -814,7 +815,12 @@ const _: () = assert!(core::mem::size_of::<AdaptiveBifSlot>() == 64);
 
 impl AdaptiveBifSlot {
     #[inline]
-    const fn new(initial_base: u16, is_rustler_nif: bool, dylib_gen: u32) -> Self {
+    const fn new(
+        initial_base: u16,
+        is_rustler_nif: bool,
+        is_user_native: bool,
+        dylib_gen: u32,
+    ) -> Self {
         let clamped = if initial_base == 0 {
             1
         } else if initial_base > MAX_ADAPTIVE_BIF_REDS as u16 {
@@ -826,7 +832,8 @@ impl AdaptiveBifSlot {
             packed_cost: AtomicU32::new(clamped as u32),
             warmup_stage: AtomicU8::new(0),
             is_rustler_nif: AtomicBool::new(is_rustler_nif),
-            _pad0: [0; 2],
+            is_user_native: AtomicBool::new(is_user_native),
+            _pad0: [0; 1],
             overrun_count: AtomicU32::new(0),
             ewma_cpu_ns: AtomicU64::new(0),
             max_cpu_ns: AtomicU64::new(0),
@@ -859,13 +866,20 @@ impl AdaptiveBifSlot {
         next.clamp(min_floor, MAX_ADAPTIVE_BIF_REDS as u16)
     }
 
-    fn reset_for_reload(&self, initial_base: u16, is_rustler_nif: bool, dylib_gen: u32) {
+    fn reset_for_reload(
+        &self,
+        initial_base: u16,
+        is_rustler_nif: bool,
+        is_user_native: bool,
+        dylib_gen: u32,
+    ) {
         self.packed_cost.store(
             Self::pack_cost(initial_base.clamp(1, MAX_ADAPTIVE_BIF_REDS as u16), 0),
             Ordering::Relaxed,
         );
         self.warmup_stage.store(0, Ordering::Relaxed);
         self.is_rustler_nif.store(is_rustler_nif, Ordering::Relaxed);
+        self.is_user_native.store(is_user_native, Ordering::Relaxed);
         self.overrun_count.store(0, Ordering::Relaxed);
         self.ewma_cpu_ns.store(0, Ordering::Relaxed);
         self.max_cpu_ns.store(0, Ordering::Relaxed);
@@ -905,6 +919,9 @@ impl AdaptiveBifSlot {
         max_ns: u64,
         (base_cost, per_kb_cost): (u16, u16),
     ) -> Option<FairnessWarningNotice> {
+        if !self.is_user_native.load(Ordering::Relaxed) {
+            return None;
+        }
         let ewma_cpu_us = (ewma_ns / 1_000).min(u64::from(u32::MAX)) as u32;
         if stage < WARMUP_STAGE_WARMED
             || overruns < FAIRNESS_WARN_OVERRUNS
@@ -1149,13 +1166,13 @@ static STATIC_ADAPTIVE_SLOTS: LazyLock<Box<[AdaptiveBifSlot]>> = LazyLock::new(|
     let total = base3 + INVENTORY_CORE_BIFS.len();
     let mut vec = Vec::with_capacity(total);
     for _ in 0..base3 {
-        vec.push(AdaptiveBifSlot::new(1, false, 0));
+        vec.push(AdaptiveBifSlot::new(1, false, false, 0));
     }
     for inv in INVENTORY_CORE_BIFS.iter() {
-        let is_rustler =
-            !inv.is_public && inv.wants_process && !inv.native_impl.starts_with("dreamvm-");
+        let is_user_native = !inv.native_impl.starts_with("dreamvm-");
+        let is_rustler = !inv.is_public && inv.wants_process && is_user_native;
         let base = inv.base_cost.clamp(1, MAX_ADAPTIVE_BIF_REDS) as u16;
-        vec.push(AdaptiveBifSlot::new(base, is_rustler, 0));
+        vec.push(AdaptiveBifSlot::new(base, is_rustler, is_user_native, 0));
     }
     vec.into_boxed_slice()
 });
@@ -1201,8 +1218,8 @@ impl CoreBifRegistry {
             crate_name,
             dylib_gen,
         };
-        let is_rustler =
-            !reg.is_public && reg.wants_process && !reg.native_impl.starts_with("dreamvm-");
+        let is_user_native = !crate_name.starts_with("dreamvm-");
+        let is_rustler = !reg.is_public && reg.wants_process && is_user_native;
         let init_base = reg.base_cost.clamp(1, MAX_ADAPTIVE_BIF_REDS) as u16;
         let static_slot = ALL_CORE_BIF_INDEX
             .get(&(reg.module, reg.function, arity))
@@ -1212,7 +1229,7 @@ impl CoreBifRegistry {
         let slot = if let Some(slot) = static_slot {
             table.slot_overrides.insert(slot, entry);
             if let Some(adaptive) = STATIC_ADAPTIVE_SLOTS.get(slot) {
-                adaptive.reset_for_reload(init_base, is_rustler, dylib_gen);
+                adaptive.reset_for_reload(init_base, is_rustler, is_user_native, dylib_gen);
             }
             if reg.is_public {
                 table
@@ -1230,7 +1247,7 @@ impl CoreBifRegistry {
                 *dst = entry;
             }
             if let Some(adaptive) = table.dynamic_adaptive.get(dyn_idx) {
-                adaptive.reset_for_reload(init_base, is_rustler, dylib_gen);
+                adaptive.reset_for_reload(init_base, is_rustler, is_user_native, dylib_gen);
             }
             if reg.is_public {
                 table
@@ -1247,7 +1264,10 @@ impl CoreBifRegistry {
             let new_slot = DEV_DYNAMIC_BIF_BASE + dyn_idx;
             table.dynamic_entries.push(entry);
             table.dynamic_adaptive.push(Arc::new(AdaptiveBifSlot::new(
-                init_base, is_rustler, dylib_gen,
+                init_base,
+                is_rustler,
+                is_user_native,
+                dylib_gen,
             )));
             table
                 .all_index
@@ -1489,7 +1509,7 @@ impl CoreBifRegistry {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(ext_idx)
-                .or_insert_with(|| Arc::new(AdaptiveBifSlot::new(1, false, 0)))
+                .or_insert_with(|| Arc::new(AdaptiveBifSlot::new(1, false, true, 0)))
                 .clone();
             return Some(f(&arc));
         }
@@ -1533,6 +1553,9 @@ impl CoreBifRegistry {
     pub fn mark_slot_rustler_nif(slot: usize, is_rustler_nif: bool) {
         let _ = Self::with_adaptive_slot(slot, |s| {
             s.is_rustler_nif.store(is_rustler_nif, Ordering::Relaxed);
+            if is_rustler_nif {
+                s.is_user_native.store(true, Ordering::Relaxed);
+            }
         });
     }
 
@@ -1540,8 +1563,9 @@ impl CoreBifRegistry {
     pub fn reset_slot_adaptive_state(slot: usize) {
         let _ = Self::with_adaptive_slot(slot, |s| {
             let is_rustler = s.is_rustler_nif.load(Ordering::Relaxed);
+            let is_user_native = s.is_user_native.load(Ordering::Relaxed);
             let dylib_gen = s.dylib_gen.load(Ordering::Relaxed);
-            s.reset_for_reload(1, is_rustler, dylib_gen);
+            s.reset_for_reload(1, is_rustler, is_user_native, dylib_gen);
         });
     }
 
@@ -4205,7 +4229,7 @@ mod adaptive_cost_tests {
 
     #[test]
     fn cold_start_warmup_and_steady_state_write_deadband() {
-        let slot = AdaptiveBifSlot::new(1, false, 0);
+        let slot = AdaptiveBifSlot::new(1, false, false, 0);
         // 30 us = 200 raw reductions (< 512 B updates base_cost).
         for expected_stage in 1..=WARMUP_STAGE_WARMED {
             let _ = slot.record_sample(0, 64, 30_000);
@@ -4252,7 +4276,7 @@ mod adaptive_cost_tests {
 
     #[test]
     fn bimodal_unclamped_per_kb_slope_and_two_sample_spike_rejection() {
-        let slot = AdaptiveBifSlot::new(2, false, 0);
+        let slot = AdaptiveBifSlot::new(2, false, false, 0);
         // Reject a single one-off > 4x spike (2 -> 1000), then decay cleanly if next sample is 2.
         let (base_after_one_spike, _, _, _) = slot.record_sample(0, 32, 1000 * TARGET_NS_PER_RED);
         assert_eq!(base_after_one_spike, 2);

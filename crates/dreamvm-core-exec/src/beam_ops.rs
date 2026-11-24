@@ -13084,24 +13084,25 @@ fn eval_load_binary_bif(
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
     }
 
-    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
-        &bytes,
-        atoms,
-        cs.load_options(),
-    ) {
-        Ok(loaded) => loaded,
-        // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
-        // sees an ordinary load error.
-        Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
-            let system_limit = RawWord::atom(atoms.intern("system_limit"));
-            return Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(ATOM_ERROR), system_limit],
-            ));
-        }
-        Err(_) => {
-            let badfile = RawWord::atom(atoms.intern("badfile"));
-            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+    let load_opts = cs.load_options();
+    let loaded = if let Some(pre) = cs.take_prelowered_for_bytes(&bytes, load_opts) {
+        pre
+    } else {
+        match dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, load_opts) {
+            Ok(loaded) => loaded,
+            // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
+            // sees an ordinary load error.
+            Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
+                let system_limit = RawWord::atom(atoms.intern("system_limit"));
+                return Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_ERROR), system_limit],
+                ));
+            }
+            Err(_) => {
+                let badfile = RawWord::atom(atoms.intern("badfile"));
+                return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+            }
         }
     };
     if loaded.name_atom != mod_atom {
@@ -13174,24 +13175,25 @@ fn eval_prepare_loading_bif(
         let reason = RawWord::atom(atoms.intern(reason_str));
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
     }
-    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
-        &bytes,
-        atoms,
-        cs.load_options(),
-    ) {
-        Ok(loaded) => loaded,
-        // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
-        // sees an ordinary load error.
-        Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
-            let system_limit = RawWord::atom(atoms.intern("system_limit"));
-            return Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(ATOM_ERROR), system_limit],
-            ));
-        }
-        Err(_) => {
-            let badfile = RawWord::atom(atoms.intern("badfile"));
-            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+    let load_opts = cs.load_options();
+    let loaded = if let Some(pre) = cs.take_prelowered_for_bytes(&bytes, load_opts) {
+        pre
+    } else {
+        match dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, load_opts) {
+            Ok(loaded) => loaded,
+            // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
+            // sees an ordinary load error.
+            Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
+                let system_limit = RawWord::atom(atoms.intern("system_limit"));
+                return Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_ERROR), system_limit],
+                ));
+            }
+            Err(_) => {
+                let badfile = RawWord::atom(atoms.intern("badfile"));
+                return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+            }
         }
     };
     if loaded.name_atom != mod_atom {

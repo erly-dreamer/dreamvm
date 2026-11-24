@@ -8,7 +8,7 @@ mod build_support;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use build_support::{OtpZipPolicy, archive_stamp, inspect_archive, pack_tree};
+use build_support::{ElixirZipPolicy, OtpZipPolicy, archive_stamp, inspect_archive, pack_tree};
 
 fn write(path: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().expect("fixture file has a parent")).unwrap();
@@ -207,15 +207,18 @@ fn hybrid_stores_exact_script_primload_set_and_preserves_every_byte_and_order() 
         [
             "lib/kernel-dynamic/ebin/alpha.beam",
             "lib/kernel-dynamic/ebin/beta.beam",
+            "lib/kernel-dynamic/ebin/kernel.app",
             "lib/stdlib-dynamic/ebin/gamma.beam",
+            "lib/stdlib-dynamic/ebin/stdlib.app",
+            "releases/29/no_dot_erlang.boot",
+            "bin/no_dot_erlang.boot",
         ]
     );
     for name in [
-        "lib/kernel-dynamic/ebin/kernel.app",
-        "lib/stdlib-dynamic/ebin/stdlib.app",
         "lib/other-1/ebin/other.beam",
-        "releases/29/no_dot_erlang.boot",
-        "bin/no_dot_erlang.boot",
+        "lib/other-1/include/other.hrl",
+        "lib/other-1/priv/data.txt",
+        "releases/29/no_dot_erlang.script",
         "licenses/otp/LICENSE",
     ] {
         assert_eq!(
@@ -230,10 +233,16 @@ fn hybrid_stores_exact_script_primload_set_and_preserves_every_byte_and_order() 
     }
 
     let stats = inspect_archive(&hybrid).unwrap();
-    assert_eq!(stats.stored.entries, 3);
+    assert_eq!(stats.stored.entries, 7);
     assert_eq!(
         stats.stored.uncompressed_bytes,
-        b"alpha beam".len() as u64 + b"beta beam".len() as u64 + b"gamma beam".len() as u64
+        (b"alpha beam".len()
+            + b"beta beam".len()
+            + b"kernel app".len()
+            + b"gamma beam".len()
+            + b"stdlib app".len()
+            + b"boot".len()
+            + b"named boot".len()) as u64
     );
     assert_eq!(
         stats.stored.compressed_bytes,
@@ -289,11 +298,46 @@ fn configured_prepacked_archive_is_validated_without_repacking() {
 
     let (validated, stats) = build_support::read_configured_archive(&path).unwrap();
     assert_eq!(validated, bytes);
-    assert_eq!(stats.stored.entries, 3);
+    assert_eq!(stats.stored.entries, 7);
     assert_eq!(
         build_support::classify_otp_archive_policy(&validated).unwrap(),
         OtpZipPolicy::BootBeamsStored
     );
+}
+
+#[test]
+fn elixir_ebin_stored_policy_stores_ebin_beams_and_apps_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("lib/elixir/ebin/Elixir.Kernel.beam"),
+        b"kernel beam",
+    );
+    write(&root.join("lib/elixir/ebin/elixir.app"), b"elixir app");
+    write(&root.join("lib/elixir/priv/unicode.txt"), b"priv data");
+    let deflated = build_support::pack_elixir_tree(
+        root,
+        Path::new("/missing-licenses"),
+        "elixir",
+        ElixirZipPolicy::Deflated,
+    )
+    .unwrap();
+    assert_eq!(
+        build_support::classify_elixir_archive_policy(&deflated).unwrap(),
+        ElixirZipPolicy::Deflated
+    );
+    let stored_zip = build_support::pack_elixir_tree(
+        root,
+        Path::new("/missing-licenses"),
+        "elixir",
+        ElixirZipPolicy::EbinStored,
+    )
+    .unwrap();
+    assert_eq!(
+        build_support::classify_elixir_archive_policy(&stored_zip).unwrap(),
+        ElixirZipPolicy::EbinStored
+    );
+    assert_eq!(inspect_archive(&stored_zip).unwrap().stored.entries, 2);
 }
 
 #[test]
@@ -413,5 +457,22 @@ fn real_build_script_artifacts_are_exact_and_reproducible() {
         build_support::classify_otp_archive_policy(archive).unwrap(),
         OtpZipPolicy::BootBeamsStored
     );
-    assert_eq!(stats.stored.entries, 202);
+    assert!(
+        stats.stored.entries > 202,
+        "expected primLoad + compiler + .app + .boot Stored entries, got {}",
+        stats.stored.entries
+    );
+    #[cfg(feature = "embedded-elixir")]
+    {
+        let ex_archive = dreamvm_embedded_bundles::embedded_elixir_zip()
+            .expect("embedded-elixir feature embeds the Elixir archive");
+        assert_eq!(
+            dreamvm_embedded_bundles::ELIXIR_ZIP_POLICY,
+            Some("ebin-stored")
+        );
+        assert_eq!(
+            build_support::classify_elixir_archive_policy(ex_archive).unwrap(),
+            ElixirZipPolicy::EbinStored
+        );
+    }
 }

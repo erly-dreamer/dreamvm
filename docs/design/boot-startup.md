@@ -7,8 +7,17 @@ optimization needs a current attributed cost.
 ## Current decision
 
 Keep the measured bounded Stored archive policy as the production default and
-the explicit compact all-Deflated alternative. Every runtime loads the raw BEAM
-bytes of its archive. The pre-lowered BootImage that
+the explicit compact all-Deflated alternative (`DREAM_EMBED_OTP_ZIP_POLICY=deflated`
+and `DREAM_EMBED_ELIXIR_ZIP_POLICY=deflated`). By default, `embedded_otp.zip`
+stores the `no_dot_erlang` `primLoad` BEAMs, `.boot` and `.app` files, and the
+OTP startup/compiler BEAM spine uncompressed, while `embedded_elixir.zip` stores
+its `lib/*/ebin/*.{beam,app}` entries uncompressed so `EmbeddedArchive` serves
+their byte slices zero-copy from `.rodata` without reader locks or inflation.
+Before `init:boot/1` starts, `core_daemon` lowers the resolved boot and
+eligible Elixir CLI startup cohorts in parallel across scoped workers into
+`CodeServer`'s on-demand `prelowered` cache, preserving lazy module visibility
+(`:erlang.loaded/0`, `init:fetch_loaded/0`, and `-on_load` order). The
+pre-lowered BootImage that
 [ADR 0039](../decisions/0039-canonical-pre-lowered-boot-image.md) admitted is
 retired: its measured activation regressed startup
 ([quiet-host result](../perf/runs/boot-image-cold-start-2026-07-22.md),

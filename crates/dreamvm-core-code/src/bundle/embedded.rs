@@ -20,11 +20,12 @@
 //! experiments may use standard Stored entries without changing the loader.
 //! There is no serialized-IR cache.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -33,7 +34,7 @@ use sha2::{Digest, Sha256};
 static MATERIALIZED_CACHE: RwLock<Option<HashMap<String, PathBuf>>> = RwLock::new(None);
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-use crate::archive_entry::read_archive_entry;
+use crate::archive_entry::{MAX_ARCHIVE_ENTRY_BYTES, read_archive_entry};
 use crate::code_path::{ModuleReadError, ModuleReadErrorKind, ModuleSourceKind};
 use crate::runtime_bundle::RuntimeArchiveError;
 
@@ -152,24 +153,155 @@ pub struct EmbeddedFileMetadata {
     pub mode: u32,
 }
 
-fn metadata_from_zip_file(file: zip::read::ZipFile<'_>) -> EmbeddedFileMetadata {
-    let file_type = if file.is_dir() {
-        EmbeddedFileType::Directory
-    } else {
-        EmbeddedFileType::Regular
-    };
-    let (type_bits, default_permissions) = match file_type {
-        EmbeddedFileType::Regular => (0o100000, 0o644),
-        EmbeddedFileType::Directory => (0o040000, 0o755),
-    };
-    EmbeddedFileMetadata {
-        size: if file_type == EmbeddedFileType::Regular {
-            file.size()
-        } else {
-            0
-        },
-        file_type,
-        mode: type_bits | (file.unix_mode().unwrap_or(default_permissions) & 0o777),
+#[derive(Clone, Copy, Debug)]
+struct IndexedZipEntry {
+    size: u64,
+    mode: u32,
+    is_dir: bool,
+    stored_range: Option<(usize, usize)>,
+}
+
+impl IndexedZipEntry {
+    fn to_metadata(self) -> EmbeddedFileMetadata {
+        EmbeddedFileMetadata {
+            size: if self.is_dir { 0 } else { self.size },
+            file_type: if self.is_dir {
+                EmbeddedFileType::Directory
+            } else {
+                EmbeddedFileType::Regular
+            },
+            mode: self.mode,
+        }
+    }
+}
+
+/// Lock-free central-directory index built once per [`EmbeddedArchive`].
+struct EmbeddedArchiveIndex {
+    entries: HashMap<Box<str>, IndexedZipEntry>,
+    dir_modules: HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>>,
+    dir_children: HashMap<Box<str>, Vec<Box<str>>>,
+    dir_beam_stems: HashMap<Box<str>, Vec<Box<str>>>,
+    lib_ebin_apps: Vec<Box<str>>,
+}
+
+impl EmbeddedArchiveIndex {
+    fn from_zip(zip: &mut CachedArchive, blob: &[u8]) -> Self {
+        let len = zip.len();
+        let mut entries = HashMap::with_capacity(len);
+        let mut dir_modules: HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>> = HashMap::new();
+        let mut dir_children_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut dir_stems_map: HashMap<String, Vec<Box<str>>> = HashMap::new();
+        let mut apps = BTreeSet::new();
+
+        for i in 0..len {
+            let Ok(file) = zip.by_index_raw(i) else {
+                continue;
+            };
+            let name = file.name().to_owned();
+            let is_dir = file.is_dir();
+            let size = if is_dir { 0 } else { file.size() };
+            let compressed_size = file.compressed_size();
+            let (type_bits, default_permissions) = if is_dir {
+                (0o040000, 0o755)
+            } else {
+                (0o100000, 0o644)
+            };
+            let mode = type_bits | (file.unix_mode().unwrap_or(default_permissions) & 0o777);
+            let stored_range = if !is_dir
+                && file.compression() == zip::CompressionMethod::Stored
+                && size <= MAX_ARCHIVE_ENTRY_BYTES
+                && compressed_size == size
+            {
+                usize::try_from(file.data_start()).ok().and_then(|start| {
+                    let byte_len = usize::try_from(size).ok()?;
+                    let end = start.checked_add(byte_len)?;
+                    (end <= blob.len()).then_some((start, end))
+                })
+            } else {
+                None
+            };
+            let info = IndexedZipEntry {
+                size,
+                mode,
+                is_dir,
+                stored_range,
+            };
+            entries.insert(name.clone().into_boxed_str(), info);
+
+            if is_dir {
+                let dir_key = name.trim_end_matches('/').to_owned();
+                dir_children_sets.entry(dir_key).or_default();
+            }
+
+            let trimmed = name.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                let mut parent = String::new();
+                for part in trimmed.split('/') {
+                    dir_children_sets
+                        .entry(parent.clone())
+                        .or_default()
+                        .insert(part.to_owned());
+                    if !parent.is_empty() {
+                        parent.push('/');
+                    }
+                    parent.push_str(part);
+                }
+            }
+
+            if !is_dir {
+                let (parent_dir, file_name) = match name.rsplit_once('/') {
+                    Some((d, f)) => (d, f),
+                    None => ("", name.as_str()),
+                };
+                if let Some(stem) = file_name.strip_suffix(".beam")
+                    && !stem.is_empty()
+                {
+                    dir_modules
+                        .entry(parent_dir.into())
+                        .or_default()
+                        .insert(stem.into(), info);
+                    dir_stems_map
+                        .entry(parent_dir.to_owned())
+                        .or_default()
+                        .push(stem.into());
+                }
+            }
+
+            let mut parts = name.split('/');
+            if parts.next() == Some("lib")
+                && let Some(app) = parts.next()
+                && parts.next() == Some("ebin")
+                && parts.next().is_some()
+            {
+                apps.insert(app.to_owned());
+            }
+        }
+
+        let dir_children = dir_children_sets
+            .into_iter()
+            .map(|(k, set)| {
+                (
+                    k.into_boxed_str(),
+                    set.into_iter().map(String::into_boxed_str).collect(),
+                )
+            })
+            .collect();
+        let dir_beam_stems = dir_stems_map
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort_unstable();
+                (k.into_boxed_str(), v)
+            })
+            .collect();
+        let lib_ebin_apps = apps.into_iter().map(String::into_boxed_str).collect();
+
+        Self {
+            entries,
+            dir_modules,
+            dir_children,
+            dir_beam_stems,
+            lib_ebin_apps,
+        }
     }
 }
 
@@ -194,6 +326,8 @@ pub struct EmbeddedArchive {
     /// Entry reads hold the pool mutex only for checkout and return. Each
     /// checked-out reader inflates independently. Parse failures are cached too.
     archive: Arc<OnceLock<Result<Mutex<CachedArchivePool>, CachedEmbeddedArchiveError>>>,
+    /// Lock-free lookup index populated alongside [`Self::archive`].
+    index: Arc<OnceLock<Result<EmbeddedArchiveIndex, CachedEmbeddedArchiveError>>>,
     /// Runtime layout validation is shared by every clone of this handle.
     runtime_validation: Arc<OnceLock<Result<(), RuntimeArchiveError>>>,
     /// Sorted relative application stems, reused when installing code paths.
@@ -202,6 +336,8 @@ pub struct EmbeddedArchive {
     /// Clones share this counter exactly as they share [`Self::archive`].
     #[cfg(test)]
     parse_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    poisoned: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,10 +421,13 @@ impl EmbeddedArchive {
             blob: Arc::new(bytes.into()),
             sha256: Arc::new(OnceLock::new()),
             archive: Arc::new(OnceLock::new()),
+            index: Arc::new(OnceLock::new()),
             runtime_validation: Arc::new(OnceLock::new()),
             lib_ebin_apps: Arc::new(OnceLock::new()),
             #[cfg(test)]
             parse_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            poisoned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -329,14 +468,32 @@ impl EmbeddedArchive {
     }
 
     fn archive_cell(&self) -> &Result<Mutex<CachedArchivePool>, CachedEmbeddedArchiveError> {
-        self.archive.get_or_init(|| {
-            self.parse_source_archive().map(|primary| {
-                Mutex::new(CachedArchivePool {
-                    primary,
-                    idle: Vec::new(),
-                })
+        self.archive
+            .get_or_init(|| match self.parse_source_archive() {
+                Ok(mut primary) => {
+                    let idx =
+                        EmbeddedArchiveIndex::from_zip(&mut primary, self.blob.as_ref().as_ref());
+                    let _ = self.lib_ebin_apps.set(idx.lib_ebin_apps.clone());
+                    let _ = self.index.set(Ok(idx));
+                    Ok(Mutex::new(CachedArchivePool {
+                        primary,
+                        idle: Vec::new(),
+                    }))
+                }
+                Err(error) => {
+                    let _ = self.index.set(Err(error.clone()));
+                    Err(error)
+                }
             })
-        })
+    }
+
+    #[inline]
+    fn ensure_index(&self) -> &Result<EmbeddedArchiveIndex, CachedEmbeddedArchiveError> {
+        if let Some(res) = self.index.get() {
+            return res;
+        }
+        let _ = self.archive_cell();
+        self.index.get().expect("archive_cell initializes index")
     }
 
     fn archive_pool(&self) -> Result<&Mutex<CachedArchivePool>, CachedEmbeddedArchiveAccessError> {
@@ -419,6 +576,7 @@ impl EmbeddedArchive {
             .archive_cell()
             .as_ref()
             .expect("test archive must parse before poisoning");
+        self.poisoned.store(true, Ordering::Release);
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -452,6 +610,12 @@ impl EmbeddedArchive {
     }
 
     /// Read the `.beam` bytes for `module` under the virtual code-path entry
+    /// `dir`, borrowing directly from the archive slice when stored uncompressed.
+    pub fn read_module_cow<'a>(&'a self, dir: &Path, module: &str) -> Option<Cow<'a, [u8]>> {
+        self.resolve_module_cow(dir, module).ok().flatten()
+    }
+
+    /// Read the `.beam` bytes for `module` under the virtual code-path entry
     /// `dir`, or `None` if `dir` is not an embedded virtual dir or the module is
     /// absent.
     ///
@@ -459,19 +623,92 @@ impl EmbeddedArchive {
     /// `<EMBEDDED_OTP_ROOT>/lib/kernel-11.0.1/ebin`; the in-archive entry is
     /// `lib/kernel-11.0.1/ebin/<module>.beam`.
     pub fn read_module_bytes(&self, dir: &Path, module: &str) -> Option<Vec<u8>> {
-        let entry = self.module_entry_name(dir, module)?;
-        self.read_entry(&entry)
+        self.read_module_cow(dir, module).map(Cow::into_owned)
     }
 
-    /// Typed module read used by [`crate::CodePath::resolve_module`].
-    pub(crate) fn resolve_module_bytes(
-        &self,
+    /// Zero-copy module resolution borrowing `Stored` entries directly from `self.blob`.
+    pub(crate) fn resolve_module_cow<'a>(
+        &'a self,
         dir: &Path,
         module: &str,
-    ) -> Result<Option<Vec<u8>>, ModuleReadError> {
-        let Some(entry) = self.module_entry_name(dir, module) else {
+    ) -> Result<Option<Cow<'a, [u8]>>, ModuleReadError> {
+        let Some(rel) = self.strip_root_cow(dir) else {
             return Ok(None);
         };
+        #[cfg(test)]
+        if self.poisoned.load(Ordering::Acquire) {
+            let entry = if rel.is_empty() {
+                format!("{module}.beam")
+            } else {
+                format!("{}/{module}.beam", rel.trim_end_matches('/'))
+            };
+            return Err(ModuleReadError::unavailable(
+                ModuleSourceKind::EmbeddedArchive,
+                PathBuf::from(self.root.as_ref()),
+                Some(entry),
+                "shared archive reader lock is poisoned",
+            ));
+        }
+
+        let idx = match self.ensure_index() {
+            Ok(idx) => idx,
+            Err(error) => {
+                let entry = if rel.is_empty() {
+                    format!("{module}.beam")
+                } else {
+                    format!("{}/{module}.beam", rel.trim_end_matches('/'))
+                };
+                return Err(ModuleReadError {
+                    source_kind: ModuleSourceKind::EmbeddedArchive,
+                    path: PathBuf::from(self.root.as_ref()),
+                    entry: Some(entry),
+                    kind: error.kind,
+                    detail: error.detail.clone(),
+                });
+            }
+        };
+
+        let rel_trimmed = rel.trim_end_matches('/');
+        let Some(info) = idx.dir_modules.get(rel_trimmed).and_then(|m| m.get(module)) else {
+            return Ok(None);
+        };
+        if let Some((start, end)) = info.stored_range {
+            if tracing::enabled!(target: "dreamvm_code_server::load", tracing::Level::TRACE) {
+                let entry = if rel_trimmed.is_empty() {
+                    format!("{module}.beam")
+                } else {
+                    format!("{rel_trimmed}/{module}.beam")
+                };
+                tracing::trace!(
+                    target: "dreamvm_code_server::load",
+                    module,
+                    entry,
+                    compression = "stored",
+                    compressed_bytes = info.size,
+                    uncompressed_bytes = info.size,
+                    entry_read_us = 0u128,
+                    "embedded module read (zero-copy slice)"
+                );
+            }
+            return Ok(Some(Cow::Borrowed(
+                &self.blob.as_ref().as_ref()[start..end],
+            )));
+        }
+
+        let entry = if rel_trimmed.is_empty() {
+            format!("{module}.beam")
+        } else {
+            format!("{rel_trimmed}/{module}.beam")
+        };
+        self.inflate_module_entry(module, entry)
+            .map(|opt| opt.map(Cow::Owned))
+    }
+
+    fn inflate_module_entry(
+        &self,
+        module: &str,
+        entry: String,
+    ) -> Result<Option<Vec<u8>>, ModuleReadError> {
         let source = PathBuf::from(self.root.as_ref());
         let mut archive = self.checkout_archive().map_err(|error| match error {
             CachedEmbeddedArchiveAccessError::Archive(error) => ModuleReadError {
@@ -538,41 +775,55 @@ impl EmbeddedArchive {
         Ok(Some(bytes))
     }
 
-    /// The virtual ZIP entry name for `<dir>/<module>.beam`, or `None` if `dir`
-    /// is not under the embedded root. Shared by [`Self::read_module_bytes`] and
-    /// [`Self::contains_module`].
-    pub(crate) fn module_entry_name(&self, dir: &Path, module: &str) -> Option<String> {
-        let rel = self.strip_root(dir)?;
-        Some(if rel.is_empty() {
-            format!("{module}.beam")
-        } else {
-            format!("{}/{module}.beam", rel.trim_end_matches('/'))
-        })
+    /// Typed module read used by archive regression tests.
+    #[cfg(test)]
+    pub(crate) fn resolve_module_bytes(
+        &self,
+        dir: &Path,
+        module: &str,
+    ) -> Result<Option<Vec<u8>>, ModuleReadError> {
+        self.resolve_module_cow(dir, module)
+            .map(|opt| opt.map(Cow::into_owned))
     }
 
-    /// Whether `<dir>/<module>.beam` exists in the embedded set, without
-    /// inflating it. `CodePath::which` checks module existence per code-path
-    /// dir; using `read_module_bytes(..).is_some()` there decompressed the
-    /// whole module just to discard it. `by_name` locates the entry via the
-    /// parsed central directory's name map and reads only its local header, with
-    /// no payload inflate.
+    /// Whether `<dir>/<module>.beam` exists in the embedded set, answered
+    /// lock-free in `O(1)` from the parsed central-directory index.
     pub fn contains_module(&self, dir: &Path, module: &str) -> bool {
-        let Some(entry) = self.module_entry_name(dir, module) else {
+        let Some(rel) = self.strip_root_cow(dir) else {
             return false;
         };
-        self.with_archive(|zip| Some(zip.by_name(&entry).is_ok()))
-            .unwrap_or(false)
+        let Ok(idx) = self.ensure_index() else {
+            return false;
+        };
+        idx.dir_modules
+            .get(rel.trim_end_matches('/'))
+            .is_some_and(|m| m.contains_key(module))
+    }
+
+    /// Read an arbitrary file (e.g. a `.app` resource or a `.boot` script) at
+    /// the virtual path `path`, borrowing zero-copy when stored uncompressed.
+    pub fn read_file_cow<'a>(&'a self, path: &Path) -> Option<Cow<'a, [u8]>> {
+        let rel = self.strip_root_cow(path)?;
+        if rel.is_empty() {
+            return None;
+        }
+        let key = rel.trim_end_matches('/');
+        let idx = self.ensure_index().as_ref().ok()?;
+        let info = idx.entries.get(key)?;
+        if info.is_dir {
+            return None;
+        }
+        if let Some((start, end)) = info.stored_range {
+            return Some(Cow::Borrowed(&self.blob.as_ref().as_ref()[start..end]));
+        }
+        self.read_entry(key).map(Cow::Owned)
     }
 
     /// Read an arbitrary file (e.g. a `.app` resource or a `.boot` script) at
     /// the virtual path `path`, or `None` if `path` is not under the embedded
     /// root or the entry is absent.
     pub fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
-        let rel = self.strip_root(path)?;
-        if rel.is_empty() {
-            return None;
-        }
-        self.read_entry(rel.trim_end_matches('/'))
+        self.read_file_cow(path).map(Cow::into_owned)
     }
 
     /// Return the metadata available for a virtual file or directory.
@@ -582,7 +833,8 @@ impl EmbeddedArchive {
     /// file is stored below them. The archive does not invent timestamps,
     /// inode numbers, owners, or device identifiers.
     pub fn metadata(&self, path: &Path) -> Option<EmbeddedFileMetadata> {
-        let rel = self.strip_root(path)?;
+        let rel = self.strip_root_cow(path)?;
+        let idx = self.ensure_index().as_ref().ok()?;
         if rel.is_empty() {
             return Some(EmbeddedFileMetadata {
                 size: 0,
@@ -591,28 +843,26 @@ impl EmbeddedArchive {
             });
         }
         let entry = rel.trim_end_matches('/');
-        self.with_archive(|zip| {
-            if let Ok(file) = zip.by_name(entry) {
-                return Some(metadata_from_zip_file(file));
-            }
-            if let Ok(file) = zip.by_name(&format!("{entry}/")) {
-                return Some(metadata_from_zip_file(file));
-            }
-
-            let prefix = format!("{entry}/");
-            zip.file_names()
-                .any(|name| name.starts_with(&prefix))
-                .then_some(EmbeddedFileMetadata {
-                    size: 0,
-                    file_type: EmbeddedFileType::Directory,
-                    mode: 0o040755,
-                })
-        })
+        if let Some(info) = idx.entries.get(entry) {
+            return Some(info.to_metadata());
+        }
+        let dir_slash = format!("{entry}/");
+        if let Some(info) = idx.entries.get(dir_slash.as_str()) {
+            return Some(info.to_metadata());
+        }
+        idx.dir_children
+            .contains_key(entry)
+            .then_some(EmbeddedFileMetadata {
+                size: 0,
+                file_type: EmbeddedFileType::Directory,
+                mode: 0o040755,
+            })
     }
 
     /// True when `path` is or lives under this archive's virtual root.
+    #[inline]
     pub fn owns(&self, path: &Path) -> bool {
-        path.strip_prefix(self.root.as_ref()).is_ok()
+        self.strip_root_cow(path).is_some()
     }
 
     /// The virtual `<root>/lib/<app>-<vsn>/ebin` directories present in the
@@ -628,8 +878,10 @@ impl EmbeddedArchive {
         if let Some(apps) = self.lib_ebin_apps.get() {
             return to_paths(apps);
         }
-        self.with_archive(|zip| Some(to_paths(self.cache_lib_ebin_apps(zip))))
-            .unwrap_or_default()
+        if let Ok(idx) = self.ensure_index() {
+            return to_paths(&idx.lib_ebin_apps);
+        }
+        Vec::new()
     }
 
     /// List the immediate children of the virtual directory `dir` (the
@@ -638,72 +890,60 @@ impl EmbeddedArchive {
     /// sorted, covering both files and subdirectories. `code_server:init/3`
     /// drives interactive boot off `list_dir("<Root>/lib")`.
     pub fn list_dir(&self, dir: &Path) -> Option<Vec<String>> {
-        let rel = self.strip_root(dir)?;
-        let prefix = if rel.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", rel.trim_end_matches('/'))
-        };
-        self.with_archive(|zip| {
-            let mut children = std::collections::BTreeSet::new();
-            let mut any = false;
-            for name in zip.file_names() {
-                let Some(suffix) = name.strip_prefix(&prefix) else {
-                    continue;
-                };
-                // The archive carries `dir` as its own entry (ZIP stores a
-                // directory as a name ending in `/`). That is proof the
-                // directory exists even when nothing is stored under it, so
-                // an explicitly empty directory answers `{ok, []}` the way
-                // `erl_prim_loader:list_dir/1` does, not `{error, enoent}`.
-                any = true;
-                if suffix.is_empty() {
-                    continue;
-                }
-                // The first path component under `prefix` is the immediate child
-                // (a file when it is the whole suffix, else a subdirectory).
-                // Borrowed until de-duplication, so a directory holding many
-                // files pays one allocation rather than one per file.
-                children.insert(suffix.split('/').next().unwrap_or(suffix));
-            }
-            // A path that matches no entry is not a directory in the archive.
-            any.then(|| children.into_iter().map(str::to_owned).collect())
-        })
+        let rel = self.strip_root_cow(dir)?;
+        let idx = self.ensure_index().as_ref().ok()?;
+        let key = rel.trim_end_matches('/');
+        idx.dir_children
+            .get(key)
+            .map(|children| children.iter().map(|s| s.as_ref().to_owned()).collect())
     }
 
     /// The `.beam` module stems present in the virtual ebin dir `dir`, or an
     /// empty vec if `dir` is not an embedded dir. Used to seed code-server
     /// stickiness / preloaded registration without a filesystem `read_dir`.
     pub fn module_stems_in_dir(&self, dir: &Path) -> Vec<String> {
-        let Some(rel) = self.strip_root(dir) else {
+        let Some(rel) = self.strip_root_cow(dir) else {
             return Vec::new();
         };
-        let prefix = format!("{}/", rel.trim_end_matches('/'));
-        self.with_archive(|zip| {
-            Some(
-                zip.file_names()
-                    .filter_map(|name| {
-                        let file = name.strip_prefix(&prefix)?;
-                        // Direct child only (no nested path), `.beam` extension.
-                        if file.contains('/') {
-                            return None;
-                        }
-                        file.strip_suffix(".beam").map(|s| s.to_string())
-                    })
-                    .collect(),
-            )
-        })
-        .unwrap_or_default()
+        let Ok(idx) = self.ensure_index() else {
+            return Vec::new();
+        };
+        idx.dir_beam_stems
+            .get(rel.trim_end_matches('/'))
+            .map(|stems| stems.iter().map(|s| s.as_ref().to_owned()).collect())
+            .unwrap_or_default()
     }
 
-    /// Strip the embedded-root prefix from `path`, returning the in-archive
-    /// relative path with forward slashes, or `None` if `path` is not under the
-    /// embedded root.
-    fn strip_root(&self, path: &Path) -> Option<String> {
+    /// Strip the embedded-root prefix from `path`, borrowing directly on the
+    /// common UTF-8 `/` path without `Path::components` iteration or allocation.
+    #[inline]
+    fn strip_root_cow<'a>(&self, path: &'a Path) -> Option<Cow<'a, str>> {
+        if let Some(s) = path.to_str()
+            && !s.contains('\\')
+            && !s.contains("//")
+            && !self.root.contains('\\')
+            && !self.root.contains("//")
+        {
+            let root = self.root.trim_end_matches('/');
+            if !root.is_empty() {
+                if let Some(rest) = s.strip_prefix(root) {
+                    if rest.is_empty() {
+                        return Some(Cow::Borrowed(""));
+                    }
+                    if let Some(after_slash) = rest.strip_prefix('/')
+                        && !after_slash.starts_with('.')
+                        && !after_slash.contains("/.")
+                    {
+                        return Some(Cow::Borrowed(after_slash));
+                    }
+                }
+                if !s.contains("/.") && !self.root.contains("/.") {
+                    return None;
+                }
+            }
+        }
         let rel = path.strip_prefix(self.root.as_ref()).ok()?;
-        // ZIP entries use forward slashes; on the platforms DREAM targets
-        // `PathBuf` already uses `/`, but normalise to be explicit.
-        Some(rel.to_string_lossy().replace('\\', "/"))
+        Some(Cow::Owned(rel.to_string_lossy().replace('\\', "/")))
     }
 
     /// Read a single named entry from the blob, inflating it on demand against

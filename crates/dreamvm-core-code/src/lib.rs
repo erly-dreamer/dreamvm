@@ -3556,7 +3556,12 @@ pub struct CodeServerShared {
         std::sync::RwLock<HashMap<(u32, u32, u8), Vec<type_table::BoundReverseImport>>>,
     reload_signature_warnings: std::sync::Mutex<Vec<type_table::IncompatibleSignatureError>>,
     behaviour_warnings: std::sync::Mutex<Vec<type_table::BehaviourCheckWarning>>,
+    prelowered_modules: std::sync::Mutex<PreloweredModuleMap>,
+    has_prelowered_modules: core::sync::atomic::AtomicBool,
+    from_boot_snapshot: core::sync::atomic::AtomicBool,
 }
+
+type PreloweredModuleMap = HashMap<[u8; 32], (beam_loader::LoadOptions, Box<CodeModule>)>;
 
 const NUM_OTP_HEAP_SIZES: usize = 137;
 const OTP_HEAP_SIZE_MAX_WORDS: usize = (1u64 << 53) as usize / 8;
@@ -3807,6 +3812,9 @@ impl CodeServer {
                 reverse_import_contracts: std::sync::RwLock::new(HashMap::new()),
                 reload_signature_warnings: std::sync::Mutex::new(Vec::new()),
                 behaviour_warnings: std::sync::Mutex::new(Vec::new()),
+                prelowered_modules: std::sync::Mutex::new(HashMap::new()),
+                has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
+                from_boot_snapshot: core::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -4146,6 +4154,9 @@ impl CodeServer {
                 reverse_import_contracts: std::sync::RwLock::new(HashMap::new()),
                 reload_signature_warnings: std::sync::Mutex::new(Vec::new()),
                 behaviour_warnings: std::sync::Mutex::new(Vec::new()),
+                prelowered_modules: std::sync::Mutex::new(HashMap::new()),
+                has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
+                from_boot_snapshot: core::sync::atomic::AtomicBool::new(true),
             }),
         }
     }
@@ -5015,6 +5026,121 @@ impl CodeServer {
         beam_loader::LoadOptions {
             line_breakpoints: self.debugger.enabled() && self.debugger.line_breakpoints(),
         }
+    }
+
+    /// Whether this `CodeServer` was restored from a build-time `.rodata` boot snapshot.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_from_boot_snapshot(&self) -> bool {
+        self.from_boot_snapshot.load(Ordering::Relaxed)
+    }
+
+    /// Inserts pre-lowered `CodeModule`s keyed by `raw_sha256` for `O(1)` activation on demand.
+    pub fn insert_prelowered_modules(
+        &self,
+        options: beam_loader::LoadOptions,
+        modules: impl IntoIterator<Item = CodeModule>,
+    ) {
+        let mut guard = self
+            .prelowered_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for module in modules {
+            guard.insert(module.raw_sha256, (options, Box::new(module)));
+        }
+        if !guard.is_empty() {
+            self.has_prelowered_modules.store(true, Ordering::Release);
+        }
+    }
+
+    /// Takes a pre-lowered `CodeModule` matching `bytes` and `options` in `O(1)`, or returns `None`.
+    #[inline]
+    pub fn take_prelowered_for_bytes(
+        &self,
+        bytes: &[u8],
+        options: beam_loader::LoadOptions,
+    ) -> Option<CodeModule> {
+        if !self.has_prelowered_modules.load(Ordering::Acquire) {
+            return None;
+        }
+        use sha2::{Digest, Sha256};
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let mut guard = self
+            .prelowered_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matched = guard
+            .get(&digest)
+            .is_some_and(|(stored_opts, _)| *stored_opts == options);
+        if !matched {
+            return None;
+        }
+        let (_, module) = guard.remove(&digest)?;
+        if guard.is_empty() {
+            self.has_prelowered_modules.store(false, Ordering::Release);
+        }
+        Some(*module)
+    }
+
+    /// Lowers `.beam` byte slices in parallel across scoped worker threads into the `prelowered` cache.
+    pub fn prewarm_beam_slices_parallel(
+        &self,
+        atoms: &dreamvm_core_word::AtomTable,
+        slices: &[&[u8]],
+    ) {
+        if slices.is_empty() {
+            return;
+        }
+        let options = self.load_options();
+        let max_workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        let workers = (slices.len() / 12).clamp(1, max_workers);
+        if workers <= 1 {
+            let decoded: Vec<CodeModule> = slices
+                .iter()
+                .filter_map(|b| beam_loader::load_beam_module_with(b, atoms, options).ok())
+                .collect();
+            self.insert_prelowered_modules(options, decoded);
+            return;
+        }
+        let cursor = core::sync::atomic::AtomicUsize::new(0);
+        let batches: Vec<Vec<CodeModule>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                let cursor_ref = &cursor;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(slices.len() / workers + 2);
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&slice) = slices.get(idx) else {
+                            break;
+                        };
+                        if let Ok(m) = beam_loader::load_beam_module_with(slice, atoms, options) {
+                            local.push(m);
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut main_batch = Vec::with_capacity(slices.len() / workers + 2);
+            loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&slice) = slices.get(idx) else {
+                    break;
+                };
+                if let Ok(m) = beam_loader::load_beam_module_with(slice, atoms, options) {
+                    main_batch.push(m);
+                }
+            }
+            let mut all = Vec::with_capacity(workers);
+            all.push(main_batch);
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    all.push(v);
+                }
+            }
+            all
+        });
+        self.insert_prelowered_modules(options, batches.into_iter().flatten());
     }
 
     /// Every session's breakpoint on `(mod_atom, fun_atom, arity)`.

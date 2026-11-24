@@ -547,6 +547,9 @@ pub struct CodePathSources {
     pub boot_paths: Vec<PathBuf>,
 }
 
+/// Resolved `(filename, bytes)` pair borrowing uncompressed embedded slices directly.
+pub type BorrowedResolvedModule<'a> = (PathBuf, std::borrow::Cow<'a, [u8]>);
+
 impl CodePath {
     /// An empty code path. Resolves nothing until directories are added.
     pub fn new() -> Self {
@@ -651,10 +654,21 @@ impl CodePath {
     }
 
     /// Read a file (e.g. a `.app` resource, a `priv/` data file, or an
+    /// `include/` header) from whichever embedded archive owns `path`,
+    /// borrowing zero-copy when stored uncompressed.
+    pub fn embedded_read_file_cow<'a>(
+        &'a self,
+        path: &std::path::Path,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        self.embedded_archives().find_map(|e| e.read_file_cow(path))
+    }
+
+    /// Read a file (e.g. a `.app` resource, a `priv/` data file, or an
     /// `include/` header) from whichever embedded archive owns `path`, or `None`
     /// when no embedded archive owns it.
     pub fn embedded_read_file(&self, path: &std::path::Path) -> Option<Vec<u8>> {
-        self.embedded_archives().find_map(|e| e.read_file(path))
+        self.embedded_read_file_cow(path)
+            .map(std::borrow::Cow::into_owned)
     }
 
     /// Give an embedded file a host path for OTP's device-based file APIs.
@@ -832,6 +846,24 @@ impl CodePath {
         archive.read_entry(entry)
     }
 
+    /// Zero-copy virtual loader file read borrowing uncompressed embedded entries directly.
+    #[must_use]
+    pub fn read_loader_virtual_file_cow<'a>(
+        &'a self,
+        path: &Path,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        self.read_file_from_primary_archive(path)
+            .map(std::borrow::Cow::Owned)
+            .or_else(|| self.embedded_read_file_cow(path))
+            .or_else(|| {
+                let (archive, entry) = ez_archive::archive_split(path)?;
+                (!entry.is_empty())
+                    .then(|| ez_archive::read_entry(&self.archives, &archive, &entry))
+                    .flatten()
+                    .map(std::borrow::Cow::Owned)
+            })
+    }
+
     /// Read one virtual loader filename from this immutable code-path state.
     ///
     /// A caller can clone the code path at admission and invoke this method on
@@ -839,14 +871,8 @@ impl CodePath {
     /// ordered path and archive registrations remain fixed for that request.
     #[must_use]
     pub fn read_loader_virtual_file(&self, path: &Path) -> Option<Vec<u8>> {
-        self.read_file_from_primary_archive(path)
-            .or_else(|| self.embedded_read_file(path))
-            .or_else(|| {
-                let (archive, entry) = ez_archive::archive_split(path)?;
-                (!entry.is_empty())
-                    .then(|| ez_archive::read_entry(&self.archives, &archive, &entry))
-                    .flatten()
-            })
+        self.read_loader_virtual_file_cow(path)
+            .map(std::borrow::Cow::into_owned)
     }
 
     /// The current code path as an ordered slice (front = highest precedence).
@@ -1173,7 +1199,11 @@ impl CodePath {
     /// entry, an unreadable or unsupported ZIP container, or an archive whose
     /// shared reader was unavailable. The error names the path entry that
     /// failed first.
-    pub fn resolve_module(&self, module: &Atom) -> Result<Option<ResolvedModule>, ModuleReadError> {
+    /// Zero-copy module resolution borrowing `Stored` embedded archive slices directly.
+    pub fn resolve_module_name_cow<'a>(
+        &'a self,
+        module_name: &str,
+    ) -> Result<Option<BorrowedResolvedModule<'a>>, ModuleReadError> {
         let timed = tracing::enabled!(
             target: "dreamvm_code_server::load",
             tracing::Level::TRACE
@@ -1183,7 +1213,7 @@ impl CodePath {
             if let Some(started) = started.as_ref() {
                 tracing::trace!(
                     target: "dreamvm_code_server::load",
-                    module = module.as_str(),
+                    module = module_name,
                     source,
                     bytes,
                     resolve_us = started.elapsed().as_micros(),
@@ -1191,21 +1221,47 @@ impl CodePath {
                 );
             }
         };
-        let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
+        let filename_lazy: OnceLock<String> = OnceLock::new();
+        let make_filename = || -> &str {
+            filename_lazy
+                .get_or_init(|| format!("{module_name}{OBJFILE_EXTENSION}"))
+                .as_str()
+        };
+        let is_bare_module = !module_name.contains('/') && !module_name.contains('\\');
         let mut first_error = None;
         for dir in &self.dirs {
-            let candidate = dir.join(&filename);
-            // Case 0: embedded virtual dir.
-            for archive in self.embedded_archives() {
-                match archive.resolve_module_bytes(dir, module.as_str()) {
-                    Ok(Some(bytes)) => {
-                        trace_success("embedded_archive", bytes.len());
-                        return Ok(Some(ResolvedModule::raw(candidate, bytes)));
+            // Case 0: embedded virtual dir (zero PathBuf allocation on bare-module misses!).
+            if is_bare_module {
+                let mut dir_is_embedded = false;
+                for archive in self.embedded_archives() {
+                    if archive.owns(dir) {
+                        dir_is_embedded = true;
+                        match archive.resolve_module_cow(dir, module_name) {
+                            Ok(Some(bytes)) => {
+                                trace_success("embedded_archive", bytes.len());
+                                return Ok(Some((dir.join(make_filename()), bytes)));
+                            }
+                            Ok(None) => {}
+                            Err(error) => remember_first_error(&mut first_error, error),
+                        }
                     }
-                    Ok(None) => {}
-                    Err(error) => remember_first_error(&mut first_error, error),
+                }
+                if dir_is_embedded {
+                    continue;
+                }
+            } else {
+                for archive in self.embedded_archives() {
+                    match archive.resolve_module_cow(dir, module_name) {
+                        Ok(Some(bytes)) => {
+                            trace_success("embedded_archive", bytes.len());
+                            return Ok(Some((dir.join(make_filename()), bytes)));
+                        }
+                        Ok(None) => {}
+                        Err(error) => remember_first_error(&mut first_error, error),
+                    }
                 }
             }
+            let candidate = dir.join(make_filename());
             if self.embedded_owns(&candidate) {
                 continue;
             }
@@ -1214,10 +1270,7 @@ impl CodePath {
             match std::fs::read(&candidate) {
                 Ok(bytes) => {
                     trace_success("filesystem", bytes.len());
-                    return Ok(Some(ResolvedModule {
-                        filename: candidate,
-                        bytes,
-                    }));
+                    return Ok(Some((candidate, std::borrow::Cow::Owned(bytes))));
                 }
                 Err(error) if clean_filesystem_miss(error.kind()) => {}
                 Err(error) => remember_first_error(
@@ -1227,51 +1280,52 @@ impl CodePath {
             }
 
             // Case 2: .ez archive entry.
-            match ez_archive::resolve_module_from_archive_entry(
-                &self.archives,
-                dir,
-                module.as_str(),
-            ) {
+            match ez_archive::resolve_module_from_archive_entry(&self.archives, dir, module_name) {
                 Ok(Some(resolved)) => {
                     trace_success("ez_archive", resolved.bytes.len());
-                    return Ok(Some(ResolvedModule {
-                        filename: resolved.filename,
-                        bytes: resolved.bytes,
-                    }));
+                    return Ok(Some((
+                        resolved.filename,
+                        std::borrow::Cow::Owned(resolved.bytes),
+                    )));
                 }
                 Ok(None) => {}
                 Err(error) => remember_first_error(&mut first_error, error),
             }
 
             // Case 3: primary-archive virtual path (escript ZIP).
-            match self.resolve_from_primary_archive(dir, module.as_str()) {
+            match self.resolve_from_primary_archive(dir, module_name) {
                 Ok(Some(bytes)) => {
                     trace_success("primary_archive", bytes.len());
-                    return Ok(Some(ResolvedModule {
-                        filename: dir.join(&filename),
-                        bytes,
-                    }));
+                    return Ok(Some((
+                        dir.join(make_filename()),
+                        std::borrow::Cow::Owned(bytes),
+                    )));
                 }
                 Ok(None) => {}
                 Err(error) => remember_first_error(&mut first_error, error),
             }
         }
-        // Case 4: primary-archive ROOT (flat `escript:create/2` archive). See
-        // the matching note in `which`.
+        // Case 4: primary-archive ROOT (flat `escript:create/2` archive).
         if let Some(archive) = &self.primary_archive {
-            match self.resolve_from_primary_archive(archive.path(), module.as_str()) {
+            match self.resolve_from_primary_archive(archive.path(), module_name) {
                 Ok(Some(bytes)) => {
                     trace_success("primary_archive", bytes.len());
-                    return Ok(Some(ResolvedModule {
-                        filename: archive.path().join(&filename),
-                        bytes,
-                    }));
+                    return Ok(Some((
+                        archive.path().join(make_filename()),
+                        std::borrow::Cow::Owned(bytes),
+                    )));
                 }
                 Ok(None) => {}
                 Err(error) => remember_first_error(&mut first_error, error),
             }
         }
         first_error.map_or(Ok(None), Err)
+    }
+
+    pub fn resolve_module(&self, module: &Atom) -> Result<Option<ResolvedModule>, ModuleReadError> {
+        self.resolve_module_name_cow(module.as_str()).map(|opt| {
+            opt.map(|(filename, bytes)| ResolvedModule::raw(filename, bytes.into_owned()))
+        })
     }
 
     /// Resolve an application's private directory from the current path.

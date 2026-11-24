@@ -144,7 +144,8 @@ heap, and one causal message/monitor/link/alias contract.
   `OriginAlloc<Processes>` mailbox queue with `MAILBOX_TOMBSTONE` removal and
   4-slot `RecvMarkerSlot` (`recv_mark` / `recv_set`) cursors, paired with a
   4096-slot `LocalTimerWheel` (`32`-byte `TimerEntry`, generational
-  `TimerToken` O(1) cancellation, and branchless `select_unpredictable`
+  `TimerToken` O(1) cancellation, 64-word `non_empty_mask` bitset for
+  `O(active_buckets)` earliest-deadline scanning, and branchless `select_unpredictable`
   deadline tracking). `timeout::pos` and `timeout::left` are OTP's
   `get_timeout_pos` and `get_time_left`: a relative timeout's deadline is the
   first millisecond after its full time has passed since it was armed, read
@@ -153,9 +154,9 @@ heap, and one causal message/monitor/link/alias contract.
   does. A wheel on a real clock reads it through its `origin`; a virtual
   clock keeps whole-millisecond deadlines. Cross-scheduler BIF timers
   (`start_timer`, `send_after`, `cancel_timer`, `read_timer`) are striped
-  across 16 per-shard min-heaps with a lock-free `OnceLock<Instant>` monotonic
-  origin and an atomic earliest-deadline fast check so idle scheduler turns
-  skip timer locks and clock syscalls.
+  across 16 per-shard min-heaps with tombstone compaction on cancel churn, a
+  lock-free `OnceLock<Instant>` monotonic origin, and an atomic earliest-deadline
+  fast check so idle scheduler turns skip timer locks and clock syscalls.
 - **Generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`).**
   Manages Erlang ports (`open_port`, `port_command`, `port_control`,
   `port_connect`, `port_close`, bidirectional links, and `erlang:monitor(port,

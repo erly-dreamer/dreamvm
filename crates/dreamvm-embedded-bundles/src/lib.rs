@@ -33,6 +33,10 @@ pub const MISE_PIN_GLEAM: &str = env!("DREAM_MISE_PIN_GLEAM");
 /// `embedded-otp` is enabled (`"boot-beams-stored"` or `"deflated"`).
 pub const OTP_ZIP_POLICY: Option<&str> = option_env!("DREAM_EMBED_OTP_ZIP_POLICY");
 
+/// The ZIP compression policy recorded for the embedded Elixir archive when
+/// `embedded-elixir` is enabled (`"ebin-stored"` or `"deflated"`).
+pub const ELIXIR_ZIP_POLICY: Option<&str> = option_env!("DREAM_EMBED_ELIXIR_ZIP_POLICY");
+
 /// The provenance of the embedded OTP archive (`"packed-root"` or
 /// `"configured-prepacked"`) when `embedded-otp` is enabled.
 pub const OTP_ZIP_SOURCE: Option<&str> = option_env!("DREAM_EMBED_OTP_ZIP_SOURCE");

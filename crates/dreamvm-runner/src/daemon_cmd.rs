@@ -129,7 +129,6 @@ pub(crate) struct DaemonLaunchState {
     pub(crate) loaded_sys_config: Option<Vec<LoadedSysConfig>>,
     pub(crate) prepared_env: Option<Vec<EnvTuple>>,
     pub(crate) erlexec_prepared: bool,
-    #[allow(dead_code)]
     pub(crate) elixir_cli_startup: bool,
 }
 
@@ -729,7 +728,13 @@ fn run_inner(
         return Ok(EXIT_SUCCESS);
     }
 
-    let async_threads = resolved_async_threads(&args, pre_effective_vm_args)?;
+    let is_daemon = !launch_state.erlexec_prepared;
+    let async_threads = resolved_async_threads(
+        &args,
+        pre_effective_vm_args,
+        is_daemon,
+        config.node.is_some(),
+    )?;
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
     rt_builder.worker_threads(async_threads);

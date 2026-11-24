@@ -1281,8 +1281,102 @@ pub(super) fn expose_self_tool_commands(
         .clone()
         .with_current_executable(invoked_program_name())
         .unwrap_or(base);
+    #[cfg(unix)]
+    if mode == BeamEnvMode::Inherit
+        && environment.get("HOME").is_some_and(|h| !h.is_empty())
+        && install_cached_unix_self_tool_shims(environment, &policy)
+    {
+        return Ok(None);
+    }
     dreamvm_host_runtime::install_child_commands(environment, &policy, mode == BeamEnvMode::Inherit)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+fn install_cached_unix_self_tool_shims(
+    environment: &dreamvm_resources::env_store::EnvStore,
+    policy: &dreamvm_host_runtime::ChildCommandPolicy,
+) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    if let Some(exe_dir) = exe.parent()
+        && policy
+            .command_names()
+            .all(|name| std::fs::canonicalize(exe_dir.join(name)).is_ok_and(|target| target == exe))
+    {
+        prepend_env_path(environment, exe_dir);
+        return true;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(exe.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    for name in policy.command_names() {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let mut hex16 = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex16, "{b:02x}");
+    }
+    let root_dir = std::env::temp_dir().join(format!("dreamvm-shims-{hex16}"));
+    let bin_dir = root_dir.join("bin");
+    let marker = root_dir.join(".complete");
+
+    if marker.is_file()
+        && bin_dir.is_dir()
+        && std::fs::read_link(bin_dir.join("erl")).is_ok_and(|target| target == exe)
+    {
+        prepend_env_path(environment, &bin_dir);
+        return true;
+    }
+
+    let stage_dir = std::env::temp_dir().join(format!(
+        "dreamvm-shims-{hex16}-stage-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    let stage_bin = stage_dir.join("bin");
+    if std::fs::create_dir_all(&stage_bin).is_err() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return false;
+    }
+    let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+    for name in policy.command_names() {
+        if std::os::unix::fs::symlink(&exe, stage_bin.join(name)).is_err() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return false;
+        }
+    }
+    if std::fs::write(stage_dir.join(".complete"), b"ok\n").is_err() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return false;
+    }
+    if std::fs::rename(&stage_dir, &root_dir).is_err() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        if !marker.is_file() {
+            return false;
+        }
+    }
+    prepend_env_path(environment, &bin_dir);
+    true
+}
+
+#[cfg(unix)]
+fn prepend_env_path(environment: &dreamvm_resources::env_store::EnvStore, bin_dir: &Path) {
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = environment.get("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        environment.put("PATH", joined);
+    }
 }
 
 pub(super) fn validate_beam_environment_assignments(
