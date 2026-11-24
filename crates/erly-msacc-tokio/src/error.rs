@@ -7,7 +7,7 @@
 use std::error::Error as StdError;
 
 use erly_etf::Term;
-use erly_msacc::MsaccError;
+use erly_trace::msacc::MsaccError;
 use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::{ClosedReason, DriveError};
 

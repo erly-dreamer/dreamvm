@@ -6,7 +6,7 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
-use erly_instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
+use erly_trace::instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
 use erly_rpc::{Rpc, is_badrpc};
 use erly_rpc_blocking::BlockingClient;
 use erly_symbols::NodeName;
@@ -84,7 +84,7 @@ impl<A: Adapter> InstrumentClient<A> {
 
     /// Snapshot `instrument:allocations/1` per `opts`.
     ///
-    /// Returns the same typed shape `erly_instrument::parse_allocations_term`
+    /// Returns the same typed shape `erly_trace::instrument::parse_allocations_term`
     /// produces from a saved ETF blob. Surfaces the `{error, not_enabled}`
     /// BIF signal as [`InstrumentClientError::NotEnabled`].
     pub fn allocations(
@@ -101,7 +101,7 @@ impl<A: Adapter> InstrumentClient<A> {
 
     /// Snapshot `instrument:carriers/1` per `opts`.
     ///
-    /// Returns the same typed shape `erly_instrument::parse_carriers_term`
+    /// Returns the same typed shape `erly_trace::instrument::parse_carriers_term`
     /// produces from a saved ETF blob. Surfaces the `{error, not_enabled}`
     /// signal as [`InstrumentClientError::NotEnabled`].
     pub fn carriers(&mut self, opts: &CarriersOptions) -> Result<Carriers, InstrumentClientError> {
@@ -119,7 +119,7 @@ impl<A: Adapter> InstrumentClient<A> {
 // ---------------------------------------------------------------------------
 
 /// Check a reply term for `{error, not_enabled}` or unexpected shape
-/// before handing it to `erly_instrument`'s parser.
+/// before handing it to `erly_trace::instrument`'s parser.
 ///
 /// The instrument parsers already handle `{ok, Inner}` -> typed value
 /// and surface their own `InstrumentError::NotEnabled` for the

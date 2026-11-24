@@ -2,7 +2,7 @@
 
 use std::error::Error as StdError;
 
-use erly_eprof::EprofError;
+use erly_trace::eprof::EprofError;
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
 use erly_file::FileError;

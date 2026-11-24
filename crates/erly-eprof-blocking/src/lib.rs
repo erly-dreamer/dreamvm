@@ -52,7 +52,7 @@
 //! gen_server, installs traces on a rootset of processes, opens a
 //! measurement window, stops tracing, runs `analyze`, reads the
 //! resulting text back over RPC, and parses it locally via
-//! [`erly_eprof::parse`] into typed rows.
+//! [`erly_trace::eprof::parse`] into typed rows.
 //!
 //! If you are coming from the BEAM side: this is the Rust equivalent
 //! of driving `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/2`,
@@ -113,7 +113,7 @@ pub use scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
 
 // Re-export erly-eprof public types so callers get the full typed
 // output without needing a direct dep on erly-eprof.
-pub use erly_eprof::{
+pub use erly_trace::eprof::{
     EprofAnalysis, EprofError, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
 };
 

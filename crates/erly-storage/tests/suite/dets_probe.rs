@@ -51,10 +51,10 @@ const BEAM_BYTES: &[u8] = include_bytes!("../../../erly-symbols/tests/fixtures/t
 
 // ETF family: SMALL_TUPLE_EXT outer
 const CPROF_BYTES: &[u8] =
-    include_bytes!("../../../erly-cprof/tests/fixtures/typical-analyse-1/cprof.etf");
+    include_bytes!("../../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
 
 // ETF family: LIST_EXT outer
-const MSACC_BYTES: &[u8] = include_bytes!("../../../erly-msacc/tests/fixtures/typical-data/msacc.etf");
+const MSACC_BYTES: &[u8] = include_bytes!("../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
 
 // ETF family: boot-script
 const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-boot-script/tests/fixtures/start.boot");

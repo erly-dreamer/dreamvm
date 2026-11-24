@@ -13,7 +13,7 @@ description = "Live streaming adapter over erly-trace-events for dbg:trace_clien
 # Public surface declared in docs/crates/erly-inspect.md.
 
 [dependencies]
-erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }
+erly-trace = { path = "../erly-trace", default-features = false, features = ["events"] }
 thiserror = { workspace = true }
 
 [lints]

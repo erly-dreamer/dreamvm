@@ -18,7 +18,7 @@ fn live_tcp_listener_pipes_basic_procs() {
         .expect("could not read basic-procs.trc fixture");
 
     // Slice-mode reference events.
-    let expected: Vec<TraceEvent> = erly_trace_events::events(&bytes)
+    let expected: Vec<TraceEvent> = erly_trace::events::events(&bytes)
         .map(|r| r.expect("slice-mode reader failed"))
         .collect();
     assert!(!expected.is_empty(), "fixture produced no events");

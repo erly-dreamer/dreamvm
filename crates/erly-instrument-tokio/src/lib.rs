@@ -46,7 +46,7 @@
 //! [`InstrumentTokioClientError::NotEnabled`].
 //!
 //! This crate is the async tokio sibling in the instrument family. The
-//! sans-io codec ([`erly_instrument`]) owns the wire shapes and reply
+//! sans-io codec ([`erly_trace::instrument`]) owns the wire shapes and reply
 //! parsers; this crate owns the async connection lifecycle and the
 //! request/reply round-trip. The typed output ([`Allocations`],
 //! [`Carriers`]) is the same shape `erly-instrument` produces from a saved
@@ -106,7 +106,7 @@ pub use erly_instrument_blocking::{AllocationFlags, AllocationsOptions, Carriers
 
 // Re-export erly-instrument public types so callers get the full typed
 // output without needing a direct dep on erly-instrument.
-pub use erly_instrument::{
+pub use erly_trace::instrument::{
     AllocationOrigin, Allocations, CarrierAllocation, CarrierEntry, Carriers, InstrumentError,
     OriginEntry, TypeHistogram,
 };

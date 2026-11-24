@@ -79,8 +79,8 @@ fn probe_true_for_ets_snapshot() {
 
 const BEAM_BYTES: &[u8] = include_bytes!("../../../erly-symbols/tests/fixtures/test_simple.beam");
 const CPROF_BYTES: &[u8] =
-    include_bytes!("../../../erly-cprof/tests/fixtures/typical-analyse-1/cprof.etf");
-const MSACC_BYTES: &[u8] = include_bytes!("../../../erly-msacc/tests/fixtures/typical-data/msacc.etf");
+    include_bytes!("../../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
+const MSACC_BYTES: &[u8] = include_bytes!("../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
 const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-boot-script/tests/fixtures/start.boot");
 const DETS_BYTES: &[u8] = include_bytes!("../fixtures/dets/set-typical.dets");
 const GLEAM_BYTES: &[u8] =

@@ -18,10 +18,9 @@ const BEAM_BYTES: &[u8] = include_bytes!("../../../erly-symbols/tests/fixtures/t
 
 // ETF family siblings
 const CPROF_BYTES: &[u8] =
-    include_bytes!("../../../erly-cprof/tests/fixtures/typical-analyse-1/cprof.etf");
-const MSACC_BYTES: &[u8] =
-    include_bytes!("../../../erly-msacc/tests/fixtures/typical-data/msacc.etf");
-const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-release/tests/fixtures/start.boot");
+    include_bytes!("../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
+const MSACC_BYTES: &[u8] = include_bytes!("../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
+const BOOT_BYTES: &[u8] = include_bytes!("../../erly-boot-script/tests/fixtures/start.boot");
 
 // DETS fixture: cookie at bytes[4..8]
 const DETS_BYTES: &[u8] = include_bytes!("../../erly-storage/tests/fixtures/dets/set-typical.dets");

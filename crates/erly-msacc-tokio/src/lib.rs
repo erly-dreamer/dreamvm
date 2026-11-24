@@ -51,7 +51,7 @@
 //! profiling a BEAM workload from outside the VM.
 //!
 //! This crate is the async sibling in the msacc family. The sans-io
-//! codec ([`erly_msacc`]) owns the term-to-typed-value parser; this crate
+//! codec ([`erly_trace::msacc`]) owns the term-to-typed-value parser; this crate
 //! owns the connection lifecycle and the request/reply round-trip. You
 //! call [`MsaccTokioClient::connect`], await methods, and get typed
 //! [`MsaccData`] values back without hand-assembling RPC envelopes.
@@ -108,7 +108,7 @@ pub use error::MsaccTokioClientError;
 
 // Re-export erly-msacc public types so callers get the full typed
 // output without needing a direct dep on erly-msacc.
-pub use erly_msacc::{
+pub use erly_trace::msacc::{
     MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType,
 };
 
@@ -129,7 +129,7 @@ pub use erly_rpc::{SpawnNotNegotiated, ZeroCreation};
 // The connection machinery a caller composes with, plus the codec error
 // `MsaccTokioClientError::Decode` sources.
 pub use erly_erldist_tokio::DistTokioError;
-pub use erly_msacc::MsaccError;
+pub use erly_trace::msacc::MsaccError;
 pub use erly_rpc::Rpc;
 pub use erly_symbols::NodeName;
 

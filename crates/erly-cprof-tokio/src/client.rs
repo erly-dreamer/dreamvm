@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_cprof::{CprofAnalysis, parse_term};
+use erly_trace::cprof::{CprofAnalysis, parse_term};
 use erly_cprof_blocking::{
     _internals::{
         duration_to_ms, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
@@ -445,7 +445,7 @@ fn extract_count(mut reply: Term, call: &'static str) -> Result<u64, CprofTokioC
     })
 }
 
-/// Decode the reply from `cprof:analyse/*` via `erly_cprof::parse_term`.
+/// Decode the reply from `cprof:analyse/*` via `erly_trace::cprof::parse_term`.
 fn decode_analyse_reply(
     mut reply: Term,
     call: &'static str,

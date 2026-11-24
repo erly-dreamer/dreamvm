@@ -51,7 +51,7 @@
 //! active it bumps a per-function counter on every call, with near-zero
 //! runtime overhead and no timing or call-graph data. This crate is the
 //! blocking sibling in the cprof family: the sans-io codec
-//! ([`erly_cprof`]) owns the wire shapes and the analyse-reply parser;
+//! ([`erly_trace::cprof`]) owns the wire shapes and the analyse-reply parser;
 //! this crate owns the connection lifecycle and the request/reply
 //! round-trip.
 //!
@@ -61,7 +61,7 @@
 //! ([`CprofAnalysis`] rather than a raw Erlang term).
 //!
 //! For async profiling use `erly-cprof-tokio`. For full protocol
-//! control (custom transport, pooling) drive the [`erly_cprof`] codec
+//! control (custom transport, pooling) drive the [`erly_trace::cprof`] codec
 //! directly with your own adapter.
 //!
 //! ## Main entry points
@@ -112,7 +112,7 @@ pub use wire::WireEncodeError;
 
 // Re-export erly-cprof public types so callers get the full typed
 // output without needing a direct dep on erly-cprof.
-pub use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
+pub use erly_trace::cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

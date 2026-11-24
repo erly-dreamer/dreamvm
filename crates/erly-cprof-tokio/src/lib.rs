@@ -105,7 +105,7 @@ pub use erly_cprof_blocking::{CprofScope, WireEncodeError};
 
 // Re-export erly-cprof public types so callers get the full typed
 // output without needing a direct dep on erly-cprof.
-pub use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
+pub use erly_trace::cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

@@ -1,14 +1,14 @@
 //! Configuration types for `erly-cover-blocking`.
 //!
 //! The coverage *data model* (`CoverageSnapshot` and its sub-types) lives in
-//! [`erly_cover_types`] so renderers / analyzers can consume it without the
+//! [`erly_trace::cover`] so renderers / analyzers can consume it without the
 //! live stack; it is re-exported here so this crate's public surface is
 //! unchanged. The configuration types below are session-construction concerns
 //! specific to the live client and stay here.
 
 use erly_symbols::Atom;
 
-pub use erly_cover_types::{
+pub use erly_trace::cover::{
     BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverPath, CoverageMode,
     CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
 };

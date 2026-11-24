@@ -6,7 +6,7 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
-use erly_msacc::{MsaccData, parse_term};
+use erly_trace::msacc::{MsaccData, parse_term};
 use erly_rpc::{Rpc, take_badrpc_reason};
 use erly_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use erly_symbols::NodeName;
@@ -178,7 +178,7 @@ impl<A: Adapter> MsaccClient<A> {
 /// `stats/0` returns the list of msacc maps directly, with no `{ok, _}`
 /// envelope. Anything that is not a proper list (or `Nil` for an empty
 /// result) is `UnexpectedReply`. A list that fails
-/// `erly_msacc::parse_term` maps to `Decode`.
+/// `erly_trace::msacc::parse_term` maps to `Decode`.
 fn decode_stats_reply(mut reply: Term) -> Result<MsaccData, MsaccClientError> {
     let call = "msacc:stats";
     if let Some(reason) = take_badrpc_reason(&mut reply) {

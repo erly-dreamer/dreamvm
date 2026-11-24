@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_cprof::{CprofAnalysis, parse_term};
+use erly_trace::cprof::{CprofAnalysis, parse_term};
 use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -447,7 +447,7 @@ fn extract_count(mut reply: Term, call: &'static str) -> Result<u64, CprofClient
     })
 }
 
-/// Decode the reply from `cprof:analyse/*` via `erly_cprof::parse_term`.
+/// Decode the reply from `cprof:analyse/*` via `erly_trace::cprof::parse_term`.
 ///
 /// `analyse/0` and `analyse/1` return `{AllCallCount, ModList}`.
 /// `analyse/2` returns `{Mod, ModCallCount, FuncList}`.

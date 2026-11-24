@@ -2,7 +2,7 @@
 //!
 //! These tests drive existing erly-trace-events fixtures through the Read
 //! interface to verify that the streaming reader yields identical events to the
-//! slice-mode `erly_trace_events::events()` iterator.
+//! slice-mode `erly_trace::events::events()` iterator.
 
 use std::io::{self, Cursor, Read};
 
@@ -18,7 +18,7 @@ fn assert_fixture_matches(fixture_path: &str) {
         .unwrap_or_else(|e| panic!("could not read fixture {fixture_path}: {e}"));
 
     // Slice-mode reference.
-    let expected: Vec<TraceEvent> = erly_trace_events::events(&bytes)
+    let expected: Vec<TraceEvent> = erly_trace::events::events(&bytes)
         .map(|r| r.expect("slice-mode reader failed on fixture"))
         .collect();
 

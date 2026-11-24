@@ -91,7 +91,7 @@
 //!   `UnexpectedReply` carry the offending term for diagnostics.
 //!
 //! The coverage data model ([`CoverageSnapshot`] and its sub-types) is re-
-//! exported from [`erly_cover_types`] so renderers and analyzers can consume
+//! exported from [`erly_trace::cover`] so renderers and analyzers can consume
 //! it without pulling in the live stack.
 //!
 //! ## Related crates

@@ -93,7 +93,7 @@ pub use error::TracerError;
 // Re-export the event types from erly-trace-events so callers do not need
 // to depend on that crate directly. `EtfDecodeError` is also re-exported
 // for callers matching on `TraceError::Etf(e)`.
-pub use erly_trace_events::{
+pub use erly_trace::events::{
     EtfDecodeError, ExceptionClass, GcInfo, Mfa, PortRunningWhat, SendTarget, SeqEndpoint,
     SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceError, TraceEvent,
     TraceEventKind, TraceMessage, Tracee,

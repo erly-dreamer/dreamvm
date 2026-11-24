@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
-use erly_msacc::MsaccError;
+use erly_trace::msacc::MsaccError;
 use erly_rpc::SpawnNotNegotiated;
 
 /// Errors returned by [`MsaccClient`](crate::MsaccClient).

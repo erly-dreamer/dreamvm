@@ -15,9 +15,9 @@ description = "Typed blocking wrapper over OTP cprof:start/0,1,2,3, analyse/0,1,
 # and open questions.
 
 [dependencies]
-erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
-erly-cprof = { path = "../erly-cprof", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-trace = { path = "../erly-trace", default-features = false, features = ["profilers"] }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
+use erly_trace::instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
 use erly_instrument_blocking::_internals::{encode_allocations_call, encode_carriers_call};
 use erly_instrument_blocking::{AllocationsOptions, CarriersOptions};
 use erly_rpc::{LocalCaller, Rpc, is_badrpc};
@@ -95,7 +95,7 @@ impl<A: AsyncAdapter + Send + 'static> InstrumentTokioClient<A> {
 
     /// Snapshot `instrument:allocations/1` per `opts`.
     ///
-    /// Returns the same typed shape `erly_instrument::parse_allocations_term`
+    /// Returns the same typed shape `erly_trace::instrument::parse_allocations_term`
     /// produces from a saved ETF blob. Surfaces the `{error, not_enabled}`
     /// BIF signal as [`InstrumentTokioClientError::NotEnabled`].
     pub async fn allocations(
@@ -112,7 +112,7 @@ impl<A: AsyncAdapter + Send + 'static> InstrumentTokioClient<A> {
 
     /// Snapshot `instrument:carriers/1` per `opts`.
     ///
-    /// Returns the same typed shape `erly_instrument::parse_carriers_term`
+    /// Returns the same typed shape `erly_trace::instrument::parse_carriers_term`
     /// produces from a saved ETF blob. Surfaces the `{error, not_enabled}`
     /// signal as [`InstrumentTokioClientError::NotEnabled`].
     pub async fn carriers(
@@ -133,7 +133,7 @@ impl<A: AsyncAdapter + Send + 'static> InstrumentTokioClient<A> {
 // ---------------------------------------------------------------------------
 
 /// Check a reply term for `{error, not_enabled}` or unexpected shape
-/// before handing it to `erly_instrument`'s parser.
+/// before handing it to `erly_trace::instrument`'s parser.
 ///
 /// Mirrors the blocking sibling's `check_not_enabled_or_unexpected`.
 fn check_not_enabled_or_unexpected(

@@ -7,7 +7,7 @@
 use std::error::Error as StdError;
 
 use erly_etf::Term;
-use erly_instrument::InstrumentError;
+use erly_trace::instrument::InstrumentError;
 use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::{ClosedReason, DriveError};
 

@@ -46,7 +46,7 @@
 //! this crate surfaces as [`InstrumentClientError::NotEnabled`].
 //!
 //! This crate is the blocking sibling in the instrument family. The
-//! sans-io codec ([`erly_instrument`]) owns the wire shapes and reply
+//! sans-io codec ([`erly_trace::instrument`]) owns the wire shapes and reply
 //! parsers; this crate owns the connection lifecycle and the
 //! request/reply round-trip. The typed output ([`Allocations`],
 //! [`Carriers`]) is the same shape `erly-instrument` produces from a
@@ -60,7 +60,7 @@
 //!
 //! If you need async rather than blocking, use `erly-instrument-tokio`.
 //! If you need full protocol control (custom transport, pooling, etc.),
-//! use the [`erly_instrument`] codec directly.
+//! use the [`erly_trace::instrument`] codec directly.
 //!
 //! ## Main entry points
 //!
@@ -109,7 +109,7 @@ pub use options::{AllocationFlags, AllocationsOptions, CarriersOptions};
 
 // Re-export erly-instrument public types so callers get the full
 // typed output without needing a direct dep on erly-instrument.
-pub use erly_instrument::{
+pub use erly_trace::instrument::{
     AllocationOrigin, Allocations, CarrierAllocation, CarrierEntry, Carriers, OriginEntry,
     TypeHistogram,
 };
@@ -133,7 +133,7 @@ pub use erly_symbols::{Atom, Pid, Port};
 // `InstrumentClient`'s default adapter, `with_adapter` takes an `Rpc`,
 // and `connect` a `NodeName`.
 pub use erly_erldist_blocking::{DistBlockingError, DistConnection};
-pub use erly_instrument::InstrumentError;
+pub use erly_trace::instrument::InstrumentError;
 pub use erly_rpc::Rpc;
 pub use erly_symbols::NodeName;
 

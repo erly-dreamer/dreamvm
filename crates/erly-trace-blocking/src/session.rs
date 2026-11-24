@@ -959,8 +959,8 @@ mod tests {
         use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
         use std::io::Write;
 
-        let bytes = include_bytes!("../../erly-trace-events/tests/fixtures/call-return.trc");
-        let expected: Vec<_> = erly_trace_events::events(bytes)
+        let bytes = include_bytes!("../../erly-trace/tests/fixtures/events/call-return.trc");
+        let expected: Vec<_> = erly_trace::events::events(bytes)
             .map(Result::unwrap)
             .collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1091,8 +1091,8 @@ mod tests {
         use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
         use std::io::Write;
 
-        let bytes = include_bytes!("../../erly-trace-events/tests/fixtures/call-return.trc");
-        let expected: Vec<_> = erly_trace_events::events(bytes)
+        let bytes = include_bytes!("../../erly-trace/tests/fixtures/events/call-return.trc");
+        let expected: Vec<_> = erly_trace::events::events(bytes)
             .map(Result::unwrap)
             .collect();
         for split in [2, 6] {

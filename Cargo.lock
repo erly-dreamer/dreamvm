@@ -2711,16 +2711,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-cover"
+name = "erly-core-erlang"
 version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
- "proptest",
- "serde",
- "serde_json",
  "thiserror",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -2730,7 +2726,7 @@ dependencies = [
  "erly-anchor",
  "erly-beam",
  "erly-cluster-fanout",
- "erly-cover-types",
+ "erly-companion-beams",
  "erly-dist-pool-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
@@ -2739,7 +2735,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
- "erly-syntax",
+ "erly-trace",
  "thiserror",
 ]
 
@@ -2761,30 +2757,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-cover-types"
-version = "0.1.0"
-dependencies = [
- "erly-symbols",
- "erly-syntax",
-]
-
-[[package]]
-name = "erly-cprof"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
 name = "erly-cprof-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-cprof",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2792,6 +2767,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
 ]
 
@@ -2799,7 +2775,6 @@ dependencies = [
 name = "erly-cprof-tokio"
 version = "0.1.0"
 dependencies = [
- "erly-cprof",
  "erly-cprof-blocking",
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2808,6 +2783,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
  "tokio",
 ]
@@ -2921,21 +2897,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-eprof"
-version = "0.1.0"
-dependencies = [
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
 name = "erly-eprof-blocking"
 version = "0.1.0"
 dependencies = [
- "erly-eprof",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
@@ -2944,6 +2908,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
 ]
 
@@ -2951,7 +2916,6 @@ dependencies = [
 name = "erly-eprof-tokio"
 version = "0.1.0"
 dependencies = [
- "erly-eprof",
  "erly-eprof-blocking",
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2961,6 +2925,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
  "tokio",
 ]
@@ -3230,31 +3195,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-fprof"
-version = "0.1.0"
-dependencies = [
- "criterion 0.8.2",
- "erly-etf",
- "erly-symbols",
- "erly-trace-events",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
 name = "erly-fprof-blocking"
 version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
- "erly-fprof",
  "erly-otp-harness",
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
 ]
 
@@ -3265,12 +3216,12 @@ dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
- "erly-fprof",
  "erly-fprof-blocking",
  "erly-otp-harness",
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
  "tokio",
 ]
@@ -3403,29 +3354,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-instrument"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
 name = "erly-instrument-blocking"
 version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
- "erly-instrument",
  "erly-otp-harness",
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
 ]
 
@@ -3436,12 +3375,12 @@ dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
- "erly-instrument",
  "erly-instrument-blocking",
  "erly-otp-harness",
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
  "tokio",
 ]
@@ -3498,29 +3437,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-msacc"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
 name = "erly-msacc-blocking"
 version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
- "erly-msacc",
  "erly-otp-harness",
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
 ]
 
@@ -3531,11 +3458,11 @@ dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
- "erly-msacc",
  "erly-otp-harness",
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "erly-trace",
  "thiserror",
  "tokio",
 ]
@@ -4222,6 +4149,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-term-hash"
+version = "0.1.0"
+
+[[package]]
+name = "erly-trace"
+version = "0.1.0-dev"
+dependencies = [
+ "criterion 0.8.2",
+ "erly-erl-rewrite",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "erly-trace-blocking"
 version = "0.1.0"
 dependencies = [
@@ -4232,20 +4179,9 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
- "erly-trace-events",
+ "erly-trace",
  "erly-tracer-client",
  "thiserror",
-]
-
-[[package]]
-name = "erly-trace-events"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "proptest",
- "serde",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -4259,8 +4195,8 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "erly-trace",
  "erly-trace-blocking",
- "erly-trace-events",
  "erly-tracer-client",
  "thiserror",
  "tokio",
@@ -4270,23 +4206,8 @@ dependencies = [
 name = "erly-tracer-client"
 version = "0.1.0"
 dependencies = [
- "erly-trace-events",
+ "erly-trace",
  "thiserror",
-]
-
-[[package]]
-name = "erly-ttb"
-version = "0.1.0"
-dependencies = [
- "criterion 0.8.2",
- "erly-etf",
- "erly-symbols",
- "erly-trace-events",
- "proptest",
- "serde",
- "tempfile",
- "thiserror",
- "toml 0.8.23",
 ]
 
 [[package]]

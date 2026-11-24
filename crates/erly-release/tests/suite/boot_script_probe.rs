@@ -104,14 +104,13 @@ fn probe_true_for_small_atom_utf8_ext_encoding() {
 // ---------------------------------------------------------------------------
 
 const CPROF_TYPICAL: &[u8] =
-    include_bytes!("../../../erly-cprof/tests/fixtures/typical-analyse-1/cprof.etf");
+    include_bytes!("../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
 const CPROF_SINGLE_MODULE: &[u8] =
-    include_bytes!("../../../erly-cprof/tests/fixtures/single-module/cprof.etf");
-const CPROF_EMPTY: &[u8] = include_bytes!("../../../erly-cprof/tests/fixtures/empty/cprof.etf");
-const MSACC_DATA: &[u8] =
-    include_bytes!("../../../erly-msacc/tests/fixtures/typical-data/msacc.etf");
+    include_bytes!("../../erly-trace/tests/fixtures/cprof/single-module/cprof.etf");
+const CPROF_EMPTY: &[u8] = include_bytes!("../../erly-trace/tests/fixtures/cprof/empty/cprof.etf");
+const MSACC_DATA: &[u8] = include_bytes!("../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
 const MSACC_STATS: &[u8] =
-    include_bytes!("../../../erly-msacc/tests/fixtures/typical-stats/msacc.etf");
+    include_bytes!("../../erly-trace/tests/fixtures/msacc/typical-stats/msacc.etf");
 
 #[test]
 fn probe_false_for_cprof_typical() {

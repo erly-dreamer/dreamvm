@@ -27,7 +27,7 @@ use erly_trace_blocking::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
     StopReason, TraceClient, TraceClientError,
 };
-use erly_trace_events::TraceEvent;
+use erly_trace::events::TraceEvent;
 
 /// `-eval` workload for the spawned node: drive `lists:seq/2` every
 /// 20ms so the trace pattern has steady traffic.

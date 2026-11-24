@@ -48,7 +48,7 @@
 //!
 //! The trace file stays on the remote node. Retrieve it out of band
 //! (NFS, scp, or another file-transfer mechanism), then decode it
-//! locally with `erly_fprof::open` or `erly_fprof::parse`. This crate
+//! locally with `erly_trace::fprof::open` or `erly_trace::fprof::parse`. This crate
 //! does not transfer file contents.
 //!
 //! If you are coming from the BEAM side: this is like calling
@@ -105,7 +105,7 @@ pub use erly_fprof_blocking::{FprofProcs, FprofServerIdentity, FprofStartOutcome
 
 // Re-export erly-fprof public types so callers get the full typed
 // output without needing a direct dep on erly-fprof.
-pub use erly_fprof::{FprofError, FprofEvent, FprofMfaArgs, FprofProfile, GcKind, Mfa};
+pub use erly_trace::fprof::{FprofError, FprofEvent, FprofMfaArgs, FprofProfile, GcKind, Mfa};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

@@ -1,0 +1,45 @@
+[package]
+name = "erly-trace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Sans-I/O BEAM trace events, TTB sessions, profiler decoders (cprof, eprof, fprof, msacc), cover, and instrument readers."
+
+[features]
+default = ["events"]
+events = []
+profilers = ["events", "instrument", "dep:thiserror"]
+cover = ["dep:thiserror", "dep:erly-syntax"]
+instrument = ["dep:thiserror"]
+serde = ["dep:serde", "erly-etf/serde", "erly-symbols/serde"]
+
+[dependencies]
+erly-syntax = { workspace = true, optional = true }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.2", features = ["html_reports"] }
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = { workspace = true }
+
+[[bench]]
+name = "deep_unwind"
+harness = false
+required-features = ["profilers"]
+
+[[bench]]
+name = "pid_resolution"
+harness = false
+required-features = ["profilers"]
+
+[lints]
+workspace = true

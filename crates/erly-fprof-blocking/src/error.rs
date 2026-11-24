@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
-use erly_fprof::FprofError;
+use erly_trace::fprof::FprofError;
 use erly_rpc::SpawnNotNegotiated;
 use erly_symbols::Pid;
 
@@ -132,7 +132,7 @@ pub enum FprofClientError {
     /// `erly-fprof::parse` could not decode the trace file.
     ///
     /// Reserved for callers that obtain the remote trace file (via NFS,
-    /// scp, or similar) and pass it to `erly_fprof::open` / `parse`
+    /// scp, or similar) and pass it to `erly_trace::fprof::open` / `parse`
     /// themselves. The [`From<FprofError>`] impl converts transparently
     /// for callers composing `erly-fprof-blocking` and `erly-fprof` in a
     /// single pipeline.

@@ -5,7 +5,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::error::TracerError;
-use erly_trace_events::TraceEvent;
+use erly_trace::events::TraceEvent;
 
 /// Maximum permitted frame body size. A size field above this value is
 /// almost certainly a corrupted header rather than a legitimate trace
@@ -155,7 +155,7 @@ impl<R: Read> TracerClient<R> {
 
                 self.header_read = 0;
                 self.body_read = 0;
-                match erly_trace_events::decode_event(&self.body_buf[..size_usize]) {
+                match erly_trace::events::decode_event(&self.body_buf[..size_usize]) {
                     Ok(event) => Ok(Some(event)),
                     Err(e) => {
                         self.finished = true;

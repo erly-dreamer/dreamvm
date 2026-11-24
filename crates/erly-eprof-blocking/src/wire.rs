@@ -220,7 +220,7 @@ pub fn encode_analyze_call() -> RpcEnvelope {
 ///
 /// Writes per-process attribution to the log file set by `eprof:log/1`.
 /// Returns `ok` or `nothing_to_analyze`. The resulting file starts with
-/// one `****** Process <Pid> ...` block per traced pid; `erly_eprof::parse`
+/// one `****** Process <Pid> ...` block per traced pid; `erly_trace::eprof::parse`
 /// produces an `EprofAnalysis` with `mode() == EprofMode::Procs` and
 /// one `EprofProcess` entry per traced process.
 ///

@@ -162,7 +162,7 @@ pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnectio
 pub use erly_etf::Term;
 pub use erly_rpc::{Rpc, RpcEnvelope, ZeroCreation};
 pub use erly_symbols::{Atom, NodeName, Pid};
-pub use erly_trace_events::TraceEvent;
+pub use erly_trace::events::TraceEvent;
 pub use erly_tracer_client::TracerError;
 
 // `TraceClientError::SpawnNotNegotiated` carries this as its `#[source]`,

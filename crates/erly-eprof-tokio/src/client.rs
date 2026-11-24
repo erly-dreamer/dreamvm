@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_eprof::{EprofAnalysis, parse};
+use erly_trace::eprof::{EprofAnalysis, parse};
 use erly_eprof_blocking::_internals::{
     duration_to_ms, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
     encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
@@ -511,7 +511,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// 5. `eprof:stop_profiling/0`                 - disable tracing (always).
     /// 6. `eprof:analyze(total, [])`               - write data to the log file.
     /// 7. `file:read_file(path)`                   - retrieve the text.
-    /// 8. Parse locally via `erly_eprof::parse`.
+    /// 8. Parse locally via `erly_trace::eprof::parse`.
     /// 9. `eprof:stop/0`                           - shut down the gen_server.
     ///
     /// `pattern` restricts which MFAs are instrumented. Use

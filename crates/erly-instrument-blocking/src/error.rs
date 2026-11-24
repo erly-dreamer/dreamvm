@@ -11,7 +11,7 @@ use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
-use erly_instrument::InstrumentError;
+use erly_trace::instrument::InstrumentError;
 use erly_rpc::SpawnNotNegotiated;
 
 /// Errors returned by [`InstrumentClient`](crate::InstrumentClient).

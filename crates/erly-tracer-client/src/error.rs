@@ -11,7 +11,7 @@ pub enum TracerError {
 
     /// Frame or event decode error from erly-trace-events.
     #[error("trace decode error: {0}")]
-    Trace(#[from] erly_trace_events::TraceError),
+    Trace(#[from] erly_trace::events::TraceError),
 
     /// Frame Op byte was not 0 (term) or 1 (drop). The framing has no
     /// resync; the stream is unusable after this point.

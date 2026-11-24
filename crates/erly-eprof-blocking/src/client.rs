@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use erly_eprof::{EprofAnalysis, parse};
+use erly_trace::eprof::{EprofAnalysis, parse};
 use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -48,7 +48,7 @@ pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// eprof writes analysis output to this file; the client reads it back
 /// after `analyze/2` completes and parses the text locally with
-/// `erly_eprof::parse`. The file lives in /tmp, which is writable on all
+/// `erly_trace::eprof::parse`. The file lives in /tmp, which is writable on all
 /// target platforms.
 ///
 /// The path is per-instance and includes the sanitised peer node name
@@ -526,7 +526,7 @@ impl<A: Adapter> EprofClient<A> {
     /// 5. `eprof:stop_profiling/0`                 - disable tracing (always).
     /// 6. `eprof:analyze(total, [])`               - write data to the log file.
     /// 7. `file:read_file(path)`                   - retrieve the text.
-    /// 8. Parse locally via `erly_eprof::parse`.
+    /// 8. Parse locally via `erly_trace::eprof::parse`.
     /// 9. `eprof:stop/0`                           - shut down the gen_server.
     ///
     /// `pattern` restricts which MFAs are instrumented. Use

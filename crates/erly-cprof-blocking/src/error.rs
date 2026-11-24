@@ -2,7 +2,7 @@
 
 use std::error::Error as StdError;
 
-use erly_cprof::CprofError;
+use erly_trace::cprof::CprofError;
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
 use erly_rpc::SpawnNotNegotiated;

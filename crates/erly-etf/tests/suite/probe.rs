@@ -66,10 +66,9 @@ fn probe_true_for_dbgi_etf() {
 // ---------------------------------------------------------------------------
 
 const CPROF_TYPICAL: &[u8] =
-    include_bytes!("../../../erly-cprof/tests/fixtures/typical-analyse-1/cprof.etf");
-const MSACC_DATA: &[u8] =
-    include_bytes!("../../../erly-msacc/tests/fixtures/typical-data/msacc.etf");
-const BOOT_START: &[u8] = include_bytes!("../../../erly-release/tests/fixtures/start.boot");
+    include_bytes!("../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
+const MSACC_DATA: &[u8] = include_bytes!("../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
+const BOOT_START: &[u8] = include_bytes!("../../erly-boot-script/tests/fixtures/start.boot");
 
 #[test]
 fn probe_true_for_cprof_bytes() {
