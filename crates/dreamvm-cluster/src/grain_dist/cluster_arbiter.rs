@@ -517,6 +517,14 @@ impl ClusterGrainCoordinator {
         }
     }
 
+    /// Clear any cached minority-partition branch state for `key` after partition-heal reconciliation.
+    pub fn clear_active_branch(&self, key: &GrainKey) {
+        self.active_branches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+
     /// Persist divergent minority-partition state and/or journal entries into `store.put_branch`
     /// without touching the majority timeline's epoch fence.
     ///

@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
 use dreamvm::grain::{
-    DurabilityMode, GrainError, GrainOptions, InMemoryGrainStore, SyncGrainCtx, SyncGrainSpec,
+    DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore, MergeFn,
+    PartitionPolicy, SyncGrainCtx, SyncGrainSpec,
 };
 
 struct TokioFreeSyncAdder;
@@ -45,13 +46,78 @@ impl SyncGrainSpec for TokioFreeSyncAdder {
     }
 }
 
+struct InvalidSyncAvailNoMerge;
+
+impl SyncGrainSpec for InvalidSyncAvailNoMerge {
+    const GRAIN_TYPE: &'static str = "sdk_sync_avail_no_merge";
+    const OPTIONS: GrainOptions = GrainOptions::single().partition(PartitionPolicy::Availability);
+
+    type Key = u64;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &u64) -> i64 {
+        0
+    }
+
+    fn handle_call(req: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|s| {
+            *s += req;
+            *s
+        }))
+    }
+}
+
+struct SyncAvailCounter;
+
+impl SyncGrainSpec for SyncAvailCounter {
+    const GRAIN_TYPE: &'static str = "sdk_sync_avail_counter";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::Journal)
+        .partition(PartitionPolicy::Availability);
+
+    type Key = u64;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    const MERGE: Option<MergeFn<Self::State>> = Some(|winner, branch, _meta| {
+        *winner += branch;
+        Ok(())
+    });
+
+    fn initial_state(_key: &u64) -> i64 {
+        5
+    }
+
+    fn handle_call(req: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|s| {
+            *s += req;
+            *s
+        }))
+    }
+}
+
 #[test]
 fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
     let store = Arc::new(InMemoryGrainStore::new());
     let vm = Vm::start_blocking(VmConfig::new()).expect("start_blocking");
     let node = vm.node().clone();
-    node.register_sync_grain::<TokioFreeSyncAdder>(store)
-        .expect("register sync grain");
+    node.register_sync_grain::<TokioFreeSyncAdder>(
+        Arc::clone(&store) as Arc<dyn GrainStorageAdapter>
+    )
+    .expect("register sync grain");
+
+    assert_eq!(
+        node.register_sync_grain::<InvalidSyncAvailNoMerge>(Arc::new(InMemoryGrainStore::new()))
+            .unwrap_err(),
+        GrainError::MissingMergeHandler
+    );
+    node.register_sync_grain::<SyncAvailCounter>(Arc::clone(&store) as Arc<dyn GrainStorageAdapter>)
+        .expect("register SyncAvailCounter");
 
     let g = node
         .sync_grain::<TokioFreeSyncAdder>(&42)
@@ -69,6 +135,71 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
         .expect("wake call 2");
     assert_eq!(v2, 50);
     assert!(ep2 > ep1);
+
+    // Exercise `SyncGrainSpec` + `PartitionPolicy::Availability` minority branch isolation & heal merge!
+    let avail = node
+        .sync_grain::<SyncAvailCounter>(&99)
+        .expect("SyncAvailCounter");
+    // 1. Primary majority turn (`5 + 100 = 105`):
+    node.grain_host().quorum().set_voters(3, 3);
+    assert_eq!(
+        avail.call_blocking(100, Duration::from_secs(2)).unwrap(),
+        105
+    );
+    node.grain_host()
+        .passivate_grain_blocking(avail.key(), Duration::from_secs(2))
+        .expect("passivate primary");
+
+    // 2. Drop into 1-of-3 minority partition: writes MUST go to `put_branch` without touching primary!
+    node.grain_host().quorum().set_voters(3, 1);
+    assert_eq!(avail.call_blocking(40, Duration::from_secs(2)).unwrap(), 45); // `5 (branch init) + 40`
+    assert_eq!(store.list_branches(avail.key()).unwrap().len(), 1);
+    node.grain_host()
+        .passivate_grain_blocking(avail.key(), Duration::from_secs(2))
+        .expect("passivate minority branch");
+
+    // Also test a `Fresh` never-activated majority key written ONLY in minority partition:
+    let fresh_avail = node
+        .sync_grain::<SyncAvailCounter>(&100)
+        .expect("fresh SyncAvailCounter");
+    assert_eq!(
+        fresh_avail
+            .call_blocking(20, Duration::from_secs(2))
+            .unwrap(),
+        25
+    );
+    node.grain_host()
+        .passivate_grain_blocking(fresh_avail.key(), Duration::from_secs(2))
+        .expect("passivate fresh minority");
+
+    // 3. Heal majority quorum (`2 of 3`) and reconcile branches!
+    node.grain_host().quorum().set_voters(3, 2);
+    assert_eq!(
+        node.grain_host()
+            .reconcile_sync_branches(avail.key(), 5_000)
+            .unwrap(),
+        1
+    );
+    assert!(store.list_branches(avail.key()).unwrap().is_empty());
+    assert_eq!(
+        avail.call_blocking(0, Duration::from_secs(2)).unwrap(),
+        150,
+        "105 (primary) + 45 (minority branch) = 150"
+    );
+
+    assert_eq!(
+        node.grain_host()
+            .reconcile_sync_branches(fresh_avail.key(), 5_000)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        fresh_avail
+            .call_blocking(0, Duration::from_secs(2))
+            .unwrap(),
+        30,
+        "5 (Fresh initial_state) + 25 (minority branch) = 30"
+    );
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
@@ -1409,30 +1540,335 @@ mod async_sdk_tests {
 
         assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
     }
+
+    // ============================================================================
+    // 9. Queued Async & Blocking Callers Wake Immediately on `zombie_killed`
+    // ============================================================================
+
+    #[derive(Clone, Debug, Encode, Decode)]
+    enum ZombieQueueCall {
+        SlowFencedWrite,
+        QueuedRead,
+    }
+
+    struct ZombieQueueGrain;
+
+    impl GrainSpec for ZombieQueueGrain {
+        const GRAIN_TYPE: &'static str = "sdk_zombie_queue_grain";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .reentrancy(ReentrancyPolicy::None);
+
+        type Key = String;
+        type State = i64;
+        type Call = ZombieQueueCall;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            1
+        }
+
+        async fn handle_call(
+            req: ZombieQueueCall,
+            ctx: &GrainCtx<Self>,
+        ) -> Result<i64, GrainError> {
+            match req {
+                ZombieQueueCall::SlowFencedWrite => {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    ctx.update(|s| *s += 10);
+                    ctx.persist()?;
+                    Ok(ctx.state(|s| *s))
+                }
+                ZombieQueueCall::QueuedRead => Ok(ctx.state(|s| *s)),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn zombie_kill_wakes_queued_async_and_blocking_callers_immediately() {
+        let store = Arc::new(InMemoryGrainStore::new());
+        let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+        let node = vm.node().clone();
+        node.register_grain::<ZombieQueueGrain>(Arc::clone(&store) as Arc<dyn GrainStorageAdapter>)
+            .expect("register");
+
+        let g = node.grain::<ZombieQueueGrain>("z-queue");
+        assert_eq!(g.call(ZombieQueueCall::QueuedRead).await.unwrap(), 1);
+        let ep1 = node
+            .grain_host()
+            .directory()
+            .lookup(g.key())
+            .unwrap()
+            .epoch
+            .as_u64();
+
+        // Start Turn 1 (`SlowFencedWrite`), then queue both an async caller AND a blocking
+        // OS-thread caller (`timeout = 5s`) behind Turn 1 in `ReentrancyGate`!
+        let g_t1 = g.clone();
+        let t1 = tokio::spawn(async move { g_t1.call(ZombieQueueCall::SlowFencedWrite).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let g_queued_async = g.clone();
+        let queued_async =
+            tokio::spawn(async move { g_queued_async.call(ZombieQueueCall::QueuedRead).await });
+
+        let g_queued_blocking = g.clone();
+        let started_at = std::time::Instant::now();
+        let queued_blocking = tokio::task::spawn_blocking(move || {
+            g_queued_blocking.call_blocking(ZombieQueueCall::QueuedRead, Duration::from_secs(5))
+        });
+
+        // Bump storage epoch fence while Turn 1 is sleeping so `ctx.persist()` triggers `StaleEpoch`!
+        let _ = store.fence_bump_and_load(g.key(), ep1 + 100).unwrap();
+
+        let r_t1 = t1.await.unwrap();
+        let r_async = queued_async.await.unwrap();
+        let r_blocking = queued_blocking.await.unwrap();
+        let elapsed = started_at.elapsed();
+
+        assert!(
+            matches!(r_t1, Err(GrainError::StaleEpoch(_))),
+            "expected StaleEpoch on primary turn, got {r_t1:?}"
+        );
+        assert!(
+            matches!(r_async, Err(GrainError::StaleEpoch(_))),
+            "expected queued async caller to wake with StaleEpoch, got {r_async:?}"
+        );
+        assert!(
+            matches!(r_blocking, Err(GrainError::StaleEpoch(_))),
+            "expected queued blocking caller to wake with StaleEpoch, got {r_blocking:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "blocking caller must wake immediately on zombie kill (< 800ms << 5s timeout), took {elapsed:?}"
+        );
+
+        assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
+    }
+
+    // ============================================================================
+    // 10. Reentrant `Journal` `RequestId` Dedup Across Compaction & Mid-Turn
+    //     `ctx.persist()` Crash Replay Without Double-Application
+    // ============================================================================
+
+    static INTERLEAVE_JOURNAL_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone, Debug, Encode, Decode)]
+    enum InterleaveJournalCall {
+        SlowAdd(i64),
+        FastAdd(i64),
+        Read,
+    }
+
+    struct InterleaveJournalGrain;
+
+    impl GrainSpec for InterleaveJournalGrain {
+        const GRAIN_TYPE: &'static str = "sdk_interleave_journal_dedup";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .reentrancy(ReentrancyPolicy::Interleave);
+
+        type Key = String;
+        type State = i64;
+        type Call = InterleaveJournalCall;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(
+            req: InterleaveJournalCall,
+            ctx: &GrainCtx<Self>,
+        ) -> Result<i64, GrainError> {
+            match req {
+                InterleaveJournalCall::SlowAdd(v) => {
+                    if !ctx.is_replaying() {
+                        INTERLEAVE_JOURNAL_RUNS.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ctx.update(|s| *s += v);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(ctx.update(|s| {
+                        *s += 5;
+                        *s
+                    }))
+                }
+                InterleaveJournalCall::FastAdd(v) => {
+                    if !ctx.is_replaying() {
+                        INTERLEAVE_JOURNAL_RUNS.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(ctx.update(|s| {
+                        *s += v;
+                        *s
+                    }))
+                }
+                InterleaveJournalCall::Read => Ok(ctx.state(|s| *s)),
+            }
+        }
+    }
+
+    static MID_PERSIST_EFFECTS: AtomicUsize = AtomicUsize::new(0);
+    static ARM_MID_PERSIST_CRASH: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    struct MidPersistJournalGrain;
+
+    impl GrainSpec for MidPersistJournalGrain {
+        const GRAIN_TYPE: &'static str = "sdk_mid_persist_journal";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            if delta == 0 {
+                return Ok(ctx.state(|s| *s));
+            }
+            // 1. Mutate state BEFORE `ctx.persist()`!
+            ctx.update(|s| *s += delta);
+            // 2. Call `ctx.persist()` mid-turn inside `DurabilityMode::Journal`!
+            ctx.persist()?;
+            // 3. Run external side effect logged in `EffectCompletion`!
+            let bonus: i64 = ctx.effect(|| {
+                MID_PERSIST_EFFECTS.fetch_add(1, Ordering::SeqCst);
+                Ok(25_i64)
+            })?;
+            // 4. Optional simulated mid-turn crash BEFORE `TurnCommit`!
+            if ARM_MID_PERSIST_CRASH.swap(false, Ordering::SeqCst) {
+                return Err(GrainError::HandoffFailed("simulated mid-turn crash".into()));
+            }
+            // 5. Post-`persist()` mutation!
+            Ok(ctx.update(|s| {
+                *s += bonus;
+                *s
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reentrant_journal_dedup_survives_compaction_and_mid_turn_persist_replays_once() {
+        INTERLEAVE_JOURNAL_RUNS.store(0, Ordering::SeqCst);
+        MID_PERSIST_EFFECTS.store(0, Ordering::SeqCst);
+        ARM_MID_PERSIST_CRASH.store(false, Ordering::SeqCst);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn GrainStorageAdapter> =
+            Arc::new(FsWalGrainStore::open(tmp.path()).expect("open wal"));
+
+        let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+        let node = vm.node().clone();
+        node.register_grain::<InterleaveJournalGrain>(Arc::clone(&store))
+            .expect("register InterleaveJournalGrain");
+        node.register_grain::<MidPersistJournalGrain>(Arc::clone(&store))
+            .expect("register MidPersistJournalGrain");
+
+        // --- Part A: Concurrent `Interleave` `Journal` compaction preserves BOTH `RequestId`s! ---
+        let gi1 = node.grain::<InterleaveJournalGrain>("ij-1");
+        let gi2 = gi1.clone();
+        let req_slow = RequestId(0xAA01);
+        let req_fast = RequestId(0xAA02);
+
+        let slow_fut = tokio::spawn(async move {
+            gi1.call_with_id(req_slow, InterleaveJournalCall::SlowAdd(10))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        let fast_rep = gi2
+            .call_with_id(req_fast, InterleaveJournalCall::FastAdd(100))
+            .await
+            .expect("fast interleaved turn");
+        assert_eq!(fast_rep, 110); // `10` (from SlowAdd start) + `100`
+        let slow_rep = slow_fut.await.unwrap().expect("slow interleaved turn");
+        assert_eq!(slow_rep, 115); // `110 + 5`
+        assert_eq!(INTERLEAVE_JOURNAL_RUNS.load(Ordering::SeqCst), 2);
+
+        // Crash/evict without `on_passivate` (WAL was pruned through turn 2 by `ConcurrentLive` compaction!):
+        node.grain_host()
+            .evict_without_passivate_blocking(gi2.key(), Duration::from_secs(2));
+
+        // Duplicate retries of BOTH `req_fast` AND `req_slow` after wake MUST return cached replies
+        // from `SnapshotRecord.dedup_entries` without re-executing `handle_call`!
+        assert_eq!(
+            gi2.call_with_id(req_fast, InterleaveJournalCall::FastAdd(999))
+                .await
+                .unwrap(),
+            110
+        );
+        assert_eq!(
+            gi2.call_with_id(req_slow, InterleaveJournalCall::SlowAdd(999))
+                .await
+                .unwrap(),
+            115
+        );
+        assert_eq!(INTERLEAVE_JOURNAL_RUNS.load(Ordering::SeqCst), 2);
+        assert_eq!(gi2.call(InterleaveJournalCall::Read).await.unwrap(), 115);
+
+        // --- Part B: Mid-turn `ctx.persist()` in `DurabilityMode::Journal` never double-applies! ---
+        let gm = node.grain::<MidPersistJournalGrain>("mp-1");
+        ARM_MID_PERSIST_CRASH.store(true, Ordering::SeqCst);
+        assert!(gm.call(100).await.is_err(), "simulated mid-turn crash");
+        assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 1);
+
+        // Evict crashed in-memory state and wake from WAL: Turn 1 had `TurnStart(100)`,
+        // `EffectCompletion(persist)`, and `EffectCompletion(25)` with NO `TurnCommit`.
+        // Replay MUST apply `+100` + `+25` = `125` ONCE (never `225`!) and run `0` extra effects!
+        node.grain_host()
+            .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2));
+        assert_eq!(gm.call(0).await.unwrap(), 125);
+        assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 1);
+
+        // Now run a full committed turn (`+100 + 25 = +125` -> `250`) with `ctx.persist()`,
+        // evict without `on_passivate`, and verify clean post-turn recovery at `250`!
+        assert_eq!(gm.call(100).await.unwrap(), 250);
+        assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 2);
+        node.grain_host()
+            .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2));
+        assert_eq!(gm.call(0).await.unwrap(), 250);
+        assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 2);
+
+        assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
+    }
 } // mod async_sdk_tests
 
 #[cfg(all(feature = "tokio", feature = "cluster"))]
 mod cluster_sdk_tests {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use dreamvm::codec::{Bytes, Decode, Encode};
     use dreamvm::distribution::{VmCluster, VmClusterConfig};
     use dreamvm::embed::{ShutdownOutcome, VmConfig};
     use dreamvm::grain::{
         DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, GrainStorageAdapter,
-        InMemoryGrainStore, ReentrancyPolicy, enable_cluster_grains,
+        InMemoryGrainStore, PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains,
     };
     use dreamvm::prelude::NodeName;
+
+    static HOLD_HANDOFF_PASSIVATE: AtomicBool = AtomicBool::new(false);
+    static HANDOFF_PASSIVATE_ENTERED: AtomicBool = AtomicBool::new(false);
+    static CLUSTER_WRITE_EXECS: AtomicUsize = AtomicUsize::new(0);
 
     #[derive(Clone, Debug, Encode, Decode, PartialEq, Eq)]
     struct DistBlobState {
         counter: i64,
         blob: Bytes,
+        log: Vec<String>,
     }
 
     #[derive(Clone, Debug, Encode, Decode)]
     enum DistGrainCall {
         WriteBlob { delta: i64, size: usize },
+        AppendLog(String),
         BounceViaPeer { peer_key: String },
         BounceBack { origin_key: String },
         ReentrantAdd(i64),
@@ -1444,6 +1880,7 @@ mod cluster_sdk_tests {
         counter: i64,
         blob_len: usize,
         epoch: u64,
+        log: Vec<String>,
     }
 
     struct ClusteredGrain;
@@ -1464,7 +1901,16 @@ mod cluster_sdk_tests {
             DistBlobState {
                 counter: 0,
                 blob: Bytes::from(Vec::new()),
+                log: Vec::new(),
             }
+        }
+
+        async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            if HOLD_HANDOFF_PASSIVATE.swap(false, Ordering::SeqCst) {
+                HANDOFF_PASSIVATE_ENTERED.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(45)).await;
+            }
+            Ok(())
         }
 
         async fn handle_call(
@@ -1473,13 +1919,26 @@ mod cluster_sdk_tests {
         ) -> Result<DistInspectReply, GrainError> {
             let ep = ctx.epoch().as_u64();
             match req {
-                DistGrainCall::WriteBlob { delta, size } => Ok(ctx.update(|s| {
-                    s.counter += delta;
-                    s.blob = Bytes::from(vec![0x5A_u8; size]);
+                DistGrainCall::WriteBlob { delta, size } => {
+                    CLUSTER_WRITE_EXECS.fetch_add(1, Ordering::SeqCst);
+                    Ok(ctx.update(|s| {
+                        s.counter += delta;
+                        s.blob = Bytes::from(vec![0x5A_u8; size]);
+                        DistInspectReply {
+                            counter: s.counter,
+                            blob_len: s.blob.as_slice().len(),
+                            epoch: ep,
+                            log: s.log.clone(),
+                        }
+                    }))
+                }
+                DistGrainCall::AppendLog(entry) => Ok(ctx.update(|s| {
+                    s.log.push(entry);
                     DistInspectReply {
                         counter: s.counter,
                         blob_len: s.blob.as_slice().len(),
                         epoch: ep,
+                        log: s.log.clone(),
                     }
                 })),
                 DistGrainCall::BounceViaPeer { peer_key } => {
@@ -1497,6 +1956,7 @@ mod cluster_sdk_tests {
                             counter: s.counter,
                             blob_len: s.blob.as_slice().len(),
                             epoch: ep,
+                            log: s.log.clone(),
                         }
                     }))
                 }
@@ -1510,12 +1970,14 @@ mod cluster_sdk_tests {
                         counter: s.counter,
                         blob_len: s.blob.as_slice().len(),
                         epoch: ep,
+                        log: s.log.clone(),
                     }
                 })),
                 DistGrainCall::Inspect => Ok(ctx.state(|s| DistInspectReply {
                     counter: s.counter,
                     blob_len: s.blob.as_slice().len(),
                     epoch: ep,
+                    log: s.log.clone(),
                 })),
             }
         }
@@ -1523,6 +1985,10 @@ mod cluster_sdk_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn multi_node_vm_cluster_arbiter_ring_cross_node_reentrancy_and_live_teleport() {
+        HOLD_HANDOFF_PASSIVATE.store(false, Ordering::SeqCst);
+        HANDOFF_PASSIVATE_ENTERED.store(false, Ordering::SeqCst);
+        CLUSTER_WRITE_EXECS.store(0, Ordering::SeqCst);
+
         let n1 = NodeName::parse("grain_n1@127.0.0.1").unwrap();
         let n2 = NodeName::parse("grain_n2@127.0.0.1").unwrap();
         let n3 = NodeName::parse("grain_n3@127.0.0.1").unwrap();
@@ -1548,7 +2014,6 @@ mod cluster_sdk_tests {
                 .await
                 .expect("enable_cluster_grains");
         }
-        // Refresh once all 3 `__dreamvm_grain_dist` endpoints are registered so every node sees all 3 ring members!
         for member in cluster.members() {
             let view = member
                 .node()
@@ -1598,19 +2063,25 @@ mod cluster_sdk_tests {
         let k1 = key_on_n1.expect("found key owned by n1");
         let k2 = key_on_n2.expect("found key owned by n2");
 
-        // 1. Calling `k2` from `vm1` transparently routes to Arbiter `vm2`, activates on `vm2`,
-        //    and populates `vm1`'s local `GrainDirectory` cache!
+        // 1. Calling `k2` with `RequestId(9001)` from `vm1` transparently routes to Arbiter `vm2`,
+        //    activates on `vm2`, and populates `vm1`'s local `GrainDirectory` cache!
+        let pre_move_req_id = RequestId(9001);
         let g_k2_from_n1 = vm1.node().grain::<ClusteredGrain>(&k2);
         let r1 = g_k2_from_n1
-            .call(DistGrainCall::WriteBlob {
-                delta: 40,
-                size: 90 * 1024, // 90 KiB (> 64 KiB -> 2 teleport chunks!)
-            })
+            .call_with_id(
+                pre_move_req_id,
+                DistGrainCall::WriteBlob {
+                    delta: 40,
+                    size: 90 * 1024, // 90 KiB (> 64 KiB -> 2 teleport chunks!)
+                },
+            )
             .await
             .expect("cross-node call n1 -> n2");
         assert_eq!(r1.counter, 40);
         assert_eq!(r1.blob_len, 90 * 1024);
+        assert_eq!(CLUSTER_WRITE_EXECS.load(Ordering::SeqCst), 1);
         assert_eq!(vm2.node().grain_info().active_grains, 1);
+        assert_eq!(vm2.node().grain_info().total_activations, 1);
         assert!(
             vm1.node()
                 .grain_host()
@@ -1631,25 +2102,238 @@ mod cluster_sdk_tests {
         assert_eq!(bounce.counter, 75); // (10 * 7) + 5
 
         // 3. Live teleportation (`<= 64 KiB` chunked `HandoffFrame` stream) of `90 KiB` `k2`
-        //    from `vm2` to `vm3`, followed by automatic `GrainMoved` cache redirect from `vm1`!
+        //    from `vm2` to `vm3` WHILE concurrent callers submit `m1, m2, m3` during `FreezeForHandoff`!
+        HOLD_HANDOFF_PASSIVATE.store(true, Ordering::SeqCst);
         let g_k2_on_n2 = vm2.node().grain::<ClusteredGrain>(&k2);
-        let moved = g_k2_on_n2
-            .migrate_to(&n3)
+        let g_mig = g_k2_on_n2.clone();
+        let n3_target = n3.clone();
+        let migrate_task = tokio::spawn(async move { g_mig.migrate_to(&n3_target).await });
+
+        // Wait until `FreezeForHandoff` enters `on_passivate` on `vm2`:
+        for _ in 0..50 {
+            if HANDOFF_PASSIVATE_ENTERED.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            HANDOFF_PASSIVATE_ENTERED.load(Ordering::SeqCst),
+            "FreezeForHandoff must enter on_passivate"
+        );
+
+        // Enqueue `m1, m2, m3` sequentially into `vm2` while `k2` is mid-freeze/transfer!
+        let c1_ref = g_k2_on_n2.clone();
+        let c2_ref = g_k2_on_n2.clone();
+        let c3_ref = g_k2_on_n2.clone();
+        let f1 =
+            tokio::spawn(async move { c1_ref.call(DistGrainCall::AppendLog("m1".into())).await });
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let f2 =
+            tokio::spawn(async move { c2_ref.call(DistGrainCall::AppendLog("m2".into())).await });
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let f3 =
+            tokio::spawn(async move { c3_ref.call(DistGrainCall::AppendLog("m3".into())).await });
+
+        let moved = migrate_task
             .await
+            .unwrap()
             .expect("live teleport 90 KiB state from n2 -> n3");
         assert_eq!(moved.node, n3);
         assert!(moved.epoch.as_u64() > r1.epoch);
+
+        let r_m1 = f1.await.unwrap().expect("forwarded m1");
+        let r_m2 = f2.await.unwrap().expect("forwarded m2");
+        let r_m3 = f3.await.unwrap().expect("forwarded m3");
+        assert_eq!(r_m1.log, vec!["m1"]);
+        assert_eq!(r_m2.log, vec!["m1", "m2"]);
+        assert_eq!(r_m3.log, vec!["m1", "m2", "m3"]);
+
+        // Source node `vm2` MUST have ZERO active grains and ZERO duplicate activations (`total_activations == 1`)!
+        assert_eq!(vm2.node().grain_info().active_grains, 0);
+        assert_eq!(
+            vm2.node().grain_info().total_activations,
+            1,
+            "concurrent calls during FreezeForHandoff must never spawn a duplicate activation on source node"
+        );
         assert_eq!(vm3.node().grain_info().active_grains, 1);
 
-        // `vm1` still had `n2` cached in its `GrainDirectory`: calling `g_k2_from_n1` hits `n2`'s
-        // `GrainMoved` hint, redirects `vm1`'s cache to `n3`, and reads the migrated 90 KiB state!
+        // 4. `vm1` still had `n2` cached in its `GrainDirectory`: calling `g_k2_from_n1` hits `n2`'s
+        //    `GrainMoved` hint, redirects `vm1`'s cache to `n3`, and appends `"m4"` AFTER `["m1","m2","m3"]`!
         let after_move = g_k2_from_n1
-            .call(DistGrainCall::Inspect)
+            .call(DistGrainCall::AppendLog("m4".into()))
             .await
             .expect("call after live teleportation");
         assert_eq!(after_move.counter, 40);
         assert_eq!(after_move.blob_len, 90 * 1024);
         assert_eq!(after_move.epoch, moved.epoch.as_u64());
+        assert_eq!(after_move.log, vec!["m1", "m2", "m3", "m4"]);
+
+        // 5. Retrying pre-migration `RequestId(9001)` on migrated `vm3` MUST hit preserved `dedup_entries`
+        //    without re-executing `WriteBlob`!
+        let dedup_after_move = g_k2_from_n1
+            .call_with_id(
+                pre_move_req_id,
+                DistGrainCall::WriteBlob {
+                    delta: 999,
+                    size: 4,
+                },
+            )
+            .await
+            .expect("dedup hit on target node after live migration");
+        assert_eq!(dedup_after_move.counter, 40);
+        assert_eq!(dedup_after_move.blob_len, 90 * 1024);
+        assert_eq!(CLUSTER_WRITE_EXECS.load(Ordering::SeqCst), 1);
+
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
+        }
+    }
+
+    static LEASE_ZOMBIE_PASSIVATES: AtomicUsize = AtomicUsize::new(0);
+
+    struct ShortLeaseConsistencyGrain;
+
+    impl GrainSpec for ShortLeaseConsistencyGrain {
+        const GRAIN_TYPE: &'static str = "sdk_short_lease_consistency";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .partition(PartitionPolicy::Consistency {
+                lease_ttl: Duration::from_millis(120),
+            });
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            LEASE_ZOMBIE_PASSIVATES.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|s| {
+                *s += delta;
+                *s
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_node_consistency_quorum_lease_renews_while_healthy_and_fences_on_partition() {
+        LEASE_ZOMBIE_PASSIVATES.store(0, Ordering::SeqCst);
+        let n1 = NodeName::parse("lease_n1@127.0.0.1").unwrap();
+        let n2 = NodeName::parse("lease_n2@127.0.0.1").unwrap();
+        let n3 = NodeName::parse("lease_n3@127.0.0.1").unwrap();
+
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("grain-lease-cluster-cookie")
+                .node(n1.clone(), VmConfig::new())
+                .node(n2.clone(), VmConfig::new())
+                .node(n3.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start 3-node VmCluster");
+
+        let shared_store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let voters = [n1.clone(), n2.clone(), n3.clone()];
+
+        for member in cluster.members() {
+            member
+                .node()
+                .register_grain::<ShortLeaseConsistencyGrain>(Arc::clone(&shared_store))
+                .expect("register ShortLeaseConsistencyGrain");
+            enable_cluster_grains(member, voters.iter().cloned())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+
+        let vm1 = cluster.member(&n1).unwrap();
+        let vm2 = cluster.member(&n2).unwrap();
+        let vm3 = cluster.member(&n3).unwrap();
+
+        // Find a key owned by `n1` so `vm1` hosts it locally.
+        let ring = vm1
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let key_on_n1 = (0..500)
+            .map(|i| format!("lease-item-{i}"))
+            .find(|cand| {
+                let gk = vm1
+                    .node()
+                    .grain::<ShortLeaseConsistencyGrain>(cand)
+                    .key()
+                    .clone();
+                ring.owner_for(&gk).unwrap().node == n1
+            })
+            .expect("key owned by n1");
+
+        let g1 = vm1.node().grain::<ShortLeaseConsistencyGrain>(&key_on_n1);
+        assert_eq!(g1.call(10).await.expect("initial call"), 10);
+
+        // 1. Sleep `320ms` (`> 2.5 * lease_ttl` where `lease_ttl == 120ms`) while connected:
+        //    periodic `LeaseHeartbeatReq` / `LeaseHeartbeatAck` renewal MUST keep `Consistency` alive!
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert_eq!(
+            g1.call(5)
+                .await
+                .expect("Consistency call after > 2 * lease_ttl"),
+            15
+        );
+
+        // 2. Partition `vm1` from majority peers (`n2` & `n3`) via bidirectional message blackhole
+        //    and wait `> lease_ttl` (`200ms`): `Consistency` calls on `vm1` MUST fail with
+        //    `LeaseExpired` or `MinorityPartition`!
+        vm1.core_node().drop_messages(&n2, usize::MAX);
+        vm1.core_node().drop_messages(&n3, usize::MAX);
+        vm2.core_node().drop_messages(&n1, usize::MAX);
+        vm3.core_node().drop_messages(&n1, usize::MAX);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let fenced_err = g1
+            .call(1)
+            .await
+            .expect_err("isolated minority node must reject Consistency call past lease_ttl");
+        assert!(
+            matches!(
+                fenced_err,
+                GrainError::LeaseExpired | GrainError::MinorityPartition
+            ),
+            "expected LeaseExpired or MinorityPartition, got {fenced_err:?}"
+        );
+        assert_eq!(
+            LEASE_ZOMBIE_PASSIVATES.load(Ordering::SeqCst),
+            0,
+            "zombie-killed Consistency grain must never invoke on_passivate"
+        );
+
+        // 3. Heal the partition (`clear_link_fault`) -> background heartbeat renews quorum lease!
+        vm1.core_node().clear_link_fault(&n2);
+        vm1.core_node().clear_link_fault(&n3);
+        vm2.core_node().clear_link_fault(&n1);
+        vm3.core_node().clear_link_fault(&n1);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            g1.call(7)
+                .await
+                .expect("Consistency call after partition heal"),
+            22
+        );
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
