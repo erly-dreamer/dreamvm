@@ -1,6 +1,6 @@
 # packet_oracle.toml -- committed differential oracle for erly-packet
-# OTP (mise-pinned canonical): 29.0.5
-otp_version = "29.0.5"
+# OTP (mise-pinned canonical): 29.1.2
+otp_version = "29.1.2"
 
 [[cases]]
 name = "raw_empty"

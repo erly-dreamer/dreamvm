@@ -5,7 +5,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-persistent-term-oracle
 #
-# OTP (mise-pinned canonical): 29.0.5
+# OTP (mise-pinned canonical): 29.1.2
 # Probe:   crates/xtask/oracles/persistent-term/probe.erl
 # Inputs:  crates/xtask/oracles/persistent-term/inputs.toml
 #
@@ -48,7 +48,7 @@ description = "get/0 multiple entries"
 setup_ops = "put:k1:1;put:k2:2;put:k3:3"
 bif = "get_all"
 call_args = "-"
-reply_hex = "836c00000003680277026b326102680277026b336103680277026b3161016a"
+reply_hex = "836c00000003680277026b316101680277026b336103680277026b3261026a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160

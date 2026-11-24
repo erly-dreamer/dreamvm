@@ -5,7 +5,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-system-info-oracle
 #
-# OTP (mise-pinned canonical): 29.0.5
+# OTP (mise-pinned canonical): 29.1.2
 # Probe:   crates/xtask/oracles/system-info/probe.erl
 # Inputs:  crates/xtask/oracles/system-info/inputs.toml
 #
@@ -50,7 +50,7 @@ reply_hex = "8368027704756e697877056c696e7578"
 description = "system_info os_version"
 bif = "system_info"
 call_arg = "os_version"
-reply_hex = "836803610761016103"
+reply_hex = "83680361076102610b"
 
 [[entry]]
 description = "system_info endian"
@@ -68,7 +68,7 @@ reply_hex = "83770566616c7365"
 description = "system_info signed_integer: creation"
 bif = "system_info"
 call_arg = "creation"
-reply_hex = "83626a76373d"
+reply_hex = "83626b01142b"
 
 [[entry]]
 description = "system_info boolean: smp_support"
@@ -164,19 +164,19 @@ reply_hex = "836100"
 description = "statistics pair: reductions"
 bif = "statistics"
 call_arg = "reductions"
-reply_hex = "83680262000332b662000009fa"
+reply_hex = "8368026200032f6662000009f9"
 
 [[entry]]
 description = "statistics garbage_collection"
 bif = "statistics"
 call_arg = "garbage_collection"
-reply_hex = "8368036200000159620006439d6100"
+reply_hex = "83680362000001616200063bfe6100"
 
 [[entry]]
 description = "statistics io"
 bif = "statistics"
 call_arg = "io"
-reply_hex = "83680268027705696e70757462000010c8680277066f75747075746200003fdd"
+reply_hex = "83680268027705696e70757462000010bc680277066f75747075746200003fe1"
 
 [[entry]]
 description = "statistics integer_list: run_queue_lengths"
@@ -188,13 +188,13 @@ reply_hex = "836b002100000000000000000000000000000000000000000000000000000000000
 description = "memory/0 proplist"
 bif = "memory"
 call_arg = "-"
-reply_hex = "836c0000000968027705746f74616c6202f9ff686802770970726f6365737365736200d6dd386802770e70726f6365737365735f757365646200d6cb286802770673797374656d62022322306802770461746f6d62000470f26802770961746f6d5f7573656462000470f26802770662696e617279620000584868027704636f646562005921c76802770365747362000872986a"
+reply_hex = "836c0000000968027705746f74616c620289efd86802770970726f6365737365736200d6c3e86802770e70726f6365737365735f757365646200d6b1d86802770673797374656d6201b32bf06802770461746f6d62000471066802770961746f6d5f7573656462000471066802770662696e617279620000556068027704636f646562005929176802770365747362000874606a"
 
 [[entry]]
 description = "memory/1 total"
 bif = "memory_one"
 call_arg = "total"
-reply_hex = "836202fa45a8"
+reply_hex = "83620289f0a8"
 
 [[entry]]
 description = "nodes/0 list shape"

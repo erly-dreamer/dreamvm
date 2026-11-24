@@ -15,8 +15,8 @@
 
 [canonical]
 # Must match `mise.toml` exactly.
-erlang = "29.0.5"
-elixir = "1.20.3-otp-29"
+erlang = "29.1.2"
+elixir = "1.20.5-otp-29"
 gleam = "1.19.2"
 
 # Release-readiness peer rows. These intentionally track the latest patch
@@ -35,7 +35,7 @@ version = "28.5"
 
 [[erlang]]
 major = 29
-version = "29.0.5"
+version = "29.1.2"
 
 # Elixir form-patch canaries. These deliberately cover Elixir minor-version
 # drift without multiplying the whole OTP live-test matrix.
@@ -52,5 +52,5 @@ erlang = "28.5"
 elixir = "1.19.5-otp-28"
 
 [[elixir]]
-erlang = "29.0.5"
-elixir = "1.20.3-otp-29"
+erlang = "29.1.2"
+elixir = "1.20.5-otp-29"
