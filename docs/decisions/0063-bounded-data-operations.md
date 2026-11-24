@@ -14,8 +14,9 @@ old storage).
 Production replacement follows ADRs 0048 and 0051.
 
 Relates to: ADR 0008 (differential testing), ADR 0009 and 0013 (unsafe
-posture), ADR 0060 (slot-scoped storage), ADR 0062 (native helpers and frame
-records), and the [S5 design](../design/s5-bounded-data-operations.md).
+posture), ADR 0060 (slot-scoped storage), and ADR 0062 (native helpers and frame
+records; the historical S5 design note is retired in Wave 6 and retained in Git
+history).
 
 ## Context
 
@@ -347,9 +348,8 @@ Fragment ownership, logical stocks and work receipts. All actual construction,
 append, growth, import, relocation, collection, observation, transfer and
 contained retirement consumers move together; raw allocation, offset
 reconstruction, typed casts, initialization ledgers and pointer retirement
-are deleted. No future young index or promotion custody is added at this
-boundary. Physical-byte reporting counts the actual new allocations. The
-[safe-owner comparison](../perf/runs/safe-region-owner-2026-10-21.md) selects
+deletion. Physical-byte reporting counts the actual new allocations. The
+historical 2026-10-21 safe-owner comparison (retained in Git history) selected
 this physical cut with fixed-work CLI CPU gains and an accepted +9.727%
 median paired PSS cost for float-heavy receivers at 50K. All A/B payload arms
 reach 100K; prepared-host retries and single-pair evidence establish viability,

@@ -111,7 +111,7 @@ known limitations live in
 - **Joint runtime delivery.** Same-pid calls, unified actor mailboxes, linked
   application Rust, Rustler 0.37.4 compatibility, and performance qualification
   are tracked in the
-  [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md) and
+  [performance recovery plan](../plans/otp-performance-gap-closure.md) and
   [process contract](../design/process/rust-beam-process-convergence.md).
 - **Pre-1.0 public SDK hygiene.** Keep `dreamvm-native` free of leaked internal
   heap or shim plumbing types, with zero legacy compatibility aliases.
@@ -119,10 +119,9 @@ known limitations live in
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern
   `socket` registry and global-control behavior, open options, and options that
   currently report success without taking effect.
-- **Bulk-BIF continuations and direct `BifCtx` migration.** Migrate remaining
-  peripheral BIFs (`crypto`, `zstd`, `jiffy`, `asn1`, `zlib`, `re`) from the
-  transitional `CompatCallFrame` adapter to direct `BifCtx` kernels, and ensure
-  long single-turn operations trap cooperatively with bounded per-turn budgets.
+- **Bulk-BIF cooperative slicing.** Ensure remaining long single-turn peripheral
+  BIF operations trap or yield cooperatively via `dreamvm_core_bif::yielding`
+  with bounded per-turn budgets.
 - **Attached native child hosts.** `NativeChildAttachment` fixes the node name
   and creation when it attaches, so a later `net_kernel:start` leaves Rust
   services encoding pids with the old identity. Its attached `CoreVm` has no

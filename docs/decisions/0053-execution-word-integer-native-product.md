@@ -148,15 +148,14 @@ permission.
 
 ### Measured boundary and remaining host consumers
 
-Select the bounded capability with an explicit tradeoff. The
-[callback comparison](../perf/runs/scalar-binary-match-2026-10-30.md) supports
-substantial parser and field-walk gains with measured ring and startup CPU
-costs and unresolved small server cost. Those ordinary-default controls qualify
-the bounded selection, not broader recovery.
-The earlier [machine-child comparison](../perf/runs/native-machine-child-default-2026-10-22.md)
-records that product's historical qualification, not current numerical standing.
-Full S4, ABI 4.0 and original-basket recovery remain open; broader ADR 0062 is
-still proposed.
+Select the bounded capability with an explicit tradeoff. The historical
+2026-10-30 callback comparison (retained in Git history) supported substantial
+parser and field-walk gains with measured ring and startup CPU costs and
+unresolved small server cost. Those ordinary-default controls qualified the
+bounded selection, not broader recovery. The earlier 2026-10-22 machine-child
+comparison recorded that product's historical qualification, not current
+numerical standing. Full S4, ABI 4.0 and original-basket recovery remain open;
+broader ADR 0062 is still proposed.
 
 Only already-loaded, eligible user-module CallExt targets with one closed
 child enter the linked machine path. Unsupported source, nested external

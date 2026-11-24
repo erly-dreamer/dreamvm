@@ -7,8 +7,9 @@ Clarifies: ADR 0043 (`RunLease` acquisition and disposition, close, and
 owner-granted transfer). Production replacement follows ADRs 0048 and 0051.
 
 Relates to: ADR 0022 (current fixed-owner status), ADR 0040 (identity
-provenance), ADR 0058 (interop and performance together), and the
-[S1 design](../design/s1-run-lease-custody-proof.md).
+provenance), and ADR 0058 (interop and performance together). The historical
+S1 run-lease custody design note is retired in Wave 6 and retained in Git
+history.
 
 ## Context
 

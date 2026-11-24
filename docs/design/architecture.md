@@ -1,7 +1,8 @@
 # Architecture
 
-Status: Current. Future runtime changes follow the
-[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md).
+Status: Current. Future optimization work follows the
+[performance plan](../plans/otp-performance-gap-closure.md) and
+[inside-out optimization map](../perf/inside-out-optimization-map.md).
 
 DREAM is split into small Cargo crates with an enforced dependency direction.
 Lower layers own formats and runtime values; higher layers assemble those

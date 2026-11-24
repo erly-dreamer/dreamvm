@@ -30,9 +30,8 @@ interleaved A/B repetitions, median child CPU rose from 1.076426 s to
 percent, about 8.506 times the baseline. A/A CPU drift was -0.827 percent.
 
 This was one complete direct CLI counter row, comparing the ordinary release
-with the candidate's direct owning-crate feature only. Toolchain and paired
-measurement controls are described in the
-[2026-10-24 runtime cost campaign](../perf/runs/runtime-cost-refresh-2026-10-24.md).
+with the candidate's direct owning-crate feature only (historical 2026-10-24
+runtime cost campaign log retained in Git history).
 It does not measure S4 or the append workload, and it does not establish
 recovery on the original basket. The regression is large enough to stop this
 candidate without rescue rounds.

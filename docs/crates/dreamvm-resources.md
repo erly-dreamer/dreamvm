@@ -239,9 +239,8 @@ its installed home. The multi-scheduler runtime creates the shared tracker. A
 single-scheduler runtime does not install cross-scheduler routing or pay the
 recording cost.
 
-The exact consumers and deletion owners for these transport, activity,
-directory, reply, and owner-grant primitives are frozen in the
-[process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
+These transport, activity, directory, reply, and owner-grant primitives serve
+the `dreamvm-core-actor` and `dreamvm-core-exec` runtime crates directly.
 
 `MigrationOverride` is the shared compatibility authority for a static
 non-base `pid -> home` placement. `prepare_fresh_set` retains one exact shard

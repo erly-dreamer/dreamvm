@@ -229,7 +229,6 @@ experiment or default promotion. Any future generated-loop proposal first
 needs source-level proof of the original lender's whole-entry refusal, frame
 growth, and frame and root materialization at each source boundary. This
 record grants no further experiment; a new decision is required before that
-work is considered. Raw diagnostic output remains outside Git. The
-[maintainer experiment](../perf/mixed-scalar-loop-experiment.md) records the
-bounded result; this rejection does not close the wider OTP performance
-recovery goal.
+work is considered. Raw diagnostic output and the historical mixed-scalar-loop
+experiment record remain in Git history; this rejection does not close the wider
+OTP performance recovery goal.

@@ -581,14 +581,31 @@ fn turn_read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
     TurnRead::new([young_ro, old_ro, lit_ro, &[]], heap.bins)
 }
 
+/// Portable `#![forbid(unsafe_code)]` 32-byte ASCII fast scan (`vpord` + `vpmovmskb` on x86-64).
+#[inline]
+pub(crate) fn is_ascii_simd(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let mut acc = 0u8;
+        for &b in chunk {
+            acc |= b;
+        }
+        if (acc & 0x80) != 0 {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| b < 0x80)
+}
+
 /// `unicode:bin_is_7bit/1` (`erl_unicode.c`): whether every byte of a binary is
 /// below 128; anything that is not a whole-byte binary is `false`.
 fn cbif_unicode_bin_is_7bit_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let seven_bit =
-        read_whole_binary_bytes(&env.ctx.heap, args[0].raw()).is_some_and(|bytes| bytes.is_ascii());
+    let seven_bit = env
+        .as_aligned_bytes(args[0].raw())
+        .is_some_and(|bytes| is_ascii_simd(&bytes));
     BifRet::ok(BifVal::atom(if seven_bit {
         dreamvm_core_word::ATOM_TRUE
     } else {
@@ -2092,6 +2109,59 @@ fn parse_scope_bounds(
     Some(bounds)
 }
 
+/// Zero-allocation portable 16-byte SIMD first/last-byte filter for single-pattern `binary:match`.
+#[inline]
+fn find_single_pattern_simd(haystack: &[u8], pat: &[u8]) -> Option<usize> {
+    let plen = pat.len();
+    if plen == 0 || plen > haystack.len() {
+        return None;
+    }
+    let first = pat[0];
+    if plen == 1 {
+        let (chunks, tail) = haystack.as_chunks::<16>();
+        let mut base = 0usize;
+        for chunk in chunks {
+            let mut hit = false;
+            for &b in chunk {
+                hit |= b == first;
+            }
+            if hit && let Some(rel) = chunk.iter().position(|&b| b == first) {
+                return Some(base + rel);
+            }
+            base += 16;
+        }
+        return tail.iter().position(|&b| b == first).map(|rel| base + rel);
+    }
+
+    let last = pat[plen - 1];
+    let limit = haystack.len() - plen + 1;
+    let first_slice = &haystack[..limit];
+    let last_slice = &haystack[plen - 1..plen - 1 + limit];
+    let (first_chunks, first_tail) = first_slice.as_chunks::<16>();
+    let (last_chunks, last_tail) = last_slice.as_chunks::<16>();
+    let mut base = 0usize;
+    for (fc, lc) in first_chunks.iter().zip(last_chunks.iter()) {
+        let mut any = false;
+        for i in 0..16 {
+            any |= (fc[i] == first) & (lc[i] == last);
+        }
+        if any {
+            for i in 0..16 {
+                if fc[i] == first && lc[i] == last && haystack[base + i..base + i + plen] == *pat {
+                    return Some(base + i);
+                }
+            }
+        }
+        base += 16;
+    }
+    for (i, (&f, &l)) in first_tail.iter().zip(last_tail.iter()).enumerate() {
+        if f == first && l == last && haystack[base + i..base + i + plen] == *pat {
+            return Some(base + i);
+        }
+    }
+    None
+}
+
 /// Finds the earliest (and on tie, longest) non-overlapping match in `subj[start..end]`.
 fn find_next_match(
     subj: &[u8],
@@ -2099,18 +2169,109 @@ fn find_next_match(
     end: usize,
     pats: &[Vec<u8>],
 ) -> Option<(usize, usize)> {
-    for pos in start..end {
+    if let [single] = pats {
+        let haystack = subj.get(start..end)?;
+        return find_single_pattern_simd(haystack, single).map(|rel| (start + rel, single.len()));
+    }
+    let mut has_first = [false; 256];
+    for p in pats {
+        if let Some(&b) = p.first() {
+            has_first[usize::from(b)] = true;
+        }
+    }
+    let slice = subj.get(start..end)?;
+    let (chunks, tail) = slice.as_chunks::<16>();
+    let mut pos = start;
+    for chunk in chunks {
+        let mut any = false;
+        for &b in chunk {
+            any |= has_first[usize::from(b)];
+        }
+        if any {
+            for (i, &b) in chunk.iter().enumerate() {
+                if !has_first[usize::from(b)] {
+                    continue;
+                }
+                let abs = pos + i;
+                let mut best_len: Option<usize> = None;
+                for p in pats {
+                    if abs + p.len() <= end && &subj[abs..abs + p.len()] == p.as_slice() {
+                        best_len = Some(best_len.map_or(p.len(), |cur| cur.max(p.len())));
+                    }
+                }
+                if let Some(len) = best_len {
+                    return Some((abs, len));
+                }
+            }
+        }
+        pos += 16;
+    }
+    for (i, &b) in tail.iter().enumerate() {
+        if !has_first[usize::from(b)] {
+            continue;
+        }
+        let abs = pos + i;
         let mut best_len: Option<usize> = None;
         for p in pats {
-            if pos + p.len() <= end && &subj[pos..pos + p.len()] == p.as_slice() {
+            if abs + p.len() <= end && &subj[abs..abs + p.len()] == p.as_slice() {
                 best_len = Some(best_len.map_or(p.len(), |cur| cur.max(p.len())));
             }
         }
         if let Some(len) = best_len {
-            return Some((pos, len));
+            return Some((abs, len));
         }
     }
     None
+}
+
+fn match_compiled_or_raw<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    subj: &[u8],
+    start: usize,
+    end: usize,
+    pat_w: RawWord,
+) -> Option<Option<(usize, usize)>> {
+    if (pat_w.0 & TAG_MASK) == TAG_TUPLE {
+        let ts = env.ctx.heap.object_tail(pat_w, TAG_TUPLE)?;
+        if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
+            return None;
+        }
+        let tag = env.atoms.resolve(ts[1].as_atom()?)?;
+        let id = read_cold_handle_in_heap(&env.ctx.heap, ts[2])?;
+        if id.kind != ColdKind::MagicRef {
+            return None;
+        }
+        return env
+            .resources
+            .with_magic_ref(id.slot_idx, id.generation, |payload| match payload {
+                MagicRefPayload::Custom { kind_tag, data }
+                    if *kind_tag == COMPILED_PATTERN_KIND =>
+                {
+                    let compiled = data.downcast_ref::<CompiledPattern>()?;
+                    if compiled.tag != tag {
+                        return None;
+                    }
+                    Some(find_next_match(subj, start, end, &compiled.patterns))
+                }
+                _ => None,
+            })
+            .flatten();
+    }
+
+    // Zero-allocation single binary pattern fast path.
+    if let Some(pat_bytes) = env.as_aligned_bytes(pat_w) {
+        if pat_bytes.is_empty() {
+            return None;
+        }
+        let haystack = subj.get(start..end)?;
+        return Some(
+            find_single_pattern_simd(haystack, &pat_bytes)
+                .map(|rel| (start + rel, pat_bytes.len())),
+        );
+    }
+
+    let pats = extract_raw_patterns(&env.ctx.heap, pat_w)?;
+    Some(find_next_match(subj, start, end, &pats))
 }
 
 fn binary_match_impl<'call>(
@@ -2119,17 +2280,17 @@ fn binary_match_impl<'call>(
     pat_w: RawWord,
     opts_opt: Option<RawWord>,
 ) -> BifRet<'call> {
-    let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
+    let Some(subj) = env.as_aligned_bytes(subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    match find_next_match(&subj, start, end, &pats) {
+    let Some(matched) = match_compiled_or_raw(env, &subj, start, end, pat_w) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match matched {
         Some((pos, len)) => {
             let tup = env
                 .ctx
@@ -2786,11 +2947,17 @@ fn decode_binary_segment(
 ) -> Result<(), (bool, Vec<u8>)> {
     match enc {
         UniEnc::Latin1 => {
+            out.reserve(bytes.len());
             out.extend(bytes.iter().map(|&b| b as char));
             Ok(())
         }
         UniEnc::Utf8 => {
             if !bytes.is_empty() {
+                if is_ascii_simd(bytes) {
+                    out.reserve(bytes.len());
+                    out.extend(bytes.iter().map(|&b| b as char));
+                    return Ok(());
+                }
                 match core::str::from_utf8(bytes) {
                     Ok(s) => {
                         out.extend(s.chars());
@@ -3018,18 +3185,17 @@ fn encode_chars_to_bytes(chars: &[char], out_enc: UniEnc) -> Result<Vec<u8>, usi
     Ok(out)
 }
 
-/// The binary of whole bytes that `w` is, or that `[Binary]` holds, with its bytes.
-fn sole_binary(heap: &HeapMut<'_>, w: RawWord) -> Option<(RawWord, Vec<u8>)> {
-    let bin = if (w.0 & TAG_MASK) == TAG_CONS {
+/// The binary of whole bytes that `w` is, or that `[Binary]` holds.
+fn sole_binary_word(heap: &HeapMut<'_>, w: RawWord) -> Option<RawWord> {
+    if (w.0 & TAG_MASK) == TAG_CONS {
         let cell = heap.object_tail(w, TAG_CONS)?;
         if !cell.get(1)?.is_nil() {
             return None;
         }
-        cell[0]
+        Some(cell[0])
     } else {
-        w
-    };
-    read_whole_binary_bytes(heap, bin).map(|bytes| (bin, bytes))
+        Some(w)
+    }
 }
 
 fn characters_to_binary_impl<'call>(
@@ -3041,8 +3207,9 @@ fn characters_to_binary_impl<'call>(
     // Valid UTF-8 that stays UTF-8 comes back as the input binary itself.
     if matches!(in_enc, UniEnc::Utf8)
         && matches!(out_enc, UniEnc::Utf8)
-        && let Some((bin, bytes)) = sole_binary(&env.ctx.heap, data_w)
-        && core::str::from_utf8(&bytes).is_ok()
+        && let Some(bin) = sole_binary_word(&env.ctx.heap, data_w)
+        && let Some(bytes) = env.as_aligned_bytes(bin)
+        && (is_ascii_simd(&bytes) || core::str::from_utf8(&bytes).is_ok())
     {
         return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
     }
@@ -3108,7 +3275,7 @@ fn decode_binary_segment_to_utf8(
 ) -> Result<(), (bool, Vec<u8>)> {
     match enc {
         UniEnc::Latin1 => {
-            if bytes.is_ascii() {
+            if is_ascii_simd(bytes) {
                 out.extend_from_slice(bytes);
             } else {
                 out.reserve(bytes.len());
@@ -3121,6 +3288,10 @@ fn decode_binary_segment_to_utf8(
         }
         UniEnc::Utf8 => {
             if !bytes.is_empty() {
+                if is_ascii_simd(bytes) {
+                    out.extend_from_slice(bytes);
+                    return Ok(());
+                }
                 match core::str::from_utf8(bytes) {
                     Ok(_) => {
                         out.extend_from_slice(bytes);
@@ -3352,8 +3523,9 @@ fn characters_to_utf8_streamed<'call>(
     in_enc: UniEnc,
 ) -> BifRet<'call> {
     if matches!(in_enc, UniEnc::Utf8)
-        && let Some((bin, bytes)) = sole_binary(&env.ctx.heap, data_w)
-        && core::str::from_utf8(&bytes).is_ok()
+        && let Some(bin) = sole_binary_word(&env.ctx.heap, data_w)
+        && let Some(bytes) = env.as_aligned_bytes(bin)
+        && (is_ascii_simd(&bytes) || core::str::from_utf8(&bytes).is_ok())
     {
         let extra = u32::try_from(bytes.len() >> 10).unwrap_or(u32::MAX);
         if extra > 0 {
@@ -3420,11 +3592,31 @@ fn cbif_unicode_characters_to_binary_3<'call>(
     characters_to_binary_impl(env, args[0].raw(), in_enc, out_enc)
 }
 
+fn alloc_ascii_list_in_heap(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
+    let mut acc = RawWord::nil();
+    for &b in bytes.iter().rev() {
+        acc = heap.alloc_cons(RawWord::small(i64::from(b)), acc);
+    }
+    acc
+}
+
 fn characters_to_list_impl<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     data_w: RawWord,
     in_enc: UniEnc,
 ) -> BifRet<'call> {
+    if matches!(in_enc, UniEnc::Utf8 | UniEnc::Latin1)
+        && let Some(bin) = sole_binary_word(&env.ctx.heap, data_w)
+        && let Some(bytes) = env.as_aligned_bytes(bin)
+        && is_ascii_simd(&bytes)
+    {
+        let extra = u32::try_from(bytes.len() >> 8).unwrap_or(u32::MAX);
+        if extra > 0 {
+            env.ctx.charge_work(extra);
+        }
+        let list = alloc_ascii_list_in_heap(&mut env.ctx.heap, &bytes);
+        return BifRet::ok(BifVal::from_raw_unchecked_call(list));
+    }
     match collect_chardata(&env.ctx.heap, data_w, in_enc) {
         UniOutcome::BadArg => BifRet::err(BifErr::BadArg),
         UniOutcome::Ok(chars) => {
@@ -3498,4 +3690,45 @@ fn cbif_erts_debug_size_shared_1<'call>(
 ) -> BifRet<'call> {
     let words = dream_term_words(&env.ctx.heap, args[0].raw(), TermWords::Shared, usize::MAX);
     BifRet::ok(BifVal::small(words as i64))
+}
+
+#[cfg(test)]
+mod simd_kernel_tests {
+    use super::{find_next_match, find_single_pattern_simd, is_ascii_simd};
+
+    #[test]
+    fn ascii_simd_matches_scalar_across_chunk_boundaries() {
+        for len in 0..=96 {
+            let buf = vec![b'a'; len];
+            assert!(is_ascii_simd(&buf), "len={len} pure ascii");
+            for bad_idx in 0..len {
+                let mut bad = buf.clone();
+                bad[bad_idx] = 0x80;
+                assert!(!is_ascii_simd(&bad), "len={len} bad_idx={bad_idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_pattern_simd_finds_first_hit_across_16b_chunks() {
+        let hay = b"0123456789abcdef__needle__0123456789abcdef_needle";
+        assert_eq!(find_single_pattern_simd(hay, b"needle"), Some(18));
+        assert_eq!(find_single_pattern_simd(hay, b"0"), Some(0));
+        assert_eq!(find_single_pattern_simd(hay, b"z"), None);
+        assert_eq!(find_single_pattern_simd(hay, b"missing_needle"), None);
+        assert_eq!(find_single_pattern_simd(hay, b""), None);
+        assert_eq!(find_single_pattern_simd(b"abc", b"abcd"), None);
+    }
+
+    #[test]
+    fn multi_pattern_find_next_match_preserves_earliest_longest() {
+        let hay = b"0123456789abcdef_foobar_baz";
+        let pats = vec![b"foo".to_vec(), b"foobar".to_vec(), b"bar".to_vec()];
+        assert_eq!(find_next_match(hay, 0, hay.len(), &pats), Some((17, 6)));
+        assert_eq!(find_next_match(hay, 18, hay.len(), &pats), Some((20, 3)));
+        assert_eq!(
+            find_next_match(hay, 0, hay.len(), &[b"nope".to_vec(), b"nada".to_vec()]),
+            None
+        );
+    }
 }

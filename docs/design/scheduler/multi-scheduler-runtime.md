@@ -310,9 +310,8 @@ scheduler keep running there, which differs from OTP.
 
 `process_flag(scheduler, N)` ends the caller's turn when `N` names another
 scheduler, and the shard then hands the process to `N`. The pid keeps its
-numbers, and its `PidSlot` route tells senders which shard to notify.
-[Process placement and scheduler binding](scheduler-migration.md) describes
-placement, the move and its signal-ordering argument.
+numbers, and its `PidSlot` route tells senders which shard to notify (see
+[`dreamvm-core-actor`](../../crates/dreamvm-core-actor.md)).
 
 ## Message and signal delivery
 

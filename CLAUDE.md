@@ -61,10 +61,12 @@ notes out of repository docs. Describe portable requirements and measurement
 controls; keep machine-specific details in external session scratch space.
 Measurements do not require permanent raw receipts.
 
-Preserve the coherent pre-C1/C3 benchmark reference in
-`docs/perf/runs/pre-c1-c3-baseline-summary.md`. Judge recovery on its original
-workloads and metrics; improvements over an intermediate regressed product do
-not establish recovery. The current pinned OTP remains the semantic oracle.
+Maintain the post-Wave-6 inside-out qualification baseline in
+`docs/perf/runs/post-wave6-inside-out-qualification-2026-11-22.md` and the
+per-ring targets in `docs/perf/inside-out-optimization-map.md`. Historical
+pre-C1/C3 baseline summaries remain in Git history; improvements over an
+intermediate regressed product do not establish OTP parity. The current pinned
+OTP remains the semantic oracle.
 
 Reread this file at the start of a new session, after context compaction, and
 before selecting the next major batch during a long session. Do this before
@@ -492,8 +494,7 @@ stack regression    scheduled sieve stack regression (release)
 integrity           corpus-status, check-corpus-classification,
                     check-ecosystem-anchors,
                     check-layers, check-version-stamps,
-                    check-bif-duplicates, check-shim-callers,
-                    check-test-deadlines,
+                    check-bif-duplicates, check-test-deadlines,
                     check-toolchain-resolution, check-build-locks,
                     check-compat-matrix,
                     check-doc-links, check-doc-style, surface-inventory,

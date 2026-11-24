@@ -2,8 +2,9 @@
 
 ## Status and outcome
 
-Status: Selected by the
-[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+Status: Current contract, aligned with the
+[`dreamvm-core-jit` scope](../../crates/dreamvm-core-jit.md) and the
+[performance plan](../../plans/otp-performance-gap-closure.md).
 
 Current loader, sealed artifact, bounded VM-local store, generation binding,
 and scheduled integer invocation implement the selected bounded ABI 2.2

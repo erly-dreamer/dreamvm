@@ -1,10 +1,9 @@
 # Lessons from C1/C3 performance recovery
 
 This page keeps design implications that still inform current and future work.
-The [historical benchmark reference](runs/pre-c1-c3-baseline-summary.md) owns
-recovery targets; [performance status](status.md) owns qualified numerical
-standing and its limits. The lessons below do not turn old profiles into
-current cost estimates.
+[Performance status](status.md) owns qualified numerical standing and its limits
+(historical pre-C1/C3 benchmark summaries live in Git history). The lessons below
+do not turn old profiles into current cost estimates.
 
 ## Ownership closure does not establish operation cost
 

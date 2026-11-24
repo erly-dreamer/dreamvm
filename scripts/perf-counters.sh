@@ -13,8 +13,8 @@
 #   Why counters: on a busy box, instructions:u is deterministic to ~0.02%
 #   while wall time swings several percent; cycles:u sits in between. The
 #   three ratios TOGETHER are the report -- divergence between them is
-#   diagnostic (lower instructions with worse cycles = a layout/stall
-#   problem; see docs/perf/runs/process-row-negative-probes-2026-07-08.md).
+#   diagnostic (lower instructions with worse cycles indicates a layout or
+#   cache-stall problem).
 #   instructions-ratio tracks WORK, not SPEED: a VM with higher IPC does
 #   more instructions per cycle, so read instructions alongside cycles,
 #   never alone. Verdicts stay with perf-throughput.sh; this rig REPORTS.

@@ -4,11 +4,9 @@ This serialized quiet-host campaign qualifies the unified `dreamvm-core-*`
 runtime after Wave 6 legacy-engine deletion, post-cutover ERTS de-mirroring,
 test-oracle normalization, and the `Ring 0` through `Ring 5` (`P1` through
 `P12`) inside-out optimization passes. Every maintained suite ran on frozen
-ordinary `--release` binaries against the
-[historical pre-C1/C3 baseline](pre-c1-c3-baseline-summary.md), the
-[integrated C1/C3 qualification](structural-recovery-qualification-2026-11-18.md),
-the [Wave 5 `dreamvm-core` qualification](wave5-core-qualification-2026-11-19.md),
-and `mise.toml`-pinned OTP 29.0.5.
+ordinary `--release` binaries against the historical pre-C1/C3 baseline, the
+integrated C1/C3 qualification, the Wave 5 `dreamvm-core` qualification
+(historical logs retained in Git history), and `mise.toml`-pinned OTP 29.0.5.
 
 Five coordinated architectural batches landed between Wave 5 and this
 qualification:

@@ -28,17 +28,25 @@ When `dream.toml` is present at the project root:
 3. `--locked` enforces committed `Cargo.lock` and BEAM lockfiles (`mix.lock`,
    `rebar.lock`, `manifest.toml`) without writing a separate build lockfile.
 
-## Choosing codegen and feature presets
+## Choosing codegen, tree-shaking, and feature presets
 
-Configure `[build]` in `dream.toml` (or per-target `[targets.<t>.build]`) to
-match your deployment environment:
+Configure `[build]` in `dream.toml` (or per-target `[targets.<t>.build]`, or CLI
+flags `--codegen`, `--shake`, and `--snapshot` on `dreamvm build`) to match your
+deployment target:
 
 - **Server (`codegen = "jit"`, `runtime_features = ["server"]`):** Tiered
-  Cranelift JIT compilation, `jemalloc`, Erlang distribution, TLS, ports, and
-  `.rodata` boot snapshots.
-- **iOS, tvOS, and W^X-locked sandboxes (`codegen = "aot-only"`, `runtime_features = ["mobile-aot"]`, `allocator = "system"`):**
-  Static `.text` AOT execution with zero `cranelift-*` or `memmap2` crates in
-  the binary.
+  Cranelift JIT compilation with per-function tier-up and OSR, `jemalloc`,
+  Erlang distribution, TLS, ports, and `.rodata` `PrevalidatedBootImage`
+  snapshots (`snapshot = true`).
+- **AOT and W^X-locked targets (`codegen = "aot-only"`, `runtime_features = ["mobile-aot"]`, `allocator = "system"`):**
+  Emits and links static `.text` `.o` objects ahead of time with zero
+  `cranelift-*` or `memmap2` crates in the final executable. Use `codegen = "aot"`
+  when static AOT should keep the JIT compiler available for dynamically loaded
+  code, or `codegen = "aot-closed"` for direct cross-module call relocations
+  and pure leaf inlining across a closed module set.
+- **Whole-program dead-code elimination (`--shake=modules|deep`):** Prunes
+  unreachable `.beam` modules rooted at `[build] keep_modules` (`modules`) and
+  strips debug chunks and unused literals (`deep`) before embedding.
 - **Rust-only actor services (`[project] runtime = "none"`):** Links only
   `native-processes` (`~1.5 MiB` stripped) with zero BEAM bytecode footprint.
 

@@ -44,9 +44,8 @@ roots, heap fields, messages, spills, or stopped continuations.
 
 ADR 0041 also freezes the versioned execution-word, object-header, RegionSet,
 root-adapter, Fragment, manifest, and deferred-family contracts. The historical
-roadmap below remains the record of how the current tagged owner landed; the
-[term and heap migration design](../design/term/term-heap-kernel-migration.md)
-governs its replacement.
+roadmap below remains the record of how the current tagged owner landed before
+the Wave 6 `dreamvm-core-*` cutover.
 
 ## ADR 0040 amendment
 
@@ -657,10 +656,10 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   liveness, behind `dreamvm-gc/unsafe-arena` per ADR 0009 (measured
   evidence). Not part of this ADR; this ADR is its enabling
   representation. *Oracle: GC reduction-count + sieve fixtures.*
-  **Shipped in two slices.** The slab pool
-  (`docs/design/term/c4-cons-arena.md`) eliminated per-cons malloc/free while
-  preserving RAII cons ownership. The copying collector described in
-  `docs/crates/dreamvm-gc.md` owns the per-process young cons heap and uses a
+  **Shipped in two slices.** The historical slab pool (retained in Git history)
+  eliminated per-cons malloc/free while preserving RAII cons ownership. The
+  copying collector described in `docs/crates/dreamvm-gc.md` owned the per-process
+  young cons heap and used a
   Cheney reachability trace: `Term::Drop` does not free arena cons cells,
   `Term::Clone` copies the word, and the collector reclaims dead from-space in
   bulk. Boxed payloads remain non-moving RAII allocations. The

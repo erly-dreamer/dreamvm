@@ -19,9 +19,8 @@ eligible Elixir CLI startup cohorts in parallel across scoped workers into
 (`:erlang.loaded/0`, `init:fetch_loaded/0`, and `-on_load` order). The
 pre-lowered BootImage that
 [ADR 0039](../decisions/0039-canonical-pre-lowered-boot-image.md) admitted is
-retired: its measured activation regressed startup
-([quiet-host result](../perf/runs/boot-image-cold-start-2026-07-22.md),
-[production-default check](../perf/runs/production-default-cold-start-spot-2026-07-22.md)),
+retired: its measured activation regressed startup (historical 2026-07-22
+cold-start logs retained in Git history),
 the `CoreVm` cutover removed its producer, and its envelope crate, bundle
 attachment and diagnostic switch are deleted.
 

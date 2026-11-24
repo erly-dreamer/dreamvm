@@ -168,6 +168,7 @@ impl fmt::Debug for BifColdOutcome {
 }
 
 thread_local! {
+    static PENDING_COLD_PRESENT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static PENDING_COLD_OUTCOME: RefCell<Option<Box<BifColdOutcome>>> = const { RefCell::new(None) };
 }
 
@@ -175,6 +176,7 @@ thread_local! {
 #[inline(never)]
 fn stash_pending_cold_outcome(cold: Box<BifColdOutcome>) {
     cold_path();
+    PENDING_COLD_PRESENT.with(|f| f.set(true));
     PENDING_COLD_OUTCOME.with(|cell| {
         *cell.borrow_mut() = Some(cold);
     });
@@ -183,7 +185,33 @@ fn stash_pending_cold_outcome(cold: Box<BifColdOutcome>) {
 /// Takes any cold outcome stashed by a `CoreBifFn` call returning [`BifRet::cold_outcome()`].
 #[must_use]
 pub fn take_pending_cold_outcome() -> Option<Box<BifColdOutcome>> {
-    PENDING_COLD_OUTCOME.with(|cell| cell.borrow_mut().take())
+    PENDING_COLD_PRESENT.with(|f| {
+        if !f.get() {
+            return None;
+        }
+        f.set(false);
+        PENDING_COLD_OUTCOME.with(|cell| cell.borrow_mut().take())
+    })
+}
+
+/// Clears any stale cold outcome in TLS (`0` writes when absent).
+#[inline(always)]
+pub fn clear_pending_cold_outcome() {
+    PENDING_COLD_PRESENT.with(|f| {
+        if f.get() {
+            clear_pending_cold_outcome_slow(f);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn clear_pending_cold_outcome_slow(flag: &core::cell::Cell<bool>) {
+    cold_path();
+    flag.set(false);
+    PENDING_COLD_OUTCOME.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
 }
 
 /// Parks the caller on its running dirty NIF job ([`BifColdOutcome::AwaitDirty`]).
@@ -252,4 +280,21 @@ pub fn raise_nif_error_raw<'call>(reason_raw: RawWord) -> BifRet<'call> {
         is_nif_error: true,
     }));
     BifRet::cold_outcome()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_pending_cold_outcome_discards_stale_stash() {
+        let _ = take_pending_cold_outcome();
+        let ret = decline_call();
+        assert!(ret.is_cold_outcome());
+        clear_pending_cold_outcome();
+        assert!(take_pending_cold_outcome().is_none());
+        // Clean call stays a no-op.
+        clear_pending_cold_outcome();
+        assert!(take_pending_cold_outcome().is_none());
+    }
 }

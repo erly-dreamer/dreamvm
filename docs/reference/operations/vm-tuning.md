@@ -23,9 +23,13 @@ that instrumentation is compiled in or `opt` otherwise. Custom Cargo profiles
 may configure assertions independently of optimization.
 
 Cross-references:
-- `docs/reference/dream-toml-schema.md`: full `dream.toml` schema
-- `docs/reference/dreamvm-cli.md`: CLI flag inventory for `dreamvm daemon`
-- `docs/reference/operations/deployment.md`: systemd/k8s deployment patterns
+- [Unified configuration reference](../configuration.md): full `dream.toml` schema
+- [CLI reference](../dreamvm-cli.md): CLI flag inventory for `dreamvm daemon`, `dreamvm build`, `dreamvm test --sim`, and `dreamvm debug`
+- [Deployment contract](deployment.md): systemd and Kubernetes deployment patterns
+
+`dreamvm build` supports `--codegen jit|aot|aot-only|aot-closed`,
+`--shake none|modules|deep`, and `--snapshot` at assembly time; this reference
+covers runtime `vm.args` flags and `dream.toml` VM knobs.
 
 ---
 

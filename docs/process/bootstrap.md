@@ -18,10 +18,10 @@ give native Rust interop and performance equal shipping priority. The seven
 `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-core-code`,
 `dreamvm-core-actor`, `dreamvm-core-exec`, and `dreamvm-core-jit`, with audited
 executable-page sealing confined to `safe_loader.rs` and allocation accounting
-in `dreamvm-alloc`) own in-VM words, `RegionOwner` heaps, `BifCtx` BIF
+in `dreamvm-alloc`) own in-VM words, `RegionOwner` heaps, `CoreBifEnv` / `BifCtx` BIF
 execution, bytecode loading, multi-scheduler `Actor` execution, and
 register-pinned Cranelift JIT compilation. The [plan index](../plans/README.md)
-routes active and conditional work.
+routes active work.
 
 Async, Thread, Fiber, Service, and `Node::with_process` homes execute over the
 unified `Actor` mailbox and `CoreVm` runtime, while `dreamvm-fiber` provides a

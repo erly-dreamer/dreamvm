@@ -5,10 +5,9 @@ learned. Retain notes when they explain a maintained decision or prevent a
 useful negative result from being repeated. Correct or remove obsolete and
 redundant notes rather than maintaining a session logbook.
 
-Keep a rejected idea in its owning crate's file under
-[`../rejected/`](../rejected/README.md). Link to a longer experiment note only
-when it adds useful explanation. Raw session captures belong outside the
-checkout, not beside either document.
+Keep rejected ideas in [`../rejected/`](../rejected/README.md). Link to a
+longer experiment note only when it adds useful explanation. Raw session
+captures belong outside the checkout, not beside either document.
 
 [`TEMPLATE.md`](TEMPLATE.md) suggests the useful content for an entry. Dated
 measurement summaries live in [`../runs/`](../runs/README.md); the method and
@@ -17,55 +16,14 @@ current standing are in [`../README.md`](../README.md) and
 
 ## Index
 
-- [Allocator and arenas](allocator-and-arenas.md)
 - [AOT/JIT code-generation comparison](aot-jit-codegen-comparison.md)
-- [arc A: non-atomic intra-process boxed refcount (the highest-leverage data-model lever)](arc-a-refcount.md)
 - [Offset-sharing byte-aligned sub-binaries](arc-b-refc-binaries.md)
-- [Binary BIF borrowed inputs](binary-bif-borrowed-inputs.md)
-- [binary u64 bit-field fast path](binary-u64-fastpath.md)
-- [Code-lifetime protocol tournament](code-lifetime-tournament.md)
 - [Cold-start: kernel boot-to-ready latency](cold-start.md)
-- [Current-native statepoint observation](current-native-statepoint-observation.md)
-- [Decode packet borrowed parse](decode-packet-borrowed-parse.md)
-- [Detached graph observation](detached-graph-observation.md)
-- [Interpreter dispatch levers: mostly spent (residual-narrowing only)](dispatch-levers.md)
-- [Distribution RTT + io_uring (erly-owned)](dist-io-uring.md)
-- [ETS ordered next/prev detach-hoist: measured null](ets-ordered-detach-hoist.md)
-- [gravy-jit branch evaluation: one salvage, four discards](gravy-jit-evaluation.md)
-- [Jiffy native JSON path](jiffy-native-json-path.md)
-- [JIT admission policy: stop the net-loss on recursion/loop workloads](jit-admission-policy.md)
-- [Live JIT deopt re-entry](jit-live-deopt-reentry.md)
 - [JIT net-win: the blocker to defaulting `unsafe-jit` ON](jit-net-win.md)
 - [General/mutual recursion in the JIT: the deopt-side-table (design)](jit-recursion-deopt.md)
-- [JIT S3: inter-function inlining (the dispatch-win keystone)](jit-s3-inter-function-inlining.md)
-- [Large-map storage kernel A/B](large-map-storage-kernel.md)
-- [JIT S3b: loops + recursion region formation](jit-s3b.md)
-- [JIT tail-call cycles (mutual / cyclic TAIL recursion): native lowering](jit-tailcall-cycles.md)
-- [Type-specializing JIT experiment](jit-tier2.md)
-- [List sort and term-ordering costs](list-sort-and-term-ordering.md)
-- [Hot list BIFs](lists-hot-bifs.md)
-- [Live pid liveness fast path](live-pid-liveness-fast-path.md)
 - [Make the meter trustworthy: app-latency gate methodology](meter-fix.md)
 - [NIF native-call ABI: the "native code" half of v0.7](nif-abi.md)
-- [Password hashing scheduling and marshalling](password-hashing-dirty-and-marshalling.md)
 - [PGO release build: profile-guided optimization erases the JIT carrying cost](pgo-release-build.md)
 - [Process-table boxing](process-table-boxing.md)
-- [Rand seed virtual process dictionary entry](rand-seed-virtual-pdict.md)
-- [Running-register storage tournament](register-storage-tournament.md)
 - [Rustler compatibility performance isolation](rustler-performance-isolation.md)
 - [Scheduler decoupled-delivery experiment](scheduler-decoupled-delivery.md)
-- [Socket-holder pin relaxation: the serving scaler (R6 part 2)](scheduler-socket-pin.md)
-- [Multi-scheduler serving stall](serving-multisched-stall.md)
-- [Modern socket exit association candidate](inet-socket-exit-associations-2026-10-15.md)
-- [Socket exit association component workload](inet-socket-exit-associations-2026-10-15/README.md)
-- [Sequence admission workload](lists-seq-admission-2026-10-16.md)
-- [Subtraction root-retirement workload](lists-subtract-roots-2026-10-16.md)
-- [Large unordered map snapshots](maps-unordered-snapshot-2026-10-15.md)
-- [Owning bounded-ingress component](node-substrate-blocking-ingress-2026-10-15.md)
-- [Requested process-info collections](process-info-selected-fields-2026-10-16.md)
-- [Scheduler child-request drain workloads](sched-child-request-lazy-sender-2026-10-15.md)
-- [Noncollecting ETS binding publication under the running scope](sched-ets-binding-root-scope-2026-10-15.md)
-- [ETS binding root scope workload](sched-ets-binding-root-scope-2026-10-15/README.md)
-- [Owning mailbox-await workload](sched-mailbox-await-borrowed-watch-2026-10-15.md)
-- [Classic accept polling zero gate](classic-accept-poll-zero-gate-2026-10-15/README.md)
-- [Linked-Port owner-exit progress backoff](port-owner-exit-progress-backoff-2026-10-15/README.md)

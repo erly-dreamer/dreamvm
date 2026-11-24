@@ -52,8 +52,8 @@ The allocator decision is implemented by the `alloc-jemalloc` default feature
 in `dreamvm-cli`. Applications that embed DREAM as a library retain control of
 their process allocator.
 
-The future representation is documented in
-[`term-build-arena.md`](../design/term/term-build-arena.md). It is a design kept for
+The future representation was documented in the retired `term-build-arena.md`
+design note (retained in Git history). It is a design kept for
 a measured need, not scheduled release work.
 
 ## Rationale
@@ -66,8 +66,8 @@ encode/decode workload improved by about 17 percent in the initial comparison.
 The final allocator battery found improvements of 22 percent for JSON term
 churn, 9 percent for ETF, and 8 percent for timers, with no material resident
 memory increase for jemalloc. Mimalloc performed better on some compile-heavy
-workloads but used more resident memory. The full results and method are in
-[`jemalloc-decision-2026-07-11.md`](../perf/runs/jemalloc-decision-2026-07-11.md).
+workloads but used more resident memory (historical 2026-07-11 run evidence
+retained in Git history).
 
 After pooling, the estimated remaining representation overhead was too small to
 justify an unsafe collector and term-layout change. This choice preserves the
@@ -102,5 +102,5 @@ representation.
 
 ## Evidence
 
-- [Term arena probes](../perf/runs/term-arena-probes-2026-07-11.md)
-- [Jemalloc decision battery](../perf/runs/jemalloc-decision-2026-07-11.md)
+- Historical 2026-07-11 term-arena probe and jemalloc decision battery logs are
+  retained in Git history; current standing lives in [performance status](../perf/status.md).

@@ -28,9 +28,10 @@ complete repair.
 
 ### What makes this different
 
-Existing approaches to combining Rust and BEAM — NIFs, ports, sidecars — all
+Existing approaches to combining Rust and BEAM (NIFs, ports, and sidecars) all
 keep Rust outside the process model, so it cannot be supervised, linked, or
-addressed by pid. DREAM puts Rust code inside it.
+addressed by pid. DREAM puts Rust code inside it, compiled as safe Rust on top
+of a `#![forbid(unsafe_code)]` micro-core VM.
 
 |                      | NIF       | Port      | Sidecar   | DREAM    |
 |----------------------|-----------|-----------|-----------|----------|
@@ -41,6 +42,30 @@ addressed by pid. DREAM puts Rust code inside it.
 | Crash isolation      | None      | OS proc   | Network   | Process  |
 | Call overhead        | ~0        | Pipe      | Network   | Message  |
 | Distribution         | No        | No        | Manual    | Built-in |
+
+Key runtime and tooling capabilities built into DREAM:
+
+- **Tiered Cranelift JIT and static `.text` AOT.** Functions tier up dynamically
+  through Cranelift JIT compilation with mid-turn OSR, or compile ahead of time
+  into static `.text` object files via `dreamvm build --codegen aot|aot-only|aot-closed`
+  (omitting Cranelift and `memmap2` in `aot-only` for W^X-locked targets), paired
+  with `--shake=modules|deep` dead-code elimination and `.rodata` boot snapshots.
+- **Safe-Rust native boundary.** All seven `dreamvm-core-*` VM crates enforce
+  `#![forbid(unsafe_code)]`. Rust functions (`#[bif]`) and supported Rustler
+  `0.37.4` NIFs link statically into the binary with zero dynamic C `.so`
+  loading (`dlopen`).
+- **Capability-gated in-process isolates (`dreamvm_native::sandbox`).** Multi-tenant
+  BEAM workloads run inside `SandboxedIsolate` instances sharing an immutable
+  `PrevalidatedBootImage` while enforcing `IsolateMemoryQuota`, bounded atom
+  deltas (`IsolateAtomDeltaPolicy`), `IsolateFuelBudget`, and default-deny
+  `VirtualIoRealm` policies.
+- **Deterministic simulation and time-travel debugging.** `dreamvm test --sim`
+  runs multi-node BEAM clusters deterministically on one thread with virtual-clock
+  timeout compression and `ddmin` schedule shrinking into `.sim.cbor` artifacts,
+  and `dreamvm debug dap` supports `ShadowRing` frames, `stepBack`,
+  `dreamvm incident export`, and `dreamvm bisect`.
+- **Interactive Rust + BEAM reload.** `dreamvm dev` reloads changed `.beam` modules
+  and Rust crates together with layout-checked native state survival.
 
 ### Who is this for?
 
@@ -66,7 +91,7 @@ cd dreamvm
 mise install
 ```
 
-The two must be siblings — DREAM's workspace refers to erly's crates as
+The two must be siblings: DREAM's workspace refers to erly's crates as
 `../erly/`. [Getting the source](docs/guides/getting-the-source.md) covers the
 toolchains and what to do when a build fails.
 
@@ -79,8 +104,8 @@ cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
 The [complete program](examples/native-counter/) starts DREAM inside a Rust
-application, spawns a typed Rust *gen server* — a long-lived process that owns
-some state and answers requests, the BEAM's standard building block — and calls
+application, spawns a typed Rust *gen server* (a long-lived process that owns
+some state and answers requests, the BEAM's standard building block), and calls
 it through the public SDK:
 
 ```rust

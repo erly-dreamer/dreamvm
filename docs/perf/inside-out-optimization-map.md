@@ -9,10 +9,8 @@ ring up a four-pass maturity ladder (`Pass 0` through `Pass 3`).
 
 Current figures in this map come from the serialized quiet-host
 [post-Wave-6 inside-out runtime qualification](runs/post-wave6-inside-out-qualification-2026-11-22.md),
-compared against the
-[Wave 5 `dreamvm-core` qualification](runs/wave5-core-qualification-2026-11-19.md),
-the [historical pre-C1/C3 baseline](runs/pre-c1-c3-baseline-summary.md), and
-`mise.toml`-pinned OTP 29.0.5. Post-cutover ERTS-mirroring regressions (`60`-bit
+compared against Wave 5, the historical pre-C1/C3 baseline (summaries retained in
+Git history), and pinned OTP 29.0.5 (since bumped to 29.1.2 in `mise.toml`). Post-cutover ERTS-mirroring regressions (`60`-bit
 `TAG_SMALL` clamps, `otp_atoms.rs`, `OtpExtent`, `PaidWork`, `pdict_words`,
 `term_to_binary_units`, `stops_before_bif_body`, `ets_tree`'s C AVL static
 stack, and `16`-way transcoding map tries) are deleted, and the initial `P1`

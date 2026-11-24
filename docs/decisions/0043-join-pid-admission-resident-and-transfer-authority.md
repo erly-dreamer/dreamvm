@@ -11,8 +11,8 @@ Clarified by: ADR 0045 (Rust and BEAM execution share one process) and ADR
 0051 (production-first resident and ingress sequencing).
 
 Relates to: ADR 0033 (thread-affine fibers), ADR 0040 (identity provenance),
-ADR 0041 (execution words and storage ownership), and the
-[runtime authority protocols](../design/runtime-authority-protocols.md).
+ADR 0041 (execution words and storage ownership), and the current
+[`dreamvm-core-actor`](../crates/dreamvm-core-actor.md) scope.
 
 Production replacement follows ADRs 0048 and 0051. Inactive precursors may land
 first. The resident, membership, attachment, lease, and owner-granted movement
@@ -675,6 +675,4 @@ quiescence proof, global ordering tax, or thief-selected movement does.
 - OTP source, `erts/emulator/beam/erl_proc_sig_queue.c`,
   `erts_proc_sig_queue_try_enqueue_to_buffer`: sender identity selects the
   outer signal queue buffer to retain send order.
-- [Runtime architecture ceiling removal](../plans/runtime-architecture-ceiling-removal.md)
-- [Process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md)
-- [Scheduler migration](../design/scheduler/scheduler-migration.md)
+- Historical C1/C3 transition plans and inventories (`runtime-architecture-ceiling-removal`, `process-ingress-control-frontier-inventory`, `scheduler-migration`) are retired in Wave 6 and retained in Git history.

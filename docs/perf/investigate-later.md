@@ -51,11 +51,10 @@ This candidate has not been compared against current code and is not rejected.
 ## Compile throughput
 
 Compiling an Erlang module in DREAM executes about 24 times the reductions of
-OTP and costs about 1,850 instructions per reduction. The
-[measurement](runs/compile-throughput-operation-costs-2026-10-18.md) attributes
-the gap to compound-key map and set lookups, allocation, non-local calls, the
-native-BIF boundary, X-register clearing and one unattributed large copy, and
-ranks six leads with their source locations. None is implemented or rejected.
+OTP and costs about 1,850 instructions per reduction (historical 2026-10-18
+attribution log retained in Git history, attributing the gap to compound-key map
+and set lookups, allocation, non-local calls, the native-BIF boundary, and
+X-register clearing). None is implemented or rejected on the current runtime.
 
 ## Native argument and result ownership
 
@@ -146,22 +145,14 @@ predate later loader work and are not a current optimization basis. Add the
 missing row described in [subsystem-measurements.md](subsystem-measurements.md)
 before selecting a loader change.
 
-## Streaming `zstd` zero-copy input lending and sub-binary remainder
+## Streaming `zstd` non-contiguous input copy avoidance
 
-Every `compress_stream_nif` and `decompress_stream_nif` step in
-`dreamvm-bif-zstd` currently copies the entire remaining input twice: once into
-an owned `Vec<u8>` via `ByteCollector::copy_slice` (`selected.rs`), and again
-into `CodecOutcome::ContinueRem { remainder: input[in_pos..].to_vec(), .. }`
-(`backend.rs`) when the ~128 KiB output buffer fills before exhausting input,
-yielding $O(S^2 / 128\text{ KiB})$ total copy bytes across a large payload. C
-BEAM inspects the input zero-copy via `enif_inspect_binary` and returns the
-unconsumed suffix with `enif_make_sub_binary`. Lending the resident slice for
-the synchronous codec step via `YieldingResumeContext::with_binary_window` and
-returning a retained sub-binary range over the input root would eliminate both
-per-step copies. Measure with a fixed-work benchmark driving `drive_stream` over
-an 8–16 MiB incompressible input, comparing `instructions:u`, `cycles:u`, CPU
-time, and allocation bytes while verifying byte-for-byte parity with
-`zstd_diff`.
+`CodecOutcome::ContinueRem` now slices a zero-copy sub-binary over `input_w`
+(`sub_binary_slice_raw`) instead of allocating a `Vec<u8>` remainder, and
+aligned contiguous inputs borrow directly through `read_binary`. Unaligned or
+heap-split bitstring inputs still stage into `with_exact_bin`'s scratch buffer;
+check whether streaming callers hit that fallback on a release profile before
+extending zero-copy handling.
 
 ## Ordered ETS slot rank navigation and fixation-exit precheck
 
@@ -733,13 +724,11 @@ repeat them on a quiet host before deciding.
 
 ## Work owned elsewhere
 
-- Boxed-term allocation and build arenas are owned by
-  [term-build-arena.md](../design/term/term-build-arena.md) and the project backlog.
 - Shared byte-aligned sub-binaries are owned by
   [arc-b-refc-binaries.md](experiments/arc-b-refc-binaries.md) and the backlog.
-- Native coverage and message-operation work follow the
-  [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md) and
-  [statepoint contract](../design/native/native-statepoint-kernel.md).
+- Native coverage and performance recovery follow the
+  [performance plan](../plans/otp-performance-gap-closure.md) and
+  [inside-out optimization map](inside-out-optimization-map.md).
 - Atom-table shard locks and the cross-scheduler inbox need a new contention
   profile before reopening. Existing profiles did not find them significant.
 - Distribution send copying is an erly-owned seam already recorded in the

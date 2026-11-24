@@ -141,9 +141,10 @@ not representation necessity or permission for other unsafe helpers.
 
 Necessary FFI and selected canonical foundation representations follow their
 own ADRs. ADR 0049 historically selected coallocated B5 under its then-mandatory
-physical contract. The [safe RegionSet owner](../perf/runs/safe-region-owner-2026-10-21.md)
-supersedes that physical selection under ADR 0063's revised contract; the
-retired raw kernel grants no reusable exception. Ordinary collectors and every
+physical contract. The safe RegionSet owner (2026-10-21; historical run log
+retained in Git history) superseded that physical selection under ADR 0063's
+revised contract; the retired raw kernel grants no reusable exception. Ordinary
+collectors and every
 other swappable algorithm retain ADR 0009's safe peer and evidence
 requirements. None of these exceptions creates general permission for
 opportunistic unsafe code.

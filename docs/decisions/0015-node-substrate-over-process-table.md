@@ -30,11 +30,9 @@ trying to register `file_server_2` (erly's `FileHost`). The findings:
 
 So cloning the then-current single pg supervisor for `SupervisedFileHost`
 cannot work. The correct seam is the keystone DREAM has deferred: the
-`NodeSubstrate` impl
-over `ProcessTable`. It is generic (it unblocks every in-process erly
-host, not just file), which is the justification for building it rather
-than a one-off file adapter. Full design:
-`docs/design/distribution/node-substrate-over-process-table.md`.
+`NodeSubstrate` impl over `ProcessTable`. It is generic (it unblocks every
+in-process erly host, not just file), which is the justification for building it
+rather than a one-off file adapter.
 
 The decisive runtime constraint is ADR 0014: `ProcessTable` is owned by
 the `Scheduler` by value, one per scheduler thread, lock-free, never
@@ -206,9 +204,7 @@ section. This amendment is the binding record.
 
 ## References
 
-- `docs/design/distribution/node-substrate-over-process-table.md`: the full design
-  (this ADR is the core commitment).
-- `docs/crates/dreamvm-node-substrate.md`: the pre-existing scope doc.
+- `docs/crates/dreamvm-node-substrate.md`: the pre-existing scope doc (retired in Wave 6; retained in Git history).
 - ADR 0011 (north star), ADR 0014 (multi-scheduler runtime: per-scheduler
   lock-free `ProcessTable`), ADR 0004 (identity types), ADR 0008
   (differential testing), ADR 0005 (scope-doc precedence).

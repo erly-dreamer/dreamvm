@@ -236,9 +236,9 @@ the first runtime slice.
 Steps 1-5 and the initial fixed embedded-runtime activation were implemented.
 OTP and Elixir artifacts still carry the exact sibling image, configured
 archive/image mismatches fail assembly, and explicit pre-mutation admission
-retains typed same-source raw fallback. Step 6's
-[quiet-host comparison](../perf/runs/boot-image-cold-start-2026-07-22.md) is
-complete and rejects current activation: it regresses the central same-binary
+retains typed same-source raw fallback. Step 6's quiet-host comparison
+(historical 2026-07-22 run log retained in Git history) completed and rejected
+current activation: it regresses the central same-binary
 startup row, instructions, and RSS. No startup-performance claim or extension
 beyond the fixed OTP boot set follows from this implementation. Production
 stock and generated bundles therefore leave the image detached; a hidden

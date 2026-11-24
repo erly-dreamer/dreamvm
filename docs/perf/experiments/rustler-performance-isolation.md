@@ -32,12 +32,13 @@ The checked upstream contracts are:
   `NifReturnable` calls; and
 - Rustler Codegen's generated decode/body/return order.
 
-The matching DREAM anchors are the generated wrappers in
-`dreamvm-rustler-macros`, `linked_resource_call_owner` in `dreamvm-interp`,
-the optional dirty companion table and dispatch in `dreamvm-bif-erlang`, and
-the call arenas in the `rustler` facade. The focused behavior anchors are
-`rustler_consume_timeslice_charges_the_live_process_budget` and the shim's
-`smoke` test suite.
+The matching DREAM anchors (pre-Wave-6 `dreamvm-interp` / `dreamvm-rustler-macros`
+now map onto `dreamvm-core-exec`, `dreamvm-core-bif`, `dreamvm-bif-macro`, and
+`dreamvm-rustler-shim`) are the generated wrappers, exact-generation call
+boundary in `dreamvm-core-exec` / `dreamvm-core-bif`, the dirty companion
+dispatch, and the call arenas in the `rustler` facade. The focused behavior
+anchors are `rustler_consume_timeslice_charges_the_live_process_budget` and the
+shim's `smoke` test suite.
 
 ## What each path pays
 

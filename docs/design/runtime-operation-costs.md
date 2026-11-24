@@ -1,7 +1,7 @@
 # Runtime operation costs and ownership boundaries
 
-Status: Selected by the
-[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md).
+Status: Current ownership boundaries, aligned with the
+[performance plan](../plans/otp-performance-gap-closure.md).
 Physical replacements remain unselected until measured through real consumers.
 
 ## Target
@@ -95,10 +95,10 @@ obligation. Do not remove reconstruction data merely because a benchmark
 returns normally.
 
 Borrow existing binding and resource authority within one activation. Retain
-owned leases when a continuation actually escapes. Exact current versus old
-call semantics, code reload, tracing, reductions, and required polls remain.
-The [statepoint contract](native/native-statepoint-kernel.md) governs these
-exits for both AOT and JIT.
+owned leases when a continuation actually escapes. Exact current versus old call semantics, code reload, tracing, reductions, and
+required polls remain governed by [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
+and the [native execution contract](native/native-execution-contract.md) for both
+AOT and JIT.
 
 ### Adaptive synchronous BIF reduction accounting and slice overruns
 

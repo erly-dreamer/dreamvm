@@ -12,10 +12,9 @@ equal shipping requirements under
 
 ## Outcome and compatibility boundary
 
-Recover and surpass every row of the coherent pre-C1/C3
-[historical baseline](../perf/runs/pre-c1-c3-baseline-summary.md) and reach the
-`Pass 3` targets against `mise.toml`-pinned OTP 29.0.5 on each workload's
-recorded metric.
+Reach and surpass the `Pass 3` targets against `mise.toml`-pinned OTP 29.1.2
+on each workload's recorded metric (historical pre-C1/C3 baseline summaries live
+in Git history).
 
 Pinned OTP is the oracle for observable BEAM behaviour: results, exceptions,
 causal signal and message ordering, wire formats, and bounded cooperative

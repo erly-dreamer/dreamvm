@@ -1786,7 +1786,7 @@ thread_local! {
         const { core::cell::Cell::new(None) };
 }
 
-/// Clears any stale `error_info` cause in thread-local metadata (`0` writes when `None`).
+/// Clears any stale thread-local `error_info` cause or pending cold outcome (`0` writes when clean).
 #[inline(always)]
 pub fn clear_bif_call_meta() {
     BIF_ERROR_CAUSE.with(|c| {
@@ -1794,6 +1794,7 @@ pub fn clear_bif_call_meta() {
             c.set(None);
         }
     });
+    crate::yielding::clear_pending_cold_outcome();
 }
 
 /// Sets the `cause` the BIF call in flight reports in its `error_info` when it

@@ -42,8 +42,9 @@ split); `unsafe-jit` off is completely unchanged.
 
 > The two constants quoted below were recalibrated on 2026-08-19 against the
 > per-call reduction model that replaced the per-instruction one; they are now 6
-> and 128. The paragraph's mechanism is unchanged. See
-> `docs/perf/runs/jit-demotion-recalibration-2026-08-19.md`.
+> and 128. Pre-Wave-6 crate names below (`dreamvm-interp`, `dreamvm-process`,
+> `dreamvm-jit-cranelift`) map onto `dreamvm-core-exec`, `dreamvm-core-actor`,
+> and `dreamvm-core-jit` today.
 
 **Discovery heuristic (zero per-call cost).** All processes start `jit_active =
 true`. A per-process counter `jit_native_runs` is bumped ONLY in the

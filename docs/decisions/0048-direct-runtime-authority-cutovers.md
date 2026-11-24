@@ -5,9 +5,7 @@ Date: 2026-08-09
 
 Relates to: ADR 0008 (differential testing), ADR 0009 (unsafe performance
 paths), ADR 0041 (term ownership), ADR 0043 (process authority), ADR 0044
-(native text ownership), ADR 0045 (same-process Rust and BEAM execution), and
-the [runtime architecture ceiling-removal
-plan](../plans/runtime-architecture-ceiling-removal.md).
+(native text ownership), and ADR 0045 (same-process Rust and BEAM execution).
 
 ## Context
 

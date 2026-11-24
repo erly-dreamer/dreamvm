@@ -1,35 +1,25 @@
 # Remaining work
 
-Native Rust interop and performance are equal shipping requirements. The
-[runtime delivery plan](runtime-architecture-ceiling-removal.md) tracks broader
-native execution and integrated qualification. The
-[performance recovery plan](otp-performance-gap-closure.md) tracks remaining
-structural costs and original-workload recovery; implementation is active. [Performance status](../perf/status.md) owns numerical standing and
-its evidence limits.
+Native Rust interop and performance are equal shipping requirements under
+[ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md). The
+[performance recovery plan](otp-performance-gap-closure.md) coordinates
+inside-out `Ring 0` through `Ring 5` optimization (`N1` through `N6` in the
+[inside-out optimization map](../perf/inside-out-optimization-map.md)).
+[Performance status](../perf/status.md) owns numerical standing and its evidence
+limits.
 
-## Implementation and qualification plans
+## Active plans
 
 | Plan | Current boundary and work left |
 | --- | --- |
-| [Runtime delivery](runtime-architecture-ceiling-removal.md) | Supported same-pid homes and callbacks are implemented; broader native execution, mixed-language costs, resource/scaling evidence and release acceptance remain |
-| [Performance recovery](otp-performance-gap-closure.md) | Active; slot/call overhead, occupancy and collection, footprint, effects, native coverage, literals and startup need implementation and historical recovery evidence |
+| [Performance recovery](otp-performance-gap-closure.md) | Active; `Ring 0` through `Ring 5` `Pass 3` closure (`N1` native-to-native calls, `N2`/`N3` GC & density, `N4`–`N6` `BsMatch`, `ETS`, `gen_server`, `crypto_aead`) |
 | [Conformance coverage](conformance-corpus-breadth.md) | Harness and recording mechanisms exist; refresh current-runtime evidence, resolve partial runs, review classifications and expand useful upstream coverage |
 
 Plans track unfinished outcomes and acceptance, not completed implementation
 sequences. Current behavior belongs in scopes, design contracts and public
 guidance; dated measurements and Git history retain evidence and chronology.
 Delete a plan after its remaining outcomes are accepted and references are
-repaired. Passing an endpoint test does not close shared shipping evidence.
-
-## Interop and conditional policy rules
-
-[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) summarizes the
-active v0.8 composition rules for explicit `apply`/`eval`/`call` intent,
-zero-AST typed codecs, and exclusive home contexts.
-
-[Conditional runtime extensions](runtime-architecture-continuation.md) states
-the ADR 0051 entry and completion rules for reversible layout, scheduling, and
-packaging experiments outside the active shipping queue.
+repaired.
 
 The [backlog](../process/backlog.md) owns smaller cross-cutting work, later
 product work and triggered follow-ups. Crate scopes own local deferred work.
@@ -42,8 +32,7 @@ without new evidence.
 The [Rustler compatibility ledger](rustler-shim-ledger.md) describes the
 supported source profile, deliberate declines and proof boundaries. CLI
 compatibility inspection names its stable path. It remains a reference,
-not an implementation queue. The completed runtime-adapter inventory and its
-checker are removed; [ADR 0048](../decisions/0048-direct-runtime-authority-cutovers.md)
+not an implementation queue. [ADR 0048](../decisions/0048-direct-runtime-authority-cutovers.md)
 retains the single-authority cutover rule.
 
 Use the [process contract](../design/process/rust-beam-process-convergence.md),

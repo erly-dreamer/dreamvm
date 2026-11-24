@@ -7,7 +7,9 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
-use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary, sub_binary_slice_raw,
+};
 use dreamvm_core_heap::cold_resources::{alloc_cold_handle_in_heap, read_cold_handle_in_heap};
 use dreamvm_core_heap::flatmap::{alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw};
 use dreamvm_core_heap::region::compute_flatmap_flags;
@@ -214,12 +216,22 @@ fn encode_param_get<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, pg: ParamGet) ->
 
 fn encode_codec_outcome<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
+    input_w: RawWord,
+    input_len: usize,
     outcome: CodecOutcome,
 ) -> BifRet<'call> {
     let w = match outcome {
-        CodecOutcome::ContinueRem { remainder, output } => {
+        CodecOutcome::ContinueRem {
+            unconsumed_from,
+            output,
+        } => {
             let tag = RawWord::atom(env.atoms.intern("continue"));
-            let rem_w = alloc_binary_raw(&mut env.ctx.heap, &remainder);
+            let rem_len = input_len.saturating_sub(unconsumed_from);
+            let Ok(rem_w) =
+                sub_binary_slice_raw(&mut env.ctx.heap, input_w, unconsumed_from, rem_len)
+            else {
+                return BifRet::err(BifErr::BadArg);
+            };
             let out_w = alloc_binary_raw(&mut env.ctx.heap, &output);
             alloc_tuple(env, &[tag, rem_w, out_w])
         }
@@ -529,13 +541,16 @@ fn cbif_compress_stream<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = with_exact_bin(env, data_v.raw(), |bytes| {
-        with_cctx(env, ctx_v.raw(), |c| c.stream(bytes, dir))
+    let Some((input_len, res)) = with_exact_bin(env, data_v.raw(), |bytes| {
+        (
+            bytes.len(),
+            with_cctx(env, ctx_v.raw(), |c| c.stream(bytes, dir)),
+        )
     }) else {
         return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(Ok(out)) => encode_codec_outcome(env, out),
+        Ok(Ok(out)) => encode_codec_outcome(env, data_v.raw(), input_len, out),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
@@ -558,13 +573,16 @@ fn cbif_decompress_stream<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = with_exact_bin(env, data_v.raw(), |bytes| {
-        with_dctx(env, ctx_v.raw(), |d| d.stream(bytes, dir))
+    let Some((input_len, res)) = with_exact_bin(env, data_v.raw(), |bytes| {
+        (
+            bytes.len(),
+            with_dctx(env, ctx_v.raw(), |d| d.stream(bytes, dir)),
+        )
     }) else {
         return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(Ok(out)) => encode_codec_outcome(env, out),
+        Ok(Ok(out)) => encode_codec_outcome(env, data_v.raw(), input_len, out),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }

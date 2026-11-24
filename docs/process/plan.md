@@ -147,11 +147,10 @@ the supported profile and permanent declines; its
 requires a concrete consumer before an upstream upgrade. Ordinary application
 assembly and integrated release acceptance remain separate required checks.
 
-AOT remains an internal compiler and inspection capability. Its later
-execution and public packaging consume the shared native contracts; it is not
-an alternate shortcut around binding or statepoint lifetime. The
-[AOT design](../design/native/aot-compilation.md) and [conditional portfolio](../plans/runtime-architecture-continuation.md)
-record the trigger.
+AOT is available for deterministic object compilation and static `.text` builds
+(`--codegen aot|aot-only|aot-closed`). Its execution and packaging consume the
+shared native contracts in [AOT design](../design/native/aot-compilation.md) and
+[ADR 0051](../decisions/0051-production-before-reversible-policy.md).
 
 Boot keeps the measured Stored archive default with image activation detached.
 The [boot design](../design/boot-startup.md) preserves that decision; dormant

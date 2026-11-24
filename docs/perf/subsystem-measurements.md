@@ -105,19 +105,15 @@ scheduler count, then subtracted from the row. Read instruction and cycle
 ratios together: instructions are the more stable measure under incidental
 host load, while a larger cycle gap can reveal allocation or cache stalls.
 
-The first retained baseline is
-[subsystem-baselines-2026-07-10.md](runs/subsystem-baselines-2026-07-10.md).
-Re-run the rig before acting on those numbers; they are evidence for that
-revision, not current status.
+The first retained baseline was recorded on 2026-07-10 (historical log retained
+in Git history). Re-run the rig before acting on old numbers; current
+qualification lives in [performance status](status.md).
 
 ## Isolate the bit-match walk
 
 The broad `binary_parse` row remains the acceptance-level comparison with OTP.
-The former interpreter and live-JIT field-walk probe was retired with the
-owning-term generated execution entry. Its method, counter checks, and results
-remain in the [ownership repair run](runs/bitmatch-ownership-repair-2026-08-02.md)
-and [shared-command rejection run](runs/bitmatch-shared-command-rejection-2026-08-02.md).
-Any new focused measurement needs a probe on the selected resident runtime.
+Any new focused measurement needs a probe on the current `dreamvm-core-*`
+runtime.
 
 ## Rows still to add
 

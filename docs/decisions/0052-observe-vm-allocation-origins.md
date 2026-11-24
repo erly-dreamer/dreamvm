@@ -143,7 +143,8 @@ Compare matched executable classes on existing BEAM workloads, with unchanged
 correctness deadlines. Stop on a clear regression rather than expanding a
 measurement packet. Remove this feature after ordinary activation or rejection;
 it grants no new provider, heap, or root authority. The original installation, safe address-hash correction and subsequent
-release qualification after Host resize forwarding [cost more CPU than was accepted](../perf/runs/allocation-origin-cpu-2026-10-09.md). Their
+release qualification after Host resize forwarding cost more CPU than was
+accepted (historical 2026-10-09 run evidence retained in Git history). Their
 private installation features are deleted. Attribute and correct the selected callback work
 before another installation qualification; do not activate the rejected cut.
 

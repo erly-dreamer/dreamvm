@@ -21,11 +21,9 @@
 //! `block_on`-ing the write, so a caller blocked on a stalled receiver's closed
 //! window parks WITHOUT wedging the scheduler -- other processes keep running.
 //! It asserts DREAM matches OTP's `alive` (a `block_on` regression would starve
-//! the ticker -> `{starved, _}`). See `docs/perf/runs/ssl-option-parity-2026-07-11.md`
-//! for why the "unbounded rustls buffering" premise did not reproduce: DREAM's
-//! `ssl:send` is already bounded (tokio-rustls backpressure) and, once
-//! `{recbuf, N}` is honored (half 1), the receiver's window closes so the sender
-//! backpressures through the trap.
+//! the ticker -> `{starved, _}`). DREAM's `ssl:send` is already bounded
+//! (tokio-rustls backpressure) and, once `{recbuf, N}` is honored (half 1),
+//! the receiver's window closes so the sender backpressures through the trap.
 
 #[allow(unused_imports)]
 use crate::support;

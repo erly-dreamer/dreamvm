@@ -9,12 +9,10 @@
   is a NIF (zstd, exotic-curve/PQC crypto, user NIFs; esock is consumer-gated,
   see below), and the shared foundation for v0.8 Erlang<->Rust interop.
 - **Branch**: `perf/nif-abi`
-- **Status**: ACTIVE (2026-07-03). The design fork is resolved: ADR 0025
-  (NIF-0, accepted) adopts the Rust-native boundary as the spine. The design program
-  behind this track was worked out in full archive-side (Daniel, 2026-07-02)
-  and is being lifted inline into the workspace as each chunk starts; this doc
-  and the ADR carry everything the track needs (the workspace stays
-  self-contained).
+- **Status**: HISTORICAL RECORD (2026-07-03; resolved by ADR 0025 and implemented
+  on `dreamvm-core-bif` + `dreamvm-resources` + `dreamvm-bif-*` in Wave 6).
+  Pre-Wave-6 references to `dreamvm-interp`, `dreamvm-sched`, and
+  `dreamvm-process` map onto `dreamvm-core-exec` and `dreamvm-core-actor`.
 
 ## Current state
 

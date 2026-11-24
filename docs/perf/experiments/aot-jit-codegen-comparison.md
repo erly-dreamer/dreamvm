@@ -94,11 +94,12 @@ that runtime manifest. The bounded limitations are:
 
 ## First completed experiment
 
-The [binary-parse attribution
-run](../runs/aot-jit-binparse-attribution-2026-08-01.md) selects one exact
-`subsys_binparse:walk/2` Entry definition from a quiet-host profile, captures
-its retained-static and finalized-live records, proves shared lowering, and
-verifies execution through both named symbols. The generated body accounts for
+The binary-parse attribution run (2026-08-01; historical log retained in Git
+history) selected one exact `subsys_binparse:walk/2` Entry definition from a
+quiet-host profile, captured its retained-static and finalized-live records,
+proved shared lowering, and verified execution through both named symbols. Note:
+pre-Wave-6 `dreamvm-jit-cranelift` references in this historical note map onto
+`dreamvm-core-jit` today.
 0.65% of AOT samples and 1.22% of JIT samples. Removing the whole body would
 not clear the two-percent opportunity gate, and the earlier same-binary
 type-fact experiment is neutral at -0.0030% instructions.

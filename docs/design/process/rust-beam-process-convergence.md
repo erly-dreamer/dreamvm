@@ -2,16 +2,15 @@
 
 Status: Current process contract.
 Same-pid owned MFA and fun application is public behavior for native process
-homes and serialized services. Shared shipping evidence remains in the
-[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+homes and serialized services.
 
 ## Outcome and current boundary
 
 One DREAM process alternates between Rust and BEAM without changing pid,
 mailbox, lifecycle, failure domain, or scheduler semantics. Rust and BEAM can
 call each other while exact roots, effects, exceptions, and code lifetime remain
-visible to the runtime. The [runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md)
-gives this work and performance equal shipping priority.
+visible to the runtime. Native Rust interop and performance share equal shipping
+priority under [ADR 0058](../../decisions/0058-deliver-interop-and-performance-together.md).
 
 Async, Thread, and Fiber homes run owned MFA and fun applications as their
 original process. Typed and raw services serialize the same operations with
@@ -135,8 +134,9 @@ effect phase, attachment identity, and one terminal. A generated parent also
 retains the exact binding lease required by its descriptor. An interpreted or
 Rust parent does not manufacture native text authority.
 
-The [native statepoint design](../native/native-statepoint-kernel.md) supplies
-the logical reconstruction contract. Physical publication can be optimized at
+[`dreamvm-core-exec` scope](../../crates/dreamvm-core-exec.md) and
+[`dreamvm-core-jit` scope](../../crates/dreamvm-core-jit.md) own physical frame
+reconstruction. Physical publication can be optimized at
 bounded leaves. General reentry publishes the parent and unwinds before child
 dispatch; a cheap leaf does not make arbitrary bytecode non-suspending.
 

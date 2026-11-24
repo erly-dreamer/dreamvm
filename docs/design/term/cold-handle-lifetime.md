@@ -206,8 +206,8 @@ only while the resource's slot is still live.
 
 The Rustler oracle's `rustler_resource_gc_probe` covers the destructor cases,
 and `dreamvm-test`'s `cold_handle_leak_bound` the leak bound.
-The measured instruction cost is in
-[the custody instruction counts](../../perf/runs/cold-handle-custody-2026-11-21.md).
+Current runtime qualification lives in
+[post-wave6-inside-out-qualification-2026-11-22.md](../../perf/runs/post-wave6-inside-out-qualification-2026-11-22.md).
 
 ## Remaining boundaries
 

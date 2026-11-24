@@ -27,22 +27,25 @@ DREAM can also package BEAM applications into an executable;
 [Phoenix acceptance](../guides/phoenix-liveview.md) exercises this with
 BEAM-only application processes.
 
-The runtime retains typed Rust callback and resource codecs. Runtime-installed
-compiled Rust service factories support BEAM callers; see
-[Use Erlang and Rust](../guides/erlang-with-rust.md). Generated native execution
-remains unavailable. The former supervised counter and Rust LiveView examples
-used the retired owning-term callback path and remain in Git history. Their
-behavior is not a current deployment claim.
+The runtime exposes typed Rust callbacks, resource codecs, and statically linked
+`#[bif]` and Rustler `0.37.4` NIF modules alongside runtime-installed compiled
+Rust service factories; see [Use Erlang and Rust](../guides/erlang-with-rust.md).
+Loaded BEAM code executes on Tier-1 and Tier-2 Cranelift JIT compilation by
+default, and `dreamvm build` compiles modules ahead of time into static `.text`
+object files (`--codegen aot|aot-only|aot-closed`) with `.beam` dead-code
+elimination (`--shake=modules|deep`) and `.rodata` boot snapshots (`--snapshot`).
 
 ## What the current paths offer
 
 | Need | Current DREAM path |
 | --- | --- |
-| Run Erlang or Elixir bytecode | Default BEAM runtime and application bundles |
-| Call BEAM functions from Rust | Embedded VM, eval, and typed imports |
-| Give Rust work pids, mailboxes, and supervision | `native-processes` and Rust process homes |
-| Run Phoenix and LiveView | BEAM-only Phoenix application on DREAM |
-| Start linked Rust services from BEAM | Runtime-installed compiled process factories |
+| Run Erlang or Elixir bytecode | Tiered Cranelift JIT, static `.text` AOT (`--codegen aot-only`, `aot-closed`), and `.rodata` boot snapshots |
+| Call BEAM functions from Rust | Embedded VM, eval, same-pid `apply`, and typed imports |
+| Give Rust work pids, mailboxes, and supervision | `native-processes` and `Async`, `Thread`, `Fiber`, and `TypedGenServer` homes |
+| Run Phoenix and LiveView | BEAM-only Phoenix and [Tokenboard](../../examples/tokenboard/) Rust LiveView |
+| Start linked Rust services and NIFs from BEAM | Compiled process factories, `#[bif]` functions, and the safe-Rust Rustler shim |
+| Sandbox untrusted or multi-tenant BEAM code | `SandboxedIsolate` with `IsolateMemoryQuota`, `IsolateAtomDeltaPolicy`, `IsolateFuelBudget`, and `VirtualIoRealm` |
+| Reproduce concurrency bugs deterministically | `dreamvm test --sim` (`ddmin` shrinking), `dreamvm debug dap` time-travel, `dreamvm incident export`, and `dreamvm bisect` |
 | Reload BEAM and Rust code interactively | `dreamvm dev` with layout-checked native state survival and zero-drop listener handoff |
 
 The Rust-only process model is useful when a service needs addressable state,

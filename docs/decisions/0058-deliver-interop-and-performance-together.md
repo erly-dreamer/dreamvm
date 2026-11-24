@@ -34,7 +34,8 @@ around potentially expensive interfaces.
 ## Decision
 
 Rust interoperability and performance are equal release requirements. The
-[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md) owns
+[performance plan](../plans/otp-performance-gap-closure.md) and
+[inside-out optimization map](../perf/inside-out-optimization-map.md) coordinate
 their joint sequence. Establish a small interpreter-based same-pid consumer
 early, while removing attributed costs from existing execution. Broader native
 execution consumes those same process handoff and root contracts.

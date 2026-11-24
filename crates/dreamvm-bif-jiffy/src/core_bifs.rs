@@ -421,13 +421,28 @@ fn flatten_iodata_jiffy(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Result<I
     })
 }
 
+#[inline]
+fn is_plain_json_ascii_simd(bytes: &[u8], escape_slash: bool) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let mut needs_escape = false;
+        for &b in chunk {
+            needs_escape |= !(0x20..0x7f).contains(&b)
+                | (b == b'"')
+                | (b == b'\\')
+                | (escape_slash & (b == b'/'));
+        }
+        if needs_escape {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| {
+        (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\' && (!escape_slash || b != b'/')
+    })
+}
+
 fn write_json_str(out: &mut Vec<u8>, opts: &CoreEncodeOpts, bytes: &[u8]) -> Result<(), ()> {
-    if bytes.iter().all(|b| {
-        (0x20..=0x7e).contains(b)
-            && *b != b'"'
-            && *b != b'\\'
-            && (!opts.escape_forward_slashes || *b != b'/')
-    }) {
+    if is_plain_json_ascii_simd(bytes, opts.escape_forward_slashes) {
         out.push(b'"');
         out.extend_from_slice(bytes);
         out.push(b'"');
@@ -829,7 +844,7 @@ fn decode_impl<'call>(
                         ArenaScalar::Int(n) => from_i64(&mut env.ctx.heap, n),
                         ArenaScalar::Float(f) => alloc_float(env, f),
                         ArenaScalar::String(sl) => {
-                            alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(&arena))
+                            alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(bytes, &arena))
                         }
                         ArenaScalar::BigInt(sl) => {
                             let Some(bw) = alloc_bigint_decimal(env, sl.as_bytes(&arena)) else {
@@ -846,7 +861,7 @@ fn decode_impl<'call>(
                     stack.push(w);
                 }
                 ArenaEvent::Key(sl) => {
-                    let kw = alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(&arena));
+                    let kw = alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(bytes, &arena));
                     stack.push(kw);
                 }
                 ArenaEvent::CloseArray { len } => {

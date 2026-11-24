@@ -1,8 +1,8 @@
 # Resident execution and message-operation costs
 
-Status: Current for the joined ResidentStore and RunLease. Same-pid Rust/BEAM
-handoff and later movement follow the
-[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+Status: Historical pre-Wave-6 `ResidentStore` and `RunLease` study (superseded by
+`dreamvm-core-actor` and `dreamvm-core-exec`). Optimization priorities follow the
+[performance plan](../../plans/otp-performance-gap-closure.md).
 
 ## Current shape
 
@@ -87,8 +87,9 @@ measured operations.
 Broader native execution uses the same root, continuation, effect, and lease
 contracts. Measure saved dispatch against helper and publication traffic.
 Native code cannot retain a Store-derived pointer across yield, mutation, or
-movement. A machine stack is not a parked continuation. The
-[statepoint design](../native/native-statepoint-kernel.md) owns reconstruction.
+movement. A machine stack is not a parked continuation. See
+[`dreamvm-core-jit`](../../crates/dreamvm-core-jit.md) for current native frame
+reconstruction.
 
 ## Verification
 

@@ -5,14 +5,10 @@ activation are conditional work.
 
 ## Current role
 
-AOT provides deterministic object, assembly, and compiler inspection. Public
-AOT remains unavailable. Historical retained-static execution evidence belongs
-to its exact product and generation contract; it does not qualify a new C1/C3
-executor.
-
-The [runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md)
-gives interop and performance the shipping path. AOT inspection can explain
-generated work without first delivering a public packaging workflow.
+AOT provides deterministic object, assembly, and build-time `.text` compilation
+(`--codegen aot|aot-only|aot-closed`). See the
+[performance plan](../../plans/otp-performance-gap-closure.md) for current
+performance work.
 
 ## Shared compiler contract
 
@@ -23,10 +19,9 @@ exclude transient process, VM, pointer, and compiler-local identity.
 
 A runtime artifact enters through independently owned text/material, exact
 product admission, the VM-local service, and a code-server generation binding.
-Active and parked continuations retain their required leases. Raw linked
-addresses, source equality, and catalog presence are not execution permission.
-The [native execution contract](native-execution-contract.md) and
-[statepoint design](native-statepoint-kernel.md) own those joins.
+Active and parked continuations retain their required leases. Raw linked addresses, source equality, and catalog presence are not execution
+permission. The [native execution contract](native-execution-contract.md) and
+[`dreamvm-core-jit` scope](../../crates/dreamvm-core-jit.md) own those joins.
 [ADR 0038](../../decisions/0038-aot-native-abi-and-artifacts.md) records the
 artifact contract and its later amendments.
 
@@ -44,9 +39,8 @@ require a separate semantic parent stack or fallback protocol.
 
 ## Conditional activation
 
-The [conditional runtime portfolio](../../plans/runtime-architecture-continuation.md#public-aot-and-boot-work)
-owns future runtime and public AOT work. Reopen it for a concrete runtime
-consumer or packaging need. Close target, loader, independently reclaimable
+Future runtime and packaging extensions follow [ADR 0051](../../decisions/0051-production-before-reversible-policy.md)
+and concrete user consumers. Close target, loader, independently reclaimable
 text, exact generation, reload/purge, tracing, exception, yield, root, and
 failure behavior on the same source as the candidate. Generated projects need
 honest bytecode fallback and versioned artifact provenance.

@@ -8,9 +8,9 @@ ADR 0041 (`region-set-v1` hot-path contract) and ADR 0049 (the audited B5
 module hosts the segment). Production replacement follows ADRs 0048 and 0051.
 
 Relates to: ADR 0013 (tagged word, unchanged), ADR 0058 (interop and
-performance together), ADR 0059 (run lease custody), the
-[runtime operation costs](../design/runtime-operation-costs.md) boundaries, and
-the [S2 design](../design/s2-slot-scoped-storage-access.md).
+performance together), ADR 0059 (run lease custody), and the
+[runtime operation costs](../design/runtime-operation-costs.md) boundaries (the
+historical S2 design note is retired in Wave 6 and retained in Git history).
 
 ## Context
 

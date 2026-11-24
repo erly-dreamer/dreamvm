@@ -15,9 +15,9 @@ heap-copy-only Fragment installation). Production replacement follows ADRs
 
 Relates to: ADR 0009 (unsafe paths), ADR 0041 (term ownership), ADR 0045
 (Rust and BEAM share one process), ADR 0049 (B5), ADR 0059 (run lease
-custody), ADR 0060 (slot-scoped storage), the
-[runtime operation costs](../design/runtime-operation-costs.md) boundaries,
-and the [S3 design](../design/s3-effects-commit-in-place.md).
+custody), ADR 0060 (slot-scoped storage), and the
+[runtime operation costs](../design/runtime-operation-costs.md) boundaries (the
+historical S3 design note is retired in Wave 6 and retained in Git history).
 
 ## Context (October 18 attribution)
 

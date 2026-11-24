@@ -13,11 +13,7 @@ ADR 0009 (feature-gated unsafe performance paths), ADR 0025 (Rust-native NIF
 boundary), ADR 0029 (Rust and BEAM interop), and ADR 0040 (internal and
 external identity provenance).
 
-Design homes:
-
-- [term and heap kernel migration](../design/term/term-heap-kernel-migration.md)
-- [execution-word holder and detachment inventory](../design/term/execution-word-holder-inventory.md)
-- [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
+Historical design homes (retired in Wave 6; retained in Git history): `term-heap-kernel-migration`, `execution-word-holder-inventory`, and `runtime-architecture-ceiling-removal`. Current heap and word ownership lives in the [`dreamvm-core-word`](../crates/dreamvm-core-word.md) and [`dreamvm-core-heap`](../crates/dreamvm-core-heap.md) scope docs.
 
 Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
 preserves inert words, explicit owners, and exact roots while reopening physical

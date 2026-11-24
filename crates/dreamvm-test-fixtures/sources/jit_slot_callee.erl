@@ -1,6 +1,6 @@
 %% Gate-2 A0 dispatch-slot bench: the REAL, NON-INLINABLE leaf callee.
 %%
-%% The A0 checkpoint (docs/design/archive/gate2-jit-program.md) measures "a hot
+%% The A0 checkpoint (retired Gate-2 JIT benchmark, historical doc in Git history) measures "a hot
 %% compiled caller invoking a real, non-inlinable callee through its own
 %% frame". `jit_callext_b:add/2` cannot serve that role: its body is a single
 %% guarded `+`, which the caller-side `ExtRawFixnumOp` density path INLINES

@@ -12,7 +12,8 @@
 
 use std::collections::HashSet;
 
-/// Byte slice stored inside a decoder's contiguous arena buffer.
+/// Byte slice stored inside either the raw input slice (zero-copy when unescaped)
+/// or the decoder's contiguous arena buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StringSlice {
     pub(crate) start: u32,
@@ -21,9 +22,26 @@ pub(crate) struct StringSlice {
 
 impl StringSlice {
     #[inline]
-    pub(crate) fn as_bytes(self, arena: &[u8]) -> &[u8] {
+    pub(crate) fn as_bytes(self, buf: &[u8]) -> &[u8] {
         let start = self.start as usize;
-        &arena[start..start + self.len as usize]
+        &buf[start..start + self.len as usize]
+    }
+}
+
+/// Zero-copy string span referencing `input` when unescaped or `arena` when unescaped content needed rewriting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StringSpan {
+    Input(StringSlice),
+    Arena(StringSlice),
+}
+
+impl StringSpan {
+    #[inline]
+    pub(crate) fn as_bytes<'a>(self, input: &'a [u8], arena: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Input(sl) => sl.as_bytes(input),
+            Self::Arena(sl) => sl.as_bytes(arena),
+        }
     }
 }
 
@@ -33,7 +51,7 @@ pub(crate) enum ArenaScalar {
     Null,
     True,
     False,
-    String(StringSlice),
+    String(StringSpan),
     Int(i64),
     BigInt(StringSlice),
     Float(f64),
@@ -44,7 +62,7 @@ pub(crate) enum ArenaScalar {
 #[derive(Debug, PartialEq)]
 pub(crate) enum ArenaEvent {
     Scalar(ArenaScalar),
-    Key(StringSlice),
+    Key(StringSpan),
     CloseArray {
         len: usize,
     },
@@ -86,8 +104,8 @@ pub(crate) struct Parser {
     stack: Vec<State>,
     /// Elements collected so far by each open container (keys count).
     counts: Vec<usize>,
-    /// Arena-backed member names for `step_arena` when `dedupe_keys` is set.
-    arena_names: Option<Vec<Vec<StringSlice>>>,
+    /// Member name spans per open object for `step_arena` when `dedupe_keys` is set.
+    arena_names: Option<Vec<Vec<StringSpan>>>,
     pos: usize,
 }
 
@@ -132,6 +150,34 @@ fn utf8_sequence_len(input: &[u8]) -> usize {
     }
 }
 
+/// Portable 16-byte SIMD scan returning the length of the leading plain JSON ASCII run
+/// (bytes in `0x20..0x80` excluding `"` and `\`).
+#[inline]
+fn scan_unescaped_ascii_len(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let mut stop = false;
+        for &b in chunk {
+            stop |= !(0x20..0x80).contains(&b) | (b == b'"') | (b == b'\\');
+        }
+        if stop {
+            for (j, &b) in chunk.iter().enumerate() {
+                if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
+                    return offset + j;
+                }
+            }
+        }
+        offset += 16;
+    }
+    for (j, &b) in tail.iter().enumerate() {
+        if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
+            return offset + j;
+        }
+    }
+    bytes.len()
+}
+
 fn push_all(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Failure> {
     out.try_reserve(bytes.len())
         .map_err(|_| Failure::Allocation)?;
@@ -144,7 +190,7 @@ impl Parser {
         Self {
             stack: vec![State::Value],
             counts: vec![0],
-            arena_names: dedupe_keys.then(|| vec![Vec::new()]),
+            arena_names: dedupe_keys.then(Vec::new),
             pos: 0,
         }
     }
@@ -171,7 +217,9 @@ impl Parser {
         self.stack.push(container);
         self.stack.push(first);
         self.counts.push(0);
-        if let Some(names) = &mut self.arena_names {
+        if container == State::Object
+            && let Some(names) = &mut self.arena_names
+        {
             names.try_reserve(1).map_err(|_| Failure::Allocation)?;
             names.push(Vec::new());
         }
@@ -198,8 +246,8 @@ impl Parser {
         self.stack.pop() == Some(state)
     }
 
-    fn close_container(&mut self) -> usize {
-        if let Some(names) = &mut self.arena_names {
+    fn close_container(&mut self, is_object: bool) -> usize {
+        if is_object && let Some(names) = &mut self.arena_names {
             names.pop();
         }
         self.counts.pop().unwrap_or(0)
@@ -261,13 +309,8 @@ impl Parser {
         &mut self,
         input: &[u8],
         arena: &mut Vec<u8>,
-    ) -> Result<StringSlice, Option<Failure>> {
-        let start = arena.len();
-        self.string_into(input, arena)?;
-        let len = arena.len() - start;
-        let start = u32::try_from(start).map_err(|_| Some(Failure::Allocation))?;
-        let len = u32::try_from(len).map_err(|_| Some(Failure::Allocation))?;
-        Ok(StringSlice { start, len })
+    ) -> Result<StringSpan, Option<Failure>> {
+        self.string_into(input, arena)
     }
 
     fn value_arena(
@@ -316,7 +359,7 @@ impl Parser {
                     return Err(self.fault("invalid_json"));
                 }
                 self.stack.pop();
-                let len = self.close_container();
+                let len = self.close_container(false);
                 self.pos += 1;
                 self.value_completed()?;
                 return Ok(Some(ArenaEvent::CloseArray { len }));
@@ -377,7 +420,7 @@ impl Parser {
                 self.stack.pop();
                 self.stack.pop();
                 self.stack.pop();
-                self.close_container();
+                self.close_container(true);
                 self.pos += 1;
                 self.value_completed()?;
                 Ok(Some(ArenaEvent::CloseObject {
@@ -419,7 +462,7 @@ impl Parser {
                 let names = self.arena_names.as_mut().and_then(Vec::pop);
                 let elements = self.counts.pop().unwrap_or(0);
                 let pairs = elements / 2;
-                let keep = names.map(|names| keep_last_occurrences_arena(&names, arena));
+                let keep = names.map(|names| keep_last_occurrences_arena(input, &names, arena));
                 self.pos += 1;
                 self.value_completed()?;
                 Ok(Some(ArenaEvent::CloseObject {
@@ -433,7 +476,7 @@ impl Parser {
                     return Err(self.fault("invalid_json"));
                 }
                 self.stack.pop();
-                let len = self.close_container();
+                let len = self.close_container(false);
                 self.pos += 1;
                 self.value_completed()?;
                 Ok(Some(ArenaEvent::CloseArray { len }))
@@ -452,9 +495,15 @@ impl Parser {
         }
     }
 
-    fn string_into(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), Option<Failure>> {
+    fn string_into(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<StringSpan, Option<Failure>> {
         let len = input.len();
-        let mut i = self.pos + 1;
+        let raw_start = self.pos + 1;
+        let mut i = raw_start;
+        let mut arena_start: Option<usize> = None;
         let result = loop {
             if i >= len {
                 break Err(None);
@@ -463,9 +512,17 @@ impl Parser {
             if byte < 0x20 {
                 break Err(None);
             } else if byte == b'"' {
+                let end = i;
                 i += 1;
-                break Ok(());
+                break Ok(end);
             } else if byte == b'\\' {
+                if arena_start.is_none() {
+                    let start = out.len();
+                    if let Err(failure) = push_all(out, &input[raw_start..i]) {
+                        break Err(Some(failure));
+                    }
+                    arena_start = Some(start);
+                }
                 if i + 1 >= len {
                     break Err(None);
                 }
@@ -526,15 +583,11 @@ impl Parser {
                     break Err(Some(failure));
                 }
             } else if byte < 0x80 {
-                let mut end = i + 1;
-                while end < len
-                    && (0x20..0x80).contains(&input[end])
-                    && input[end] != b'"'
-                    && input[end] != b'\\'
+                let run = scan_unescaped_ascii_len(&input[i..]);
+                let end = i + run;
+                if arena_start.is_some()
+                    && let Err(failure) = push_all(out, &input[i..end])
                 {
-                    end += 1;
-                }
-                if let Err(failure) = push_all(out, &input[i..end]) {
                     break Err(Some(failure));
                 }
                 i = end;
@@ -543,14 +596,29 @@ impl Parser {
                 if sequence == 0 {
                     break Err(None);
                 }
-                if let Err(failure) = push_all(out, &input[i..i + sequence]) {
+                if arena_start.is_some()
+                    && let Err(failure) = push_all(out, &input[i..i + sequence])
+                {
                     break Err(Some(failure));
                 }
                 i += sequence;
             }
         };
         self.pos = i;
-        result
+        let end = result?;
+        match arena_start {
+            None => {
+                let start = u32::try_from(raw_start).map_err(|_| Some(Failure::Allocation))?;
+                let slen = u32::try_from(end - raw_start).map_err(|_| Some(Failure::Allocation))?;
+                Ok(StringSpan::Input(StringSlice { start, len: slen }))
+            }
+            Some(start) => {
+                let slen = out.len() - start;
+                let start = u32::try_from(start).map_err(|_| Some(Failure::Allocation))?;
+                let slen = u32::try_from(slen).map_err(|_| Some(Failure::Allocation))?;
+                Ok(StringSpan::Arena(StringSlice { start, len: slen }))
+            }
+        }
     }
 
     fn scan_number<'a>(&mut self, input: &'a [u8]) -> Result<(&'a [u8], ParsedNumber), Failure> {
@@ -695,16 +763,68 @@ fn push_slice(arena: &mut Vec<u8>, text: &[u8]) -> Result<StringSlice, Failure> 
     Ok(StringSlice { start, len })
 }
 
-fn keep_last_occurrences_arena(names: &[StringSlice], arena: &[u8]) -> Option<Vec<bool>> {
+fn keep_last_occurrences_arena(
+    input: &[u8],
+    names: &[StringSpan],
+    arena: &[u8],
+) -> Option<Vec<bool>> {
+    if names.len() <= 1 {
+        return None;
+    }
     let mut seen = HashSet::with_capacity(names.len());
     let mut keep = vec![false; names.len()];
     let mut dropped = false;
-    for (index, slice) in names.iter().enumerate().rev() {
-        if seen.insert(slice.as_bytes(arena)) {
+    for (index, span) in names.iter().enumerate().rev() {
+        if seen.insert(span.as_bytes(input, arena)) {
             keep[index] = true;
         } else {
             dropped = true;
         }
     }
     dropped.then_some(keep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_unescaped_ascii_len_stops_at_escape_quote_ctrl_or_utf8() {
+        let plain = b"0123456789abcdef_plain_ascii_run_over_32_bytes";
+        assert_eq!(scan_unescaped_ascii_len(plain), plain.len());
+        assert_eq!(scan_unescaped_ascii_len(b"0123456789abcdef\"tail"), 16);
+        assert_eq!(scan_unescaped_ascii_len(b"0123456789abcdef\\n"), 16);
+        assert_eq!(scan_unescaped_ascii_len(b"0123456789abcdef\x1f"), 16);
+        assert_eq!(scan_unescaped_ascii_len("0123456789abcdefé".as_bytes()), 16);
+    }
+
+    #[test]
+    fn step_arena_borrows_unescaped_strings_and_dedupes_keys_lazily() {
+        let input =
+            br#"{"alpha":"plain_value_longer_than_16_bytes","beta":"x\ny","alpha":"second"}"#;
+        let mut p = Parser::new_arena(true);
+        let mut arena = Vec::new();
+        let mut events = Vec::new();
+        while let ArenaStep::Event(ev) = p.step_arena(input, &mut arena).unwrap() {
+            events.push(ev);
+        }
+        assert!(matches!(
+            &events[0],
+            ArenaEvent::Key(StringSpan::Input(sl)) if sl.as_bytes(input) == b"alpha"
+        ));
+        assert!(matches!(
+            &events[1],
+            ArenaEvent::Scalar(ArenaScalar::String(StringSpan::Input(sl)))
+                if sl.as_bytes(input) == b"plain_value_longer_than_16_bytes"
+        ));
+        assert!(matches!(
+            &events[3],
+            ArenaEvent::Scalar(ArenaScalar::String(StringSpan::Arena(sl)))
+                if sl.as_bytes(&arena) == b"x\ny"
+        ));
+        assert!(matches!(
+            &events[6],
+            ArenaEvent::CloseObject { pairs: 3, keep: Some(k) } if k == &[false, true, true]
+        ));
+    }
 }

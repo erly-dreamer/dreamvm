@@ -15,7 +15,7 @@ This is why fairness is a property of the system rather than of individual
 processes: nobody has to remember to yield, because the budget runs out on its
 own. For synchronous Rust functions registered with `#[bif]`, DREAM calibrates
 reduction costs automatically on live schedulers from observed thread CPU time
-and shallow input byte size — no static `cost = ...` annotation is required:
+and shallow input byte size (no static `cost = ...` annotation is required):
 
 ```rust
 use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
@@ -57,15 +57,15 @@ async or thread process (or mark a Rustler NIF with
 - **Threads** are expensive and deliberately scarce. Reserve them for CPU-heavy
   work and blocking FFI that cannot yield.
 - **Fibers** give sequential code with cooperative yielding, but they run on a
-  scheduler thread — only `Fiber` methods yield, and anything else that waits
+  scheduler thread: only `Fiber` methods yield, and anything else that waits
   blocks every process on that thread.
 
 [Process homes](process-homes.md) covers the choice in full.
 
 ## What blocking costs
 
-A native function or async task that blocks its thread — a lock, a synchronous
-read, a long computation with no yield — stalls every process sharing that
+A native function or async task that blocks its thread (a lock, a synchronous
+read, or a long computation with no yield) stalls every process sharing that
 thread. The damage is not to the blocking process, which finishes on time; it
 is to everything else, as tail latency.
 
@@ -73,6 +73,15 @@ If work must block, or takes longer than roughly a millisecond:
 
 1. Move it to a thread or async process (or a `DirtyCpu` / `DirtyIo` NIF), or
 2. break it into bounded chunks so the scheduler can interleave other processes between steps.
+
+## Runtime execution and codec fast paths
+
+DREAM compiles hot BEAM functions through its 2-tier Cranelift JIT (and
+supports static `.text` AOT via `--codegen aot|aot-only|aot-closed`), uses
+pointer-free 61-bit `RawWord` immediates and 32-way bitmap `HAMT` maps in safe
+Rust (`#![forbid(unsafe_code)]`), and accelerates string/JSON/binary/zstd hot
+paths (`unicode`, `binary:match`, `jiffy`, and zero-copy sub-binary `zstd`
+streaming) with portable `[u8]::as_chunks` kernels.
 
 ## Message shape
 
@@ -88,12 +97,12 @@ Every message that crosses a process boundary is copied, so shape matters.
 Two practical consequences:
 
 **Batch.** One message carrying a meaningful unit of work beats a thousand
-carrying one field each. The per-message overhead — envelope, copy, mailbox —
+carrying one field each. The per-message overhead (envelope, copy, mailbox)
 is paid per message, not per byte. Batching keeps the failure boundary you
 wanted while paying that overhead once.
 
 **Do not let mailboxes grow.** A mailbox is unbounded, so a process that
-consumes slower than it receives does not fail — it accumulates, using memory
+consumes slower than it receives does not fail; it accumulates, using memory
 and adding latency until something else breaks. Either make the consumer keep
 up or add explicit backpressure. Mailbox depth is the metric to alert on; see
 [Observability](observability.md).
@@ -106,7 +115,7 @@ not latency promises for your machine, your payloads, or your workload.
 
 For your own application:
 
-- **Measure the whole boundary** — codec, scheduling, and delivery — not just
+- **Measure the whole boundary** (codec, scheduling, and delivery), not just
   the Rust function body. The function is usually not where the time goes.
 - **Write application-shaped load tests** and read tail latency and memory, not
   averages. An average hides exactly the behaviour that matters here.
@@ -120,15 +129,15 @@ DREAM measures itself, including which claims have hardware-counter backing.
 
 For tuning and profiling a real workload:
 
-- [VM tuning reference](../reference/operations/vm-tuning.md) — the `vm.args` flags and
+- [VM tuning reference](../reference/operations/vm-tuning.md): the `vm.args` flags and
   `dream.toml` settings that affect scheduling, memory, and distribution.
-- [Profiling on DREAM](../reference/operations/profiling.md) — which OTP profiling modules
+- [Profiling on DREAM](../reference/operations/profiling.md): which OTP profiling modules
   work and how to use them here.
 
 For the decisions upstream of tuning:
 
-- [Process homes](process-homes.md) — the choice with the largest performance
+- [Process homes](process-homes.md): the choice with the largest performance
   consequence.
-- [Environment and suspension](env-and-suspend.md) — moving work off the
+- [Environment and suspension](env-and-suspend.md): moving work off the
   scheduler.
-- [Observability](observability.md) — the signals to watch in production.
+- [Observability](observability.md): the signals to watch in production.

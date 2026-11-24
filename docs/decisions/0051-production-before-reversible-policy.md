@@ -10,11 +10,7 @@ authority sequencing), and ADR 0049 (the B5 foundation and optional Slice
 5c).
 
 Relates to: ADR 0041 (term ownership), ADR 0043 (process authority), ADR 0050
-(native code authority), the
-[runtime architecture ceiling-removal
-plan](../plans/runtime-architecture-ceiling-removal.md), and the
-[runtime architecture continuation
-plan](../plans/runtime-architecture-continuation.md).
+(native code authority), and the [performance plan](../plans/otp-performance-gap-closure.md).
 
 Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
 replaces the blanket post-checkpoint policy ordering. Measured heap, mailbox,

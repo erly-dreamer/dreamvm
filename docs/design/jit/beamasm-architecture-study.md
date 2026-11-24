@@ -558,11 +558,11 @@ DENSITY levers, and both are already identified rather than newly discovered:
    cannot always skip.
 2. **Type-chunk guard/overflow elision** is a BeamAsm technique, but DREAM's
    broader July experiment measured inside noise because erlc and the existing
-   lattice already removed the hot guards. The
-   [negative lesson](../../perf/rejected/dreamvm-jit-cranelift.md#broader-compiler-type-fact-guard-elision)
-   is not an active implementation program. A new consumer needs a current
-   guard-dense workload and complete measurement.
+   lattice already removed the hot guards (historical negative lesson retained
+   in Git history). A new consumer needs a current guard-dense workload and
+   complete measurement.
 
 Everything else BeamAsm does that DREAM lacks (universal coverage, cross-module
-dispatch, native funs/exceptions) is structural and owned by
-`gate2-jit-program.md`.
+dispatch, native funs/exceptions) is tracked in the
+[`dreamvm-core-jit` scope](../../crates/dreamvm-core-jit.md) and the
+[inside-out optimization map](../../perf/inside-out-optimization-map.md).

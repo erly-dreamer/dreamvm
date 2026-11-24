@@ -1,6 +1,8 @@
 # Process-table boxing
 
-Status: rejected as a standalone process-table representation.
+Status: rejected as a standalone process-table representation (historical
+pre-Wave-6 `dreamvm-process` experiment; `dreamvm-core-actor` now owns actor
+slots).
 
 The resident-process design considered storing each `Process` behind a `Box`
 so hash-table growth would move pointers rather than full process records. The

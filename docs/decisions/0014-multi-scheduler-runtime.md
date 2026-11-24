@@ -301,14 +301,10 @@ never mid-slot) plus the single-receiver-inbox FIFO. The steal *policy*
 lower-priority lane, capped; anti-thrash guards) follows OTP's
 `try_steal_task_from_victim` (`erl_process.c:4468`); the full periodic
 `check_balance` push (`erl_process.c:4894`) remains unnecessary unless a
-maintained fairness workload demonstrates a gap. See
-`docs/design/scheduler/scheduler-migration.md`.
+maintained fairness workload demonstrates a gap.
 
 ## References
 
-- `docs/design/scheduler/scheduler-migration.md`: current fixed residency, the
-  deleted move-via-inbox history, and the selected future owner-granted
-  transfer.
 - `docs/design/scheduler/multi-scheduler-runtime.md`: the full architecture +
   roadmap (this ADR is the core commitment), including the `Arc<Environment>`
   ownership split and synchronization choices.

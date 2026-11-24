@@ -12,7 +12,7 @@
 # ~0.1% under load); cycles/task-clock are color; both sides pinned to one
 # core class (taskset -c 0-7 = P-cores on this box); reps interleaved
 # slot/baked/interp so drift hits every leg. Results belong in a dated
-# docs/perf/runs/ record (first: a0-dispatch-slot-2026-07-17.md), never in
+# docs/perf/runs/ summary when kept for a maintained claim, never in
 # this file.
 #
 # USAGE

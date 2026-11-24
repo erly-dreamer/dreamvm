@@ -64,23 +64,24 @@ running, so a timeout that passes during the hold can be ready immediately
 after resume. This plain parked-receive hold matches OTP; code that depends on
 a paused `receive ... after` duration does not yet have parity.
 
-## Native code is the exception
+## Native code and adaptive fairness
 
-Reduction accounting works because the VM executes the bytecode and can count
-it. Natively compiled Rust is opaque: DREAM cannot know that a function is
-about to spend a second in a loop.
+Reduction accounting works because the VM executes BEAM bytecode and native JIT
+code at checked loop and call boundaries. Natively compiled Rust BIFs are
+opaque until they return, so DREAM monitors them at the boundary:
 
-So native code declares its own cost, and fairness there depends on the author
-rather than the VM:
-
-- A `#[bif]` is charged 1 reduction by default, and declares more when its work
-  scales with an argument.
-- A BIF that only knows its cost at runtime can charge explicitly.
-- Work that cannot be bounded should leave the scheduler entirely.
-
-The asymmetry matters more than the mechanics. In BEAM code fairness is free;
-in native code you are responsible for it, and the guarantee stops at the
-boundary of what you declared.
+- A `#[bif]` charges 1 reduction by default and calibrates live scheduler
+  reduction costs automatically from observed thread CPU time and input size.
+- A BIF whose internal work scales beyond its input can charge explicitly with
+  `ctx.charge_bytes`, `ctx.charge_items`, or `ctx.charge_work`.
+- When a native call overruns `2 ms`, the scheduler forces an immediate yield on
+  return; calls routinely exceeding `1 ms` emit a fairness warning.
+- Work that blocks or exceeds sub-millisecond latency belongs on a dirty
+  scheduler, an async process, or a dedicated thread process.
+- For deterministic simulation (`dreamvm test --sim`), DREAM uses cooperative
+  virtual-clock scheduling (`IsolateFuelBudget` and fixed reduction rules)
+  without reading host wall clocks, and shrinks multi-node failure schedules via
+  `ddmin` and preemption coalescing.
 
 ## Three homes because Rust suspends three ways
 

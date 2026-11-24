@@ -15,8 +15,8 @@ new helper bridge).
 
 Relates to: ADR 0033 (fiber thread pin), ADR 0036 (BIF capability axis),
 ADR 0041 (execution words), ADR 0045 (Rust and BEAM share one process),
-ADR 0049 (B5), ADRs 0059 to 0061 (S1 to S3), and the
-[S4 design](../design/s4-native-frames-and-links.md).
+ADR 0049 (B5), and ADRs 0059 to 0061 (S1 to S3; the historical S4 design note is
+retired in Wave 6 and retained in Git history).
 
 ## Context
 
@@ -61,7 +61,7 @@ completes, so the replacement is a direct cutover.
 ### Scoped transaction implementation amendment
 
 The ABI 3.5 correctness checkpoint targets the local gen_server request transaction
-specified in the [S4 scoped transaction contract](../design/s4-native-frames-and-links.md#scoped-transaction-implementation).
+specified in the historical S4 scoped transaction contract (retained in Git history).
 It includes the real client, server loop, callback, reply and timeout owners.
 This amends the broader proposal's exit-only send, receive, fun and handler
 exclusions for that consumer. A new native stack or machine-link implementation
@@ -90,10 +90,8 @@ The canonical-state run is rejected and removed after completing its original
 request and ring comparison against same-source ordinary release. It preserves
 canonical frames, uses narrow semantic helpers and actual linked machine calls,
 and passes its focused semantic and root controls. Both workloads still
-regress in CPU and instructions. The
-[measurement report](../perf/runs/scoped-transaction-2026-10-28.md#canonical-state-run-rejection-2026-10-29)
-records the result and limits; [S4](../design/s4-native-frames-and-links.md#canonical-state-native-run)
-records the stop decision.
+regress in CPU and instructions (historical 2026-10-28/29 measurement report and
+S4 stop record are retained in Git history).
 
 Remove the ABI 3.6 provider, feature, product identity, helper graph and private
 fixture. Git retains the experiment source. Address shared ordinary execution

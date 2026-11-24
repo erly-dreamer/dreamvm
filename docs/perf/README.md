@@ -1,17 +1,15 @@
 # DREAM performance
 
-Start with [status](status.md) for numerical standing and missing coverage.
-Performance remains incomplete until DREAM approaches its
-[pre-C1/C3 reference](runs/pre-c1-c3-baseline-summary.md) across the original
-benchmark basket. Use the coherent August 2 product with its retained counter
-lowering, not incompatible per-row historical bests. Current pinned OTP is a
-separate comparator and the semantic oracle.
+Start with [status](status.md) for current numerical standing and missing
+coverage, and the [inside-out optimization map](inside-out-optimization-map.md)
+for `Ring 0` through `Ring 5` targets against `mise.toml`-pinned OTP 29.1.2.
+Historical pre-C1/C3 baseline summaries remain in Git history.
 
 [Performance stewardship](../stewardship/performance.md) defines comparison and
 retention rules. [Recovery lessons](c1-c3-recovery-lessons.md) explain costs that
-still matter; the [delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-and [performance plan](../plans/otp-performance-gap-closure.md) own unfinished
-work. Source history retains retired prototypes and their construction history.
+still matter, and the [performance plan](../plans/otp-performance-gap-closure.md)
+owns unfinished optimization work. Source history retains retired prototypes
+and earlier campaign logs.
 
 ## Measure a complete consumer
 

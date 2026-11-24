@@ -117,8 +117,8 @@ skips this cleanup while a lifecycle request is active.
 workers continue timers, signals and control work; explicitly bound processes
 stay parked at their selected scheduler, while unbound ones keep running.
 `process_flag(scheduler, N)` hands its caller to scheduler `N` at the end of
-its turn; [process placement and scheduler binding](scheduler-migration.md)
-describes the move and how signals follow it.
+its turn; the [`dreamvm-core-actor` scope](../../crates/dreamvm-core-actor.md)
+describes placement and how signals follow it.
 
 Ordinary births rotate across online homes. Explicit `{scheduler, N}` options
 and process binding validate against the configured total; a positive offline

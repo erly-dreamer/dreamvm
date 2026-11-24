@@ -1,6 +1,6 @@
 %% Gate-2 A0 dispatch-slot bench: the hot compiled CALLER head.
 %%
-%% The A0 measurement workload (docs/design/archive/gate2-jit-program.md): an ACYCLIC
+%% The A0 measurement workload (retired Gate-2 JIT benchmark, historical doc in Git history): an ACYCLIC
 %% head making K=4 chained cross-module calls into `jit_slot_callee:mix/2` --
 %% a real, non-inlinable callee entered through its own native frame. Under
 %% the A0 slot scheme each site lowers to an epoch guard + a dispatch-slot

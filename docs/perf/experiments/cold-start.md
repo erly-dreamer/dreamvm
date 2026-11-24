@@ -20,23 +20,17 @@ the application controller, logger, and `application:ensure_all_started(kernel)`
 through `BootExecutor`. Scheduler construction is untimed batched setup. The
 process wall row separately exercises the CLI's named `no_dot_erlang.boot` path.
 
-The current-tree quiet-host closeout is
-[OTP boot archive and BootImage closeout](../runs/boot-image-cold-start-2026-07-22.md).
-On that host the historical row measured 105.69-106.04 ms, so the bar remains
-open. The exact 202-entry Stored candidate improved the primary embedded CLI
-median by 3.25% and integrated boot by 8.00%, at a 2,028,592-byte archive cost.
-It is now the production default. Current BootImage activation made the
-same-binary primary row 3.50% to 3.58% slower and increased instructions and
-peak RSS, so production bundles no longer attach it. Its deterministic producer
-and carriage remain dormant for internal comparison and later cleanup; it must
-not be extended or presented as an accelerator.
+The current-tree quiet-host closeout (2026-07-22; historical run logs retained
+in Git history) established the exact 202-entry Stored candidate as the
+production default, improving primary embedded CLI median by 3.25% and
+integrated boot by 8.00% at a 2,028,592-byte archive cost, while leaving
+BootImage detached.
 
-The follow-up
-[production-default spot](../runs/production-default-cold-start-spot-2026-07-22.md)
-confirmed the ordinary selector-free build at 113.49 ms integrated and a
-415.434 ms production-process median. Its archive classified as 202 Stored /
-1,326 Deflated entries, the image remained detached, and all 74 admissions were
-not considered. It did not run the historical row, which remains open.
+The follow-up production-default spot check confirmed the ordinary selector-free
+build at 113.49 ms integrated and a 415.434 ms production-process median. Its
+archive classified as 202 Stored / 1,326 Deflated entries, the image remained
+detached, and all 74 admissions were not considered. It did not run the
+historical row, which remains open.
 
 The embedded-OTP central-directory re-parse that made archive boot much slower
 than disk is fixed. The maintained rig now keeps the historical bar boundary

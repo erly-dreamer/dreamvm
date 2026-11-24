@@ -58,7 +58,8 @@ When a build, an assembly, or a first run fails, go to
 The rest of the tree is written primarily for maintainers and contributors:
 
 For the implementation sequence, start with the
-[joint runtime delivery plan](plans/runtime-architecture-ceiling-removal.md).
+[performance recovery plan](plans/otp-performance-gap-closure.md) and
+[inside-out optimization map](perf/inside-out-optimization-map.md).
 Rust interoperability and performance are equal shipping requirements. The
 [backlog](process/backlog.md) preserves other unfinished work, while
 [performance status](perf/status.md) distinguishes qualified measurements from
@@ -70,8 +71,8 @@ claim.
 - [Design](design/README.md): implementation architecture grouped by
   subsystem, each page carrying a status so a closed program is
   distinguishable from a live one. Start with
-  [architecture](design/architecture.md) and the target
-  [runtime authority protocols](design/runtime-authority-protocols.md).
+  [architecture](design/architecture.md) and
+  [runtime operation costs](design/runtime-operation-costs.md).
 - [Architecture decisions](decisions/README.md)
 - [Per-crate scope documents](crates/README.md): what each crate owns and
   refuses, indexed by architectural layer.

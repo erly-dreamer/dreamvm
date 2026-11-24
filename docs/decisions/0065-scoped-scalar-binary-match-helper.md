@@ -79,7 +79,7 @@ strict-provenance Miri, generated controls and pinned-OTP differential checks
 after deleting the experimental feature. The canonical evaluator may allocate
 a temporary BigInt even though the helper does not collect.
 
-The [final ordinary comparison](../perf/runs/scalar-binary-match-2026-10-30.md)
+The final 2026-10-30 ordinary comparison (historical run log retained in Git history)
 lowers whole-command CPU about 43% on the retained parser workload and about
 53% on the scalar field walk. Ring CPU costs about 1.7% and startup about 0.9%
 (roughly 4.5 ms); a precise small server CPU cost remains unresolved. These

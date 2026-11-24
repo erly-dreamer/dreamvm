@@ -15,7 +15,7 @@
 //! finishes. escript merely dodged the race via the extra process layer of
 //! `escript:start`. The fix makes trap completion explicit: the spawned task
 //! stores its result in a slot BEFORE firing the wake, and the trap future
-//! resolves off that slot. See `docs/perf/runs/eval-path-wedge-fix-2026-07-10.md`.
+//! resolves off that slot.
 //!
 //! This test streams a bounded one-directional `{packet, 4}` flow in-VM (a
 //! spawned client -> a `gen_tcp:recv` server) through BOTH front doors -- the

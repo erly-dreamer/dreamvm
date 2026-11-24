@@ -73,17 +73,44 @@ That places native crates at the same trust level as any other dependency in
 your binary. Review them the way you review Cargo dependencies, because that is
 what they are.
 
-## What hostile tenancy would require
+## In-process capability-gated isolates (`SandboxedIsolate`)
 
-Running code chosen by someone you do not trust needs a separate OS process
-plus explicit OS controls, and a design that names what is isolated, which
-resources are capped, and which communication paths remain open.
+For multi-tenant or untrusted BEAM bytecode inside a host Rust process,
+`dreamvm_native::sandbox::SnapshotVm` can launch `VmProfile::SandboxedIsolate`
+instances from a shared read-only `PrevalidatedBootImage`. Each isolate runs on
+safe-Rust `#![forbid(unsafe_code)]` micro-core primitives with private state and
+explicit limits:
 
-In-process capability restriction is a reasonable thing to want and would
-reduce accidental authority, but it needs its own design rather than being
-inferred from VM-owned state. Neither exists today, and
-[known limitations](../reference/known-limitations.md) records that as a gap rather than
-a roadmap item.
+- **Memory and atom bounds:** `IsolateMemoryQuota` bounds heap, off-heap
+  binaries, ETS tables and bytes, live processes, and mailbox depth without
+  aborting the host process, while `IsolateAtomDeltaPolicy` partitions the
+  shared frozen base atoms (`FrozenAtomBase`) from a capped per-isolate dynamic
+  atom delta.
+- **CPU fuel bounds:** `IsolateFuelBudget` and `IsolateSchedulerPool` preempt
+  isolate execution cleanly at reduction boundaries and return
+  `IsolateOutcome::FuelExhausted`.
+- **Default-deny I/O and audited capabilities:** `VirtualIoRealm` blocks host
+  filesystem access, network sockets, OS subprocess ports, and dynamic NIF
+  loading by default, granting only explicit `VfsProvider`, `SocketProvider`,
+  `PortCapability`, `ClockEntropyProvider`, and `CodeLoadPolicy` capabilities
+  and recording structured events to an `AuditSink`.
+- **By-value isolate communication:** `IsolateBridge` exchanges terms strictly
+  by value between `IsolateEndpoint` handles under a byte cap, resolving private
+  delta atoms by UTF-8 name at the receiver.
+
+## Hardware and OS boundaries
+
+In-process isolates contain validated BEAM bytecode within an explicit memory,
+atom, CPU fuel, and I/O policy, and DREAM rejects dynamic C `.so` loading
+(`dlopen`). They do not defend against hostile native Rust dependencies linked
+into the same binary, hardware CPU side-channels, or OS-level resource exhaustion
+outside the VM allocator.
+
+When workloads include untrusted native code, third-party C libraries, or hard
+kernel/memory-isolation requirements, run them in separate OS processes under
+explicit OS sandbox controls (containers, cgroups, namespaces, or seccomp). See
+[known limitations](../reference/known-limitations.md) for current platform
+boundaries.
 
 ## Related
 

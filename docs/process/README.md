@@ -12,8 +12,8 @@ for maintainers and agents; nothing here is needed to *use* DREAM.
   maintenance work: what to read before changing a crate, and what "done"
   means.
 - [Current direction](plan.md): what the project is working on now.
-- [Runtime delivery](../plans/runtime-architecture-ceiling-removal.md): the
-  shared interop and performance sequence, with focused plans for each boundary.
+- [Performance plan](../plans/otp-performance-gap-closure.md): inside-out
+  `Ring 0` through `Ring 5` optimization targets.
 - [Backlog](backlog.md): the durable queue of unfinished work. Entries are
   deleted when they land, not marked done.
 

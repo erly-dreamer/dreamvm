@@ -7,9 +7,8 @@ Maintainer-only internal record. Not part of the public learning path.
 This is the maintainer register for confirmed Rust interoperability defects,
 missing runtime mechanisms, and sharp edges. User-visible deployment limits are
 summarized in [Known limitations](../reference/known-limitations.md). Shared
-interop and performance work follows the
-[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md);
-other unfinished work remains in the [backlog](backlog.md#1-the-interop-buildout).
+work follows [current direction](plan.md) and the
+[backlog](backlog.md#1-the-interop-buildout).
 
 Delete an entry when it is fixed. Git history records the fix; this page does
 not keep resolved items.

@@ -4,12 +4,10 @@
   fib(N-2)`) and mutual recursion (`a -> b -> a`) as native code, so the hot
   recursion spine runs native instead of interpreted. This is the last open S3b
   increment-2+ item and the JIT's documented **correctness cliff**.
-- **Status**: DESIGN (this doc). NOT implemented: it is deliberately not
-  being rushed to `main` behind `unsafe-jit`, because a subtly-wrong deopt
-  reconstruction is a BEAM-compat correctness bug (DREAM's #1
-  non-negotiable) or a memory-safety bug on the native stack. This doc is
-  the design-first step so the implementation is a careful, validated,
-  focused effort.
+- **Status**: HISTORICAL DESIGN (superseded in Wave 6 by `dreamvm-core-jit`
+  per-function compilation and mid-turn OSR; retained for context). Pre-Wave-6
+  references to `dreamvm-interp`, `dreamvm-jit-cranelift`, and `dreamvm-term`
+  map onto `dreamvm-core-exec`, `dreamvm-core-jit`, and `dreamvm-core-heap`.
 
 ## Why the simple approaches don't work (the proof that forces the side-table)
 

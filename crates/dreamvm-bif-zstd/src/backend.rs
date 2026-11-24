@@ -107,10 +107,19 @@ impl EndDirective {
 ///   with data still pending; the beam re-drives with empty input).
 /// - `Done`        -> `{done, Output}` (end/flush directive, everything flushed).
 pub(crate) enum CodecOutcome {
-    ContinueRem { remainder: Vec<u8>, output: Vec<u8> },
-    Continue { output: Vec<u8> },
-    Flush { output: Vec<u8> },
-    Done { output: Vec<u8> },
+    ContinueRem {
+        unconsumed_from: usize,
+        output: Vec<u8>,
+    },
+    Continue {
+        output: Vec<u8>,
+    },
+    Flush {
+        output: Vec<u8>,
+    },
+    Done {
+        output: Vec<u8>,
+    },
 }
 
 /// A libzstd error, carrying its human-readable name (`ZSTD_getErrorName`),
@@ -526,7 +535,7 @@ fn run_codec(
 
     if in_pos < input.len() {
         Ok(CodecOutcome::ContinueRem {
-            remainder: input[in_pos..].to_vec(),
+            unconsumed_from: in_pos,
             output: out,
         })
     } else {
@@ -678,16 +687,19 @@ mod tests {
         input: &[u8],
     ) -> Vec<u8> {
         let mut acc = Vec::new();
-        let mut pending = input.to_vec();
+        let mut pending = input;
         loop {
-            match step(&pending, EndDirective::End).expect("codec step") {
-                CodecOutcome::ContinueRem { remainder, output } => {
+            match step(pending, EndDirective::End).expect("codec step") {
+                CodecOutcome::ContinueRem {
+                    unconsumed_from,
+                    output,
+                } => {
                     acc.extend_from_slice(&output);
-                    pending = remainder;
+                    pending = &pending[unconsumed_from..];
                 }
                 CodecOutcome::Continue { output } | CodecOutcome::Flush { output } => {
                     acc.extend_from_slice(&output);
-                    pending = Vec::new();
+                    pending = &[];
                 }
                 CodecOutcome::Done { output } => {
                     acc.extend_from_slice(&output);
@@ -715,6 +727,46 @@ mod tests {
         assert!(frame.len() < data.len());
         assert_eq!(stream_decompress(&frame), data);
         assert_eq!(zstd::decode_all(&frame[..]).unwrap(), data);
+    }
+
+    #[test]
+    fn streaming_incompressible_hits_continue_rem_with_valid_unconsumed_offset() {
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let data: Vec<u8> = (0..400_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let mut cctx = CompressCtx::new();
+        let mut compressed = Vec::new();
+        let mut pending = &data[..];
+        let mut saw_continue_rem = false;
+        loop {
+            match cctx.stream(pending, EndDirective::End).unwrap() {
+                CodecOutcome::ContinueRem {
+                    unconsumed_from,
+                    output,
+                } => {
+                    assert!(unconsumed_from > 0 && unconsumed_from < pending.len());
+                    saw_continue_rem = true;
+                    compressed.extend_from_slice(&output);
+                    pending = &pending[unconsumed_from..];
+                }
+                CodecOutcome::Continue { output } | CodecOutcome::Flush { output } => {
+                    compressed.extend_from_slice(&output);
+                    pending = &[];
+                }
+                CodecOutcome::Done { output } => {
+                    compressed.extend_from_slice(&output);
+                    break;
+                }
+            }
+        }
+        assert!(saw_continue_rem);
+        assert_eq!(stream_decompress(&compressed), data);
     }
 
     #[test]
