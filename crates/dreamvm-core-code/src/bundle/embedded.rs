@@ -26,7 +26,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use sha2::{Digest, Sha256};
@@ -153,10 +153,16 @@ pub struct EmbeddedFileMetadata {
     pub mode: u32,
 }
 
+const STORED_CRC_UNCHECKED: u8 = 0;
+const STORED_CRC_VERIFIED: u8 = 1;
+const STORED_CRC_BAD: u8 = 2;
+
 #[derive(Clone, Copy, Debug)]
 struct IndexedZipEntry {
     size: u64,
     mode: u32,
+    expected_crc32: u32,
+    crc_slot: u32,
     is_dir: bool,
     stored_range: Option<(usize, usize)>,
 }
@@ -182,25 +188,26 @@ struct EmbeddedArchiveIndex {
     dir_children: HashMap<Box<str>, Vec<Box<str>>>,
     dir_beam_stems: HashMap<Box<str>, Vec<Box<str>>>,
     lib_ebin_apps: Vec<Box<str>>,
+    crc_states: Box<[AtomicU8]>,
 }
 
 impl EmbeddedArchiveIndex {
-    fn from_zip(zip: &mut CachedArchive, blob: &[u8]) -> Self {
+    fn from_zip(zip: &mut CachedArchive, blob: &[u8]) -> Result<Self, CachedEmbeddedArchiveError> {
         let len = zip.len();
         let mut entries = HashMap::with_capacity(len);
         let mut dir_modules: HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>> = HashMap::new();
         let mut dir_children_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut dir_stems_map: HashMap<String, Vec<Box<str>>> = HashMap::new();
         let mut apps = BTreeSet::new();
+        let mut next_crc_slot: u32 = 0;
 
         for i in 0..len {
-            let Ok(file) = zip.by_index_raw(i) else {
-                continue;
-            };
+            let file = zip.by_index_raw(i).map_err(cached_archive_error)?;
             let name = file.name().to_owned();
             let is_dir = file.is_dir();
             let size = if is_dir { 0 } else { file.size() };
             let compressed_size = file.compressed_size();
+            let expected_crc32 = file.crc32();
             let (type_bits, default_permissions) = if is_dir {
                 (0o040000, 0o755)
             } else {
@@ -220,9 +227,18 @@ impl EmbeddedArchiveIndex {
             } else {
                 None
             };
+            let crc_slot = if stored_range.is_some() {
+                let s = next_crc_slot;
+                next_crc_slot = next_crc_slot.saturating_add(1);
+                s
+            } else {
+                0
+            };
             let info = IndexedZipEntry {
                 size,
                 mode,
+                expected_crc32,
+                crc_slot,
                 is_dir,
                 stored_range,
             };
@@ -294,13 +310,69 @@ impl EmbeddedArchiveIndex {
             })
             .collect();
         let lib_ebin_apps = apps.into_iter().map(String::into_boxed_str).collect();
+        let crc_states = (0..next_crc_slot as usize)
+            .map(|_| AtomicU8::new(STORED_CRC_UNCHECKED))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
-        Self {
+        Ok(Self {
             entries,
             dir_modules,
             dir_children,
             dir_beam_stems,
             lib_ebin_apps,
+            crc_states,
+        })
+    }
+
+    #[inline]
+    fn lookup_module(&self, rel_trimmed: &str, module: &str) -> Option<&IndexedZipEntry> {
+        if module.is_empty() || module.starts_with('/') || module.contains('\\') {
+            return None;
+        }
+        if let Some((sub_dir, base_mod)) = module.rsplit_once('/') {
+            if base_mod.is_empty()
+                || sub_dir
+                    .split('/')
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return None;
+            }
+            let full_dir = if rel_trimmed.is_empty() {
+                Cow::Borrowed(sub_dir)
+            } else {
+                Cow::Owned(format!("{rel_trimmed}/{sub_dir}"))
+            };
+            self.dir_modules.get(full_dir.as_ref())?.get(base_mod)
+        } else {
+            self.dir_modules.get(rel_trimmed)?.get(module)
+        }
+    }
+
+    #[inline]
+    fn verify_stored_slice<'a>(
+        &self,
+        blob: &'a [u8],
+        info: &IndexedZipEntry,
+    ) -> Option<Result<&'a [u8], &'static str>> {
+        let (start, end) = info.stored_range?;
+        let slice = &blob[start..end];
+        let Some(slot) = self.crc_states.get(info.crc_slot as usize) else {
+            return Some(Err("invalid Zip archive: Invalid checksum"));
+        };
+        match slot.load(Ordering::Acquire) {
+            STORED_CRC_VERIFIED => return Some(Ok(slice)),
+            STORED_CRC_BAD => return Some(Err("invalid Zip archive: Invalid checksum")),
+            _ => {}
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(slice);
+        if crc.sum() == info.expected_crc32 {
+            slot.store(STORED_CRC_VERIFIED, Ordering::Release);
+            Some(Ok(slice))
+        } else {
+            slot.store(STORED_CRC_BAD, Ordering::Release);
+            Some(Err("invalid Zip archive: Invalid checksum"))
         }
     }
 }
@@ -471,14 +543,21 @@ impl EmbeddedArchive {
         self.archive
             .get_or_init(|| match self.parse_source_archive() {
                 Ok(mut primary) => {
-                    let idx =
-                        EmbeddedArchiveIndex::from_zip(&mut primary, self.blob.as_ref().as_ref());
-                    let _ = self.lib_ebin_apps.set(idx.lib_ebin_apps.clone());
-                    let _ = self.index.set(Ok(idx));
-                    Ok(Mutex::new(CachedArchivePool {
-                        primary,
-                        idle: Vec::new(),
-                    }))
+                    match EmbeddedArchiveIndex::from_zip(&mut primary, self.blob.as_ref().as_ref())
+                    {
+                        Ok(idx) => {
+                            let _ = self.lib_ebin_apps.set(idx.lib_ebin_apps.clone());
+                            let _ = self.index.set(Ok(idx));
+                            Ok(Mutex::new(CachedArchivePool {
+                                primary,
+                                idle: Vec::new(),
+                            }))
+                        }
+                        Err(error) => {
+                            let _ = self.index.set(Err(error.clone()));
+                            Err(error)
+                        }
+                    }
                 }
                 Err(error) => {
                     let _ = self.index.set(Err(error.clone()));
@@ -669,30 +748,42 @@ impl EmbeddedArchive {
         };
 
         let rel_trimmed = rel.trim_end_matches('/');
-        let Some(info) = idx.dir_modules.get(rel_trimmed).and_then(|m| m.get(module)) else {
+        let Some(info) = idx.lookup_module(rel_trimmed, module) else {
             return Ok(None);
         };
-        if let Some((start, end)) = info.stored_range {
-            if tracing::enabled!(target: "dreamvm_code_server::load", tracing::Level::TRACE) {
-                let entry = if rel_trimmed.is_empty() {
-                    format!("{module}.beam")
-                } else {
-                    format!("{rel_trimmed}/{module}.beam")
-                };
-                tracing::trace!(
-                    target: "dreamvm_code_server::load",
-                    module,
-                    entry,
-                    compression = "stored",
-                    compressed_bytes = info.size,
-                    uncompressed_bytes = info.size,
-                    entry_read_us = 0u128,
-                    "embedded module read (zero-copy slice)"
-                );
+        if let Some(verified) = idx.verify_stored_slice(self.blob.as_ref().as_ref(), info) {
+            let entry = if rel_trimmed.is_empty() {
+                format!("{module}.beam")
+            } else {
+                format!("{rel_trimmed}/{module}.beam")
+            };
+            match verified {
+                Ok(slice) => {
+                    if tracing::enabled!(target: "dreamvm_code_server::load", tracing::Level::TRACE)
+                    {
+                        tracing::trace!(
+                            target: "dreamvm_code_server::load",
+                            module,
+                            entry,
+                            compression = "stored",
+                            compressed_bytes = info.size,
+                            uncompressed_bytes = info.size,
+                            entry_read_us = 0u128,
+                            "embedded module read (zero-copy slice)"
+                        );
+                    }
+                    return Ok(Some(Cow::Borrowed(slice)));
+                }
+                Err(detail) => {
+                    return Err(ModuleReadError {
+                        source_kind: ModuleSourceKind::EmbeddedArchive,
+                        path: PathBuf::from(self.root.as_ref()),
+                        entry: Some(entry),
+                        kind: ModuleReadErrorKind::InvalidArchive,
+                        detail: detail.to_owned(),
+                    });
+                }
             }
-            return Ok(Some(Cow::Borrowed(
-                &self.blob.as_ref().as_ref()[start..end],
-            )));
         }
 
         let entry = if rel_trimmed.is_empty() {
@@ -795,9 +886,8 @@ impl EmbeddedArchive {
         let Ok(idx) = self.ensure_index() else {
             return false;
         };
-        idx.dir_modules
-            .get(rel.trim_end_matches('/'))
-            .is_some_and(|m| m.contains_key(module))
+        idx.lookup_module(rel.trim_end_matches('/'), module)
+            .is_some()
     }
 
     /// Read an arbitrary file (e.g. a `.app` resource or a `.boot` script) at
@@ -807,14 +897,18 @@ impl EmbeddedArchive {
         if rel.is_empty() {
             return None;
         }
+        #[cfg(test)]
+        if self.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
         let key = rel.trim_end_matches('/');
         let idx = self.ensure_index().as_ref().ok()?;
         let info = idx.entries.get(key)?;
         if info.is_dir {
             return None;
         }
-        if let Some((start, end)) = info.stored_range {
-            return Some(Cow::Borrowed(&self.blob.as_ref().as_ref()[start..end]));
+        if let Some(verified) = idx.verify_stored_slice(self.blob.as_ref().as_ref(), info) {
+            return verified.ok().map(Cow::Borrowed);
         }
         self.read_entry(key).map(Cow::Owned)
     }
@@ -919,6 +1013,8 @@ impl EmbeddedArchive {
     #[inline]
     fn strip_root_cow<'a>(&self, path: &'a Path) -> Option<Cow<'a, str>> {
         if let Some(s) = path.to_str()
+            && !s.starts_with('.')
+            && !self.root.starts_with('.')
             && !s.contains('\\')
             && !s.contains("//")
             && !self.root.contains('\\')
@@ -1497,5 +1593,83 @@ mod tests {
         );
         let dir2 = otp.materialize_to_disk().expect("materialize reuse");
         assert_eq!(dir, dir2);
+    }
+
+    #[test]
+    fn stored_crc32_mismatch_is_rejected_on_typed_and_untyped_reads() {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer
+            .start_file("lib/test/ebin/corrupt_mod.beam", opts)
+            .unwrap();
+        writer.write_all(b"STORED_BEAM_PAYLOAD_OK").unwrap();
+        writer.start_file("releases/29/start.boot", opts).unwrap();
+        writer.write_all(b"STORED_BOOT_PAYLOAD_OK").unwrap();
+        let mut raw = writer.finish().unwrap().into_inner();
+
+        for needle in [
+            &b"STORED_BEAM_PAYLOAD_OK"[..],
+            &b"STORED_BOOT_PAYLOAD_OK"[..],
+        ] {
+            let pos = raw
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .expect("stored payload present");
+            raw[pos] ^= 0xFF;
+        }
+
+        let archive = EmbeddedArchive::from_zip_bytes(raw, EMBEDDED_OTP_ROOT);
+        let ebin = Path::new(EMBEDDED_OTP_ROOT).join("lib/test/ebin");
+        for _ in 0..2 {
+            let err = archive
+                .resolve_module_bytes(&ebin, "corrupt_mod")
+                .expect_err("corrupt Stored CRC32 must fail");
+            assert_eq!(err.kind, ModuleReadErrorKind::InvalidArchive);
+            assert!(archive.read_module_bytes(&ebin, "corrupt_mod").is_none());
+        }
+        let boot_path = Path::new(EMBEDDED_OTP_ROOT).join("releases/29/start.boot");
+        assert!(archive.read_file(&boot_path).is_none());
+    }
+
+    #[test]
+    fn corrupt_local_file_header_surfaces_invalid_archive_error() {
+        let mut raw = make_zip(&[("lib/test/ebin/broken_hdr.beam", b"HEADER_TEST")]);
+        // Corrupt the local file header signature at offset 0 while leaving the
+        // central directory at the tail intact so `ZipArchive::new` succeeds and
+        // `by_index_raw(0)` fails inside `EmbeddedArchiveIndex::from_zip`.
+        raw[..4].copy_from_slice(b"BAD!");
+        let archive = EmbeddedArchive::from_zip_bytes(raw, EMBEDDED_OTP_ROOT);
+        let ebin = Path::new(EMBEDDED_OTP_ROOT).join("lib/test/ebin");
+        let err = archive
+            .resolve_module_bytes(&ebin, "broken_hdr")
+            .expect_err("corrupt local header must surface InvalidArchive, not Ok(None)");
+        assert_eq!(err.kind, ModuleReadErrorKind::InvalidArchive);
+    }
+
+    #[test]
+    fn nested_relative_module_names_and_dot_slash_roots_resolve_cleanly() {
+        let blob = make_zip(&[("lib/app-1.0/ebin/nested/item.beam", b"NESTED_BEAM")]);
+        let archive = EmbeddedArchive::from_zip_bytes(blob.clone(), EMBEDDED_OTP_ROOT);
+        let ebin = Path::new(EMBEDDED_OTP_ROOT).join("lib/app-1.0/ebin");
+        assert!(archive.contains_module(&ebin, "nested/item"));
+        assert!(!archive.contains_module(&ebin, "/nested/item"));
+        assert!(!archive.contains_module(&ebin, "nested/../item"));
+        assert_eq!(
+            archive.read_module_bytes(&ebin, "nested/item").as_deref(),
+            Some(&b"NESTED_BEAM"[..])
+        );
+
+        let rel_archive = EmbeddedArchive::from_zip_bytes(blob, "./rel_bundle");
+        assert!(rel_archive.owns(Path::new("./rel_bundle/lib/app-1.0/ebin")));
+        assert!(rel_archive.owns(Path::new("././rel_bundle/lib/app-1.0/ebin")));
+        assert!(!rel_archive.owns(Path::new("rel_bundle/lib/app-1.0/ebin")));
+        assert_eq!(
+            rel_archive
+                .read_module_bytes(Path::new("././rel_bundle/lib/app-1.0/ebin"), "nested/item")
+                .as_deref(),
+            Some(&b"NESTED_BEAM"[..])
+        );
     }
 }

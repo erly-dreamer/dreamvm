@@ -19,7 +19,7 @@ use erly_symbols::{Atom, NodeName};
 use super::dist_bringup::DistBringup;
 use super::*;
 use crate::core_engine::{
-    CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured,
+    CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured_with_jit_grace,
     install_core_vm_subsystems,
 };
 
@@ -172,12 +172,16 @@ fn run_core_node_inner(
     };
     // `dreamvm daemon` is the launcher; the `erl`-family tools arrive with erlexec's flags.
     let daemon = !launch_state.erlexec_prepared;
-    let mut vm = build_core_vm_configured(
+    let jit_startup_grace = launch_state
+        .elixir_cli_startup
+        .then(|| Arc::new(AtomicBool::new(true)));
+    let mut vm = build_core_vm_configured_with_jit_grace(
         mode,
         scheduler_total,
         scheduler_online,
         limits,
         std::sync::Arc::clone(&environment),
+        jit_startup_grace.clone(),
     )
     .map_err(DaemonError::load)?;
     seed_vm_settings(vm.vm_context().settings(), &vm_flags);
@@ -459,6 +463,18 @@ fn run_core_node_inner(
     // Readiness follows OTP's boot: `dreamvm_boot` records when its applications run and
     // `init` reports `started`. Boot lasts until then, kernel's `erl_signal_server` included.
     let boot_code_server = vm.code_server();
+    if let Some(grace) = jit_startup_grace {
+        let grace_cs = Arc::clone(&boot_code_server);
+        tokio_handle.spawn(async move {
+            for _ in 0..30 {
+                if grace_cs.boot_started() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            grace.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
     #[cfg(feature = "distribution")]
     let node_hooks = Arc::clone(&hooks.node);
     let readiness = tokio_handle.spawn(async move {
@@ -488,6 +504,8 @@ fn run_core_node_inner(
         set_undelivered_sigterm(served_sigterm);
         health_ready.set_ready();
         sd_notify_ready();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        boot_code_server.clear_prelowered_modules();
         #[cfg(feature = "distribution")]
         if let Some(node) = node {
             let mut interval = tokio::time::interval(Duration::from_secs(2));

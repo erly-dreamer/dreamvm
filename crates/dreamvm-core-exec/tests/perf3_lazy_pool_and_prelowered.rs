@@ -13,7 +13,7 @@ use dreamvm_core_exec::MultiSchedulerPool;
 use dreamvm_core_word::{AtomTable, RawWord};
 
 const PERF3_ERL: &str = r#"-module(perf3_probe).
--export([add_entry/0, idle_sys/0, second_entry/0]).
+-export([add_entry/0, idle_sys/0, second_entry/0, seq_port_entry/1, traced_sender/2]).
 
 add_entry() ->
     20 + 22.
@@ -25,6 +25,33 @@ idle_sys() ->
 
 second_entry() ->
     100 + 23.
+
+traced_sender(Target, ReplyTo) ->
+    erlang:seq_trace(label, 777),
+    erlang:seq_trace(send, true),
+    Target ! traced_first,
+    ReplyTo ! sent_traced.
+
+seq_port_entry(Port) ->
+    Self = self(),
+    spawn(perf3_probe, traced_sender, [Self, Self]),
+    receive
+        sent_traced -> ok
+    end,
+    %% At this point `traced_first` is sitting unread in `Self`'s mailbox while
+    %% `*gates == 0` and `dir.seq_tokens_used() == true`. Calling `port_control`
+    %% synchronously enqueues `port_immediate` via `drain_quiescent_in_turn_messages`.
+    _ = erlang:port_control(Port, 1, <<>>),
+    receive
+        traced_first -> ok
+    end,
+    {label, 777} = erlang:seq_trace_info(label),
+    receive
+        port_immediate -> ok
+    end,
+    %% Receiving a port-originated message MUST preserve the active `seq_trace` token!
+    {label, Lbl} = erlang:seq_trace_info(label),
+    Lbl.
 "#;
 
 fn compile_probe_beam(dir: &std::path::Path) -> Vec<u8> {
@@ -104,6 +131,83 @@ fn multi_scheduler_pool_spawns_secondary_os_threads_lazily_and_consumes_prelower
     };
     assert_eq!(imm(r0.normal_return), Some(RawWord::small(42)));
     assert_eq!(imm(r1.normal_return), Some(RawWord::small(123)));
+
+    pool.shutdown_and_join();
+}
+
+struct ImmediatePortControlHooks {
+    dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+    reply_atom: u32,
+}
+
+impl dreamvm_core_actor::CoreSubsystemHooks for ImmediatePortControlHooks {
+    fn port_control(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        _cmd: u32,
+        _data: &[u8],
+        _traces: &mut dyn dreamvm_core_actor::port_trace::PortTraceSink,
+    ) -> Result<Vec<u8>, u32> {
+        if let Some(dir) = self.dir.upgrade()
+            && let Some((_, generation, _)) = caller_pid.as_pid()
+            && let Some(slot) = dir.slot_for_pid(caller_pid)
+        {
+            let _ = slot.push_signal(
+                generation,
+                dreamvm_core_actor::SignalEnvelope::Message {
+                    from: port,
+                    payload: DetachedTerm::immediate(RawWord::atom(self.reply_atom)),
+                },
+            );
+        }
+        Ok(vec![1])
+    }
+}
+
+#[test]
+fn clear_prelowered_reclaims_unused_entries_and_in_turn_port_drain_preserves_seq_trace() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("dreamvm_perf3_seq_port_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let beam_bytes = compile_probe_beam(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let cs = Arc::new(CodeServer::new());
+    cs.prewarm_beam_slices_parallel(&atoms, &[beam_bytes.as_slice()]);
+    assert_eq!(cs.prelowered_module_count(), 1);
+    assert_eq!(cs.clear_prelowered_modules(), 1);
+    assert_eq!(cs.prelowered_module_count(), 0);
+
+    cs.prewarm_beam_slices_parallel(&atoms, &[beam_bytes.as_slice()]);
+    let pre = cs
+        .take_prelowered_for_bytes(&beam_bytes, cs.load_options())
+        .expect("prelowered hit");
+    assert_eq!(cs.prelowered_module_count(), 0);
+
+    let mut pool = MultiSchedulerPool::new(2, Arc::clone(&cs), Arc::clone(&atoms), 4_000);
+    let reply_atom = atoms.intern("port_immediate");
+    pool.dir
+        .set_subsystems(Some(Arc::new(ImmediatePortControlHooks {
+            dir: Arc::downgrade(&pool.dir),
+            reply_atom,
+        })));
+    pool.load_beam_module(pre, Duration::from_secs(5))
+        .expect("load module");
+
+    let port_w = RawWord::port(9, 0);
+    let pid = pool.spawn_beam_mfa(
+        "perf3_probe",
+        "seq_port_entry",
+        &[DetachedTerm::immediate(port_w)],
+    );
+    assert!(pool.wait_for_target_or_halt(pid, Duration::from_secs(5)));
+    let rec = pool.completed_record(pid).expect("completed");
+    assert!(matches!(
+        rec.normal_return,
+        Some(DetachedTerm::Immediate(w)) if w == RawWord::small(777)
+    ));
 
     pool.shutdown_and_join();
 }

@@ -5082,6 +5082,32 @@ impl CodeServer {
         Some(*module)
     }
 
+    /// Reclaims all unused pre-lowered `CodeModule`s and shrinks the backing table.
+    pub fn clear_prelowered_modules(&self) -> usize {
+        if !self.has_prelowered_modules.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut guard = self
+            .prelowered_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dropped = guard.len();
+        *guard = HashMap::new();
+        self.has_prelowered_modules.store(false, Ordering::Release);
+        dropped
+    }
+
+    /// Number of unused pre-lowered `CodeModule`s currently buffered.
+    pub fn prelowered_module_count(&self) -> usize {
+        if !self.has_prelowered_modules.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.prelowered_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     /// Lowers `.beam` byte slices in parallel across scoped worker threads into the `prelowered` cache.
     pub fn prewarm_beam_slices_parallel(
         &self,

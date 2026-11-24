@@ -1907,10 +1907,15 @@ impl PidSlot {
         }
     }
 
-    /// Drains queued signals in-turn iff `!is_killed` and every queued signal is an ordinary
-    /// [`SignalEnvelope::Message`] (preserving strict FIFO causal ordering with exits/monitors).
-    pub fn try_drain_messages_only(&self) -> Option<Vec<DetachedTerm>> {
-        if !self.has_signals.load(Ordering::Acquire) || self.is_killed() {
+    /// Drains queued signals in-turn iff `!is_killed`, no isolate quota is active, and every
+    /// queued signal is an ordinary [`SignalEnvelope::Message`] (preserving strict FIFO causal
+    /// ordering with exits/monitors and returning `(from, payload)` pairs for `seq_trace` /
+    /// `causal` preservation).
+    pub fn try_drain_messages_only(&self) -> Option<Vec<(RawWord, DetachedTerm)>> {
+        if !self.has_signals.load(Ordering::Acquire)
+            || self.is_killed()
+            || dreamvm_core_heap::quota::has_active_isolate_quota()
+        {
             return None;
         }
         let mut guard = self.inbox.lock().unwrap();
@@ -1929,8 +1934,8 @@ impl PidSlot {
         drop(guard);
         let mut out = Vec::with_capacity(taken.len());
         for sig in taken {
-            if let SignalEnvelope::Message { payload, .. } = sig {
-                out.push(payload);
+            if let SignalEnvelope::Message { from, payload } = sig {
+                out.push((from, payload));
             }
         }
         Some(out)

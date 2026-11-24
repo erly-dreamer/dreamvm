@@ -5295,16 +5295,7 @@ pub fn try_eval_port_bif<'code>(
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
             }
-            if kctx.events.is_empty()
-                && *kctx.gates == 0
-                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
-                && let Some(msgs) = slot.try_drain_messages_only()
-            {
-                for payload in msgs {
-                    let msg_w = env.materialize_message(payload);
-                    env.mailbox.push_back(msg_w);
-                }
-            }
+            drain_quiescent_in_turn_messages(env, kctx);
             match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
@@ -5332,16 +5323,7 @@ pub fn try_eval_port_bif<'code>(
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
             }
-            if kctx.events.is_empty()
-                && *kctx.gates == 0
-                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
-                && let Some(msgs) = slot.try_drain_messages_only()
-            {
-                for payload in msgs {
-                    let msg_w = env.materialize_message(payload);
-                    env.mailbox.push_back(msg_w);
-                }
-            }
+            drain_quiescent_in_turn_messages(env, kctx);
             match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
@@ -5378,16 +5360,7 @@ pub fn try_eval_port_bif<'code>(
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
             }
-            if kctx.events.is_empty()
-                && *kctx.gates == 0
-                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
-                && let Some(msgs) = slot.try_drain_messages_only()
-            {
-                for payload in msgs {
-                    let msg_w = env.materialize_message(payload);
-                    env.mailbox.push_back(msg_w);
-                }
-            }
+            drain_quiescent_in_turn_messages(env, kctx);
             match res {
                 Ok(out_bytes) if subs.port_control_returns_binary(port_w) => {
                     match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
@@ -5431,16 +5404,7 @@ pub fn try_eval_port_bif<'code>(
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
             }
-            if kctx.events.is_empty()
-                && *kctx.gates == 0
-                && let Some(slot) = kctx.dir.slot_for_pid(env.self_pid)
-                && let Some(msgs) = slot.try_drain_messages_only()
-            {
-                for payload in msgs {
-                    let msg_w = env.materialize_message(payload);
-                    env.mailbox.push_back(msg_w);
-                }
-            }
+            drain_quiescent_in_turn_messages(env, kctx);
             match res {
                 Ok(out_bytes) => match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
                     Ok(bin_w) => Some(Ok(bin_w)),
@@ -5516,6 +5480,34 @@ pub fn try_eval_port_bif<'code>(
             }
         }
         _ => None,
+    }
+}
+
+#[inline]
+fn drain_quiescent_in_turn_messages(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'_>) {
+    if !kctx.events.is_empty()
+        || *kctx.gates != 0
+        || dreamvm_core_heap::quota::has_active_isolate_quota()
+    {
+        return;
+    }
+    let Some(slot) = kctx.dir.slot_for_pid(env.self_pid) else {
+        return;
+    };
+    let Some(msgs) = slot.try_drain_messages_only() else {
+        return;
+    };
+    let preserve_seq = kctx.dir.seq_tokens_used();
+    let preserve_causal = (*kctx.gates & dreamvm_core_actor::gate_bits::SEQ_CAUSAL) != 0
+        || env.mailbox.has_causal_tokens();
+    for (from, payload) in msgs {
+        let msg_w = env.materialize_message(payload);
+        if from.is_nil() || from.as_port().is_some() {
+            env.mailbox
+                .push_back_preserving_ext(msg_w, preserve_seq, preserve_causal);
+        } else {
+            env.mailbox.push_back(msg_w);
+        }
     }
 }
 

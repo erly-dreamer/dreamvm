@@ -70,3 +70,52 @@ fn bif_timer_shard_compacts_tombstones_under_heavy_cancel_churn() {
     assert!(dir.cancel_bif_timer(anchor_ref).is_some());
     assert_eq!(dir.earliest_bif_timer_deadline(), None);
 }
+
+#[test]
+fn try_drain_messages_only_returns_sender_and_respects_isolate_quota_and_traced_signals() {
+    use dreamvm_core_actor::{DetachedSeqTraceToken, SignalEnvelope};
+    use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
+
+    let dir = PidSlotDirectory::new(2, 1, 2, 3);
+    let (_, dest_pid, _) = dir.reserve_pid_on(0);
+    let (_, generation, _) = dest_pid.as_pid().expect("pid");
+    let port_w = RawWord::port(7, 0);
+    let slot = dir.slot_for_pid(dest_pid).expect("slot");
+
+    assert!(slot.push_signal(
+        generation,
+        SignalEnvelope::Message {
+            from: port_w,
+            payload: DetachedTerm::immediate(RawWord::small(10)),
+        },
+    ));
+
+    // When an isolate quota is active, the fast path must bail out so normal
+    // signal folding enforces `check_mailbox_enqueue`.
+    let acct = IsolateQuotaAccount::new(IsolateMemoryQuota::default());
+    let bypassed = with_isolate_quota(Some(&acct), || slot.try_drain_messages_only());
+    assert!(bypassed.is_none());
+
+    // Outside isolate quota, `(from, payload)` is returned cleanly.
+    let drained = slot.try_drain_messages_only().expect("drained");
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0, port_w);
+
+    // Non-ordinary signals (`TracedMessage`) refuse `try_drain_messages_only`.
+    assert!(slot.push_signal(
+        generation,
+        SignalEnvelope::TracedMessage {
+            from: dest_pid,
+            payload: DetachedTerm::immediate(RawWord::small(11)),
+            seq_token: DetachedSeqTraceToken {
+                flags: 1,
+                label: DetachedTerm::immediate(RawWord::small(42)),
+                serial: 1,
+                sender: DetachedTerm::immediate(dest_pid),
+                lastcnt: 0,
+                reset_epoch: 0,
+            },
+        },
+    ));
+    assert!(slot.try_drain_messages_only().is_none());
+}
