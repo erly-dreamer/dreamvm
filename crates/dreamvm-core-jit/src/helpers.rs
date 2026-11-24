@@ -16,8 +16,8 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_exec::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, build_stacktrace, cmp_terms, dispatch_mfa_dynamic_with_kernel,
-    dispatch_mfa_with_ic_kernel, eq_arith, eq_exact, eval_bif_site_with_kernel, eval_body_binop,
-    eval_body_unop, eval_is_function2, eval_type_test, exec_beam_bs_create_bin,
+    dispatch_mfa_with_ic_kernel, eq_arith, eq_exact_with_atoms, eval_bif_site_with_kernel,
+    eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test, exec_beam_bs_create_bin,
     exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int, exec_beam_bs_get_pos,
     exec_beam_bs_init_writable, exec_beam_bs_set_pos, exec_beam_bs_start_match,
     exec_beam_bs_test_tail, exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements,
@@ -1788,12 +1788,12 @@ pub extern "C" fn rt_cmp_or_test(
         x if x == Opcode::BIsEqExact as u8 => {
             let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
             let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
-            eq_exact(env.heap, lhs, rhs)
+            eq_exact_with_atoms(env.heap, env.atoms, lhs, rhs)
         }
         x if x == Opcode::BIsNeExact as u8 => {
             let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
             let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
-            !eq_exact(env.heap, lhs, rhs)
+            !eq_exact_with_atoms(env.heap, env.atoms, lhs, rhs)
         }
         x if x == Opcode::BIsEq as u8 => {
             let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
@@ -2688,12 +2688,13 @@ pub extern "C" fn rt_map_get(
     map_raw: u64,
     key_raw: u64,
 ) -> u64 {
+    let atoms = ctx.rust_env.atoms;
     let heap = &mut ctx.rust_env.exec.heap;
     heap.young_top = actor.young_top as usize;
     let map_w = RawWord(map_raw);
     let key_w = RawWord(key_raw);
     match heap.with_turn_read(map_w, |read, _| {
-        dreamvm_core_heap::term_cmp::map_get_general(read, map_w, key_w, None)
+        dreamvm_core_heap::term_cmp::map_get_general_with_atoms(read, atoms, map_w, key_w, None)
     }) {
         Some(Ok(Some(val))) => val.0,
         _ => RawWord::NON_VALUE.0,

@@ -306,3 +306,6 @@ free.
   verify `CausalToken` propagation, `StateLineage` state-mutation capture,
   `FlightRing` window-exhaustion reporting, and all 23 deterministic operational
   chaos scenarios over `MultiNodeSimCluster`.
+- `tests/schedulers_online_evacuation.rs`: verifies immediate offline run-queue
+  evacuation and `process_flag(scheduler, K)` parking and wake across dynamic
+  `erlang:system_flag(schedulers_online, N)` transitions against pinned OTP.

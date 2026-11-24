@@ -27,15 +27,23 @@ use dreamvm_core_heap::bs_create::{
 use dreamvm_core_heap::bs_match::{
     bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw, bs_start_match_raw,
 };
-use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
+use dreamvm_core_heap::compare::{
+    beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact_in_heap_with_atom_table,
+    beam_eq_exact_with_atom_table,
+};
 use dreamvm_core_heap::etf_wire::{LocalFunEncoder, LocalFunWireMeta};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_sharing_keys,
     alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{
+    alloc_empty_hamt_raw, alloc_hamt_from_pairs_with_atoms, hamt_get_in_heap_with_atoms,
+    hamt_insert_raw_with_atoms,
+};
 use dreamvm_core_heap::region::{HeapErr, compute_flatmap_flags};
-use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general, map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::term_cmp::{
+    collect_map_pairs, map_get_general_with_atoms, map_key_cmp, term_eq_exact_with_atoms,
+};
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
@@ -2602,8 +2610,8 @@ fn eval_erlang_op_bif(
                 Ok(if ord == Ordering::Greater { a1 } else { a0 })
             }
         }
-        ("=:=", 2) => Ok(bool_word(eq_exact(env.heap, a0, a1))),
-        ("=/=", 2) => Ok(bool_word(!eq_exact(env.heap, a0, a1))),
+        ("=:=", 2) => Ok(bool_word(eq_exact_with_atoms(env.heap, env.atoms, a0, a1))),
+        ("=/=", 2) => Ok(bool_word(!eq_exact_with_atoms(env.heap, env.atoms, a0, a1))),
         ("==", 2) => Ok(bool_word(eq_arith(env.heap, a0, a1))),
         ("/=", 2) => Ok(bool_word(!eq_arith(env.heap, a0, a1))),
         ("<", 2) => Ok(bool_word(
@@ -2728,7 +2736,10 @@ fn eval_erlang_op_bif(
                 return Err(ATOM_BADARG);
             };
             for r in rhs {
-                if let Some(pos) = lhs.iter().position(|&l| eq_exact(env.heap, l, r)) {
+                if let Some(pos) = lhs
+                    .iter()
+                    .position(|&l| eq_exact_with_atoms(env.heap, env.atoms, l, r))
+                {
                     lhs.remove(pos);
                 }
             }
@@ -2798,7 +2809,7 @@ pub fn resolve_select_val_jump(
     {
         for (&kop, &target) in keys.iter().zip(targets.iter()) {
             let kw = read_op16(env.regs, env.saved_words, env.module, kop);
-            if eq_exact(env.heap, val, kw) {
+            if eq_exact_with_atoms(env.heap, env.atoms, val, kw) {
                 return target;
             }
         }
@@ -2882,14 +2893,25 @@ fn bool_of(w: RawWord) -> Option<bool> {
 }
 
 pub fn eq_exact(heap: &RegionOwner, a: RawWord, b: RawWord) -> bool {
+    eq_exact_with_atoms(heap, None, a, b)
+}
+
+pub fn eq_exact_with_atoms(
+    heap: &RegionOwner,
+    atoms: Option<&AtomTable>,
+    a: RawWord,
+    b: RawWord,
+) -> bool {
     if a == b {
         return true;
     }
     if !a.is_direct_ptr() || !b.is_direct_ptr() {
         return false;
     }
-    heap.with_turn_read(RawWord::nil(), |read, _| beam_eq_exact(*read, a, b))
-        .unwrap_or(false)
+    heap.with_turn_read(RawWord::nil(), |read, _| {
+        beam_eq_exact_with_atom_table(*read, atoms, a, b)
+    })
+    .unwrap_or(false)
 }
 
 pub fn eq_arith(heap: &RegionOwner, a: RawWord, b: RawWord) -> bool {
@@ -3624,7 +3646,7 @@ pub(crate) fn compact_turn_env_slack(env: &mut InterpTurnEnv<'_, '_>) {
 
 pub(crate) fn pdict_get_one(env: &InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
     for &(k, v) in env.heap.process_dict_slice() {
-        if eq_exact(env.heap, k, key) {
+        if eq_exact_with_atoms(env.heap, env.atoms, k, key) {
             return v;
         }
     }
@@ -3643,7 +3665,9 @@ fn pdict_get_keys(env: &mut InterpTurnEnv<'_, '_>, value: Option<RawWord>) -> Ra
         .heap
         .process_dict_slice()
         .iter()
-        .filter(|&&(_, v)| value.is_none_or(|wanted| eq_exact(env.heap, v, wanted)))
+        .filter(|&&(_, v)| {
+            value.is_none_or(|wanted| eq_exact_with_atoms(env.heap, env.atoms, v, wanted))
+        })
         .map(|&(k, _)| k)
         .collect();
     let base = env.saved_words.len();
@@ -3664,7 +3688,7 @@ fn pdict_put(env: &mut InterpTurnEnv<'_, '_>, key: RawWord, val: RawWord) -> Raw
         .heap
         .process_dict_slice()
         .iter()
-        .position(|&(k, _)| eq_exact(env.heap, k, key));
+        .position(|&(k, _)| eq_exact_with_atoms(env.heap, env.atoms, k, key));
     let dict = env.heap.process_dict_vec_mut();
     match found {
         Some(idx) => core::mem::replace(&mut dict[idx], (key, val)).1,
@@ -3680,7 +3704,7 @@ fn pdict_erase_one(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
         .heap
         .process_dict_slice()
         .iter()
-        .position(|&(k, _)| eq_exact(env.heap, k, key));
+        .position(|&(k, _)| eq_exact_with_atoms(env.heap, env.atoms, k, key));
     if let Some(idx) = found {
         env.heap
             .remove_process_dict_at(idx)
@@ -5560,13 +5584,8 @@ pub(crate) fn records_calls(env: &InterpTurnEnv<'_, '_>) -> bool {
 /// Records `call` in the process's `save_calls` buffer, dropping the oldest entry
 /// once it holds `N` (`save_calls` in `erl_trace.c`).
 pub fn save_call(env: &mut InterpTurnEnv<'_, '_>, call: dreamvm_core_actor::SavedCall) {
-    if let Some(cold) = env.cold_suspended.as_mut()
-        && cold.save_calls > 0
-    {
-        if cold.last_calls.len() >= usize::from(cold.save_calls) {
-            cold.last_calls.pop_front();
-        }
-        cold.last_calls.push_back(call);
+    if let Some(cold) = env.cold_suspended.as_mut() {
+        cold.record_saved_call(call);
     }
 }
 
@@ -7417,16 +7436,16 @@ pub fn exec_put_map(
     // Fast path 1: a `HAMT` places any key by its hash -> `O(log_16 N)` persistent
     // path-copying, compound keys included.
     if is_hamt {
+        let atoms_ref = env.atoms;
         if is_exact {
-            let missing = env
-                .heap
-                .with_heap_mut(|h| {
-                    updates
-                        .iter()
-                        .map(|&(k, _)| k)
-                        .find(|&k| hamt_get_in_heap(h, src_map, k).is_err())
-                })
-                .and_then(|(m, _)| m);
+            let missing =
+                env.heap
+                    .with_heap_mut(|h| {
+                        updates.iter().map(|&(k, _)| k).find(|&k| {
+                            hamt_get_in_heap_with_atoms(h, atoms_ref, src_map, k).is_err()
+                        })
+                    })
+                    .and_then(|(m, _)| m);
             if let Some(bad_k) = missing {
                 if fail_pc != NO_FAIL_PC {
                     return Ok(fail_pc as usize);
@@ -7438,7 +7457,7 @@ pub fn exec_put_map(
         let Some((res, ov)) = env.heap.with_heap_mut(|h| {
             let mut acc = src_map;
             for &(k, v) in &updates {
-                acc = hamt_insert_raw(h, acc, k, v)?;
+                acc = hamt_insert_raw_with_atoms(h, atoms_ref, acc, k, v)?;
             }
             Ok::<RawWord, HeapErr>(acc)
         }) else {
@@ -7456,6 +7475,7 @@ pub fn exec_put_map(
 
     // Fast path 2: `FlatMap` `BPutMapExact` -> zero keys tuple allocation/copy!
     if !is_hamt && is_exact {
+        let atoms_ref = env.atoms;
         let flat_info = env
             .heap
             .with_turn_read(src_map, |read, _| {
@@ -7475,7 +7495,9 @@ pub fn exec_put_map(
                 };
                 let mut new_vals = vals.clone();
                 for &(uk, uv) in &updates {
-                    let pos = keys.iter().position(|&k| term_eq_exact(read, k, uk));
+                    let pos = keys
+                        .iter()
+                        .position(|&k| term_eq_exact_with_atoms(read, atoms_ref, k, uk));
                     match pos {
                         Some(p) => new_vals[p] = uv,
                         None => return Some(Err(uk)),
@@ -7566,7 +7588,7 @@ pub fn exec_put_map(
                     if ((k.0 | uk.0) & 0b110) == 0 {
                         k == uk
                     } else {
-                        dreamvm_core_heap::compare::beam_eq_exact_in_heap(h, k, uk)
+                        beam_eq_exact_in_heap_with_atom_table(h, atoms_ref, k, uk)
                     }
                 });
                 if let Some(pos) = pos_inline {
@@ -7576,7 +7598,7 @@ pub fn exec_put_map(
                     if ((k.0 | uk.0) & 0b110) == 0 {
                         k == uk
                     } else {
-                        dreamvm_core_heap::compare::beam_eq_exact_in_heap(h, k, uk)
+                        beam_eq_exact_in_heap_with_atom_table(h, atoms_ref, k, uk)
                     }
                 }) {
                     changed_value |= extra[pos_ext].1 != uv;
@@ -7646,7 +7668,7 @@ pub fn exec_put_map(
             let mut all = Vec::with_capacity(len + extra.len());
             all.extend_from_slice(&pairs[..len]);
             all.extend_from_slice(&extra);
-            FlatUpdateRes::Updated(dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &all))
+            FlatUpdateRes::Updated(alloc_hamt_from_pairs_with_atoms(h, atoms_ref, &all))
         }) else {
             return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET));
         };
@@ -7695,6 +7717,7 @@ pub fn exec_get_map_elements(
                 ic_idx,
             );
         }
+        let atoms_ref = env.atoms;
         let ic_slice = &mut *env.ic_table;
         let (found, found_len, all_found) = env
             .heap
@@ -7703,7 +7726,7 @@ pub fn exec_get_map_elements(
                 let mut count = 0usize;
                 for &(kw, dst_reg, ic_idx) in &keys[..n] {
                     let ic_opt = ic_slice.get_mut(ic_idx as usize);
-                    match map_get_general(read, map_word, kw, ic_opt) {
+                    match map_get_general_with_atoms(read, atoms_ref, map_word, kw, ic_opt) {
                         Ok(Some(val)) => {
                             found[count] = (dst_reg, val);
                             count += 1;
@@ -7732,6 +7755,7 @@ pub fn exec_get_map_elements(
         let kw = read_op16(env.regs, env.saved_words, env.module, k_op);
         keys.push((kw, Reg16(dst_u16), ic_idx));
     }
+    let atoms_ref = env.atoms;
     let ic_slice = &mut *env.ic_table;
     let (found, all_found) = env
         .heap
@@ -7739,7 +7763,7 @@ pub fn exec_get_map_elements(
             let mut found = Vec::with_capacity(keys.len());
             for &(kw, dst_reg, ic_idx) in &keys {
                 let ic_opt = ic_slice.get_mut(ic_idx as usize);
-                match map_get_general(read, map_word, kw, ic_opt) {
+                match map_get_general_with_atoms(read, atoms_ref, map_word, kw, ic_opt) {
                     Ok(Some(val)) => found.push((dst_reg, val)),
                     _ => return (found, false),
                 }
@@ -7775,13 +7799,17 @@ pub fn exec_has_map_fields(
                 ic_idx,
             );
         }
+        let atoms_ref = env.atoms;
         let ic_slice = &mut *env.ic_table;
         return env
             .heap
             .with_turn_read(map_word, |read, _| {
                 for &(kw, ic_idx) in &keys[..n] {
                     let ic_opt = ic_slice.get_mut(ic_idx as usize);
-                    if !matches!(map_get_general(read, map_word, kw, ic_opt), Ok(Some(_))) {
+                    if !matches!(
+                        map_get_general_with_atoms(read, atoms_ref, map_word, kw, ic_opt),
+                        Ok(Some(_))
+                    ) {
                         return false;
                     }
                 }
@@ -7797,12 +7825,16 @@ pub fn exec_has_map_fields(
             ic_idx,
         ));
     }
+    let atoms_ref = env.atoms;
     let ic_slice = &mut *env.ic_table;
     env.heap
         .with_turn_read(map_word, |read, _| {
             for &(kw, ic_idx) in &keys {
                 let ic_opt = ic_slice.get_mut(ic_idx as usize);
-                if !matches!(map_get_general(read, map_word, kw, ic_opt), Ok(Some(_))) {
+                if !matches!(
+                    map_get_general_with_atoms(read, atoms_ref, map_word, kw, ic_opt),
+                    Ok(Some(_))
+                ) {
                     return false;
                 }
             }
@@ -11645,7 +11677,18 @@ fn eval_system_info(
         "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
-        "message_queue_data" => RawWord::atom(atoms.intern("on_heap")),
+        "message_queue_data" => RawWord::atom(
+            atoms.intern(
+                if env
+                    .code_server
+                    .is_some_and(|cs| cs.default_off_heap_message_queue())
+                {
+                    "off_heap"
+                } else {
+                    "on_heap"
+                },
+            ),
+        ),
         "multi_scheduling" => kctx.map_or(RawWord::atom(atoms.intern("enabled")), |k| {
             crate::trace_ops::multi_scheduling_atom(atoms, k.dir.multi_scheduling())
         }),

@@ -35,7 +35,7 @@ use dreamvm_core_word::{
 
 use crate::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, build_stacktrace, check_tagged_tuple, cmp_terms,
-    dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
+    dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact_with_atoms,
     eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
     exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
     exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
@@ -1419,6 +1419,16 @@ pub fn run_turn_with_kernel_osr_tracked(
                             );
                         }
                     }
+                    if crate::beam_ops::records_calls(env) {
+                        crate::beam_ops::save_call(
+                            env,
+                            dreamvm_core_actor::SavedCall::Export {
+                                module: ext.mod_atom,
+                                function: ext.fun_atom,
+                                arity: ext.arity,
+                            },
+                        );
+                    }
                     if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
                         let depth = env.call_frames.len() as u32;
                         let mfa = (ext.mod_atom, ext.fun_atom, ext.arity);
@@ -1576,9 +1586,9 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
                 let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                 let pass = if x == Opcode::BIsEqExact as u8 {
-                    eq_exact(env.heap, lhs, rhs)
+                    eq_exact_with_atoms(env.heap, env.atoms, lhs, rhs)
                 } else if x == Opcode::BIsNeExact as u8 {
-                    !eq_exact(env.heap, lhs, rhs)
+                    !eq_exact_with_atoms(env.heap, env.atoms, lhs, rhs)
                 } else if x == Opcode::BIsEq as u8 {
                     eq_arith(env.heap, lhs, rhs)
                 } else if x == Opcode::BIsNe as u8 {

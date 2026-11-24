@@ -48,33 +48,15 @@ failure reasons. Re-record them on an idle host and confirm stable reference
 verdicts before interpreting timetrap-dependent failures. Existing case
 verdicts alone cannot detect a changed failure reason.
 
-### Three corpus suites stopped finishing
+<a id="three-corpus-suites-stopped-finishing"></a>
 
-`efile_SUITE`, `socket_SUITE`, and `shell_SUITE` retain incomplete records
+### Two corpus suites stopped finishing
+
+`socket_SUITE` and `shell_SUITE` retain incomplete records
 classified `ADDRESS`. Their notes identify the recorded aborts and
 investigation steps; the classification is not a fix. Re-record on the current
 runtime, preserve the actual waiter or timeout reason, and resolve any
 reproduced cause. A partial record must not contribute agreement claims.
-
-### Implement native code coverage as an optional capability
-
-DREAM reports `code:coverage_support() == false` and answers every coverage
-function as an OTP without `BEAMASM` does; OTP's `cover` module runs on its own
-instrumentation and is differential-tested. Native `function`,
-`function_counters`, `line` and `line_counters` coverage needs per-module
-counters in `dreamvm-core-exec` and `dreamvm-core-jit`. `planned_native_coverage_matches_pinned_otp`
-in `dream_code_coverage_diff` is the ignored acceptance test.
-
-### Record off-heap message queue data
-
-`process_flag(message_queue_data, off_heap)` is not recorded and
-`process_info(Pid, message_queue_data)` raises `badarg`
-(`off_heap_mailbox_matches_pinned_otp`, ignored as known-red).
-
-### Close the remaining port link and backend gaps
-
-`process_info(Pid, monitored_by)` and `monitors` for another process are
-still empty lists.
 
 ### Restore default `socket` backend and scale classic `tcp_inet` / `udp_inet` polling
 
@@ -87,9 +69,9 @@ items:
 - `dream_classic_driver_diff`'s two `wrapper_backend` cases expect `gen_tcp`
   and `gen_udp` to become undefined after `code:delete/1` and `code:purge/1`
   with an empty path; DREAM keeps them preloaded. That is code-authority work.
-- `gen_udp_SUITE:read_packets` and `t_kernel_options` abort in
-  `kernel_test_lib:start_node/3`'s `global:sync/0`, outside the driver (see
-  the remote-spawn item under correctness and parity work).
+- `gen_udp_SUITE:read_packets` and `t_kernel_options` previously aborted in
+  `kernel_test_lib:start_node/3`'s `global:sync/0` outside the driver; re-verify
+  those cases now that remote fun spawns with boxed free variables are resolved.
   `do_read_packets` itself passes with a C BEAM sender node.
   `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
   group (the NIF backend) being the slow part; that is host load, not the
@@ -290,14 +272,6 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   local references onto OTP's layout on encode and back on decode; the decoder
   can then reject this node's oversized first word as `dec_term` does
   (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
-- **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
-  to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
-  kills the child, and the uncaught-exception report then panics the VM in
-  `copy_owner_to_slab_rec` ("valid header in DetachedTerm::from_owner").
-  The same fun sent as a message runs correctly.
-- **Local fun equality after `binary_to_term`.** For a local fun `F`, even one
-  with no free variables, `binary_to_term(term_to_binary(F)) =:= F` is `false`
-  where OTP answers `true`.
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.

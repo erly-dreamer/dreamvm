@@ -26,8 +26,8 @@ use dreamvm_core_word::{
 };
 
 use crate::beam_ops::{
-    alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, eq_exact, raise_beam_error,
-    raise_bif_cause, raise_bif_error_with_frame, unpack_proper_list,
+    alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, eq_exact_with_atoms,
+    raise_beam_error, raise_bif_cause, raise_bif_error_with_frame, unpack_proper_list,
 };
 use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
 use crate::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full};
@@ -5355,7 +5355,7 @@ fn eval_seq_trace_print(
     // present (and its label matches); the `print` flag only gates the output.
     let msg_w = if has_label_arg {
         let label_arg = env.regs[0];
-        if !eq_exact(env.heap, label_arg, tok_snapshot.label) {
+        if !eq_exact_with_atoms(env.heap, env.atoms, label_arg, tok_snapshot.label) {
             return Ok(RawWord::atom(ATOM_FALSE));
         }
         env.regs[1]

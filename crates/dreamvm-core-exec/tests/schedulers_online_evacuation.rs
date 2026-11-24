@@ -43,9 +43,13 @@ run() ->
     Pinned = erlang:spawn(?MODULE, pinned_worker, [Self]),
     3 = receive {pinned_ready, SInit} -> SInit end,
 
-    %% Trigger active churn on all 24 workers while dropping schedulers_online 4 -> 1
-    broadcast(Workers, {step, phase_4_to_1, 12}),
+    %% Keep all 24 workers actively runnable across schedulers 1..4 BEFORE dropping
+    %% schedulers_online 4 -> 1 so offline shards evacuate live run-queue entries, and
+    %% sample post-evacuation scheduler IDs only AFTER schedulers_online == 1 takes effect.
+    broadcast(Workers, spin_until_stop),
+    await_tags(24, spinning),
     4 = erlang:system_flag(schedulers_online, 1),
+    broadcast(Workers, {stop_and_sample, phase_4_to_1, 12}),
     MaxSchedAt1 = collect_max_sched(24, phase_4_to_1, 0),
 
     %% Spawn 8 fresh unbound workers while schedulers_online == 1; all must run on scheduler 1
@@ -177,6 +181,9 @@ churn_worker(Parent, Id) ->
 
 churn_loop(Parent) ->
     receive
+        spin_until_stop ->
+            Parent ! {spinning, self()},
+            spin_active_loop(Parent);
         {step, Phase, Loops} ->
             %% Yield twice first so any in-flight evacuation settles before sampling scheduler_id
             erlang:yield(),
@@ -186,6 +193,21 @@ churn_loop(Parent) ->
             churn_loop(Parent);
         stop ->
             ok
+    end.
+
+spin_active_loop(Parent) ->
+    receive
+        {stop_and_sample, Phase, Loops} ->
+            erlang:yield(),
+            erlang:yield(),
+            MaxS = spin_yields(Loops, 0),
+            Parent ! {phase_done, Phase, MaxS},
+            churn_loop(Parent);
+        stop ->
+            ok
+    after 0 ->
+        erlang:yield(),
+        spin_active_loop(Parent)
     end.
 
 spin_yields(0, MaxS) ->

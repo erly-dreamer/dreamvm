@@ -158,17 +158,23 @@ flush_exit() ->
     after 0 -> []
     end.
 
-%% off_heap mailboxes keep the same selective-receive behaviour.
+%% off_heap mailboxes keep the same selective-receive behaviour and foreign process_info readback.
 off_heap_queue() ->
     Old = process_flag(message_queue_data, off_heap),
     Self = self(),
+    Observer = spawn(fun() ->
+        Self ! {foreign_mode, process_info(Self, message_queue_data)}
+    end),
+    ForeignMode = receive {foreign_mode, FM} -> FM after 2000 -> timeout end,
+    _ = Observer,
     [Self ! {foreign, N} || N <- lists:seq(1, 1000)],
     Self ! target,
     Got = receive target -> target end,
     Rest = flush(),
     Mode = process_info(Self, message_queue_data),
     process_flag(message_queue_data, Old),
-    {Got, length(Rest), Rest =:= [{foreign, N} || N <- lists:seq(1, 1000)], Mode}.
+    RestoredMode = process_info(Self, message_queue_data),
+    {Got, length(Rest), Rest =:= [{foreign, N} || N <- lists:seq(1, 1000)], Mode, ForeignMode, RestoredMode}.
 
 %% An inner receive inside an outer selective receive keeps both save positions.
 nested_receive() ->

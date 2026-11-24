@@ -3871,6 +3871,7 @@ pub struct CodeServerShared {
     has_prelowered_modules: core::sync::atomic::AtomicBool,
     from_boot_snapshot: core::sync::atomic::AtomicBool,
     coverage_mode: core::sync::atomic::AtomicU8,
+    default_off_heap_message_queue: core::sync::atomic::AtomicBool,
     sandbox_is_trusted: core::sync::atomic::AtomicBool,
     sandbox_surface: core::sync::atomic::AtomicU8,
     bif_visibility: [AtomicU64; 16],
@@ -4136,6 +4137,7 @@ impl CodeServer {
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(false),
                 coverage_mode: core::sync::atomic::AtomicU8::new(CoverageMode::None as u8),
+                default_off_heap_message_queue: core::sync::atomic::AtomicBool::new(false),
                 sandbox_is_trusted: core::sync::atomic::AtomicBool::new(true),
                 sandbox_surface: core::sync::atomic::AtomicU8::new(
                     dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
@@ -4490,6 +4492,7 @@ impl CodeServer {
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(true),
                 coverage_mode: core::sync::atomic::AtomicU8::new(CoverageMode::None as u8),
+                default_off_heap_message_queue: core::sync::atomic::AtomicBool::new(false),
                 sandbox_is_trusted: core::sync::atomic::AtomicBool::new(true),
                 sandbox_surface: core::sync::atomic::AtomicU8::new(
                     dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
@@ -5648,6 +5651,20 @@ impl CodeServer {
     pub fn set_coverage_mode(&self, mode: CoverageMode) -> CoverageMode {
         let prev = self.coverage_mode.swap(mode as u8, Ordering::AcqRel);
         CoverageMode::from_u8(prev).unwrap_or(CoverageMode::None)
+    }
+
+    /// VM-wide default `message_queue_data` (`erlang:system_info(message_queue_data)`, `+hmqd`).
+    #[inline]
+    #[must_use]
+    pub fn default_off_heap_message_queue(&self) -> bool {
+        self.default_off_heap_message_queue.load(Ordering::Acquire)
+    }
+
+    /// Updates the VM-wide default `message_queue_data` (`true` = `off_heap`, `false` = `on_heap`).
+    #[inline]
+    pub fn set_default_off_heap_message_queue(&self, off_heap: bool) -> bool {
+        self.default_off_heap_message_queue
+            .swap(off_heap, Ordering::AcqRel)
     }
 
     /// How a module loaded now is lowered: with line-breakpoint instrumentation

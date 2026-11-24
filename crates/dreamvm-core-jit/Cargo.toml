@@ -156,4 +156,8 @@ required-features = ["jit", "aot-emit"]
 name = "native_coverage_jit"
 required-features = ["jit", "aot-emit"]
 
+[[test]]
+name = "s5c_fun_eq_and_proc_info_diff"
+required-features = ["jit"]
+
 

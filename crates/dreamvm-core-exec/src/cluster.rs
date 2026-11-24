@@ -1887,6 +1887,7 @@ pub fn try_eval_kernel_bif<'code>(
             }
             Some(result)
         }
+        ("process_flag", 3) => Some(eval_process_flag_3(env, kctx, pc, *reds)),
         ("process_info", 1) | ("process_info", 2) => {
             Some(eval_process_info(env, kctx, pc, reds, arity))
         }
@@ -4087,10 +4088,15 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             }
             let arity = raw_args.len();
             let det_args = DetachedTerm::from_owner_sharing_literals(env.heap, env.regs[2]);
-            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
-            if let (Ok(arity), Some(slot)) = (u8::try_from(arity), kctx.dir.slot_for_pid(child_pid))
-            {
-                slot.set_initial_call(m_atom, f_atom, arity);
+            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`
+            // and records the spawning parent for `process_info(_, parent)`.
+            if let Some(slot) = kctx.dir.slot_for_pid(child_pid) {
+                if env.self_pid.as_pid().is_some() {
+                    slot.set_parent_pid(env.self_pid);
+                }
+                if let Ok(arity) = u8::try_from(arity) {
+                    slot.set_initial_call(m_atom, f_atom, arity);
+                }
             }
             let trace = spawn_trace(env, kctx.dir, false);
             note_inherited_tracers(kctx.dir, child_pid, &trace);
@@ -4438,20 +4444,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             }
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
-        ("process_flag", 3) => {
-            let target = env.regs[0];
-            let flag_a = env.regs[1].as_atom();
-            if target.as_pid().is_none() || flag_a.is_none() {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            }
-            Some(Ok(RawWord::small(0)))
-        }
+        ("process_flag", 3) => Some(eval_process_flag_3(env, kctx, pc, reds)),
         ("is_process_alive", 1) => {
             let p = env.regs[0];
             if p.as_pid().is_none() {
@@ -4839,10 +4832,15 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 &trace,
             );
             let reply_tag = env.saved_words.pop().unwrap_or(reply_tag);
-            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
-            if let (Ok(arity), Some(slot)) = (u8::try_from(arity), kctx.dir.slot_for_pid(child_pid))
-            {
-                slot.set_initial_call(m_atom, f_atom, arity);
+            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`
+            // and records the spawning parent for `process_info(_, parent)`.
+            if let Some(slot) = kctx.dir.slot_for_pid(child_pid) {
+                if env.self_pid.as_pid().is_some() {
+                    slot.set_parent_pid(env.self_pid);
+                }
+                if let Ok(arity) = u8::try_from(arity) {
+                    slot.set_initial_call(m_atom, f_atom, arity);
+                }
             }
             note_inherited_tracers(kctx.dir, child_pid, &trace);
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
@@ -6011,13 +6009,15 @@ fn reserve_spawn_pid(
         n => dir.try_reserve_pid_on(n - 1),
     }?;
     if let Some(slot) = dir.slot_for_pid(reserved.1) {
+        if env.self_pid.as_pid().is_some() {
+            slot.set_parent_pid(env.self_pid);
+        }
         let max_heap = mem_opts
             .max_heap
             .unwrap_or_else(|| crate::beam_ops::system_max_heap_size(env));
         slot.max_heap_packed
             .store(max_heap.pack(), Ordering::Release);
-        slot.off_heap_message_queue
-            .store(mem_opts.off_heap_message_queue, Ordering::Release);
+        slot.set_off_heap_message_queue(mem_opts.off_heap_message_queue);
     }
     Some(reserved)
 }
@@ -6575,6 +6575,7 @@ fn eval_process_flag(
             let prev = core::mem::replace(&mut cold.save_calls, depth);
             // Each call starts an empty buffer (`process_flag_aux` allocates a new one).
             cold.last_calls.clear();
+            update_jit_exclude_gate(kctx.gates, Some(cold));
             Ok(RawWord::small(i64::from(prev)))
         }
         "min_bin_vheap_size" => {
@@ -6670,6 +6671,9 @@ fn eval_process_flag(
             if off_heap != was_off_heap {
                 ensure_cold_state(env.cold_suspended).off_heap_message_queue = off_heap;
             }
+            if let Some(slot) = kctx.dir.slot_for_pid(env.self_pid) {
+                slot.set_off_heap_message_queue(off_heap);
+            }
             Ok(message_queue_data_atom(atoms, was_off_heap))
         }
         "sensitive" => {
@@ -6744,6 +6748,115 @@ pub(crate) const SHADOW_STACK_INSPECT_ASK: u8 = u8::MAX - 1;
 /// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for
 /// `dreamvm_debug:lineage(Pid)` on a foreign live process.
 pub(crate) const LINEAGE_INSPECT_ASK: u8 = u8::MAX - 2;
+/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks `target`
+/// to apply `process_flag(Pid, save_calls, Depth)` and reply `{ok, Prev}`.
+pub(crate) const SET_SAVE_CALLS_ASK: u8 = u8::MAX - 3;
+
+fn update_jit_exclude_gate(gates: &mut u32, cold: Option<&dreamvm_core_actor::ColdSuspendedState>) {
+    let needs_exclude = (*gates
+        & (gate_bits::SHADOW_STACK | gate_bits::DEBUG_BREAK | gate_bits::STATE_LINEAGE))
+        != 0
+        || cold.is_some_and(|c| c.save_calls > 0);
+    if needs_exclude {
+        *gates |= gate_bits::JIT_EXCLUDE;
+    } else {
+        *gates &= !gate_bits::JIT_EXCLUDE;
+    }
+}
+
+fn eval_process_flag_3(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let target = env.regs[0];
+    let flag_w = env.regs[1];
+    let val_w = env.regs[2];
+    if target != env.self_pid
+        && let Some(reply) = env
+            .cold_suspended
+            .as_mut()
+            .and_then(|c| c.process_info_reply.take())
+    {
+        let reply_w = reply.materialize_into(env.heap);
+        if let Some([_, result]) = tuple2_elements(env.heap, reply_w) {
+            return Ok(result);
+        }
+        return Err(crate::beam_ops::raise_bif_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            None,
+        ));
+    }
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    if target.as_pid().is_none() {
+        return Err(crate::beam_ops::raise_bif_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            None,
+        ));
+    }
+    if flag_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() != Some("save_calls") {
+        return Err(crate::beam_ops::raise_bif_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            Some("badopt"),
+        ));
+    }
+    let Some(depth) = val_w
+        .as_small()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&n| n <= 10_000)
+    else {
+        return Err(crate::beam_ops::raise_bif_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            Some("none"),
+        ));
+    };
+    if target == env.self_pid {
+        let cold = ensure_cold_state(env.cold_suspended);
+        let prev = core::mem::replace(&mut cold.save_calls, depth);
+        cold.last_calls.clear();
+        update_jit_exclude_gate(kctx.gates, Some(cold));
+        return Ok(RawWord::small(i64::from(prev)));
+    }
+    if !kctx.dir.is_alive(target) || kctx.dir.slot_for_pid(target).is_none() {
+        return Err(crate::beam_ops::raise_bif_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            None,
+        ));
+    }
+    Err(park_on_target_answer(
+        env,
+        kctx,
+        pc,
+        reds,
+        target,
+        DetachedTerm::immediate(RawWord::small(i64::from(depth))),
+        SET_SAVE_CALLS_ASK,
+    ))
+}
 
 /// Asks the BEAM process `target` to answer `items` between its turns, after every
 /// signal this process sent it earlier, and parks this process as a trap until the
@@ -7385,7 +7498,11 @@ fn eval_one_process_info_item(
             "magic_ref" => RawWord::nil(),
             // `process_flag(async_dist, _)` is accepted but not kept.
             "async_dist" => RawWord::atom(ATOM_FALSE),
-            "parent" => RawWord::atom(ATOM_UNDEFINED),
+            "parent" => kctx
+                .dir
+                .slot_for_pid(target)
+                .and_then(|s| s.parent_pid())
+                .unwrap_or(RawWord::atom(ATOM_UNDEFINED)),
             // The label `proc_lib:set_label/1` stores under `'$process_label'`.
             "label" => {
                 let key = RawWord::atom(atoms.intern("$process_label"));
@@ -7521,7 +7638,9 @@ fn eval_one_process_info_item(
             "monitored_by" => {
                 let mut list = RawWord::nil();
                 for m in kctx.monitored_by {
-                    list = alloc_cons_gc(env, m.observer_pid, list);
+                    if m.observer_pid.as_pid().is_some() || m.observer_pid.as_port().is_some() {
+                        list = alloc_cons_gc(env, m.observer_pid, list);
+                    }
                 }
                 list
             }
@@ -7574,6 +7693,7 @@ fn eval_one_process_info_item(
     } else {
         let slot = kctx.dir.slot_for_pid(target)?;
         match key_str {
+            "parent" => slot.parent_pid().unwrap_or(RawWord::atom(ATOM_UNDEFINED)),
             "initial_call" => initial_call_word(env, kctx.dir, target, atoms),
             "current_function" => {
                 let packed = slot.cur_mfa_packed.load(Ordering::Acquire);
@@ -7619,7 +7739,7 @@ fn eval_one_process_info_item(
                 crate::beam_ops::alloc_max_heap_size_map(env, atoms, max_heap)
             }
             "message_queue_data" => {
-                message_queue_data_atom(atoms, slot.off_heap_message_queue.load(Ordering::Acquire))
+                message_queue_data_atom(atoms, slot.is_off_heap_message_queue())
             }
             "message_queue_len" => {
                 let unread = slot.msg_queue_len.load(Ordering::Acquire);
@@ -7662,9 +7782,21 @@ fn eval_one_process_info_item(
                     .and_then(|c| c.error_handler)
                     .unwrap_or_else(|| atoms.intern("error_handler")),
             ),
-            "monitors" | "monitored_by" | "links" | "messages" | "binary" | "suspending" => {
-                RawWord::nil()
+            "monitors" => {
+                let (held, _) = lookup_foreign_monitor_snapshot(kctx.dir, target);
+                format_monitors_list(env, kctx, &held)
             }
+            "monitored_by" => {
+                let (_, observers) = lookup_foreign_monitor_snapshot(kctx.dir, target);
+                let mut list = RawWord::nil();
+                for obs in observers {
+                    if obs.as_pid().is_some() || obs.as_port().is_some() {
+                        list = alloc_cons_gc(env, obs, list);
+                    }
+                }
+                list
+            }
+            "links" | "messages" | "binary" | "suspending" => RawWord::nil(),
             "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
             "dictionary" => RawWord::nil(),
             "current_stacktrace" => RawWord::nil(),
@@ -7779,6 +7911,116 @@ fn enqueue_immediate_down(
     ref_w
 }
 
+type ForeignMonitorMap =
+    std::collections::HashMap<(usize, RawWord), (Vec<OriginMonitor>, Vec<RawWord>)>;
+
+static ACTIVE_FOREIGN_MONITOR_ENTRIES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static FOREIGN_MONITOR_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<ForeignMonitorMap>> =
+    std::sync::OnceLock::new();
+
+fn foreign_monitor_table() -> &'static std::sync::Mutex<ForeignMonitorMap> {
+    FOREIGN_MONITOR_SNAPSHOTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn sync_foreign_monitor_snapshot(dir: &PidSlotDirectory, actor: &Actor) {
+    let out_empty = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_none_or(|c| c.outbound_monitors.is_empty());
+    let in_empty = actor.exec.monitors.is_empty();
+    if out_empty && in_empty && ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let key = (core::ptr::from_ref(dir) as usize, actor.hot.pid);
+    let mut guard = foreign_monitor_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if out_empty && in_empty {
+        if guard.remove(&key).is_some() {
+            ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let held: Vec<OriginMonitor> = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .map(|c| {
+            c.outbound_monitors
+                .iter()
+                .filter(|m| {
+                    m.target.as_pid().is_some()
+                        || m.target.as_port().is_some()
+                        || m.target == RawWord::NIL
+                })
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    let observers: Vec<RawWord> = actor
+        .exec
+        .monitors
+        .iter()
+        .map(|m| m.observer_pid)
+        .filter(|w| w.as_pid().is_some() || w.as_port().is_some())
+        .collect();
+    if held.is_empty() && observers.is_empty() {
+        if guard.remove(&key).is_some() {
+            ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(1, Ordering::Relaxed);
+        }
+    } else if guard.insert(key, (held, observers)).is_none() {
+        ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn remove_foreign_monitor_snapshot(dir: &PidSlotDirectory, pid: RawWord) {
+    if ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let key = (core::ptr::from_ref(dir) as usize, pid);
+    let mut guard = foreign_monitor_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.remove(&key).is_some() {
+        ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn clear_foreign_monitor_snapshots_for_dir(dir: &PidSlotDirectory) {
+    if ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let dir_addr = core::ptr::from_ref(dir) as usize;
+    let mut guard = foreign_monitor_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = guard.len();
+    guard.retain(|&(d, _), _| d != dir_addr);
+    let removed = before.saturating_sub(guard.len());
+    if removed > 0 {
+        ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(removed, Ordering::Relaxed);
+    }
+}
+
+fn lookup_foreign_monitor_snapshot(
+    dir: &PidSlotDirectory,
+    pid: RawWord,
+) -> (Vec<OriginMonitor>, Vec<RawWord>) {
+    if ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let key = (core::ptr::from_ref(dir) as usize, pid);
+    foreign_monitor_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// `process_info(_, monitors)`: `{process | port, Id}` for each monitor this process
 /// holds, or `{process | port, {Name, Node}}` for one created by registered name
 /// (`ERTS_PI_IX_MONITORS` in erl_bif_info.c), newest first. A remote monitor lists
@@ -7799,9 +8041,17 @@ fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'
                 .collect()
         })
         .unwrap_or_default();
+    format_monitors_list(env, kctx, &held)
+}
+
+fn format_monitors_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    held: &[OriginMonitor],
+) -> RawWord {
     let port_atom = RawWord::atom(ATOM_PORT);
     let mut list = RawWord::nil();
-    for m in held {
+    for &m in held {
         let kind = if m.target.as_port().is_some() {
             port_atom
         } else {
@@ -8068,8 +8318,9 @@ fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref: RawWord) -> 
                     return Some(false);
                 }
                 let ref_w = read.tuple_element_1based(bw, 2)?.raw();
-                Some(dreamvm_core_heap::compare::beam_eq_exact(
-                    *read, ref_w, mon_ref,
+                let atoms_ref = env.atoms;
+                Some(dreamvm_core_heap::compare::beam_eq_exact_with_atom_table(
+                    *read, atoms_ref, ref_w, mon_ref,
                 ))
             })
             .flatten()
@@ -8281,6 +8532,7 @@ impl SchedulerShard {
         let slots = dreamvm_core_actor::PagedActorSlots::new();
         let slot_arcs = Vec::new();
         let slot_active_pos = Vec::new();
+        atoms.attach_fun_table(Arc::clone(&code_server.fun_identities));
         code_server
             .schedulers
             .store(dir.num_schedulers(), Ordering::Release);
@@ -9062,8 +9314,9 @@ impl SchedulerShard {
                 if let Some(parent_w) = req.initial_link
                     && parent_w.as_pid().is_some()
                     && let Some(Some(ps)) = self.slot_arcs.get(slot_idx as usize)
+                    && ps.parent_pid().is_none()
                 {
-                    ps.parent_pid.store(parent_w.0, Ordering::Release);
+                    ps.set_parent_pid(parent_w);
                 }
                 self.sync_pid_slot_telemetry(&actor, slot_idx);
                 self.slots[slot_idx as usize] = Some(actor);
@@ -9450,9 +9703,10 @@ impl SchedulerShard {
             ps.max_heap_packed.store(max_heap, Ordering::Release);
         }
         let off_heap = cold.is_some_and(|c| c.off_heap_message_queue);
-        if ps.off_heap_message_queue.load(Ordering::Relaxed) != off_heap {
-            ps.off_heap_message_queue.store(off_heap, Ordering::Release);
+        if ps.is_off_heap_message_queue() != off_heap {
+            ps.set_off_heap_message_queue(off_heap);
         }
+        sync_foreign_monitor_snapshot(&self.dir, actor);
     }
 
     /// Sends `{profile, Pid, active | inactive, Where, Ts}` for a runnable-state edge
@@ -9557,7 +9811,7 @@ impl SchedulerShard {
                             items,
                             arity,
                         } if matches!(actor.exec.home, ExecutionHome::Beam(_))
-                            || matches!(arity, 1 | 2) =>
+                            || matches!(arity, 1 | 2 | SET_SAVE_CALLS_ASK) =>
                         {
                             let ask = ProcessInfoAsk {
                                 requester,
@@ -9672,6 +9926,7 @@ impl SchedulerShard {
                     }
                     let folded =
                         fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
+                    sync_foreign_monitor_snapshot(&self.dir, actor);
                     if changes_tracing {
                         // Messages queued behind a trace change in the same batch see it.
                         receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
@@ -11519,6 +11774,7 @@ impl SchedulerShard {
         let folded = fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
         match folded {
             SignalFoldResult::KeepRunning { woke } => {
+                sync_foreign_monitor_snapshot(&self.dir, actor);
                 if let Some(Some(ps)) = self.slot_arcs.get(idx) {
                     let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
                     if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
@@ -11622,6 +11878,9 @@ impl SchedulerShard {
             let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
             let clear_prio_flag =
                 (alias_ref & ALIAS_PRIORITY_FLAG) != 0 && !actor.priority_messages();
+            if auto_demon_target.is_some() {
+                sync_foreign_monitor_snapshot(&self.dir, actor);
+            }
             (
                 actor.hot.pid,
                 auto_demon_target,
@@ -11685,6 +11944,7 @@ impl SchedulerShard {
                         })
                     {
                         t_actor.exec.monitors.swap_remove(mpos);
+                        sync_foreign_monitor_snapshot(&self.dir, t_actor);
                         removed_locally = true;
                     }
                 }
@@ -12313,6 +12573,7 @@ impl SchedulerShard {
             }
         }
         let pid = actor.hot.pid;
+        remove_foreign_monitor_snapshot(&self.dir, pid);
         // The name is free before linked processes see the exit.
         self.dir.unregister_pid(pid);
         if self.dir.monitor_flags.get() & dreamvm_core_actor::trace_registry::MONITOR_RECEIVER != 0
@@ -14753,6 +15014,7 @@ impl MultiSchedulerPool {
         atoms: Arc<AtomTable>,
         reduction_budget: u32,
     ) -> Self {
+        atoms.attach_fun_table(Arc::clone(&code_server.fun_identities));
         let atom_kill = atoms.intern("kill");
         let atom_killed = atoms.intern("killed");
         let atom_noproc = atoms.intern("noproc");
@@ -16342,6 +16604,18 @@ fn answer_process_info(
                 env,
                 (*kctx.gates & gate_bits::STATE_LINEAGE) != 0,
             ))
+        } else if ask.arity == SET_SAVE_CALLS_ASK {
+            items_w
+                .as_small()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&n| n <= 10_000)
+                .map(|depth| {
+                    let cold = ensure_cold_state(env.cold_suspended);
+                    let prev = core::mem::replace(&mut cold.save_calls, depth);
+                    cold.last_calls.clear();
+                    update_jit_exclude_gate(kctx.gates, Some(cold));
+                    RawWord::small(i64::from(prev))
+                })
         } else {
             compute_process_info(env, kctx, pc, 0, pid, ask.arity, items_w, self_status)
         };
@@ -16611,4 +16885,12 @@ fn display_backtrace_of(actor: &Actor, code_server: &CodeServer, atoms: &AtomTab
         atoms,
     );
     eprint!("{dump}");
+}
+
+impl Drop for SchedulerShard {
+    fn drop(&mut self) {
+        if self.sched_id == 0 {
+            clear_foreign_monitor_snapshots_for_dir(&self.dir);
+        }
+    }
 }

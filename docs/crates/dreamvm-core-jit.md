@@ -281,3 +281,10 @@ JIT compiling happens on the engine's `dream-jit` threads.
   dynamic `SliceBudgetHandle` tuning, `aarch64` (`AppleAarch64` and `SystemV`)
   codegen/relocation/division-guard parity, and 3-way `MatchSpec` JIT vs
   interpreter vs OTP 29 differential parity.
+- `tests/native_coverage_jit.rs` and `tests/s5c_fun_eq_and_proc_info_diff.rs`:
+  verify zero-overhead `CoverageMode::None` codegen, Tier-2 native line and
+  function coverage counters, `binary_to_term(term_to_binary(F)) =:= F` and
+  `FlatMap`/`HAMT` closure-key parity across interpreter and Tier-2 JIT, and
+  cross-scheduler `process_info` (`parent`, `monitors`, `monitored_by`,
+  `message_queue_data`, `last_calls`) and `process_flag(save_calls)` against
+  pinned OTP.
