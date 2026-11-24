@@ -209,6 +209,7 @@ mod check_rustler_oracle;
 mod check_sdk_consumer;
 mod check_test_deadlines;
 mod check_toolchain_resolution;
+mod companion_beams;
 mod corpus;
 mod ecosystem;
 mod fixtures;
@@ -222,6 +223,7 @@ mod prune_worktrees;
 mod reaper;
 mod regen_canonical;
 mod surface_inventory;
+mod types_stdlib;
 mod upstream_corpus;
 mod version_stamps;
 mod workspace;
@@ -294,6 +296,14 @@ pub(crate) fn main() {
         Some("gen-zstd-oracle") => exit_on_err(oracle::gen_zstd_oracle()),
         Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
+        Some("gen-types-stdlib") => exit_on_err(types_stdlib::gen_types_stdlib()),
+        Some("check-types-stdlib") => exit_on_err(types_stdlib::check_types_stdlib()),
+        Some("check-types-stdlib-coverage") => {
+            exit_on_err(types_stdlib::check_types_stdlib_coverage())
+        }
+        Some("gen-companion-beams") => exit_on_err(companion_beams::gen_companion_beams()),
+        Some("check-companion-beams") => exit_on_err(companion_beams::check_companion_beams()),
+        Some("test-companion-beams") => exit_on_err(companion_beams::test_companion_beams()),
         Some("regen-canonical") => exit_on_err(regen_canonical::regen()),
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {

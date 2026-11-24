@@ -128,7 +128,7 @@ fn assert_get_status(entry: &Entry, reply: Term) {
 
     // The gen_server behaviour module is reported, NOT the user's callback.
     // Reference: sys.erl line 299 spec (`{module, Module :: module()}`);
-    // see also docs/crates/erly-sys.md "Notes on design choices".
+    // see also docs/crates/erly-inspect.md "Notes on design choices".
     assert_eq!(
         status.module.as_str(),
         "gen_server",
@@ -156,7 +156,7 @@ fn assert_get_status(entry: &Entry, reply: Term) {
     // items list with `self()` and the parent argument). Reaching this
     // point means the structural decode succeeded against the real OTP
     // bytes; further assertions on opaque fields (pdict, debug, misc)
-    // are out of scope at v0.1 -- see docs/crates/erly-sys.md Out-of-domain.
+    // are out of scope at v0.1 -- see docs/crates/erly-inspect.md Out-of-domain.
 }
 
 /// `sys:get_state/1` returns the bare State (sys.erl `get_state/1` lines

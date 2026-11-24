@@ -50,7 +50,7 @@ fn duration_to_ms_one_ms_plus_one_nano_rounds_up_to_two_ms() {
 
 #[test]
 fn duration_to_ms_large_value_does_not_overflow() {
-    let d = Duration::from_secs(3600);
+    let d = Duration::new(3600, 0);
     assert_eq!(duration_to_ms(d), 3_600_000);
 }
 

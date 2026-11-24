@@ -9,7 +9,7 @@ publish.workspace = true
 description = "Typed parser and structural validator for OTP sys.config / app.config / vm.args files."
 
 # Layer 3 (see crates/xtask/src/main.rs::layer_map). Sans-io per ADR 0002.
-# Public surface declared in docs/crates/erly-config.md.
+# Public surface declared in docs/crates/erly-release.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

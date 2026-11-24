@@ -12,7 +12,7 @@ description = "Peer-side cleanup-on-disconnect primitive for the erly toolbox."
 # single crate (ADR 0017 sans-io / -live split does NOT apply; the
 # value-add is the lifecycle contract with the peer-side anchor process,
 # not BIF wrapping). Matches erly-trace-blocking and erly-msacc-blocking.
-# See docs/crates/erly-anchor.md for scope, behavioural guarantees,
+# See docs/crates/erly-inspect.md for scope, behavioural guarantees,
 # install failure semantics, and design notes.
 
 [dependencies]

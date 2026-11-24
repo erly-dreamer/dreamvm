@@ -1678,15 +1678,11 @@ fn health_check_error_when_peer_closes() {
 #[test]
 fn tick_interval_calculation() {
     let cfg = TickConfig {
-        net_ticktime: Duration::from_secs(60),
+        net_ticktime: Duration::new(60, 0),
         tick_intensity: 4,
         ..Default::default()
     };
-    assert_eq!(
-        cfg.tick_interval(),
-        Duration::from_secs(15),
-        "60s / 4 = 15s"
-    );
+    assert_eq!(cfg.tick_interval(), Duration::new(15, 0), "60s / 4 = 15s");
 
     let cfg2 = TickConfig {
         net_ticktime: Duration::from_millis(200),
@@ -1700,15 +1696,11 @@ fn tick_interval_calculation() {
     );
 
     let cfg3 = TickConfig {
-        net_ticktime: Duration::from_secs(120),
+        net_ticktime: Duration::new(120, 0),
         tick_intensity: 8,
         ..Default::default()
     };
-    assert_eq!(
-        cfg3.tick_interval(),
-        Duration::from_secs(15),
-        "120s / 8 = 15s"
-    );
+    assert_eq!(cfg3.tick_interval(), Duration::new(15, 0), "120s / 8 = 15s");
 }
 
 // ---------------------------------------------------------------------------

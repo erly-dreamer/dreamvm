@@ -5,7 +5,7 @@
 //! `Node`. The same battery runs against `erly-node-tokio` and the foreign stub;
 //! running one spec against every implementor is what guards the
 //! independently-hand-rolled OTP process semantics against drift -- the rules
-//! cannot be shared across the substrates (see `docs/by-design.md`), so a
+//! cannot be shared across the substrates (see `docs/stewardship/beam-compatibility.md`), so a
 //! behavioural differential is the only guard.
 //!
 //! Each conformance scenario lives as its own `#[test]` rather than bundled

@@ -1588,7 +1588,7 @@ async fn reconnecting_snapshot_exposes_last_error() {
     let pool = Pool::with_connector(
         PoolConfig {
             reconnect: ReconnectPolicy::FixedDelay {
-                delay: Duration::from_secs(3600),
+                delay: Duration::new(3600, 0),
                 max_attempts: None,
             },
             ..Default::default()
@@ -1646,7 +1646,7 @@ async fn pool_drop_aborts_pending_reconnect_timer() {
     let pool = Pool::with_connector(
         PoolConfig {
             reconnect: ReconnectPolicy::FixedDelay {
-                delay: Duration::from_secs(3600),
+                delay: Duration::new(3600, 0),
                 max_attempts: Some(5),
             },
             ..Default::default()

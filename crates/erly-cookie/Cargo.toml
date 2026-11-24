@@ -12,7 +12,7 @@ description = "Erlang authentication-cookie reader for the erly toolbox."
 # Same-layer DAG with `erly-etf` and `erly-beam-format` per ADR 0009.
 # This crate is NOT sans-io: ADR 0002's sans-io rule is for protocol
 # crates; erly-cookie IS the cookie-file reader. Surface declared in
-# `docs/crates/erly-cookie.md`.
+# `docs/crates/erly-epmd.md`.
 
 [dependencies]
 rand = { workspace = true }

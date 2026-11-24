@@ -41,7 +41,7 @@ version_returns_compiled_protocol_version_test() ->
 %% The pre-vsn-6 coverage action was `{uncover, Module}`, dispatched to
 %% `cover:stop(Module)`. `cover:stop/1` takes a *node*, so it reverted
 %% nothing, and OTP's `cover` exports no per-module uncover at any arity
-%% (see `docs/upstream-footguns.md`). The shape is gone from the closed
+%% (see `docs/process/upstream-footguns.md`). The shape is gone from the closed
 %% action set and must now be rejected at validation rather than silently
 %% accepted and silently doing nothing.
 old_uncover_action_shape_is_rejected_test() ->

@@ -126,7 +126,7 @@ pub struct Linger {
 /// IP-level scalar flags from OTP's `prim_inet.erl::type_opt_1/1`.
 /// Exotic or rare options (raw socket opts, multicast membership, netns,
 /// bind-to-device, SCTP) are deferred -- see
-/// `docs/crates/erly-inet-opts.md`.
+/// `docs/crates/erly-dist.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InetOpt {
     /// `{active, ...}` -- delivery mode.

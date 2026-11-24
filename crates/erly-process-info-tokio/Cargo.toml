@@ -11,7 +11,7 @@ description = "Async tokio client over erlang:process_info/1,2 and erlang:proces
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-erldist-tokio (also layer 5) per ADR 0009. Tokio only; no blocking
 # I/O per ADR 0002.
-# See docs/crates/erly-process-info-tokio.md for scope and open questions.
+# See docs/crates/erly-inspect.md for scope and open questions.
 
 [dependencies]
 erly-process-info = { path = "../erly-process-info", version = "0.1.0" }

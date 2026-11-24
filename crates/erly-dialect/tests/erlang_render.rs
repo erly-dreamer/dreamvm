@@ -3,7 +3,7 @@
 //! Each test case is hand-curated against known OTP shell output or the
 //! Erlang specification. At v0.1 these are the primary correctness tests for
 //! the Erlang dialect; a differential oracle against OTP-shell output is
-//! deferred to v0.2 (see docs/crates/erly-dialect.md, ADR 0021).
+//! deferred to v0.2 (see docs/crates/erly-syntax.md, ADR 0021).
 
 use erly_dialect::Dialect;
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term};

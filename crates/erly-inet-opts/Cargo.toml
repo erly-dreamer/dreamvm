@@ -16,7 +16,7 @@ description = "Typed sans-io model of Erlang inet socket options for the erly to
 # `TermDescription` / `expect_*` decode helpers come from `erly-etf`.
 # Sits above erly-etf (layer 2), matching the BIF-codec crates that
 # model an OTP module's argument terms. Surface declared in
-# `docs/crates/erly-inet-opts.md`.
+# `docs/crates/erly-dist.md`.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

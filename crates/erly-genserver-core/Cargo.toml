@@ -12,7 +12,7 @@ description = "Substrate-generic gen_server model core shared by erly-genserver-
 # erly-node-substrate (6), erly-symbols (1), erly-etf (2). The runtime bridges
 # (erly-genserver-blocking, erly-genserver-tokio) depend on this crate
 # (same-layer DAG, ADR 0009). DREAM consumes -core directly as a BYO substrate.
-# Surface declared in `docs/crates/erly-genserver-core.md`.
+# Surface declared in `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }

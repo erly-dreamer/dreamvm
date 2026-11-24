@@ -12,7 +12,7 @@ description = "Blocking-runtime bridge for the substrate-generic supervisor host
 # ADR 0009) that wires the substrate-generic supervisor onto erly-node-blocking
 # (layer 7) -- ChildSpec with a sync start_fn closure, a closure-storage layer,
 # and the concrete `Mailbox::recv`-driven shutdown pump (`drive_pending`).
-# Surface declared in `docs/crates/erly-supervisor-host-blocking.md`.
+# Surface declared in `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-supervisor-host-core = { path = "../erly-supervisor-host-core", version = "0.1.0" }

@@ -10,7 +10,7 @@ description = "Fleet-wide cluster query layer: fan a typed verb across every pee
 
 # Layer 7: composes erly-dist-pool-blocking (layer 6) and erly-cluster (layer 6)
 # to produce fleet-level queries with per-target failure isolation.
-# Surface declared in `docs/crates/erly-cluster-fanout.md`. Blocking,
+# Surface declared in `docs/crates/erly-inspect.md`. Blocking,
 # sans-runtime, sequential at v0.1 per the scope doc.
 
 [dependencies]

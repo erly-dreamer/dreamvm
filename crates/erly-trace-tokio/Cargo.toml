@@ -14,7 +14,7 @@ description = "Async tokio client for the OTP dbg tracer: recipe-driven, async-s
 # tokio::task::spawn_blocking reader drives each tracer data stream since
 # erly-tracer-client is built on std::io::Read; the control-plane RPC loop
 # is fully async.
-# See docs/crates/erly-trace-tokio.md for scope and design notes.
+# See docs/crates/erly-inspect.md for scope and design notes.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

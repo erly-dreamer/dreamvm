@@ -13,7 +13,7 @@ description = "Typed view over rebar.lock and mix.lock project lock files."
 # erly-erl-term (rebar.lock parser), erly-source (tree-sitter-elixir for
 # mix.lock). Package names are plain Strings rather than interned Atoms;
 # the design rationale is documented on `LockedPackage::name`.
-# Public surface declared in docs/crates/erly-project-lock.md.
+# Public surface declared in docs/crates/erly-release.md.
 
 [dependencies]
 erly-etf = { path = "../erly-etf", version = "0.1.0" }

@@ -13,7 +13,7 @@ description = "Reader and writer for Gleam per-module type cache files (.cache, 
 # optional interop feature (cf. ADR 0014): the cache format *is* a serde
 # encoding, so the decoder cannot exist without them.
 # Sans-io per ADR 0002. No unsafe. No salsa. No tokio.
-# Public surface declared in docs/crates/erly-gleam-cache.md.
+# Public surface declared in docs/crates/erly-syntax.md.
 
 [dependencies]
 bitcode = { workspace = true }
@@ -22,18 +22,10 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.11.0"
-# gleam-core is the differential oracle: the same bytes are decoded by
-# erly and by the Gleam compiler's own `metadata` module and the results
-# compared. Test-only -- it is the whole compiler plus its docs generator,
-# and `ModuleInterface` is compiler-internal with no semver contract, so
-# it must never become a runtime dependency. See
-# docs/crates/erly-gleam-cache.md.
-gleam-core = { git = "https://github.com/gleam-lang/gleam", tag = "v1.19.2" }
-# `imbl` and `bimap` back `gleam_core::type_::printer::Names`, which only
-# crosses the wire via `Warning::Todo.names`. erly-gleam-cache models both
-# with std `BTreeMap`; these dev-deps back the wire-equivalence test that
-# proves that modeling cross-decodes identically under bitcode. Runtime uses
-# std only (see lib.rs header).
+# The live `gleam-core` differential oracle (`differential.rs` + `constructed.rs`)
+# lives in the standalone `tests/external-consumers/gleam-cache-oracle/` workspace
+# so `gleam-core`'s git dependency and `kem =0.3.0-pre.0` lock never conflict with
+# `dreamvm-bif-crypto`'s `ml-kem 0.3` (`kem ^0.3`) or crates.io publication.
 imbl = { version = "7", default-features = false, features = ["serde"] }
 bimap = { version = "0.6.3", features = ["serde"] }
 

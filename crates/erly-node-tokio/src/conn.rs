@@ -264,7 +264,7 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         }
         DistMessage::AliasSend { message, alias, .. } => {
             // Alias-addressed messages: node-tokio has no alias registry
-            // (see docs/crates/erly-node-tokio.md Deferred); drop and note
+            // (see docs/crates/dreamvm-core-actor.md Deferred); drop and note
             // the peer for traceability.
             let _ = (peer_name, message, alias);
         }
@@ -306,7 +306,7 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
             // Alias target (message or exit): the same deferred gap as
             // AliasSend (op 33). node-tokio has no alias registry / RPC-reply
             // correlation, so alias-targeted delivery is dropped here. See
-            // docs/crates/erly-node-tokio.md Deferred. The catch-all also
+            // docs/crates/dreamvm-core-actor.md Deferred. The catch-all also
             // covers future #[non_exhaustive] AltactTarget variants.
             _ => {}
         },

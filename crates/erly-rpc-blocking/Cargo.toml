@@ -13,7 +13,7 @@ description = "Synchronously drive a sans-io erly-rpc Rpc to completion over a b
 # crate depends only on layer-4 crates, so there is no cycle. Sans-io rule: std
 # only, no tokio / async-std. The blocking lives in the consumer's Adapter; this
 # crate only orchestrates the sans-io Rpc poll/drain/send loop.
-# See docs/crates/erly-rpc-blocking.md for scope and open questions.
+# See docs/crates/erly-dist.md for scope and open questions.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

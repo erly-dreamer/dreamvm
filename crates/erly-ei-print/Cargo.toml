@@ -11,7 +11,7 @@ description = "Faithful port of OTP's ei_print_term -- formats an erly_etf::Term
 # Layer 2: sans-io formatter (see crates/xtask/src/main.rs::layer_map).
 # Sans-io per ADR 0002. Depends on erly-symbols (identity types) and
 # erly-etf (Term). Sibling to erly-ei-term (the inverse direction).
-# Public surface declared in docs/crates/erly-ei-print.md.
+# Public surface declared in docs/crates/erly-etf.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

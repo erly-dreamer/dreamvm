@@ -11,7 +11,7 @@ use support::cli::dreamvm_cli;
 // ---------------------------------------------------------------------------
 
 const PINNED_OTP_MINIMAL_DUMP: &[u8] =
-    include_bytes!("../../../../../erly/crates/erly-crashdump/tests/fixtures/minimal.dump");
+    include_bytes!("../../../erly-crashdump/tests/fixtures/minimal.dump");
 
 /// Write a real CBOR crashdump (via the shared `dreamvm-logging` writer) to a
 /// fresh temp file and return its path. Using the production writer keeps the

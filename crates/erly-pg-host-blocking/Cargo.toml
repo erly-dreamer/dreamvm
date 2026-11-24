@@ -9,7 +9,7 @@ publish.workspace = true
 description = "pg scope host for erly-node-blocking: join/leave/members with peer-broadcast."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-pg-host-core (8)
-# and erly-node-blocking (7). See docs/crates/erly-pg-host-blocking.md.
+# and erly-node-blocking (7). See docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-pg-host-core = { path = "../erly-pg-host-core", version = "0.1.0" }

@@ -10,7 +10,7 @@ description = "Static model of the BEAM code server's loading, purging, and agin
 
 # Layer 5: analysis-tier crate (see crates/xtask/src/main.rs::layer_map).
 # Depends only on erly-symbols (layer 1) plus std. Sans-io per ADR 0002.
-# Surface declared in `docs/crates/erly-code-server-model.md`.
+# Surface declared in `docs/crates/erly-inspect.md`.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

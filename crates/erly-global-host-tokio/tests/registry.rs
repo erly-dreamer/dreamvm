@@ -3,7 +3,7 @@
 //! These are a subset of the blocking sibling's surface tests, exercising
 //! the same semantics over `erly-node-tokio` (via `Node::substrate().await`).
 //! Three blocking-side scenarios are deferred here; see
-//! `docs/crates/erly-global-host-tokio.md` ("Test strategy") for the list
+//! `docs/crates/dreamvm-core-actor.md` ("Test strategy") for the list
 //! and rationale. The cross-substrate behavioural coverage lives in
 //! `erly-global-host-core` (it runs over `StubSubstrate`); the registry
 //! behaviour over `erly-node-tokio` is covered here.

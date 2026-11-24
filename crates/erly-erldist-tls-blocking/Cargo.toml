@@ -12,7 +12,7 @@ description = "TLS adapter for the erly-erldist distribution state machine (std-
 # Drives the same Handshake / Connection state machines from erly-erldist,
 # but the transport is rustls::StreamOwned<_, TcpStream> instead of raw TCP.
 # Sans-io rule: std::net + rustls only; no tokio, mio, async-std, socket2.
-# See docs/crates/erly-erldist-tls-blocking.md for scope, lifecycle, open questions.
+# See docs/crates/erly-dist.md for scope, lifecycle, open questions.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

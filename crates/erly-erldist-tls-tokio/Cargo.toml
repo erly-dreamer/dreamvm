@@ -14,7 +14,7 @@ description = "TLS adapter for the erly-erldist distribution state machine (toki
 # instead of raw TCP. TLS first, then the dist handshake, mirroring OTP's
 # inet_tls_dist layering.
 # Sans-io rule: tokio + tokio-rustls only; no std::net blocking sockets.
-# See docs/crates/erly-erldist-tls-tokio.md for scope, lifecycle, open questions.
+# See docs/crates/erly-dist.md for scope, lifecycle, open questions.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

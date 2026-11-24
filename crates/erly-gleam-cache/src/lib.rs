@@ -63,7 +63,7 @@
 //! guarantee, so a future Gleam release may reshape it. A cache this crate
 //! cannot model surfaces as [`GleamCacheError::Decode`] (including when
 //! unconsumed trailing bytes remain), never as silently wrong data. See
-//! `docs/crates/erly-gleam-cache.md` for the version-support policy.
+//! `docs/crates/erly-syntax.md` for the version-support policy.
 //!
 //! ## Main entry points
 //!

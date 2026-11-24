@@ -14,7 +14,7 @@ description = "Structural diff over two compiled BEAM modules."
 # (ParsedBeam accessors + chunk types), erly-erl-ast (Form +
 # parse_forms for the absform side), and erly-etf (Term, used in
 # attribute / compile-info values). Public surface declared in
-# docs/crates/erly-beam-diff.md.
+# docs/crates/erly-syntax.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

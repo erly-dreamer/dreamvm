@@ -1,6 +1,0 @@
-# Committed shape: aliases ONLY. A worktree-local `[build] target-dir`
-# is added by the worktree-init scripts and marked --assume-unchanged;
-# committing one (as the v0.7 epmd worktree accidentally did) clobbers
-# the alias block for every consumer and breaks `cargo xtask`.
-[alias]
-xtask = "run --quiet -p xtask --"

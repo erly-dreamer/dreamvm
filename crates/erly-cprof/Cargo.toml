@@ -11,7 +11,7 @@ description = "Read-only decoder for the structured term returned by OTP cprof:a
 # Layer 3 (see crates/xtask/src/main.rs::layer_map). Pure ETF-term decoder;
 # `parse_bytes` is sans-io, `parse_term` is pure. Uses erly-etf for the
 # wire decode and erly-symbols for Atom. Public surface declared in
-# docs/crates/erly-cprof.md.
+# docs/crates/erly-trace.md.
 
 [features]
 # Optional serde derives on public types per ADR 0014. Off by

@@ -11,7 +11,7 @@ description = "OTP behaviour declaration discovery and callback-surface validati
 # Layer 4: analysis crate (see crates/xtask/src/main.rs::layer_map).
 # Depends on erly-symbols (identity types) and erly-erl-ast (Module, Form).
 # Sans-io per ADR 0002. No oracle per ADR 0010 (view-crate inheritance).
-# Public surface declared in docs/crates/erly-behaviours.md.
+# Public surface declared in docs/crates/erly-syntax.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

@@ -10,7 +10,7 @@ description = "Local file-server host for erly-node-tokio: serves prim_file / fi
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-file-host-core (8),
 # erly-node-tokio (7), and erly-node-substrate (6). See
-# docs/crates/erly-file-host-tokio.md.
+# docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-file-host-core = { path = "../erly-file-host-core", version = "0.1.0" }

@@ -147,14 +147,17 @@ fn extract_otp_version(line: &str) -> Option<String> {
     {
         return rest.split('"').next().map(str::to_string);
     }
-    // Comment form: `# OTP (mise-pinned canonical): 29.0.5` or `%% OTP (mise-pinned canonical): 29.0.5`
-    // and close variants -- the trailing version token after the last colon.
+    // Comment form: `# OTP (mise-pinned canonical): 29.1.2` or `%% OTP (mise-pinned canonical): 29.1.2`
+    // and close patch-version variants -- the trailing patch version token after the last colon.
+    // Bare major prose comments like `# OTP release: 28` have no `.` and are not canonical pin stamps.
     let comment_rest = trimmed
         .strip_prefix("# OTP")
         .or_else(|| trimmed.strip_prefix("%% OTP"))?;
     let version = comment_rest.rsplit(':').next()?.trim();
-    (!version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
-        .then(|| version.to_string())
+    (!version.is_empty()
+        && version.contains('.')
+        && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    .then(|| version.to_string())
 }
 
 fn walk_stamped_test_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {

@@ -15,7 +15,7 @@ description = "Async tokio client over erly-cluster::Session for BEAM cluster in
 # loop against the cluster codec's (PendingId, DistMessage, ReplyParser) API,
 # for the same reason erly-cluster-blocking rolls its own against Session.
 # Tokio only; no blocking I/O per ADR 0002.
-# See docs/crates/erly-cluster-tokio.md for scope and open questions.
+# See docs/crates/erly-inspect.md for scope and open questions.
 
 [dependencies]
 erly-cluster = { path = "../erly-cluster", version = "0.1.0" }

@@ -14,7 +14,7 @@ description = "Blocking-runtime bridge for the substrate-generic global name reg
 # lives in erly-global-host-core (substrate-generic, sans-io); this crate
 # pins the mailbox type parameter, specialises `GlobalHostError` to the
 # blocking node's substrate error, and supplies the drive-loop helper.
-# Surface declared in `docs/crates/erly-global-host-blocking.md`.
+# Surface declared in `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-global-host-core = { path = "../erly-global-host-core", version = "0.1.0" }

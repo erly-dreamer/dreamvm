@@ -12,7 +12,7 @@ description = "Thin blocking bridge over erly-genserver-core: adds run_drive_loo
 # 0009). Depends on erly-node-blocking (layer 7) for run_drive_loop, the
 # concrete blocking convenience driver. Re-exports the full erly-genserver-core
 # surface so existing consumers keep working unchanged.
-# Surface declared in `docs/crates/erly-genserver-blocking.md`.
+# Surface declared in `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-genserver-core = { path = "../erly-genserver-core", version = "0.1.0" }

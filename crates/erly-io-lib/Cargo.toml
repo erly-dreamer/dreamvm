@@ -11,7 +11,7 @@ description = "Sans-io port of OTP io_lib output-formatting: format/fwrite (cont
 # Layer 2: sans-io output-formatter (see crates/xtask/src/main.rs::layer_map).
 # Sans-io per ADR 0002 (pure functions over data, no runtime). Depends on
 # erly-symbols (atom quoting, identity types) and erly-etf (Term). Public
-# surface declared in docs/crates/erly-io-lib.md. Differential oracle against
+# surface declared in docs/crates/erly-etf.md. Differential oracle against
 # OTP io_lib:format/2 + io_lib:write/1 per ADR 0008.
 
 [dependencies]

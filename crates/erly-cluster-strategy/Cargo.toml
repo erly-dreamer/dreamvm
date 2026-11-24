@@ -10,7 +10,7 @@ description = "Swappable cluster-discovery strategies (Static / EpmdLocal / Dns)
 
 # Layer 6: consumes erly-epmd-blocking (layer 5), erly-net-kernel (layer 4),
 # and erly-symbols (layer 1).
-# Surface declared in `docs/crates/erly-cluster-strategy.md`. Sans-io at the
+# Surface declared in `docs/crates/erly-inspect.md`. Sans-io at the
 # trait level; blocking implementations use std::net only.
 
 [dependencies]

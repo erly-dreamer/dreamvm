@@ -59,6 +59,18 @@ const AMBIENT_RESOLUTION_ALLOWED: &[(&str, &str)] = &[
          with PATH set explicitly to the temporary link directory: resolving \
          DREAM here is the assertion, not the hazard",
     ),
+    (
+        "crates/erly-project-probe/src/gleam.rs",
+        "production build-tool discovery queries the ambient gleam CLI",
+    ),
+    (
+        "crates/erly-project-probe/src/mix.rs",
+        "production build-tool discovery queries the ambient mix CLI",
+    ),
+    (
+        "crates/erly-project-probe/src/rebar3.rs",
+        "production build-tool discovery queries the ambient rebar3 CLI",
+    ),
 ];
 
 /// A path under mise's install tree. A test that names one pins a release by

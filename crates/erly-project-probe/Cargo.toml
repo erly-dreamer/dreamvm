@@ -10,7 +10,7 @@ description = "Subprocess adapter for erly-project: shells out to mix/rebar3/gle
 
 # Layer 4: subprocess adapter over erly-project (layer 3).
 # I/O-allowed: subprocess; no async, no salsa.
-# Public surface declared in docs/crates/erly-project-probe.md.
+# Public surface declared in docs/crates/erly-release.md.
 
 [dependencies]
 erly-project = { path = "../erly-project", version = "0.1.0" }

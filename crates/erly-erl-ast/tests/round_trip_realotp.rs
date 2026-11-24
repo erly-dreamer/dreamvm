@@ -8,7 +8,7 @@
 //
 // The test then decodes the ETF hex, parses the form list into a Module,
 // and compares it to the original Module under the equivalence relation
-// defined in docs/crates/erly-erl-ast.md and print.rs:1-9:
+// defined in docs/crates/erly-syntax.md and print.rs:1-9:
 //
 //   Anno-erased AST + literal canonicalisation + parenthesisation-ignored.
 //

@@ -10,7 +10,7 @@ description = "Async Tokio client for erlang:ports/0 and erlang:port_info/1,2"
 
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Tokio only; no blocking
 # I/O per ADR 0002.
-# See docs/crates/erly-port-info-tokio.md for scope and guarantees.
+# See docs/crates/erly-inspect.md for scope and guarantees.
 
 [dependencies]
 erly-port-info = { path = "../erly-port-info", version = "0.1.0" }

@@ -12,7 +12,7 @@ description = "Tokio-runtime bridge for the substrate-generic supervisor host."
 # ADR 0009) that wires the substrate-generic supervisor onto erly-node-tokio
 # (layer 7) -- ChildSpec with an async start_fn closure, a closure-storage
 # layer, and the concrete async drive loop. Surface declared in
-# `docs/crates/erly-supervisor-host-tokio.md`.
+# `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-supervisor-host-core = { path = "../erly-supervisor-host-core", version = "0.1.0" }

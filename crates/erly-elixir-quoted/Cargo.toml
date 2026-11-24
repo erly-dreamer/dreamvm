@@ -14,7 +14,7 @@ description = "Scanner for Elixir quoted-form structural elements: modules, func
 # would conflate scanning with macro-expansion-tier semantics (Code.string_to_quoted
 # gives the runtime quoted form, which has the compiler's normalisation applied;
 # we surface source-fidelity shape). Public surface declared in
-# docs/crates/erly-elixir-quoted.md.
+# docs/crates/erly-source.md.
 
 [dependencies]
 erly-source = { path = "../erly-source", version = "0.1.0" }

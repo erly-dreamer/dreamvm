@@ -9,7 +9,7 @@ publish.workspace = true
 description = "Read-only parser for OTP DETS v9 on-disk files (and mnesia disc_copies .DCD files)."
 
 # Layer 2 (see crates/xtask/src/main.rs::layer_map). Sans-io per ADR 0002.
-# Public surface declared in docs/crates/erly-dets.md.
+# Public surface declared in docs/crates/erly-storage.md.
 
 [dependencies]
 # erly-etf transitively brings erly-symbols (atoms, pids, etc.); we

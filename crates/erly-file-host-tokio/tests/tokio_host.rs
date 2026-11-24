@@ -24,7 +24,7 @@
 //! messages (it acts only on `SubstrateEvent::GenCall`), so a local
 //! `node.send` produces no reply -- a real OTP peer's `gen_server:call`
 //! arrives over the dist connection and is decoded en route. See
-//! `docs/by-design.md`.
+//! `docs/stewardship/beam-compatibility.md`.
 //!
 //! ## Reply-path note
 //!

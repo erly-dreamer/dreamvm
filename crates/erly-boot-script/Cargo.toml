@@ -11,7 +11,7 @@ description = "Typed view over OTP .boot file term shapes."
 # Layer 2: format reader (see crates/xtask/src/main.rs::layer_map).
 # Sans-io per ADR 0002. Depends on erly-symbols (identity types) and
 # erly-etf (Term decode/encode). No salsa per ADR 0003.
-# Public surface declared in docs/crates/erly-boot-script.md.
+# Public surface declared in docs/crates/erly-release.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

@@ -160,7 +160,7 @@ mod tests {
     use super::*;
 
     const PINNED_OTP_MINIMAL_DUMP: &[u8] =
-        include_bytes!("../../../../erly/crates/erly-crashdump/tests/fixtures/minimal.dump");
+        include_bytes!("../../erly-crashdump/tests/fixtures/minimal.dump");
 
     const OTP_TEXT_DUMP: &[u8] = b"=erl_crash_dump:0.5\n\
 Mon Jan  1 00:00:00 2025\n\

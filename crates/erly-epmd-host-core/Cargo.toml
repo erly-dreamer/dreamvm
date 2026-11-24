@@ -14,7 +14,7 @@ description = "Sans-io EPMD daemon: server-side registration-table state machine
 # TCP-protocol daemon with no process semantics, so it sits next to the
 # distribution-protocol crates at layer 4. Sans-io per ADR 0002; the tokio
 # listener ships separately as erly-epmd-host-tokio.
-# See docs/crates/erly-epmd-host-core.md.
+# See docs/crates/erly-epmd.md.
 
 [dependencies]
 erly-epmd = { path = "../erly-epmd", version = "0.1.0" }

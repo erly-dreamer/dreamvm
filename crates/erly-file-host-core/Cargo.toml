@@ -10,7 +10,7 @@ description = "Substrate-generic file-server host: serves prim_file / file_serve
 
 # Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
 # depends on erly-node-substrate (layer 6) + erly-file (layer 4), never on a
-# concrete Node. See docs/crates/erly-file-host-core.md.
+# concrete Node. See docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }

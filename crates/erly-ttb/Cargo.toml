@@ -10,7 +10,7 @@ description = "Reader for OTP Trace Tool Builder (TTB) sessions: .ti files and p
 
 # Layer 4 (see crates/xtask/src/main.rs::layer_map). Per-file parsers
 # sans-io; directory walker uses std::fs.
-# Public surface declared in docs/crates/erly-ttb.md.
+# Public surface declared in docs/crates/erly-trace.md.
 
 [dependencies]
 erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }

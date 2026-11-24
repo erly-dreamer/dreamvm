@@ -136,7 +136,7 @@ impl Mailbox {
     /// This is OTP's `receive` with no `after` clause, and it is what a
     /// caller with genuinely nothing else to do should use. A bounded
     /// `recv(slice)` in a loop that re-checks nothing on each wake is a tick,
-    /// and `docs/stewardship/performance-bar.md` bounds the idle state to
+    /// and `docs/stewardship/performance.md` bounds the idle state to
     /// ~zero CPU on Pi-class hardware: periodic wakeups are on-demand
     /// triggers, not constant ticks. Parked on the slot's condvar, this
     /// costs nothing until something actually happens.

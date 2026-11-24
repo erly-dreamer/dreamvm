@@ -17,9 +17,45 @@ every crate needs one before it gains a non-test dependent.
 Grouped by architectural layer, the same assignment `cargo xtask check-layers`
 enforces. Layers run bottom-up: a crate may depend on lower layers and its
 same-layer peers, never upward. See the
-[architecture overview](../design/architecture.md) for the tiers, and note that
-layers 0-3 are the `erly` foundation crates DREAM builds on rather than DREAM's
-own.
+[architecture overview](../design/architecture.md) for the tiers.
+
+### Layers 0 to 3 (`erly-*` foundations)
+
+- [`erly-symbols`](erly-symbols.md): canonical BEAM identity vocabulary (`Atom`,
+  `Pid`, `Port`, `Ref`, `NodeName`, `Mfa`, `Fun`) and representation-neutral
+  `phash`/`phash2` hashing.
+- [`erly-etf`](erly-etf.md): Erlang External Term Format wire codec, packet
+  framing (`decode_packet`), `file:consult` term parsing, `ei` text codecs, and
+  `io_lib` formatting.
+- [`erly-beam`](erly-beam.md): `.beam` container and OTP 29 chunk reader,
+  bytecode disassembler, `.ez` archive reader, and multi-OTP companion module
+  synthesis.
+- [`erly-release`](erly-release.md): OTP release metadata parsers (`.app`,
+  `.appup`, `.relup`, `.boot`, `sys.config`, `vm.args`, `RELEASES`) and Mix,
+  rebar3, and Gleam project discovery.
+- [`erly-syntax`](erly-syntax.md): sans-I/O Erlang abstract forms, Core Erlang,
+  `-spec`/`@spec` ASTs, Elixir `Dbgi`, Gleam `.cache` readers, behaviours, and
+  structural BEAM diffing.
+- [`erly-source`](erly-source.md): lossless `rowan` and `tree-sitter` concrete
+  syntax trees for Erlang, Elixir, and Gleam source code plus ExDoc rendering.
+- [`erly-types`](erly-types.md): BDD-backed set-theoretic gradual type lattice
+  and `-spec` lowering.
+- [`erly-types-stdlib`](erly-types-stdlib.md): generated OTP standard-library,
+  `kernel`, and preloaded signature corpus over `erly-types`.
+- [`erly-crashdump`](erly-crashdump.md): zero-copy `erl_crash.dump` reader, text
+  encoder, and structured CBOR crashdump schema.
+- [`erly-storage`](erly-storage.md): offline readers and writers for ETS
+  `tab2file` snapshots, DETS v9 files, `disk_log` logs, and Mnesia schemas.
+- [`erly-trace`](erly-trace.md): sans-I/O BEAM trace event models, `ttb`
+  captures, profiler aggregators (`cprof`, `eprof`, `fprof`, `msacc`), `cover`
+  chunks, and `instrument` allocator snapshots.
+- [`erly-epmd`](erly-epmd.md): Erlang Port Mapper Daemon protocol codecs, cookie
+  discovery, and optional blocking/Tokio clients and embedded EPMD daemon.
+- [`erly-dist`](erly-dist.md): Erlang distribution handshake, control/payload
+  framing, blocking/Tokio/TLS/QUIC transports, connection pooling, and typed RPC
+  drivers.
+- [`erly-inspect`](erly-inspect.md): read-only live BEAM node and cluster
+  inspection codecs, remote trace/profiler sessions, and nanny-lease anchors.
 
 ### Layer 4
 

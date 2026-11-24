@@ -10,7 +10,7 @@ description = "OTP binary trace-event file reader for the erly toolbox."
 
 # Layer 3: format reader (depends on erly-symbols layer 1, erly-etf layer 2).
 # Sans-io per ADR 0002. No salsa per ADR 0003. Identity types from erly-symbols
-# per ADR 0004. Surface declared in docs/crates/erly-trace-events.md.
+# per ADR 0004. Surface declared in docs/crates/erly-trace.md.
 
 [features]
 serde = ["dep:serde", "erly-etf/serde", "erly-symbols/serde"]

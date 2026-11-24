@@ -908,7 +908,7 @@ fn is_float_literal(raw: &str) -> bool {
 /// `C >= $ß andalso C =< $Þ` -- 223 to 222, which nothing satisfies. The
 /// Latin-1 half is unreachable and `1ß` scans as the integer `1` followed by
 /// the atom `ß`, which is the behaviour we match. Recorded in
-/// `docs/upstream-issues.md`.
+/// `docs/process/upstream-issues.md`.
 ///
 /// Distinct from the atom / variable continuation set, which really is
 /// Unicode-wide (`aé` is one atom in OTP), and is why this is not shared with

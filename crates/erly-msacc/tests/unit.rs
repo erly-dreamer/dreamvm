@@ -674,7 +674,7 @@ fn gc_full_wire_atom_decodes_to_gc_fullsweep() {
 // ets, gc_full, nif, send, timers) require a custom ERTS_ENABLE_MSACC=2
 // build and are therefore validated here via constructed Terms only.
 // See the "Oracle posture" and "Deferred" sections in
-// docs/crates/erly-msacc.md for the full rationale.
+// docs/crates/erly-trace.md for the full rationale.
 #[test]
 fn all_15_state_wire_atoms_decode_to_expected_variants() {
     let cases: &[(&str, MsaccState)] = &[

@@ -14,7 +14,7 @@ description = "Scanner for legacy EDoc comment blocks in Erlang source."
 # oracle: the alternative (OTP edoc:files/1) would conflate scanning with
 # EDoc higher-level semantics (it filters on doc-comment shape and may
 # drop tags we surface as Unknown). ADR 0010's view-crate carve-out does
-# not apply. Public surface declared in docs/crates/erly-edoc.md.
+# not apply. Public surface declared in docs/crates/erly-syntax.md.
 
 [dependencies]
 

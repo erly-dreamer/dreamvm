@@ -12,7 +12,7 @@ description = "Erlang abstract format AST and parser for the erly toolbox."
 # Same-layer DAG with `erly-etf` and `erly-beam-format` per ADR 0009;
 # this crate consumes `erly-etf` Term values produced from a `Dbgi`
 # chunk's abstract_code field. Sans-io per ADR 0002. Surface declared
-# in `docs/crates/erly-erl-ast.md`.
+# in `docs/crates/erly-syntax.md`.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

@@ -10,7 +10,7 @@ description = "Blocking thread-per-peer connection pool with reconnect and fan-o
 
 # Layer 6 per crates/xtask/src/main.rs::layer_map. Generic over
 # erly_erldist::Adapter; blocking thread-per-peer per ADR 0030; no async runtime.
-# See docs/crates/erly-dist-pool-blocking.md for scope, reconnect semantics,
+# See docs/crates/erly-dist.md for scope, reconnect semantics,
 # and fan-out design.
 
 [dependencies]

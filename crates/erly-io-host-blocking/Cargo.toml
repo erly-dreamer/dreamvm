@@ -9,7 +9,7 @@ publish.workspace = true
 description = "io_protocol group-leader host for erly-node-blocking."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-io-host-core (8)
-# and erly-node-blocking (7). See docs/crates/erly-io-host-blocking.md.
+# and erly-node-blocking (7). See docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-io-host-core = { path = "../erly-io-host-core", version = "0.1.0" }

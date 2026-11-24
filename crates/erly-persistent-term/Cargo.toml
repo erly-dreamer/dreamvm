@@ -11,7 +11,7 @@ description = "Sans-io codec over the persistent_term query surface"
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-rpc per ADR 0009. Sans-io per ADR 0002 (this crate is
 # foundation-tier for the persistent_term codec).
-# See docs/crates/erly-persistent-term.md for scope, behavioural guarantees,
+# See docs/crates/erly-inspect.md for scope, behavioural guarantees,
 # and open questions.
 
 [dependencies]

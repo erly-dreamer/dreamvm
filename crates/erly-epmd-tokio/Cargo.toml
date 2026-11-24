@@ -10,7 +10,7 @@ description = "Tokio async adapter for the erly-epmd EPMD client."
 
 # Layer 5: async adapter over erly-epmd (layer 3).
 # Tokio-only; no std::net, no blocking I/O.
-# See docs/crates/erly-epmd-tokio.md for scope, lifecycle, and contracts.
+# See docs/crates/erly-epmd.md for scope, lifecycle, and contracts.
 
 [dependencies]
 erly-epmd = { path = "../erly-epmd", version = "0.1.0" }

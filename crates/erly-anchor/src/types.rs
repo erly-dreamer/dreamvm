@@ -32,7 +32,7 @@ pub enum CleanupAction {
     /// exports no per-module uncover at any arity, and `cover:stop/1` takes
     /// a *node*, not a module — an atom argument type-checks either way, so
     /// the wrong call reverts nothing and reports success. See
-    /// `docs/upstream-footguns.md`.
+    /// `docs/process/upstream-footguns.md`.
     CoverUncover {
         /// Module whose instrumentation is reverted.
         module: Atom,

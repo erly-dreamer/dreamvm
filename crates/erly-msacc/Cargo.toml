@@ -10,7 +10,7 @@ description = "Read-only decoder for erlang:statistics(microstate_accounting) an
 
 # Layer 3 (see crates/xtask/src/main.rs::layer_map). `parse_bytes` is
 # sans-io; `parse_term` is pure. No tokio, no async-std, no salsa.
-# Public surface declared in docs/crates/erly-msacc.md.
+# Public surface declared in docs/crates/erly-trace.md.
 
 [features]
 # Optional serde derives on public types per ADR 0014. Off by

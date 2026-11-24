@@ -11,7 +11,7 @@ description = "Synchronous TCP adapter for the erly-erldist distribution state m
 # Layer 5: adapter over erly-erldist (layer 4), erly-epmd-blocking (layer 5
 # same-layer DAG per ADR 0009), and erly-symbols (layer 1).
 # Sans-io rule: std::net only; no tokio, mio, async-std, socket2.
-# See docs/crates/erly-erldist-blocking.md for scope, lifecycle, and open questions.
+# See docs/crates/erly-dist.md for scope, lifecycle, and open questions.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

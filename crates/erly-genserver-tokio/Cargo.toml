@@ -12,7 +12,7 @@ description = "gen_server callback model for tokio async Rust-side BEAM processe
 # trait and spawn_genserver helper that drive an async mailbox loop against
 # the host-crate API exposed by erly-node-tokio (spawn_local_named,
 # reply_gen_call, decode_gen_call).
-# Surface declared in `docs/crates/erly-genserver-tokio.md`.
+# Surface declared in `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-genserver-core = { path = "../erly-genserver-core", version = "0.1.0" }

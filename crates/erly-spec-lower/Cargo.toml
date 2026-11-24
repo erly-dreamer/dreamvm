@@ -14,7 +14,7 @@ description = "Bridge lowering Erlang type syntax into the erly-types lattice."
 # already-validated AST into our own lattice; see the scope doc). Depends
 # on erly-symbols (identity types), erly-erl-ast (TypeExpr grammar),
 # erly-spec (SpecDb view), and erly-types (the lattice + TypeCtx).
-# Public surface declared in docs/crates/erly-spec-lower.md.
+# Public surface declared in docs/crates/erly-types.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

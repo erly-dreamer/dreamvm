@@ -14,8 +14,13 @@ sha2 = { workspace = true }
 serde_json = { workspace = true }
 digest = { workspace = true }
 erly-beam-format = { workspace = true }
+erly-erl-ast = { workspace = true }
 erly-etf = { workspace = true }
+erly-spec = { workspace = true }
+erly-spec-lower = { workspace = true }
 erly-symbols = { workspace = true }
+erly-types = { workspace = true }
+md-5 = { workspace = true }
 flate2 = { workspace = true }
 inventory = { workspace = true }
 dreamvm-core-bif = { workspace = true }

@@ -13,7 +13,7 @@ description = "Tokio-runtime bridge for the substrate-generic global name regist
 # the SubstrateEvent lift in the drive-loop helper). All registry logic lives
 # in erly-global-host-core (substrate-generic, sans-io); this crate adds the
 # async surface and acquires the NodeSubstrateGuard. Surface declared in
-# `docs/crates/erly-global-host-tokio.md`.
+# `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-global-host-core = { path = "../erly-global-host-core", version = "0.1.0" }

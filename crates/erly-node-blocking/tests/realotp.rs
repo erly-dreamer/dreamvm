@@ -1490,7 +1490,7 @@ run() ->
 /// `rpc:call` against erly-node-blocking never reaches the rex responder. Reaching
 /// the responder via the inbound spawn_request path (a `NodeEvent::SpawnRequest`
 /// the consumer answers, e.g. via `erly-erpc-host-blocking`) is an Open Q in
-/// `docs/crates/erly-node-blocking.md` (deferred until a consumer needs the
+/// `docs/crates/dreamvm-core-actor.md` (deferred until a consumer needs the
 /// modern-rpc reachability).
 #[test]
 fn process_info_responder_supported_key() {
@@ -1861,7 +1861,7 @@ fn block_call_reaches_process_info_responder() {
 
 /// Outbound REG_SEND over an INBOUND (peer-initiated) dist connection.
 ///
-/// Diagnostic for `docs/crates/erly-node-blocking.md` Open Q 17: during the
+/// Diagnostic for `docs/crates/dreamvm-core-actor.md` Open Q 17: during the
 /// `process_info_responder_supported_key` rewrite, a hypothesis emerged
 /// that `SendTarget::RemoteName` over an inbound connection might drop
 /// messages silently (where the same call over an outbound connection

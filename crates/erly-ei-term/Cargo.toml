@@ -10,7 +10,7 @@ description = "Parser for the ei_format text-term dialect (erl_call -a arguments
 
 # Layer 2: format reader (see crates/xtask/src/main.rs::layer_map).
 # Sans-io per ADR 0002. Depends on erly-symbols (identity types) and
-# erly-etf (Term). Public surface declared in docs/crates/erly-ei-term.md.
+# erly-etf (Term). Public surface declared in docs/crates/erly-etf.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

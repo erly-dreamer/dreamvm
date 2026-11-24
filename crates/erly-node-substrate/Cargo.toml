@@ -15,7 +15,7 @@ description = "The NodeSubstrate trait: a sans-io seam so OTP-service hosts work
 # NodeDownCause via `From` so each Node crate doesn't duplicate the mapping;
 # erly-erldist is itself sans-io). No erly-node-*, no runtime (tokio /
 # threads), no salsa. Per ADR 0002 / 0034. Surface declared in
-# `docs/crates/erly-node-substrate.md`.
+# `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

@@ -13,7 +13,7 @@ description = "BEAM generic-instruction (Code chunk) disassembler for the erly t
 # Sans-io per ADR 0002 (pure function over already-parsed bytes; no
 # tokio / async). No salsa per ADR 0003. Identity types come from
 # `erly-symbols` per ADR 0004. Surface declared in
-# `docs/crates/erly-beam-disasm.md`.
+# `docs/crates/erly-beam.md`.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

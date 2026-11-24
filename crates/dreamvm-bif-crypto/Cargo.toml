@@ -101,8 +101,8 @@ ed25519-dalek = { version = "2" }
 x448 = "0.6"
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
-# rand is needed for RSA encrypt/decrypt randomized operations.
-rand = { workspace = true }
+# rand 0.8 is needed for RSA 0.9 randomized encrypt/decrypt operations.
+rand = "0.8"
 sha1 = { workspace = true }
 md4 = { workspace = true }
 # Native public_key:der_decode/2 and certificate DER helpers.

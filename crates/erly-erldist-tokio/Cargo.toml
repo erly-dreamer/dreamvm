@@ -12,7 +12,7 @@ description = "Tokio async adapter for the erly-erldist distribution state machi
 # same-layer DAG per ADR 0009), and erly-symbols (layer 1).
 # Sans-io rule: tokio only; no std::net blocking sockets.
 # No erly-erldist-blocking dep; this crate is a sibling, not a wrapper.
-# See docs/crates/erly-erldist-tokio.md for scope, lifecycle, and open questions.
+# See docs/crates/erly-dist.md for scope, lifecycle, and open questions.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
@@ -31,7 +31,7 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 
 # Small-message RTT benchmark plus the transport-floor decomposition that
 # bounds what an alternate socket backend (io_uring et al) could win. See
-# docs/crates/erly-erldist-tokio.md "Performance budget".
+# docs/crates/erly-dist.md "Performance budget".
 [[bench]]
 name = "dist_rtt"
 harness = false

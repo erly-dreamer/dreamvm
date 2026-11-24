@@ -6,7 +6,7 @@
 //! The same battery runs against `erly-node-blocking` and the foreign stub;
 //! running one spec against every implementor is what guards the
 //! independently-hand-rolled OTP process semantics against drift (the rules
-//! cannot be shared across the substrates, see `docs/by-design.md`).
+//! cannot be shared across the substrates, see `docs/stewardship/beam-compatibility.md`).
 //!
 //! Each conformance scenario lives as its own `#[test]` rather than bundled
 //! through `run_all`, so nextest reports per-scenario pass/fail and a single

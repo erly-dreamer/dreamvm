@@ -111,8 +111,7 @@ current implementation, and open physical alternatives.
 
 ## Environment
 
-Use mise.toml-pinned Erlang, Elixir, Gleam, and nextest. Keep the erly checkout
-at ../erly available. Local OTP, Elixir, and Gleam source checkouts provide
+Use mise.toml-pinned Erlang, Elixir, Gleam, and nextest. Local OTP, Elixir, and Gleam source checkouts provide
 behavior research;
 use their actual locations rather than assuming a home-directory layout.
 Do not invent source precedent.

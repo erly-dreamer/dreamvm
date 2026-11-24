@@ -11,7 +11,7 @@ description = "Typed view over Elixir @spec / @type / @callback declarations."
 # Layer 3 per ADR 0001. Sans-io per ADR 0002.
 # Depends on erly-elixir-dbgi (input), erly-erl-ast (parser reuse),
 # erly-spec (output type), erly-symbols (identity types), erly-etf
-# (TermDescription). See docs/crates/erly-elixir-spec.md.
+# (TermDescription). See docs/crates/erly-syntax.md.
 
 [dependencies]
 erly-elixir-dbgi = { path = "../erly-elixir-dbgi", version = "0.1.0" }

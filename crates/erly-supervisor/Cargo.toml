@@ -11,7 +11,7 @@ description = "Sans-io codec over the supervisor query surface"
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-rpc per ADR 0009. Sans-io per ADR 0002 (this crate is
 # foundation-tier for the supervisor codec).
-# See docs/crates/erly-supervisor.md for scope, behavioural guarantees,
+# See docs/crates/erly-inspect.md for scope, behavioural guarantees,
 # and open questions.
 
 [dependencies]

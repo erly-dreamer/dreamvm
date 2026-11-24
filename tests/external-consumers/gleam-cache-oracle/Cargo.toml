@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "gleam-cache-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+erly-gleam-cache = { path = "../../../crates/erly-gleam-cache" }
+bitcode = { version = "0.6", default-features = false, features = ["std", "serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
+gleam-core = { git = "https://github.com/gleam-lang/gleam", tag = "v1.19.2" }

@@ -14,7 +14,7 @@ description = "Bundled erly_companion .beam matrix (one per supported peer-OTP m
 # each bundled .beam's `vsn` attribute and asserts agreement with the
 # crate's COMPANION_PROTOCOL_VSN constant -- which is why erly-beam-format
 # and erly-etf are in deps (both layer 2, one-way same-layer edge).
-# Surface declared in `docs/crates/erly-companion-beams.md`.
+# Surface declared in `docs/crates/erly-beam.md`.
 
 [dependencies]
 erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }

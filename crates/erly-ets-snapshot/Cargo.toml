@@ -11,7 +11,7 @@ description = "Read-only parser for OTP ets:tab2file/2,3 snapshot files: typed h
 # Layer 3 (see crates/xtask/src/main.rs::layer_map). Composes
 # erly-disk-log for framing and erly-etf for ETF decode. `parse`
 # is sans-io; `open` uses std::fs. Public surface declared in
-# docs/crates/erly-ets-snapshot.md.
+# docs/crates/erly-storage.md.
 
 [dependencies]
 erly-disk-log = { path = "../erly-disk-log", version = "0.1.0" }

@@ -253,21 +253,21 @@ fn live_ticktime_setter_updates_both_tls_connection_cadences() {
     let (mut client_conn, mut server_conn) =
         connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
 
-    assert_eq!(client_conn.net_ticktime(), Duration::from_secs(60));
-    assert_eq!(client_conn.tick_interval(), Duration::from_secs(15));
-    assert_eq!(server_conn.net_ticktime(), Duration::from_secs(60));
-    assert_eq!(server_conn.tick_interval(), Duration::from_secs(15));
+    assert_eq!(client_conn.net_ticktime(), Duration::new(60, 0));
+    assert_eq!(client_conn.tick_interval(), Duration::new(15, 0));
+    assert_eq!(server_conn.net_ticktime(), Duration::new(60, 0));
+    assert_eq!(server_conn.tick_interval(), Duration::new(15, 0));
 
     client_conn
-        .set_net_ticktime(Duration::from_secs(20))
+        .set_net_ticktime(Duration::new(20, 0))
         .expect("20 seconds over intensity 4 is valid");
     server_conn
-        .set_net_ticktime(Duration::from_secs(20))
+        .set_net_ticktime(Duration::new(20, 0))
         .expect("20 seconds over intensity 4 is valid");
-    assert_eq!(client_conn.net_ticktime(), Duration::from_secs(20));
-    assert_eq!(client_conn.tick_interval(), Duration::from_secs(5));
-    assert_eq!(server_conn.net_ticktime(), Duration::from_secs(20));
-    assert_eq!(server_conn.tick_interval(), Duration::from_secs(5));
+    assert_eq!(client_conn.net_ticktime(), Duration::new(20, 0));
+    assert_eq!(client_conn.tick_interval(), Duration::new(5, 0));
+    assert_eq!(server_conn.net_ticktime(), Duration::new(20, 0));
+    assert_eq!(server_conn.tick_interval(), Duration::new(5, 0));
 
     let error = client_conn
         .set_net_ticktime(Duration::from_millis(3))
@@ -276,8 +276,8 @@ fn live_ticktime_setter_updates_both_tls_connection_cadences() {
         error,
         TlsDistBlockingError::InvalidTickConfig { .. }
     ));
-    assert_eq!(client_conn.net_ticktime(), Duration::from_secs(20));
-    assert_eq!(client_conn.tick_interval(), Duration::from_secs(5));
+    assert_eq!(client_conn.net_ticktime(), Duration::new(20, 0));
+    assert_eq!(client_conn.tick_interval(), Duration::new(5, 0));
 }
 
 // ---------------------------------------------------------------------------

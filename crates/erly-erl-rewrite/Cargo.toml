@@ -10,7 +10,7 @@ description = "Erlang abstract-format AST rewriter framework for the erly toolbo
 
 # Layer 3: AST transformations over erly-erl-ast.
 # Sans-io per ADR 0002. Identity types via erly-symbols (ADR 0004).
-# Scope: docs/crates/erly-erl-rewrite.md.
+# Scope: docs/crates/erly-syntax.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

@@ -13,7 +13,7 @@ description = "OTP erl_crash.dump text-format encoder for the erly toolbox (the 
 # OTP text format. Depends only on `erly-crashdump` (for the shared
 # section types) and `erly-symbols` (identity types per ADR 0004).
 # Sans-io per ADR 0002. No salsa per ADR 0003. Surface declared in
-# `docs/crates/erly-crashdump-encode.md`.
+# `docs/crates/erly-crashdump.md`.
 
 [features]
 # Optional serde derives on public types per ADR 0014. Off by default.

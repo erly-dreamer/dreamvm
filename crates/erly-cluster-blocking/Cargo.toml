@@ -13,7 +13,7 @@ description = "Connection-owning blocking client over erly-cluster::Session for 
 # erly-cover-blocking (also layer 7, also does not use erly-rpc-blocking). Does
 # NOT build on erly-rpc-blocking::BlockingClient; see src/client.rs module doc for
 # the rationale. Std-only; no tokio / async-std (ADR 0002).
-# See docs/crates/erly-cluster-blocking.md for scope, DoD, and open questions.
+# See docs/crates/erly-inspect.md for scope, DoD, and open questions.
 
 [dependencies]
 erly-cluster = { path = "../erly-cluster", version = "0.1.0" }

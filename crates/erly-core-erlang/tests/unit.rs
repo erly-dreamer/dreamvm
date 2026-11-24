@@ -3,7 +3,7 @@
 //! Per-error-variant tests verify that each `CoreErlangError` variant is
 //! reachable via `from_term`. Happy-path in-memory `from_term` tests verify
 //! that correctly-shaped c_module terms decode without error. Round-trip
-//! tests are deferred with the text parser; see docs/crates/erly-core-erlang.md.
+//! tests are deferred with the text parser; see docs/crates/erly-syntax.md.
 
 use erly_core_erlang::{Cerl, CoreErlangError, from_term, render};
 use erly_etf::Term;

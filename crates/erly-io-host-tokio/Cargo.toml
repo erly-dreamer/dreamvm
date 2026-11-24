@@ -10,7 +10,7 @@ description = "io_protocol group-leader host for erly-node-tokio."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-io-host-core (8),
 # erly-node-tokio (7), and erly-node-substrate (6). See
-# docs/crates/erly-io-host-tokio.md.
+# docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-io-host-core = { path = "../erly-io-host-core", version = "0.1.0" }

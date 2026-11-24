@@ -161,7 +161,7 @@ impl NodeListener {
             // For any other caller: DO NOT rely on `set_accept_predicate` for a
             // TLS listener -- arbitrary post-accept predicates would require
             // restructuring the TLS accept path; see
-            // docs/crates/erly-node-blocking.md.
+            // docs/crates/dreamvm-core-actor.md.
             Self::Tls(_, _) => {
                 let _ = predicate;
             }

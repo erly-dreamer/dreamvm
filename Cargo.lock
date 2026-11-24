@@ -146,6 +146,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "archery"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -172,7 +178,7 @@ dependencies = [
  "asn1-rs-derive",
  "asn1-rs-impl",
  "displaydoc",
- "nom",
+ "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
  "thiserror",
@@ -187,7 +193,7 @@ checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
  "synstructure",
 ]
 
@@ -199,7 +205,7 @@ checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -216,6 +222,45 @@ dependencies = [
  "predicates-tree",
  "wait-timeout",
 ]
+
+[[package]]
+name = "async-stream"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5a71a6f37880a80d1d7f19efd781e4b5de42c88f0722cc13bcb6cc2cfe8476"
+dependencies = [
+ "async-stream-impl",
+ "futures-core",
+ "pin-project-lite",
+]
+
+[[package]]
+name = "async-stream-impl"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7c24de15d275a1ecfd47a380fb4d5ec9bfe0933f309ed5e705b775596a3574d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "async-trait"
+version = "0.1.92"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autocfg"
@@ -243,6 +288,53 @@ dependencies = [
  "cmake",
  "dunce",
  "fs_extra",
+]
+
+[[package]]
+name = "axum"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edca88bc138befd0323b20752846e6587272d3b03b0343c8ea28a6f819e6e71f"
+dependencies = [
+ "async-trait",
+ "axum-core",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "itoa",
+ "matchit",
+ "memchr",
+ "mime",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustversion",
+ "serde",
+ "sync_wrapper",
+ "tower 0.5.3",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
+name = "axum-core"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09f2bd6146b97ae3359fa0cc6d6b376d9539582c7b4220f041a33ec24c226199"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "mime",
+ "pin-project-lite",
+ "rustversion",
+ "sync_wrapper",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]
@@ -277,12 +369,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "bimap"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "230c5f1ca6a325a32553f8640d31ac9b49f2411e901e427570154868b46da4f7"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.8.0",
+]
+
+[[package]]
+name = "bit-set"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
+dependencies = [
+ "bit-vec 0.10.2",
 ]
 
 [[package]]
@@ -290,6 +400,16 @@ name = "bit-vec"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+
+[[package]]
+name = "bit-vec"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
+dependencies = [
+ "borsh",
+ "serde",
+]
 
 [[package]]
 name = "bitcode"
@@ -344,6 +464,30 @@ checksum = "e412e2cd0f2b2d93e02543ceae7917b3c70331573df19ee046bcbc35e45e87d7"
 dependencies = [
  "byteorder",
  "cipher",
+]
+
+[[package]]
+name = "borsh"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
+dependencies = [
+ "borsh-derive",
+ "bytes",
+ "cfg_aliases",
+]
+
+[[package]]
+name = "borsh-derive"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
+dependencies = [
+ "once_cell",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -579,7 +723,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -632,6 +776,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-api"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8030735ecb0d128428b64cd379809817e620a40e5001c54465b99ec5feec2857"
+dependencies = [
+ "futures-core",
+ "prost",
+ "prost-types",
+ "tonic",
+ "tracing-core",
+]
+
+[[package]]
+name = "console-subscriber"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6539aa9c6a4cd31f4b1c040f860a1eac9aa80e7df6b05d506a6e7179936d6a01"
+dependencies = [
+ "console-api",
+ "crossbeam-channel",
+ "crossbeam-utils",
+ "futures-task",
+ "hdrhistogram",
+ "humantime",
+ "hyper-util",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "thread_local",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -650,6 +833,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "corosensei"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -661,6 +850,12 @@ dependencies = [
  "scopeguard",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "countme"
+version = "3.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7704b5fdd17b18ae31c4c1da5a2e0305a2bf17b5249300a9ee9ed7b72114c636"
 
 [[package]]
 name = "cpufeatures"
@@ -737,7 +932,7 @@ dependencies = [
  "libm",
  "log",
  "regalloc2",
- "rustc-hash",
+ "rustc-hash 2.1.2",
  "serde",
  "smallvec",
  "target-lexicon",
@@ -854,6 +1049,32 @@ dependencies = [
 
 [[package]]
 name = "criterion"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2b12d017a929603d80db1831cd3a24082f8137ce19c69e6447f54f5fc8d692f"
+dependencies = [
+ "anes",
+ "cast",
+ "ciborium",
+ "clap",
+ "criterion-plot 0.5.0",
+ "is-terminal",
+ "itertools 0.10.5",
+ "num-traits",
+ "once_cell",
+ "oorandom",
+ "plotters",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "tinytemplate",
+ "walkdir",
+]
+
+[[package]]
+name = "criterion"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "950046b2aa2492f9a536f5f4f9a3de7b9e2476e575e05bd6c333371add4d98f3"
@@ -863,8 +1084,8 @@ dependencies = [
  "cast",
  "ciborium",
  "clap",
- "criterion-plot",
- "itertools",
+ "criterion-plot 0.8.2",
+ "itertools 0.13.0",
  "num-traits",
  "oorandom",
  "page_size",
@@ -879,12 +1100,31 @@ dependencies = [
 
 [[package]]
 name = "criterion-plot"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b50826342786a51a89e2da3a28f1c32b06e387201bc2d19791f622c673706b1"
+dependencies = [
+ "cast",
+ "itertools 0.10.5",
+]
+
+[[package]]
+name = "criterion-plot"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8d80a2f4f5b554395e47b5d8305bc3d27813bacb73493eb1001e8f76dae29ea"
 dependencies = [
  "cast",
- "itertools",
+ "itertools 0.13.0",
+]
+
+[[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -994,7 +1234,7 @@ checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1041,7 +1281,7 @@ checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
 dependencies = [
  "asn1-rs",
  "displaydoc",
- "nom",
+ "nom 7.1.3",
  "num-bigint",
  "num-traits",
  "rusticata-macros",
@@ -1101,7 +1341,7 @@ checksum = "1ac70aa55017e108007fbaf5aa0f54b021c98f92ff8af59d42eda9da96e3dd4f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1282,7 +1522,7 @@ dependencies = [
 name = "dreamvm-bif-file"
 version = "0.1.0-dev"
 dependencies = [
- "criterion",
+ "criterion 0.8.2",
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -1346,7 +1586,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
  "trybuild",
 ]
 
@@ -1435,7 +1675,7 @@ version = "0.1.0-dev"
 dependencies = [
  "assert_cmd",
  "clap",
- "criterion",
+ "criterion 0.8.2",
  "dreamvm",
  "dreamvm-build",
  "dreamvm-config",
@@ -1472,7 +1712,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "signal-hook",
- "syn",
+ "syn 2.0.117",
  "tar",
  "tempfile",
  "thiserror",
@@ -1664,7 +1904,7 @@ dependencies = [
  "rustler",
  "serde",
  "serde_json",
- "syn",
+ "syn 2.0.117",
  "tempfile",
  "toml 0.8.23",
 ]
@@ -1806,7 +2046,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1844,7 +2084,7 @@ dependencies = [
 name = "dreamvm-native"
 version = "0.1.0-dev"
 dependencies = [
- "criterion",
+ "criterion 0.8.2",
  "dreamvm-bif-macro",
  "dreamvm-core-bif",
  "dreamvm-core-code",
@@ -1892,7 +2132,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1953,7 +2193,7 @@ dependencies = [
 name = "dreamvm-resources"
 version = "0.1.0-dev"
 dependencies = [
- "criterion",
+ "criterion 0.8.2",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "erly-symbols",
@@ -2028,7 +2268,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -2094,7 +2334,7 @@ version = "0.1.0-dev"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -2206,13 +2446,92 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-anchor"
+version = "0.1.0"
+dependencies = [
+ "erly-companion-beams",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-anchor-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-anchor",
+ "erly-companion-beams",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-app-resource"
 version = "0.1.0"
 dependencies = [
  "erly-erl-term",
  "erly-etf",
  "erly-symbols",
+ "proptest",
  "thiserror",
+]
+
+[[package]]
+name = "erly-app-runtime"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-app-runtime-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-app-runtime",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-app-runtime-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-app-runtime",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2222,16 +2541,33 @@ dependencies = [
  "erly-erl-term",
  "erly-etf",
  "erly-symbols",
+ "proptest",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-beam-diff"
+version = "0.1.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
 ]
 
 [[package]]
 name = "erly-beam-disasm"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.8.2",
  "erly-beam-format",
  "erly-etf",
  "erly-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2242,12 +2578,15 @@ dependencies = [
  "erly-symbols",
  "flate2",
  "md-5",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "erly-behaviours"
 version = "0.1.0"
 dependencies = [
+ "erly-beam-format",
  "erly-erl-ast",
  "erly-etf",
  "erly-symbols",
@@ -2259,7 +2598,209 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
+ "proptest",
  "thiserror",
+]
+
+[[package]]
+name = "erly-childspec"
+version = "0.1.0"
+dependencies = [
+ "erly-core-erlang",
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-cluster"
+version = "0.1.0"
+dependencies = [
+ "erly-app-runtime",
+ "erly-code",
+ "erly-companion-beams",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-global",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-process-info",
+ "erly-rpc",
+ "erly-symbols",
+ "erly-system-info",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-cluster-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-cluster",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cluster-fanout"
+version = "0.1.0"
+dependencies = [
+ "erly-cluster",
+ "erly-dist-pool-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+]
+
+[[package]]
+name = "erly-cluster-mutate"
+version = "0.1.0"
+dependencies = [
+ "erly-cluster",
+ "erly-code",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-supervisor",
+ "erly-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-cluster-strategy"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd",
+ "erly-epmd-blocking",
+ "erly-net-kernel",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-cluster-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-cluster",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-global",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-code"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-code-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-code",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-code-host-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-code-host-core",
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-code-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-substrate-conformance",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-code-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-code-host-core",
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-symbols",
+ "tokio",
+]
+
+[[package]]
+name = "erly-code-server-model"
+version = "0.1.0"
+dependencies = [
+ "erly-symbols",
+ "proptest",
+]
+
+[[package]]
+name = "erly-code-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-code",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-companion-beams"
+version = "0.1.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-etf",
+ "erly-symbols",
 ]
 
 [[package]]
@@ -2269,7 +2810,10 @@ dependencies = [
  "erly-erl-term",
  "erly-etf",
  "erly-symbols",
+ "proptest",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2278,6 +2822,122 @@ version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "rand 0.9.4",
+ "serde",
+ "tempfile",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-core-erlang"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cover"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-cover-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-anchor",
+ "erly-beam-format",
+ "erly-cluster-fanout",
+ "erly-companion-beams",
+ "erly-cover-types",
+ "erly-dist-pool-blocking",
+ "erly-erl-ast",
+ "erly-erl-rewrite",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cover-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-cover-blocking",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "futures-util",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-cover-types"
+version = "0.1.0"
+dependencies = [
+ "erly-erl-rewrite",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-cprof"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-cprof-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-cprof",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-cprof-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-cprof",
+ "erly-cprof-blocking",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2285,8 +2945,12 @@ name = "erly-crashdump"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "criterion 0.8.2",
  "erly-symbols",
+ "proptest",
  "serde",
+ "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2296,6 +2960,20 @@ dependencies = [
  "base64",
  "erly-crashdump",
  "erly-symbols",
+ "serde",
+]
+
+[[package]]
+name = "erly-dets"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "md-5",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2305,7 +2983,64 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "num-bigint",
+ "serde",
+ "serde_json",
 ]
+
+[[package]]
+name = "erly-disk-log"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "md-5",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-dist-pool-blocking"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "erly-dist-pool-types",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "rand 0.9.4",
+]
+
+[[package]]
+name = "erly-dist-pool-tokio"
+version = "0.1.0"
+dependencies = [
+ "console-subscriber",
+ "erly-dist-pool-types",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "futures-util",
+ "rand 0.9.4",
+ "tokio",
+]
+
+[[package]]
+name = "erly-dist-pool-types"
+version = "0.1.0"
+dependencies = [
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-edoc"
+version = "0.1.0"
 
 [[package]]
 name = "erly-ei-print"
@@ -2313,6 +3048,8 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2321,21 +3058,36 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "erly-elixir-dbgi"
 version = "0.1.0"
 dependencies = [
+ "erly-beam-format",
  "erly-etf",
  "erly-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-elixir-quoted"
+version = "0.1.0"
+dependencies = [
+ "erly-source",
+ "tree-sitter",
+ "tree-sitter-elixir",
 ]
 
 [[package]]
 name = "erly-elixir-spec"
 version = "0.1.0"
 dependencies = [
+ "erly-beam-format",
  "erly-elixir-dbgi",
  "erly-erl-ast",
  "erly-etf",
@@ -2347,6 +3099,11 @@ dependencies = [
 [[package]]
 name = "erly-epmd"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
 
 [[package]]
 name = "erly-epmd-blocking"
@@ -2366,7 +3123,9 @@ dependencies = [
 name = "erly-epmd-host-tokio"
 version = "0.1.0"
 dependencies = [
+ "erly-epmd",
  "erly-epmd-host-core",
+ "erly-epmd-tokio",
  "thiserror",
  "tokio",
 ]
@@ -2376,6 +3135,52 @@ name = "erly-epmd-tokio"
 version = "0.1.0"
 dependencies = [
  "erly-epmd",
+ "nix",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-eprof"
+version = "0.1.0"
+dependencies = [
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-eprof-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-eprof",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-eprof-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-eprof",
+ "erly-eprof-blocking",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
  "thiserror",
  "tokio",
 ]
@@ -2384,9 +3189,23 @@ dependencies = [
 name = "erly-erl-ast"
 version = "0.1.0"
 dependencies = [
+ "erly-beam-format",
  "erly-etf",
  "erly-symbols",
  "num-bigint",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-erl-rewrite"
+version = "0.1.0"
+dependencies = [
+ "erly-beam-format",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
 ]
 
 [[package]]
@@ -2396,7 +3215,10 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "num-bigint",
+ "proptest",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2406,7 +3228,10 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "md-5",
+ "proptest",
  "rand 0.9.4",
+ "serde",
+ "toml 0.8.23",
  "trait-variant",
 ]
 
@@ -2434,13 +3259,35 @@ dependencies = [
  "erly-erldist-tls-tokio",
  "erly-erldist-tokio",
  "erly-etf",
+ "erly-rpc",
+ "erly-rpc-tokio",
  "erly-symbols",
  "quinn",
  "rand 0.9.4",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
+ "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "erly-erldist-tls-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "md-5",
+ "nix",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -2451,8 +3298,12 @@ dependencies = [
  "erly-epmd-tokio",
  "erly-erldist",
  "erly-erldist-blocking",
+ "erly-erldist-tls-blocking",
  "erly-erldist-tokio",
+ "erly-etf",
  "erly-symbols",
+ "if-addrs",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "thiserror",
@@ -2466,9 +3317,58 @@ name = "erly-erldist-tokio"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "criterion 0.8.2",
  "erly-epmd-tokio",
  "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
  "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-erpc-host-blocking"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "erly-epmd-blocking",
+ "erly-erldist-blocking",
+ "erly-erpc-host-core",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-node-substrate-conformance",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-erpc-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-erpc-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist-blocking",
+ "erly-erpc-host-core",
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-substrate-conformance",
+ "erly-node-tokio",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "futures-util",
  "thiserror",
  "tokio",
 ]
@@ -2477,11 +3377,39 @@ dependencies = [
 name = "erly-etf"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.5.1",
  "erly-symbols",
  "erly-term-hash",
  "flate2",
+ "num-bigint",
+ "proptest",
+ "serde",
+ "serde_json",
  "smallvec",
  "thiserror",
+]
+
+[[package]]
+name = "erly-ets-snapshot"
+version = "0.1.0"
+dependencies = [
+ "erly-disk-log",
+ "erly-etf",
+ "erly-symbols",
+ "md-5",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-exdoc"
+version = "0.1.0"
+dependencies = [
+ "erly-source",
+ "tree-sitter",
+ "tree-sitter-elixir",
 ]
 
 [[package]]
@@ -2489,9 +3417,41 @@ name = "erly-file"
 version = "0.1.0"
 dependencies = [
  "erly-etf",
+ "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-file-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-file-host-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-file-host-core",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-symbols",
+ "tempfile",
 ]
 
 [[package]]
@@ -2501,9 +3461,102 @@ dependencies = [
  "erly-etf",
  "erly-file",
  "erly-node-substrate",
+ "erly-node-substrate-conformance",
  "erly-symbols",
  "libc",
+ "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "erly-file-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-file",
+ "erly-file-host-core",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-symbols",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-file-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-fprof"
+version = "0.1.0"
+dependencies = [
+ "criterion 0.8.2",
+ "erly-etf",
+ "erly-symbols",
+ "erly-trace-events",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-fprof-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-fprof",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-fprof-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-fprof",
+ "erly-fprof-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-genserver-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-genserver-core",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-symbols",
 ]
 
 [[package]]
@@ -2512,17 +3565,208 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
+ "erly-node-substrate-conformance",
  "erly-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "erly-genserver-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-genserver-core",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-symbols",
+ "tokio",
 ]
 
 [[package]]
 name = "erly-gleam-cache"
 version = "0.1.0"
 dependencies = [
+ "bimap",
  "bitcode",
+ "imbl",
+ "proptest",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "erly-global"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-global-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-global",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-global-host-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-global-host-core",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-global-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-substrate-conformance",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-global-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-global-host-core",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-symbols",
+ "tokio",
+]
+
+[[package]]
+name = "erly-global-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-global",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-inet-opts"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-instrument"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-instrument-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-instrument",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-instrument-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-instrument",
+ "erly-instrument-blocking",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-io-host-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-etf",
+ "erly-io-host-core",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-io-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-io-lib",
+ "erly-node-substrate",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-io-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-io-host-core",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "tokio",
 ]
 
 [[package]]
@@ -2531,6 +3775,148 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-mnesia"
+version = "0.1.0"
+dependencies = [
+ "erly-dets",
+ "erly-disk-log",
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-msacc"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-msacc-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-msacc",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-msacc-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-msacc",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-net-kernel"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-inet-opts",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-net-kernel-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-net-kernel-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-net-kernel",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-node-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-app-runtime-blocking",
+ "erly-code-blocking",
+ "erly-cprof-blocking",
+ "erly-epmd-blocking",
+ "erly-eprof-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tls-blocking",
+ "erly-etf",
+ "erly-file-blocking",
+ "erly-fprof-blocking",
+ "erly-global-blocking",
+ "erly-instrument-blocking",
+ "erly-msacc-blocking",
+ "erly-net-kernel-blocking",
+ "erly-node-substrate",
+ "erly-node-substrate-conformance",
+ "erly-otp-harness",
+ "erly-pg-blocking",
+ "erly-port-info-blocking",
+ "erly-process-info-blocking",
+ "erly-rpc",
+ "erly-supervisor-blocking",
+ "erly-symbols",
+ "erly-sys-blocking",
+ "erly-system-info-blocking",
+ "erly-trace-blocking",
+ "rcgen",
+ "rustls",
  "thiserror",
 ]
 
@@ -2544,10 +3930,329 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-packet"
+name = "erly-node-substrate-conformance"
 version = "0.1.0"
 dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-node-substrate",
  "erly-symbols",
+]
+
+[[package]]
+name = "erly-node-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-anchor-tokio",
+ "erly-app-runtime-tokio",
+ "erly-cluster-tokio",
+ "erly-code-tokio",
+ "erly-cover-tokio",
+ "erly-cprof-tokio",
+ "erly-eprof-tokio",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-file-tokio",
+ "erly-fprof-tokio",
+ "erly-global-tokio",
+ "erly-instrument-tokio",
+ "erly-msacc-tokio",
+ "erly-net-kernel-tokio",
+ "erly-node-substrate",
+ "erly-node-substrate-conformance",
+ "erly-otp-harness",
+ "erly-persistent-term-tokio",
+ "erly-pg-tokio",
+ "erly-port-info-tokio",
+ "erly-process-info-tokio",
+ "erly-rpc",
+ "erly-supervisor-tokio",
+ "erly-symbols",
+ "erly-sys-tokio",
+ "erly-system-info-tokio",
+ "erly-trace-tokio",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-otp-harness"
+version = "0.1.0"
+dependencies = [
+ "erly-app-runtime-blocking",
+ "erly-companion-beams",
+ "erly-epmd-blocking",
+ "erly-erl-term",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tls-blocking",
+ "erly-etf",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "erly-packet"
+version = "0.1.0-dev"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-persistent-term"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-persistent-term-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-persistent-term",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-persistent-term-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-persistent-term",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-pg"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-pg-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-pg",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-pg-host-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-pg-host-core",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-pg-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-substrate-conformance",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-pg-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-pg-host-core",
+ "erly-symbols",
+ "tokio",
+]
+
+[[package]]
+name = "erly-pg-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-pg",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-port-info"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-port-info-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-port-info",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-port-info-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-port-info",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-process-info"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-process-info-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-process-info",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-process-info-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-process-info",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-project"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-project-lock"
+version = "0.1.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-source",
+ "thiserror",
+ "tree-sitter",
+]
+
+[[package]]
+name = "erly-project-probe"
+version = "0.1.0"
+dependencies = [
+ "erly-project",
+ "thiserror",
 ]
 
 [[package]]
@@ -2564,8 +4269,11 @@ dependencies = [
  "erly-relup",
  "erly-symbols",
  "flate2",
+ "proptest",
+ "serde",
  "tar",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2576,16 +4284,36 @@ dependencies = [
  "erly-erl-term",
  "erly-etf",
  "erly-symbols",
+ "proptest",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "erly-rpc"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.5.1",
  "erly-erldist",
  "erly-etf",
  "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-rpc-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]
@@ -2594,10 +4322,23 @@ version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-etf",
+ "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "erly-source"
+version = "0.1.0"
+dependencies = [
+ "criterion 0.8.2",
+ "rowan",
+ "tree-sitter",
+ "tree-sitter-elixir",
+ "tree-sitter-erlang",
+ "tree-sitter-gleam",
 ]
 
 [[package]]
@@ -2607,17 +4348,64 @@ dependencies = [
  "erly-erl-ast",
  "erly-etf",
  "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "erly-spec-lower"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.8.2",
+ "erly-beam-format",
  "erly-erl-ast",
  "erly-etf",
  "erly-spec",
  "erly-symbols",
  "erly-types",
+ "proptest",
+]
+
+[[package]]
+name = "erly-supervisor"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-supervisor-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-supervisor",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-supervisor-host-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-supervisor-host-core",
+ "erly-symbols",
 ]
 
 [[package]]
@@ -2626,15 +4414,91 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
+ "erly-node-substrate-conformance",
  "erly-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "erly-supervisor-host-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-supervisor-host-core",
+ "erly-symbols",
+ "tokio",
+]
+
+[[package]]
+name = "erly-supervisor-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-supervisor",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
 name = "erly-symbols"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.8.2",
+ "proptest",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "erly-sys"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-sys-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "erly-sys",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-sys-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "erly-sys",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2642,9 +4506,44 @@ name = "erly-system-info"
 version = "0.1.0"
 dependencies = [
  "erly-etf",
+ "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
+ "proptest",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-system-info-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "erly-system-info",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-system-info-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "erly-system-info",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2652,10 +4551,88 @@ name = "erly-term-hash"
 version = "0.1.0"
 
 [[package]]
+name = "erly-trace-blocking"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "erly-trace-events",
+ "erly-tracer-client",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-trace-events"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-trace-tokio"
+version = "0.1.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "erly-trace-blocking",
+ "erly-trace-events",
+ "erly-tracer-client",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "erly-tracer-client"
+version = "0.1.0"
+dependencies = [
+ "erly-trace-events",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-ttb"
+version = "0.1.0"
+dependencies = [
+ "criterion 0.8.2",
+ "erly-etf",
+ "erly-symbols",
+ "erly-trace-events",
+ "proptest",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "erly-types"
 version = "0.1.0"
 dependencies = [
+ "criterion 0.5.1",
  "erly-symbols",
+ "proptest",
+]
+
+[[package]]
+name = "erly-types-stdlib"
+version = "0.1.0"
+dependencies = [
+ "erly-symbols",
+ "erly-types",
 ]
 
 [[package]]
@@ -2674,7 +4651,7 @@ version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1e1dacd0d2082dfcf1351c4bdd566bbe89a2b263235a2b50058f1e130a47277"
 dependencies = [
- "bit-set",
+ "bit-set 0.8.0",
  "regex-automata",
  "regex-syntax",
 ]
@@ -2792,6 +4769,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
+name = "futures-channel"
+version = "0.3.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07bbe89c50d7a535e539b8c17bc0b49bdb77747034daa8087407d655f3f7cc1d"
+dependencies = [
+ "futures-core",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2805,8 +4791,14 @@ checksum = "e835b70203e41293343137df5c0664546da5745f82ec9b84d40be8336958447b"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
+
+[[package]]
+name = "futures-sink"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
 
 [[package]]
 name = "futures-task"
@@ -2912,7 +4904,7 @@ checksum = "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
 dependencies = [
  "fnv",
  "hashbrown 0.16.1",
- "indexmap",
+ "indexmap 2.14.0",
  "stable_deref_trait",
 ]
 
@@ -2940,6 +4932,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap 2.14.0",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2949,6 +4960,18 @@ dependencies = [
  "crunchy",
  "zerocopy",
 ]
+
+[[package]]
+name = "hashbrown"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
+
+[[package]]
+name = "hashbrown"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
 name = "hashbrown"
@@ -2976,10 +4999,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdrhistogram"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
+dependencies = [
+ "base64",
+ "byteorder",
+ "flate2",
+ "nom 8.0.0",
+ "num-traits",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "hermit-abi"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hex"
@@ -3016,10 +5058,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-body"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
+dependencies = [
+ "bytes",
+ "http",
+]
+
+[[package]]
+name = "http-body-util"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
+name = "httpdate"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "humantime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hybrid-array"
@@ -3029,6 +5106,62 @@ checksum = "9155a582abd142abc056962c29e3ce5ff2ad5469f4246b537ed42c5deba857da"
 dependencies = [
  "ctutils",
  "typenum",
+]
+
+[[package]]
+name = "hyper"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "futures-channel",
+ "futures-core",
+ "h2",
+ "http",
+ "http-body",
+ "httparse",
+ "httpdate",
+ "itoa",
+ "pin-project-lite",
+ "smallvec",
+ "tokio",
+ "want",
+]
+
+[[package]]
+name = "hyper-timeout"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
+dependencies = [
+ "hyper",
+ "hyper-util",
+ "pin-project-lite",
+ "tokio",
+ "tower-service",
+]
+
+[[package]]
+name = "hyper-util"
+version = "0.1.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+dependencies = [
+ "bytes",
+ "futures-channel",
+ "futures-util",
+ "http",
+ "http-body",
+ "httparse",
+ "hyper",
+ "libc",
+ "pin-project-lite",
+ "socket2 0.6.3",
+ "tokio",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -3175,6 +5308,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "imbl"
+version = "7.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec"
+dependencies = [
+ "archery",
+ "equivalent",
+ "imbl-sized-chunks",
+ "rand_core 0.9.5",
+ "rand_xoshiro",
+ "serde_core",
+ "version_check",
+ "wide",
+]
+
+[[package]]
+name = "imbl-sized-chunks"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6"
+
+[[package]]
+name = "indexmap"
+version = "1.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd070e393353796e801d209ad339e89596eb4c8d430d18ede6a1cced8fafbd99"
+dependencies = [
+ "autocfg",
+ "hashbrown 0.12.3",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3205,10 +5370,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "is-terminal"
+version = "0.4.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
+dependencies = [
+ "hermit-abi",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "itertools"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "itertools"
@@ -3258,7 +5443,7 @@ dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -3420,6 +5605,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "matchit"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3470,6 +5661,12 @@ checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
 dependencies = [
  "libmimalloc-sys",
 ]
+
+[[package]]
+name = "mime"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "minimal-lexical"
@@ -3563,6 +5760,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nom"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "normalize-line-endings"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3647,7 +5853,7 @@ checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.1",
- "indexmap",
+ "indexmap 2.14.0",
  "memchr",
 ]
 
@@ -3706,7 +5912,7 @@ checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -3882,6 +6088,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
 dependencies = [
  "siphasher",
+]
+
+[[package]]
+name = "pin-project"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
+dependencies = [
+ "pin-project-internal",
+]
+
+[[package]]
+name = "pin-project-internal"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4064,7 +6290,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -4095,6 +6321,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bit-set 0.11.1",
+ "bit-vec 0.10.2",
+ "bitflags",
+ "chacha20 0.10.2",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.4",
+ "rand_xorshift",
+ "regex-syntax",
+ "rusty-fork",
+ "tempfile",
+ "unarray",
+]
+
+[[package]]
+name = "prost"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
+dependencies = [
+ "anyhow",
+ "itertools 0.13.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52c2c1bf36ddb1a1c396b3601a3cec27c2462e45f07c386894ec3ccf5332bd16"
+dependencies = [
+ "prost",
+]
+
+[[package]]
+name = "quick-error"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4105,7 +6389,7 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash",
+ "rustc-hash 2.1.2",
  "rustls",
  "socket2 0.6.3",
  "thiserror",
@@ -4126,7 +6410,7 @@ dependencies = [
  "rand 0.10.4",
  "rand_pcg",
  "ring",
- "rustc-hash",
+ "rustc-hash 2.1.2",
  "rustls",
  "rustls-pki-types",
  "slab",
@@ -4263,6 +6547,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xoshiro"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
+dependencies = [
+ "rand_core 0.9.5",
+]
+
+[[package]]
 name = "rayon"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4314,7 +6616,7 @@ dependencies = [
  "bumpalo",
  "hashbrown 0.17.1",
  "log",
- "rustc-hash",
+ "rustc-hash 2.1.2",
  "smallvec",
 ]
 
@@ -4381,6 +6683,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowan"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "417a3a9f582e349834051b8a10c8d71ca88da4211e4093528e36b9845f6b5f21"
+dependencies = [
+ "countme",
+ "hashbrown 0.14.5",
+ "rustc-hash 1.1.0",
+ "text-size",
+]
+
+[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4399,6 +6713,12 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
@@ -4421,7 +6741,7 @@ version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -4511,6 +6831,27 @@ name = "rustversion"
 version = "1.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+
+[[package]]
+name = "rusty-fork"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc6bf79ff24e648f6da1f8d1f011e9cac26491b619e6b9280f2b47f1774e6ee2"
+dependencies = [
+ "fnv",
+ "quick-error",
+ "tempfile",
+ "wait-timeout",
+]
+
+[[package]]
+name = "safe_arch"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "salsa20"
@@ -4627,7 +6968,7 @@ checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -4636,6 +6977,7 @@ version = "1.0.150"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
 dependencies = [
+ "indexmap 2.14.0",
  "itoa",
  "memchr",
  "serde",
@@ -4876,6 +7218,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
+name = "streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4899,6 +7247,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "sync_wrapper"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+
+[[package]]
 name = "synstructure"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4906,7 +7271,7 @@ checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -4961,7 +7326,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4ea810f0692f9f51b382fff5893887bb4580f5fa246fde546e0b13e7fcee662"
 dependencies = [
  "fnv",
- "nom",
+ "nom 7.1.3",
  "phf",
  "phf_codegen",
 ]
@@ -4971,6 +7336,12 @@ name = "termtree"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
+
+[[package]]
+name = "text-size"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f18aa187839b2bdb1ad2fa35ead8c4c2976b64e4363c386d45ac0f7ee85c9233"
 
 [[package]]
 name = "thiserror"
@@ -4989,7 +7360,7 @@ checksum = "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -5091,6 +7462,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2 0.6.3",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -5102,7 +7474,7 @@ checksum = "385a6cb71ab9ab790c5fe8d67f1645e6c450a7ce006a33de03daa956cf70a496"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -5112,6 +7484,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "libc",
+ "pin-project-lite",
  "tokio",
 ]
 
@@ -5133,7 +7530,7 @@ version = "1.1.2+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81f3d15e84cbcd896376e6730314d59fb5a87f31e4b038454184435cd57defee"
 dependencies = [
- "indexmap",
+ "indexmap 2.14.0",
  "serde_core",
  "serde_spanned 1.1.1",
  "toml_datetime 1.1.1+spec-1.1.0",
@@ -5166,7 +7563,7 @@ version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
- "indexmap",
+ "indexmap 2.14.0",
  "serde",
  "serde_spanned 0.6.9",
  "toml_datetime 0.6.11",
@@ -5180,7 +7577,7 @@ version = "0.25.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2153edc6955a6c354fad8f5efd38b6a8769bdccf9fe50f8e1329f81b0baa5d7"
 dependencies = [
- "indexmap",
+ "indexmap 2.14.0",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
  "winnow 1.0.3",
@@ -5208,6 +7605,82 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
 
 [[package]]
+name = "tonic"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "877c5b330756d856ffcc4553ab34a5684481ade925ecc54bcd1bf02b1d0d4d52"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "axum",
+ "base64",
+ "bytes",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-timeout",
+ "hyper-util",
+ "percent-encoding",
+ "pin-project",
+ "prost",
+ "socket2 0.5.10",
+ "tokio",
+ "tokio-stream",
+ "tower 0.4.13",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+]
+
+[[package]]
+name = "tower"
+version = "0.4.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8fa9be0de6cf49e536ce1851f987bd21a43b771b09473c3549a6c853db37c1c"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "indexmap 1.9.3",
+ "pin-project",
+ "pin-project-lite",
+ "rand 0.8.6",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+]
+
+[[package]]
+name = "tower"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
+name = "tower-layer"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
+
+[[package]]
+name = "tower-service"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5226,7 +7699,7 @@ checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -5289,8 +7762,64 @@ checksum = "70977707304198400eb4835a78f6a9f928bf41bba420deb8fdb175cd965d77a7"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
+
+[[package]]
+name = "tree-sitter"
+version = "0.26.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17ebdd3a5a7e28a1890b876fdbd0c3c0fe0a6336cffaa104f11b9f720c9daa29"
+dependencies = [
+ "cc",
+ "regex",
+ "regex-syntax",
+ "serde_json",
+ "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-elixir"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66dd064a762ed95bfc29857fa3cb7403bb1e5cb88112de0f6341b7e47284ba40"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-erlang"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceb442e728225d601db0661f60d64e166bd9b9a55c587f71d4e4f27378717cce"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-gleam"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0175c53793bda5d444360dd5add25463d18d66afb7f521d6791e2fc61bf2fb3"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-language"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
+
+[[package]]
+name = "try-lock"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "trybuild"
@@ -5318,6 +7847,12 @@ name = "typenum"
 version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40ce102ab67701b8526c123c1bab5cbe42d7040ccfd0f64af1a385808d2f43de"
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicode-ident"
@@ -5459,6 +7994,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "want"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
+dependencies = [
+ "try-lock",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5514,7 +8058,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
  "wasm-bindgen-shared",
 ]
 
@@ -5544,7 +8088,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb0e353e6a2fbdc176932bbaab493762eb1255a7900fe0fea1a2f96c296cc909"
 dependencies = [
  "anyhow",
- "indexmap",
+ "indexmap 2.14.0",
  "wasm-encoder",
  "wasmparser",
 ]
@@ -5557,7 +8101,7 @@ checksum = "47b807c72e1bac69382b3a6fb3dbe8ea4c0ed87ff5629b8685ae6b9a611028fe"
 dependencies = [
  "bitflags",
  "hashbrown 0.15.5",
- "indexmap",
+ "indexmap 2.14.0",
  "semver",
 ]
 
@@ -5598,6 +8142,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf85cb06032201fa7c6f829d7db5a7e5aa45bcc0655327713065f6f0576731bf"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "wide"
+version = "0.7.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
+dependencies = [
+ "bytemuck",
+ "safe_arch",
 ]
 
 [[package]]
@@ -5652,7 +8206,7 @@ checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -5663,7 +8217,7 @@ checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -5833,9 +8387,9 @@ checksum = "b7c566e0f4b284dd6561c786d9cb0142da491f46a9fbed79ea69cdad5db17f21"
 dependencies = [
  "anyhow",
  "heck",
- "indexmap",
+ "indexmap 2.14.0",
  "prettyplease",
- "syn",
+ "syn 2.0.117",
  "wasm-metadata",
  "wit-bindgen-core",
  "wit-component",
@@ -5851,7 +8405,7 @@ dependencies = [
  "prettyplease",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
  "wit-bindgen-core",
  "wit-bindgen-rust",
 ]
@@ -5864,7 +8418,7 @@ checksum = "9d66ea20e9553b30172b5e831994e35fbde2d165325bec84fc43dbf6f4eb9cb2"
 dependencies = [
  "anyhow",
  "bitflags",
- "indexmap",
+ "indexmap 2.14.0",
  "log",
  "serde",
  "serde_derive",
@@ -5883,7 +8437,7 @@ checksum = "ecc8ac4bc1dc3381b7f59c34f00b67e18f910c2c0f50015669dde7def656a736"
 dependencies = [
  "anyhow",
  "id-arena",
- "indexmap",
+ "indexmap 2.14.0",
  "log",
  "semver",
  "serde",
@@ -5932,7 +8486,7 @@ dependencies = [
  "data-encoding",
  "der-parser",
  "lazy_static",
- "nom",
+ "nom 7.1.3",
  "oid-registry",
  "rusticata-macros",
  "thiserror",
@@ -5973,17 +8527,22 @@ dependencies = [
  "dreamvm-test-harness",
  "dreamvm-test-toolchain",
  "erly-beam-format",
+ "erly-erl-ast",
  "erly-etf",
+ "erly-spec",
+ "erly-spec-lower",
  "erly-symbols",
+ "erly-types",
  "flate2",
  "inventory",
+ "md-5",
  "proc-macro2",
  "quote",
  "rustix",
  "serde_json",
  "sha2",
  "signal-hook",
- "syn",
+ "syn 2.0.117",
  "tempfile",
  "toml 0.8.23",
 ]
@@ -6016,7 +8575,7 @@ checksum = "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
  "synstructure",
 ]
 
@@ -6037,7 +8596,7 @@ checksum = "70e3cd084b1788766f53af483dd21f93881ff30d7320490ec3ef7526d203bad4"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -6057,7 +8616,7 @@ checksum = "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
  "synstructure",
 ]
 
@@ -6078,7 +8637,7 @@ checksum = "85a5b4158499876c763cb03bc4e49185d3cccbabb15b33c627f7884f43db852e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -6111,7 +8670,7 @@ checksum = "625dc425cab0dca6dc3c3319506e6593dcb08a9f387ea3b284dbd52a92c40555"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.117",
 ]
 
 [[package]]

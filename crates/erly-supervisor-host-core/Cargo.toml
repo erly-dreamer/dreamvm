@@ -13,7 +13,7 @@ description = "Substrate-generic local supervisor tree: restart strategies, inte
 # (erly-supervisor-host-blocking, -tokio) wrap this crate for the two shipped
 # nodes and add closure storage / drive-loop orchestration. BYO-substrate
 # consumers link directly here.
-# Surface declared in `docs/crates/erly-supervisor-host-core.md`.
+# Surface declared in `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }

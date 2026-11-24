@@ -18,7 +18,7 @@ defmodule ErlyElixirSpecSample do
   @typep private_type :: atom()
   # private_type is referenced by a private @spec to prevent Elixir from
   # dropping it as unused from the :elixir_v1 Dbgi (compiler silently omits
-  # truly-unused @typep -- see docs/upstream-footguns.md).
+  # truly-unused @typep -- see docs/process/upstream-footguns.md).
 
   @opaque opaque_type :: binary()
 

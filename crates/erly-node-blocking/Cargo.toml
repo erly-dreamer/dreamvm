@@ -11,7 +11,7 @@ description = "Rust-side BEAM node (Mode B/C): listener, peer registry, mailboxe
 # Layer 7: composes erly-symbols (layer 1) identity types for local pid + ref
 # allocation and the named-process registry. TCP listener, EPMD registration,
 # peer pool, and mailbox machinery land in chunks 2-4.
-# Surface declared in `docs/crates/erly-node-blocking.md`. Blocking, sans-io,
+# Surface declared in `docs/crates/dreamvm-core-actor.md`. Blocking, sans-io,
 # sequential drive loop at v0.1.
 
 [dependencies]

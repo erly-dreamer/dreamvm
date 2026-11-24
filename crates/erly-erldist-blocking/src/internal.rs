@@ -35,7 +35,7 @@ const POLL_SLICE_MIN: Duration = Duration::from_millis(1);
 ///
 /// The thread sleeps at the kernel level rather than waking on a fixed tick,
 /// so an idle acceptor draws ~zero CPU -- the idle-draw constraint in
-/// `docs/stewardship/performance-bar.md`. This replaces a
+/// `docs/stewardship/performance.md`. This replaces a
 /// `thread::sleep(1 ms)` spin that woke a thousand times a second while
 /// waiting and added up to a millisecond of accept latency.
 ///

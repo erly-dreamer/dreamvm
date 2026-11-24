@@ -398,7 +398,7 @@ fn read_file_info_universal_pins_known_mtime_tuple() {
     // semantics exposed by filetime-free std? std has no set-mtime, so use
     // the `utimensat`-equivalent through a small SystemTime round-trip is not
     // available either. Use `std::fs::FileTimes` (stable since 1.75).
-    let pinned = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let pinned = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 0);
     let f = std::fs::File::options().write(true).open(&path).unwrap();
     f.set_times(
         std::fs::FileTimes::new()

@@ -11,12 +11,26 @@
 
 use std::path::{Path, PathBuf};
 
+/// One supported peer OTP major row (`[[erlang]]`).
+#[derive(Debug, Clone)]
+pub(crate) struct ErlangRow {
+    pub(crate) major: u32,
+    pub(crate) version: String,
+}
+
+impl ErlangRow {
+    pub(crate) fn tool(&self) -> String {
+        format!("erlang@{}", self.version)
+    }
+}
+
 /// The canonical toolchain pin plus its corpus coordinates.
 #[derive(Debug)]
 pub(crate) struct OtpMatrix {
     pub(crate) erlang: String,
     pub(crate) elixir: String,
     pub(crate) gleam: String,
+    pub(crate) erlang_rows: Vec<ErlangRow>,
     pub(crate) corpora: Vec<Corpus>,
     pub(crate) corpus_tools: Vec<CorpusTool>,
 }
@@ -143,10 +157,29 @@ impl OtpMatrix {
         }
         corpus_tools.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let mut erlang_rows = Vec::new();
+        if let Some(arr) = value.get("erlang").and_then(toml::Value::as_array) {
+            for entry in arr {
+                let major = entry
+                    .get("major")
+                    .and_then(toml::Value::as_integer)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| format!("{}: [[erlang]] row missing major", path.display()))?;
+                let version = entry
+                    .get("version")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{}: [[erlang]] row missing version", path.display()))?;
+                erlang_rows.push(ErlangRow { major, version });
+            }
+        }
+        erlang_rows.sort_by_key(|r| r.major);
+
         Ok(Self {
             erlang: field("erlang")?,
             elixir: field("elixir")?,
             gleam: field("gleam")?,
+            erlang_rows,
             corpora,
             corpus_tools,
         })

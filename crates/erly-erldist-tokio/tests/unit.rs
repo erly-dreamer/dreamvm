@@ -854,7 +854,7 @@ async fn poll_with_timeout_clamps_window_to_tick_interval() {
     let (mut client_conn, _server_conn) =
         connect_and_accept_with(Duration::from_secs(10), 40).await;
 
-    let huge = Duration::from_secs(600);
+    let huge = Duration::new(600, 0);
     let started = Instant::now();
     let events = client_conn
         .poll_with_timeout(huge)

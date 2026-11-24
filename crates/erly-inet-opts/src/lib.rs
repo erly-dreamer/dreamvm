@@ -57,7 +57,7 @@
 //! `low_msgq_watermark`, `keepcnt`, `keepidle`, `keepintvl`, `header`,
 //! `read_packets`, and `user_timeout`. Exotic / rare options (raw
 //! socket opts, multicast membership, netns, bind-to-device, SCTP) are
-//! deferred honestly -- see `docs/crates/erly-inet-opts.md`.
+//! deferred honestly -- see `docs/crates/erly-dist.md`.
 //!
 //! Reference: OTP `erts/preloaded/src/prim_inet.erl::type_opt_1/1`
 //! (the per-option value-type table) and

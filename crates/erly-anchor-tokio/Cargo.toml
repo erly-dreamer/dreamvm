@@ -15,7 +15,7 @@ description = "Async tokio client over the peer-side cleanup-on-disconnect primi
 # ADR 0017 sans-io / -live split does NOT apply (value-add is the lifecycle
 # contract, not BIF wrapping). ADR 0029 capability triplet applies: the
 # sans-io codec lives in erly-anchor; this crate is the tokio half.
-# See docs/crates/erly-anchor-tokio.md for scope, behavioural guarantees,
+# See docs/crates/erly-inspect.md for scope, behavioural guarantees,
 # and design notes.
 
 [dependencies]

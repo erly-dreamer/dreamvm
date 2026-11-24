@@ -11,7 +11,7 @@ description = "Blocking client for erlang:ports/0, erlang:port_info/1,2"
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-erldist-blocking (also layer 5) per ADR 0009. Sans-io rule: this
 # crate is I/O-allowed; std::net only, no tokio, no async-std.
-# See docs/crates/erly-port-info-blocking.md for scope, behavioural guarantees,
+# See docs/crates/erly-inspect.md for scope, behavioural guarantees,
 # and open questions.
 
 [dependencies]

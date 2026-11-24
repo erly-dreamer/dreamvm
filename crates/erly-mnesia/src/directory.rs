@@ -813,7 +813,7 @@ fn has_staging_suffix(name: &str) -> bool {
     // not classified as staging/temporary by OTP's suffix taxonomy.
     // The trailing "." (bare-dot files) is deferred -- it is in OTP's
     // list but its meaning in a forensic scan is ambiguous; see
-    // docs/crates/erly-mnesia.md Open Questions.
+    // docs/crates/erly-storage.md Open Questions.
     let suffixes = [".TMP", ".BUPTMP", ".RET", ".DMP"];
     suffixes.iter().any(|suffix| name.ends_with(suffix))
 }

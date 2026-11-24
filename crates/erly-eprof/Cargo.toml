@@ -11,7 +11,7 @@ description = "Read-only parser for OTP eprof analysis text files: typed per-pro
 # Layer 3 (see crates/xtask/src/main.rs::layer_map). Pure text parser;
 # `parse` is sans-io, `open` uses std::fs. Uses erly-symbols for Atom
 # and the Pid builder helper only. Public surface declared in
-# docs/crates/erly-eprof.md.
+# docs/crates/erly-trace.md.
 
 [features]
 # Optional serde derives on public types per ADR 0014. Off by

@@ -2,7 +2,7 @@
 //!
 //! This test closes the deferred entry
 //! "OTP-`inet_tls` inbound differential test" in
-//! `docs/crates/erly-node-blocking.md`.
+//! `docs/crates/dreamvm-core-actor.md`.
 //!
 //! The existing loopback test (`unit.rs::tls_inbound_peer_connected_event`)
 //! proved that a *Rust* TLS client can dial the node's TLS listener. This

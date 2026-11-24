@@ -10,7 +10,7 @@ description = "View over Erlang .appup release-upgrade term shapes."
 
 # Layer 3: appup view (see crates/xtask/src/main.rs::layer_map).
 # Sans-io per ADR 0002. Depends on erly-symbols (identity types) and
-# erly-etf (Term). Public surface declared in docs/crates/erly-appup.md.
+# erly-etf (Term). Public surface declared in docs/crates/erly-release.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

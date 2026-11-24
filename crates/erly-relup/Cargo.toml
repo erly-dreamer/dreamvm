@@ -12,7 +12,7 @@ description = "View over Erlang .relup release-upgrade script term shapes."
 # Same-layer DAG above erly-appup per ADR 0009.
 # Sans-io per ADR 0002. Depends on erly-symbols (identity types),
 # erly-etf (Term), and erly-appup (per-variant low-level types).
-# Public surface declared in docs/crates/erly-relup.md.
+# Public surface declared in docs/crates/erly-release.md.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

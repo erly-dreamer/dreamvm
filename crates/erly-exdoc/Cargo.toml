@@ -14,7 +14,7 @@ description = "Scanner for ExDoc module attributes in Elixir source."
 # a fixed grammar; the alternative (Module.get_attribute/2) would conflate
 # scanning with compile-time module-attribute evaluation. ADR 0010's
 # view-crate carve-out does not apply (view crates walk already-decoded
-# values). Public surface declared in docs/crates/erly-exdoc.md.
+# values). Public surface declared in docs/crates/erly-source.md.
 
 [dependencies]
 erly-source = { path = "../erly-source", version = "0.1.0" }

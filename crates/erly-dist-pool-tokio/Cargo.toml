@@ -11,7 +11,7 @@ description = "Tokio async multi-peer connection pool with reconnect, fan-out, a
 # Layer 6 per crates/xtask/src/main.rs::layer_map. Generic over
 # erly_erldist::AsyncAdapter; tokio async task-per-peer (default) and
 # multiplexed layouts per the Wave 3 concurrency buildout.
-# See docs/crates/erly-dist-pool-tokio.md for scope, layouts, and design.
+# See docs/crates/erly-dist.md for scope, layouts, and design.
 
 [features]
 default = []

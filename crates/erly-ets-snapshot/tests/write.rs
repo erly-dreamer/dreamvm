@@ -208,11 +208,12 @@ main([File]) ->
         std::env::temp_dir().join(format!("erly_gold_{}.escript", std::process::id()));
     std::fs::write(&script_path, script).expect("write escript");
 
-    let out = Command::new("escript")
+    let out = Command::new("mise")
+        .args(["exec", "--", "escript"])
         .arg(&script_path)
         .arg(&tmp)
         .output()
-        .expect("run escript");
+        .expect("run escript via mise");
 
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&script_path);
@@ -234,7 +235,11 @@ main([File]) ->
 
 fn which_escript() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    let has_escript = std::env::split_paths(&path)
         .map(|p| p.join("escript"))
-        .find(|p| p.is_file())
+        .any(|p| p.is_file());
+    let has_mise = std::env::split_paths(&path)
+        .map(|p| p.join("mise"))
+        .find(|p| p.is_file());
+    has_escript.then_some(has_mise).flatten()
 }

@@ -11,7 +11,7 @@ description = "Async RPC driver wrapping the sans-io erly-rpc state machine over
 # Layer 5: async driver over erly-rpc (layer 4) and erly-erldist (layer 4).
 # Same-layer DAG with erly-rpc-blocking (also layer 5) per ADR 0009.
 # Sans-io rule: tokio only for async I/O; the Rpc state machine stays sans-io.
-# See docs/crates/erly-rpc-tokio.md for scope and open questions.
+# See docs/crates/erly-dist.md for scope and open questions.
 
 [dependencies]
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }

@@ -2483,7 +2483,7 @@ fn on_disconnect_drains_erpc_pendings_and_clears_indices() {
 // ---------------------------------------------------------------------------
 // MONITOR_P against self_pid -> auto-reply MONITOR_P_EXIT { noproc }
 //
-// Pinned by docs/upstream-footguns.md "Synthesised self_pid + peer
+// Pinned by docs/process/upstream-footguns.md "Synthesised self_pid + peer
 // `io:format` hangs forever". OTP runtime fires `MONITOR_P_EXIT` with
 // reason `noproc` for any monitor against a non-existent local pid
 // (`erts/emulator/beam/dist.c:2340-2411`, `am_noproc` path). We mirror

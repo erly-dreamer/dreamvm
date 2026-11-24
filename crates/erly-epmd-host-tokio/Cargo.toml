@@ -9,7 +9,7 @@ publish.workspace = true
 description = "Tokio TCP listener driving the EPMD host daemon."
 
 # Layer 5: async adapter over erly-epmd-host-core (layer 4). Tokio-only;
-# sibling of erly-epmd-tokio. See docs/crates/erly-epmd-host-tokio.md.
+# sibling of erly-epmd-tokio. See docs/crates/erly-epmd.md.
 
 [dependencies]
 erly-epmd-host-core = { path = "../erly-epmd-host-core", version = "0.1.0" }

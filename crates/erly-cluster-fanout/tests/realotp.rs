@@ -41,7 +41,7 @@ use erly_symbols::NodeName;
 // reduced to ~20%; 60s has held clean across runs. The value is a
 // per-RPC ceiling -- happy-path tests still finish in ~6-10s; the budget
 // only opens up under measurable stress.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_secs(30);
 const SHORT_TICK: Duration = Duration::from_millis(50);
 
 // ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@ description = "Synchronous TCP adapter for the erly-epmd EPMD client (std-only, 
 
 # Layer 5: adapter over erly-epmd (layer 3).
 # Sans-io rule: std::net only; no tokio, mio, async-std, socket2.
-# See docs/crates/erly-epmd-blocking.md for scope, lifecycle, and open questions.
+# See docs/crates/erly-epmd.md for scope, lifecycle, and open questions.
 
 [dependencies]
 erly-epmd = { path = "../erly-epmd", version = "0.1.0" }

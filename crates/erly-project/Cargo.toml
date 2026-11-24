@@ -11,7 +11,7 @@ description = "Mix / rebar3 / Gleam project layout discovery for BEAM tool build
 # Layer 3: project introspection (see crates/xtask/src/main.rs::layer_map).
 # I/O-allowed at this layer; no subprocess invocation. No async, no salsa.
 # Sans-io at the foundation layers is preserved: this crate consumes only
-# std + toml + thiserror. Public surface declared in docs/crates/erly-project.md.
+# std + toml + thiserror. Public surface declared in docs/crates/erly-release.md.
 
 [dependencies]
 toml = { workspace = true }

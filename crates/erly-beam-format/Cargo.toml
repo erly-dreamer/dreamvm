@@ -14,7 +14,7 @@ description = "BEAM IFF container reader and writer for the erly toolbox."
 # per ADR 0002 (in spirit, although this is not a protocol
 # crate). No salsa per ADR 0003. Identity types come from
 # `erly-symbols` per ADR 0004. Surface declared in
-# `docs/crates/erly-beam-format.md`.
+# `docs/crates/erly-beam.md`.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

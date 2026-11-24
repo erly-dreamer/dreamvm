@@ -16,7 +16,7 @@ description = "Async tokio client for BEAM native-path coverage (OTP 27+ JIT-lev
 #
 # v0.1 scope: native-path single-peer async session only.
 # Form-patch path and ClusterCoverSession are deferred (see scope doc).
-# See docs/crates/erly-cover-tokio.md for scope, behavioural guarantees,
+# See docs/crates/erly-inspect.md for scope, behavioural guarantees,
 # and design notes.
 
 [dependencies]

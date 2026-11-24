@@ -109,7 +109,7 @@
 // loads PEM material at startup. Their private load/parse helpers have no
 // in-tree caller outside those constructors, hence the crate-level allow.
 // The eligibility for removing this allow is documented in the scope doc's
-// Deferred section (`docs/crates/erly-erldist-tls-tokio.md`, "File-based TLS
+// Deferred section (`docs/crates/erly-dist.md`, "File-based TLS
 // config helpers" entry).
 #![allow(dead_code, unused_imports)]
 

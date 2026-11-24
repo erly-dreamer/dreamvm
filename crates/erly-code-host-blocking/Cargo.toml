@@ -9,7 +9,7 @@ publish.workspace = true
 description = "code_server host for erly-node-blocking: responds to peer code:get_object_code queries against a consumer-supplied module table."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-code-host-core (8)
-# and erly-node-blocking (7). See docs/crates/erly-code-host-blocking.md.
+# and erly-node-blocking (7). See docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-code-host-core = { path = "../erly-code-host-core", version = "0.1.0" }

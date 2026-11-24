@@ -11,7 +11,7 @@ description = "Test-only harness for spawning ephemeral epmd + erl pairs in erly
 # Test-only crate; not in `crates/xtask/src/main.rs::layer_map`. Excluded
 # in `cmd_check_layers`'s exclusion set alongside `xtask`. Consumers depend
 # on this crate via `[dev-dependencies]` only.
-# See docs/crates/erly-otp-harness.md for scope, behavioural guarantees,
+# See docs/crates/dreamvm-test-harness.md for scope, behavioural guarantees,
 # and open questions.
 
 [features]

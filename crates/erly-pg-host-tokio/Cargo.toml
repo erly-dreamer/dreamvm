@@ -10,7 +10,7 @@ description = "Tokio-runtime bridge for the substrate-generic pg scope host."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-pg-host-core (8),
 # erly-node-tokio (7), and erly-node-substrate (6). See
-# docs/crates/erly-pg-host-tokio.md.
+# docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-pg-host-core = { path = "../erly-pg-host-core", version = "0.1.0" }

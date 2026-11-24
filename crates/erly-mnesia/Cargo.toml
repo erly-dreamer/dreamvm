@@ -10,7 +10,7 @@ description = "Read-only reader for an offline mnesia data directory (schema.DAT
 
 # Layer 3 (see crates/xtask/src/main.rs::layer_map). Layer-3 composition
 # crate; per-file parsers are sans-io, the directory walker uses std::fs.
-# Public surface declared in docs/crates/erly-mnesia.md.
+# Public surface declared in docs/crates/erly-storage.md.
 
 [dependencies]
 erly-dets = { path = "../erly-dets", version = "0.1.0" }

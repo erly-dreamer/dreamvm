@@ -10,7 +10,7 @@ description = "Substrate-generic erpc spawn-request decode and envelope-build lo
 
 # Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
 # depends on erly-node-substrate (layer 6) + erly-symbols + erly-etf,
-# never on a concrete Node. See docs/crates/erly-erpc-host-core.md.
+# never on a concrete Node. See docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }

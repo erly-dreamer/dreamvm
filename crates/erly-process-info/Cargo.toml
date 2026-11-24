@@ -10,7 +10,7 @@ description = "Sans-io codec over erlang:process_info/1,2 and erlang:processes/0
 
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-rpc per ADR 0009. Sans-io per ADR 0002.
-# See docs/crates/erly-process-info.md for scope and open questions.
+# See docs/crates/erly-inspect.md for scope and open questions.
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

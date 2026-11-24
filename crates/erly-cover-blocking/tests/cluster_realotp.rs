@@ -59,9 +59,10 @@ use erly_symbols::{Atom, NodeName};
 /// Serialise tests in this binary: at most one three-node test runs at a time.
 static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
-/// Per-RPC deadline: 60s rather than the 15s baseline; three-BEAM tests
-/// CPU-starve under workspace-parallel preflight load.
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-RPC deadline: 30s rather than the 15s baseline; three-BEAM tests
+/// CPU-starve under workspace-parallel preflight load while keeping sequential
+/// survey phases strictly below nextest's 180s cap.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 const SHORT_TICK: Duration = Duration::from_millis(50);
 

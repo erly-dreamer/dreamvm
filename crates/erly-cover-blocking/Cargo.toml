@@ -14,7 +14,7 @@ description = "Blocking runtime control plane for BEAM coverage (native OTP 27+ 
 # The BIF codec lives in erly-cover (sans-io); this crate composes
 # erly-anchor, erly-rpc, erly-cluster-fanout, erly-dist-pool-blocking, and
 # erly-erl-rewrite into the consumer-facing session surface.
-# See docs/crates/erly-cover-blocking.md for scope, behavioural guarantees,
+# See docs/crates/erly-inspect.md for scope, behavioural guarantees,
 # path selection logic, and design notes.
 
 [dependencies]

@@ -10,7 +10,7 @@ description = "code_server host for erly-node-tokio: responds to peer code:get_o
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-code-host-core (8),
 # erly-node-tokio (7), and erly-node-substrate (6). See
-# docs/crates/erly-code-host-tokio.md.
+# docs/crates/dreamvm-core-actor.md.
 
 [dependencies]
 erly-code-host-core = { path = "../erly-code-host-core", version = "0.1.0" }
