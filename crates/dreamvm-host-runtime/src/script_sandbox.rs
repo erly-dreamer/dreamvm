@@ -1019,13 +1019,13 @@ impl ScriptSandbox {
 
         match step {
             ClusterFuelStep::FuelExhausted { .. } => {
-                self.reap_actor(pid);
+                self.cleanup_failed_call(pid);
                 Err(ScriptEvalError::FuelExhausted {
                     budget_reds: max_fuel_reds,
                 })
             }
             ClusterFuelStep::QuotaTerminated { .. } => {
-                self.reap_actor(pid);
+                self.cleanup_failed_call(pid);
                 if hit_atom_exhaust {
                     Err(ScriptEvalError::AtomLimitExceeded)
                 } else {
@@ -1033,7 +1033,7 @@ impl ScriptSandbox {
                 }
             }
             ClusterFuelStep::Halted { status, .. } => {
-                self.reap_actor(pid);
+                self.cleanup_failed_call(pid);
                 let mut owner = RegionOwner::with_literals(32, 0, cs.global_literals());
                 let halt_atom = RawWord::atom(atoms.intern("halt"));
                 let code_word = RawWord::small(i64::from(status));
@@ -1066,7 +1066,7 @@ impl ScriptSandbox {
                     .sim_cluster_mut()
                     .and_then(|sim| sim.take_completed_record(pid));
                 let Some(rec) = rec else {
-                    self.reap_actor(pid);
+                    self.cleanup_failed_call(pid);
                     return Err(ScriptEvalError::FuelExhausted {
                         budget_reds: max_fuel_reds,
                     });
@@ -1181,6 +1181,13 @@ impl ScriptSandbox {
             det_args.push(DetachedTerm::from_owner(&mut owner, w));
         }
         Ok(det_args)
+    }
+
+    fn cleanup_failed_call(&mut self, pid: RawWord) {
+        self.reap_actor(pid);
+        if self.policy().surface != SandboxSurface::PureScript {
+            self.reset_heap();
+        }
     }
 
     fn reap_actor(&mut self, pid: RawWord) {

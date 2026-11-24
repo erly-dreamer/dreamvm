@@ -1414,7 +1414,7 @@ impl Drop for NativeActorPool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fiber", feature = "tokio"))]
 mod tests {
     use std::sync::mpsc;
     use std::time::Duration;

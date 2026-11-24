@@ -4632,6 +4632,7 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "jit")]
     use std::sync::Mutex;
 
     use super::*;
@@ -4656,6 +4657,7 @@ mod tests {
         CodePath::from_dirs(dirs)
     }
 
+    #[cfg(feature = "jit")]
     /// Boots `vm` through OTP's `init:boot/1` with `erl`'s leading flags, the
     /// `no_dot_erlang` boot script, `-noshell`, and `args`, then runs it to its halt.
     fn boot_erl_until_halt(vm: &mut CoreVm, otp_root: &Path, args: &[String]) -> Option<i32> {

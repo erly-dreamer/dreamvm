@@ -735,6 +735,33 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
+    let beam_core_clippy_status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "clippy",
+            "--frozen",
+            "-p",
+            "dreamvm-host-runtime",
+            "-p",
+            "dreamvm",
+            "--no-default-features",
+            "--features",
+            "beam-core",
+            "--lib",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .status()
+        .map_err(|error| format!("failed to lint the beam-core SDK facade: {error}"))?;
+    if !beam_core_clippy_status.success() {
+        return Err(format!(
+            "beam-core SDK facade lint failed (exit {})",
+            beam_core_clippy_status.code().unwrap_or(-1)
+        ));
+    }
+
     let host_runtime_status = Command::new("cargo")
         .current_dir(&root.workspace_root)
         .env("CARGO_TARGET_DIR", root.target_directory.as_str())

@@ -613,6 +613,7 @@ mod tests {
             assert!(report.matrix.registered_native_bifs >= 300);
             assert!(report.matrix.native_bif_modules >= 20);
             assert!(report.matrix.dreamvm_extension_bifs >= 6);
+            #[cfg(feature = "crypto")]
             assert_eq!(
                 report.capabilities.c_openssl,
                 dreamvm_bif_crypto::C_OPENSSL_ENABLED

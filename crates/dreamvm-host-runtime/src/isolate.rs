@@ -888,7 +888,7 @@ impl SignedCodeVerifier {
         #[cfg(not(feature = "crypto"))]
         {
             let _ = (mod_name, candidate_bytes);
-            return false;
+            false
         }
         #[cfg(feature = "crypto")]
         {
