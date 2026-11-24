@@ -12807,6 +12807,46 @@ impl SimCluster {
         self.default_gates.store(gates, Ordering::Release);
     }
 
+    /// Installs a host-enforced [`dreamvm_core_bif::SandboxPolicy`] on this cluster's `CodeServer`.
+    pub fn set_sandbox_policy(&self, policy: dreamvm_core_bif::SandboxPolicy) {
+        self.code_server.set_sandbox_policy(policy);
+    }
+
+    /// Installs a monotonic [`dreamvm_core_bif::SandboxSurface`] on this cluster's `CodeServer`.
+    pub fn set_sandbox_surface(&self, surface: dreamvm_core_bif::SandboxSurface) {
+        self.code_server.set_sandbox_surface(surface);
+    }
+
+    /// Returns the cluster's active [`dreamvm_core_bif::SandboxPolicy`].
+    #[must_use]
+    pub fn sandbox_policy(&self) -> dreamvm_core_bif::SandboxPolicy {
+        self.code_server.sandbox_policy()
+    }
+
+    /// Validates `preemption` against the active [`dreamvm_core_bif::SandboxPolicy`] and fuel state.
+    pub fn validate_fuel_and_preemption(
+        &self,
+        preemption: dreamvm_core_actor::SlicePreemptionPolicy,
+        has_fuel: bool,
+    ) -> Result<(), dreamvm_core_bif::SandboxPolicyError> {
+        self.code_server.sandbox_policy().validate_preemption(
+            preemption == dreamvm_core_actor::SlicePreemptionPolicy::Cooperative,
+            has_fuel,
+        )
+    }
+
+    /// Checked variant of [`SimCluster::run_with_fuel_and_quota`] rejecting
+    /// `SlicePreemptionPolicy::Cooperative` with finite fuel below `TrustedNode`.
+    pub fn run_with_fuel_and_policy<'a>(
+        &mut self,
+        max_reds: u64,
+        preemption: dreamvm_core_actor::SlicePreemptionPolicy,
+        custom_beam: Option<&mut CustomBeamFn<'a>>,
+    ) -> Result<ClusterFuelStep, dreamvm_core_bif::SandboxPolicyError> {
+        self.validate_fuel_and_preemption(preemption, true)?;
+        Ok(self.run_with_fuel_and_quota(max_reds, custom_beam))
+    }
+
     /// Reseeds the cluster's `SplitMix64` scheduler selection PRNG (used by `CoreVm::from_snapshot`
     /// so cloned runtime instances never share identical PRNG sequences unless `DeterministicSim` is set).
     pub fn reseed_rng(&mut self, seed: u64) {
@@ -12830,6 +12870,11 @@ impl SimCluster {
         max_reds: u64,
         mut custom_beam: Option<&mut CustomBeamFn<'a>>,
     ) -> ClusterFuelStep {
+        let max_reds = self
+            .code_server
+            .sandbox_policy()
+            .max_fuel
+            .map_or(max_reds, |cap| max_reds.min(cap));
         let mut consumed: u64 = 0;
         let mut timer_advances = 0usize;
         let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
@@ -13936,9 +13981,14 @@ impl SimCluster {
 
             let pick = (self.next_u64() as usize) % ready_scheds.len();
             let sched_idx = ready_scheds[pick];
-            if self.shards[sched_idx]
-                .step_one_turn_with(reduction_budget, custom_beam.as_deref_mut())
-            {
+            let effective_budget = if self.code_server.is_sandbox_trusted() {
+                reduction_budget
+            } else {
+                reduction_budget.clamp(1, 4_000)
+            };
+            let stepped = self.shards[sched_idx]
+                .step_one_turn_with(effective_budget, custom_beam.as_deref_mut());
+            if stepped {
                 turns += 1;
                 if let Some(code) = self.shards[sched_idx].halt_status {
                     self.halt_status = Some(code);
@@ -14908,6 +14958,38 @@ impl MultiSchedulerPool {
 
     pub fn set_default_gates(&self, gates: u32) {
         self.default_gates.store(gates, Ordering::Release);
+    }
+
+    /// Installs a host-enforced [`dreamvm_core_bif::SandboxPolicy`] on the pool's `CodeServer`
+    /// and notifies all worker shards.
+    pub fn set_sandbox_policy(&self, policy: dreamvm_core_bif::SandboxPolicy) {
+        self.mutate_code_server(|cs| cs.set_sandbox_policy_mut(policy));
+    }
+
+    /// Installs a monotonic [`dreamvm_core_bif::SandboxSurface`] on the pool's `CodeServer`.
+    pub fn set_sandbox_surface(&self, surface: dreamvm_core_bif::SandboxSurface) {
+        self.mutate_code_server(|cs| cs.set_sandbox_surface_mut(surface));
+    }
+
+    /// Returns the pool's active [`dreamvm_core_bif::SandboxPolicy`].
+    #[must_use]
+    pub fn sandbox_policy(&self) -> dreamvm_core_bif::SandboxPolicy {
+        self.latest_code_server().sandbox_policy()
+    }
+
+    /// Validates `preemption` against the pool's active [`dreamvm_core_bif::SandboxPolicy`]
+    /// and fuel setting.
+    pub fn validate_fuel_and_preemption(
+        &self,
+        preemption: dreamvm_core_actor::SlicePreemptionPolicy,
+        has_fuel: bool,
+    ) -> Result<(), dreamvm_core_bif::SandboxPolicyError> {
+        self.latest_code_server()
+            .sandbox_policy()
+            .validate_preemption(
+                preemption == dreamvm_core_actor::SlicePreemptionPolicy::Cooperative,
+                has_fuel,
+            )
     }
 
     pub fn spawn_beam_mfa(&self, mod_name: &str, fun_name: &str, args: &[DetachedTerm]) -> RawWord {

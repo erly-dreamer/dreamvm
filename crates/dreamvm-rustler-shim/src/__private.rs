@@ -1174,6 +1174,8 @@ mod tests {
                 resources,
                 persistent_terms: &persistent_terms,
                 schedulers: 1,
+                sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
+                bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
                 bad_culprit: RawWord::nil(),
             };
             let bif_args: Vec<BifVal<'_>> = args

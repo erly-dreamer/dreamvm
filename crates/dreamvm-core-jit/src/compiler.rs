@@ -555,6 +555,7 @@ pub struct JitCompiler {
     isa: OwnedTargetIsa,
     want_disasm: bool,
     preemption_enabled: bool,
+    sandbox_surface: dreamvm_core_code::SandboxSurface,
     perf_profiler: Option<Arc<Mutex<crate::perf_jit::PerfJitProfiler>>>,
 }
 
@@ -586,6 +587,7 @@ impl JitCompiler {
             isa,
             want_disasm,
             preemption_enabled,
+            sandbox_surface: dreamvm_core_code::SandboxSurface::TrustedNode,
             perf_profiler: None,
         })
     }
@@ -613,6 +615,7 @@ impl JitCompiler {
             isa,
             want_disasm,
             preemption_enabled,
+            sandbox_surface: dreamvm_core_code::SandboxSurface::TrustedNode,
             perf_profiler: None,
         })
     }
@@ -640,6 +643,7 @@ impl JitCompiler {
             isa,
             want_disasm,
             preemption_enabled,
+            sandbox_surface: dreamvm_core_code::SandboxSurface::TrustedNode,
             perf_profiler: None,
         })
     }
@@ -648,6 +652,20 @@ impl JitCompiler {
     pub fn with_preemption(mut self, preemption_enabled: bool) -> Self {
         self.preemption_enabled = preemption_enabled;
         self
+    }
+
+    /// Configures the [`dreamvm_core_code::SandboxSurface`] used for lowering inline BIFs
+    /// (`InlineBifKind::Self0`, `InlineBifKind::Node0`).
+    #[must_use]
+    pub fn with_sandbox_surface(mut self, surface: dreamvm_core_code::SandboxSurface) -> Self {
+        self.sandbox_surface = surface;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn sandbox_surface(&self) -> dreamvm_core_code::SandboxSurface {
+        self.sandbox_surface
     }
 
     #[inline]
@@ -811,6 +829,7 @@ impl JitCompiler {
 
         let entry_call_conv = target_call_conv(self.isa.triple());
         let preemption_enabled = self.preemption_enabled;
+        let sandbox_surface = self.sandbox_surface;
         let sig_entry = make_entry_call_sig(entry_call_conv);
 
         std::thread_local! {
@@ -945,7 +964,7 @@ impl JitCompiler {
         let (mut inline_fast_ops, mut helper_callouts_emitted) = TLS_FB_CTX.with(|cell| {
             let mut fb_ctx = cell.borrow_mut();
             let mut bx = FunctionBuilder::new(&mut entry_func, &mut fb_ctx);
-            let counts = lower_pc_range(
+            let counts = lower_pc_range_with_sandbox(
                 &mut bx,
                 module,
                 range_start,
@@ -961,6 +980,7 @@ impl JitCompiler {
                 literal_words,
                 entry_call_conv,
                 preemption_enabled,
+                sandbox_surface,
             );
             bx.finalize();
             counts
@@ -991,7 +1011,7 @@ impl JitCompiler {
             let (f_fast_ops, f_callouts) = TLS_FB_CTX.with(|cell| {
                 let mut fb_ctx = cell.borrow_mut();
                 let mut bx = FunctionBuilder::new(&mut ffunc, &mut fb_ctx);
-                let counts = lower_pc_range(
+                let counts = lower_pc_range_with_sandbox(
                     &mut bx,
                     module,
                     f_start,
@@ -1007,6 +1027,7 @@ impl JitCompiler {
                     literal_words,
                     entry_call_conv,
                     preemption_enabled,
+                    sandbox_surface,
                 );
                 bx.finalize();
                 counts
@@ -1065,6 +1086,7 @@ impl JitCompiler {
             inline_fast_ops,
             helper_callouts_emitted,
             fast_func_offsets,
+            sandbox_surface: self.sandbox_surface,
         })
     }
 }
@@ -3910,6 +3932,7 @@ struct LowerState<'m> {
     range_end: usize,
     pinned_x_count: usize,
     preemption_enabled: bool,
+    sandbox_surface: dreamvm_core_code::SandboxSurface,
     val_actor: Value,
     val_ctx: Value,
     val_self_mod32: Value,
@@ -5352,6 +5375,45 @@ pub(crate) fn lower_pc_range(
     entry_call_conv: CallConv,
     preemption_enabled: bool,
 ) -> (usize, usize) {
+    lower_pc_range_with_sandbox(
+        bx,
+        module,
+        range_start,
+        range_end,
+        fast_by_entry_pc,
+        fast_func_spec,
+        predeclared_fast_callees,
+        predeclared_closed_ext,
+        frozen_atom_limit,
+        float_atom_id,
+        phash2_atom_id,
+        atoms,
+        literal_words,
+        entry_call_conv,
+        preemption_enabled,
+        dreamvm_core_code::SandboxSurface::TrustedNode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_pc_range_with_sandbox(
+    bx: &mut FunctionBuilder<'_>,
+    module: &CodeModule,
+    range_start: usize,
+    range_end: usize,
+    fast_by_entry_pc: &HashMap<u32, (usize, u8, Option<PureBaseClause>)>,
+    fast_func_spec: Option<(u32, u8)>,
+    predeclared_fast_callees: Option<FastCalleeMap>,
+    predeclared_closed_ext: Option<ClosedExtCalleeMap>,
+    frozen_atom_limit: Option<u32>,
+    float_atom_id: Option<u32>,
+    phash2_atom_id: Option<u32>,
+    atoms: Option<&AtomTable>,
+    literal_words: Option<&[RawWord]>,
+    entry_call_conv: CallConv,
+    preemption_enabled: bool,
+    sandbox_surface: dreamvm_core_code::SandboxSurface,
+) -> (usize, usize) {
     let lit_words: &[RawWord] = literal_words.unwrap_or(&module.literal_pool[..]);
     let (pinned_x_count, uses_floats) =
         scan_unit_reg_needs(module, range_start, range_end, float_atom_id);
@@ -5833,6 +5895,7 @@ pub(crate) fn lower_pc_range(
         range_end,
         pinned_x_count,
         preemption_enabled,
+        sandbox_surface,
         val_actor,
         val_ctx,
         val_self_mod32,
@@ -14288,6 +14351,12 @@ impl<'m> LowerState<'m> {
                     };
                     match inline_kind {
                         InlineBifKind::Self0 => {
+                            if !self.sandbox_surface.allows_self() {
+                                let cont_blk = bx.create_block();
+                                emit_slow(self, bx, cont_blk);
+                                bx.switch_to_block(cont_blk);
+                                return false;
+                            }
                             let pid = bx.ins().load(
                                 types::I64,
                                 MemFlags::trusted(),
@@ -14299,6 +14368,12 @@ impl<'m> LowerState<'m> {
                             return false;
                         }
                         InlineBifKind::Node0 => {
+                            if !self.sandbox_surface.allows_node() {
+                                let cont_blk = bx.create_block();
+                                emit_slow(self, bx, cont_blk);
+                                bx.switch_to_block(cont_blk);
+                                return false;
+                            }
                             let node = bx.ins().load(
                                 types::I64,
                                 MemFlags::trusted(),
@@ -16849,6 +16924,7 @@ impl<'m> LowerState<'m> {
 #[cfg(feature = "jit")]
 pub struct JitEngine {
     compiler: Arc<JitCompiler>,
+    sandbox_compilers: [Option<Arc<JitCompiler>>; 5],
     compiled_by_id: HashMap<u32, Arc<CompiledModule>>,
     compiled_funcs: HashMap<(u32, usize), Arc<CompiledModule>>,
 }
@@ -16863,14 +16939,77 @@ impl JitEngine {
         want_disasm: bool,
         preemption_enabled: bool,
     ) -> Result<Self, JitCompileError> {
+        Self::new_with_sandbox(
+            want_disasm,
+            preemption_enabled,
+            dreamvm_core_code::SandboxSurface::TrustedNode,
+        )
+    }
+
+    /// Creates a [`JitEngine`] with explicit preemption mode and [`dreamvm_core_code::SandboxSurface`].
+    pub fn new_with_sandbox(
+        want_disasm: bool,
+        preemption_enabled: bool,
+        sandbox_surface: dreamvm_core_code::SandboxSurface,
+    ) -> Result<Self, JitCompileError> {
         Ok(Self {
-            compiler: Arc::new(JitCompiler::new_host_with_preemption(
-                want_disasm,
-                preemption_enabled,
-            )?),
+            compiler: Arc::new(
+                JitCompiler::new_host_with_preemption(want_disasm, preemption_enabled)?
+                    .with_sandbox_surface(sandbox_surface),
+            ),
+            sandbox_compilers: [None, None, None, None, None],
             compiled_by_id: HashMap::new(),
             compiled_funcs: HashMap::new(),
         })
+    }
+
+    #[must_use]
+    pub fn with_sandbox_surface(mut self, surface: dreamvm_core_code::SandboxSurface) -> Self {
+        let mut inner = JitCompiler::new_host_with_preemption(
+            self.compiler.want_disasm,
+            self.compiler.preemption_enabled,
+        )
+        .unwrap_or_else(|_| panic!("host ISA initialized"))
+        .with_sandbox_surface(surface);
+        if let Some(p) = &self.compiler.perf_profiler {
+            inner.set_perf_profiler(Arc::clone(p));
+        }
+        self.compiler = Arc::new(inner);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn sandbox_surface(&self) -> dreamvm_core_code::SandboxSurface {
+        self.compiler.sandbox_surface()
+    }
+
+    fn compiler_for_surface(
+        &mut self,
+        surface: dreamvm_core_code::SandboxSurface,
+    ) -> Result<Arc<JitCompiler>, JitCompileError> {
+        let eff = match (surface as u8).min(self.compiler.sandbox_surface() as u8) {
+            v if v == self.compiler.sandbox_surface() as u8 => {
+                return Ok(Arc::clone(&self.compiler));
+            }
+            v => dreamvm_core_code::SandboxSurface::from_u8(v)
+                .unwrap_or(dreamvm_core_code::SandboxSurface::PureScript),
+        };
+        let slot = &mut self.sandbox_compilers[eff as usize];
+        if let Some(c) = slot {
+            return Ok(Arc::clone(c));
+        }
+        let mut c = JitCompiler::new_host_with_preemption(
+            self.compiler.want_disasm,
+            self.compiler.preemption_enabled,
+        )?
+        .with_sandbox_surface(eff);
+        if let Some(p) = &self.compiler.perf_profiler {
+            c.set_perf_profiler(Arc::clone(p));
+        }
+        let arc = Arc::new(c);
+        *slot = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     #[inline]
@@ -16885,6 +17024,7 @@ impl JitEngine {
     ) -> Result<Self, JitCompileError> {
         Ok(Self {
             compiler: Arc::new(JitCompiler::new_host(want_disasm)?.with_perf_profiler(profiler)),
+            sandbox_compilers: [None, None, None, None, None],
             compiled_by_id: HashMap::new(),
             compiled_funcs: HashMap::new(),
         })
@@ -16925,7 +17065,8 @@ impl JitEngine {
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
         let lits = code_server.global_literals();
-        self.get_or_compile_module(mod_id, module, atoms, Some(&lits))
+        let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
+        self.get_or_compile_module_with(mod_id, module, &compiler, atoms, Some(&lits))
     }
 
     /// Compiles a single BEAM function `func_idx` of `mod_id` and publishes its RX entry pointer
@@ -16950,7 +17091,15 @@ impl JitEngine {
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
         let lits = code_server.global_literals();
-        self.get_or_compile_func_module(mod_id, module, func_idx, atoms, Some(&lits))
+        let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
+        self.get_or_compile_func_module_with(
+            mod_id,
+            module,
+            func_idx,
+            &compiler,
+            atoms,
+            Some(&lits),
+        )
     }
 
     /// Compiles the appropriate unit covering `pc` (whole-module for `<= 512` insns or any module
@@ -16975,46 +17124,63 @@ impl JitEngine {
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
         let lits = code_server.global_literals();
+        let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
         if module.uses_whole_module_jit()
             || module
                 .module_rx_entry_ptr
                 .load(core::sync::atomic::Ordering::Acquire)
                 != 0
         {
-            self.get_or_compile_module(mod_id, module, atoms, Some(&lits))
+            self.get_or_compile_module_with(mod_id, module, &compiler, atoms, Some(&lits))
         } else {
             let func_idx = module
                 .func_slot_index_containing_pc(pc)
                 .ok_or(JitCompileError::NotAdmitted { insns: 0 })?;
-            self.get_or_compile_func_module(mod_id, module, func_idx, atoms, Some(&lits))
+            self.get_or_compile_func_module_with(
+                mod_id,
+                module,
+                func_idx,
+                &compiler,
+                atoms,
+                Some(&lits),
+            )
         }
     }
 
     /// Compiles `module` (registered as `mod_id`) as a whole-module unit unless already compiled
     /// for this exact `CodeModule`, and publishes its native entry so interpreter turns switch to it.
-    fn get_or_compile_module(
+    fn get_or_compile_module_with(
         &mut self,
         mod_id: u32,
         module: &CodeModule,
+        compiler: &JitCompiler,
         atoms: Option<&AtomTable>,
         literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
-        if let Some(any_arc) = module.jit_keepalive.get()
+        if module
+            .module_rx_entry_ptr
+            .load(core::sync::atomic::Ordering::Acquire)
+            != 0
+            && let Some(any_arc) = module.jit_keepalive.get()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
+            && existing.sandbox_surface == compiler.sandbox_surface()
         {
             self.compiled_by_id.insert(mod_id, Arc::clone(&existing));
             return Ok(existing);
+        }
+        if !compiler.sandbox_surface().allows_self()
+            && let Some(existing) = self.compiled_by_id.get(&mod_id)
+            && existing.sandbox_surface == compiler.sandbox_surface()
+        {
+            return Ok(Arc::clone(existing));
         }
         if module.insns.len() > JIT_FUNC_INSN_LIMIT || !module.debug_line_sites.is_empty() {
             return Err(JitCompileError::NotAdmitted {
                 insns: module.insns.len(),
             });
         }
-        let compiled = Arc::new(self.compiler.compile_module_with_context(
-            module,
-            atoms,
-            literal_words,
-        )?);
+        let compiled =
+            Arc::new(compiler.compile_module_with_context(module, atoms, literal_words)?);
         let rx_addr = compiled
             .artifact
             .entry_rx_addr(0)
@@ -17026,29 +17192,46 @@ impl JitEngine {
         Ok(compiled)
     }
 
-    fn get_or_compile_func_module(
+    fn get_or_compile_func_module_with(
         &mut self,
         mod_id: u32,
         module: &CodeModule,
         func_idx: usize,
+        compiler: &JitCompiler,
         atoms: Option<&AtomTable>,
         literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
-        if let Some(any_arc) = module.jit_keepalive.get()
+        if module
+            .module_rx_entry_ptr
+            .load(core::sync::atomic::Ordering::Acquire)
+            != 0
+            && let Some(any_arc) = module.jit_keepalive.get()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
+            && existing.sandbox_surface == compiler.sandbox_surface()
         {
             self.compiled_funcs.retain(|&(m, _), _| m != mod_id);
             self.compiled_by_id.insert(mod_id, Arc::clone(&existing));
             return Ok(existing);
         }
-        if let Some(ka) = module.func_jit_keepalives.get(func_idx)
+        if module
+            .func_jit_slots
+            .get(func_idx)
+            .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) != 0)
+            && let Some(ka) = module.func_jit_keepalives.get(func_idx)
             && let Some(any_arc) = ka.get()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
+            && existing.sandbox_surface == compiler.sandbox_surface()
         {
             self.compiled_by_id.remove(&mod_id);
             self.compiled_funcs
                 .insert((mod_id, func_idx), Arc::clone(&existing));
             return Ok(existing);
+        }
+        if !compiler.sandbox_surface().allows_self()
+            && let Some(existing) = self.compiled_funcs.get(&(mod_id, func_idx))
+            && existing.sandbox_surface == compiler.sandbox_surface()
+        {
+            return Ok(Arc::clone(existing));
         }
         if !admits_function(module, func_idx) {
             module.mark_func_jit_refused(func_idx);
@@ -17057,18 +17240,14 @@ impl JitEngine {
                 .map_or(0, |(s, e)| e.saturating_sub(s));
             return Err(JitCompileError::NotAdmitted { insns });
         }
-        let compiled = match self.compiler.compile_function_with_context(
-            module,
-            func_idx,
-            atoms,
-            literal_words,
-        ) {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                module.mark_func_jit_refused(func_idx);
-                return Err(e);
-            }
-        };
+        let compiled =
+            match compiler.compile_function_with_context(module, func_idx, atoms, literal_words) {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    module.mark_func_jit_refused(func_idx);
+                    return Err(e);
+                }
+            };
         let rx_addr = compiled
             .artifact
             .entry_rx_addr(0)
@@ -17942,6 +18121,7 @@ struct CompileJob {
     claim: JitTierClaim,
     unit_insns: usize,
     literals: dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    sandbox_surface: dreamvm_core_code::SandboxSurface,
 }
 
 #[cfg(feature = "jit")]
@@ -18181,11 +18361,28 @@ impl SharedJitEngine {
         want_disasm: bool,
         preemption_enabled: bool,
     ) -> Result<Self, JitCompileError> {
-        let jit_engine = JitEngine::new_with_preemption(want_disasm, preemption_enabled)?;
+        Self::new_with_sandbox(
+            want_disasm,
+            preemption_enabled,
+            dreamvm_core_code::SandboxSurface::TrustedNode,
+        )
+    }
+
+    /// Creates a [`SharedJitEngine`] configured for `sandbox_surface`.
+    pub fn new_with_sandbox(
+        want_disasm: bool,
+        preemption_enabled: bool,
+        sandbox_surface: dreamvm_core_code::SandboxSurface,
+    ) -> Result<Self, JitCompileError> {
+        let jit_engine =
+            JitEngine::new_with_sandbox(want_disasm, preemption_enabled, sandbox_surface)?;
         let compiler = Arc::clone(&jit_engine.compiler);
         let large_unit_compiler =
             JitCompiler::new_host_single_pass_with_preemption(want_disasm, preemption_enabled)
-                .map_or_else(|_| Arc::clone(&compiler), Arc::new);
+                .map_or_else(
+                    |_| Arc::clone(&compiler),
+                    |c| Arc::new(c.with_sandbox_surface(sandbox_surface)),
+                );
         let inner = Arc::new(Mutex::new(jit_engine));
         let compiles = Arc::new(BackgroundCompiles {
             state: Mutex::new(CompileQueueState {
@@ -18215,6 +18412,12 @@ impl SharedJitEngine {
 
     #[inline]
     #[must_use]
+    pub fn sandbox_surface(&self) -> dreamvm_core_code::SandboxSurface {
+        self.compiler.sandbox_surface()
+    }
+
+    #[inline]
+    #[must_use]
     pub fn preemption_enabled(&self) -> bool {
         self.compiler.preemption_enabled()
     }
@@ -18229,7 +18432,10 @@ impl SharedJitEngine {
 
     /// Attempts to bind a registered static `.text` AOT artifact onto `module` when not yet bound.
     pub fn try_bind_static_aot(&self, module: &CodeModule) -> bool {
-        if module.jit_keepalive_ref().is_some() || self.static_aot.is_empty() {
+        if !self.compiler.sandbox_surface().allows_self()
+            || module.jit_keepalive_ref().is_some()
+            || self.static_aot.is_empty()
+        {
             return false;
         }
         let Some(&make_fn) = self.static_aot.get(&module.raw_sha256) else {
@@ -18263,10 +18469,38 @@ impl SharedJitEngine {
                 };
                 while let Some(job) = worker_compiles.pop_next(fast_lane_only) {
                     let _finished = FinishOnDrop(&worker_compiles);
-                    let chosen = if job.unit_insns > 1024 {
+                    let use_large = job.unit_insns > 1024;
+                    let base = if use_large {
                         &*worker_large_compiler
                     } else {
                         &*worker_compiler
+                    };
+                    let override_compiler;
+                    let chosen = if job.sandbox_surface != base.sandbox_surface() {
+                        let built = if use_large {
+                            JitCompiler::new_host_single_pass_with_preemption(
+                                base.want_disasm,
+                                base.preemption_enabled,
+                            )
+                        } else {
+                            JitCompiler::new_host_with_preemption(
+                                base.want_disasm,
+                                base.preemption_enabled,
+                            )
+                        };
+                        match built {
+                            Ok(mut c) => {
+                                c = c.with_sandbox_surface(job.sandbox_surface);
+                                if let Some(p) = &base.perf_profiler {
+                                    c.set_perf_profiler(Arc::clone(p));
+                                }
+                                override_compiler = c;
+                                &override_compiler
+                            }
+                            Err(_) => base,
+                        }
+                    } else {
+                        base
                     };
                     execute_background_compile_job(&engine, chosen, job);
                 }
@@ -18317,12 +18551,17 @@ impl SharedJitEngine {
             if st.closed {
                 return;
             }
+            let eff_surface = dreamvm_core_code::SandboxSurface::from_u8(
+                (cs.sandbox_surface() as u8).min(self.compiler.sandbox_surface() as u8),
+            )
+            .unwrap_or(dreamvm_core_code::SandboxSurface::PureScript);
             st.jobs.push_back(CompileJob {
                 mod_id,
                 module: Arc::clone(module),
                 claim,
                 unit_insns,
                 literals,
+                sandbox_surface: eff_surface,
             });
             if is_fast_job && !st.spawned_fast {
                 st.spawned_fast = true;
@@ -18489,7 +18728,9 @@ impl SharedJitEngine {
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                             break TurnOutcome::fault(FAULT_BAD_PC);
                         };
-                        if active_mod.jit_keepalive_ref().is_none() {
+                        if active_mod.jit_keepalive_ref().is_none()
+                            && cs.sandbox_surface().allows_self()
+                        {
                             shared_c.try_bind_static_aot(active_mod);
                         }
                         let boot_suppress = cs.boot_in_progress();
@@ -18504,6 +18745,9 @@ impl SharedJitEngine {
                             active_mod
                                 .jit_keepalive_for_pc(actor.hot.pc)
                                 .and_then(|any| any.downcast_ref::<CompiledModule>())
+                                .filter(|c| {
+                                    (c.sandbox_surface as u8) <= (cs.sandbox_surface() as u8)
+                                })
                         } else {
                             None
                         };
@@ -18691,12 +18935,17 @@ impl SharedJitEngine {
                                 let Some(next_mod) = cs.get_by_id(next_mod_id) else {
                                     break p;
                                 };
-                                if next_mod.jit_keepalive_ref().is_none() {
+                                if next_mod.jit_keepalive_ref().is_none()
+                                    && cs.sandbox_surface().allows_self()
+                                {
                                     shared_c.try_bind_static_aot(next_mod);
                                 }
                                 let next_compiled = next_mod
                                     .jit_keepalive_for_pc(actor.hot.pc)
-                                    .and_then(|any| any.downcast_ref::<CompiledModule>());
+                                    .and_then(|any| any.downcast_ref::<CompiledModule>())
+                                    .filter(|c| {
+                                        (c.sandbox_surface as u8) <= (cs.sandbox_surface() as u8)
+                                    });
                                 let Some(next_c) = next_compiled else {
                                     if !cs.boot_in_progress() {
                                         next_mod.note_warmup_call(actor.hot.pc);

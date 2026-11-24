@@ -18,6 +18,7 @@ pub mod dist_entries;
 pub mod match_spec;
 pub mod persistent_term_bifs;
 pub mod registry;
+pub mod sandbox;
 #[doc(hidden)]
 pub mod scheduler_thread;
 pub mod term_ops;
@@ -30,6 +31,11 @@ pub use registry::{
     FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED,
     WARMUP_STAGE_WARMED, register_core_yielding_hooks, register_etf_zlib_codec,
     term_to_binary_with_fun_resolver,
+};
+pub use sandbox::{
+    AllowedModules, BIF_VISIBILITY_DYNAMIC_BIT, BIF_VISIBILITY_MAX_STATIC_SLOTS, BifVisibilityMask,
+    SandboxPolicy, SandboxPolicyError, SandboxSurface, TRUSTED_BIF_VISIBILITY_MASK,
+    required_surface_for_mfa, required_surface_for_module,
 };
 
 pub mod nif_rustler_bridge;

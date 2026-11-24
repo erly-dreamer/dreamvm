@@ -242,6 +242,8 @@ pub struct CompiledModule {
     pub helper_callouts_emitted: usize,
     /// Per-function byte offsets into `artifact` for `CallConv::Tail` fast entries (`Wx` mode).
     pub fast_func_offsets: Vec<Option<usize>>,
+    /// Host capability surface under which inline BIF lowering was validated.
+    pub sandbox_surface: dreamvm_core_code::SandboxSurface,
 }
 
 impl CompiledModule {
@@ -254,6 +256,7 @@ impl CompiledModule {
             inline_fast_ops: 0,
             helper_callouts_emitted: 0,
             fast_func_offsets: Vec::new(),
+            sandbox_surface: dreamvm_core_code::SandboxSurface::TrustedNode,
         }
     }
 

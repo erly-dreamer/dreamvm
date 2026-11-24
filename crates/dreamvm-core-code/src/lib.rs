@@ -33,6 +33,9 @@ mod line_breakpoints;
 pub mod nif_interception;
 pub mod snapshot_codec;
 pub mod type_table;
+pub use dreamvm_core_bif::{
+    AllowedModules, BifVisibilityMask, SandboxPolicy, SandboxPolicyError, SandboxSurface,
+};
 #[doc(hidden)]
 pub use inventory;
 
@@ -2611,6 +2614,43 @@ impl CodeModule {
         }
     }
 
+    /// Clears mutable inline caches (`export_ics`, `bif_ics`) and published JIT RX pointers
+    /// so a module re-resolves BIFs/exports under an updated [`dreamvm_core_bif::SandboxPolicy`].
+    pub fn clear_jit_entries_and_ics(&self) {
+        self.module_rx_entry_ptr.store(0, Ordering::Release);
+        for slot in &self.func_jit_slots {
+            slot.rx_entry_ptr.store(0, Ordering::Release);
+            slot.state.store(0, Ordering::Release);
+        }
+        for ptr in &self.func_fast_rx_ptrs {
+            ptr.store(0, Ordering::Release);
+        }
+        for ic in &self.export_ics {
+            ic.cached_epoch.store(0, Ordering::Release);
+            ic.target_rx_ptr.store(0, Ordering::Release);
+        }
+        for bic in &self.bif_ics {
+            bic.store_raw_state(BIF_IC_UNRESOLVED);
+        }
+    }
+
+    /// Variant of [`CodeModule::clone_with_fresh_ics`] that also omits inherited JIT artifacts
+    /// (used when isolating modules onto a lower [`dreamvm_core_bif::SandboxSurface`]).
+    #[must_use]
+    pub fn clone_with_fresh_ics_without_jit(&self) -> Self {
+        let mut cloned = self.clone_with_fresh_ics();
+        cloned.module_rx_entry_ptr = AtomicU64::new(0);
+        cloned.jit_keepalive = std::sync::OnceLock::new();
+        cloned.func_jit_slots =
+            alloc_code_vec_with(self.func_jit_slots.len(), |_| FuncJitSlot::new());
+        cloned.func_fast_rx_ptrs =
+            alloc_code_vec_with(self.func_fast_rx_ptrs.len(), |_| AtomicU64::new(0));
+        cloned.func_jit_keepalives = alloc_code_vec_with(self.func_jit_keepalives.len(), |_| {
+            std::sync::OnceLock::new()
+        });
+        cloned
+    }
+
     /// Whether this module lowers as a single multi-entry Cranelift unit (`<= 512` insns or
     /// synthetic modules without `functions` metadata). Larger modules compile per function.
     #[inline(always)]
@@ -3592,6 +3632,11 @@ pub struct CodeServerShared {
     #[cfg(feature = "loader")]
     has_prelowered_modules: core::sync::atomic::AtomicBool,
     from_boot_snapshot: core::sync::atomic::AtomicBool,
+    sandbox_is_trusted: core::sync::atomic::AtomicBool,
+    sandbox_surface: core::sync::atomic::AtomicU8,
+    bif_visibility: [AtomicU64; 16],
+    has_allowed_modules: core::sync::atomic::AtomicBool,
+    sandbox_policy: std::sync::RwLock<dreamvm_core_bif::SandboxPolicy>,
 }
 
 #[cfg(feature = "loader")]
@@ -3851,6 +3896,15 @@ impl CodeServer {
                 #[cfg(feature = "loader")]
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(false),
+                sandbox_is_trusted: core::sync::atomic::AtomicBool::new(true),
+                sandbox_surface: core::sync::atomic::AtomicU8::new(
+                    dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
+                ),
+                bif_visibility: [const { AtomicU64::new(u64::MAX) }; 16],
+                has_allowed_modules: core::sync::atomic::AtomicBool::new(false),
+                sandbox_policy: std::sync::RwLock::new(
+                    dreamvm_core_bif::SandboxPolicy::trusted_node(),
+                ),
             }),
         }
     }
@@ -4195,6 +4249,15 @@ impl CodeServer {
                 #[cfg(feature = "loader")]
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(true),
+                sandbox_is_trusted: core::sync::atomic::AtomicBool::new(true),
+                sandbox_surface: core::sync::atomic::AtomicU8::new(
+                    dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
+                ),
+                bif_visibility: [const { AtomicU64::new(u64::MAX) }; 16],
+                has_allowed_modules: core::sync::atomic::AtomicBool::new(false),
+                sandbox_policy: std::sync::RwLock::new(
+                    dreamvm_core_bif::SandboxPolicy::trusted_node(),
+                ),
             }),
         }
     }
@@ -4611,6 +4674,278 @@ impl CodeServer {
     /// Enables or disables `dreamvm dev` hot-reload behavior (`ADR 0066`) for this VM.
     pub fn set_dev_reload_enabled(&self, enabled: bool) {
         self.dev_reload_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Installs a host-enforced [`dreamvm_core_bif::SandboxPolicy`] on this `CodeServer`,
+    /// updating the `128 B` `BifVisibilityMask` and invalidating cached inline caches and JIT
+    /// entries on loaded modules.
+    pub fn set_sandbox_policy(&self, policy: dreamvm_core_bif::SandboxPolicy) {
+        let trusted = policy.is_unrestricted_trusted();
+        let has_allowed = !matches!(
+            policy.allowed_modules,
+            dreamvm_core_bif::AllowedModules::All
+        );
+        for (dst, &src) in self
+            .shared
+            .bif_visibility
+            .iter()
+            .zip(policy.bif_mask.words())
+        {
+            dst.store(src, Ordering::Release);
+        }
+        self.shared
+            .sandbox_surface
+            .store(policy.surface as u8, Ordering::Release);
+        self.shared
+            .has_allowed_modules
+            .store(has_allowed, Ordering::Release);
+        *self
+            .shared
+            .sandbox_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        self.shared
+            .sandbox_is_trusted
+            .store(trusted, Ordering::Release);
+        for m in self.modules_by_id.iter().flatten() {
+            m.clear_jit_entries_and_ics();
+        }
+    }
+
+    /// Mutable variant of [`CodeServer::set_sandbox_policy`] that also detaches any inherited
+    /// `OnceLock` JIT artifacts from loaded [`CodeModule`]s when `surface < SupervisedActors`.
+    pub fn set_sandbox_policy_mut(&mut self, policy: dreamvm_core_bif::SandboxPolicy) {
+        let strip_jit = !policy.surface.allows_self();
+        if strip_jit {
+            for idx in 0..self.modules_by_id.len() {
+                if let Some(m) = self.modules_by_id[idx].as_ref()
+                    && (m.jit_keepalive.get().is_some()
+                        || m.func_jit_keepalives.iter().any(|k| k.get().is_some()))
+                {
+                    let fresh = Arc::new(m.clone_with_fresh_ics_without_jit());
+                    self.modules_by_id[idx] = Some(Arc::clone(&fresh));
+                    for slot in self.slots.values_mut() {
+                        if let Some((cid, _)) = &slot.curr
+                            && *cid as usize == idx
+                        {
+                            slot.curr = Some((*cid, Arc::clone(&fresh)));
+                        }
+                        if let Some((oid, _)) = &slot.old
+                            && *oid as usize == idx
+                        {
+                            slot.old = Some((*oid, Arc::clone(&fresh)));
+                        }
+                    }
+                }
+            }
+        }
+        self.set_sandbox_policy(policy);
+    }
+
+    /// Convenience setter configuring a monotonic [`dreamvm_core_bif::SandboxSurface`] with its
+    /// default [`dreamvm_core_bif::BifVisibilityMask`].
+    pub fn set_sandbox_surface(&self, surface: dreamvm_core_bif::SandboxSurface) {
+        self.set_sandbox_policy(dreamvm_core_bif::SandboxPolicy::for_surface(surface));
+    }
+
+    /// Mutable convenience setter configuring a monotonic [`dreamvm_core_bif::SandboxSurface`].
+    pub fn set_sandbox_surface_mut(&mut self, surface: dreamvm_core_bif::SandboxSurface) {
+        self.set_sandbox_policy_mut(dreamvm_core_bif::SandboxPolicy::for_surface(surface));
+    }
+
+    /// Returns a clone of the active [`dreamvm_core_bif::SandboxPolicy`].
+    #[must_use]
+    pub fn sandbox_policy(&self) -> dreamvm_core_bif::SandboxPolicy {
+        self.shared
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the active [`dreamvm_core_bif::SandboxSurface`].
+    #[inline(always)]
+    #[must_use]
+    pub fn sandbox_surface(&self) -> dreamvm_core_bif::SandboxSurface {
+        dreamvm_core_bif::SandboxSurface::from_u8(
+            self.shared.sandbox_surface.load(Ordering::Acquire),
+        )
+        .unwrap_or(dreamvm_core_bif::SandboxSurface::TrustedNode)
+    }
+
+    /// Fast `O(1)` check returning `true` when unrestricted [`SandboxSurface::TrustedNode`]
+    /// semantics are active (`0` sandbox checks on hot turns).
+    #[inline(always)]
+    #[must_use]
+    pub fn is_sandbox_trusted(&self) -> bool {
+        self.shared.sandbox_is_trusted.load(Ordering::Acquire)
+    }
+
+    /// Loads a copy of the active `128 B` [`dreamvm_core_bif::BifVisibilityMask`].
+    #[inline]
+    #[must_use]
+    pub fn bif_visibility_mask(&self) -> dreamvm_core_bif::BifVisibilityMask {
+        if self.is_sandbox_trusted() {
+            return dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK;
+        }
+        let mut words = [0u64; 16];
+        for (dst, src) in words.iter_mut().zip(self.shared.bif_visibility.iter()) {
+            *dst = src.load(Ordering::Acquire);
+        }
+        dreamvm_core_bif::BifVisibilityMask::from_words(words)
+    }
+
+    /// Returns `true` iff `CoreBifRegistry` slot `slot` is permitted by the active `128 B` mask.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_bif_slot_allowed(&self, slot: usize) -> bool {
+        if self.is_sandbox_trusted() {
+            return true;
+        }
+        if slot < dreamvm_core_bif::BIF_VISIBILITY_MAX_STATIC_SLOTS {
+            let w = self.shared.bif_visibility[slot >> 6].load(Ordering::Acquire);
+            (w & (1u64 << (slot & 63))) != 0
+        } else {
+            let w = self.shared.bif_visibility[15].load(Ordering::Acquire);
+            (w & (1u64 << 63)) != 0
+        }
+    }
+
+    /// Returns `true` if `mod_atom` is allowed for external call dispatch.
+    #[inline]
+    #[must_use]
+    pub fn is_module_allowed_for_call(
+        &self,
+        atoms: &dreamvm_core_word::AtomTable,
+        mod_atom: u32,
+    ) -> bool {
+        if self.is_sandbox_trusted() {
+            return true;
+        }
+        let policy = self
+            .shared
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        atoms
+            .with_str(mod_atom, |mname| {
+                policy
+                    .allowed_modules
+                    .allows_module_call(policy.surface, mname)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if `mod_atom:fun_atom/arity` is allowed under the active `SandboxSurface`
+    /// and `AllowedModules` (not checking static `CoreBifRegistry` slot mask, which
+    /// [`CodeServer::is_bif_slot_allowed`] checks separately).
+    #[inline]
+    #[must_use]
+    pub fn is_mfa_surface_allowed(
+        &self,
+        atoms: &dreamvm_core_word::AtomTable,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+    ) -> bool {
+        if self.is_sandbox_trusted() {
+            return true;
+        }
+        let policy = self
+            .shared
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        atoms
+            .with_pair_str(mod_atom, fun_atom, |mname, fname| {
+                policy
+                    .allowed_modules
+                    .allows_module_call(policy.surface, mname)
+                    && (dreamvm_core_bif::required_surface_for_mfa(mname, fname, arity) as u8)
+                        <= (policy.surface as u8)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if `mod_atom` should be visible in module introspection BIFs
+    /// (`module_loaded/1`, `function_exported/3`, `erlang:loaded/0`, `code:all_loaded/0`).
+    #[inline]
+    #[must_use]
+    pub fn is_module_allowed_for_introspection(
+        &self,
+        atoms: &dreamvm_core_word::AtomTable,
+        mod_atom: u32,
+    ) -> bool {
+        if self.is_sandbox_trusted() {
+            return true;
+        }
+        let policy = self
+            .shared
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        atoms
+            .with_str(mod_atom, |mname| {
+                policy
+                    .allowed_modules
+                    .allows_module_introspection(policy.surface, mname)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if `erlang:get_module_info/1,2` from `caller_mod_atom` may inspect
+    /// `target_mod_atom`.
+    #[inline]
+    #[must_use]
+    pub fn is_module_allowed_for_info(
+        &self,
+        atoms: &dreamvm_core_word::AtomTable,
+        caller_mod_atom: u32,
+        target_mod_atom: u32,
+    ) -> bool {
+        if self.is_sandbox_trusted() {
+            return true;
+        }
+        let policy = self
+            .shared
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        atoms
+            .with_pair_str(caller_mod_atom, target_mod_atom, |caller, target| {
+                policy
+                    .allowed_modules
+                    .allows_module_info(policy.surface, caller, target)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when JIT `fast_ext_bif` (`erlang:'++'/2`, `lists:reverse/2`) may bypass
+    /// slow external call dispatch.
+    #[must_use]
+    pub fn allows_fast_list_bifs(&self) -> bool {
+        if self.is_sandbox_trusted() {
+            return true;
+        }
+        let policy = self
+            .shared
+            .sandbox_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !policy
+            .allowed_modules
+            .allows_module_call(policy.surface, "erlang")
+            || !policy
+                .allowed_modules
+                .allows_module_call(policy.surface, "lists")
+        {
+            return false;
+        }
+        let append_ok = dreamvm_core_bif::CoreBifRegistry::resolve_by_names("erlang", "++", 2)
+            .is_some_and(|s| policy.bif_mask.is_slot_allowed(s));
+        let rev_ok = dreamvm_core_bif::CoreBifRegistry::resolve_by_names("lists", "reverse", 2)
+            .is_some_and(|s| policy.bif_mask.is_slot_allowed(s));
+        append_ok && rev_ok
     }
 
     /// Whether `dreamvm dev` hot-reload behavior is enabled on this VM.

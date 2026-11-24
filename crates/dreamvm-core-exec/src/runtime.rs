@@ -339,6 +339,53 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
         self.actors.link_direct(pid_a, pid_b)
     }
 
+    /// Installs a host-enforced [`dreamvm_core_bif::SandboxPolicy`] on this runtime's [`CodeServer`].
+    pub fn set_sandbox_policy(&mut self, policy: dreamvm_core_bif::SandboxPolicy) {
+        self.code_server.set_sandbox_policy_mut(policy);
+    }
+
+    /// Installs a monotonic [`dreamvm_core_bif::SandboxSurface`] on this runtime's [`CodeServer`].
+    pub fn set_sandbox_surface(&mut self, surface: dreamvm_core_bif::SandboxSurface) {
+        self.code_server.set_sandbox_surface_mut(surface);
+    }
+
+    /// Returns the active [`dreamvm_core_bif::SandboxPolicy`].
+    #[must_use]
+    pub fn sandbox_policy(&self) -> dreamvm_core_bif::SandboxPolicy {
+        self.code_server.sandbox_policy()
+    }
+
+    /// Validates `preemption` against the active [`dreamvm_core_bif::SandboxPolicy`] and fuel configuration.
+    pub fn validate_fuel_and_preemption(
+        &self,
+        preemption: dreamvm_core_actor::SlicePreemptionPolicy,
+        has_fuel: bool,
+    ) -> Result<(), dreamvm_core_bif::SandboxPolicyError> {
+        self.code_server.sandbox_policy().validate_preemption(
+            preemption == dreamvm_core_actor::SlicePreemptionPolicy::Cooperative,
+            has_fuel,
+        )
+    }
+
+    /// Checked version of [`SchedulerRuntime::run_until_quiescent`] rejecting `Cooperative`
+    /// slicing with finite fuel below `TrustedNode` and clamping sandboxed slices to `<= 4,000`
+    /// reductions.
+    pub fn run_until_quiescent_checked(
+        &mut self,
+        reduction_budget: u32,
+        max_turns: usize,
+        preemption: dreamvm_core_actor::SlicePreemptionPolicy,
+        has_fuel: bool,
+    ) -> Result<usize, dreamvm_core_bif::SandboxPolicyError> {
+        self.validate_fuel_and_preemption(preemption, has_fuel)?;
+        let effective_budget = if self.code_server.is_sandbox_trusted() {
+            reduction_budget
+        } else {
+            reduction_budget.clamp(1, 4_000)
+        };
+        Ok(self.run_until_quiescent(effective_budget, max_turns))
+    }
+
     /// Runs ready actors until `run_queue` drains (and, when `driver` advances timers on
     /// quiescence like `SimDriver`, jumps across timer epochs until no runnable or timed
     /// actors remain or `max_turns` is reached).

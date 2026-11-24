@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use crate::sandbox::{BifVisibilityMask, SandboxSurface, TRUSTED_BIF_VISIBILITY_MASK};
 use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::binary::{
@@ -71,6 +72,10 @@ pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     pub persistent_terms: &'vm CorePersistentTermTable,
     /// The VM's scheduler count (OTP `erts_no_schedulers`).
     pub schedulers: usize,
+    /// Active capability surface for the VM instance.
+    pub sandbox_surface: SandboxSurface,
+    /// Per-VM `128 B` `CoreBifRegistry` visibility bitmap.
+    pub bif_visibility: &'vm BifVisibilityMask,
     /// Stashes the offending `Map` or `Key` word when returning `BifErr::BadMap` / `BifErr::BadKey`.
     pub bad_culprit: RawWord,
 }
@@ -91,6 +96,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             resources: fallback_resource_table(),
             persistent_terms: fallback_persistent_term_table(),
             schedulers: 1,
+            sandbox_surface: SandboxSurface::TrustedNode,
+            bif_visibility: &TRUSTED_BIF_VISIBILITY_MASK,
             bad_culprit: RawWord::nil(),
         }
     }
@@ -1510,6 +1517,38 @@ impl CoreBifRegistry {
             || EXTERNAL_BIF_PROVIDER
                 .get()
                 .is_some_and(|ext| (ext.has_module)(module))
+    }
+
+    /// Total number of static slots across `CORE_BIF_TABLE`, `CONTRIB_CORE_BIFS`, and
+    /// `INVENTORY_CORE_BIFS`.
+    #[must_use]
+    pub fn static_slot_count() -> usize {
+        CORE_BIF_TABLE.len() + CONTRIB_CORE_BIFS.len() + INVENTORY_CORE_BIFS.len()
+    }
+
+    /// Collects every static slot index matching `module:name/arity` (including both public
+    /// and private registrations so mask overrides apply uniformly).
+    #[must_use]
+    pub fn matching_static_slots(module: &str, name: &str, arity: u8) -> Vec<usize> {
+        let mut out = Vec::new();
+        let base1 = CORE_BIF_TABLE.len();
+        let base2 = base1 + CONTRIB_CORE_BIFS.len();
+        for (pos, e) in CORE_BIF_TABLE.iter().enumerate() {
+            if e.arity == arity && e.module == module && e.name == name {
+                out.push(pos);
+            }
+        }
+        for (pos, e) in CONTRIB_CORE_BIFS.iter().enumerate() {
+            if e.arity == arity && e.module == module && e.name == name {
+                out.push(base1 + pos);
+            }
+        }
+        for (pos, e) in INVENTORY_CORE_BIFS.iter().enumerate() {
+            if e.arity == u32::from(arity) && e.module == module && e.function == name {
+                out.push(base2 + pos);
+            }
+        }
+        out
     }
 
     /// Resolves `(module, function, arity)` metadata for `slot`.

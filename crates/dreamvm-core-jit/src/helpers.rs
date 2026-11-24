@@ -418,7 +418,10 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             .filter(|&a| a != 0)
             .or_else(|| rust_env.atoms.map(|a| a.intern("nonode@nohost")))
             .unwrap_or(0);
-        let local_node_atom = if local_node_id != 0 {
+        let node_allowed = rust_env
+            .code_server
+            .is_none_or(|cs| cs.sandbox_surface().allows_node());
+        let local_node_atom = if local_node_id != 0 && node_allowed {
             RawWord::atom(local_node_id)
         } else {
             RawWord::NON_VALUE
@@ -569,9 +572,23 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             .cold_suspended
             .as_ref()
             .is_some_and(|c| c.save_calls > 0 || c.max_heap.size > 0);
-        self.fast_bif_enabled =
-            u32::from(!has_bp && !has_save_calls_or_max_heap && !self.rust_env.exec.heap.needs_gc);
-        if let Some(k) = self.rust_env.kernel.as_ref() {
+        let fast_bif_sandbox_ok = self
+            .rust_env
+            .code_server
+            .is_none_or(|cs| cs.allows_fast_list_bifs());
+        self.fast_bif_enabled = u32::from(
+            !has_bp
+                && !has_save_calls_or_max_heap
+                && !self.rust_env.exec.heap.needs_gc
+                && fast_bif_sandbox_ok,
+        );
+        if self
+            .rust_env
+            .code_server
+            .is_some_and(|cs| !cs.sandbox_surface().allows_node())
+        {
+            self.local_node_atom = RawWord::NON_VALUE;
+        } else if let Some(k) = self.rust_env.kernel.as_ref() {
             let node_id = k.dir.local_node_atom();
             if node_id != 0 {
                 self.local_node_atom = RawWord::atom(node_id);
@@ -1086,6 +1103,10 @@ pub extern "C" fn rt_call_ext(
         let raw_ic = bic.raw_state();
         if raw_ic < dreamvm_core_exec::beam_ops::BIF_SLOT_ERL_SPECIAL_MIN
             && let Some(atoms) = ctx.rust_env.atoms
+            && ctx.rust_env.code_server.is_none_or(|cs| {
+                cs.is_bif_slot_allowed(raw_ic as usize)
+                    && cs.is_mfa_surface_allowed(atoms, ext.mod_atom, ext.fun_atom, ext.arity)
+            })
         {
             ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
             let arity_u = ext.arity as usize;
@@ -1250,8 +1271,20 @@ pub extern "C" fn rt_call_ext(
                 env.atoms,
                 env.code_server,
             );
+            let sandbox_blocked = env.code_server.is_some_and(|cs| {
+                !cs.is_sandbox_trusted()
+                    && env.atoms.is_some_and(|a| {
+                        !dreamvm_core_exec::beam_ops::sandbox_allows_mfa(
+                            Some(cs),
+                            a,
+                            ext.mod_atom,
+                            ext.fun_atom,
+                            ext.arity,
+                        )
+                    })
+            });
 
-            let resolved_target = if is_native_bif {
+            let resolved_target = if is_native_bif || sandbox_blocked {
                 None
             } else if let Some(cs) = env.code_server {
                 let mod_ep = cs.module_epoch_of(ext.mod_atom);
@@ -1495,6 +1528,10 @@ pub extern "C" fn rt_call_bif_site(
         let raw_ic = bic.raw_state();
         if raw_ic < dreamvm_core_exec::beam_ops::BIF_SLOT_ERL_SPECIAL_MIN
             && let Some(atoms) = ctx.rust_env.atoms
+            && ctx.rust_env.code_server.is_none_or(|cs| {
+                cs.is_bif_slot_allowed(raw_ic as usize)
+                    && cs.is_mfa_surface_allowed(atoms, site.mod_atom, site.fun_atom, site.arity)
+            })
         {
             let arity_u = (site.arity as usize).min(3);
             let mut args_buf = [RawWord::nil(); 3];
@@ -2159,6 +2196,34 @@ pub extern "C" fn rt_exec_complex(
                     .is_some_and(|cold| cold.save_calls > 0);
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
+                if let Some(cs) = env.code_server
+                    && !cs.is_sandbox_trusted()
+                {
+                    let send = env.atoms.map_or(0, |a| a.intern("send"));
+                    let send_blocked = !cs.sandbox_surface().allows_send()
+                        || env.atoms.is_some_and(|a| {
+                            !dreamvm_core_exec::beam_ops::sandbox_allows_mfa(
+                                Some(cs),
+                                a,
+                                dreamvm_core_word::ATOM_ERLANG,
+                                send,
+                                2,
+                            )
+                        });
+                    if send_blocked {
+                        return dreamvm_core_exec::beam_ops::raise_bif_error_frames(
+                            env,
+                            pc,
+                            reds,
+                            RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
+                            (dreamvm_core_word::ATOM_ERLANG, send),
+                            &[dst_pid, msg],
+                            Some("erl_erts_errors"),
+                            None,
+                            false,
+                        );
+                    }
+                }
                 match emit_beam_send(env, kctx, dst_pid, msg) {
                     Ok(copy_reductions) => {
                         env.regs[0] = msg;

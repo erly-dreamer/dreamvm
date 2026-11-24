@@ -46,6 +46,9 @@ pub use cluster::{
 };
 #[doc(hidden)]
 pub use dreamvm_core_bif::scheduler_thread;
+pub use dreamvm_core_bif::{
+    AllowedModules, BifVisibilityMask, SandboxPolicy, SandboxPolicyError, SandboxSurface,
+};
 
 /// Default OS thread stack size (`16 MiB`) for scheduler and main execution threads.
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;

@@ -738,6 +738,39 @@ pub fn run_turn_with_kernel_osr_tracked(
             x if x == Opcode::Send as u8 => {
                 let dst_pid = env.regs[insn.a()];
                 let msg = env.regs[insn.b()];
+                if let Some(cs) = env.code_server
+                    && !cs.is_sandbox_trusted()
+                {
+                    let send_blocked = !cs.sandbox_surface().allows_send()
+                        || dreamvm_core_bif::CoreBifRegistry::resolve_by_names("erlang", "send", 2)
+                            .is_some_and(|s| !cs.is_bif_slot_allowed(s))
+                        || env.atoms.is_some_and(|a| {
+                            !cs.is_mfa_surface_allowed(
+                                a,
+                                dreamvm_core_word::ATOM_ERLANG,
+                                a.intern("send"),
+                                2,
+                            )
+                        });
+                    if send_blocked {
+                        let send = env.atoms.map_or(0, |a| a.intern("send"));
+                        match crate::beam_ops::raise_bif_error_frames(
+                            env,
+                            pc,
+                            reds,
+                            RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
+                            (dreamvm_core_word::ATOM_ERLANG, send),
+                            &[dst_pid, msg],
+                            Some("erl_erts_errors"),
+                            None,
+                            false,
+                        ) {
+                            Ok(next_pc) => pc = next_pc,
+                            Err(out) => return out,
+                        }
+                        continue;
+                    }
+                }
                 let copy_reductions =
                     emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg).unwrap_or(0);
                 reds = reds.saturating_sub(1).saturating_sub(copy_reductions);
@@ -1272,7 +1305,19 @@ pub fn run_turn_with_kernel_osr_tracked(
                     env.atoms,
                     env.code_server,
                 );
-                let resolved_target = if is_native_bif {
+                let sandbox_blocked = env.code_server.is_some_and(|cs| {
+                    !cs.is_sandbox_trusted()
+                        && env.atoms.is_some_and(|a| {
+                            !crate::beam_ops::sandbox_allows_mfa(
+                                Some(cs),
+                                a,
+                                ext.mod_atom,
+                                ext.fun_atom,
+                                ext.arity,
+                            )
+                        })
+                });
+                let resolved_target = if is_native_bif || sandbox_blocked {
                     None
                 } else if let Some(cs) = env.code_server {
                     let mod_ep = cs.module_epoch_of(ext.mod_atom);
@@ -2216,6 +2261,39 @@ pub fn run_turn_with_kernel_osr_tracked(
             x if x == Opcode::BBeamSend as u8 => {
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
+                if let Some(cs) = env.code_server
+                    && !cs.is_sandbox_trusted()
+                {
+                    let send_blocked = !cs.sandbox_surface().allows_send()
+                        || dreamvm_core_bif::CoreBifRegistry::resolve_by_names("erlang", "send", 2)
+                            .is_some_and(|s| !cs.is_bif_slot_allowed(s))
+                        || env.atoms.is_some_and(|a| {
+                            !cs.is_mfa_surface_allowed(
+                                a,
+                                dreamvm_core_word::ATOM_ERLANG,
+                                a.intern("send"),
+                                2,
+                            )
+                        });
+                    if send_blocked {
+                        let send = env.atoms.map_or(0, |a| a.intern("send"));
+                        match crate::beam_ops::raise_bif_error_frames(
+                            env,
+                            pc,
+                            reds,
+                            RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
+                            (dreamvm_core_word::ATOM_ERLANG, send),
+                            &[dst_pid, msg],
+                            Some("erl_erts_errors"),
+                            None,
+                            false,
+                        ) {
+                            Ok(next_pc) => pc = next_pc,
+                            Err(out) => return out,
+                        }
+                        continue;
+                    }
+                }
                 match emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg) {
                     Ok(copy_reductions) => {
                         env.regs[0] = msg;

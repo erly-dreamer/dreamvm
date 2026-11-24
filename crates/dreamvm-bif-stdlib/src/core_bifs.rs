@@ -1192,9 +1192,23 @@ fn impl_erlang_is_builtin_3<'call>(
     if a < 0 {
         return BifRet::err(BifErr::BadArg);
     }
-    let yes = u32::try_from(a)
-        .ok()
-        .is_some_and(|arity| crate::is_canonical_bif(&m, &f, arity));
+    let yes = u32::try_from(a).ok().is_some_and(|arity| {
+        if !crate::is_canonical_bif(&m, &f, arity) {
+            return false;
+        }
+        let Ok(ar8) = u8::try_from(arity) else {
+            return false;
+        };
+        if (dreamvm_core_bif::required_surface_for_mfa(&m, &f, ar8) as u8)
+            > (env.sandbox_surface as u8)
+        {
+            return false;
+        }
+        if let Some(slot) = dreamvm_core_bif::CoreBifRegistry::resolve_by_names(&m, &f, ar8) {
+            return env.bif_visibility.is_slot_allowed(slot);
+        }
+        true
+    });
     env.ret_atom_str(if yes { "true" } else { "false" })
 }
 

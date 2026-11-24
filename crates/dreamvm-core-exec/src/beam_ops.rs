@@ -68,13 +68,48 @@ fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
     atom_id == ATOM_ERLANG || atoms.eq_str(atom_id, "erlang")
 }
 
+#[doc(hidden)]
+#[inline]
+pub fn sandbox_allows_mfa(
+    code_server: Option<&CodeServer>,
+    atoms: &AtomTable,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+) -> bool {
+    let Some(cs) = code_server else {
+        return true;
+    };
+    if cs.is_sandbox_trusted() {
+        return true;
+    }
+    if !cs.is_mfa_surface_allowed(atoms, mod_atom, fun_atom, arity) {
+        return false;
+    }
+    if let Some(slot) = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
+        && !cs.is_bif_slot_allowed(slot)
+    {
+        return false;
+    }
+    if let Some(slot) = CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity)
+        && !cs.is_bif_slot_allowed(slot)
+    {
+        return false;
+    }
+    true
+}
+
 #[inline]
 fn resolve_special_bif_slot(
+    code_server: Option<&CodeServer>,
     atoms: &AtomTable,
     mod_atom: u32,
     fun_atom: u32,
     arity: u8,
 ) -> Option<usize> {
+    if !sandbox_allows_mfa(code_server, atoms, mod_atom, fun_atom, arity) {
+        return None;
+    }
     if is_erlang_atom(atoms, mod_atom) {
         if atoms
             .with_str(fun_atom, |fname| {
@@ -146,8 +181,14 @@ fn classify_host_intercept(
             }
             "application" => None,
             // Decided per call (`runtime_host_intercept`): only a VM without a running
-            // `code_server` answers `code:ensure_loaded/1` itself.
-            "code" if is_code_api_without_code_server(fname, arity) => None,
+            // `code_server` answers `code:ensure_loaded/1` itself, and non-trusted VMs
+            // filter `code:all_loaded/0` to `AllowedModules`.
+            "code"
+                if is_code_api_without_code_server(fname, arity)
+                    || (fname == "all_loaded" && arity == 0) =>
+            {
+                None
+            }
             "code" => Some(
                 matches!((fname, arity), ("is_module_native", 1))
                     || is_host_boot_bif_name("code", fname, arity),
@@ -240,16 +281,33 @@ pub fn is_ext_call_native_bif(
     atoms: Option<&AtomTable>,
     code_server: Option<&CodeServer>,
 ) -> bool {
+    if let Some(cs) = code_server
+        && !cs.is_sandbox_trusted()
+        && let Some(a) = atoms
+        && !sandbox_allows_mfa(Some(cs), a, ext.mod_atom, ext.fun_atom, ext.arity)
+    {
+        return false;
+    }
     if let Some(bic) = module.bif_ics.get(ext.bif_ic_idx as usize) {
         match bic.raw_state() {
-            s if s < BIF_IC_PURE_BEAM => return true,
+            s if s < BIF_IC_PURE_BEAM => {
+                if code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(s as usize)) {
+                    return false;
+                }
+                return true;
+            }
             BIF_IC_HOST_INTERCEPT => return true,
             BIF_IC_PURE_BEAM => {
                 if CoreBifRegistry::has_dev_overrides()
                     && code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
                     && let Some(a) = atoms
-                    && let Some(slot) =
-                        resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity)
+                    && let Some(slot) = resolve_special_bif_slot(
+                        code_server,
+                        a,
+                        ext.mod_atom,
+                        ext.fun_atom,
+                        ext.arity,
+                    )
                 {
                     bic.store_raw_state(slot as u64);
                     return true;
@@ -262,8 +320,13 @@ pub fn is_ext_call_native_bif(
                 };
                 if CoreBifRegistry::has_dev_overrides()
                     && code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
-                    && let Some(slot) =
-                        resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity)
+                    && let Some(slot) = resolve_special_bif_slot(
+                        code_server,
+                        a,
+                        ext.mod_atom,
+                        ext.fun_atom,
+                        ext.arity,
+                    )
                 {
                     bic.store_raw_state(slot as u64);
                     return true;
@@ -286,7 +349,7 @@ pub fn is_ext_call_native_bif(
                     return false;
                 };
                 if let Some(slot) =
-                    resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity)
+                    resolve_special_bif_slot(code_server, a, ext.mod_atom, ext.fun_atom, ext.arity)
                 {
                     bic.store_raw_state(slot as u64);
                     return true;
@@ -302,7 +365,13 @@ pub fn is_ext_call_native_bif(
                     }
                     None => {
                         bic.store_raw_state(BIF_IC_NOT_FOUND);
-                        runtime_host_intercept(code_server, a, ext.mod_atom)
+                        runtime_host_intercept(
+                            code_server,
+                            a,
+                            ext.mod_atom,
+                            ext.fun_atom,
+                            ext.arity,
+                        )
                     }
                 };
             }
@@ -311,12 +380,12 @@ pub fn is_ext_call_native_bif(
     let Some(a) = atoms else {
         return false;
     };
-    if resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity).is_some() {
+    if resolve_special_bif_slot(code_server, a, ext.mod_atom, ext.fun_atom, ext.arity).is_some() {
         return true;
     }
     match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
         Some(flag) => flag,
-        None => runtime_host_intercept(code_server, a, ext.mod_atom),
+        None => runtime_host_intercept(code_server, a, ext.mod_atom, ext.fun_atom, ext.arity),
     }
 }
 
@@ -333,18 +402,23 @@ fn is_code_api_without_code_server(fname: &str, arity: u8) -> bool {
     )
 }
 
-/// The per-call intercepts: `application` without OTP's `application_controller`, and
-/// [`is_code_api_without_code_server`] calls without OTP's `code_server`, as in an embedded
-/// VM that boots neither.
+/// The per-call intercepts: `application` without OTP's `application_controller`,
+/// [`is_code_api_without_code_server`] calls without OTP's `code_server`, and
+/// `code:all_loaded/0` when sandboxed or module-filtered.
 fn runtime_host_intercept(
     code_server: Option<&CodeServer>,
     atoms: &AtomTable,
     mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
 ) -> bool {
     let Some(cs) = code_server else {
         return true;
     };
     if atoms.eq_str(mod_atom, "code") {
+        if arity == 0 && atoms.eq_str(fun_atom, "all_loaded") {
+            return !cs.is_sandbox_trusted();
+        }
         !cs.code_server_started()
     } else {
         !cs.has_real_application_controller()
@@ -1389,6 +1463,17 @@ fn eval_core_bif_slot(
         let schedulers = env.code_server.map_or(1, |cs| {
             cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
         });
+        let non_trusted_mask;
+        let (sandbox_surface, bif_visibility) = match env.code_server {
+            Some(cs) if !cs.is_sandbox_trusted() => {
+                non_trusted_mask = cs.bif_visibility_mask();
+                (cs.sandbox_surface(), &non_trusted_mask)
+            }
+            _ => (
+                dreamvm_core_bif::SandboxSurface::TrustedNode,
+                &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+            ),
+        };
         env.heap
             .with_bif_ctx(|ctx| -> (Option<Result<RawWord, CoreBifFailure>>, u32) {
                 let n = call_args.len().min(MAX_ARG);
@@ -1411,6 +1496,8 @@ fn eval_core_bif_slot(
                     resources: res_ref,
                     persistent_terms: pt_ref,
                     schedulers,
+                    sandbox_surface,
+                    bif_visibility,
                     bad_culprit: RawWord::nil(),
                 };
                 let _active_pid_guard =
@@ -1745,7 +1832,23 @@ pub fn try_eval_jit_core_bif_fast(
             fallback_persistent_term_table(),
         ),
     };
+    if let Some(cs) = code_server
+        && !cs.is_bif_slot_allowed(slot)
+    {
+        return FastJitBifOutcome::Skip;
+    }
     let heap_start = heap.young_top;
+    let non_trusted_mask;
+    let (sandbox_surface, bif_visibility) = match code_server {
+        Some(cs) if !cs.is_sandbox_trusted() => {
+            non_trusted_mask = cs.bif_visibility_mask();
+            (cs.sandbox_surface(), &non_trusted_mask)
+        }
+        _ => (
+            dreamvm_core_bif::SandboxSurface::TrustedNode,
+            &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+        ),
+    };
     let Some(((res, total_reds), overflow)) =
         heap.with_bif_ctx(|ctx| -> (Option<Result<RawWord, CoreBifFailure>>, u32) {
             let n = args_raw.len();
@@ -1763,6 +1866,8 @@ pub fn try_eval_jit_core_bif_fast(
                 schedulers: code_server.map_or(1, |cs| {
                     cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
                 }),
+                sandbox_surface,
+                bif_visibility,
                 bad_culprit: RawWord::nil(),
             };
             let _active_pid_guard =
@@ -1890,6 +1995,9 @@ pub fn try_eval_core_bif_ic(
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     clear_bif_call_meta();
     let atoms = env.atoms?;
+    if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
+        return None;
+    }
     // OTP 29 `beam_ssa_bsm` passes live `HDR_MATCH_CTX` (`t_bs_matchable`) directly to
     // `byte_size/1`, `bit_size/1`, `is_binary/1`, and `is_bitstring/1` without `bs_get_tail`!
     if arity == 1
@@ -1915,11 +2023,17 @@ pub fn try_eval_core_bif_ic(
     }
     let slot = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
-            Some(Some(s)) => s,
+            Some(Some(s)) => {
+                if env.code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(s)) {
+                    return None;
+                }
+                s
+            }
             Some(None) => {
                 if CoreBifRegistry::has_dev_overrides()
                     && env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
-                    && let Some(s) = resolve_special_bif_slot(atoms, mod_atom, fun_atom, arity)
+                    && let Some(s) =
+                        resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity)
                 {
                     ic.populate_slot(Some(s));
                     s
@@ -1928,13 +2042,14 @@ pub fn try_eval_core_bif_ic(
                 }
             }
             None => {
-                let resolved = resolve_special_bif_slot(atoms, mod_atom, fun_atom, arity);
+                let resolved =
+                    resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity);
                 ic.populate_slot(resolved);
                 resolved?
             }
         }
     } else {
-        resolve_special_bif_slot(atoms, mod_atom, fun_atom, arity)?
+        resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity)?
     };
 
     match slot {
@@ -1961,6 +2076,7 @@ pub fn try_eval_core_bif_ic(
                     args_raw[2].as_small().map(u8::try_from),
                 )
                 && CoreBifRegistry::resolve_atoms(atoms, m, f, a).is_none()
+                && sandbox_allows_mfa(Some(cs), atoms, m, f, a)
             {
                 cs.make_export_stub(m, f, a);
             }
@@ -2135,6 +2251,15 @@ pub fn eval_bif_site_with_kernel(
     let Some(atoms) = env.atoms else {
         return Err(RawWord::atom(ATOM_BADARG));
     };
+    if !sandbox_allows_mfa(
+        env.code_server,
+        atoms,
+        site.mod_atom,
+        site.fun_atom,
+        site.arity,
+    ) {
+        return Err(RawWord::atom(ATOM_UNDEF));
+    }
     if !is_erlang_atom(atoms, site.mod_atom) {
         return if site.mod_atom == 0 || atoms.with_str(site.mod_atom, |_| ()).is_none() {
             Err(RawWord::atom(ATOM_BADARG))
@@ -3100,8 +3225,9 @@ pub fn raise_bif_error_with_info(
 /// [`raise_bif_error_with_info`]; `from_continuation` omits the calling function's
 /// frame, as an `undef` from a tail call shows only the continuation (OTP's
 /// `error_handler` runs with the caller's return address).
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-fn raise_bif_error_frames(
+pub fn raise_bif_error_frames(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: u32,
@@ -4586,6 +4712,9 @@ fn exec_call_fun_impl<'code>(
         if let Some(cs) = env.code_server
             && cs.has_autoload_candidate(mod_atom)
             && !is_native_bif_mfa_with_cs(env.atoms, Some(cs), mod_atom, fun_atom, call_arity)
+            && env
+                .atoms
+                .is_none_or(|a| sandbox_allows_mfa(Some(cs), a, mod_atom, fun_atom, call_arity))
         {
             *env.pc = pc as u32;
             *env.reductions_left = 0;
@@ -4601,9 +4730,10 @@ fn exec_call_fun_impl<'code>(
         // `erlang:apply/3` without it (`apply` in `beam_common.c`).
         if mod_atom == ATOM_ERLANG
             && matches!(call_arity, 2 | 3)
-            && env
-                .atoms
-                .is_some_and(|atoms| atoms.eq_str(fun_atom, "apply"))
+            && env.atoms.is_some_and(|atoms| {
+                atoms.eq_str(fun_atom, "apply")
+                    && sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, call_arity)
+            })
             && let Some(cs) = env.code_server
             && let Some((wrapper_id, entry_pc)) = cs.resolve_export(mod_atom, fun_atom, call_arity)
             && let Some(wrapper) = cs.get_by_id(wrapper_id)
@@ -4685,6 +4815,15 @@ fn exec_call_fun_impl<'code>(
             None
         };
         let Some((target_mod_id, target_mod)) = resolved_mod else {
+            if let Some(cs) = env.code_server
+                && !cs.is_sandbox_trusted()
+                && env
+                    .atoms
+                    .is_some_and(|a| !cs.is_module_allowed_for_call(a, def_mod_atom))
+            {
+                let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
+                return raise_call_fun_error(env, pc, *reds, returns, reason);
+            }
             // Current code that is not the fun's own gives `badfun`; no current code goes
             // to the error handler, which loads the module (`call_fun` in beam_common.c).
             let loaded = env
@@ -5562,10 +5701,36 @@ pub fn eval_nif_start_with_kernel(
     let mod_atom = env.module.name_atom;
     let fun_atom = fdesc.fun_atom;
     let arity = fdesc.arity;
+    if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
+        let arity_u = arity as usize;
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        return raise_bif_error_frames(
+            env,
+            pc,
+            *reds,
+            RawWord::atom(ATOM_UNDEF),
+            (mod_atom, fun_atom),
+            args_copy.as_slice(),
+            None,
+            None,
+            true,
+        )
+        .map(Some);
+    }
     let bif_ic = env.module.bif_ics.get(bif_ic_idx);
     let slot_opt = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
-            Some(Some(slot)) => Some(slot),
+            Some(Some(slot)) => {
+                if env
+                    .code_server
+                    .is_some_and(|cs| !cs.is_bif_slot_allowed(slot))
+                {
+                    None
+                } else {
+                    Some(slot)
+                }
+            }
             Some(None) => {
                 if env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled()) {
                     let resolved =
@@ -5591,6 +5756,26 @@ pub fn eval_nif_start_with_kernel(
     let Some(slot) = slot_opt else {
         return Ok(Some(pc + 1));
     };
+    if env
+        .code_server
+        .is_some_and(|cs| !cs.is_bif_slot_allowed(slot))
+    {
+        let arity_u = arity as usize;
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        return raise_bif_error_frames(
+            env,
+            pc,
+            *reds,
+            RawWord::atom(ATOM_UNDEF),
+            (mod_atom, fun_atom),
+            args_copy.as_slice(),
+            None,
+            None,
+            true,
+        )
+        .map(Some);
+    }
 
     let arity_u = arity as usize;
     let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
@@ -5682,6 +5867,31 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let arity_u = arity as usize;
+    if let Some(cs) = env.code_server
+        && !cs.is_sandbox_trusted()
+        && let Some(atoms) = env.atoms
+        && !sandbox_allows_mfa(Some(cs), atoms, mod_atom, fun_atom, arity)
+    {
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        let is_erlang = is_erlang_atom(atoms, mod_atom);
+        return raise_bif_error_frames(
+            env,
+            pc,
+            *reds,
+            RawWord::atom(ATOM_UNDEF),
+            (mod_atom, fun_atom),
+            args_copy.as_slice(),
+            if is_erlang {
+                Some("erl_erts_errors")
+            } else {
+                None
+            },
+            None,
+            is_tail,
+        )
+        .map(Some);
+    }
     if records_calls(env) {
         // Every call through an export is recorded, except `apply/2,3`, which the
         // loader turns into `apply` instructions that record only their target.
@@ -5908,7 +6118,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     .map(Some);
                 }
                 if let Some(cs) = env.code_server {
-                    if cs.has_autoload_candidate(m_atom)
+                    let allow_target = env.atoms.is_none_or(|atoms| {
+                        sandbox_allows_mfa(Some(cs), atoms, m_atom, f_atom, args.len() as u8)
+                    });
+                    if allow_target
+                        && cs.has_autoload_candidate(m_atom)
                         && !is_native_bif_mfa_with_cs(
                             env.atoms,
                             Some(cs),
@@ -5925,15 +6139,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                             payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
                         });
                     }
-                    if matches!(
-                        cs.resolve_export_for_caller(
-                            env.self_pid,
-                            m_atom,
-                            f_atom,
-                            args.len() as u8
-                        ),
-                        ExportLookup::ParkOnLoadPending
-                    ) {
+                    if allow_target
+                        && matches!(
+                            cs.resolve_export_for_caller(
+                                env.self_pid,
+                                m_atom,
+                                f_atom,
+                                args.len() as u8
+                            ),
+                            ExportLookup::ParkOnLoadPending
+                        )
+                    {
                         *env.pc = pc as u32;
                         *env.reductions_left = 0;
                         *reds = 0;
@@ -10092,6 +10308,11 @@ fn active_export(
     arity: u32,
 ) -> bool {
     u8::try_from(arity).is_ok_and(|arity| {
+        if code_server.is_some_and(|cs| !cs.is_sandbox_trusted())
+            && !sandbox_allows_mfa(code_server, atoms, m, f, arity)
+        {
+            return false;
+        }
         code_server.is_some_and(|cs| cs.export_entry_active(m, f, arity))
             || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
     })
@@ -10108,6 +10329,7 @@ fn make_export_stub(
 ) {
     if let (Some(cs), Ok(arity)) = (code_server, u8::try_from(arity))
         && CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_none()
+        && sandbox_allows_mfa(Some(cs), atoms, m, f, arity)
     {
         cs.make_export_stub(m, f, arity);
     }
@@ -10140,6 +10362,12 @@ fn eval_binary_to_term_core(
         local_hash_seed: Some(local_seed),
         ..dreamvm_etf::core_wire::CoreBinaryToTermOpts::default()
     };
+    if env
+        .code_server
+        .is_some_and(|cs| cs.sandbox_surface().forces_safe_binary_to_term())
+    {
+        opts.safe = true;
+    }
     if arity == 2 {
         let opts_w = args_raw.get(1).copied().unwrap_or(RawWord::nil());
         let Some(items) = unpack_proper_list(env.heap, opts_w) else {
@@ -10600,6 +10828,13 @@ fn eval_module_loaded(env: &InterpTurnEnv<'_, '_>, mod_w: RawWord) -> Result<Raw
     let Some(m_atom) = mod_w.as_atom() else {
         return Err(ATOM_BADARG);
     };
+    if let Some(cs) = env.code_server
+        && !cs.is_sandbox_trusted()
+        && let Some(atoms) = env.atoms
+        && !cs.is_module_allowed_for_introspection(atoms, m_atom)
+    {
+        return Ok(bool_word(false));
+    }
     let loaded = m_atom == env.module.name_atom
         || env
             .code_server
@@ -10634,6 +10869,23 @@ fn eval_function_exported(
     let Some(f_str) = atoms.resolve(f_atom) else {
         return Ok(bool_word(false));
     };
+    if let Some(cs) = env.code_server
+        && !cs.is_sandbox_trusted()
+    {
+        if !cs.is_module_allowed_for_introspection(atoms, m_atom) {
+            return Ok(bool_word(false));
+        }
+        if (dreamvm_core_bif::required_surface_for_mfa(&m_str, &f_str, ar) as u8)
+            > (cs.sandbox_surface() as u8)
+        {
+            return Ok(bool_word(false));
+        }
+        if let Some(slot) = CoreBifRegistry::resolve_by_names(&m_str, &f_str, ar)
+            && !cs.is_bif_slot_allowed(slot)
+        {
+            return Ok(bool_word(false));
+        }
+    }
     let yes = CoreBifRegistry::resolve_by_names(&m_str, &f_str, ar).is_some()
         || (m_str == "erlang" && is_erlang_runtime_builtin_export(&f_str, ar))
         || (m_atom == env.module.name_atom && env.module.find_export(f_atom, ar).is_some())
@@ -10655,6 +10907,11 @@ fn eval_erlang_loaded(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
         if !mod_atoms.contains(&a) {
             mod_atoms.push(a);
         }
+    }
+    if let Some(cs) = env.code_server
+        && !cs.is_sandbox_trusted()
+    {
+        mod_atoms.retain(|&ma| cs.is_module_allowed_for_introspection(atoms, ma));
     }
     let mut list = RawWord::nil();
     for ma in mod_atoms.into_iter().rev() {
@@ -10725,6 +10982,21 @@ fn eval_get_module_info(
             Some("erl_erts_errors"),
         ));
     };
+    if let Some(cs) = env.code_server
+        && !cs.is_sandbox_trusted()
+        && !cs.is_module_allowed_for_info(atoms, env.module.name_atom, target_m_atom)
+    {
+        return Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            mod_atom_bif,
+            fun_atom_bif,
+            badarg_args,
+            Some("erl_erts_errors"),
+        ));
+    }
     let is_preloaded = is_preloaded_module_name(&target_m_str)
         || is_pure_native_bif_module(env.code_server, target_m_atom, &target_m_str);
     let loaded_mod_opt = if target_m_atom == env.module.name_atom {
@@ -11036,7 +11308,64 @@ fn eval_system_info(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+    let narrow_sys_info = env
+        .code_server
+        .is_some_and(|cs| cs.sandbox_surface().narrows_system_info());
     let arg0 = env.regs[0];
+    if narrow_sys_info {
+        if tuple_arity_of(env.heap, arg0) == Some(2) {
+            let tup_pair = env
+                .heap
+                .with_turn_read(arg0, |read, bw| {
+                    Some((
+                        read.tuple_element_1based(bw, 1)?.raw(),
+                        read.tuple_element_1based(bw, 2)?.raw(),
+                    ))
+                })
+                .flatten();
+            if let Some((k0, k1)) = tup_pair
+                && let (Some(s0), Some(s1)) = (
+                    k0.as_atom().and_then(|a| atoms.resolve(a)),
+                    k1.as_atom().and_then(|a| atoms.resolve(a)),
+                )
+                && matches!(
+                    (s0.as_str(), s1.as_str()),
+                    ("wordsize", "internal" | "external")
+                )
+            {
+                return Ok(RawWord::small(8));
+            }
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        }
+        let Some(key_str) = arg0.as_atom().and_then(|a| atoms.resolve(a)) else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        return match key_str.as_str() {
+            "wordsize" => Ok(RawWord::small(8)),
+            "endian" => Ok(RawWord::atom(atoms.intern("little"))),
+            "otp_release" => Ok(alloc_ascii_charlist_gc(env, "29")),
+            "version" => Ok(alloc_ascii_charlist_gc(env, "17.1.1")),
+            _ => Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            )),
+        };
+    }
     if tuple_arity_of(env.heap, arg0) == Some(2) {
         let tup_pair = env
             .heap
@@ -12625,6 +12954,7 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("code", "lib_dir" | "priv_dir", 1)
             | ("code", "get_debug_info", 1)
             | ("code", "get_mode", 0)
+            | ("code", "all_loaded", 0)
             | ("application", "load", 1 | 2)
             | ("application", "get_env", 2 | 3)
             | ("application", "set_env", 3 | 4)
@@ -13628,6 +13958,7 @@ fn try_eval_host_boot_bif(
         || mname == "code"
             && is_code_api_without_code_server(fname, arity)
             && cs.code_server_started()
+        || mname == "code" && fname == "all_loaded" && arity == 0 && cs.is_sandbox_trusted()
     {
         return None;
     }
@@ -13888,6 +14219,36 @@ fn try_eval_host_boot_bif(
             }
         }
         ("code", "get_mode", 0) => Some(Ok(RawWord::atom(atoms.intern("interactive")))),
+        ("code", "all_loaded", 0) => {
+            let mut mod_atoms = cs.modules_with_code();
+            for &pre in dreamvm_core_code::OTP_PRELOADED_MODULES {
+                let a = atoms.intern(pre);
+                if !mod_atoms.contains(&a) {
+                    mod_atoms.push(a);
+                }
+            }
+            if !cs.is_sandbox_trusted() {
+                mod_atoms.retain(|&ma| cs.is_module_allowed_for_introspection(atoms, ma));
+            }
+            let preloaded_atom = RawWord::atom(atoms.intern("preloaded"));
+            let mut list = RawWord::nil();
+            for ma in mod_atoms.into_iter().rev() {
+                let name = atoms.resolve(ma).unwrap_or_default();
+                let loc = if is_preloaded_module_name(&name) {
+                    preloaded_atom
+                } else {
+                    env.saved_words.push(list);
+                    let path_w = alloc_charlist_gc(env, &format!("{name}.beam"));
+                    list = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    path_w
+                };
+                env.saved_words.push(list);
+                let tup = alloc_tuple_gc(env, &[RawWord::atom(ma), loc]);
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, tup, prev);
+            }
+            Some(Ok(list))
+        }
         ("application", "load", 1 | 2) => {
             if let Some(app_a) = env.regs[0].as_atom() {
                 let _ = cs.mark_app_started(app_a);
