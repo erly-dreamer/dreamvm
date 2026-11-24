@@ -169,7 +169,8 @@ DREAM solves reentrancy and crash replay together:
   `state_rev: u64`; if a reentrant callback mutates state while an outer turn is
   suspended and the outer turn returns a stale `{reply, Reply, OldDerivedState}`
   tuple without reloading `:dreamvm_grain.state()`, the host rejects the lost
-  update with `{reentrant_state_conflict, StartRev, CurrentRev}`.
+  update with `{error, {reentrant_state_conflict, StartRev, CurrentRev}}`
+  (Elixir `{:error, {:reentrant_state_conflict, start_rev, current_rev}}`).
 - **`RequestId(u128)` coalescing and durable deduplication:** callers retrying a
   request with the same `RequestId` while the turn is still running attach to
   the active waiter; retries arriving after commit return the cached reply from a

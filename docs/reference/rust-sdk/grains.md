@@ -18,8 +18,8 @@ rationale and workload selection, see
 
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
-| `grains` (including Tokio-free `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info` |
-| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_blocking`, `Node::register_grain_in_memory`, `Node::grain`, `Node::grain_blocking`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
+| `grains` (including Tokio-free `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `HotGrainSnapshot`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info`, `GrainHost::top_hot_grains`, `GrainHost::rewrite_grain_type` |
+| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_blocking`, `Node::register_grain_in_memory`, `Node::grain`, `Node::grain_blocking`, `Node::call_dynamic_grain`, `Node::cast_dynamic_grain`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
 | `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `Node::enable_grain_cluster`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence`, `ConsistentHashRing`, `RingMember`, `GrainCacheHint`, `TurnExecutionMode`, `cluster_node_slot` |
 
 ## Identity, tokens, and codec traits
@@ -156,6 +156,14 @@ Available when `features = ["grains", "tokio"]` are active.
   calls `Target` propagating `chain_id`, minting a deterministic `RequestId`, and
   logging `EffectCompletion` in `DurabilityMode::Journal`. During committed
   crash replay, returns the logged reply directly without contacting `Target`.
+- `call_dynamic_grain<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`):
+  invokes a dynamically-typed or BEAM-implemented (`dreamvm_grain` /
+  `DreamVm.Grain`) grain by `(grain_type, id)`, propagating `chain_id`,
+  `ReentrancyPolicy::CallChain` suspension, deterministic `RequestId` minting,
+  and `EffectCompletion` journal replay.
+- `cast_dynamic_grain<K: GrainId, Msg: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>`:
+  sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain
+  while propagating `chain_id`.
 - `effect<T: GrainCodec, F: FnOnce() -> Result<T, GrainError>>(&self, op_fn: F) -> Result<T, GrainError>`:
   executes `op_fn` once when live, logs `EffectCompletion` in `Journal` mode, and
   returns the logged result without re-running `op_fn` during crash replay.
@@ -210,17 +218,40 @@ Available on all `grains` builds with zero `tokio` dependency:
 - `node.register_grain::<G: GrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>` (and `register_grain_blocking::<G>`)
 - `node.register_grain_in_memory::<G: GrainSpec>() -> Result<Arc<InMemoryGrainStore>, GrainError>`
 - `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>` (and `grain_blocking::<G>`)
+- `node.call_dynamic_grain::<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`):
+  calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` /
+  `DreamVm.Grain`) grain by `(grain_type, id)`.
+- `node.cast_dynamic_grain::<K: GrainId, Msg: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>`:
+  sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain.
 - `node.register_sync_grain::<G: SyncGrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`
 - `node.sync_grain::<G: SyncGrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> Result<SyncGrainRef<G>, GrainError>`
 - `node.grain_host() -> Arc<GrainHost>`
 - `node.grain_info() -> GrainHostInfo`
 - `node.enable_grain_cluster(core_node, configured_voters) -> Result<Arc<ClusterGrainCoordinator>, GrainError>` (`async`, wrapped by `dreamvm::grain::enable_cluster_grains(vm: &NamedVm, configured_voters)`)
 
-### On `GrainHost`
+### On `GrainHost`, `GrainHostInfo`, and `HotGrainSnapshot`
 
 - `info(&self) -> GrainHostInfo`: snapshots `registered_types`, `active_grains`,
-  `total_activations`, `total_passivations`, `stale_epoch_kills`,
-  `active_reminders`, `activations_in_flight`, and `activations_queued`.
+  `forwarder_stubs` (active passivation or handoff forwarding stubs within
+  `drain_window`), `total_activations`, `total_passivations`,
+  `stale_epoch_kills`, `active_reminders`, `activations_in_flight`,
+  `activations_queued`, `fast_lane_restores` (wakes restored via
+  `DREAM_GRAIN_SNAP_V1` `[RawWord]` fast-lane slices), and
+  `etf_fallback_restores` (wakes restored via portable ETF v131).
+- `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
+  `limit` active grains sorted by `(turns, mailbox_len, memory_bytes)`. Each
+  `HotGrainSnapshot` reports `key: GrainKey`, `kind: &'static str` (`"beam"`,
+  `"rust_async"`, or `"rust_sync"`), `pid: Option<RawWord>` (`Some` for BEAM
+  grains, `None` for pure-Rust grains), `epoch: u64`, `mailbox_len: u64`,
+  `turns: u64`, `reductions: u64`, and `memory_bytes: u64`.
+- `call_dynamic_grain<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
+  `call_dynamic_grain_with_id<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, request_id: RequestId, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
+  and `cast_dynamic_grain<K, Msg>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>` (`feature = "tokio"`):
+  polyglot dynamic dispatch across `GrainSpec`, `SyncGrainSpec`, Erlang
+  `dreamvm_grain`, and Elixir `DreamVm.Grain` types.
+- `rewrite_grain_type(&self, grain_type: &str) -> Result<usize, GrainError>`:
+  compacts stored old-schema snapshots and journals for a registered grain type
+  to its current code schema, returning the number of rewritten grain keys.
 - `directory(&self) -> &Arc<GrainDirectory>`, `quorum(&self) -> &Arc<QuorumLease>`,
   and `semaphore(&self) -> &Arc<ActivationSemaphore>`.
 - `tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize`: polls due
@@ -250,12 +281,13 @@ Available on all `grains` builds with zero `tokio` dependency:
    `migrate_to`.
 2. **Deterministic `Journal` recovery:** `TurnStart` is appended before running
    `handle_call`, `handle_cast`, or `on_reminder` (filtered by `JournalFilter`).
-   Each `effect`, `call_grain`, `now_ms`, `persist`, `schedule_reminder`, and
-   `cancel_reminder` records an `EffectCompletion { turn_seq, effect_idx, result_bytes }`,
-   followed by `TurnCommit { turn_seq, reply_bytes }`. On recovery, committed
-   turns replay deterministically from `latest_snapshot` without re-executing
-   external effects; if the final tail turn crashed before `TurnCommit`, logged
-   effects `0..=k` replay from storage and execution resumes live at step `k + 1`.
+   Each `effect`, `call_grain`, `call_dynamic_grain`, `now_ms`, `persist`,
+   `schedule_reminder`, and `cancel_reminder` records an
+   `EffectCompletion { turn_seq, effect_idx, result_bytes }`, followed by
+   `TurnCommit { turn_seq, reply_bytes }`. On recovery, committed turns replay
+   deterministically from `latest_snapshot` without re-executing external
+   effects; if the final tail turn crashed before `TurnCommit`, logged effects
+   `0..=k` replay from storage and execution resumes live at step `k + 1`.
 3. **Wake and schema upcast order:** on wake, `GrainHost` compares stored
    `snap.schema` against `options.schema`. If `stored > code`, activation fails
    with `GrainError::NewerSchema { stored, code }`. If `stored < code`,

@@ -711,12 +711,14 @@ $ dreamvm top --native --sort mailbox --json --dump erl_crash.dump.cbor
 `dreamvm top` renders scheduler run queues, combined VM and attributed Rust
 (`OriginAlloc`) memory totals, and process rows sorted by `reductions`,
 `memory`, or `mailbox`. Pass `--native` to restrict rows to native Rust
-processes, `--grains` to inspect virtual-actor (`dreamvm::grain` and
-`:dreamvm_grain`) residency, activation and passivation totals, activation
-semaphore queue depth, active durable reminders, `StaleEpoch` and quorum-lease
-kills, and hot grains, `--node` (with `--cookie`, `--epmd-address`, and
-`--name`) to query a live distributed node over Erlang distribution RPC, or
-`--dump FILE` to project an offline CBOR snapshot.
+processes, `--grains` on a live local or `--node` VM to inspect virtual-actor
+(`dreamvm::grain` and `:dreamvm_grain`) residency, forwarder stubs, activation
+and passivation totals, fast-lane `[RawWord]` vs. portable ETF restore counts,
+activation semaphore queue depth, active durable reminders, `StaleEpoch` and
+quorum-lease kills, and hot grains (offline `--dump` files do not carry grain
+host counters), `--node` (with `--cookie`, `--epmd-address`, and `--name`) to
+query a live distributed node over Erlang distribution RPC, or `--dump FILE` to
+project an offline CBOR snapshot.
 
 ### Check native Rust code
 

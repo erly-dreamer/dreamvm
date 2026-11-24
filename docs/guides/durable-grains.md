@@ -379,7 +379,10 @@ handle_cast(passivate_now, Count) ->
 
 `:dreamvm_grain` (mirrored on `DreamVm.Grain`) provides:
 
-- `register_type(Module, Opts)`: register a BEAM grain module and its options.
+- `register_type(GrainType)` and `register_type(GrainType, Opts)`: register a
+  BEAM grain type and its options (defaults `module => GrainType`, overridable
+  via `#{module => Mod}`). In Elixir, `use DreamVm.Grain` also generates
+  `MyGrain.register_grain/0` and `MyGrain.register_grain/1` on the module.
 - `call({GrainType, GrainId}, Request)` and `call({GrainType, GrainId}, Request, TimeoutOrOpts)`:
   invoke a grain by identity (accepting optional `request_id` for deduplication).
 - `cast({GrainType, GrainId}, Message)`: send an asynchronous cast, waking the
@@ -405,11 +408,42 @@ turn runs at a time, so returning `{reply, Reply, NewState}` works just like
 may update the grain's state while an outer turn is awaiting an outbound
 `:dreamvm_grain.call/3`. Commit pre-call changes with `:dreamvm_grain.put_state/1`,
 reload post-call state with `:dreamvm_grain.state/0` (and return `{reply, Reply}`),
-or return `{call_and_continue, Target, Req, Timeout, Tag}`. If `state_rev`
-advanced during an outbound call and the outer handler returns a 3-tuple
+or return `{call_and_continue, Target, Req, Timeout, Tag}` to resume inside
+`handle_continue({Tag, OutRes}, LatestState)`. If `state_rev` advanced during an
+outbound call and the outer handler returns a 3-tuple
 `{reply, Reply, StaleState}` without having reloaded `:dreamvm_grain.state/0`,
 the host rejects the lost update with
-`{reentrant_state_conflict, StartRev, CurrentRev}`.
+`{error, {reentrant_state_conflict, StartRev, CurrentRev}}` (Elixir
+`{:error, {:reentrant_state_conflict, start_rev, current_rev}}`).
+
+### Call BEAM grains from Rust (`call_dynamic_grain` and `cast_dynamic_grain`)
+
+Rust host code and `GrainSpec` handlers can call or cast BEAM-implemented
+(`dreamvm_grain` and `DreamVm.Grain`) or dynamically-named grains by
+`(grain_type, id)` while preserving causal `ChainId` propagation and
+`EffectCompletion` journal replay:
+
+```rust,no_run
+use dreamvm::grain::{GrainCtx, GrainError, GrainSpec};
+use dreamvm::prelude::Atom;
+use dreamvm::process::Node;
+
+async fn call_elixir_ledger(node: &Node) -> Result<(Atom, i64), GrainError> {
+    let deposit_req = (Atom::from_static("deposit"), 2_500_i64);
+    node.call_dynamic_grain::<String, _, (Atom, i64)>(
+        "Elixir.MyApp.LedgerGrain",
+        "acct-alice",
+        &deposit_req,
+    )
+    .await
+}
+
+async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, GrainError> {
+    ctx.cast_dynamic_grain::<u64, _>("counter_grain", &7, &Atom::from_static("passivate_now"))?;
+    ctx.call_dynamic_grain::<u64, _, i64>("counter_grain", &7, &Atom::from_static("get"))
+        .await
+}
+```
 
 ## Storage backends, clustering, and live inspection
 
@@ -455,16 +489,18 @@ retries stay idempotent.
 
 ### Inspect live grains (`dreamvm top --grains`)
 
-Query grain metrics programmatically via `node.grain_info()` in Rust or
-`:dreamvm_grain.info()` in BEAM, or inspect a running node or CBOR crash snapshot
-from the CLI:
+Query grain metrics programmatically via `node.grain_info()` and
+`node.grain_host().top_hot_grains(limit)` in Rust or `:dreamvm_grain.info()` in
+BEAM, or inspect a live local VM or remote `--node` over Erlang distribution RPC
+from the CLI (offline CBOR crashdump files do not carry grain host counters):
 
 ```console
-dreamvm top --grains --node api@127.0.0.1 --cookie local-dev
-dreamvm top --grains --json --dump erl_crash.dump.cbor
+dreamvm top --grains
+dreamvm top --grains --json --node api@127.0.0.1 --cookie local-dev
 ```
 
-`--grains` surfaces registered grain types, active resident counts, total
-activations and passivations, `ActivationSemaphore` in-flight and queued wakes,
-active durable reminders, `StaleEpoch` and quorum-lease kills, and hot grains by
-mailbox depth and reductions.
+`--grains` surfaces registered grain types, active resident and forwarder-stub
+counts, total activations and passivations, fast-lane `[RawWord]` vs. portable
+ETF restore counts, `ActivationSemaphore` in-flight and queued wakes, active
+durable reminders, `StaleEpoch` and quorum-lease kills, and hot grains by turns,
+mailbox depth, reductions, and memory.
