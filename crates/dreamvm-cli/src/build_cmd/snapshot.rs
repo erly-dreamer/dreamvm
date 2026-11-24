@@ -3,24 +3,33 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+use std::sync::Arc;
 
-use dreamvm_build::capture_bundle_snapshot_rodata_with_support;
+use dreamvm_build::capture_bundle_snapshot_with_support;
 use dreamvm_core_code::{
     ApplicationBundle, EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedApplication,
     EmbeddedArchive, RuntimeBundle, RuntimeProfile,
 };
+use dreamvm_core_word::FrozenAtomBase;
 
 use super::{BuildManifest, ManifestRuntimeProfile};
 
-/// Builds a [`RuntimeBundle`] from the materialized archives in `crate_dir`, pre-warms it on an
-/// isolated single-scheduler `CoreVm` up to `before_listen`, and writes `src/boot_snapshot.rs`
-/// containing `64 B`-aligned `.rodata` arrays.
-pub(super) fn emit_boot_snapshot_module(
+/// Assembles a [`RuntimeBundle`] from the materialized archives in `crate_dir` and the active
+/// OTP/Elixir runtime archive bytes.
+pub(super) fn load_materialized_runtime_bundle(
     manifest: &BuildManifest,
     crate_dir: &Path,
     otp_archive_bytes: Option<&[u8]>,
     elixir_archive_bytes: Option<&[u8]>,
-) -> Result<(), String> {
+    context_flag: &str,
+) -> Result<Option<RuntimeBundle>, String> {
+    let profile = match manifest.runtime.profile {
+        ManifestRuntimeProfile::None => return Ok(None),
+        ManifestRuntimeProfile::Minimal => RuntimeProfile::Minimal,
+        ManifestRuntimeProfile::Otp => RuntimeProfile::Otp,
+        ManifestRuntimeProfile::Elixir => RuntimeProfile::Elixir,
+    };
+
     let mut embedded_apps = Vec::with_capacity(manifest.applications.len());
     for app in &manifest.applications {
         let zip_path = crate_dir
@@ -28,7 +37,7 @@ pub(super) fn emit_boot_snapshot_module(
             .join(format!("{}-{}.zip", app.name, app.version));
         let zip_bytes = std::fs::read(&zip_path).map_err(|e| {
             format!(
-                "cannot read materialized application archive {} for --snapshot: {e}",
+                "cannot read materialized application archive {} for {context_flag}: {e}",
                 zip_path.display()
             )
         })?;
@@ -37,19 +46,13 @@ pub(super) fn emit_boot_snapshot_module(
         embedded_apps.push(embedded);
     }
     let app_bundle = ApplicationBundle::new(embedded_apps)
-        .map_err(|e| format!("invalid application bundle for --snapshot: {e}"))?;
+        .map_err(|e| format!("invalid application bundle for {context_flag}: {e}"))?;
 
-    let profile = match manifest.runtime.profile {
-        ManifestRuntimeProfile::None => return Ok(()),
-        ManifestRuntimeProfile::Minimal => RuntimeProfile::Minimal,
-        ManifestRuntimeProfile::Otp => RuntimeProfile::Otp,
-        ManifestRuntimeProfile::Elixir => RuntimeProfile::Elixir,
-    };
     let otp = match profile {
         RuntimeProfile::Minimal => None,
         RuntimeProfile::Otp | RuntimeProfile::Elixir => {
             let bytes = otp_archive_bytes.ok_or_else(|| {
-                "selected runtime profile requires OTP archive bytes for --snapshot".to_owned()
+                format!("selected runtime profile requires OTP archive bytes for {context_flag}")
             })?;
             Some(EmbeddedArchive::from_zip_bytes(
                 bytes.to_vec(),
@@ -59,7 +62,7 @@ pub(super) fn emit_boot_snapshot_module(
     };
     let elixir = if profile == RuntimeProfile::Elixir {
         let bytes = elixir_archive_bytes.ok_or_else(|| {
-            "selected runtime profile requires Elixir archive bytes for --snapshot".to_owned()
+            format!("selected runtime profile requires Elixir archive bytes for {context_flag}")
         })?;
         Some(EmbeddedArchive::from_zip_bytes(
             bytes.to_vec(),
@@ -69,7 +72,30 @@ pub(super) fn emit_boot_snapshot_module(
         None
     };
     let runtime_bundle = RuntimeBundle::from_archives(profile, otp, elixir, app_bundle)
-        .map_err(|e| format!("invalid runtime bundle for --snapshot: {e}"))?;
+        .map_err(|e| format!("invalid runtime bundle for {context_flag}: {e}"))?;
+    Ok(Some(runtime_bundle))
+}
+
+/// Builds a [`RuntimeBundle`] from the materialized archives in `crate_dir`, pre-warms it on an
+/// isolated single-scheduler `CoreVm` up to `before_listen`, writes `src/boot_snapshot.rs`
+/// containing `64 B`-aligned `.rodata` arrays, and returns the snapshot's [`FrozenAtomBase`] so
+/// downstream AOT compilation can reuse the exact frozen atom table active at boot.
+pub(super) fn emit_boot_snapshot_module(
+    manifest: &BuildManifest,
+    crate_dir: &Path,
+    otp_archive_bytes: Option<&[u8]>,
+    elixir_archive_bytes: Option<&[u8]>,
+) -> Result<Option<Arc<FrozenAtomBase>>, String> {
+    let Some(runtime_bundle) = load_materialized_runtime_bundle(
+        manifest,
+        crate_dir,
+        otp_archive_bytes,
+        elixir_archive_bytes,
+        "--snapshot",
+    )?
+    else {
+        return Ok(None);
+    };
 
     let extra_support = [
         ("dreamvm.beam", dreamvm_host_runtime::DREAMVM_MODULE_BEAM),
@@ -78,17 +104,15 @@ pub(super) fn emit_boot_snapshot_module(
             dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
         ),
     ];
-    let rust_source = capture_bundle_snapshot_rodata_with_support(
-        &runtime_bundle,
-        &extra_support,
-        "dreamvm_runner::__snapshot_rt",
-    )
-    .map_err(|e| e.to_string())?;
+    let image = capture_bundle_snapshot_with_support(&runtime_bundle, &extra_support)
+        .map_err(|e| e.to_string())?;
+    let frozen_atoms = image.frozen_atom_base().map_err(|e| e.to_string())?;
+    let rust_source = image.emit_rust_rodata_module("dreamvm_runner::__snapshot_rt");
 
     let out_path = crate_dir.join("src/boot_snapshot.rs");
     super::write_bytes_if_changed(&out_path, rust_source.as_bytes())
-        .map(|_| ())
-        .map_err(|e| format!("cannot write {}: {e}", out_path.display()))
+        .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    Ok(Some(frozen_atoms))
 }
 
 /// Removes a stale `src/boot_snapshot.rs` when rebuilding an `--eject` directory without `--snapshot`.

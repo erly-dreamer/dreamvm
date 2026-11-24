@@ -1008,6 +1008,7 @@ pub struct LazyTypeTable {
     module_name: CodeBytes,
     has_declared_behaviours: bool,
     has_explicit_import_specs: bool,
+    eager_base: ModuleTypeTable,
     cell: std::sync::OnceLock<ModuleTypeTable>,
     seed: std::sync::Mutex<Option<Box<LazyDbgiSeed, OriginAlloc<Code>>>>,
 }
@@ -1042,6 +1043,7 @@ impl Clone for LazyTypeTable {
             module_name: alloc_code_slice(&self.module_name),
             has_declared_behaviours: self.has_declared_behaviours,
             has_explicit_import_specs: self.has_explicit_import_specs,
+            eager_base: self.eager_base.clone(),
             cell: std::sync::OnceLock::new(),
             seed: std::sync::Mutex::new(cloned_seed),
         }
@@ -1060,13 +1062,15 @@ impl core::ops::Deref for LazyTypeTable {
 impl LazyTypeTable {
     #[must_use]
     pub fn empty() -> Self {
+        let empty_tbl = ModuleTypeTable::empty();
         Self {
             module_name: alloc_code_slice(&[]),
             has_declared_behaviours: false,
             has_explicit_import_specs: false,
+            eager_base: ModuleTypeTable::empty(),
             cell: {
                 let c = std::sync::OnceLock::new();
-                let _ = c.set(ModuleTypeTable::empty());
+                let _ = c.set(empty_tbl);
                 c
             },
             seed: std::sync::Mutex::new(None),
@@ -1084,6 +1088,7 @@ impl LazyTypeTable {
             module_name,
             has_declared_behaviours,
             has_explicit_import_specs,
+            eager_base: ModuleTypeTable::empty(),
             cell,
             seed: std::sync::Mutex::new(None),
         }
@@ -1112,6 +1117,35 @@ impl LazyTypeTable {
     #[must_use]
     pub const fn has_explicit_import_specs_fast(&self) -> bool {
         self.has_explicit_import_specs
+    }
+
+    /// Returns `true` if `OnceLock<ModuleTypeTable>` has already been initialized.
+    #[inline]
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.cell.get().is_some()
+    }
+
+    /// `O(1)` non-forcing access to the eager load-time [`ModuleTypeTable`] (returning the full
+    /// distilled table once `OnceLock` is initialized, or the eager `base_table` built from the
+    /// binary `"Type"` chunk, `"Attr"`, `"DrmT"`, and Elixir `defstruct` shapes without
+    /// decompressing `"Dbgi"`).
+    #[inline]
+    #[must_use]
+    pub fn eager_table(&self) -> &ModuleTypeTable {
+        match self.cell.get() {
+            Some(distilled) => distilled,
+            None => &self.eager_base,
+        }
+    }
+
+    /// `O(1)` non-forcing access to struct shapes populated eagerly at `.beam` load time
+    /// (returning `&distilled.struct_shapes` once `OnceLock` is initialized, or the eager
+    /// `base_table.struct_shapes` slice without decompressing `"Dbgi"`).
+    #[inline]
+    #[must_use]
+    pub fn eager_struct_shapes(&self) -> &[StructShapeHint] {
+        &self.eager_table().struct_shapes
     }
 
     #[inline]
@@ -2015,6 +2049,7 @@ pub fn build_lazy_beam_type_table(
         )
     });
     let module_name = alloc_code_slice(mod_name.as_bytes());
+    let eager_base = base_table.clone();
     let seed = LazyDbgiSeed {
         mod_atom,
         module_spec_verified,
@@ -2027,6 +2062,7 @@ pub fn build_lazy_beam_type_table(
         module_name,
         has_declared_behaviours,
         has_explicit_import_specs,
+        eager_base,
         cell: std::sync::OnceLock::new(),
         seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),
     }

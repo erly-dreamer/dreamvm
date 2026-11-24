@@ -21,7 +21,13 @@ dreamvm-core-exec = { workspace = true }
 dreamvm-core-jit = { path = "../dreamvm-core-jit", default-features = false, features = ["aot-emit"] }
 dreamvm-core-word = { workspace = true }
 erly-app-resource = { workspace = true }
+erly-beam-disasm = { workspace = true }
+erly-beam-format = { workspace = true }
+erly-boot-script = { workspace = true }
+erly-elixir-dbgi = { workspace = true }
+erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+flate2 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 zip = { workspace = true }

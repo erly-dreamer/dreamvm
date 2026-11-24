@@ -57,17 +57,41 @@ executable generation around this packer.
   module uniqueness.
 - `capture_bundle_snapshot` and `capture_bundle_snapshot_rodata`
   (`src/snapshot.rs`, `SnapshotBuildError`) boot an assembled `RuntimeBundle`
-  on `dreamvm::Vm` up to the `before_listen` barrier, capture a
-  `PrevalidatedBootImage`, and emit a `64 B`-aligned Rust `.rodata` snapshot
-  source module ready for compilation into an assembled application binary.
+  on `CoreVm` (pre-warming both OTP and Elixir core startup cohorts when
+  `RuntimeProfile::Elixir` is selected) up to the `before_listen` barrier,
+  capture a `PrevalidatedBootImage`, and emit a `64 B`-aligned Rust `.rodata`
+  snapshot source module ready for compilation into an assembled application
+  binary.
+- `compile_bundle_aot_objects`, `emit_aot_modules_rs`, and `emit_aot_build_rs`
+  (`src/aot.rs`, `AotBuildMode::OpenWorld` and `AotBuildMode::ClosedWorld`)
+  compile eligible application and hot OTP/Elixir core `.beam` modules against
+  the active `FrozenAtomBase` into relocatable `.o` native objects and generate
+  the `build.rs` linker arguments and `src/aot_modules.rs` `StaticAotModuleSpec`
+  registration table (`#![allow(unsafe_code)]` confined strictly to
+  `aot_modules.rs`).
+- `shake_bundle_archives` and `shake_single_beam_deep` (`src/shake.rs`,
+  `ShakeMode::Modules` and `ShakeMode::Deep`) build a conservative whole-program
+  reachability graph across bundled application and carried runtime archives
+  (preserving `.app` `{mod, ...}` callbacks, `.boot` `primLoad` modules,
+  `keep_modules` patterns, `-on_load` and NIF modules, Elixir consolidated
+  protocol implementations, and full `ImpT` + `AtU8` + `LitT` atom-reference
+  closure), prune unreachable `.beam` entries, and in `Deep` mode strip
+  non-runtime debug/documentation chunks (`Abst`, `Docs`, `ExDc`, and Erlang or
+  non-macro `Dbgi`) and compact unreferenced `LitT` entries while verifying
+  every rewritten `FOR1...BEAM` container via `ParsedBeam::parse_executable` and
+  `load_beam_module`.
 
 ## Dependencies
 
-- [`dreamvm`](dreamvm.md) (Layer 9), [`dreamvm-core-code`](dreamvm-core-code.md)
-  (Layer 6), and [`dreamvm-core-word`](dreamvm-core-word.md) (Layer 4) for
-  snapshot capture, `.beam` structural and lowering validation, and application
-  archive limits.
-- `erly-app-resource`, `sha2`, `thiserror`, and `zip`.
+- [`dreamvm`](dreamvm.md) (Layer 9), [`dreamvm-core-jit`](dreamvm-core-jit.md)
+  (Layer 8, `aot-emit`), [`dreamvm-core-exec`](dreamvm-core-exec.md) (Layer 8),
+  [`dreamvm-core-code`](dreamvm-core-code.md) (Layer 6), and
+  [`dreamvm-core-word`](dreamvm-core-word.md) (Layer 4) for snapshot capture,
+  relocatable `.o` AOT emission, `.beam` structural and lowering validation, and
+  application archive limits.
+- `erly-app-resource`, `erly-beam-disasm`, `erly-beam-format`,
+  `erly-boot-script`, `erly-elixir-dbgi`, `erly-etf`, `erly-symbols`, `flate2`,
+  `sha2`, `thiserror`, and `zip`.
 
 ## Verification
 

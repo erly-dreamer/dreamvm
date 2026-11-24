@@ -144,6 +144,7 @@ pub struct JitHelperTable {
     pub loop_rec: JitHelperFn,
     pub remove_message: JitHelperFn,
     pub fast_ext_bif: JitHelperFn,
+    pub phash2_fast: JitHelperFn,
 }
 
 /// Public ABI alias for [`JitHelperTable`] exposed under `aot-runtime`.
@@ -169,6 +170,7 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
     loop_rec: rt_loop_rec,
     remove_message: rt_remove_message,
     fast_ext_bif: rt_fast_ext_bif,
+    phash2_fast: rt_phash2_fast,
 };
 
 /// Per-module view enabling zero-callout `JitTurnCtx` switching across direct
@@ -2621,6 +2623,49 @@ pub extern "C" fn rt_map_get(
         Some(Ok(Some(val))) => val.0,
         _ => RawWord::NON_VALUE.0,
     }
+}
+
+/// Register-only (`no-sret`, `0` `BifCtx` setup) scalar helper for `erlang:phash2/1` and
+/// `erlang:phash2/2`. `range_raw == NON_VALUE_RAW` selects `phash2/1` (`1 << 27`); otherwise
+/// `range_raw` must be a `TAG_SMALL` in `1..=(1 << 32)`. Returns `NON_VALUE_RAW` on `badarg`
+/// so the caller branches to `fail_pc` or invokes the slow error path.
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_phash2_fast(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    term_raw: u64,
+    range_raw: u64,
+) -> u64 {
+    let range_u64 = if range_raw == RawWord::NON_VALUE.0 {
+        1_u64 << 27
+    } else {
+        let Some(r) = RawWord(range_raw).as_small() else {
+            return RawWord::NON_VALUE.0;
+        };
+        if !(1..=(1_i64 << 32)).contains(&r) {
+            return RawWord::NON_VALUE.0;
+        }
+        r as u64
+    };
+
+    let heap = &mut ctx.rust_env.exec.heap;
+    heap.young_top = actor.young_top as usize;
+    let term_w = RawWord(term_raw);
+    let Some(atoms) = ctx.rust_env.atoms else {
+        return RawWord::NON_VALUE.0;
+    };
+    let Some(Ok((outcome, fast_bin_bytes))) = heap.with_turn_read(term_w, |read, _| {
+        dreamvm_core_heap::portable_hash::make_hash2_turn_read(read, atoms, term_w)
+    }) else {
+        return RawWord::NON_VALUE.0;
+    };
+
+    let extra = (outcome.nodes >> 6).saturating_add(fast_bin_bytes >> 10);
+    if extra > 0 {
+        actor.reds = actor.reds.saturating_sub(extra);
+    }
+    let h = (outcome.hash as u64) % range_u64;
+    RawWord::small(h as i64).0
 }
 
 /// Lightweight `BRecvMarker` helper (`reserve` / `bind` / `use` / `clear`) executing directly

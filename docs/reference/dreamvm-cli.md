@@ -522,10 +522,16 @@ content-addressed build cache; the first build imports a matching host
 executable or downloads the checked official release, and later builds reuse
 that verified object offline. Use `--target TRIPLE` for a configured Rust
 target, `--profile NAME` for a `[profiles.<NAME>]` overlay, `--codegen`
-(`jit`, `aot`, `aot-only`, `aot-closed`), `--output FILE` to choose the
-destination, `--locked` to enforce committed `Cargo.lock` and BEAM lockfiles,
-`--snapshot` to embed a pre-warmed `.rodata` boot snapshot, or `--eject DIR` to
-keep the generated Rust binary crate for inspection.
+(`jit`, `aot`, `aot-only`, `aot-closed`) to emit and link native `.text` `.o`
+objects (`aot-only` omits Cranelift from the final executable, and `aot-closed`
+enables direct cross-module `call` relocations and pure leaf inlining),
+`--shake` (`none`, `modules`, `deep`, paired with `[build] keep_modules` in
+`dream.toml`) to prune unreachable `.beam` modules and strip non-runtime debug
+chunks and unused literals, `--output FILE` to choose the destination,
+`--locked` to enforce committed `Cargo.lock` and BEAM lockfiles, `--snapshot`
+to embed a pre-warmed `.rodata` boot snapshot, or `--eject DIR` to keep the
+generated Rust binary crate for inspection. Release builds enable ThinLTO
+(`lto = "thin"`) by default.
 
 See [Building and deploying](../guides/building-and-deploying.md) and the
 [unified configuration reference](configuration.md) for the manifest schema,

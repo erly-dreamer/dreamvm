@@ -62,7 +62,9 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   `BHasMapFields`, `MapGetAtomIc`, and `MapSize1` (checking `hdr` and literal
   `key_tuple` once per basic block so subsequent field projections compile to
   single `[obj_ptr + 16 + idx * 8]` loads, disambiguated across overlapping
-  map literals by `CodeModule::type_table` `StructShapeHint`s), open-world
+  map literals by `CodeModule::type_table` `StructShapeHint`s via non-forcing
+  `LazyTypeTable::eager_struct_shapes()` so non-loop `.erl` functions never
+  decompress `Dbgi` ASTs), open-world
   entry-guarded Tier-2 parameter specialization (`Tier2EntryTypePlan` over
   Erlang `-spec`, Elixir `@spec`/`%Struct{}`, Gleam `.cache`, and ancillary
   `"DrmT"` metadata, branching cleanly to the generic Tier-1 entry block if any
@@ -77,9 +79,13 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   verified heap slack (`block_verified_slack` from `BTestHeap`/`BAllocate`),
   scoped `BReturn` dispatch, inline `i61` overflow arithmetic (`BAdd`/`BSub`/
   `BMul`/`BDiv`/`BRem` plus `BBsl`/`BBsr` for shifts `0..58`), inline canonical
-  external list BIFs (`erlang:'++'/2` and `lists:reverse/2` for 0- and 1-cell
-  fast cases backed by slice-level `rt_fast_ext_bif`), multi-key (`1..=8`)
-  `BGetMapElements` and `BHasMapFields`, single-key `BPutMapExact`
+  external list and hash BIFs (`erlang:'++'/2` for `[] ++ Rhs`, `[H] ++ []`, and
+  2-word `Young` bump `[H] ++ Rhs` in both body and tail position, `lists:reverse/2`
+  for 0- and 1-cell fast cases backed by slice-level `rt_fast_ext_bif`, and
+  register-returned scalar `erlang:phash2/1,2` via `rt_phash2_fast` with zero
+  `BifCtx` setup), inline root-node CHAMP (`HDR_HAMT_NODE`, `>= 33` keys) 1-key
+  `BGetMapElements` lookups for compile-time constant immediate keys alongside
+  multi-key (`1..=8`) `BGetMapElements` and `BHasMapFields`, single-key `BPutMapExact`
   (`rt_put_map_exact_1`), selective-receive fast paths (`BRecvMarker`,
   `BLoopRec`, inline `BLoopRecEnd`, and `BRemoveMessage` when `seq_trace` is
   inactive), inline and multi-segment fused `BsMatch` (`BsStartMatch4` over
@@ -99,20 +105,25 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   machine-code offsets back to `.beam` `"Line"`-chunk source files and 1-based
   line numbers via Cranelift `SourceLoc`, `JIT_CODE_LOAD` carrying raw native
   code bytes, and `JIT_CODE_CLOSE`).
-- **Tier-1 open-world `.text` AOT object compiler and runtime (`aot`, `runtime`).**
-  `compile_module_aot_object` (`#![forbid(unsafe_code)]`) validates immediate
-  atom coverage against a deterministic `FrozenAtomBase` and lowers a
-  `CodeModule` via `cranelift-object` for the host ISA or any explicit
+- **Open-world and closed-world `.text` AOT object compiler and runtime (`aot`, `runtime`).**
+  `compile_module_aot_object`, `compile_module_aot_object_with_world`, and
+  `compile_closed_world_aot_modules` (`#![forbid(unsafe_code)]`) validate
+  immediate atom coverage against a deterministic `FrozenAtomBase` and lower
+  `CodeModule`s via `cranelift-object` for the host ISA or any explicit
   `target_lexicon::Triple` (`aarch64-apple-ios`, `x86_64-apple-darwin`,
   `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`) into relocatable PIC
   `.o` bytes (`AotCompiledObject` + `AotModuleMeta`) containing 16-byte-aligned
   exported `entry_symbol` and colocated `CallConv::Tail` `func_fast_symbols`
   with zero stackmaps, zero unexpected traps, and zero baked runtime
-  `LiteralPool` or `fun_entry_id` constants. `bind_static_aot_module`,
-  `AotRuntimeEngine::register_static_aot`, and `JitEngine::register_static_aot`
-  verify `beam_sha256` and publish linked `.text` addresses via
-  `StaticNativeArtifact` with zero `mmap` syscalls and full open-world
-  `code:load_binary/3` `ModuleEpoch` hot-reload invalidation.
+  `LiteralPool` or `fun_entry_id` constants. In closed-world mode
+  (`ClosedWorldAotContext`), unique cross-module `CallConv::Tail` callees are
+  declared as `Linkage::Import` symbols invoked via direct PC-relative
+  `call rel32` / `bl` instructions (skipping `ModuleEpoch` indirection), and
+  pure allocation-free leaf callees of up to 8 instructions are inlined directly
+  into caller SSA while preserving exact OTP stacktraces on guard failure.
+  `bind_static_aot_module`, `AotRuntimeEngine::register_static_aot`, and
+  `JitEngine::register_static_aot` verify `beam_sha256` and publish linked
+  `.text` addresses via `StaticNativeArtifact` with zero `mmap` syscalls.
 - **Zero-Stackmap Pre-Callout Sync (`helpers`).** Before invoking any
   `extern "C"` helper in `JitHelperTable` (`BifHelperTable`, `JIT_HELPERS`),
   generated code flushes pinned `ActorHot` fields so `collect_minor_all`
@@ -180,14 +191,10 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   Owned by `dreamvm-core-code` (Layer 6).
 - **Cross-scheduler process management, mailboxes, and drivers.** Owned by
   `dreamvm-core-actor` (Layer 7) and `dreamvm-core-exec` (Layer 8).
-
-### Deferred (with engineering reason)
-
-- **CLI static link integration (`dreamvm build` AOT linking).** `dreamvm-core-jit`
-  emits relocatable `.o` objects (`compile_module_aot_object`), binds linked
-  `.text` symbols (`StaticNativeArtifact`, `bind_static_aot_module`), and runs
-  them without Cranelift or `memmap2` (`aot-runtime`); wiring CLI package builds
-  to emit and link `.o` archives belongs to `dreamvm-cli`.
+- **Build-time `.o` orchestration, whole-program tree-shaking, and CLI binary linking.**
+  Owned by [`dreamvm-build`](dreamvm-build.md) and [`dreamvm-cli`](dreamvm-cli.md)
+  (Layer 9), which drive `compile_module_aot_object` and
+  `compile_closed_world_aot_modules` during `dreamvm build`.
 
 ## Runtime stance
 

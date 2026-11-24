@@ -28,8 +28,9 @@ use dreamvm_core_word::FrozenAtomBase;
 use target_lexicon::Triple;
 
 use crate::compiler::{
-    PureBaseClause, detect_pure_base_clause, is_fast_callable_func,
-    is_whole_mod_module_info_or_dead, lower_pc_range, make_entry_call_sig, make_fast_call_sig,
+    ClosedCalleeSpec, ClosedExtCalleeMap, ClosedPureLeaf, PureBaseClause, detect_closed_pure_leaf,
+    detect_pure_base_clause, is_fast_callable_func, is_whole_mod_module_info_or_dead,
+    lower_pc_range, make_entry_call_sig, make_fast_call_sig,
 };
 use crate::runtime::{JitCompileError, SafeLoaderError};
 
@@ -226,12 +227,132 @@ fn define_aligned_aot_function(
         .map_err(|e| JitCompileError::CodegenError(e.to_string()))
 }
 
+/// Whole-program closed-world symbol and pure-leaf index built across a closed `.beam` set
+/// for `--codegen aot-closed`.
+#[derive(Clone, Debug, Default)]
+pub struct ClosedWorldAotContext {
+    callees: HashMap<(u32, u32, u8), ClosedCalleeSpec>,
+}
+
+impl ClosedWorldAotContext {
+    /// Indexes all uniquely named, AOT-admitted [`CodeModule`]s in `modules` against `frozen_atoms`,
+    /// recording exported `CallConv::Tail` `fast_F_k` symbols and `<= 8`-instruction pure leaf bodies.
+    #[must_use]
+    pub fn from_modules(modules: &[&CodeModule], frozen_atoms: &FrozenAtomBase) -> Self {
+        let frozen_limit = Some(frozen_atoms.len() as u32);
+        let mut mod_counts: HashMap<u32, usize> = HashMap::with_capacity(modules.len());
+        for &m in modules {
+            *mod_counts.entry(m.name_atom).or_insert(0) += 1;
+        }
+
+        let mut callees = HashMap::new();
+        for &code_mod in modules {
+            if mod_counts.get(&code_mod.name_atom).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            if code_mod.insns.is_empty()
+                || code_mod.insns.len() > JIT_FUNC_INSN_LIMIT
+                || !code_mod.debug_line_sites.is_empty()
+            {
+                continue;
+            }
+            let Ok(module_name) = validate_frozen_atoms_coverage(code_mod, frozen_atoms) else {
+                continue;
+            };
+            let stem = sanitize_symbol_stem(&module_name, &code_mod.raw_sha256);
+            let mut bcall_targets: HashSet<u32> = HashSet::new();
+            for insn in &code_mod.insns {
+                if insn.op_byte() == Opcode::BCall as u8 {
+                    bcall_targets.insert(insn.imm_u32());
+                }
+            }
+            for (func_idx, fd) in code_mod.functions.iter().enumerate() {
+                let Some((fs, fe)) = code_mod.function_pc_range(func_idx) else {
+                    continue;
+                };
+                if is_whole_mod_module_info_or_dead(code_mod, fd, fs, fe, false, &bcall_targets) {
+                    continue;
+                }
+                if code_mod.find_export(fd.fun_atom, fd.arity) != Some(fd.entry_pc) {
+                    continue;
+                }
+                if is_fast_callable_func(code_mod, func_idx) {
+                    let symbol_name = format!("dreamvm_aot_fast_{stem}_f{func_idx}");
+                    let base_clause = detect_pure_base_clause(code_mod, func_idx, frozen_limit);
+                    let pure_leaf = detect_closed_pure_leaf(
+                        code_mod,
+                        func_idx,
+                        frozen_limit,
+                        Some(frozen_atoms),
+                    );
+                    callees.insert(
+                        (code_mod.name_atom, fd.fun_atom, fd.arity),
+                        ClosedCalleeSpec {
+                            symbol_name,
+                            base_clause,
+                            pure_leaf,
+                        },
+                    );
+                }
+            }
+        }
+        Self { callees }
+    }
+
+    /// Number of exported `CallConv::Tail` callees indexed in the closed world.
+    #[must_use]
+    pub fn callee_count(&self) -> usize {
+        self.callees.len()
+    }
+
+    /// Number of exported callees eligible for `<= 8`-instruction cross-module SSA leaf inlining.
+    #[must_use]
+    pub fn inlinable_leaf_count(&self) -> usize {
+        self.callees
+            .values()
+            .filter(|c| c.pure_leaf.is_some())
+            .count()
+    }
+}
+
+/// Compiles every admitted module in `modules` as a closed-world set (`--codegen aot-closed`),
+/// emitting linker-resolved `Linkage::Import` direct `call rel32` cross-module calls and
+/// inlining `<= 8`-instruction pure leaf callees across module boundaries.
+pub fn compile_closed_world_aot_modules(
+    modules: &[&CodeModule],
+    frozen_atoms: &FrozenAtomBase,
+    target_triple: Option<Triple>,
+) -> Result<Vec<AotCompiledObject>, JitCompileError> {
+    let world = ClosedWorldAotContext::from_modules(modules, frozen_atoms);
+    let mut out = Vec::with_capacity(modules.len());
+    for &m in modules {
+        out.push(compile_module_aot_object_with_world(
+            m,
+            frozen_atoms,
+            target_triple.clone(),
+            Some(&world),
+        )?);
+    }
+    Ok(out)
+}
+
 /// Compiles `code_mod` offline against `frozen_atoms` into a relocatable `.o` object
 /// (`ELF` / `Mach-O` / `COFF`) plus portable [`AotModuleMeta`].
 pub fn compile_module_aot_object(
     code_mod: &CodeModule,
     frozen_atoms: &FrozenAtomBase,
     target_triple: Option<Triple>,
+) -> Result<AotCompiledObject, JitCompileError> {
+    compile_module_aot_object_with_world(code_mod, frozen_atoms, target_triple, None)
+}
+
+/// Compiles `code_mod` offline against `frozen_atoms`, optionally resolving cross-module
+/// `BCallExt` / `BCallExtOnly` targets directly against `closed_world`.
+pub fn compile_module_aot_object_with_world(
+    code_mod: &CodeModule,
+    frozen_atoms: &FrozenAtomBase,
+    target_triple: Option<Triple>,
+    closed_world: Option<&ClosedWorldAotContext>,
 ) -> Result<AotCompiledObject, JitCompileError> {
     if code_mod.insns.is_empty()
         || code_mod.insns.len() > JIT_FUNC_INSN_LIMIT
@@ -244,6 +365,7 @@ pub fn compile_module_aot_object(
     let module_name = validate_frozen_atoms_coverage(code_mod, frozen_atoms)?;
     let frozen_limit = Some(frozen_atoms.len() as u32);
     let float_atom_id = frozen_atoms.lookup("float");
+    let phash2_atom_id = frozen_atoms.lookup("phash2");
     let lit_words: &[dreamvm_core_word::RawWord] = &code_mod.literal_pool[..];
     let isa = build_aot_isa(target_triple)?;
 
@@ -274,6 +396,7 @@ pub fn compile_module_aot_object(
     let mut fast_by_entry_pc: HashMap<u32, (usize, u8, Option<PureBaseClause>)> = HashMap::new();
     let mut fast_id_by_entry_pc: HashMap<u32, (FuncId, u8, Option<PureBaseClause>)> =
         HashMap::new();
+    let mut local_export_fast: HashMap<(u32, u8), FuncId> = HashMap::new();
     let mut func_fast_symbols: Vec<Option<String>> = vec![None; code_mod.functions.len()];
 
     for (func_idx, fd) in code_mod.functions.iter().enumerate() {
@@ -292,7 +415,48 @@ pub fn compile_module_aot_object(
             fast_funcs.push((func_idx, fid));
             fast_by_entry_pc.insert(fd.entry_pc, (func_idx, fd.arity, base_clause));
             fast_id_by_entry_pc.insert(fd.entry_pc, (fid, fd.arity, base_clause));
+            if code_mod.find_export(fd.fun_atom, fd.arity) == Some(fd.entry_pc) {
+                local_export_fast.insert((fd.fun_atom, fd.arity), fid);
+            }
             func_fast_symbols[func_idx] = Some(sym);
+        }
+    }
+
+    type ClosedExtDecl = (
+        (u32, u32, u8),
+        Option<FuncId>,
+        Option<PureBaseClause>,
+        Option<ClosedPureLeaf>,
+    );
+    // Declare `Linkage::Import` symbols once per referenced external closed-world callee!
+    let mut closed_ext_decls: Vec<ClosedExtDecl> = Vec::new();
+    if let Some(world) = closed_world {
+        let mut imported_by_sym: HashMap<String, FuncId> = HashMap::new();
+        let mut seen_mfa: HashSet<(u32, u32, u8)> = HashSet::new();
+        for ext in &code_mod.ext_calls {
+            let mfa = (ext.mod_atom, ext.fun_atom, ext.arity);
+            if !seen_mfa.insert(mfa) {
+                continue;
+            }
+            let Some(spec) = world.callees.get(&mfa) else {
+                continue;
+            };
+            let fid_opt = if spec.pure_leaf.is_some() {
+                None
+            } else if ext.mod_atom == code_mod.name_atom {
+                local_export_fast.get(&(ext.fun_atom, ext.arity)).copied()
+            } else if let Some(&existing) = imported_by_sym.get(&spec.symbol_name) {
+                Some(existing)
+            } else {
+                let fid = obj_mod
+                    .declare_function(&spec.symbol_name, Linkage::Import, &sig_fast)
+                    .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+                imported_by_sym.insert(spec.symbol_name.clone(), fid);
+                Some(fid)
+            };
+            if fid_opt.is_some() || spec.pure_leaf.is_some() {
+                closed_ext_decls.push((mfa, fid_opt, spec.base_clause, spec.pure_leaf));
+            }
         }
     }
 
@@ -305,10 +469,24 @@ pub fn compile_module_aot_object(
         map
     };
 
+    let import_closed_ext =
+        |obj_mod: &mut ObjectModule, func: &mut Function| -> Option<ClosedExtCalleeMap> {
+            if closed_ext_decls.is_empty() {
+                return None;
+            }
+            let mut map = HashMap::with_capacity(closed_ext_decls.len());
+            for &(mfa, fid_opt, bc, leaf) in &closed_ext_decls {
+                let fref_opt = fid_opt.map(|fid| obj_mod.declare_func_in_func(fid, func));
+                map.insert(mfa, (fref_opt, bc, leaf));
+            }
+            Some(map)
+        };
+
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut entry_func =
         Function::with_name_signature(UserFuncName::user(0, entry_func_id.as_u32()), sig_entry);
     let pre_entry = import_colocated_fast(&mut obj_mod, &mut entry_func);
+    let pre_closed_entry = import_closed_ext(&mut obj_mod, &mut entry_func);
     let (mut inline_fast_ops, mut helper_callouts_emitted) = {
         let mut bx = FunctionBuilder::new(&mut entry_func, &mut fb_ctx);
         let counts = lower_pc_range(
@@ -319,8 +497,11 @@ pub fn compile_module_aot_object(
             &fast_by_entry_pc,
             None,
             Some(pre_entry),
+            pre_closed_entry,
             frozen_limit,
             float_atom_id,
+            phash2_atom_id,
+            None,
             Some(lit_words),
         );
         bx.finalize();
@@ -336,6 +517,7 @@ pub fn compile_module_aot_object(
         let mut ffunc =
             Function::with_name_signature(UserFuncName::user(1, fid.as_u32()), sig_fast.clone());
         let pre_fast = import_colocated_fast(&mut obj_mod, &mut ffunc);
+        let pre_closed_fast = import_closed_ext(&mut obj_mod, &mut ffunc);
         let (f_ops, f_calls) = {
             let mut bx = FunctionBuilder::new(&mut ffunc, &mut fb_ctx);
             let counts = lower_pc_range(
@@ -346,8 +528,11 @@ pub fn compile_module_aot_object(
                 &fast_by_entry_pc,
                 Some((fd.entry_pc, fd.arity)),
                 Some(pre_fast),
+                pre_closed_fast,
                 frozen_limit,
                 float_atom_id,
+                phash2_atom_id,
+                None,
                 Some(lit_words),
             );
             bx.finalize();

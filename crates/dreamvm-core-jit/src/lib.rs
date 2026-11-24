@@ -24,7 +24,10 @@ pub mod safe_aot_entry;
 pub mod safe_loader;
 
 #[cfg(feature = "aot-emit")]
-pub use aot::{AotCompiledObject, AotModuleMeta, compile_module_aot_object};
+pub use aot::{
+    AotCompiledObject, AotModuleMeta, ClosedWorldAotContext, compile_closed_world_aot_modules,
+    compile_module_aot_object, compile_module_aot_object_with_world,
+};
 #[cfg(feature = "jit")]
 pub use compiler::{JitCompiler, JitEngine, SharedJitEngine};
 #[cfg(feature = "aot-emit")]
@@ -45,4 +48,4 @@ pub use safe_aot_entry::{JitModuleEntryFn, StaticNativeArtifact};
 #[cfg(feature = "jit")]
 pub use safe_loader::SealedNativeArtifact;
 #[cfg(feature = "aot-emit")]
-pub use target_lexicon::Triple as AotTargetTriple;
+pub use target_lexicon::{Architecture as AotArchitecture, Triple as AotTargetTriple};

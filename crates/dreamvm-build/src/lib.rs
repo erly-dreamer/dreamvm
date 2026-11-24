@@ -56,9 +56,19 @@
 //! are rejected because an immutable archive cannot execute them on the target
 //! host.
 
+pub mod aot;
 pub mod core_build;
+pub mod shake;
 pub mod snapshot;
+pub use aot::{
+    AotBuildError, AotBuildMode, AotBundleReport, AotObjectArtifact, compile_bundle_aot_objects,
+    emit_aot_build_rs, emit_aot_modules_rs, parse_aot_target_triple,
+};
 pub use core_build::*;
+pub use shake::{
+    AppArchiveInput, ShakeError, ShakeMode, ShakenAppArchive, TreeShakeReport,
+    shake_bundle_archives, shake_single_beam_deep,
+};
 pub use snapshot::{
     SnapshotBuildError, capture_bundle_snapshot, capture_bundle_snapshot_rodata,
     capture_bundle_snapshot_rodata_with_support, capture_bundle_snapshot_with_support,

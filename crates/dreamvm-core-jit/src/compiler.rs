@@ -59,14 +59,13 @@ use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_exec::cluster::SimCluster;
 #[cfg(feature = "jit")]
 use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr_tracked};
-#[cfg(feature = "jit")]
-use dreamvm_core_word::AtomTable;
 use dreamvm_core_word::{
-    ATOM_ERLANG, ATOM_FALSE, ATOM_TRUE, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
-    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG,
-    IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW, RawWord, SMALL_MAX,
-    SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    ATOM_ERLANG, ATOM_FALSE, ATOM_TRUE, AtomTable, CATCH_VAL_RAW, EMPTY_TUPLE_RAW,
+    ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
+    HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW,
+    RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_SMALL, TAG_TUPLE,
 };
 
 const HAMT_HEAD_BIT: u64 = RawWord::hamt_head_header(0).0 ^ HDR_HAMT_NODE;
@@ -173,6 +172,7 @@ const OFF_H_RECV_MARKER: i32 = offset_of!(JitHelperTable, recv_marker) as i32;
 const OFF_H_LOOP_REC: i32 = offset_of!(JitHelperTable, loop_rec) as i32;
 const OFF_H_REMOVE_MESSAGE: i32 = offset_of!(JitHelperTable, remove_message) as i32;
 const OFF_H_FAST_EXT_BIF: i32 = offset_of!(JitHelperTable, fast_ext_bif) as i32;
+const OFF_H_PHASH2_FAST: i32 = offset_of!(JitHelperTable, phash2_fast) as i32;
 
 const OFF_EIC_EPOCH: i32 = offset_of!(ExportIC, cached_epoch) as i32;
 const OFF_EIC_RX_PTR: i32 = offset_of!(ExportIC, target_rx_ptr) as i32;
@@ -633,10 +633,10 @@ impl JitCompiler {
         literal_words: Option<&[RawWord]>,
     ) -> Result<CompiledModule, JitCompileError> {
         let is_whole_mod = range_start == 0 && range_end == module.insns.len();
-        if let Some(at) = atoms {
-            let _ = module.type_table.get_with_atoms(at);
-        }
         let float_atom_id = atoms.and_then(|a| a.lookup("float"));
+        let phash2_atom_id = atoms
+            .and_then(|a| a.lookup("phash2"))
+            .or_else(|| dreamvm_core_word::FrozenAtomBase::bootstrap().lookup("phash2"));
         let want_perf =
             self.perf_profiler.is_some() || crate::perf_jit::global_perf_profiler().is_some();
         let mut bcall_targets: HashSet<u32> = HashSet::new();
@@ -850,7 +850,10 @@ impl JitCompiler {
                 None,
                 None,
                 None,
+                None,
                 float_atom_id,
+                phash2_atom_id,
+                atoms,
                 literal_words,
             );
             bx.finalize();
@@ -891,7 +894,10 @@ impl JitCompiler {
                     Some((fd.entry_pc, fd.arity)),
                     None,
                     None,
+                    None,
                     float_atom_id,
+                    phash2_atom_id,
+                    atoms,
                     literal_words,
                 );
                 bx.finalize();
@@ -1498,6 +1504,446 @@ pub(crate) fn detect_pure_base_clause(
     None
 }
 
+#[cfg_attr(not(feature = "aot-emit"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedBinOp {
+    Add,
+    Sub,
+    Mul,
+    Band,
+    Bor,
+    Bxor,
+}
+
+/// Pure, allocation-free, `<= 8`-instruction leaf callee body eligible for cross-module
+/// SSA inlining at `BCallExt` / `BCallExtOnly` sites in `--codegen aot-closed`.
+#[cfg_attr(not(feature = "aot-emit"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedPureLeaf {
+    /// Returns either `X[arg_idx]` (`Ok(arg_idx)`) or an immediate constant `RawWord` (`Err(raw)`).
+    ConstOrArg(Result<u8, u64>),
+    /// Guards `X[arg_idx]` as a tuple (with `arity >= min_arity`, optional exact arity, and
+    /// optional element-1 tag atom) and returns `element(elem_idx_0 + 1, X[arg_idx])`.
+    TupleElem {
+        arg_idx: u8,
+        min_arity: u16,
+        exact_arity: Option<u16>,
+        tag_atom: Option<u32>,
+        elem_idx_0: u16,
+    },
+    /// Projects `maps:get(key_atom, X[arg_idx])` (`:=` exact frozen atom key) into `X0`.
+    MapGetAtom { arg_idx: u8, key_atom: u32 },
+    /// Evaluates a guarded `TAG_SMALL` binary operation (`X[idx]` or `TAG_SMALL` raw literal).
+    SmallBinOp {
+        op: ClosedBinOp,
+        lhs: Result<u8, i64>,
+        rhs: Result<u8, i64>,
+    },
+}
+
+/// Closed-world callee metadata resolved across a whole-program `.beam` set.
+#[cfg_attr(not(feature = "aot-emit"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(crate) struct ClosedCalleeSpec {
+    pub symbol_name: String,
+    pub base_clause: Option<PureBaseClause>,
+    pub pure_leaf: Option<ClosedPureLeaf>,
+}
+
+pub(crate) type ClosedExtCalleeMap = HashMap<
+    (u32, u32, u8),
+    (
+        Option<FuncRef>,
+        Option<PureBaseClause>,
+        Option<ClosedPureLeaf>,
+    ),
+>;
+
+/// Recognizes pure, allocation-free, `<= 8`-instruction exported leaf functions for
+/// cross-module `aot-closed` inlining. Any runtime guard failure falls back to `rt_call_ext`
+/// so OTP stacktraces (`function_clause`, `badarith`, `badmap`, `badkey`) remain bit-exact.
+#[cfg_attr(not(feature = "aot-emit"), allow(dead_code))]
+pub(crate) fn detect_closed_pure_leaf(
+    module: &CodeModule,
+    func_idx: usize,
+    frozen_atom_limit: Option<u32>,
+    frozen_atoms: Option<&dreamvm_core_word::FrozenAtomBase>,
+) -> Option<ClosedPureLeaf> {
+    if !module.debug_line_sites.is_empty() {
+        return None;
+    }
+    let fd = module.functions.get(func_idx)?;
+    if fd.arity > 6 {
+        return None;
+    }
+    let (f_start, f_end) = module.function_pc_range(func_idx)?;
+    let ep = fd.entry_pc as usize;
+    if ep < f_start || ep >= f_end || (f_end - ep) > 8 {
+        return None;
+    }
+    for &pre in &module.insns[f_start..ep] {
+        if pre.op_byte() != Opcode::BFuncInfo as u8 {
+            return None;
+        }
+    }
+
+    let x_arg_of_op16 = |o: Op16| -> Option<u8> {
+        if o.kind() == Op16::KIND_X {
+            let idx = (o.payload_u16() as usize) & (MAX_X_REGS - 1);
+            if idx < (fd.arity as usize) {
+                return Some(idx as u8);
+            }
+        }
+        None
+    };
+
+    let body = &module.insns[ep..f_end];
+    // 1. Direct `BReturn` (`id(X, ...) -> X`) or `[Move/Load -> X0, BReturn]`.
+    if body.len() == 1 && body[0].op_byte() == Opcode::BReturn as u8 && fd.arity >= 1 {
+        return Some(ClosedPureLeaf::ConstOrArg(Ok(0)));
+    }
+    if body.len() == 2 && body[1].op_byte() == Opcode::BReturn as u8 {
+        let i0 = body[0];
+        let op0 = i0.op_byte();
+        if op0 == Opcode::BMove as u8 {
+            let dst = i0.reg_a16();
+            if !dst.is_y() && dst.index() == 0 {
+                if let Some(arg_idx) = x_arg_of_op16(i0.op_b16()) {
+                    return Some(ClosedPureLeaf::ConstOrArg(Ok(arg_idx)));
+                }
+                if let Some(cw) = const_word_of_op16(module, i0.op_b16(), frozen_atom_limit) {
+                    return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+                }
+            }
+        } else if op0 == Opcode::LoadSmall as u8 && i0.a() == 0 {
+            let cw = RawWord::small(i0.imm_i32() as i64);
+            return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+        } else if op0 == Opcode::LoadAtom as u8 && i0.a() == 0 {
+            let aid = i0.imm_u32();
+            let cw = RawWord::atom(aid);
+            if is_inlinable_lit(cw, frozen_atom_limit) {
+                return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+            }
+        } else if op0 == Opcode::LoadLiteral as u8
+            && i0.a() == 0
+            && let Some(&cw) = module.root_literals.get(i0.imm_u32() as usize)
+            && is_inlinable_lit(cw, frozen_atom_limit)
+        {
+            return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+        }
+    }
+
+    // 1b. Tail `maps:get(FrozenAtomKey, MapArg)` (`[BIsType(Map)?, BMove/Move/LoadAtom*, BCallExtOnly(maps:get/2)]`).
+    if let Some(fa) = frozen_atoms
+        && let Some(tail_pos) = body
+            .iter()
+            .position(|i| i.op_byte() == Opcode::BCallExtOnly as u8)
+        && tail_pos > 0
+    {
+        let tail_abs_pc = ep + tail_pos;
+        let valid_tail_fail = |fpc: u32| -> bool {
+            let f = fpc as usize;
+            f == f_start || (f > tail_abs_pc && f < f_end)
+        };
+        let ext_i = body[tail_pos];
+        if let Some(ext) = module.ext_calls.get(ext_i.imm_u32() as usize)
+            && ext.arity == 2
+            && fa.get_str(ext.mod_atom) == Some("maps")
+            && fa.get_str(ext.fun_atom) == Some("get")
+        {
+            #[derive(Clone, Copy)]
+            enum SimReg {
+                Arg(u8),
+                Atom(u32),
+            }
+            let mut sim_x: [Option<SimReg>; 6] = [None; 6];
+            for (idx, slot) in sim_x.iter_mut().enumerate().take(fd.arity as usize) {
+                *slot = Some(SimReg::Arg(idx as u8));
+            }
+            let mut guarded_map_arg: Option<u8> = None;
+            let mut ok_seq = true;
+            for &step in &body[..tail_pos] {
+                let sop = step.op_byte();
+                if sop == Opcode::BIsType as u8
+                    && TypeTestKind::from_u8(step.flags_u8()) == Some(TypeTestKind::Map)
+                    && valid_tail_fail(step.imm_u32())
+                    && step.op_a16().kind() == Op16::KIND_X
+                {
+                    let rx = (step.op_a16().payload_u16() as usize) & (MAX_X_REGS - 1);
+                    if let Some(Some(SimReg::Arg(a))) = sim_x.get(rx) {
+                        if guarded_map_arg.is_some_and(|prev| prev != *a) {
+                            ok_seq = false;
+                            break;
+                        }
+                        guarded_map_arg = Some(*a);
+                    } else {
+                        ok_seq = false;
+                        break;
+                    }
+                } else if sop == Opcode::BMove as u8 {
+                    let dst = step.reg_a16();
+                    let src = step.op_b16();
+                    if dst.is_y() || dst.index() >= 6 {
+                        ok_seq = false;
+                        break;
+                    }
+                    let val = if src.kind() == Op16::KIND_X {
+                        let sx = (src.payload_u16() as usize) & (MAX_X_REGS - 1);
+                        sim_x.get(sx).copied().flatten()
+                    } else {
+                        const_word_of_op16(module, src, frozen_atom_limit)
+                            .and_then(RawWord::as_atom)
+                            .map(SimReg::Atom)
+                    };
+                    if let Some(v) = val {
+                        sim_x[dst.index()] = Some(v);
+                    } else {
+                        ok_seq = false;
+                        break;
+                    }
+                } else if sop == Opcode::Move as u8 && step.a() < 6 && step.b() < 6 {
+                    if let Some(v) = sim_x[step.b()] {
+                        sim_x[step.a()] = Some(v);
+                    } else {
+                        ok_seq = false;
+                        break;
+                    }
+                } else if sop == Opcode::LoadAtom as u8 && step.a() < 6 {
+                    let aid = step.imm_u32();
+                    if is_inlinable_lit(RawWord::atom(aid), frozen_atom_limit) {
+                        sim_x[step.a()] = Some(SimReg::Atom(aid));
+                    } else {
+                        ok_seq = false;
+                        break;
+                    }
+                } else {
+                    ok_seq = false;
+                    break;
+                }
+            }
+            if ok_seq
+                && let (Some(SimReg::Atom(key_atom)), Some(SimReg::Arg(arg_idx))) =
+                    (sim_x[0], sim_x[1])
+                && guarded_map_arg.is_none_or(|g| g == arg_idx)
+            {
+                return Some(ClosedPureLeaf::MapGetAtom { arg_idx, key_atom });
+            }
+        }
+    }
+
+    // Find the first `BReturn` on the fallthrough path (any failure target in `ep..ret_pos`
+    // must jump strictly past `ret_pos` to the function's failure/clause-error tail).
+    let ret_pos = body
+        .iter()
+        .position(|i| i.op_byte() == Opcode::BReturn as u8)?;
+    if ret_pos == 0 {
+        return None;
+    }
+    let ret_abs_pc = ep + ret_pos;
+    let valid_fail = |fpc: u32| -> bool {
+        let f = fpc as usize;
+        f == f_start || (f > ret_abs_pc && f < f_end)
+    };
+
+    // 2. Guarded tuple element projection (`[BIsType(Tuple)?, BTestArity? / BIsTaggedTuple?, BGetTupleElem -> X0, BReturn]`).
+    {
+        let mut cur = 0usize;
+        let mut guarded_arg: Option<u8> = None;
+        let mut min_arity: u16 = 0;
+        let mut exact_arity: Option<u16> = None;
+        let mut tag_atom: Option<u32> = None;
+        let mut ok_tuple_prefix = true;
+        while cur + 1 < ret_pos {
+            let insn = body[cur];
+            let op = insn.op_byte();
+            if op == Opcode::BIsType as u8
+                && TypeTestKind::from_u8(insn.flags_u8()) == Some(TypeTestKind::Tuple)
+                && valid_fail(insn.imm_u32())
+                && let Some(a) = x_arg_of_op16(insn.op_a16())
+                && guarded_arg.is_none_or(|g| g == a)
+            {
+                guarded_arg = Some(a);
+                cur += 1;
+            } else if op == Opcode::BTestArity as u8
+                && valid_fail(insn.target_pc24())
+                && let Some(a) = x_arg_of_op16(insn.op_a16())
+                && guarded_arg.is_none_or(|g| g == a)
+            {
+                let ar = u16::from(insn.flags_u8());
+                guarded_arg = Some(a);
+                min_arity = min_arity.max(ar);
+                if exact_arity.is_some_and(|prev| prev != ar) {
+                    ok_tuple_prefix = false;
+                    break;
+                }
+                exact_arity = Some(ar);
+                cur += 1;
+            } else if op == Opcode::BIsTaggedTuple as u8
+                && let Some(tt) = module.tagged_tuples.get(insn.imm_u32() as usize)
+                && valid_fail(tt.fail_pc)
+                && is_inlinable_lit(RawWord::atom(tt.tag_atom), frozen_atom_limit)
+                && let Some(a) = x_arg_of_op16(insn.op_a16())
+                && guarded_arg.is_none_or(|g| g == a)
+            {
+                let ar = tt.arity as u16;
+                guarded_arg = Some(a);
+                min_arity = min_arity.max(ar);
+                if exact_arity.is_some_and(|prev| prev != ar)
+                    || tag_atom.is_some_and(|prev| prev != tt.tag_atom)
+                {
+                    ok_tuple_prefix = false;
+                    break;
+                }
+                exact_arity = Some(ar);
+                tag_atom = Some(tt.tag_atom);
+                cur += 1;
+            } else {
+                ok_tuple_prefix = false;
+                break;
+            }
+        }
+        if ok_tuple_prefix && cur + 1 == ret_pos {
+            let get_i = body[cur];
+            if get_i.op_byte() == Opcode::BGetTupleElem as u8 {
+                let dst = get_i.reg_a16();
+                let elem_idx_0 = get_i.c16();
+                if !dst.is_y()
+                    && dst.index() == 0
+                    && let Some(src_arg) = x_arg_of_op16(get_i.op_b16())
+                    && guarded_arg.is_some_and(|g| g == src_arg)
+                    && min_arity > elem_idx_0
+                {
+                    return Some(ClosedPureLeaf::TupleElem {
+                        arg_idx: src_arg,
+                        min_arity,
+                        exact_arity,
+                        tag_atom,
+                        elem_idx_0,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Guarded 1-key frozen-atom map projection (`[BIsType(Map)?, MapGetAtomIc | BGetMapElements(1) -> X0, BReturn]`).
+    {
+        let mut cur = 0usize;
+        let mut map_arg_guard: Option<u8> = None;
+        if cur + 1 < ret_pos {
+            let g = body[cur];
+            if g.op_byte() == Opcode::BIsType as u8
+                && TypeTestKind::from_u8(g.flags_u8()) == Some(TypeTestKind::Map)
+                && valid_fail(g.imm_u32())
+                && let Some(a) = x_arg_of_op16(g.op_a16())
+            {
+                map_arg_guard = Some(a);
+                cur += 1;
+            }
+        }
+        if cur + 1 == ret_pos {
+            let mi = body[cur];
+            if mi.op_byte() == Opcode::MapGetAtomIc as u8
+                && mi.a() == 0
+                && mi.b() < (fd.arity as usize)
+                && map_arg_guard.is_none_or(|g| g == mi.b() as u8)
+                && is_inlinable_lit(RawWord::atom(mi.imm_u32()), frozen_atom_limit)
+            {
+                return Some(ClosedPureLeaf::MapGetAtom {
+                    arg_idx: mi.b() as u8,
+                    key_atom: mi.imm_u32(),
+                });
+            }
+            if mi.op_byte() == Opcode::BGetMapElements as u8
+                && let Some(desc) = module.map_ops.get(mi.imm_u32() as usize)
+                && (desc.fail_pc == NO_FAIL_PC || valid_fail(desc.fail_pc))
+                && desc.entries.len() == 1
+                && let Some(a) = x_arg_of_op16(mi.op_a16())
+                && map_arg_guard.is_none_or(|g| g == a)
+            {
+                let (k_op, dst_u16, _) = desc.entries[0];
+                let dst = Reg16(dst_u16);
+                if !dst.is_y()
+                    && dst.index() == 0
+                    && let Some(kw) = const_word_of_op16(module, k_op, frozen_atom_limit)
+                    && let Some(aid) = kw.as_atom()
+                {
+                    return Some(ClosedPureLeaf::MapGetAtom {
+                        arg_idx: a,
+                        key_atom: aid,
+                    });
+                }
+            }
+            if mi.op_byte() == Opcode::BBifCall as u8
+                && let Some(fa) = frozen_atoms
+                && let Some(site) = module.bif_sites.get(mi.imm_u32() as usize)
+                && site.arity == 2
+                && (site.fail_pc == NO_FAIL_PC || valid_fail(site.fail_pc))
+                && site.mod_atom == dreamvm_core_word::ATOM_ERLANG
+                && fa.get_str(site.fun_atom) == Some("map_get")
+                && !site.dst.is_y()
+                && site.dst.index() == 0
+                && let Some(kw) = const_word_of_op16(module, site.args[0], frozen_atom_limit)
+                && let Some(key_atom) = kw.as_atom()
+                && let Some(arg_idx) = x_arg_of_op16(site.args[1])
+                && map_arg_guard.is_none_or(|g| g == arg_idx)
+            {
+                return Some(ClosedPureLeaf::MapGetAtom { arg_idx, key_atom });
+            }
+        }
+    }
+
+    // 4. Pure `TAG_SMALL` arithmetic (`[BIsType(Integer)*, BAdd|BSub|BMul|BBand|BBor|BBxor -> X0, BReturn]`).
+    {
+        let mut cur = 0usize;
+        let mut ok_int_guards = true;
+        while cur + 1 < ret_pos {
+            let g = body[cur];
+            if g.op_byte() == Opcode::BIsType as u8
+                && TypeTestKind::from_u8(g.flags_u8()) == Some(TypeTestKind::Integer)
+                && valid_fail(g.imm_u32())
+                && x_arg_of_op16(g.op_a16()).is_some()
+            {
+                cur += 1;
+            } else {
+                ok_int_guards = false;
+                break;
+            }
+        }
+        if ok_int_guards && cur + 1 == ret_pos {
+            let bi = body[cur];
+            let bin_op = match bi.op_byte() {
+                x if x == Opcode::BAdd as u8 => Some(ClosedBinOp::Add),
+                x if x == Opcode::BSub as u8 => Some(ClosedBinOp::Sub),
+                x if x == Opcode::BMul as u8 => Some(ClosedBinOp::Mul),
+                x if x == Opcode::BBand as u8 => Some(ClosedBinOp::Band),
+                x if x == Opcode::BBor as u8 => Some(ClosedBinOp::Bor),
+                x if x == Opcode::BBxor as u8 => Some(ClosedBinOp::Bxor),
+                _ => None,
+            };
+            let dst = bi.reg_a16();
+            let fpc = bi.imm_u32();
+            let parse_op = |o: Op16| -> Option<Result<u8, i64>> {
+                if let Some(a) = x_arg_of_op16(o) {
+                    return Some(Ok(a));
+                }
+                let cw = const_word_of_op16(module, o, frozen_atom_limit)?;
+                cw.as_small().map(|_| Err(cw.0 as i64))
+            };
+            if let Some(op) = bin_op
+                && !dst.is_y()
+                && dst.index() == 0
+                && (fpc == NO_FAIL_PC || valid_fail(fpc))
+                && let Some(lhs) = parse_op(bi.op_b16())
+                && let Some(rhs) = parse_op(bi.op_c16())
+            {
+                return Some(ClosedPureLeaf::SmallBinOp { op, lhs, rhs });
+            }
+        }
+    }
+
+    None
+}
+
 fn scan_unit_reg_needs(
     module: &CodeModule,
     range_start: usize,
@@ -1710,6 +2156,7 @@ fn discover_block_lit_shapes(
     is_leader: &[bool],
     shapes: &[LitFlatMapShape],
     frozen_atom_limit: Option<u32>,
+    atoms: Option<&AtomTable>,
 ) -> HashMap<(usize, usize), usize> {
     let mut out = HashMap::new();
     if shapes.is_empty() || range_start >= range_end {
@@ -1811,9 +2258,21 @@ fn discover_block_lit_shapes(
 
         let b_rel = b_start - range_start;
         let encl_fd = module.function_containing_pc(b_start as u32);
-        let fn_params = encl_fd
-            .and_then(|fd| module.type_table.find_function(fd.fun_atom, fd.arity))
-            .map(|fs| module.type_table.params_of(fs));
+        let eager_shapes = module.type_table.eager_struct_shapes();
+        // Avoid forcing `LazyTypeTable` (`flate2` Erlang `Dbgi` AST decompression) when
+        // `eager_struct_shapes()` is empty: `.erl` modules and struct-free Elixir modules
+        // cannot produce a valid `struct_shape_idx` match anyway.
+        let fn_params = if !eager_shapes.is_empty() || module.type_table.is_ready() {
+            let tbl = match atoms {
+                Some(at) => module.type_table.get_with_atoms(at),
+                None => &*module.type_table,
+            };
+            encl_fd
+                .and_then(|fd| tbl.find_function(fd.fun_atom, fd.arity))
+                .map(|fs| tbl.params_of(fs))
+        } else {
+            None
+        };
         for (mreg, req_keys) in needed_keys.iter().enumerate() {
             if req_keys.is_empty() {
                 continue;
@@ -1835,7 +2294,7 @@ fn discover_block_lit_shapes(
                 {
                     return None;
                 }
-                let sh = module.type_table.struct_shapes.get(p.struct_shape_idx as usize)?;
+                let sh = eager_shapes.get(p.struct_shape_idx as usize)?;
                 matching.iter().copied().find(|&si| {
                     matches!(shapes[si].source, LitFlatMapKeySource::TupleRoot(r) if r == sh.root_lit_idx as usize)
                         || (shapes[si].keys.len() == sh.sorted_key_atoms.len()
@@ -1998,6 +2457,7 @@ fn discover_tier2_self_loop(
     is_leader: &[bool],
     range_start: usize,
     range_end: usize,
+    atoms: Option<&AtomTable>,
 ) -> Option<Tier2LoopPlan> {
     let arity = fd.arity as usize;
     let ep = fd.entry_pc as usize;
@@ -2161,10 +2621,13 @@ fn discover_tier2_self_loop(
         return None;
     }
 
-    let fn_params = module
-        .type_table
+    let tbl = match atoms {
+        Some(at) => module.type_table.get_with_atoms(at),
+        None => &*module.type_table,
+    };
+    let fn_params = tbl
         .find_function(fd.fun_atom, fd.arity)
-        .map(|fs_sum| module.type_table.params_of(fs_sum));
+        .map(|fs_sum| tbl.params_of(fs_sum));
     let mut spec_float_param_mask: u8 = 0;
     if let Some(params) = fn_params {
         for (idx, p) in params.iter().enumerate().take(arity) {
@@ -2955,6 +3418,7 @@ fn discover_tier2_entry_type_plan(
     fs: usize,
     fe: usize,
     pinned_x_count: usize,
+    atoms: Option<&AtomTable>,
 ) -> Option<Tier2EntryTypePlan> {
     let arity = fd.arity as usize;
     let ep = fd.entry_pc as usize;
@@ -2965,19 +3429,6 @@ fn discover_tier2_entry_type_plan(
         if pre_i.op_byte() != Opcode::BFuncInfo as u8 {
             return None;
         }
-    }
-    let fn_sum = module.type_table.find_function(fd.fun_atom, fd.arity)?;
-    let params = module.type_table.params_of(fn_sum);
-    let mut param_guards: [Option<(EntryParamGuard, KnownRegType)>; 6] = [None; 6];
-    let mut guard_mask: u8 = 0;
-    for (idx, p) in params.iter().enumerate().take(arity.min(6)) {
-        if let Some(g) = classify_entry_param_guard(p) {
-            param_guards[idx] = Some(g);
-            guard_mask |= 1u8 << idx;
-        }
-    }
-    if guard_mask == 0 {
-        return None;
     }
 
     let check_target = |src_pc: usize, t_pc: u32| -> bool {
@@ -3131,6 +3582,27 @@ fn discover_tier2_entry_type_plan(
         }
     }
     if !has_beneficial_consumer {
+        return None;
+    }
+    let tbl = if !module.type_table.eager_struct_shapes().is_empty() {
+        match atoms {
+            Some(at) => module.type_table.get_with_atoms(at),
+            None => &*module.type_table,
+        }
+    } else {
+        module.type_table.eager_table()
+    };
+    let fn_sum = tbl.find_function(fd.fun_atom, fd.arity)?;
+    let params = tbl.params_of(fn_sum);
+    let mut param_guards: [Option<(EntryParamGuard, KnownRegType)>; 6] = [None; 6];
+    let mut guard_mask: u8 = 0;
+    for (idx, p) in params.iter().enumerate().take(arity.min(6)) {
+        if let Some(g) = classify_entry_param_guard(p) {
+            param_guards[idx] = Some(g);
+            guard_mask |= 1u8 << idx;
+        }
+    }
+    if guard_mask == 0 {
         return None;
     }
     Some(Tier2EntryTypePlan {
@@ -3298,6 +3770,7 @@ struct LowerState<'m> {
     module: &'m CodeModule,
     lit_words: &'m [RawWord],
     float_atom_id: Option<u32>,
+    phash2_atom_id: Option<u32>,
     mode: LowerMode,
     frozen_atom_limit: Option<u32>,
     range_start: usize,
@@ -3310,6 +3783,7 @@ struct LowerState<'m> {
     sig_entry_ref: cranelift_codegen::ir::SigRef,
     sig_fast_ref: cranelift_codegen::ir::SigRef,
     fast_callees: FastCalleeMap,
+    closed_ext_callees: ClosedExtCalleeMap,
     var_young_top: Variable,
     var_y_top: Variable,
     var_reds: Variable,
@@ -4735,8 +5209,11 @@ pub(crate) fn lower_pc_range(
     fast_by_entry_pc: &HashMap<u32, (usize, u8, Option<PureBaseClause>)>,
     fast_func_spec: Option<(u32, u8)>,
     predeclared_fast_callees: Option<FastCalleeMap>,
+    predeclared_closed_ext: Option<ClosedExtCalleeMap>,
     frozen_atom_limit: Option<u32>,
     float_atom_id: Option<u32>,
+    phash2_atom_id: Option<u32>,
+    atoms: Option<&AtomTable>,
     literal_words: Option<&[RawWord]>,
 ) -> (usize, usize) {
     let lit_words: &[RawWord] = literal_words.unwrap_or(&module.literal_pool[..]);
@@ -4823,6 +5300,7 @@ pub(crate) fn lower_pc_range(
         &is_leader,
         &lit_shapes,
         frozen_atom_limit,
+        atoms,
     );
 
     let mut tier2_plans: HashMap<usize, Tier2LoopPlan> = HashMap::new();
@@ -4849,10 +5327,11 @@ pub(crate) fn lower_pc_range(
             &has_branch_target,
             range_start,
             range_end,
+            atoms,
         ) {
             tier2_plans.insert(plan.entry_pc, plan);
         } else if let Some(entry_plan) =
-            discover_tier2_entry_type_plan(module, fd, fs, fe, pinned_x_count)
+            discover_tier2_entry_type_plan(module, fd, fs, fe, pinned_x_count, atoms)
         {
             tier2_entry_plans.insert(entry_plan.entry_pc, entry_plan);
         }
@@ -5206,10 +5685,12 @@ pub(crate) fn lower_pc_range(
         LowerMode::Entry
     };
 
+    let closed_ext_callees = predeclared_closed_ext.unwrap_or_default();
     let mut st = LowerState {
         module,
         lit_words,
         float_atom_id,
+        phash2_atom_id,
         mode,
         frozen_atom_limit,
         range_start,
@@ -5222,6 +5703,7 @@ pub(crate) fn lower_pc_range(
         sig_entry_ref,
         sig_fast_ref,
         fast_callees,
+        closed_ext_callees,
         var_young_top,
         var_y_top,
         var_reds,
@@ -6398,6 +6880,7 @@ impl<'m> LowerState<'m> {
                 | OFF_H_CACHE_REFC_BIN
                 | OFF_H_PUT_MAP_EXACT_1
                 | OFF_H_MAP_GET
+                | OFF_H_PHASH2_FAST
                 | OFF_H_RECV_MARKER
                 | OFF_H_LOOP_REC
                 | OFF_H_REMOVE_MESSAGE
@@ -6425,6 +6908,428 @@ impl<'m> LowerState<'m> {
         let ret_rax = bx.inst_results(call)[0];
         self.emit_reload_from_actor(bx);
         ret_rax
+    }
+
+    /// Lightweight scalar register-returned `erlang:phash2/1,2` callout: syncs ONLY
+    /// `actor.young_top` and `actor.reds` (preserving `X0..X5`, `known_x`, `known_y`,
+    /// `hoisted_flat_maps`, and `block_verified_slack` across the pure read-only hash!).
+    fn emit_phash2_fast_call(
+        &mut self,
+        bx: &mut FunctionBuilder<'_>,
+        term_v: Value,
+        range_v: Value,
+    ) -> Value {
+        self.materialize_tier2_floats(bx, 0xFF);
+        let cur_yt = bx.use_var(self.var_young_top);
+        bx.ins().store(
+            MemFlags::trusted(),
+            cur_yt,
+            self.val_actor,
+            OFF_ACTOR_YOUNG_TOP,
+        );
+        let cur_reds = bx.use_var(self.var_reds);
+        bx.ins().store(
+            MemFlags::trusted(),
+            cur_reds,
+            self.val_actor,
+            OFF_ACTOR_REDS,
+        );
+        let helpers_ptr = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_HELPERS_PTR,
+        );
+        let fn_ptr = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            helpers_ptr,
+            OFF_H_PHASH2_FAST,
+        );
+        let call = bx.ins().call_indirect(
+            self.sig_helper,
+            fn_ptr,
+            &[self.val_actor, self.val_ctx, term_v, range_v],
+        );
+        let ret_rax = bx.inst_results(call)[0];
+        let post_reds = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_REDS,
+        );
+        bx.def_var(self.var_reds, post_reds);
+        ret_rax
+    }
+
+    /// Emits the tail-return sequence for `ret_val` (already stored in `X0`), matching `BReturn`.
+    fn emit_tail_return_value(&mut self, bx: &mut FunctionBuilder<'_>, pc: usize, ret_val: Value) {
+        self.materialize_tier2_floats(bx, 1u8);
+        if self.is_fast_func() {
+            let ytop = bx.use_var(self.var_young_top);
+            let ystack = bx.use_var(self.var_y_top);
+            let reds = bx.use_var(self.var_reds);
+            bx.ins().return_(&[ret_val, ytop, ystack, reds]);
+            return;
+        }
+        let depth = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_CALL_DEPTH,
+        );
+        let floor = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_NATIVE_FLOOR_DEPTH,
+        );
+        let at_floor = bx.ins().icmp(IntCC::Equal, depth, floor);
+        let top_ret_blk = bx.create_block();
+        let check_inline_pop_blk = bx.create_block();
+        let slow_pop_blk = bx.create_block();
+        bx.ins()
+            .brif(at_floor, top_ret_blk, &[], check_inline_pop_blk, &[]);
+
+        bx.switch_to_block(top_ret_blk);
+        self.emit_sync_to_actor(bx, Some(pc as u32));
+        let k_done = bx.ins().iconst(types::I64, 0);
+        self.emit_turn_exit(bx, k_done, ret_val);
+
+        bx.switch_to_block(check_inline_pop_blk);
+        let above_floor = bx.ins().icmp(IntCC::UnsignedGreaterThan, depth, floor);
+        let inspect_cf_blk = bx.create_block();
+        bx.ins()
+            .brif(above_floor, inspect_cf_blk, &[], slow_pop_blk, &[]);
+
+        bx.switch_to_block(inspect_cf_blk);
+        let prev_d = bx.ins().iadd_imm(depth, -1);
+        let prev_d64 = bx.ins().uextend(types::I64, prev_d);
+        let cf_base = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_CALL_FRAMES_PTR,
+        );
+        let cf_off = bx.ins().imul_imm(prev_d64, SIZE_CALL_FRAME);
+        let cf_ptr = bx.ins().iadd(cf_base, cf_off);
+        let caller_mod = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            cf_ptr,
+            OFF_CF_CALLER_MOD_ID,
+        );
+        let cur_mod = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_ACTIVE_MOD_ID,
+        );
+        let ret_dst8 = bx
+            .ins()
+            .load(types::I8, MemFlags::trusted(), cf_ptr, OFF_CF_RET_DST);
+        let ret_dst = bx.ins().uextend(types::I64, ret_dst8);
+        let same_mod = bx.ins().icmp(IntCC::Equal, caller_mod, cur_mod);
+        let is_beam_cf = bx
+            .ins()
+            .icmp_imm(IntCC::Equal, ret_dst, CALL_FRAME_BEAM_MARKER as i64);
+        let fast_pop_ok = bx.ins().band(same_mod, is_beam_cf);
+        let inline_pop_blk = bx.create_block();
+        bx.ins()
+            .brif(fast_pop_ok, inline_pop_blk, &[], slow_pop_blk, &[]);
+
+        bx.switch_to_block(inline_pop_blk);
+        bx.ins().store(
+            MemFlags::trusted(),
+            prev_d,
+            self.val_ctx,
+            OFF_CTX_CALL_DEPTH,
+        );
+        self.emit_clamp_y_watermark(bx, prev_d);
+        let ret_pc32 = bx
+            .ins()
+            .load(types::I32, MemFlags::trusted(), cf_ptr, OFF_CF_RET_PC);
+        bx.ins()
+            .jump(self.breturn_dispatch_blk, &[BlockArg::Value(ret_pc32)]);
+
+        bx.switch_to_block(slow_pop_blk);
+        let c_pc = bx.ins().iconst(types::I64, pc as i64);
+        let r = self.emit_callout(bx, OFF_H_POP_FRAME, ret_val, c_pc);
+        self.emit_check_sentinel(bx, r, None);
+        bx.ins().jump(self.fault_bad_pc_blk, &[]);
+    }
+
+    /// Emits an inline root-node CHAMP (`HDR_HAMT_NODE`, `>= 33` keys) 1-key lookup for a
+    /// compile-time constant immediate `expected_kw` (`(expected_kw.0 & 0b110) == 0`, whose
+    /// 64-bit `dream_map_hash64` is `splitmix64(expected_kw.0)`).
+    ///
+    /// - Root inline hit (`(datamap & bit) != 0 && node_key == expected_kw`): loads `node_val`
+    ///   in `~8` instructions (`0` callouts!) and jumps to `hit_blk(hit_val)`.
+    /// - Definite miss (`(datamap & bit) != 0 && node_key != expected_kw`, or `has_meta == 0`,
+    ///   or `(nodemap & bit) == 0`): jumps directly to `definite_miss_blk` (`0` callouts!).
+    /// - Deeper subnode (`(datamap & bit) == 0 && (nodemap & bit) != 0`) or non-CHAMP header:
+    ///   jumps to `fallback_blk`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_champ_const_imm_lookup(
+        &self,
+        bx: &mut FunctionBuilder<'_>,
+        obj_ptr: Value,
+        hdr: Value,
+        expected_kw: RawWord,
+        hit_blk: Block,
+        definite_miss_blk: Block,
+        fallback_blk: Block,
+    ) {
+        const CHAMP_HEAD_LOW9: i64 = (dreamvm_core_word::HAMT_HEAD_BIT
+            | dreamvm_core_word::HAMT_COLLISION_BIT
+            | HDR_HAMT_NODE) as i64;
+        debug_assert_eq!(expected_kw.0 & 0b110, 0);
+        let hash = dreamvm_core_heap::hamt::splitmix64(expected_kw.0);
+        let bit: u32 = 1u32 << (hash & 0x1F);
+        let mask: u32 = bit.wrapping_sub(1);
+
+        let low9 = bx.ins().band_imm(hdr, 0x1FF);
+        let is_champ = bx.ins().icmp_imm(IntCC::Equal, low9, CHAMP_HEAD_LOW9);
+        let champ_probe_blk = bx.create_block();
+        bx.ins()
+            .brif(is_champ, champ_probe_blk, &[], fallback_blk, &[]);
+
+        bx.switch_to_block(champ_probe_blk);
+        let datamap64 = bx.ins().ushr_imm(hdr, 32);
+        let datamap32 = bx.ins().ireduce(types::I32, datamap64);
+        let pop_all32 = bx.ins().popcnt(datamap32);
+        let pop_all64 = bx.ins().uextend(types::I64, pop_all32);
+        let kv_words = bx.ins().ishl_imm(pop_all64, 1);
+        let payload_shr = bx.ins().ushr_imm(hdr, 9);
+        let payload_len = bx.ins().band_imm(payload_shr, 0x7F_FFFF);
+        let has_meta_b = bx.ins().icmp(IntCC::NotEqual, payload_len, kv_words);
+        let has_meta = bx.ins().uextend(types::I64, has_meta_b);
+
+        let bit_anded = bx.ins().band_imm(datamap64, i64::from(bit));
+        let in_data = bx.ins().icmp_imm(IntCC::NotEqual, bit_anded, 0);
+        let data_slot_blk = bx.create_block();
+        let subnode_chk_blk = bx.create_block();
+        bx.ins()
+            .brif(in_data, data_slot_blk, &[], subnode_chk_blk, &[]);
+
+        bx.switch_to_block(data_slot_blk);
+        let pre_bits32 = bx.ins().band_imm(datamap32, i64::from(mask));
+        let slot32 = bx.ins().popcnt(pre_bits32);
+        let slot64 = bx.ins().uextend(types::I64, slot32);
+        let two_slot = bx.ins().ishl_imm(slot64, 1);
+        let rel_words = bx.ins().iadd(has_meta, two_slot);
+        let rel_bytes = bx.ins().ishl_imm(rel_words, 3);
+        let kv_ptr = bx.ins().iadd(obj_ptr, rel_bytes);
+        let node_key = bx.ins().load(types::I64, MemFlags::trusted(), kv_ptr, 16);
+        let key_eq = bx
+            .ins()
+            .icmp_imm(IntCC::Equal, node_key, expected_kw.0 as i64);
+        let load_val_blk = bx.create_block();
+        bx.ins()
+            .brif(key_eq, load_val_blk, &[], definite_miss_blk, &[]);
+
+        bx.switch_to_block(load_val_blk);
+        let node_val = bx.ins().load(types::I64, MemFlags::trusted(), kv_ptr, 24);
+        bx.ins().jump(hit_blk, &[BlockArg::Value(node_val)]);
+
+        bx.switch_to_block(subnode_chk_blk);
+        let meta_blk = bx.create_block();
+        bx.ins()
+            .brif(has_meta_b, meta_blk, &[], definite_miss_blk, &[]);
+
+        bx.switch_to_block(meta_blk);
+        let meta_w = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 16);
+        let meta_val = bx.ins().sshr_imm(meta_w, 3);
+        let node_bit = bx.ins().band_imm(meta_val, i64::from(bit));
+        let in_subnode = bx.ins().icmp_imm(IntCC::NotEqual, node_bit, 0);
+        bx.ins()
+            .brif(in_subnode, fallback_blk, &[], definite_miss_blk, &[]);
+    }
+
+    /// Emits an inline `--codegen aot-closed` cross-module pure leaf callee body, jumping to
+    /// `ok_blk(result_val)` on guard match and `slow_blk` (`rt_call_ext`) on any guard/type miss.
+    fn emit_closed_pure_leaf(
+        &mut self,
+        bx: &mut FunctionBuilder<'_>,
+        leaf: ClosedPureLeaf,
+        ok_blk: Block,
+        slow_blk: Block,
+    ) {
+        match leaf {
+            ClosedPureLeaf::ConstOrArg(Ok(arg_idx)) => {
+                let v = self.read_x(bx, arg_idx as usize);
+                bx.ins().jump(ok_blk, &[BlockArg::Value(v)]);
+            }
+            ClosedPureLeaf::ConstOrArg(Err(raw_c)) => {
+                let v = bx.ins().iconst(types::I64, raw_c as i64);
+                bx.ins().jump(ok_blk, &[BlockArg::Value(v)]);
+            }
+            ClosedPureLeaf::TupleElem {
+                arg_idx,
+                min_arity,
+                exact_arity,
+                tag_atom,
+                elem_idx_0,
+            } => {
+                let tup_w = self.read_x(bx, arg_idx as usize);
+                let tag = bx.ins().band_imm(tup_w, TAG_MASK as i64);
+                let is_tup = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_TUPLE as i64);
+                let non_empty =
+                    bx.ins()
+                        .icmp_imm(IntCC::NotEqual, tup_w, RawWord::EMPTY_TUPLE.0 as i64);
+                let ok_ptr = bx.ins().band(is_tup, non_empty);
+                let hdr_blk = bx.create_block();
+                bx.ins().brif(ok_ptr, hdr_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(hdr_blk);
+                let ptr = self.resolve_direct_ptr(bx, tup_w);
+                let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                let arity = bx.ins().ushr_imm(hdr, 15);
+                let ar_ok = if let Some(ex) = exact_arity {
+                    bx.ins().icmp_imm(IntCC::Equal, arity, i64::from(ex))
+                } else {
+                    bx.ins().icmp_imm(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        arity,
+                        i64::from(min_arity),
+                    )
+                };
+                let tag_blk = bx.create_block();
+                bx.ins().brif(ar_ok, tag_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(tag_blk);
+                if let Some(ta) = tag_atom {
+                    let e1 = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 8);
+                    let t_ok = bx
+                        .ins()
+                        .icmp_imm(IntCC::Equal, e1, RawWord::atom(ta).0 as i64);
+                    let load_blk = bx.create_block();
+                    bx.ins().brif(t_ok, load_blk, &[], slow_blk, &[]);
+                    bx.switch_to_block(load_blk);
+                }
+                let elem = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    ptr,
+                    ((1 + usize::from(elem_idx_0)) * 8) as i32,
+                );
+                bx.ins().jump(ok_blk, &[BlockArg::Value(elem)]);
+            }
+            ClosedPureLeaf::MapGetAtom { arg_idx, key_atom } => {
+                let map_w = self.read_x(bx, arg_idx as usize);
+                let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
+                let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                let hdr_blk = bx.create_block();
+                bx.ins().brif(is_box, hdr_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(hdr_blk);
+                let obj_ptr = self.resolve_direct_ptr(bx, map_w);
+                let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
+                let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                let flat_blk = bx.create_block();
+                let champ_blk = bx.create_block();
+                bx.ins().brif(is_flat, flat_blk, &[], champ_blk, &[]);
+
+                // Bounded linear `FlatMap` scan (`<= 32` keys) + CHAMP root lookup!
+                let kw = RawWord::atom(key_atom);
+                bx.switch_to_block(flat_blk);
+                let map_ar = bx.ins().ushr_imm(hdr, 15);
+                let kt_w = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
+                let kt_ptr = self.resolve_direct_ptr(bx, kt_w);
+                let loop_blk = bx.create_block();
+                bx.append_block_param(loop_blk, types::I64);
+                let z0 = bx.ins().iconst(types::I64, 0);
+                bx.ins().jump(loop_blk, &[BlockArg::Value(z0)]);
+
+                bx.switch_to_block(loop_blk);
+                let idx = bx.block_params(loop_blk)[0];
+                let in_b = bx.ins().icmp(IntCC::UnsignedLessThan, idx, map_ar);
+                let body_blk = bx.create_block();
+                bx.ins().brif(in_b, body_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(body_blk);
+                let off = bx.ins().ishl_imm(idx, 3);
+                let kp = bx.ins().iadd(kt_ptr, off);
+                let k_cur = bx.ins().load(types::I64, MemFlags::trusted(), kp, 8);
+                let eq = bx.ins().icmp_imm(IntCC::Equal, k_cur, kw.0 as i64);
+                let hit_flat_blk = bx.create_block();
+                let next_idx_blk = bx.create_block();
+                bx.ins().brif(eq, hit_flat_blk, &[], next_idx_blk, &[]);
+
+                bx.switch_to_block(hit_flat_blk);
+                let vp = bx.ins().iadd(obj_ptr, off);
+                let v_hit = bx.ins().load(types::I64, MemFlags::trusted(), vp, 16);
+                bx.ins().jump(ok_blk, &[BlockArg::Value(v_hit)]);
+
+                bx.switch_to_block(next_idx_blk);
+                let nxt = bx.ins().iadd_imm(idx, 1);
+                bx.ins().jump(loop_blk, &[BlockArg::Value(nxt)]);
+
+                bx.switch_to_block(champ_blk);
+                self.emit_champ_const_imm_lookup(bx, obj_ptr, hdr, kw, ok_blk, slow_blk, slow_blk);
+            }
+            ClosedPureLeaf::SmallBinOp { op, lhs, rhs } => {
+                let mut guards: Vec<Value> = Vec::new();
+                let lv = match lhs {
+                    Ok(a) => {
+                        let v = self.read_x(bx, a as usize);
+                        let tg = bx.ins().band_imm(v, TAG_MASK as i64);
+                        guards.push(bx.ins().icmp_imm(IntCC::Equal, tg, TAG_SMALL as i64));
+                        v
+                    }
+                    Err(c) => bx.ins().iconst(types::I64, c),
+                };
+                let rv = match rhs {
+                    Ok(a) => {
+                        let v = self.read_x(bx, a as usize);
+                        let tg = bx.ins().band_imm(v, TAG_MASK as i64);
+                        guards.push(bx.ins().icmp_imm(IntCC::Equal, tg, TAG_SMALL as i64));
+                        v
+                    }
+                    Err(c) => bx.ins().iconst(types::I64, c),
+                };
+                if !guards.is_empty() {
+                    let mut all = guards[0];
+                    for &g in &guards[1..] {
+                        all = bx.ins().band(all, g);
+                    }
+                    let math_blk = bx.create_block();
+                    bx.ins().brif(all, math_blk, &[], slow_blk, &[]);
+                    bx.switch_to_block(math_blk);
+                }
+                match op {
+                    ClosedBinOp::Add => {
+                        let (sum, ovf) = bx.ins().sadd_overflow(lv, rv);
+                        bx.ins()
+                            .brif(ovf, slow_blk, &[], ok_blk, &[BlockArg::Value(sum)]);
+                    }
+                    ClosedBinOp::Sub => {
+                        let (diff, ovf) = bx.ins().ssub_overflow(lv, rv);
+                        bx.ins()
+                            .brif(ovf, slow_blk, &[], ok_blk, &[BlockArg::Value(diff)]);
+                    }
+                    ClosedBinOp::Mul => {
+                        let unsh = bx.ins().sshr_imm(lv, 3);
+                        let (prod, ovf) = bx.ins().smul_overflow(unsh, rv);
+                        bx.ins()
+                            .brif(ovf, slow_blk, &[], ok_blk, &[BlockArg::Value(prod)]);
+                    }
+                    ClosedBinOp::Band => {
+                        let res = bx.ins().band(lv, rv);
+                        bx.ins().jump(ok_blk, &[BlockArg::Value(res)]);
+                    }
+                    ClosedBinOp::Bor => {
+                        let res = bx.ins().bor(lv, rv);
+                        bx.ins().jump(ok_blk, &[BlockArg::Value(res)]);
+                    }
+                    ClosedBinOp::Bxor => {
+                        let res = bx.ins().bxor(lv, rv);
+                        bx.ins().jump(ok_blk, &[BlockArg::Value(res)]);
+                    }
+                }
+            }
+        }
     }
 
     /// Dispatches an already-synced local `target_pc`: jumps to `dispatch_blk` when inside
@@ -7878,8 +8783,92 @@ impl<'m> LowerState<'m> {
         self.x_unboxed_fr = [None; 6];
         self.inline_fast_ops += 1;
 
-        if ext_inline != ExtCallInlineKind::None && !is_tail {
-            let cont_blk = bx.create_block();
+        let is_phash2_ext = ext.mod_atom == dreamvm_core_word::ATOM_ERLANG
+            && Some(ext.fun_atom) == self.phash2_atom_id
+            && (ext.arity == 1 || ext.arity == 2);
+        if is_phash2_ext {
+            let cont_blk = (!is_tail).then(|| bx.create_block());
+            let slow_phash_blk = bx.create_block();
+            let fast_en = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_FAST_BIF_ENABLED,
+            );
+            let gates = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_actor,
+                OFF_ACTOR_GATES,
+            );
+            let cur_reds = bx.use_var(self.var_reds);
+            let en_ok = bx.ins().icmp_imm(IntCC::NotEqual, fast_en, 0);
+            let gates_ok = bx.ins().icmp_imm(IntCC::Equal, gates, 0);
+            let reds_ok = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds, 1);
+            let ok12 = bx.ins().band(en_ok, gates_ok);
+            let can_fast = bx.ins().band(ok12, reds_ok);
+            let do_phash_blk = bx.create_block();
+            bx.ins()
+                .brif(can_fast, do_phash_blk, &[], slow_phash_blk, &[]);
+
+            bx.switch_to_block(do_phash_blk);
+            let term_v = self.read_x(bx, 0);
+            let range_v = if ext.arity == 2 {
+                self.read_x(bx, 1)
+            } else {
+                bx.ins().iconst(types::I64, NON_VALUE_RAW as i64)
+            };
+            let res_v = self.emit_phash2_fast_call(bx, term_v, range_v);
+            let ok_res = bx
+                .ins()
+                .icmp_imm(IntCC::NotEqual, res_v, NON_VALUE_RAW as i64);
+            let hit_phash_blk = bx.create_block();
+            bx.ins()
+                .brif(ok_res, hit_phash_blk, &[], slow_phash_blk, &[]);
+
+            bx.switch_to_block(hit_phash_blk);
+            bx.def_var(self.var_x[0], res_v);
+            let r_after = bx.use_var(self.var_reds);
+            let r_dec = bx.ins().iadd_imm(r_after, -1);
+            let z32 = bx.ins().iconst(types::I32, 0);
+            let r_clamped = bx.ins().smax(r_dec, z32);
+            bx.def_var(self.var_reds, r_clamped);
+            if let Some(cblk) = cont_blk {
+                let out_of_reds = bx
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThanOrEqual, r_clamped, 0);
+                let ph_yield_blk = bx.create_block();
+                bx.ins().brif(out_of_reds, ph_yield_blk, &[], cblk, &[]);
+
+                bx.switch_to_block(ph_yield_blk);
+                self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+                let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                let z0 = bx.ins().iconst(types::I64, 0);
+                self.emit_turn_exit(bx, ky, z0);
+            } else {
+                self.emit_tail_return_value(bx, pc, res_v);
+            }
+
+            bx.switch_to_block(slow_phash_blk);
+            let packed = (ext_idx as u64) | (u64::from(is_tail) << 32);
+            let a = bx.ins().iconst(types::I64, packed as i64);
+            let b = bx.ins().iconst(types::I64, pc as i64);
+            let r = self.emit_callout(bx, OFF_H_CALL_EXT, a, b);
+            self.emit_check_sentinel(bx, r, None);
+            if let Some(cblk) = cont_blk {
+                bx.ins().jump(cblk, &[]);
+                bx.switch_to_block(cblk);
+                self.set_x_type(0, KnownRegType::SmallI61);
+                return false;
+            }
+            bx.ins().jump(self.fault_bad_pc_blk, &[]);
+            return true;
+        }
+
+        if ext_inline != ExtCallInlineKind::None {
+            let cont_blk = (!is_tail).then(|| bx.create_block());
+            let done_fast_blk = bx.create_block();
+            bx.append_block_param(done_fast_blk, types::I64);
             let slow_bif_blk = bx.create_block();
             let fast_en = bx.ins().load(
                 types::I32,
@@ -7906,16 +8895,14 @@ impl<'m> LowerState<'m> {
             let x0 = self.read_x(bx, 0);
             let x1 = self.read_x(bx, 1);
             let x0_is_nil = bx.ins().icmp_imm(IntCC::Equal, x0, NIL_RAW as i64);
-            let ret_x1_blk = bx.create_block();
             let chk_cons_blk = bx.create_block();
-            bx.ins().brif(x0_is_nil, ret_x1_blk, &[], chk_cons_blk, &[]);
-
-            // `[] ++ Rhs == Rhs` and `lists:reverse([], Rhs) == Rhs`.
-            bx.switch_to_block(ret_x1_blk);
-            bx.def_var(self.var_x[0], x1);
-            let next_r1 = bx.ins().iadd_imm(cur_reds, -1);
-            bx.def_var(self.var_reds, next_r1);
-            bx.ins().jump(cont_blk, &[]);
+            bx.ins().brif(
+                x0_is_nil,
+                done_fast_blk,
+                &[BlockArg::Value(x1)],
+                chk_cons_blk,
+                &[],
+            );
 
             bx.switch_to_block(chk_cons_blk);
             let tag0 = bx.ins().band_imm(x0, TAG_MASK as i64);
@@ -7926,88 +8913,93 @@ impl<'m> LowerState<'m> {
                 low5,
                 ((SPACE_DETACHED as i64) << 3) | (TAG_CONS as i64),
             );
-            if ext_inline == ExtCallInlineKind::ErlangListAppend2 {
+            let try_single = bx.ins().band(is_cons, not_det);
+            let load_tl_blk = bx.create_block();
+            let single_cell_blk = bx.create_block();
+            bx.ins()
+                .brif(try_single, load_tl_blk, &[], slow_bif_blk, &[]);
+
+            bx.switch_to_block(load_tl_blk);
+            let c_ptr = self.resolve_direct_ptr(bx, x0);
+            let tl = bx.ins().load(types::I64, MemFlags::trusted(), c_ptr, 8);
+            let tl_nil = bx.ins().icmp_imm(IntCC::Equal, tl, NIL_RAW as i64);
+            bx.ins()
+                .brif(tl_nil, single_cell_blk, &[], slow_bif_blk, &[]);
+
+            // Both `[H] ++ Rhs` (`ErlangListAppend2`) and `lists:reverse([H], Rhs)` (`ListsReverse2`)
+            // produce `[H | Rhs]`! When `ErlangListAppend2` also sees `Rhs == []`, reuse `x0` with 0 allocs!
+            bx.switch_to_block(single_cell_blk);
+            let alloc_chk_blk = if ext_inline == ExtCallInlineKind::ErlangListAppend2 {
                 let x1_is_nil = bx.ins().icmp_imm(IntCC::Equal, x1, NIL_RAW as i64);
-                let c12 = bx.ins().band(is_cons, not_det);
-                let try_single = bx.ins().band(c12, x1_is_nil);
-                let load_tl_blk = bx.create_block();
-                let single_hit_blk = bx.create_block();
-                bx.ins()
-                    .brif(try_single, load_tl_blk, &[], slow_bif_blk, &[]);
-
-                bx.switch_to_block(load_tl_blk);
-                let c_ptr = self.resolve_direct_ptr(bx, x0);
-                let tl = bx.ins().load(types::I64, MemFlags::trusted(), c_ptr, 8);
-                let tl_nil = bx.ins().icmp_imm(IntCC::Equal, tl, NIL_RAW as i64);
-                bx.ins()
-                    .brif(tl_nil, single_hit_blk, &[], slow_bif_blk, &[]);
-
-                // `[H] ++ [] == [H]` with zero heap allocation!
-                bx.switch_to_block(single_hit_blk);
-                let next_r2 = bx.ins().iadd_imm(cur_reds, -1);
-                bx.def_var(self.var_reds, next_r2);
-                bx.ins().jump(cont_blk, &[]);
+                let need_alloc_blk = bx.create_block();
+                bx.ins().brif(
+                    x1_is_nil,
+                    done_fast_blk,
+                    &[BlockArg::Value(x0)],
+                    need_alloc_blk,
+                    &[],
+                );
+                bx.switch_to_block(need_alloc_blk);
+                need_alloc_blk
             } else {
-                let try_single = bx.ins().band(is_cons, not_det);
-                let load_tl_blk = bx.create_block();
-                let single_rev_blk = bx.create_block();
-                bx.ins()
-                    .brif(try_single, load_tl_blk, &[], slow_bif_blk, &[]);
+                single_cell_blk
+            };
+            let _ = alloc_chk_blk;
+            let cur_yt = bx.use_var(self.var_young_top);
+            let next_yt = bx.ins().iadd_imm(cur_yt, 2);
+            let lim = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_actor,
+                OFF_ACTOR_YOUNG_LIMIT,
+            );
+            let fits = bx.ins().icmp(IntCC::UnsignedLessThanOrEqual, next_yt, lim);
+            let alloc_1_blk = bx.create_block();
+            bx.ins().brif(fits, alloc_1_blk, &[], slow_bif_blk, &[]);
 
-                bx.switch_to_block(load_tl_blk);
-                let c_ptr = self.resolve_direct_ptr(bx, x0);
-                let tl = bx.ins().load(types::I64, MemFlags::trusted(), c_ptr, 8);
-                let tl_nil = bx.ins().icmp_imm(IntCC::Equal, tl, NIL_RAW as i64);
-                bx.ins()
-                    .brif(tl_nil, single_rev_blk, &[], slow_bif_blk, &[]);
+            bx.switch_to_block(alloc_1_blk);
+            let hd = bx.ins().load(types::I64, MemFlags::trusted(), c_ptr, 0);
+            let yt64 = bx.ins().uextend(types::I64, cur_yt);
+            let boff = bx.ins().ishl_imm(yt64, 3);
+            let ybase = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_SPACES,
+            );
+            let dst_ptr = bx.ins().iadd(ybase, boff);
+            bx.ins().store(MemFlags::trusted(), hd, dst_ptr, 0);
+            bx.ins().store(MemFlags::trusted(), x1, dst_ptr, 8);
+            bx.def_var(self.var_young_top, next_yt);
+            let sh = bx.ins().ishl_imm(yt64, 5);
+            let cons_w = bx.ins().bor_imm(sh, TAG_CONS as i64);
+            bx.ins().jump(done_fast_blk, &[BlockArg::Value(cons_w)]);
 
-                // `lists:reverse([H], Tail) == [H | Tail]`
-                bx.switch_to_block(single_rev_blk);
-                let cur_yt = bx.use_var(self.var_young_top);
-                let next_yt = bx.ins().iadd_imm(cur_yt, 2);
-                let lim = bx.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    self.val_actor,
-                    OFF_ACTOR_YOUNG_LIMIT,
-                );
-                let fits = bx.ins().icmp(IntCC::UnsignedLessThanOrEqual, next_yt, lim);
-                let alloc_1_blk = bx.create_block();
-                bx.ins().brif(fits, alloc_1_blk, &[], slow_bif_blk, &[]);
-
-                bx.switch_to_block(alloc_1_blk);
-                let hd = bx.ins().load(types::I64, MemFlags::trusted(), c_ptr, 0);
-                let yt64 = bx.ins().uextend(types::I64, cur_yt);
-                let boff = bx.ins().ishl_imm(yt64, 3);
-                let ybase = bx.ins().load(
-                    types::I64,
-                    MemFlags::trusted(),
-                    self.val_ctx,
-                    OFF_CTX_SPACES,
-                );
-                let dst_ptr = bx.ins().iadd(ybase, boff);
-                bx.ins().store(MemFlags::trusted(), hd, dst_ptr, 0);
-                bx.ins().store(MemFlags::trusted(), x1, dst_ptr, 8);
-                bx.def_var(self.var_young_top, next_yt);
-                let sh = bx.ins().ishl_imm(yt64, 5);
-                let cons_w = bx.ins().bor_imm(sh, TAG_CONS as i64);
-                bx.def_var(self.var_x[0], cons_w);
-                let next_r2 = bx.ins().iadd_imm(cur_reds, -1);
-                bx.def_var(self.var_reds, next_r2);
-                bx.ins().jump(cont_blk, &[]);
+            bx.switch_to_block(done_fast_blk);
+            let fast_res = bx.block_params(done_fast_blk)[0];
+            bx.def_var(self.var_x[0], fast_res);
+            let next_r = bx.ins().iadd_imm(cur_reds, -1);
+            bx.def_var(self.var_reds, next_r);
+            if let Some(cblk) = cont_blk {
+                bx.ins().jump(cblk, &[]);
+            } else {
+                self.emit_tail_return_value(bx, pc, fast_res);
             }
 
             bx.switch_to_block(slow_bif_blk);
-            let kind_u64 = ext_inline as u64;
-            let packed_flags = (pc as u64) | (kind_u64 << 33);
-            let a = bx.ins().iconst(types::I64, packed_flags as i64);
-            let b = bx.ins().iconst(types::I64, ext_idx as i64);
-            let r = self.emit_callout(bx, OFF_H_FAST_EXT_BIF, a, b);
-            self.emit_check_sentinel(bx, r, None);
-            bx.ins().jump(cont_blk, &[]);
+            if let Some(cblk) = cont_blk {
+                let kind_u64 = ext_inline as u64;
+                let packed_flags = (pc as u64) | (kind_u64 << 33);
+                let a = bx.ins().iconst(types::I64, packed_flags as i64);
+                let b = bx.ins().iconst(types::I64, ext_idx as i64);
+                let r = self.emit_callout(bx, OFF_H_FAST_EXT_BIF, a, b);
+                self.emit_check_sentinel(bx, r, None);
+                bx.ins().jump(cblk, &[]);
 
-            bx.switch_to_block(cont_blk);
-            return false;
+                bx.switch_to_block(cblk);
+                return false;
+            }
+            // Tail slow path falls right through to the `ExportIC` / `OFF_H_CALL_EXT` path below!
         }
 
         let slow_blk = bx.create_block();
@@ -8016,6 +9008,537 @@ impl<'m> LowerState<'m> {
         } else {
             None
         };
+
+        // Closed-World Direct-Call & Leaf-Inlined AOT (`--codegen aot-closed`)!
+        if let Some(&(imp_fref_opt, closed_base, closed_leaf)) =
+            self.closed_ext_callees
+                .get(&(ext.mod_atom, ext.fun_atom, ext.arity))
+        {
+            let gates = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_actor,
+                OFF_ACTOR_GATES,
+            );
+            let cur_reds_cw = bx.use_var(self.var_reds);
+            let gates_ok = bx.ins().icmp_imm(IntCC::Equal, gates, 0);
+            let reds_ok_cw = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds_cw, 1);
+            let cw_ok = bx.ins().band(gates_ok, reds_ok_cw);
+
+            if let Some(leaf) = closed_leaf {
+                let leaf_entry_blk = bx.create_block();
+                let leaf_ok_blk = bx.create_block();
+                bx.append_block_param(leaf_ok_blk, types::I64);
+                bx.ins().brif(cw_ok, leaf_entry_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(leaf_entry_blk);
+                self.emit_closed_pure_leaf(bx, leaf, leaf_ok_blk, slow_blk);
+
+                bx.switch_to_block(leaf_ok_blk);
+                let leaf_res = bx.block_params(leaf_ok_blk)[0];
+                bx.def_var(self.var_x[0], leaf_res);
+                let next_r = bx.ins().iadd_imm(cur_reds_cw, -1);
+                bx.def_var(self.var_reds, next_r);
+                if let Some(cblk) = cont_blk {
+                    bx.ins().jump(cblk, &[]);
+                } else {
+                    self.emit_tail_return_value(bx, pc, leaf_res);
+                }
+
+                bx.switch_to_block(slow_blk);
+                let packed = (ext_idx as u64) | (u64::from(is_tail) << 32);
+                let a = bx.ins().iconst(types::I64, packed as i64);
+                let b = bx.ins().iconst(types::I64, pc as i64);
+                let r = self.emit_callout(bx, OFF_H_CALL_EXT, a, b);
+                self.emit_check_sentinel(bx, r, None);
+                if let Some(cblk) = cont_blk {
+                    bx.ins().jump(cblk, &[]);
+                    bx.switch_to_block(cblk);
+                    return false;
+                }
+                bx.ins().jump(self.fault_bad_pc_blk, &[]);
+                return true;
+            }
+
+            if let Some(imp_fref) = imp_fref_opt {
+                let cw_after_gate = bx.create_block();
+                bx.ins().brif(cw_ok, cw_after_gate, &[], slow_blk, &[]);
+                bx.switch_to_block(cw_after_gate);
+
+                if let Some(base_clause) = closed_base {
+                    let x0_pre = self.read_x(bx, 0);
+                    let base_hit = match base_clause.guard {
+                        PureBaseGuard::ExactImm { expected } => {
+                            bx.ins().icmp_imm(IntCC::Equal, x0_pre, expected as i64)
+                        }
+                        PureBaseGuard::MaskPairImm { mask, expected } => {
+                            let masked = bx.ins().band_imm(x0_pre, mask as i64);
+                            bx.ins().icmp_imm(IntCC::Equal, masked, expected as i64)
+                        }
+                    };
+                    let peel_blk = bx.create_block();
+                    let non_base_blk = bx.create_block();
+                    bx.ins().brif(base_hit, peel_blk, &[], non_base_blk, &[]);
+
+                    bx.switch_to_block(peel_blk);
+                    let peel_res = if let Some(rc) = base_clause.ret_const {
+                        let cv = bx.ins().iconst(types::I64, rc as i64);
+                        bx.def_var(self.var_x[0], cv);
+                        cv
+                    } else {
+                        x0_pre
+                    };
+                    let next_r = bx.ins().iadd_imm(cur_reds_cw, -1);
+                    bx.def_var(self.var_reds, next_r);
+                    if let Some(cblk) = cont_blk {
+                        bx.ins().jump(cblk, &[]);
+                    } else {
+                        self.emit_tail_return_value(bx, pc, peel_res);
+                    }
+                    bx.switch_to_block(non_base_blk);
+                }
+
+                // Closed-world direct `call rel32` (`Linkage::Import`): skips `ModuleEpoch` load
+                // and indirect `rx_ptr` call completely! Reads `target_mod_id` from `ExportIC`
+                // once warmed by `slow_blk` on first call (`mod_and_pc != 0`).
+                let ics_base = self.load_cur_export_ics_ptr(bx);
+                let has_ics = bx.ins().icmp_imm(IntCC::NotEqual, ics_base, 0);
+                let cw_ic_blk = bx.create_block();
+                bx.ins().brif(has_ics, cw_ic_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(cw_ic_blk);
+                let ic_ptr = bx
+                    .ins()
+                    .iadd_imm(ics_base, (ext.export_ic_idx as i64) * SIZE_EXPORT_IC);
+                let mod_and_pc =
+                    bx.ins()
+                        .load(types::I64, MemFlags::trusted(), ic_ptr, OFF_EIC_MOD_AND_PC);
+                let target_mod64 = bx.ins().ushr_imm(mod_and_pc, 32);
+                let has_mod = bx.ins().icmp_imm(IntCC::NotEqual, mod_and_pc, 0);
+                let views_len = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_MOD_VIEWS_LEN,
+                );
+                let in_vw = bx
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, target_mod64, views_len);
+                let prev_ncd = self.current_ncd(bx);
+                let ncd_ok =
+                    bx.ins()
+                        .icmp_imm(IntCC::UnsignedLessThan, prev_ncd, MAX_NATIVE_CALL_DEPTH);
+                let prev_depth = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_CALL_DEPTH,
+                );
+                let g12 = bx.ins().band(has_mod, in_vw);
+                let g123 = bx.ins().band(g12, ncd_ok);
+                let all_ok = if !is_tail {
+                    let cf_cap = bx.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        self.val_ctx,
+                        OFF_CTX_CALL_FRAMES_CAP,
+                    );
+                    let cf_ok = bx.ins().icmp(IntCC::UnsignedLessThan, prev_depth, cf_cap);
+                    bx.ins().band(g123, cf_ok)
+                } else {
+                    g123
+                };
+                let cw_call_blk = bx.create_block();
+                bx.ins().brif(all_ok, cw_call_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(cw_call_blk);
+                let nec = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_NATIVE_EXT_CALLS,
+                );
+                let nec_next = bx.ins().iadd_imm(nec, 1);
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    nec_next,
+                    self.val_ctx,
+                    OFF_CTX_NATIVE_EXT_CALLS,
+                );
+
+                let f_prev_mod32 = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_ACTIVE_MOD_ID,
+                );
+                let f_prev_root_lits = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_ROOT_LITS_PTR,
+                );
+                let f_prev_export_ics = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_EXPORT_ICS_PTR,
+                );
+                let f_prev_func_slots = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_FUNC_JIT_SLOTS_PTR,
+                );
+                let f_prev_fast_slots = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_FAST_FUNC_SLOTS_PTR,
+                );
+                let f_prev_fun_entry32 = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_FUN_ENTRY_ID,
+                );
+                let f_prev_floor32 = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_NATIVE_FLOOR_DEPTH,
+                );
+                if !is_tail {
+                    let _ = self.emit_store_packed_call_frame(
+                        bx,
+                        prev_depth,
+                        f_prev_mod32,
+                        (pc + 1) as u32,
+                    );
+                }
+                let f_target_mod32 = bx.ins().ireduce(types::I32, target_mod64);
+                let f_views_base = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_MOD_VIEWS_PTR,
+                );
+                let f_view_off = bx.ins().imul_imm(target_mod64, SIZE_JIT_MOD_VIEW as i64);
+                let f_view_ptr = bx.ins().iadd(f_views_base, f_view_off);
+                let f_target_x_need = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    f_view_ptr,
+                    OFF_MV_X_REGS_NEEDED,
+                );
+                let f_cur_x_window = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_X_WINDOW,
+                );
+                let f_next_x_window = bx.ins().umax(f_cur_x_window, f_target_x_need);
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_next_x_window,
+                    self.val_ctx,
+                    OFF_CTX_X_WINDOW,
+                );
+                let f_target_lits = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    f_view_ptr,
+                    OFF_MV_ROOT_LITS,
+                );
+                let f_target_ics = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    f_view_ptr,
+                    OFF_MV_EXPORT_ICS,
+                );
+                let f_target_func_slots = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    f_view_ptr,
+                    OFF_MV_FUNC_JIT_SLOTS,
+                );
+                let f_target_fast_slots = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    f_view_ptr,
+                    OFF_MV_FAST_FUNC_SLOTS,
+                );
+                let f_target_fe64 = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    f_view_ptr,
+                    OFF_MV_FUN_ENTRY_ID,
+                );
+                let f_target_fe32 = bx.ins().ireduce(types::I32, f_target_fe64);
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_target_mod32,
+                    self.val_ctx,
+                    OFF_CTX_ACTIVE_MOD_ID,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_target_fe32,
+                    self.val_ctx,
+                    OFF_CTX_FUN_ENTRY_ID,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_target_lits,
+                    self.val_ctx,
+                    OFF_CTX_ROOT_LITS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_target_ics,
+                    self.val_ctx,
+                    OFF_CTX_EXPORT_ICS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_target_func_slots,
+                    self.val_ctx,
+                    OFF_CTX_FUNC_JIT_SLOTS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_target_fast_slots,
+                    self.val_ctx,
+                    OFF_CTX_FAST_FUNC_SLOTS_PTR,
+                );
+                let f_next_reds = bx.ins().iadd_imm(cur_reds_cw, -1);
+                let f_next_ncd = bx.ins().iadd_imm(prev_ncd, 1);
+                let f_args = self.emit_pack_fast_call_args(bx, f_next_reds, f_next_ncd, ext.arity);
+                // Direct linker-resolved `call rel32` (`bl`) to imported `fast_F_k` symbol!
+                let f_call = bx.ins().call(imp_fref, &f_args);
+                let f_ret_x0 = bx.inst_results(f_call)[0];
+                let f_ret_ytop = bx.inst_results(f_call)[1];
+                let f_ret_ystack = bx.inst_results(f_call)[2];
+                let f_ret_reds = bx.inst_results(f_call)[3];
+
+                let f_low_b = bx.ins().band_imm(f_ret_x0, 0xFF);
+                let f_is_sent = bx
+                    .ins()
+                    .icmp_imm(IntCC::Equal, f_low_b, ERR_SENTINEL_TAG as i64);
+                let f_sent_blk = bx.create_block();
+                let f_ok_blk = bx.create_block();
+                bx.ins().brif(f_is_sent, f_sent_blk, &[], f_ok_blk, &[]);
+
+                bx.switch_to_block(f_ok_blk);
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_mod32,
+                    self.val_ctx,
+                    OFF_CTX_ACTIVE_MOD_ID,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_root_lits,
+                    self.val_ctx,
+                    OFF_CTX_ROOT_LITS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_export_ics,
+                    self.val_ctx,
+                    OFF_CTX_EXPORT_ICS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_func_slots,
+                    self.val_ctx,
+                    OFF_CTX_FUNC_JIT_SLOTS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_fast_slots,
+                    self.val_ctx,
+                    OFF_CTX_FAST_FUNC_SLOTS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_fun_entry32,
+                    self.val_ctx,
+                    OFF_CTX_FUN_ENTRY_ID,
+                );
+                bx.def_var(self.var_young_top, f_ret_ytop);
+                bx.def_var(self.var_y_top, f_ret_ystack);
+                bx.def_var(self.var_reds, f_ret_reds);
+                bx.def_var(self.var_x[0], f_ret_x0);
+                if self.pinned_x_count > 1 {
+                    let f_nil_v = bx.ins().iconst(types::I64, NIL_RAW as i64);
+                    for &vx in self.var_x.iter().take(self.pinned_x_count).skip(1) {
+                        bx.def_var(vx, f_nil_v);
+                    }
+                }
+                if let Some(cblk) = cont_blk {
+                    bx.ins().store(
+                        MemFlags::trusted(),
+                        prev_depth,
+                        self.val_ctx,
+                        OFF_CTX_CALL_DEPTH,
+                    );
+                    self.emit_clamp_y_watermark(bx, prev_depth);
+                    let out_of_reds =
+                        bx.ins()
+                            .icmp_imm(IntCC::SignedLessThanOrEqual, f_ret_reds, 0);
+                    let f_yield_blk = bx.create_block();
+                    bx.ins().brif(out_of_reds, f_yield_blk, &[], cblk, &[]);
+
+                    bx.switch_to_block(f_yield_blk);
+                    self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+                    let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+                    let z0 = bx.ins().iconst(types::I64, 0);
+                    self.emit_turn_exit(bx, ky, z0);
+                } else if self.is_fast_func() {
+                    bx.ins()
+                        .return_(&[f_ret_x0, f_ret_ytop, f_ret_ystack, f_ret_reds]);
+                } else {
+                    let at_fl = bx.ins().icmp(IntCC::Equal, prev_depth, f_prev_floor32);
+                    let f_tail_ret = bx.create_block();
+                    let f_tail_pop = bx.create_block();
+                    bx.ins().brif(at_fl, f_tail_ret, &[], f_tail_pop, &[]);
+
+                    bx.switch_to_block(f_tail_ret);
+                    self.emit_sync_to_actor(bx, Some(pc as u32));
+                    let kd = bx.ins().iconst(types::I64, 0);
+                    self.emit_turn_exit(bx, kd, f_ret_x0);
+
+                    bx.switch_to_block(f_tail_pop);
+                    let c_pc = bx.ins().iconst(types::I64, pc as i64);
+                    let r = self.emit_callout(bx, OFF_H_POP_FRAME, f_ret_x0, c_pc);
+                    self.emit_check_sentinel(bx, r, None);
+                    bx.ins().jump(self.fault_bad_pc_blk, &[]);
+                }
+
+                bx.switch_to_block(f_sent_blk);
+                let f_low_u16 = bx.ins().band_imm(f_ret_x0, 0xFFFF);
+                let f_is_jlocal =
+                    bx.ins()
+                        .icmp_imm(IntCC::Equal, f_low_u16, SENTINEL_JUMP_LOCAL_TAG as i64);
+                let f_jlocal_blk = bx.create_block();
+                let f_exit_sent_blk = bx.create_block();
+                bx.ins()
+                    .brif(f_is_jlocal, f_jlocal_blk, &[], f_exit_sent_blk, &[]);
+
+                bx.switch_to_block(f_jlocal_blk);
+                let j_now_mod = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_ACTIVE_MOD_ID,
+                );
+                let j_now_depth = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_CALL_DEPTH,
+                );
+                let j_pc64 = bx.ins().ushr_imm(f_ret_x0, 32);
+                let j_pc32 = bx.ins().ireduce(types::I32, j_pc64);
+                let j_same_mod = bx.ins().icmp(IntCC::Equal, j_now_mod, f_prev_mod32);
+                let j_ge_prev =
+                    bx.ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, j_now_depth, prev_depth);
+                let j_ok = if self.is_fast_func() {
+                    bx.ins().band(j_same_mod, j_ge_prev)
+                } else {
+                    let j_ge_fl = bx.ins().icmp(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        j_now_depth,
+                        f_prev_floor32,
+                    );
+                    let j_reds = bx.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        self.val_actor,
+                        OFF_ACTOR_REDS,
+                    );
+                    let j_hr = bx.ins().icmp_imm(IntCC::SignedGreaterThan, j_reds, 0);
+                    let c1 = bx.ins().band(j_same_mod, j_ge_prev);
+                    let c2 = bx.ins().band(j_ge_fl, j_hr);
+                    bx.ins().band(c1, c2)
+                };
+                let j_same_blk = bx.create_block();
+                let j_diff_blk = bx.create_block();
+                bx.ins().brif(j_ok, j_same_blk, &[], j_diff_blk, &[]);
+
+                bx.switch_to_block(j_same_blk);
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_root_lits,
+                    self.val_ctx,
+                    OFF_CTX_ROOT_LITS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_export_ics,
+                    self.val_ctx,
+                    OFF_CTX_EXPORT_ICS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_func_slots,
+                    self.val_ctx,
+                    OFF_CTX_FUNC_JIT_SLOTS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_fast_slots,
+                    self.val_ctx,
+                    OFF_CTX_FAST_FUNC_SLOTS_PTR,
+                );
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    f_prev_fun_entry32,
+                    self.val_ctx,
+                    OFF_CTX_FUN_ENTRY_ID,
+                );
+                if self.is_fast_func() {
+                    let z32 = bx.ins().iconst(types::I32, 0);
+                    bx.ins().return_(&[f_ret_x0, z32, z32, z32]);
+                } else {
+                    self.emit_reload_from_actor(bx);
+                    self.emit_dispatch_synced_local_pc(bx, j_pc32, j_pc64);
+                }
+
+                bx.switch_to_block(j_diff_blk);
+                bx.ins()
+                    .store(MemFlags::trusted(), j_pc32, self.val_actor, OFF_ACTOR_PC);
+                let k_sw = bx.ins().iconst(types::I64, RAW_KIND_MODULE_SWITCH as i64);
+                let z_sw = bx.ins().iconst(types::I64, 0);
+                self.emit_turn_exit(bx, k_sw, z_sw);
+
+                bx.switch_to_block(f_exit_sent_blk);
+                if self.is_fast_func() {
+                    let z32 = bx.ins().iconst(types::I32, 0);
+                    bx.ins().return_(&[f_ret_x0, z32, z32, z32]);
+                } else {
+                    self.emit_reload_from_actor(bx);
+                    self.emit_check_sentinel(bx, f_ret_x0, None);
+                    bx.ins().jump(self.fault_bad_pc_blk, &[]);
+                }
+
+                bx.switch_to_block(slow_blk);
+                let packed = (ext_idx as u64) | (u64::from(is_tail) << 32);
+                let a = bx.ins().iconst(types::I64, packed as i64);
+                let b = bx.ins().iconst(types::I64, pc as i64);
+                let r = self.emit_callout(bx, OFF_H_CALL_EXT, a, b);
+                self.emit_check_sentinel(bx, r, None);
+                if let Some(cblk) = cont_blk {
+                    bx.ins().jump(cblk, &[]);
+                    bx.switch_to_block(cblk);
+                    return false;
+                }
+                bx.ins().jump(self.fault_bad_pc_blk, &[]);
+                return true;
+            }
+        }
 
         let ics_base = self.load_cur_export_ics_ptr(bx);
         let has_ics = bx.ins().icmp_imm(IntCC::NotEqual, ics_base, 0);
@@ -13354,6 +14877,46 @@ impl<'m> LowerState<'m> {
                         InlineBifKind::None => unreachable!(),
                     }
                 }
+                if site.mod_atom == dreamvm_core_word::ATOM_ERLANG
+                    && Some(site.fun_atom) == self.phash2_atom_id
+                    && (site.arity == 1 || site.arity == 2)
+                {
+                    self.inline_fast_ops += 1;
+                    let term_v = self.read_op16(bx, site.args[0]);
+                    let range_v = if site.arity == 2 {
+                        self.read_op16(bx, site.args[1])
+                    } else {
+                        bx.ins().iconst(types::I64, NON_VALUE_RAW as i64)
+                    };
+                    let res_v = self.emit_phash2_fast_call(bx, term_v, range_v);
+                    let ok_res = bx
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, res_v, NON_VALUE_RAW as i64);
+                    let hit_blk = bx.create_block();
+                    let miss_blk = bx.create_block();
+                    let cont_blk = bx.create_block();
+                    bx.ins().brif(ok_res, hit_blk, &[], miss_blk, &[]);
+
+                    bx.switch_to_block(hit_blk);
+                    self.write_reg16(bx, site.dst, res_v);
+                    bx.ins().jump(cont_blk, &[]);
+
+                    bx.switch_to_block(miss_blk);
+                    if let Some(fpc) = guard_fail {
+                        self.emit_jump_with_backedge_check(bx, pc, fpc);
+                    } else {
+                        let a = bx.ins().iconst(types::I64, site_idx as i64);
+                        let b = bx.ins().iconst(types::I64, pc as i64);
+                        let r = self.emit_callout(bx, OFF_H_CALL_BIF, a, b);
+                        self.emit_check_sentinel(bx, r, guard_fail);
+                        self.write_reg16(bx, site.dst, r);
+                        bx.ins().jump(cont_blk, &[]);
+                    }
+
+                    bx.switch_to_block(cont_blk);
+                    self.set_reg16_type(site.dst, KnownRegType::SmallI61);
+                    return false;
+                }
                 let a = bx.ins().iconst(types::I64, site_idx as i64);
                 let b = bx.ins().iconst(types::I64, pc as i64);
                 let r = self.emit_callout(bx, OFF_H_CALL_BIF, a, b);
@@ -13670,6 +15233,57 @@ impl<'m> LowerState<'m> {
                     let ic_blk = bx.create_block();
                     if known_flat {
                         bx.ins().jump(ic_blk, &[]);
+                    } else if entries.len() == 1 {
+                        let (dst_reg, _, expected_kw) = entries[0];
+                        let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                        let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                        let champ_blk = bx.create_block();
+                        bx.ins().brif(is_flat, ic_blk, &[], champ_blk, &[]);
+
+                        bx.switch_to_block(champ_blk);
+                        let champ_hit_blk = bx.create_block();
+                        bx.append_block_param(champ_hit_blk, types::I64);
+                        let champ_miss_blk = bx.create_block();
+                        let champ_deep_blk = bx.create_block();
+                        self.emit_champ_const_imm_lookup(
+                            bx,
+                            obj_ptr,
+                            hdr,
+                            expected_kw,
+                            champ_hit_blk,
+                            champ_miss_blk,
+                            champ_deep_blk,
+                        );
+
+                        bx.switch_to_block(champ_hit_blk);
+                        let hit_v = bx.block_params(champ_hit_blk)[0];
+                        self.write_reg16(bx, dst_reg, hit_v);
+                        let z_ch = bx.ins().iconst(types::I64, 0);
+                        bx.ins().jump(cont_blk, &[BlockArg::Value(z_ch)]);
+
+                        bx.switch_to_block(champ_miss_blk);
+                        if let Some(fpc) = fail_pc_opt {
+                            self.emit_jump_with_backedge_check(bx, pc, fpc);
+                        } else {
+                            bx.ins().jump(slow_blk, &[]);
+                        }
+
+                        bx.switch_to_block(champ_deep_blk);
+                        if let Some(fpc) = fail_pc_opt {
+                            let kw_v = bx.ins().iconst(types::I64, expected_kw.0 as i64);
+                            let deep_v = self.emit_callout(bx, OFF_H_MAP_GET, map_w, kw_v);
+                            let found =
+                                bx.ins()
+                                    .icmp_imm(IntCC::NotEqual, deep_v, NON_VALUE_RAW as i64);
+                            let deep_hit_blk = bx.create_block();
+                            self.emit_branch_with_backedge_check(bx, found, pc, deep_hit_blk, fpc);
+                            bx.switch_to_block(deep_hit_blk);
+                            self.write_reg16(bx, dst_reg, deep_v);
+                            let z_dp = bx.ins().iconst(types::I64, 0);
+                            bx.ins().jump(cont_blk, &[BlockArg::Value(z_dp)]);
+                        } else {
+                            bx.ins().jump(slow_blk, &[]);
+                        }
                     } else {
                         let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
                         let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
@@ -13809,6 +15423,62 @@ impl<'m> LowerState<'m> {
                             shape_idx: si,
                         });
                     }
+                    false
+                } else if let Some(desc) = desc_opt
+                    && desc.fail_pc != NO_FAIL_PC
+                    && desc.entries.len() == 1
+                    && let Some(const_kw) =
+                        const_word_of_op16(self.module, desc.entries[0].0, self.frozen_atom_limit)
+                    && (const_kw.0 & 0b110) == 0
+                {
+                    // 1-key compile-time constant immediate (`TAG_SMALL` / `NIL` / `EMPTY_TUPLE`)
+                    // `BGetMapElements` with inline CHAMP `HDR_HAMT_NODE` root fast path!
+                    self.inline_fast_ops += 1;
+                    let fail_pc = desc.fail_pc;
+                    let fail_types = self.known_x;
+                    self.propagate_types_to(fail_pc, &fail_types);
+                    let dst_reg = Reg16(desc.entries[0].1);
+                    let map_w = self.read_op16(bx, insn.op_a16());
+
+                    let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
+                    let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                    let hdr_blk = bx.create_block();
+                    let miss_blk = bx.create_block();
+                    let helper_blk = bx.create_block();
+                    let hit_blk = bx.create_block();
+                    bx.append_block_param(hit_blk, types::I64);
+                    let cont_blk = bx.create_block();
+                    bx.ins().brif(is_box, hdr_blk, &[], miss_blk, &[]);
+
+                    bx.switch_to_block(hdr_blk);
+                    let obj_ptr = self.resolve_direct_ptr(bx, map_w);
+                    let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
+                    self.emit_champ_const_imm_lookup(
+                        bx, obj_ptr, hdr, const_kw, hit_blk, miss_blk, helper_blk,
+                    );
+
+                    bx.switch_to_block(hit_blk);
+                    let hit_v = bx.block_params(hit_blk)[0];
+                    self.write_reg16(bx, dst_reg, hit_v);
+                    bx.ins().jump(cont_blk, &[]);
+
+                    bx.switch_to_block(helper_blk);
+                    let key_v = bx.ins().iconst(types::I64, const_kw.0 as i64);
+                    let val = self.emit_callout(bx, OFF_H_MAP_GET, map_w, key_v);
+                    let found = bx
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, val, NON_VALUE_RAW as i64);
+                    let helper_hit_blk = bx.create_block();
+                    self.emit_branch_with_backedge_check(bx, found, pc, helper_hit_blk, fail_pc);
+                    bx.switch_to_block(helper_hit_blk);
+                    self.write_reg16(bx, dst_reg, val);
+                    bx.ins().jump(cont_blk, &[]);
+
+                    bx.switch_to_block(miss_blk);
+                    self.emit_jump_with_backedge_check(bx, pc, fail_pc);
+
+                    bx.switch_to_block(cont_blk);
+                    self.set_reg16_type(dst_reg, KnownRegType::Unknown);
                     false
                 } else if let Some(desc) = desc_opt
                     && desc.fail_pc != NO_FAIL_PC

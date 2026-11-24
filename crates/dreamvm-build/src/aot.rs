@@ -1,0 +1,394 @@
+//! Build-time `.text` AOT `.o` object emission and `aot_modules.rs` codegen (`#![forbid(unsafe_code)]`).
+//!
+//! Compiles eligible application and hot OTP/Elixir core `.beam` modules in a
+//! [`RuntimeBundle`] against a deterministic [`FrozenAtomBase`] using either:
+//! - [`AotBuildMode::OpenWorld`] (`--codegen aot` / `--codegen aot-only`): per-module
+//!   relocatable `.o` compilation preserving `ExportIC` epoch hot-code reload, or
+//! - [`AotBuildMode::ClosedWorld`] (`--codegen aot-closed`): whole-bundle direct
+//!   `Linkage::Import` `call rel32` cross-module calls plus `<= 8`-instruction pure
+//!   cross-module leaf SSA inlining.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::{CodeModule, CodePath, RuntimeBundle, RuntimeProfile};
+use dreamvm_core_jit::{
+    AotArchitecture, AotModuleMeta, AotTargetTriple, ClosedWorldAotContext, JitCompileError,
+    compile_module_aot_object, compile_module_aot_object_with_world,
+};
+use dreamvm_core_word::{AtomTable, FrozenAtomBase};
+
+/// Build-time AOT compilation mode corresponding to `dream.toml` `[build] codegen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AotBuildMode {
+    /// Open-world `.text` AOT (`--codegen aot` and `--codegen aot-only`), preserving hot-code reload.
+    OpenWorld,
+    /// Closed-world `.text` AOT (`--codegen aot-closed`), emitting linker-resolved cross-module
+    /// `call rel32` relocations and inlining `<= 8`-instruction pure leaf callees.
+    ClosedWorld,
+}
+
+/// Failure modes during build-time AOT `.o` compilation.
+#[derive(Debug, thiserror::Error)]
+pub enum AotBuildError {
+    /// Target triple string is invalid or unsupported for `.text` AOT (`x86_64` / `aarch64` required).
+    #[error("unsupported AOT target triple {triple:?}: {detail}")]
+    UnsupportedTarget {
+        /// Requested target triple.
+        triple: String,
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Reading a bundled `.beam` entry from an application archive failed.
+    #[error("failed to read bundled application module {path}: {detail}")]
+    BundleRead {
+        /// Archive-relative `.beam` path.
+        path: String,
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Lowering an admitted module into a relocatable `.o` object failed unexpectedly.
+    #[error("failed to compile AOT object for module {module}: {source}")]
+    Codegen {
+        /// Erlang/Elixir module name.
+        module: String,
+        /// Underlying Cranelift/object compiler error.
+        #[source]
+        source: JitCompileError,
+    },
+}
+
+/// One relocatable `.o` object file and its symbol manifest ready to be linked into an assembled binary.
+#[derive(Clone, Debug)]
+pub struct AotObjectArtifact {
+    /// Collision-free ASCII stem (`<sanitized_module>_<sha256_prefix>`, matching `.dreamvm/aot/<stem>.o`).
+    pub stem: String,
+    /// Relocatable ELF/Mach-O/COFF `.o` bytes.
+    pub object_bytes: Vec<u8>,
+    /// Exported symbol manifest and `.beam` SHA-256 identity.
+    pub meta: AotModuleMeta,
+}
+
+/// Summary and artifacts produced by [`compile_bundle_aot_objects`].
+#[derive(Clone, Debug, Default)]
+pub struct AotBundleReport {
+    /// Compiled `.o` artifacts in deterministic module order.
+    pub objects: Vec<AotObjectArtifact>,
+    /// Modules skipped because one or more atoms were outside `frozen_atoms`.
+    pub skipped_unfrozen: usize,
+    /// Modules skipped because they exceeded `JIT_FUNC_INSN_LIMIT` or carried debug line breakpoints.
+    pub skipped_not_admitted: usize,
+    /// Exported `CallConv::Tail` callees indexed in closed-world mode (`0` in `OpenWorld`).
+    pub closed_callees: usize,
+    /// Exported `<= 8`-instruction pure leaf callees eligible for cross-module SSA inlining (`0` in `OpenWorld`).
+    pub inlined_leaves: usize,
+}
+
+/// Hot OTP & Elixir core runtime modules compiled into `.text` alongside bundled application modules.
+const HOT_AOT_RUNTIME_MODULES: &[&str] = &[
+    "lists",
+    "maps",
+    "proplists",
+    "orddict",
+    "ordsets",
+    "sets",
+    "gb_trees",
+    "gb_sets",
+    "queue",
+    "unicode",
+    "string",
+    "io_lib",
+    "gen",
+    "gen_server",
+    "proc_lib",
+    "supervisor",
+    "Elixir.Kernel",
+    "Elixir.Enum",
+    "Elixir.List",
+    "Elixir.Map",
+    "Elixir.Keyword",
+    "Elixir.Access",
+    "Elixir.Range",
+    "Elixir.Tuple",
+    "Elixir.String.Chars",
+];
+
+/// Parses and validates a Rust target triple for `.text` AOT (`x86_64` or `aarch64`).
+///
+/// Returns `Ok(None)` when the target architecture does not support native Cranelift AOT
+/// (so callers can fall back cleanly to interpreter-only execution), or `Ok(Some(triple))`
+/// when `x86_64` or `aarch64` is selected.
+///
+/// # Errors
+///
+/// Returns [`AotBuildError::UnsupportedTarget`] if `rust_target` cannot be parsed as a valid triple.
+pub fn parse_aot_target_triple(
+    rust_target: &str,
+) -> Result<Option<AotTargetTriple>, AotBuildError> {
+    let triple =
+        AotTargetTriple::from_str(rust_target).map_err(|e| AotBuildError::UnsupportedTarget {
+            triple: rust_target.to_owned(),
+            detail: e.to_string(),
+        })?;
+    let supported = matches!(
+        triple.architecture,
+        AotArchitecture::X86_64 | AotArchitecture::Aarch64(_)
+    );
+    Ok(supported.then_some(triple))
+}
+
+/// Compiles all AOT-eligible bundled application `.beam` modules (plus hot OTP/Elixir core runtime
+/// modules when `Otp` or `Elixir` profile is active) against `frozen_atoms`.
+///
+/// Modules containing atoms outside `frozen_atoms` or exceeding `JIT_FUNC_INSN_LIMIT` are skipped
+/// gracefully and recorded in [`AotBundleReport`].
+///
+/// # Errors
+///
+/// Returns [`AotBuildError`] if an application archive cannot be read or Cranelift object emission
+/// fails with an internal codegen/loader invariant error.
+pub fn compile_bundle_aot_objects(
+    bundle: &RuntimeBundle,
+    frozen_atoms: &Arc<FrozenAtomBase>,
+    target_triple: Option<AotTargetTriple>,
+    mode: AotBuildMode,
+) -> Result<AotBundleReport, AotBuildError> {
+    let mut code_path = CodePath::new();
+    bundle.install(&mut code_path);
+
+    let mut raw_candidates: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen_stems: HashSet<String> = HashSet::new();
+
+    for app in bundle.applications().applications() {
+        let ebin = app.ebin_dir();
+        let Some(mut entries) = code_path.embedded_list_dir(&ebin) else {
+            continue;
+        };
+        entries.sort();
+        for entry in entries {
+            let entry_path = Path::new(&entry);
+            if !entry_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("beam"))
+            {
+                continue;
+            }
+            let Some(mod_stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let full_path = ebin.join(&entry);
+            let bytes = code_path.embedded_read_file(&full_path).ok_or_else(|| {
+                AotBuildError::BundleRead {
+                    path: full_path.display().to_string(),
+                    detail: "missing entry bytes in validated EmbeddedApplication".to_owned(),
+                }
+            })?;
+            if seen_stems.insert(mod_stem.to_owned()) {
+                raw_candidates.push((mod_stem.to_owned(), bytes));
+            }
+        }
+    }
+
+    if matches!(
+        bundle.profile(),
+        RuntimeProfile::Otp | RuntimeProfile::Elixir
+    ) {
+        for &mod_name in HOT_AOT_RUNTIME_MODULES {
+            if mod_name.starts_with("Elixir.") && bundle.profile() != RuntimeProfile::Elixir {
+                continue;
+            }
+            if seen_stems.contains(mod_name) {
+                continue;
+            }
+            if let Ok(atom) = erly_symbols::Atom::from_utf8(mod_name.as_bytes())
+                && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
+            {
+                seen_stems.insert(mod_name.to_owned());
+                raw_candidates.push((mod_name.to_owned(), resolved.bytes));
+            }
+        }
+    }
+
+    let atoms = AtomTable::with_frozen_base(Arc::clone(frozen_atoms));
+    let mut loaded_modules: Vec<(String, CodeModule)> = Vec::with_capacity(raw_candidates.len());
+    let mut report = AotBundleReport::default();
+
+    for (label, bytes) in raw_candidates {
+        match load_beam_module(&bytes, &atoms) {
+            Ok(code_mod) => {
+                if !dreamvm_core_jit::admits(&code_mod) {
+                    report.skipped_not_admitted += 1;
+                    continue;
+                }
+                loaded_modules.push((label, code_mod));
+            }
+            Err(_) => {
+                report.skipped_not_admitted += 1;
+            }
+        }
+    }
+
+    let world_opt = if mode == AotBuildMode::ClosedWorld {
+        let refs: Vec<&CodeModule> = loaded_modules.iter().map(|(_, m)| m).collect();
+        let world = ClosedWorldAotContext::from_modules(&refs, frozen_atoms);
+        report.closed_callees = world.callee_count();
+        report.inlined_leaves = world.inlinable_leaf_count();
+        Some(world)
+    } else {
+        None
+    };
+
+    for (label, code_mod) in &loaded_modules {
+        let res = match &world_opt {
+            Some(world) => compile_module_aot_object_with_world(
+                code_mod,
+                frozen_atoms,
+                target_triple.clone(),
+                Some(world),
+            ),
+            None => compile_module_aot_object(code_mod, frozen_atoms, target_triple.clone()),
+        };
+        match res {
+            Ok(compiled) => {
+                let stem = compiled
+                    .meta
+                    .entry_symbol
+                    .strip_prefix("dreamvm_aot_entry_")
+                    .unwrap_or(&compiled.meta.entry_symbol)
+                    .to_owned();
+                report.objects.push(AotObjectArtifact {
+                    stem,
+                    object_bytes: compiled.object_bytes,
+                    meta: compiled.meta,
+                });
+            }
+            Err(JitCompileError::UnfrozenAtom { .. }) => {
+                report.skipped_unfrozen += 1;
+            }
+            Err(JitCompileError::NotAdmitted { .. }) => {
+                report.skipped_not_admitted += 1;
+            }
+            Err(source) => {
+                return Err(AotBuildError::Codegen {
+                    module: label.clone(),
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Generates `<crate_dir>/build.rs` passing every `.dreamvm/aot/<stem>.o` object to the Rust linker.
+#[must_use]
+pub fn emit_aot_build_rs(objects: &[AotObjectArtifact]) -> String {
+    let mut out = String::from(
+        "//! GENERATED by `dreamvm build` -- do not edit.\n\
+         fn main() {\n\
+         \x20   println!(\"cargo:rerun-if-changed=build.rs\");\n",
+    );
+    if !objects.is_empty() {
+        out.push_str(
+            "    let manifest_dir = std::path::PathBuf::from(\n\
+             \x20       std::env::var_os(\"CARGO_MANIFEST_DIR\").expect(\"CARGO_MANIFEST_DIR\"),\n\
+             \x20   );\n",
+        );
+        for obj in objects {
+            let rel = format!(".dreamvm/aot/{}.o", obj.stem);
+            let _ = writeln!(out, "    println!(\"cargo:rerun-if-changed={rel}\");");
+            let _ = writeln!(
+                out,
+                "    println!(\"cargo:rustc-link-arg={{}}\", manifest_dir.join({rel:?}).display());"
+            );
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Generates `<crate_dir>/src/aot_modules.rs` (`#![allow(unsafe_code)]` scoped strictly to this
+/// generated symbol-binding module while `src/main.rs` retains `#![deny(unsafe_code)]`).
+#[must_use]
+pub fn emit_aot_modules_rs(objects: &[AotObjectArtifact]) -> String {
+    let mut out = String::from(
+        "//! GENERATED by `dreamvm build` -- do not edit.\n\
+         #![allow(unsafe_code)]\n\n\
+         use dreamvm_runner::StaticAotModuleSpec;\n",
+    );
+    if !objects.is_empty() {
+        out.push_str("use dreamvm_runner::__aot_rt::{JitModuleEntryFn, StaticNativeArtifact};\n\n");
+        out.push_str("unsafe extern \"C\" {\n");
+        for obj in objects {
+            let _ = writeln!(out, "    fn {}();", obj.meta.entry_symbol);
+            for sym in obj.meta.func_fast_symbols.iter().flatten() {
+                let _ = writeln!(out, "    fn {sym}();");
+            }
+        }
+        out.push_str("}\n\n");
+
+        for (idx, obj) in objects.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "fn make_aot_artifact_{idx}() -> StaticNativeArtifact {{"
+            );
+            let _ = writeln!(
+                out,
+                "    let entry_addr = {} as *const () as usize;",
+                obj.meta.entry_symbol
+            );
+            out.push_str(
+                "    // SAFETY: `entry_addr` and all non-zero `fast_addrs` are 16-byte-aligned `.text`\n\
+                 \x20   // symbols emitted by `dreamvm-core-jit` for this exact `.beam` SHA-256 and `FrozenAtomBase`.\n\
+                 \x20   let entry_fn: JitModuleEntryFn = unsafe { core::mem::transmute::<usize, JitModuleEntryFn>(entry_addr) };\n",
+            );
+            if obj.meta.func_fast_symbols.is_empty() {
+                out.push_str("    let fast_addrs: Box<[u64]> = Box::new([]);\n");
+            } else {
+                out.push_str("    let fast_addrs: Box<[u64]> = Box::new([\n");
+                for sym_opt in &obj.meta.func_fast_symbols {
+                    match sym_opt {
+                        Some(sym) => {
+                            let _ = writeln!(out, "        {sym} as *const () as usize as u64,");
+                        }
+                        None => out.push_str("        0,\n"),
+                    }
+                }
+                out.push_str("    ]);\n");
+            }
+            out.push_str(
+                "    unsafe { StaticNativeArtifact::from_linked_text(entry_fn, fast_addrs) }\n\
+                 \x20       .expect(\"16-byte aligned static .text AOT entries\")\n\
+                 }\n\n",
+            );
+        }
+    } else {
+        out.push('\n');
+    }
+
+    out.push_str("pub static STATIC_AOT_SPECS: &[StaticAotModuleSpec] = &[\n");
+    for (idx, obj) in objects.iter().enumerate() {
+        let mut sha_lit = String::with_capacity(140);
+        sha_lit.push('[');
+        for (bi, &b) in obj.meta.beam_sha256.iter().enumerate() {
+            if bi > 0 {
+                sha_lit.push_str(", ");
+            }
+            let _ = write!(sha_lit, "0x{b:02x}");
+        }
+        sha_lit.push(']');
+        let _ = writeln!(
+            out,
+            "    StaticAotModuleSpec {{\n        module_name: {:?},\n        beam_sha256: {sha_lit},\n        make_artifact: make_aot_artifact_{idx},\n    }},",
+            obj.meta.module_name,
+        );
+    }
+    out.push_str("];\n");
+    out
+}

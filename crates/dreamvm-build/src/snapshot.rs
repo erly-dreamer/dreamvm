@@ -68,6 +68,32 @@ const OTP_SNAPSHOT_CORE_MODULES: &[&str] = &[
     "timer",
 ];
 
+/// Core Elixir startup cohort pre-lowered into `.rodata` when `RuntimeProfile::Elixir` is selected.
+const ELIXIR_SNAPSHOT_CORE_MODULES: &[&str] = &[
+    "elixir",
+    "elixir_config",
+    "elixir_sup",
+    "elixir_code_server",
+    "elixir_tokenizer",
+    "elixir_parser",
+    "elixir_expand",
+    "elixir_erl",
+    "erl_scan",
+    "epp",
+    "Elixir.Kernel",
+    "Elixir.Kernel.CLI",
+    "Elixir.Code",
+    "Elixir.Enum",
+    "Elixir.Map",
+    "Elixir.Keyword",
+    "Elixir.Access",
+    "Elixir.IO",
+    "Elixir.System",
+    "Elixir.Application",
+    "Elixir.Supervisor",
+    "Elixir.Logger",
+];
+
 /// Pre-warms `bundle` on an isolated single-scheduler [`CoreVm`] up to the pre-I/O readiness
 /// barrier (`before_listen`) and returns a validated [`PrevalidatedBootImage`].
 ///
@@ -171,11 +197,19 @@ fn capture_inner(
                 vm.load_bytes(&resolved.bytes, &format!("{mod_name}.beam"))?;
             }
         }
-        if bundle.profile() == RuntimeProfile::Elixir
-            && let Ok(atom) = erly_symbols::Atom::from_utf8(b"elixir")
-            && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
-        {
-            vm.load_bytes(&resolved.bytes, "elixir.beam")?;
+        if bundle.profile() == RuntimeProfile::Elixir {
+            for &mod_name in ELIXIR_SNAPSHOT_CORE_MODULES {
+                if let Ok(atom) = erly_symbols::Atom::from_utf8(mod_name.as_bytes())
+                    && vm
+                        .atoms()
+                        .lookup(mod_name)
+                        .and_then(|id| vm.code_server().active_id_of(id))
+                        .is_none()
+                    && let Ok(Some(resolved)) = code_path.resolve_module(&atom)
+                {
+                    vm.load_bytes(&resolved.bytes, &format!("{mod_name}.beam"))?;
+                }
+            }
         }
     } else if code_path_has_otp_kernel_io(&code_path) {
         // When OTP kernel/stdlib archives are mounted onto a minimal bundle's code path,

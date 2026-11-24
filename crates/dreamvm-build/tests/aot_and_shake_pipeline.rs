@@ -1,0 +1,292 @@
+//! End-to-end verification of `dreamvm-build`'s build-time `.text` AOT emission
+//! (`OpenWorld` & `ClosedWorld`) and whole-program `.beam` / `LitT` tree-shaking
+//! (`ShakeMode::Modules` & `ShakeMode::Deep`).
+
+#![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::process::Command;
+
+use dreamvm::CoreVm;
+use dreamvm_build::{
+    AotBuildMode, AppArchiveInput, ShakeMode, capture_bundle_snapshot, compile_bundle_aot_objects,
+    emit_aot_build_rs, emit_aot_modules_rs, pack_application, shake_bundle_archives,
+};
+use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile};
+use erly_beam_format::ParsedBeam;
+
+fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str]) {
+    let src_dir = ebin_dir.parent().unwrap().join("erl_src_tmp");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(ebin_dir).unwrap();
+    let erl_path = src_dir.join(format!("{mod_name}.erl"));
+    std::fs::write(&erl_path, src).unwrap();
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    otp.require_canonical_beam()
+        .expect("canonical C BEAM required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let mut cmd = Command::new(erlc);
+    for flag in extra_flags {
+        cmd.arg(flag);
+    }
+    let status = cmd
+        .args(["-o", ebin_dir.to_str().unwrap(), erl_path.to_str().unwrap()])
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .stdin(std::process::Stdio::null())
+        .status()
+        .expect("erlc must execute");
+    assert!(status.success(), "erlc failed on {mod_name}.erl");
+    let _ = std::fs::remove_dir_all(&src_dir);
+}
+
+fn eval_otp(ebin: &Path, expr: &str) -> String {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    let erl = otp.executable("erl").expect("erl executable");
+    let full = format!("io:format(\"~w\", [{expr}]), halt(0).");
+    let out = Command::new(erl)
+        .args(["-noshell", "-pa", ebin.to_str().unwrap(), "-eval", &full])
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("erl oracle must execute");
+    assert!(
+        out.status.success(),
+        "erl oracle failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn list_zip_beams(zip_bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+    let mut out = Vec::new();
+    for idx in 0..archive.len() {
+        let mut f = archive.by_index(idx).unwrap();
+        if f.name().ends_with(".beam") {
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).unwrap();
+            out.push((f.name().to_owned(), buf));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[test]
+fn tree_shaking_modules_and_deep_prune_dead_code_preserve_dynamic_apply_and_emit_closed_aot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_root = tmp.path().join("shake_probe");
+    let ebin = app_root.join("ebin");
+    std::fs::create_dir_all(&ebin).unwrap();
+
+    // Root application module (`{mod, {shake_entry, []}}`):
+    // - Directly calls `shake_helper:compute/1`.
+    // - Dynamically calls `apply(Target, bonus, [])` where `Target = shake_dyn_lit` lives inside a
+    //   compound `LitT` tuple `{dispatch_spec, shake_dyn_lit}`!
+    compile_erl(
+        &ebin,
+        "shake_entry",
+        r#"-module(shake_entry).
+-export([start/2, run_probe/0, unused_big_literal_holder/1]).
+
+start(_Type, _Args) -> {ok, self()}.
+
+run_probe() ->
+    {dispatch_spec, DynMod} = ?MODULE:unused_big_literal_holder(select),
+    H = shake_helper:compute(10),
+    D = apply(DynMod, bonus, []),
+    K = apply(list_to_atom("shake_kept_plugin"), plug_val, []),
+    H + D + K.
+
+unused_big_literal_holder(select) ->
+    {dispatch_spec, shake_dyn_lit};
+unused_big_literal_holder(other) ->
+    #{big_blob => <<"0123456789abcdef0123456789abcdef0123456789abcdef">>}.
+"#,
+        &["+debug_info"],
+    );
+
+    compile_erl(
+        &ebin,
+        "shake_helper",
+        r#"-module(shake_helper).
+-export([compute/1]).
+compute(X) -> X * 4.
+"#,
+        &["+debug_info"],
+    );
+
+    compile_erl(
+        &ebin,
+        "shake_dyn_lit",
+        r#"-module(shake_dyn_lit).
+-export([bonus/0]).
+bonus() -> 7.
+"#,
+        &["+debug_info"],
+    );
+
+    // Referenced ONLY via `list_to_atom("shake_kept_plugin")` at runtime, so `keep_modules`
+    // (`"shake_kept_*"`) is what preserves it!
+    compile_erl(
+        &ebin,
+        "shake_kept_plugin",
+        r#"-module(shake_kept_plugin).
+-export([plug_val/0]).
+plug_val() -> 100.
+"#,
+        &["+debug_info"],
+    );
+
+    // Completely unreachable module carrying large literals & debug info: MUST be pruned!
+    compile_erl(
+        &ebin,
+        "shake_dead_unused",
+        r#"-module(shake_dead_unused).
+-export([never_called/0]).
+never_called() ->
+    {dead_payload, <<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>}.
+"#,
+        &["+debug_info"],
+    );
+
+    std::fs::write(
+        ebin.join("shake_probe.app"),
+        b"{application, shake_probe, [\
+            {vsn, \"0.1.0\"},\
+            {modules, [shake_entry, shake_helper, shake_dyn_lit, shake_kept_plugin, shake_dead_unused]},\
+            {applications, [kernel, stdlib]},\
+            {mod, {shake_entry, []}}\
+        ]}.",
+    )
+    .unwrap();
+
+    let otp_expected = eval_otp(&ebin, "shake_entry:run_probe()");
+    assert_eq!(otp_expected, "147");
+
+    let packed_zip = pack_application("shake_probe", "0.1.0", &app_root).unwrap();
+    let app_input = [AppArchiveInput {
+        name: "shake_probe".to_owned(),
+        version: "0.1.0".to_owned(),
+        zip_bytes: packed_zip,
+    }];
+    let keep = vec!["shake_kept_*".to_owned()];
+
+    // 1. `ShakeMode::Modules`: prunes `shake_dead_unused.beam` while keeping `Dbgi` intact.
+    let mod_report = shake_bundle_archives(
+        ShakeMode::Modules,
+        RuntimeProfile::Minimal,
+        &app_input,
+        None,
+        None,
+        &keep,
+    )
+    .expect("shake modules");
+    assert_eq!(mod_report.modules_before, 5);
+    assert_eq!(mod_report.modules_after, 4);
+    assert_eq!(mod_report.modules_pruned, 1);
+
+    let mod_beams = list_zip_beams(&mod_report.apps[0].zip_bytes);
+    let mod_names: Vec<&str> = mod_beams.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        mod_names,
+        vec![
+            "ebin/shake_dyn_lit.beam",
+            "ebin/shake_entry.beam",
+            "ebin/shake_helper.beam",
+            "ebin/shake_kept_plugin.beam",
+        ]
+    );
+    for (_, b) in &mod_beams {
+        let parsed = ParsedBeam::parse(b).unwrap();
+        assert!(
+            parsed.chunk(b"Dbgi").is_some(),
+            "`ShakeMode::Modules` must retain `Dbgi` chunks"
+        );
+    }
+
+    // 2. `ShakeMode::Deep`: prunes `shake_dead_unused.beam` AND strips `Dbgi` chunks!
+    let deep_report = shake_bundle_archives(
+        ShakeMode::Deep,
+        RuntimeProfile::Minimal,
+        &app_input,
+        None,
+        None,
+        &keep,
+    )
+    .expect("shake deep");
+    assert_eq!(deep_report.modules_pruned, 1);
+    assert!(
+        deep_report.chunks_stripped >= 4,
+        "expected >= 4 `Dbgi` chunks stripped, got {}",
+        deep_report.chunks_stripped
+    );
+    assert!(
+        deep_report.bytes_after < mod_report.bytes_after,
+        "`ShakeMode::Deep` archive ({} B) must be smaller than `ShakeMode::Modules` ({} B)",
+        deep_report.bytes_after,
+        mod_report.bytes_after
+    );
+
+    let deep_beams = list_zip_beams(&deep_report.apps[0].zip_bytes);
+    for (_, b) in &deep_beams {
+        let parsed = ParsedBeam::parse(b).unwrap();
+        assert!(
+            parsed.chunk(b"Dbgi").is_none(),
+            "`ShakeMode::Deep` must strip Erlang `Dbgi` chunks"
+        );
+        ParsedBeam::parse_executable(b).expect("valid executable FOR1...BEAM");
+    }
+
+    // 3. Snapshot + Closed-World AOT emission on the deep-shaken bundle + runtime execution parity!
+    let embedded_app = EmbeddedApplication::from_zip_bytes(
+        "shake_probe",
+        "0.1.0",
+        deep_report.apps[0].zip_bytes.clone(),
+    )
+    .expect("shaken archive must pass EmbeddedApplication validation");
+    let app_bundle = ApplicationBundle::new([embedded_app]).unwrap();
+    let runtime_bundle =
+        RuntimeBundle::from_archives(RuntimeProfile::Minimal, None, None, app_bundle).unwrap();
+
+    let snap = capture_bundle_snapshot(&runtime_bundle).expect("capture snapshot of shaken bundle");
+    let frozen = snap.frozen_atom_base().expect("snapshot FrozenAtomBase");
+
+    let aot_report =
+        compile_bundle_aot_objects(&runtime_bundle, &frozen, None, AotBuildMode::ClosedWorld)
+            .expect("compile closed-world AOT objects");
+    assert_eq!(
+        aot_report.objects.len(),
+        4,
+        "all 4 surviving shaken modules must compile to `.o` against snapshot FrozenAtomBase"
+    );
+    assert!(
+        aot_report.closed_callees >= 4,
+        "closed-world index must discover exported fast callees"
+    );
+    assert!(
+        aot_report.inlined_leaves >= 2,
+        "closed-world index must discover <= 8-insn pure leaf callees (`shake_helper:compute/1`, `shake_dyn_lit:bonus/0`, `shake_kept_plugin:plug_val/0`)"
+    );
+
+    let aot_rs = emit_aot_modules_rs(&aot_report.objects);
+    assert!(aot_rs.contains("#![allow(unsafe_code)]"));
+    assert!(aot_rs.contains("pub static STATIC_AOT_SPECS"));
+    let build_rs = emit_aot_build_rs(&aot_report.objects);
+    assert!(build_rs.contains("cargo:rustc-link-arg="));
+
+    let static_snap: &'static dreamvm::PrevalidatedBootImage = Box::leak(Box::new(snap));
+    let mut vm = CoreVm::from_snapshot(static_snap).expect("restore snapshot");
+    let outcome = vm
+        .run_scheduled_etf("shake_entry", "run_probe", &[])
+        .expect("run shake_entry:run_probe/0 on deep-shaken snapshot");
+    match outcome {
+        dreamvm::CoreExecOutcome::Value(val) => {
+            assert_eq!(val, erly_etf::Term::SmallInteger(147));
+        }
+        other => panic!("expected Value(147), got {other:?}"),
+    }
+}
