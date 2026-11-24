@@ -26,8 +26,10 @@ embedded OTP and Elixir ZIP archives.
     `DREAM_EMBED_OTP_ZIP_POLICY=deflated` selects the compact all-deflated
     opt-out.
   - `embedded-elixir`: packs the pinned Elixir stdlib
-    (`lib/{elixir,eex,ex_unit,iex,logger,mix}`) into
-    `$OUT_DIR/embedded_elixir.zip` plus its SHA-256 sidecar.
+    (`lib/{elixir,eex,ex_unit,iex,logger,mix}`) plus the compiled
+    `DreamVm`, `DreamVm.Native`, and `DreamVm.Sim` wrapper `.beam` modules
+    from `sources/dreamvm_elixir.ex` into `$OUT_DIR/embedded_elixir.zip` plus
+    its SHA-256 sidecar.
   - **Prepacked archive forwarding.** `DREAM_EMBED_OTP_ARCHIVE` and
     `DREAM_EMBED_ELIXIR_ARCHIVE` validate and copy already-packed archives
     verbatim so `dreamvm build` outputs remain hermetic without consulting

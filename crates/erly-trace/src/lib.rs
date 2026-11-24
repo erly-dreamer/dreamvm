@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "profilers")]
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+pub mod continuous;
 #[cfg(feature = "cover")]
 #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub mod cover;

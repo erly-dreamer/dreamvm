@@ -226,17 +226,52 @@ pub(crate) fn pack_elixir_tree(
     archive_license_subdir: &str,
     policy: ElixirZipPolicy,
 ) -> std::io::Result<Vec<u8>> {
-    pack_tree_with_selector(root, repo_licenses, archive_license_subdir, |_, name| {
-        policy == ElixirZipPolicy::EbinStored && is_elixir_stored_entry(name)
-    })
+    pack_elixir_tree_with_extra(root, repo_licenses, archive_license_subdir, policy, &[])
+}
+
+pub(crate) fn pack_elixir_tree_with_extra(
+    root: &Path,
+    repo_licenses: &Path,
+    archive_license_subdir: &str,
+    policy: ElixirZipPolicy,
+    extra_ebin_files: &[(&str, &[u8])],
+) -> std::io::Result<Vec<u8>> {
+    pack_tree_with_selector_and_extra(
+        root,
+        repo_licenses,
+        archive_license_subdir,
+        extra_ebin_files,
+        |_, name| policy == ElixirZipPolicy::EbinStored && is_elixir_stored_entry(name),
+    )
 }
 
 fn pack_tree_with_selector(
     root: &Path,
     repo_licenses: &Path,
     archive_license_subdir: &str,
+    should_store: impl FnMut(&Path, &str) -> bool,
+) -> std::io::Result<Vec<u8>> {
+    pack_tree_with_selector_and_extra(
+        root,
+        repo_licenses,
+        archive_license_subdir,
+        &[],
+        should_store,
+    )
+}
+
+fn pack_tree_with_selector_and_extra(
+    root: &Path,
+    repo_licenses: &Path,
+    archive_license_subdir: &str,
+    extra_ebin_files: &[(&str, &[u8])],
     mut should_store: impl FnMut(&Path, &str) -> bool,
 ) -> std::io::Result<Vec<u8>> {
+    let mut extra_map: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for &(name, bytes) in extra_ebin_files {
+        extra_map.insert(name, bytes);
+    }
+
     let mut buf = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
@@ -246,11 +281,33 @@ fn pack_tree_with_selector(
         let lib = root.join("lib");
         if lib.is_dir() {
             for app in sorted_dir(&lib)? {
+                let app_name = app.file_name().and_then(OsStr::to_str).unwrap_or_default();
                 let ebin = app.join("ebin");
                 if ebin.is_dir() {
                     for file in sorted_dir(&ebin)? {
                         if file.is_file() {
+                            let rel_str = file
+                                .strip_prefix(root)
+                                .expect("file is under root")
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            if extra_map.contains_key(rel_str.as_str()) {
+                                continue;
+                            }
                             add_file_selected(&mut zip, root, &file, &mut should_store)?;
+                        }
+                    }
+                    if app_name == "elixir" {
+                        for (&entry_name, &bytes) in &extra_map {
+                            let method = if should_store(Path::new(entry_name), entry_name) {
+                                zip::CompressionMethod::Stored
+                            } else {
+                                zip::CompressionMethod::Deflated
+                            };
+                            let options =
+                                zip::write::FileOptions::default().compression_method(method);
+                            zip.start_file(entry_name, options)?;
+                            zip.write_all(bytes)?;
                         }
                     }
                 }

@@ -97,6 +97,62 @@ pub struct EventPatterns {
     pub receive: EventPattern,
 }
 
+/// Backpressure-safe trace session queue budget (`#{budget => {max_queue, N}}`).
+///
+/// `max_queue: None` preserves OTP's default unbounded tracer queue;
+/// `Some(n)` enforces a hard tracer mailbox depth cap (`n >= 1`) and tracks
+/// overflow drops atomically with zero lock contention on hot emit paths.
+#[derive(Clone, Debug)]
+pub struct TraceSessionBudget {
+    pub max_queue: Option<u64>,
+    pub dropped_events: Arc<AtomicU64>,
+}
+
+impl Default for TraceSessionBudget {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl TraceSessionBudget {
+    /// Construct a budget with optional `max_queue` (`Some(0)` clamps to `Some(1)`).
+    #[must_use]
+    pub fn new(max_queue: Option<u64>) -> Self {
+        Self {
+            max_queue: max_queue.map(|n| n.max(1)),
+            dropped_events: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Update the maximum tracer mailbox depth (`None` for unbounded, `Some(n)` clamped `>= 1`).
+    pub fn set_max_queue(&mut self, max_queue: Option<u64>) {
+        self.max_queue = max_queue.map(|n| n.max(1));
+    }
+
+    /// Total overflow events dropped by this session's budget.
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    /// Admit one trace event given `current_tracer_queue_len`, incrementing
+    /// `dropped_events` and returning `false` when at or above `max_queue`.
+    #[inline]
+    pub fn try_admit(&self, current_tracer_queue_len: usize) -> bool {
+        match self.max_queue {
+            None => true,
+            Some(cap) => {
+                if (current_tracer_queue_len as u64) < cap {
+                    true
+                } else {
+                    self.dropped_events.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// One `trace:session_create/3` session.
 #[derive(Debug)]
 pub struct TraceSession {
@@ -107,6 +163,7 @@ pub struct TraceSession {
     pub tracer: SessionTracer,
     pub monitor: SystemMonitorSpec,
     pub events: EventPatterns,
+    pub budget: TraceSessionBudget,
 }
 
 /// All trace-session-scoped settings of one VM.
@@ -252,15 +309,28 @@ impl TraceRegistry {
         self.tracees.retain(|t| t.session != Some(session));
     }
 
-    /// Registers a session and returns its weak id.
+    /// Registers a session with unbounded tracer queue budget (`None`) and returns
+    /// its strictly positive monotonic weak id (`>= 1`).
     pub fn create_session(
         &mut self,
         name_atom: u32,
         handle_ref: u64,
         tracer: SessionTracer,
     ) -> i64 {
-        let weak_id = self.next_weak_id;
-        self.next_weak_id += 1;
+        self.create_session_with_budget(name_atom, handle_ref, tracer, None)
+    }
+
+    /// Registers a session with an optional `max_queue` backpressure budget and returns
+    /// its strictly positive monotonic weak id (`>= 1`).
+    pub fn create_session_with_budget(
+        &mut self,
+        name_atom: u32,
+        handle_ref: u64,
+        tracer: SessionTracer,
+        max_queue: Option<u64>,
+    ) -> i64 {
+        let weak_id = self.next_weak_id.max(1);
+        self.next_weak_id = weak_id.saturating_add(1);
         self.sessions.push(TraceSession {
             name_atom,
             weak_id,
@@ -268,8 +338,54 @@ impl TraceRegistry {
             tracer,
             monitor: SystemMonitorSpec::default(),
             events: EventPatterns::default(),
+            budget: TraceSessionBudget::new(max_queue),
         });
         weak_id
+    }
+
+    /// Updates `max_queue` for an existing session identified by `weak_id`.
+    pub fn set_session_budget(&mut self, session: i64, max_queue: Option<u64>) -> bool {
+        let Some(entry) = self.sessions.iter_mut().find(|s| s.weak_id == session) else {
+            return false;
+        };
+        entry.budget.set_max_queue(max_queue);
+        true
+    }
+
+    /// Returns `(max_queue, dropped_events)` for `session`, or `None` if destroyed/unknown.
+    #[must_use]
+    pub fn session_budget(&self, session: i64) -> Option<(Option<u64>, u64)> {
+        self.sessions
+            .iter()
+            .find(|s| s.weak_id == session)
+            .map(|s| (s.budget.max_queue, s.budget.dropped_count()))
+    }
+
+    /// Returns a lock-free clone of `(max_queue, dropped_events_counter)` for hot emit paths.
+    #[must_use]
+    pub fn session_budget_handle(&self, session: i64) -> Option<(Option<u64>, Arc<AtomicU64>)> {
+        self.sessions
+            .iter()
+            .find(|s| s.weak_id == session)
+            .map(|s| (s.budget.max_queue, Arc::clone(&s.budget.dropped_events)))
+    }
+
+    /// Backpressure-safe event admission check for legacy (`None`) or dynamic (`Some(id)`)
+    /// trace sessions. Returns `false` if a dynamic session was destroyed or if its tracer
+    /// queue depth has reached `max_queue` (recording the drop atomically).
+    pub fn try_admit_session_event(
+        &self,
+        session: Option<i64>,
+        current_tracer_queue_len: usize,
+    ) -> bool {
+        match session {
+            None => true,
+            Some(id) => self
+                .sessions
+                .iter()
+                .find(|s| s.weak_id == id)
+                .is_some_and(|s| s.budget.try_admit(current_tracer_queue_len)),
+        }
     }
 
     /// The `send` (or, with `receive`, the `'receive'`) pattern of a session; a

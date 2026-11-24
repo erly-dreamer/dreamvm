@@ -52,9 +52,10 @@ mod build_support;
 use build_support::{ElixirZipPolicy, OtpZipPolicy};
 
 fn main() {
-    // Re-run when this script, the pins, or the license dirs change.
+    // Re-run when this script, the pins, the Elixir facade source, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
+    println!("cargo:rerun-if-changed=sources/dreamvm_elixir.ex");
     println!("cargo:rerun-if-changed=../../mise.toml");
     println!("cargo:rerun-if-changed=../../licenses/otp");
     println!("cargo:rerun-if-changed=../../licenses/elixir");
@@ -321,15 +322,25 @@ fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: Eli
         return;
     }
 
-    let zip_bytes =
-        build_support::pack_elixir_tree(root, &licenses_dir, cfg.license_subdir, policy)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "dreamvm-embedded-bundles: failed to pack {} from {}: {e}",
-                    cfg.kind,
-                    root.display()
-                )
-            });
+    let compiled_wrappers = compile_dreamvm_elixir_wrappers(root, &out_dir);
+    let extra_refs: Vec<(&str, &[u8])> = compiled_wrappers
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let zip_bytes = build_support::pack_elixir_tree_with_extra(
+        root,
+        &licenses_dir,
+        cfg.license_subdir,
+        policy,
+        &extra_refs,
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "dreamvm-embedded-bundles: failed to pack {} from {}: {e}",
+            cfg.kind,
+            root.display()
+        )
+    });
     let digest = Sha256::digest(&zip_bytes);
     let changed = write_if_changed(&zip_out, &zip_bytes);
     write_if_changed(&sha_out, digest.as_slice());
@@ -852,10 +863,77 @@ fn pinned_tool_version(key: &str) -> Option<String> {
 /// `DefaultHasher` is not portable across toolchains, but the stamp is
 /// per-`OUT_DIR` build state and never travels, so a same-host hash is the
 /// right granularity.
+fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("sources/dreamvm_elixir.ex");
+    assert!(
+        source.is_file(),
+        "dreamvm-embedded-bundles: missing Elixir wrapper source at {}",
+        source.display()
+    );
+    let ebin_out = out_dir.join("dreamvm_elixir_ebin");
+    let _ = std::fs::remove_dir_all(&ebin_out);
+    std::fs::create_dir_all(&ebin_out).expect("create dreamvm_elixir_ebin dir");
+
+    let elixirc_bin = if cfg!(windows) {
+        let candidate = root.join("bin").join("elixirc.bat");
+        if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from("elixirc")
+        }
+    } else {
+        let candidate = root.join("bin").join("elixirc");
+        if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from("elixirc")
+        }
+    };
+
+    let output = std::process::Command::new(&elixirc_bin)
+        .arg("-o")
+        .arg(&ebin_out)
+        .arg(&source)
+        .output()
+        .unwrap_or_else(|err| {
+            panic!(
+                "dreamvm-embedded-bundles: failed to run {} on {}: {err}",
+                elixirc_bin.display(),
+                source.display()
+            )
+        });
+    assert!(
+        output.status.success(),
+        "dreamvm-embedded-bundles: elixirc failed on {}:\nstdout: {}\nstderr: {}",
+        source.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut entries = Vec::new();
+    for beam_name in [
+        "Elixir.DreamVm.beam",
+        "Elixir.DreamVm.Native.beam",
+        "Elixir.DreamVm.Sim.beam",
+    ] {
+        let path = ebin_out.join(beam_name);
+        let bytes = std::fs::read(&path).unwrap_or_else(|err| {
+            panic!(
+                "dreamvm-embedded-bundles: expected compiled {} at {}: {err}",
+                beam_name,
+                path.display()
+            )
+        });
+        entries.push((format!("lib/elixir/ebin/{beam_name}"), bytes));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 fn build_script_hash() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for name in ["build.rs", "build_support.rs"] {
+    for name in ["build.rs", "build_support.rs", "sources/dreamvm_elixir.ex"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
         std::fs::read(&path).unwrap_or_default().hash(&mut hasher);
     }
