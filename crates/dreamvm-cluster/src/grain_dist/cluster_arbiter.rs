@@ -224,14 +224,39 @@ impl ClusterGrainCoordinator {
         configured_voters: impl IntoIterator<Item = NodeName>,
         now_ms: u64,
     ) -> Self {
+        let directory = Arc::new(GrainDirectory::new());
+        let quorum = Arc::new(QuorumLease::new(1, 1, now_ms));
+        let semaphore = Arc::new(ActivationSemaphore::new(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
+        Self::with_shared_state(
+            local_member,
+            configured_voters,
+            now_ms,
+            directory,
+            quorum,
+            semaphore,
+        )
+    }
+
+    /// Construct a coordinator sharing an existing host [`GrainDirectory`], [`QuorumLease`], and
+    /// [`ActivationSemaphore`].
+    #[must_use]
+    pub fn with_shared_state(
+        local_member: RingMember,
+        configured_voters: impl IntoIterator<Item = NodeName>,
+        now_ms: u64,
+        directory: Arc<GrainDirectory>,
+        quorum: Arc<QuorumLease>,
+        semaphore: Arc<ActivationSemaphore>,
+    ) -> Self {
         let mut voters: HashSet<NodeName> = configured_voters.into_iter().collect();
         voters.insert(local_member.node.clone());
         let voter_count = u32::try_from(voters.len()).unwrap_or(u32::MAX).max(1);
         let initial_ring = ConsistentHashRing::from_members([local_member.clone()]);
         let initial_view = initial_ring.ring_view_epoch();
-        let directory = Arc::new(GrainDirectory::new());
-        let quorum = Arc::new(QuorumLease::new(voter_count, 1, now_ms));
-        let semaphore = Arc::new(ActivationSemaphore::new(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
+        quorum.set_voters(voter_count, 1);
+        if voter_count <= 1 {
+            quorum.renew(1, now_ms);
+        }
         let arbiter = ArbiterShard::new(
             initial_view,
             Arc::clone(&directory),

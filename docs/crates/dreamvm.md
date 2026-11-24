@@ -30,8 +30,8 @@ snapshots, or assemble polyglot Rust, Erlang, Elixir, and Gleam services.
    `tokio` off, `corosensei` off, and `ring` off.
 4. **`full`** (default): complete OTP 29 and Elixir runtime support, Cranelift
    JIT and `.text` AOT execution, stackful `fiber` coroutines, `ets`, `io`,
-   `crypto`, `tls`, `cluster`, `config`, `logging`, `rustler-compat`, and
-   `dev-reload` (`mobile-aot`, `beam-std`, `native-processes`, `beam`,
+   `crypto`, `tls`, `cluster`, `grains`, `config`, `logging`, `rustler-compat`,
+   and `dev-reload` (`mobile-aot`, `beam-std`, `native-processes`, `beam`,
    `distribution`, `dist-tls`, `dist-quic`, and `server` presets remain
    available).
 
@@ -64,6 +64,13 @@ snapshots, or assemble polyglot Rust, Erlang, Elixir, and Gleam services.
   `NodeInfo`.
 - `dev` (`actors` or `dev-reload`): `SCM_RIGHTS` / `LISTEN_FDS` listener handoff
   and reload outcome types.
+- `grain` (`grains`, on in `full` and composable with `actors`, `actors,cluster`,
+  and Tokio-free `beam-core`): location-transparent virtual actors (`GrainSpec`,
+  `GrainCtx`, `GrainRef`, `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`,
+  `GrainOptions`, `GrainStorageAdapter`, `InMemoryGrainStore`,
+  `FsWalGrainStore`, `MergeFn`, and `enable_cluster_grains` under `cluster`).
+- `sandbox` (`beam-core`): synchronous Tokio-free `ScriptSandbox` and
+  capability-gated multi-tenant isolates.
 - `register_service!`: link-time registration for Rust services started by BEAM
   supervisors via `dreamvm:spawn_native/2,3`.
 

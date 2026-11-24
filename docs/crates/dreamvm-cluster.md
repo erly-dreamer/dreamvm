@@ -28,11 +28,11 @@ clustering compiles without C toolchain dependencies.
 - `quic` (aliased as `dist-quic`): enables `tls` and `erly-dist/quic` for
   multi-stream QUIC distribution (`QuicWireBridge`, `NodeQuicConfig`, `64`
   causal actor lanes plus ephemeral bulk streams).
-- `grains`: enables `erly-etf` and exposes `grain_dist` (`ConsistentHashRing`,
-  `ClusterGrainCoordinator`, `GrainProbeReq` / `GrainProbeResp`, `QuorumLease`
-  heartbeat protocol, `Availability` partition branch reconciliation,
-  `GrainCacheHint`, and `<= 64 KiB` `TeleportReassembler` live handoff framing)
-  with zero `.beam` dependencies.
+- `grains` (default on): enables `erly-etf` and exposes `grain_dist`
+  (`ConsistentHashRing`, `ClusterGrainCoordinator`, `GrainProbeReq` /
+  `GrainProbeResp`, `QuorumLease` heartbeat protocol, `Availability` partition
+  branch reconciliation, `GrainCacheHint`, and `<= 64 KiB`
+  `TeleportReassembler` live handoff framing) with zero `.beam` dependencies.
 - `beam-reload`: enables `dreamvm-core-code` and `erly-etf` for sans-I/O 2PC
   cross-node `.beam` code reload (`CoreClusterReload` / `ClusterReload` and ETF
   v131 wire codecs). Activated automatically by `dreamvm-host-runtime` when both

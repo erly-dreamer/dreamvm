@@ -8,7 +8,7 @@ license.workspace = true
 description = "Plaintext, TLS, and multi-stream QUIC Erlang distribution, node coordination, EPMD leasing, and 2PC code reload for DREAM"
 
 [features]
-default = ["distribution", "tls"]
+default = ["distribution", "tls", "grains"]
 distribution = []
 tls = [
     "distribution",

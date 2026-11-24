@@ -26,9 +26,10 @@ Direct dependencies are for VM assembly, deployed launchers
 | Feature | Adds |
 | --- | --- |
 | `actors` | Pure-Rust `Vm`, `Node`, `AsyncTask` / `Thread` / `Service` homes, `TypedGenServer`, supervision, introspection, and shutdown (`0` BEAM bytecode loader/interpreter, `0` `corosensei`, `0` C dependencies) |
-| `cluster` | Distributed `NamedVm`, `VmCluster`, and `VmNodeExt` over [`dreamvm-cluster`](dreamvm-cluster.md) (`tls` and `quic` add PEM mTLS/TLS and QUIC transports; activates `dreamvm-cluster/beam-reload` when combined with `beam-core`) |
-| `beam-core` | Minimal embedded and sandboxed BEAM interpreter (`core_vm::CoreVm`, `isolate`, `snapshot`) with `tokio` off, `corosensei` off, and `ring` off |
-| `full` (default) | Full OTP 29 + Elixir + Cranelift JIT/AOT + `fiber` + `io` + `cluster` + `tls` + `config` + `logging` + `rustler-compat` + `dev-reload` (`native-processes` and `beam` remain supported compatibility aliases) |
+| `cluster` | Distributed `NamedVm`, `VmCluster`, and `VmNodeExt` over [`dreamvm-cluster`](dreamvm-cluster.md) (`tls` and `quic` add PEM mTLS/TLS and QUIC transports; activates `dreamvm-cluster/beam-reload` when combined with `beam-core`, and `dreamvm-cluster/grains` when combined with `grains`) |
+| `grains` | VM-native durable virtual actors (`grain_host::GrainHost`, synchronous `SyncGrainSpec` / `SyncGrainCtx` / `SyncGrainRef` with `tokio` off, async reentrancy-sound `GrainSpec` / `GrainCtx` / `GrainRef` with `tokio` on, and multi-node arbiter routing over [`dreamvm-cluster`](dreamvm-cluster.md) when combined with `cluster`) |
+| `beam-core` | Minimal embedded and sandboxed BEAM interpreter (`core_vm::CoreVm`, `isolate`, `script_sandbox`, `snapshot`) with `tokio` off, `corosensei` off, and `ring` off |
+| `full` (default) | Full OTP 29 + Elixir + Cranelift JIT/AOT + `fiber` + `io` + `cluster` + `grains` + `tls` + `config` + `logging` + `rustler-compat` + `dev-reload` (`native-processes` and `beam` remain supported compatibility aliases) |
 
 `beam` implies `native-processes`. With `beam` enabled, `VmConfig::native_only`
 still selects the native pool, and BEAM operations then report
@@ -453,6 +454,17 @@ start and stop and process exits to it and returns it from `dist_delegate`.
   `PrevalidatedBootImage` capture and zero-copy restoration.
 - `src/embedded_node.rs` (`feature = "cluster"`): `NamedVm`, `VmCluster`, and
   `VmNodeExt` pairing an embedded `Vm` with [`dreamvm-cluster`](dreamvm-cluster.md).
+- `src/grain_host.rs` (`feature = "grains"`): per-VM `GrainHost` runtime
+  coordinating single-activation and `StatelessWorker` virtual actors,
+  synchronous `SyncGrainSpec` (`0` `tokio`) and async `GrainSpec` (`tokio`)
+  handlers with borrow-bounded `state` / `update` closures (never holding `&mut
+  State` across `.await`), `None` / `CallChain` / `Interleave` reentrancy,
+  deterministic `DurabilityMode::Journal` `EffectCompletion` crash replay,
+  `RequestId` retry coalescing and snapshot-persisted deduplication, durable
+  `ReminderId` scheduling, chained `upcast` and `upcast_entry` migrations,
+  `Consistency` quorum-lease fencing vs `Availability` branch `MERGE`
+  reconciliation, and multi-node arbiter routing and `<= 64 KiB` live state
+  teleportation (`Node::enable_grain_cluster` when `cluster` is enabled).
 - `src/config/`: unified `dream.toml`, `vm.args`, `sys.config`, and `.app`
   configuration loading and 8-rung precedence resolution (`feature = "config"`).
 - `src/logging/`: OTP `logger` handler bridge, `tracing` subscriber and file

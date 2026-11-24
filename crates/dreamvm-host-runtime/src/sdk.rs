@@ -7690,6 +7690,146 @@ impl Node {
         })
     }
 
+    /// Returns the VM-scoped [`crate::grain_host::GrainHost`] coordinator (`feature = "grains"`).
+    #[cfg(feature = "grains")]
+    #[must_use]
+    pub fn grain_host(&self) -> Arc<crate::grain_host::GrainHost> {
+        crate::grain_host::GrainHost::get_or_init(&self.core)
+    }
+
+    /// Snapshots live virtual-actor metrics on this VM (`feature = "grains"`).
+    #[cfg(feature = "grains")]
+    #[must_use]
+    pub fn grain_info(&self) -> crate::grain_host::GrainHostInfo {
+        self.grain_host().info()
+    }
+
+    /// Registers a synchronous [`crate::grain_host::SyncGrainSpec`] backed by `store`
+    /// (`feature = "grains"`, zero `tokio` required).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or reminder
+    /// rehydration fails.
+    #[cfg(feature = "grains")]
+    pub fn register_sync_grain<G: crate::grain_host::SyncGrainSpec>(
+        &self,
+        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+    ) -> Result<(), crate::grain_host::GrainError> {
+        self.grain_host().register_sync_grain::<G>(store)
+    }
+
+    /// Returns a typed [`crate::grain_host::SyncGrainRef`] for `id` (`feature = "grains"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError::InvalidKey`] if `G::GRAIN_TYPE` is invalid.
+    #[cfg(feature = "grains")]
+    pub fn sync_grain<G: crate::grain_host::SyncGrainSpec>(
+        &self,
+        id: &<G::Key as crate::grain_host::GrainId>::Ref<'_>,
+    ) -> Result<crate::grain_host::SyncGrainRef<G>, crate::grain_host::GrainError> {
+        self.grain_host().sync_grain::<G>(id)
+    }
+
+    /// Registers an asynchronous [`crate::grain_host::GrainSpec`] backed by `store`
+    /// (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or reminder
+    /// rehydration fails.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub fn register_grain<G: crate::grain_host::GrainSpec>(
+        &self,
+        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+    ) -> Result<(), crate::grain_host::GrainError> {
+        self.grain_host().register_grain::<G>(store)
+    }
+
+    /// Blocking alias for [`Self::register_grain`] (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or reminder
+    /// rehydration fails.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub fn register_grain_blocking<G: crate::grain_host::GrainSpec>(
+        &self,
+        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+    ) -> Result<(), crate::grain_host::GrainError> {
+        self.grain_host().register_grain::<G>(store)
+    }
+
+    /// Registers an asynchronous [`crate::grain_host::GrainSpec`] backed by a fresh
+    /// [`crate::grain_host::InMemoryGrainStore`] (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub fn register_grain_in_memory<G: crate::grain_host::GrainSpec>(
+        &self,
+    ) -> Result<Arc<crate::grain_host::InMemoryGrainStore>, crate::grain_host::GrainError> {
+        let store = Arc::new(crate::grain_host::InMemoryGrainStore::new());
+        self.register_grain::<G>(
+            Arc::clone(&store) as Arc<dyn crate::grain_host::GrainStorageAdapter>
+        )?;
+        Ok(store)
+    }
+
+    /// Returns a location-transparent [`crate::grain_host::GrainRef`] for `id`
+    /// (`features = ["grains", "tokio"]`).
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `G::GRAIN_TYPE` exceeds the 255-byte BEAM atom limit.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    #[must_use]
+    pub fn grain<G: crate::grain_host::GrainSpec>(
+        &self,
+        id: &<G::Key as crate::grain_host::GrainId>::Ref<'_>,
+    ) -> crate::grain_host::GrainRef<G> {
+        self.grain_host()
+            .grain::<G>(id)
+            .expect("GrainSpec::GRAIN_TYPE must be a valid <= 255-byte UTF-8 atom")
+    }
+
+    /// Blocking alias for [`Self::grain`] (`features = ["grains", "tokio"]`).
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `G::GRAIN_TYPE` exceeds the 255-byte BEAM atom limit.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    #[must_use]
+    pub fn grain_blocking<G: crate::grain_host::GrainSpec>(
+        &self,
+        id: &<G::Key as crate::grain_host::GrainId>::Ref<'_>,
+    ) -> crate::grain_host::GrainRef<G> {
+        self.grain::<G>(id)
+    }
+
+    /// Attaches a distributed [`dreamvm_cluster::CoreDreamNode`] to this VM's [`crate::grain_host::GrainHost`],
+    /// enabling cross-node consistent-hash arbitration, residence caching, quorum lease fencing,
+    /// and live grain teleportation (`features = ["grains", "cluster"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if spawning the cluster grain endpoint fails.
+    #[cfg(all(feature = "grains", feature = "cluster"))]
+    pub async fn enable_grain_cluster(
+        &self,
+        core_node: Arc<dreamvm_cluster::CoreDreamNode>,
+        configured_voters: impl IntoIterator<Item = NodeName>,
+    ) -> Result<
+        Arc<dreamvm_cluster::grain_dist::ClusterGrainCoordinator>,
+        crate::grain_host::GrainError,
+    > {
+        self.grain_host()
+            .enable_cluster_routing(self, core_node, configured_voters)
+            .await
+    }
+
     /// Reads the `OriginAlloc` [`MemoryStats`] of the whole host process.
     ///
     /// The counters are shared by every VM in the process, so they are not
