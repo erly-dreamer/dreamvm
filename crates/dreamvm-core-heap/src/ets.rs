@@ -34,6 +34,18 @@ struct EtsRegistryInner {
 }
 
 static NEXT_ETS_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+static ETS_REGISTRY_DROP_HOOKS: RwLock<Vec<fn(u64)>> = RwLock::new(Vec::new());
+
+/// Registers a callback invoked with [`EtsRegistry::instance_id`] whenever an [`EtsRegistry`]
+/// drops, allowing upper-tier re-hosted registries to release fallback state without upward deps.
+pub fn register_ets_registry_drop_hook(hook: fn(u64)) {
+    let mut guard = ETS_REGISTRY_DROP_HOOKS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.iter().any(|&f| core::ptr::fn_addr_eq(f, hook)) {
+        guard.push(hook);
+    }
+}
 
 /// VM-owned 4-mode ETS table registry (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`)
 /// accounted under `OriginAlloc<Ets>`.
@@ -41,6 +53,18 @@ pub struct EtsRegistry {
     instance_id: u64,
     inner: RwLock<EtsRegistryInner>,
     pub nodes: dreamvm_core_word::NodeIdentityTable,
+}
+
+impl Drop for EtsRegistry {
+    fn drop(&mut self) {
+        let hooks: Vec<fn(u64)> = ETS_REGISTRY_DROP_HOOKS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for hook in hooks {
+            hook(self.instance_id);
+        }
+    }
 }
 
 impl Default for EtsRegistry {

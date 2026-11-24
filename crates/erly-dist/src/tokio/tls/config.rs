@@ -503,10 +503,21 @@ pub(crate) fn build_client_config(
         tls.allowed_versions.clone()
     };
 
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let make_client_builder = || {
+        ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&versions)
+            .map_err(|e| {
+                crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
+                    ConfigError::TlsConfig { source: e },
+                )
+            })
+    };
+
     let config = match &tls.mode {
         TlsClientMode::Insecure => {
             let verifier = Arc::new(crate::tokio::tls::verifier::NoOpServerVerifier);
-            ClientConfig::builder_with_protocol_versions(&versions)
+            make_client_builder()?
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth()
@@ -515,14 +526,16 @@ pub(crate) fn build_client_config(
             root_store,
             additional_verifier,
         } => {
-            let inner_verifier =
-                rustls::client::WebPkiServerVerifier::builder(Arc::clone(root_store))
-                    .build()
-                    .map_err(|e| {
-                        crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
-                            ConfigError::VerifierBuild { source: e },
-                        )
-                    })?;
+            let inner_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::clone(root_store),
+                Arc::clone(&provider),
+            )
+            .build()
+            .map_err(|e| {
+                crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
+                    ConfigError::VerifierBuild { source: e },
+                )
+            })?;
 
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
                 if additional_verifier.is_some() || tls.require_ocsp_staple {
@@ -536,7 +549,7 @@ pub(crate) fn build_client_config(
                     inner_verifier
                 };
 
-            ClientConfig::builder_with_protocol_versions(&versions)
+            make_client_builder()?
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth()
@@ -547,14 +560,16 @@ pub(crate) fn build_client_config(
             client_private_key,
             additional_verifier,
         } => {
-            let inner_verifier =
-                rustls::client::WebPkiServerVerifier::builder(Arc::clone(root_store))
-                    .build()
-                    .map_err(|e| {
-                        crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
-                            ConfigError::VerifierBuild { source: e },
-                        )
-                    })?;
+            let inner_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::clone(root_store),
+                Arc::clone(&provider),
+            )
+            .build()
+            .map_err(|e| {
+                crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
+                    ConfigError::VerifierBuild { source: e },
+                )
+            })?;
 
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
                 if additional_verifier.is_some() || tls.require_ocsp_staple {
@@ -568,7 +583,7 @@ pub(crate) fn build_client_config(
                     inner_verifier
                 };
 
-            let builder = ClientConfig::builder_with_protocol_versions(&versions)
+            let builder = make_client_builder()?
                 .dangerous()
                 .with_custom_certificate_verifier(verifier);
 
@@ -596,11 +611,21 @@ pub(crate) fn build_server_config(
     } else {
         tls.allowed_versions.clone()
     };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let make_server_builder = || {
+        ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&versions)
+            .map_err(|e| {
+                crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
+                    ConfigError::TlsConfig { source: e },
+                )
+            })
+    };
 
     let config = match tls.mode {
         TlsServerMode::Insecure => {
             let client_verifier = Arc::new(crate::tokio::tls::verifier::NoOpClientVerifier);
-            ServerConfig::builder_with_protocol_versions(&versions)
+            make_server_builder()?
                 .with_client_cert_verifier(client_verifier)
                 .with_single_cert(tls.server_cert_chain, tls.server_private_key)
                 .map_err(|e| {
@@ -610,8 +635,7 @@ pub(crate) fn build_server_config(
                 })?
         }
         TlsServerMode::ServerAuth => {
-            let builder =
-                ServerConfig::builder_with_protocol_versions(&versions).with_no_client_auth();
+            let builder = make_server_builder()?.with_no_client_auth();
             if let Some(ocsp) = tls.ocsp_response {
                 builder
                     .with_single_cert_with_ocsp(tls.server_cert_chain, tls.server_private_key, ocsp)
@@ -634,16 +658,18 @@ pub(crate) fn build_server_config(
             client_cert_store,
             client_cert_verifier: _,
         } => {
-            let chain_verifier = rustls::server::WebPkiClientVerifier::builder(client_cert_store)
-                .build()
-                .map_err(|e| {
-                    crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
-                        ConfigError::VerifierBuild { source: e },
-                    )
-                })?;
+            let chain_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                client_cert_store,
+                Arc::clone(&provider),
+            )
+            .build()
+            .map_err(|e| {
+                crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
+                    ConfigError::VerifierBuild { source: e },
+                )
+            })?;
 
-            let builder = ServerConfig::builder_with_protocol_versions(&versions)
-                .with_client_cert_verifier(chain_verifier);
+            let builder = make_server_builder()?.with_client_cert_verifier(chain_verifier);
 
             if let Some(ocsp) = tls.ocsp_response {
                 builder

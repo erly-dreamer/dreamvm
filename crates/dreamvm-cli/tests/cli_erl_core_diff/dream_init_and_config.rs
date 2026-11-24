@@ -50,7 +50,11 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
 
     let cargo_cfg = std::fs::read_to_string(root.join("native/.cargo/config.toml")).unwrap();
     assert!(cargo_cfg.contains("[patch.crates-io"), "{cargo_cfg}");
-    assert!(cargo_cfg.contains("dreamvm ="), "{cargo_cfg}");
+    assert!(
+        cargo_cfg.contains("[patch.crates-io.dreamvm]") || cargo_cfg.contains("dreamvm ="),
+        "{cargo_cfg}"
+    );
+    assert!(cargo_cfg.contains("crates/dreamvm"), "{cargo_cfg}");
 
     // Second `dreamvm init` without `--force` must refuse to overwrite:
     dreamvm_cli()

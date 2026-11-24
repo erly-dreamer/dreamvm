@@ -24,7 +24,7 @@ use dreamvm_core_bif::nif_rustler_bridge::{
 use dreamvm_core_heap::TrackedBinBox;
 #[cfg(feature = "big_integer")]
 use dreamvm_core_heap::bigint::read_bigint_view;
-use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_binary_raw, sub_bitstring_slice_raw};
+use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_binary_raw, extract_otp_bitstring_raw};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
@@ -1253,7 +1253,7 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
         offset: usize,
         length: usize,
     ) -> Result<(&[u8], RawWord), Error> {
-        let (parent_bytes, _) = self.pin_binary(bin_raw)?;
+        let (parent_bytes, pinned_raw) = self.pin_binary(bin_raw)?;
         let end = offset.checked_add(length).ok_or(Error::BadArg)?;
         if end > parent_bytes.len() {
             return Err(Error::BadArg);
@@ -1262,7 +1262,7 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
         let bit_len = length.checked_mul(8).ok_or(Error::BadArg)?;
         let sub_raw = {
             let mut st = self.state.borrow_mut();
-            sub_bitstring_slice_raw(&mut st.call_ctx.ctx.heap, bin_raw, bit_off, bit_len)
+            extract_otp_bitstring_raw(&mut st.call_ctx.ctx.heap, pinned_raw, bit_off, bit_len)
                 .map_err(|_| Error::BadArg)?
         };
         Ok((&parent_bytes[offset..end], sub_raw))
@@ -1333,7 +1333,10 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
     }
 
     fn encode_f64(&self, v: f64) -> RawWord {
-        self.state.borrow_mut().call_ctx.ctx.heap.alloc_float(v)
+        if v.is_finite() {
+            return self.state.borrow_mut().call_ctx.ctx.heap.alloc_float(v);
+        }
+        self.with_bridge(|benv| BridgeHolder { bridge: benv }.encode_f64(v))
     }
 
     fn decode_f64(&self, raw: RawWord) -> Result<f64, Error> {

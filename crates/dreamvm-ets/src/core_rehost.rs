@@ -5871,9 +5871,28 @@ fn resolve_core_ets_for_env(
     resolve_core_ets_for_env_slow(key)
 }
 
+fn evict_fallback_core_ets_on_drop(key: u64) {
+    BOUND_CORE_ETS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    if FALLBACK_CORE_ETS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key)
+        .is_some()
+    {
+        BOUND_ETS_EPOCH.fetch_add(1, AtomicOrdering::Release);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn resolve_core_ets_for_env_slow(key: u64) -> Arc<CoreEtsRegistry> {
+    static REGISTER_DROP_HOOK: std::sync::Once = std::sync::Once::new();
+    REGISTER_DROP_HOOK.call_once(|| {
+        dreamvm_core_heap::ets::register_ets_registry_drop_hook(evict_fallback_core_ets_on_drop);
+    });
     let epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
     let arc = if let Some(arc) = BOUND_CORE_ETS
         .read()

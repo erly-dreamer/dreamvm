@@ -942,7 +942,7 @@ fn cmd_preflight() -> Result<(), String> {
             &[
                 "test",
                 "-p",
-                "dreamvm",
+                "dreamvm-host-runtime",
                 "--release",
                 "--test",
                 "sieve_stack_overflow",

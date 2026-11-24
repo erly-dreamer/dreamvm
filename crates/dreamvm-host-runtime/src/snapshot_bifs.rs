@@ -543,7 +543,7 @@ fn impl_dreamvm_incident_info_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let Some(host) = NativeChildHost::for_vm(env.atoms) else {
-        return env.ret_atom_str("undefined");
+        return dreamvm_core_bif::yielding::decline_call();
     };
     let incidents = &host.node.core().inner.dir.incidents;
     let rec = if env.is_atom_str(arg, "latest") {
@@ -992,6 +992,7 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
         }
         let procs_list = env.alloc_proper_list(&proc_items)?;
 
+        #[cfg_attr(not(feature = "grains"), allow(unused_mut))]
         let mut top_pairs = vec![
             (env.intern_atom("schedulers")?, scheds_list),
             (env.intern_atom("memory")?, mem_map),

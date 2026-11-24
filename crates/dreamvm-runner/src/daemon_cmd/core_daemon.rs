@@ -1958,7 +1958,16 @@ fn capture_standard_boot_snapshot(
         )),
         slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy::default(),
     };
-    let mut vm = CoreVm::with_config(cfg);
+    let mut vm = {
+        #[cfg(feature = "embedded-otp")]
+        let frozen = dreamvm_embedded_bundles::embedded_frozen_atoms_arc();
+        #[cfg(not(feature = "embedded-otp"))]
+        let frozen: Option<Arc<dreamvm_core_word::FrozenAtomBase>> = None;
+        match frozen {
+            Some(base) => CoreVm::with_config_and_frozen_atoms(cfg, base),
+            None => CoreVm::with_config(cfg),
+        }
+    };
     vm.configure_code_path(code_path.clone());
     if vm.preload_boot_support_modules().is_err() {
         return None;

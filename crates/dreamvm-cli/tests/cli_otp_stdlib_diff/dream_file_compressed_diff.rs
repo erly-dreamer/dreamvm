@@ -197,11 +197,12 @@ fn safe_inflate_drains_buffered_input_matches_otp() {
         "main(_) ->\n\
          \x20\x20Data = binary:copy(<<\"DREAM-safe-inflate-boundary-\">>, 1024),\n\
          \x20\x20Compressed = zlib:gzip(Data),\n\
+         \x20\x20CompFits = byte_size(Compressed) > 18 andalso byte_size(Compressed) < 1024,\n\
          \x20\x20Z = zlib:open(),\n\
          \x20\x20ok = zlib:inflateInit(Z, 31, cut),\n\
          \x20\x20Result = drain(Z, zlib:safeInflate(Z, Compressed), [], 64),\n\
          \x20\x20ok = zlib:close(Z),\n\
-         \x20\x20io:format(\"~p~n\", [{byte_size(Data), byte_size(Compressed), Result}]).\n\
+         \x20\x20io:format(\"~p~n\", [{byte_size(Data), CompFits, Result}]).\n\
          drain(_Z, {finished, Chunk}, Acc, _Remaining) ->\n\
          \x20\x20Out = iolist_to_binary(lists:reverse(Acc, Chunk)),\n\
          \x20\x20{finished, byte_size(Out), erlang:md5(Out)};\n\

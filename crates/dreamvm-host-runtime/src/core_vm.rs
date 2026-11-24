@@ -56,7 +56,6 @@ pub fn boot_support_modules_fingerprint() -> [u8; 32] {
         DREAMVM_DIST_AC_BEAM,
         DREAMVM_NET_KERNEL_BEAM,
         crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
-        crate::support_modules::ELIXIR_DREAMVM_GRAIN_BEAM,
     ] {
         hasher.update((blob.len() as u64).to_le_bytes());
         hasher.update(blob);
@@ -1660,11 +1659,6 @@ impl CoreVm {
                 "dreamvm_grain",
                 crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
                 "dreamvm_grain.beam",
-            ),
-            (
-                "Elixir.DreamVm.Grain",
-                crate::support_modules::ELIXIR_DREAMVM_GRAIN_BEAM,
-                "Elixir.DreamVm.Grain.beam",
             ),
         ];
         // OTP's preloaded modules come first, as in the emulator, so the atoms they

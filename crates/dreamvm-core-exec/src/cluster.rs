@@ -14825,6 +14825,10 @@ impl PoolWorkerSpawner {
                 let mut code_ev_buf: Vec<(u8, u32, bool)> = Vec::with_capacity(8);
 
                 while !shutdown_c.load(Ordering::Acquire) {
+                    if halt_c.load(Ordering::Acquire) != NO_HALT_STATUS {
+                        dir_c.shards[i].park(Duration::from_millis(25), false);
+                        continue;
+                    }
                     let se = dir_c.subsystems_epoch();
                     if se != local_subs_epoch {
                         if let Some(subs) = dir_c.subsystems() {
@@ -14889,8 +14893,12 @@ impl PoolWorkerSpawner {
                             Ordering::AcqRel,
                             Ordering::Relaxed,
                         );
+                        for s in &dir_c.shards {
+                            s.doorbell.notify();
+                        }
                         let _g = done_c.0.lock().unwrap_or_else(|e| e.into_inner());
                         done_c.1.notify_all();
+                        continue;
                     }
 
                     if shard.terminated_count != prev_terminated {

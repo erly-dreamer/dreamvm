@@ -865,7 +865,17 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
         };
         #[cfg(not(feature = "aot"))]
         let aot_frozen: Option<Arc<dreamvm_core_word::FrozenAtomBase>> = None;
-        match aot_frozen {
+        let base_frozen = aot_frozen.or_else(|| {
+            #[cfg(feature = "embedded-otp")]
+            {
+                dreamvm_embedded_bundles::embedded_frozen_atoms_arc()
+            }
+            #[cfg(not(feature = "embedded-otp"))]
+            {
+                None
+            }
+        });
+        match base_frozen {
             Some(frozen) => CoreVm::with_config_and_frozen_atoms(cfg, frozen),
             None => CoreVm::with_config(cfg),
         }

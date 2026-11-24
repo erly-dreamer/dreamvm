@@ -1800,6 +1800,18 @@ impl CoreVm {
             let mut cs = CodeServer::from_boot_snapshot(cs_input, resources, |id| {
                 cold_map.get(&id).cloned()
             });
+            if atoms
+                .lookup("application_controller")
+                .is_some_and(|ac_atom| {
+                    image
+                        .registered_names
+                        .iter()
+                        .any(|&(name, _)| name == ac_atom)
+                })
+            {
+                cs.real_application_controller
+                    .store(true, core::sync::atomic::Ordering::Release);
+            }
             let code_path = Arc::new(RwLock::new(dreamvm_core_code::CodePath::new()));
             atoms.attach_node_table(Arc::clone(&cs.nodes));
             atoms.attach_fun_table(Arc::clone(&cs.fun_identities));

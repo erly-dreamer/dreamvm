@@ -12,7 +12,7 @@
 //! use dreamvm_core_actor::{CoreSubsystemHooks, PidSlotDirectory};
 //! use dreamvm_core_heap::etf_wire::VmIdentity;
 //! use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-//! use crate::{NodeVmHooks, NodeVmIdentity, NodeVmParts};
+//! use dreamvm_cluster::{NodeVmHooks, NodeVmIdentity, NodeVmParts};
 //!
 //! /// Where this VM keeps the name and creation it runs under.
 //! struct Identity(RwLock<VmIdentity>);

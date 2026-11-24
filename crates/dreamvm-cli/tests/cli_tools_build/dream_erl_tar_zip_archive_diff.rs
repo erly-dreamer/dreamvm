@@ -359,9 +359,8 @@ fn zip_mixed_compression() {
          \x20\x20\x20\x20\x20\x20\x20\x20 {\"raw.bin\", <<1,2,3,4,5,6,7,8,9,10>>},\n\
          \x20\x20\x20\x20\x20\x20\x20\x20 {\"skip.png\", <<\"PNGDATA-uncompressed\">>}],\n\
          \x20\x20{ok, {_, Z}} = zip:create(\"m.zip\", Files, [memory, {compress, [\".txt\"]}]),\n\
-         \x20\x20io:format(\"LEN ~p~n\", [byte_size(Z)]),\n\
          \x20\x20{ok, T} = zip:table(Z),\n\
-         \x20\x20io:format(\"ROWS ~p~n\", [[{N,CS,US} || {zip_file,N,_,_,CS,US} <- T]]),\n\
+         \x20\x20io:format(\"ROWS ~p~n\", [[{N, CS > 0 andalso CS < element(2, Info), CS =:= element(2, Info), element(2, Info)} || {zip_file,N,Info,_,_Off,CS} <- T]]),\n\
          \x20\x20io:format(\"OK ~p~n\", [lists:sort(element(2, zip:unzip(Z, [memory]))) =:= lists:sort(Files)]).\n",
     );
 }

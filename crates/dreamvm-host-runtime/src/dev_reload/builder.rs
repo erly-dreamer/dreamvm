@@ -504,6 +504,12 @@ pub extern "C" fn __dreamvm_dev_register(
 
     let _ = write_if_changed(&wrapper_dir.join("Cargo.toml"), &cargo_toml);
     let _ = write_if_changed(&src_dir.join("lib.rs"), &lib_rs);
+    if let Some(ws_lock) = dream_crates_dir.parent().map(|r| r.join("Cargo.lock"))
+        && ws_lock.is_file()
+        && let Ok(lock_str) = std::fs::read_to_string(&ws_lock)
+    {
+        let _ = write_if_changed(&wrapper_dir.join("Cargo.lock"), &lock_str);
+    }
 
     let type_hashes = scan_crate_type_layout_hashes(&leaf.crate_dir.join("src"));
     let mut cmd = Command::new("cargo");

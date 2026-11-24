@@ -202,9 +202,12 @@ pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
         ));
     }
     if !existing.contains("dev_reborrow_verified") {
+        implementation
+            .attrs
+            .push(parse_quote!(#[allow(unexpected_cfgs)]));
         implementation.items.push(parse_quote!(
-            #[cfg(dreamvm_dev_reload)]
             #[allow(unexpected_cfgs)]
+            #[cfg(dreamvm_dev_reload)]
             fn dev_reborrow_verified<'__a>(
                 __any: &'__a (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync),
                 __stored: &::rustler::__private::resources::ResourceLayoutMeta,

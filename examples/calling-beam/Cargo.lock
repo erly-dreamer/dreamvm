@@ -806,20 +806,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-bif-asn1"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
-]
-
-[[package]]
 name = "dreamvm-bif-crypto"
 version = "0.1.0-dev"
 dependencies = [
  "aes",
+ "argon2",
+ "base64",
+ "bcrypt",
  "blake2",
  "blowfish",
  "chacha20",
@@ -848,6 +841,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
+ "password-hash",
  "pbkdf2",
  "poly1305 0.9.1",
  "rand 0.8.7",
@@ -855,6 +849,7 @@ dependencies = [
  "ring",
  "ripemd",
  "rsa",
+ "scrypt",
  "sha1",
  "sha2",
  "sha3 0.10.9",
@@ -863,86 +858,32 @@ dependencies = [
  "x25519-dalek",
  "x448",
  "x509-parser",
+ "zstd",
 ]
 
 [[package]]
-name = "dreamvm-bif-erlang"
+name = "dreamvm-bif-io"
 version = "0.1.0-dev"
 dependencies = [
- "adler",
  "chrono",
- "crc32fast",
- "dreamvm-bif-macro",
+ "command-fds",
+ "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-os-signal",
+ "dreamvm-etf",
  "dreamvm-resources",
- "erly-beam",
  "erly-etf",
- "erly-symbols",
- "fancy-regex",
- "flate2",
- "inventory",
- "jiff",
- "libc",
- "libz-sys",
- "rustix",
- "terminfo",
- "unicode-width",
-]
-
-[[package]]
-name = "dreamvm-bif-file"
-version = "0.1.0-dev"
-dependencies = [
- "chrono",
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
  "erly-inspect",
- "erly-symbols",
- "inventory",
- "rustix",
-]
-
-[[package]]
-name = "dreamvm-bif-inet"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
  "erly-symbols",
  "inventory",
  "libc",
  "nix",
+ "num-bigint",
+ "num-traits",
  "rustix",
  "socket2 0.5.10",
-]
-
-[[package]]
-name = "dreamvm-bif-jiffy"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
- "num-bigint",
-]
-
-[[package]]
-name = "dreamvm-bif-lists"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
 ]
 
 [[package]]
@@ -956,56 +897,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-bif-maps"
+name = "dreamvm-bif-stdlib"
 version = "0.1.0-dev"
 dependencies = [
+ "adler",
+ "chrono",
+ "crc32fast",
+ "dreamvm-bif-macro",
  "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
-]
-
-[[package]]
-name = "dreamvm-bif-os-mon"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
+ "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
+ "erly-beam",
  "erly-etf",
  "erly-symbols",
+ "fancy-regex",
  "inventory",
+ "jiff",
+ "libc",
+ "libm",
+ "memchr",
  "num-bigint",
- "num-traits",
  "rustix",
-]
-
-[[package]]
-name = "dreamvm-bif-password"
-version = "0.1.0-dev"
-dependencies = [
- "argon2",
- "base64",
- "bcrypt",
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "inventory",
- "password-hash",
- "scrypt",
-]
-
-[[package]]
-name = "dreamvm-bif-zstd"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-resources",
- "inventory",
- "zstd",
+ "terminfo",
+ "unicode-width",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1040,6 +957,7 @@ dependencies = [
 name = "dreamvm-core-actor"
 version = "0.1.0-dev"
 dependencies = [
+ "crc32fast",
  "dreamvm-alloc",
  "dreamvm-core-code",
  "dreamvm-core-heap",
@@ -1057,10 +975,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "erly-symbols",
- "flate2",
  "inventory",
- "libm",
- "memchr",
 ]
 
 [[package]]
@@ -1169,7 +1084,6 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-nif",
- "dreamvm-os-signal",
  "dreamvm-resources",
  "erly-symbols",
  "thiserror",
@@ -1182,18 +1096,10 @@ dependencies = [
  "arc-swap",
  "ciborium",
  "dreamvm-alloc",
- "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
- "dreamvm-bif-erlang",
- "dreamvm-bif-file",
- "dreamvm-bif-inet",
- "dreamvm-bif-jiffy",
- "dreamvm-bif-lists",
+ "dreamvm-bif-io",
  "dreamvm-bif-macro",
- "dreamvm-bif-maps",
- "dreamvm-bif-os-mon",
- "dreamvm-bif-password",
- "dreamvm-bif-zstd",
+ "dreamvm-bif-stdlib",
  "dreamvm-cluster",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
@@ -1205,8 +1111,6 @@ dependencies = [
  "dreamvm-ets",
  "dreamvm-fiber",
  "dreamvm-nif",
- "dreamvm-os-signal",
- "dreamvm-port",
  "dreamvm-resources",
  "erly-crashdump",
  "erly-etf",
@@ -1255,30 +1159,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-os-signal"
-version = "0.1.0-dev"
-dependencies = [
- "signal-hook",
-]
-
-[[package]]
-name = "dreamvm-port"
-version = "0.1.0-dev"
-dependencies = [
- "command-fds",
- "dreamvm-bif-inet",
- "dreamvm-core-actor",
- "dreamvm-core-code",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "dreamvm-etf",
- "dreamvm-resources",
- "erly-etf",
- "libc",
- "rustix",
-]
-
-[[package]]
 name = "dreamvm-resources"
 version = "0.1.0-dev"
 dependencies = [
@@ -1288,6 +1168,7 @@ dependencies = [
  "inventory",
  "loom",
  "num-bigint",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1544,7 +1425,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
- "libz-sys",
  "miniz_oxide",
  "zlib-rs",
 ]
@@ -1952,17 +1832,6 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
-
-[[package]]
-name = "libz-sys"
-version = "1.1.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85bc9657773828b90eeb625adff10eeac83cc21bbfd8e23a03eaa8a33c9e28d9"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
-]
 
 [[package]]
 name = "linux-raw-sys"
@@ -3409,12 +3278,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

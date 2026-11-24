@@ -23,10 +23,10 @@ use dreamvm_etf::core_wire::{
 /// Maximum v131 byte length decoded directly onto `heap.young` in Slice 0 (`128 KiB`).
 pub(crate) const INLINE_DECODE_BYTES: usize = 131_072;
 
-/// Decode work units per reduction (`128`, `>> 7`).
-const DECODE_UNITS_PER_RED_SHIFT: u32 = 7;
+/// Decode work units per reduction (`64`, `>> 6`).
+const DECODE_UNITS_PER_RED_SHIFT: u32 = 6;
 
-/// Reductions charged for `units` of decode work (`units >> 7`).
+/// Reductions charged for `units` of decode work (`units >> 6`).
 #[inline]
 pub(crate) fn decode_reductions(units: u64) -> u32 {
     u32::try_from(units >> DECODE_UNITS_PER_RED_SHIFT).unwrap_or(u32::MAX)
