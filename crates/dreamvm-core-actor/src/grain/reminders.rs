@@ -176,8 +176,10 @@ impl ReminderScheduler {
         match store.ack_or_advance_reminder(key, epoch.as_u64(), reminder_id, next_due) {
             Ok(_) => {}
             Err(err) => {
-                if matches!(err, super::types::StorageError::StaleEpoch(_)) {
-                    self.entries.remove(&reminder_id);
+                if matches!(err, super::types::StorageError::StaleEpoch(_))
+                    && let Some(removed) = self.entries.remove(&reminder_id)
+                {
+                    self.wheel.cancel(removed.wheel_token);
                 }
                 return Err(err.into());
             }

@@ -261,10 +261,14 @@ impl JournalReplayCursor {
         })?;
         let effect_idx = active.next_effect_idx;
 
-        if let Some(recorded) = active
-            .remaining_effects
-            .pop_front_if(|front| front.effect_idx == effect_idx)
-        {
+        if let Some(front) = active.remaining_effects.front() {
+            if front.effect_idx != effect_idx {
+                return Err(GrainError::Storage(StorageError::CorruptData(format!(
+                    "non-sequential EffectCompletion replay: expected effect_idx {effect_idx}, found {}",
+                    front.effect_idx
+                ))));
+            }
+            let recorded = active.remaining_effects.pop_front().expect("checked front");
             active.next_effect_idx = active.next_effect_idx.saturating_add(1);
             return Ok(recorded.result_bytes);
         }

@@ -508,12 +508,13 @@ fn load_shard_snapshots(
         }
         let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let Some(payload) = bytes.get(WAL_HEADER_LEN..WAL_HEADER_LEN + len) else {
+        if len > MAX_FRAME_LEN || bytes.len() != WAL_HEADER_LEN + len {
             return Err(StorageError::CorruptData(format!(
-                "truncated snapshot payload in {}",
+                "invalid snapshot frame length in {}",
                 path.display()
             )));
-        };
+        }
+        let payload = &bytes[WAL_HEADER_LEN..WAL_HEADER_LEN + len];
         if crc32fast::hash(payload) != expected_crc {
             return Err(StorageError::CorruptData(format!(
                 "snapshot CRC32 mismatch in {}",
@@ -553,24 +554,43 @@ fn recover_shard_wal(
             break;
         }
         if raw[offset..offset + 4] != WAL_MAGIC {
-            truncate_to = Some(offset as u64);
-            break;
+            if raw[offset..].iter().all(|&b| b == 0) {
+                truncate_to = Some(offset as u64);
+                break;
+            }
+            return Err(StorageError::CorruptData(format!(
+                "bad WAL magic at offset {offset} in {}",
+                wal_path.display()
+            )));
         }
         let len = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap());
-        if len > MAX_FRAME_LEN || remaining < WAL_HEADER_LEN + len {
+        if len > MAX_FRAME_LEN {
+            return Err(StorageError::CorruptData(format!(
+                "WAL frame length {len} exceeds MAX_FRAME_LEN at offset {offset} in {}",
+                wal_path.display()
+            )));
+        }
+        if remaining < WAL_HEADER_LEN + len {
             // Torn payload at tail of WAL: truncate back to `offset`.
             truncate_to = Some(offset as u64);
             break;
         }
-        let payload = &raw[offset + WAL_HEADER_LEN..offset + WAL_HEADER_LEN + len];
+        let payload_end = offset + WAL_HEADER_LEN + len;
+        let payload = &raw[offset + WAL_HEADER_LEN..payload_end];
         if crc32fast::hash(payload) != expected_crc {
-            // Torn/partial tail write causing CRC mismatch: truncate back to `offset`.
-            truncate_to = Some(offset as u64);
-            break;
+            if payload_end == raw.len() || raw[payload_end..].iter().all(|&b| b == 0) {
+                // Torn/partial final frame write causing CRC mismatch: truncate back to `offset`.
+                truncate_to = Some(offset as u64);
+                break;
+            }
+            return Err(StorageError::CorruptData(format!(
+                "mid-file WAL CRC32 mismatch at offset {offset} in {}",
+                wal_path.display()
+            )));
         }
         apply_wal_payload(payload, records)?;
-        offset += WAL_HEADER_LEN + len;
+        offset = payload_end;
     }
 
     if let Some(valid_len) = truncate_to {
@@ -602,8 +622,30 @@ fn apply_wal_payload(
             for _ in 0..count {
                 entries.push(dec.read_journal_record()?);
             }
-            if epoch == rec.max_epoch {
-                let _ = rec.apply_append_journal(epoch, &entries);
+            if epoch == 0 {
+                return Err(StorageError::CorruptData(
+                    "WAL JournalAppend with epoch 0".into(),
+                ));
+            }
+            if rec.max_epoch == 0 {
+                rec.max_epoch = epoch;
+            }
+            if epoch <= rec.max_epoch {
+                let tail_cursor = rec
+                    .journal
+                    .last()
+                    .map(|entry| (entry.turn_seq(), entry.step_order()))
+                    .or_else(|| rec.snapshot.as_ref().map(|s| (s.last_turn_seq, u32::MAX)));
+                let first_newer = match tail_cursor {
+                    Some(cursor) => entries
+                        .iter()
+                        .position(|entry| (entry.turn_seq(), entry.step_order()) > cursor)
+                        .unwrap_or(entries.len()),
+                    None => 0,
+                };
+                if first_newer < entries.len() {
+                    rec.apply_append_journal(rec.max_epoch, &entries[first_newer..])?;
+                }
             }
         }
         WalTag::JournalPrune => {
@@ -616,16 +658,17 @@ fn apply_wal_payload(
         WalTag::ReminderPut => {
             let epoch = dec.read_u64()?;
             let reminder = dec.read_reminder()?;
-            if epoch == rec.max_epoch {
-                let _ = rec.apply_put_reminder(epoch, &reminder);
+            if epoch > 0 && epoch <= rec.max_epoch {
+                rec.apply_put_reminder(rec.max_epoch, &reminder)?;
             }
         }
         WalTag::ReminderAck => {
             let epoch = dec.read_u64()?;
             let reminder_id = ReminderId(dec.read_u128()?);
             let next_due_ms = dec.read_opt_u64()?;
-            if epoch == rec.max_epoch {
-                let _ = rec.apply_ack_or_advance_reminder(epoch, reminder_id, next_due_ms);
+            if epoch > 0 && epoch <= rec.max_epoch {
+                let _ =
+                    rec.apply_ack_or_advance_reminder(rec.max_epoch, reminder_id, next_due_ms)?;
             }
         }
         WalTag::BranchPut => {
