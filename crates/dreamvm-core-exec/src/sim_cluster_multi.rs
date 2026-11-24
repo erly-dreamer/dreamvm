@@ -635,7 +635,7 @@ impl SimNetFabric {
     pub(crate) fn capture_snapshot(&self) -> FabricSnapshot {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         FabricSnapshot {
-            rng: st.rng.clone(),
+            rng: st.rng,
             virtual_ms: st.virtual_ms,
             pending_advance_ms: st.pending_advance_ms,
             next_seq: st.next_seq,
@@ -655,7 +655,7 @@ impl SimNetFabric {
 
     pub(crate) fn restore_snapshot(&self, snap: &FabricSnapshot) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.rng = snap.rng.clone();
+        st.rng = snap.rng;
         st.virtual_ms = snap.virtual_ms;
         st.pending_advance_ms = snap.pending_advance_ms;
         st.next_seq = snap.next_seq;
@@ -2439,10 +2439,6 @@ impl MultiNodeSimCluster {
             net_delivered_and_dropped: self.fabric.stats(),
             causal_steps: self.causal_steps.clone(),
         }
-    }
-
-    pub(crate) fn scheduled_faults_slice(&self) -> &[SimFaultEntry] {
-        &self.scheduled_faults
     }
 
     pub(crate) fn fault_cursor(&self) -> usize {

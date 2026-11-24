@@ -43,8 +43,8 @@ pub(crate) struct TestArgs {
     /// Path to write a minimized `.sim.cbor` counterexample artifact when a seed fails.
     #[arg(long)]
     pub out_reproducer: Option<PathBuf>,
-    /// Replay a `.sim.cbor` counterexample artifact and verify bit-identical failure reproduction.
-    #[arg(long)]
+    /// Replay a `.sim.cbor` counterexample artifact (`--replay` or `--scenario`) and verify bit-identical reproduction.
+    #[arg(long, visible_alias = "scenario")]
     pub replay: Option<PathBuf>,
     /// Additional `.beam` file or directory paths loaded onto every simulated node.
     #[arg(long = "pa")]
@@ -77,7 +77,7 @@ fn parse_seed_str(s: &str) -> Result<u64, String> {
     }
 }
 
-fn collect_beam_blobs(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn collect_beam_blobs(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
     let mut blobs = Vec::new();
     for p in paths {
         if p.is_file() {
@@ -196,9 +196,22 @@ fn execute_single_sim_run(
         }
     }
 
-    let root_pid = spec
-        .target_mfa
-        .map(|(m, f)| cluster.nodes[0].spawn_beam_mfa(m, f, &[]));
+    let root_pid = spec.target_mfa.map(|(m, f)| {
+        for peer_sim in cluster.nodes.iter_mut().skip(1) {
+            let peer_ma = peer_sim.atoms.intern(m);
+            let peer_fa = peer_sim.atoms.intern("sim_peer_entry");
+            if peer_sim
+                .code_server
+                .get_active(peer_ma)
+                .is_some_and(|lm| lm.exports.contains_key(&(peer_fa, 0)))
+            {
+                let pp = peer_sim.spawn_beam_mfa(m, "sim_peer_entry", &[]);
+                let reg_atom = peer_sim.atoms.intern("sim_peer");
+                let _ = peer_sim.dir.register_name(reg_atom, pp);
+            }
+        }
+        cluster.nodes[0].spawn_beam_mfa(m, f, &[])
+    });
     let summary = cluster.run_until_quiescent(1_000, max_turns);
 
     if let Some(pid) = root_pid {

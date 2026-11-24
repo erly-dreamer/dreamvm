@@ -5,7 +5,7 @@
 //! All verb implementations live in shared `pub(crate)` functions so `dreamvm mcp`
 //! invokes the exact same Rust handlers without a parallel API.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -13,12 +13,22 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand, ValueEnum};
-use dreamvm_core_actor::{DEFAULT_FREEZE_LEASE_MS, DetachedTerm, FreezeScope, gate_bits};
+use dreamvm_core_actor::{
+    ActorSliceCheckpoint, DEFAULT_FREEZE_LEASE_MS, DetachedTerm, FreezeScope, LocalTimerWheel,
+    gate_bits,
+};
 use dreamvm_core_code::{CodeServer, beam_loader};
 use dreamvm_core_exec::SimCluster;
+use dreamvm_core_exec::sim_replay::{
+    CounterfactualMutation, ReplayScenarioConfig, SimReplayEngine,
+};
+use dreamvm_core_exec::snapshot_cbor::format_pid_for_dump;
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_logging::crashdump::{SnapshotTier, query_crashdump_value, read_crashdump};
+use dreamvm_logging::sim_reproducer::read_sim_reproducer;
 use serde_json::{Value, json};
+
+use crate::test_sim_cmd::collect_beam_blobs;
 
 /// Arguments for `dreamvm debug`.
 #[derive(Args, Debug)]
@@ -121,6 +131,76 @@ pub(crate) enum DebugSubcommand {
         #[arg(long)]
         incident: Option<u64>,
         /// Emit compact JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deterministically replay a `.sim.cbor` scenario with `goto`, `step-back`, `step-cause`, and counterfactual branching.
+    Replay {
+        /// Path to a `.sim.cbor` deterministic simulation scenario.
+        scenario: PathBuf,
+        /// Additional `.beam` file or directory paths loaded onto every simulated node.
+        #[arg(long = "pa", value_name = "PATH")]
+        pa: Vec<PathBuf>,
+        /// Fast-forward deterministically to exact scheduler turn `N`.
+        #[arg(long)]
+        turn: Option<usize>,
+        /// Fast-forward deterministically to exact `FlightEvent` sequence `SEQ`.
+        #[arg(long)]
+        flight_seq: Option<u64>,
+        /// Reverse `K` turns (`step-back`) after seeking.
+        #[arg(long)]
+        step_back: Option<usize>,
+        /// Jump backward along the causal happens-before message edge (`step-cause`).
+        #[arg(long)]
+        step_cause: bool,
+        /// Periodic zero-swizzle `[RawWord]` slice checkpoint interval (`32` default).
+        #[arg(long, default_value_t = 32)]
+        checkpoint_interval: usize,
+        /// Scripted replay commands (`goto N`, `step [K]`, `step-back [K]`, `step-cause`, `inspect`, `branch ...`).
+        #[arg(long = "command", value_name = "CMD")]
+        commands: Vec<String>,
+        /// Fork counterfactual network partition (`NODE_A:NODE_B`) at the paused turn.
+        #[arg(long, value_name = "A:B")]
+        branch_partition: Option<String>,
+        /// Make `--branch-partition` one-way (`NODE_A -> NODE_B`).
+        #[arg(long)]
+        branch_asymmetric: bool,
+        /// Fork counterfactual branch dropping active timers at the paused turn.
+        #[arg(long)]
+        branch_drop_timers: bool,
+        /// Fork counterfactual branch permuting runnable scheduler/actor turns at the paused turn.
+        #[arg(long)]
+        branch_permute: bool,
+        /// Enter interactive stdin REPL after initial seek.
+        #[arg(short, long)]
+        interactive: bool,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect `StateLineage` state-mutating transitions from a CBOR snapshot or emit live arming spec.
+    Lineage {
+        /// Path to a `.dump` / `.cbor` snapshot, or target PID / registered name.
+        target: String,
+        /// Optional `IncidentId` filter when reading a CBOR snapshot.
+        #[arg(long)]
+        incident: Option<u64>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Arm an ingress `CausalToken` rule (`M:F/A`) or explicit route context (`SEQ_CAUSAL`).
+    ArmContext {
+        /// Ingress MFA rule (`module:function/arity`) or target process/route name.
+        #[arg(long = "match", visible_alias = "target")]
+        mfa_or_target: String,
+        /// Human-readable ingress route label (e.g. `POST /v1/orders`).
+        #[arg(long, default_value = "ingress")]
+        route: String,
+        /// Auto-expiry lease for MFA ingress rules in milliseconds (`300000` = 5m default).
+        #[arg(long, default_value_t = 300_000)]
+        ttl_ms: u64,
+        /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
     },
@@ -334,7 +414,58 @@ pub(crate) fn dispatch(args: DebugArgs) -> ExitCode {
                 ExitCode::from(crate::EXIT_LOAD_ERROR)
             }
         },
+        DebugSubcommand::Replay {
+            scenario,
+            pa,
+            turn,
+            flight_seq,
+            step_back,
+            step_cause,
+            checkpoint_interval,
+            commands,
+            branch_partition,
+            branch_asymmetric,
+            branch_drop_timers,
+            branch_permute,
+            interactive,
+            json: want_json,
+        } => run_debug_replay(
+            &scenario,
+            &pa,
+            turn,
+            flight_seq,
+            step_back,
+            step_cause,
+            checkpoint_interval,
+            &commands,
+            branch_partition.as_deref(),
+            branch_asymmetric,
+            branch_drop_timers,
+            branch_permute,
+            interactive,
+            want_json,
+        ),
+        DebugSubcommand::Lineage {
+            target,
+            incident,
+            json: want_json,
+        } => run_debug_lineage(&target, incident, want_json),
+        DebugSubcommand::ArmContext {
+            mfa_or_target,
+            route,
+            ttl_ms,
+            json: want_json,
+        } => run_debug_arm_context(&mfa_or_target, &route, ttl_ms, want_json),
     }
+}
+
+#[derive(Clone)]
+struct DapSliceCheckpoint {
+    turn: usize,
+    is_breakpoint: bool,
+    run_queue: VecDeque<u32>,
+    timer_wheel: LocalTimerWheel,
+    actors: Vec<(u32, ActorSliceCheckpoint)>,
 }
 
 /// Live embedded `CoreVm` DAP session state backing `dreamvm debug dap`.
@@ -350,6 +481,8 @@ pub(crate) struct DapSession {
     source_to_mod: HashMap<String, u32>,
     target_pid: Option<RawWord>,
     seq: u64,
+    dap_turn_cursor: usize,
+    dap_checkpoints: Vec<DapSliceCheckpoint>,
 }
 
 impl DapSession {
@@ -387,6 +520,8 @@ impl DapSession {
             source_to_mod,
             target_pid: None,
             seq: 1,
+            dap_turn_cursor: 0,
+            dap_checkpoints: Vec::new(),
         }
     }
 
@@ -479,6 +614,7 @@ impl DapSession {
                         "supportsConfigurationDoneRequest": true,
                         "supportsEvaluateForHovers": false,
                         "supportsSingleThreadExecutionRequests": true,
+                        "supportsStepBack": true,
                         "supportsTerminateRequest": true
                     }
                 }));
@@ -542,6 +678,10 @@ impl DapSession {
                         ),
                     );
                     self.target_pid = Some(pid);
+                    for shard in &mut self.cluster.shards {
+                        shard.drain_spawns_and_signals();
+                    }
+                    self.capture_dap_slice_checkpoint(true);
                 }
                 let seq = self.next_seq();
                 out.push(json!({
@@ -773,6 +913,32 @@ impl DapSession {
                     "body": { "variables": vars }
                 }));
             }
+            "stepBack" | "reverseContinue" => {
+                let want_bp = cmd == "reverseContinue";
+                let restored = self.restore_previous_dap_checkpoint(want_bp);
+                let seq = self.next_seq();
+                out.push(json!({
+                    "seq": seq,
+                    "type": "response",
+                    "request_seq": req_seq,
+                    "success": restored,
+                    "command": cmd,
+                    "message": if restored { Value::Null } else { json!("at_initial_checkpoint") }
+                }));
+                if restored {
+                    let ev_seq = self.next_seq();
+                    out.push(json!({
+                        "seq": ev_seq,
+                        "type": "event",
+                        "event": "stopped",
+                        "body": {
+                            "reason": if want_bp { "breakpoint" } else { "step" },
+                            "threadId": 1,
+                            "allThreadsStopped": self.freeze_scope == FreezeScope::Node
+                        }
+                    }));
+                }
+            }
             "disconnect" | "terminate" => {
                 let seq = self.next_seq();
                 out.push(json!({
@@ -799,9 +965,84 @@ impl DapSession {
         (out, false)
     }
 
+    fn capture_dap_slice_checkpoint(&mut self, is_breakpoint_stop: bool) {
+        let shard = &self.cluster.shards[0];
+        let mut actors = Vec::new();
+        for (slot_idx, slot_opt) in shard.slots.iter().enumerate() {
+            if let Some(actor) = slot_opt.as_ref()
+                && let Some(cp) = actor.capture_slice_checkpoint()
+            {
+                actors.push((slot_idx as u32, cp));
+            }
+        }
+        if actors.is_empty() {
+            return;
+        }
+        if let Some(last) = self.dap_checkpoints.last_mut()
+            && last.turn == self.dap_turn_cursor
+        {
+            last.is_breakpoint |= is_breakpoint_stop;
+            last.run_queue = shard.run_queue.clone();
+            last.timer_wheel = shard.timer_wheel.clone();
+            last.actors = actors;
+            return;
+        }
+        if self.dap_checkpoints.len() >= 128 {
+            self.dap_checkpoints.remove(1);
+        }
+        self.dap_checkpoints.push(DapSliceCheckpoint {
+            turn: self.dap_turn_cursor,
+            is_breakpoint: is_breakpoint_stop,
+            run_queue: shard.run_queue.clone(),
+            timer_wheel: shard.timer_wheel.clone(),
+            actors,
+        });
+    }
+
+    fn restore_previous_dap_checkpoint(&mut self, breakpoint_only: bool) -> bool {
+        let cur = self.dap_turn_cursor;
+        let idx_opt = self
+            .dap_checkpoints
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, cp)| cp.turn < cur && (!breakpoint_only || cp.is_breakpoint))
+            .map(|(i, _)| i)
+            .or_else(|| (!self.dap_checkpoints.is_empty() && cur > 0).then_some(0));
+        let Some(idx) = idx_opt else {
+            return false;
+        };
+        let cp = self.dap_checkpoints[idx].clone();
+        self.dap_checkpoints.truncate(idx + 1);
+        let cs = Arc::clone(&self.code_server);
+        let shard = &mut self.cluster.shards[0];
+        shard.run_queue = cp.run_queue;
+        shard.timer_wheel = cp.timer_wheel;
+        for (slot_idx, actor_cp) in &cp.actors {
+            if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize) {
+                let _ =
+                    actor.restore_slice_checkpoint(actor_cp, |mid| cs.get_arc_by_id(mid).cloned());
+            }
+        }
+        self.dap_turn_cursor = cp.turn;
+        true
+    }
+
     fn step_and_emit_stop(&mut self, out: &mut Vec<Value>) {
-        self.cluster.run_until_quiescent(1_000, 10_000);
+        for _ in 0..10_000 {
+            if self.cluster.dir.debug_freezes.has_active_leases() {
+                break;
+            }
+            if !self.cluster.step_one_cluster_turn(1_000) {
+                break;
+            }
+            self.dap_turn_cursor += 1;
+            if self.dap_turn_cursor.is_multiple_of(16) {
+                self.capture_dap_slice_checkpoint(false);
+            }
+        }
         if self.cluster.dir.debug_freezes.has_active_leases() {
+            self.capture_dap_slice_checkpoint(true);
             let ev_seq = self.next_seq();
             out.push(json!({
                 "seq": ev_seq,
@@ -987,6 +1228,22 @@ impl DapSession {
                 }));
             }
         }
+        if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+            if let Some(ct) = cold.causal_token.as_deref() {
+                out.push(json!({
+                    "name": "CausalToken",
+                    "value": format!("context_id=0x{:016x} serial={}", ct.context_id, ct.serial),
+                    "variablesReference": 0
+                }));
+            }
+            if let Some(lin) = cold.state_lineage.as_deref() {
+                out.push(json!({
+                    "name": "StateLineageTransitions",
+                    "value": lin.total_transitions().to_string(),
+                    "variablesReference": 0
+                }));
+            }
+        }
         out
     }
 }
@@ -1103,5 +1360,482 @@ fn run_dap_server(
         }
     }
     let _ = Read::read(&mut std::io::empty(), &mut []);
+    ExitCode::from(crate::EXIT_SUCCESS)
+}
+
+fn format_inspection_json(engine: &SimReplayEngine) -> Value {
+    let ins = engine.inspect_turn(None);
+    json!({
+        "turn": ins.turn,
+        "total_recorded_turns": ins.total_recorded_turns,
+        "virtual_ms": ins.virtual_ms,
+        "trace_digest": format!("0x{:016x}", ins.trace_digest),
+        "focus_node": ins.focus_node_name,
+        "focus_pid": ins.focus_pid.map(format_pid_for_dump),
+        "focus_mfa": ins.focus_mfa,
+        "stitched_stack": ins.stitched_stack,
+        "heap_registers": ins.heap_registers,
+        "mailbox_preview": ins.mailbox_preview,
+        "causal_token": ins.causal_token.map(|ct| json!({
+            "context_id": format!("0x{:016x}", ct.context_id),
+            "serial": ct.serial,
+            "ingress": ins.causal_ingress,
+        })),
+        "state_lineage": ins.state_lineage.iter().map(|e| json!({
+            "sender_pid": format_pid_for_dump(e.sender_pid),
+            "msg_hash": format!("0x{:016x}", e.msg_summary_hash),
+            "pre_digest": format!("0x{:016x}", e.pre_state_digest),
+            "post_digest": format!("0x{:016x}", e.post_state_digest),
+            "ts_ns": e.ts_ns,
+        })).collect::<Vec<_>>(),
+        "checkpoints_retained": ins.checkpoints_retained,
+        "checkpoint_raw_words": ins.checkpoint_raw_words,
+        "last_replay_steps": ins.last_replay_steps,
+    })
+}
+
+fn execute_replay_script_cmd(
+    engine: &mut SimReplayEngine,
+    raw_cmd: &str,
+    max_turns: usize,
+) -> Result<Value, String> {
+    let parts: Vec<&str> = raw_cmd.split_whitespace().collect();
+    let Some(&verb) = parts.first() else {
+        return Ok(Value::Null);
+    };
+    match verb {
+        "goto" => {
+            let n = parts
+                .get(1)
+                .ok_or("usage: goto <turn>")?
+                .parse::<usize>()
+                .map_err(|e| format!("invalid turn: {e}"))?;
+            let reached = engine.goto_turn(n)?;
+            Ok(json!({
+                "action": "goto",
+                "turn": reached,
+                "replay_steps": engine.last_replay_steps(),
+                "inspection": format_inspection_json(engine),
+            }))
+        }
+        "step" | "next" => {
+            let k = parts
+                .get(1)
+                .map_or(Ok(1usize), |s| s.parse::<usize>())
+                .map_err(|e| format!("invalid step count: {e}"))?;
+            let ran = engine.step_forward(k);
+            Ok(json!({
+                "action": "step",
+                "advanced": ran,
+                "turn": engine.cursor_turn(),
+                "inspection": format_inspection_json(engine),
+            }))
+        }
+        "step-back" | "back" => {
+            let k = parts
+                .get(1)
+                .map_or(Ok(1usize), |s| s.parse::<usize>())
+                .map_err(|e| format!("invalid step-back count: {e}"))?;
+            let reached = engine.step_back(k)?;
+            Ok(json!({
+                "action": "step_back",
+                "turn": reached,
+                "replay_steps_from_checkpoint": engine.last_replay_steps(),
+                "inspection": format_inspection_json(engine),
+            }))
+        }
+        "step-cause" | "cause" => match engine.step_cause(None)? {
+            Some(jump) => Ok(json!({
+                "action": "step_cause",
+                "found": true,
+                "recv_turn": jump.recv_turn,
+                "recv_node": jump.recv_node_name,
+                "recv_pid": format_pid_for_dump(jump.recv_pid),
+                "send_turn": jump.send_turn,
+                "send_node": jump.send_node_name,
+                "sender_pid": format_pid_for_dump(jump.sender_pid),
+                "description": jump.description,
+                "causal_serial": jump.causal_serial,
+                "replay_steps_from_checkpoint": jump.replay_steps_from_checkpoint,
+                "inspection": format_inspection_json(engine),
+            })),
+            None => Ok(json!({
+                "action": "step_cause",
+                "found": false,
+                "turn": engine.cursor_turn(),
+            })),
+        },
+        "inspect" | "status" | "lineage" | "causal" => Ok(json!({
+            "action": verb,
+            "inspection": format_inspection_json(engine),
+        })),
+        "branch" => {
+            let kind = *parts
+                .get(1)
+                .ok_or("usage: branch <partition|asymmetric|heal|drop-timers|permute> [args]")?;
+            let mutation = match kind {
+                "partition" | "asymmetric" => {
+                    let spec = *parts
+                        .get(2)
+                        .ok_or("usage: branch partition <node_a>:<node_b>")?;
+                    let (a, b) = spec
+                        .split_once(':')
+                        .ok_or("expected <node_a>:<node_b> pair")?;
+                    CounterfactualMutation::InjectPartition {
+                        node_a: a.to_owned(),
+                        node_b: b.to_owned(),
+                        asymmetric: kind == "asymmetric",
+                    }
+                }
+                "heal" => CounterfactualMutation::HealNetwork,
+                "drop-timers" => CounterfactualMutation::DropTimers {
+                    node_idx: None,
+                    pid: None,
+                },
+                "permute" => CounterfactualMutation::PermuteRunnableTurns,
+                other => return Err(format!("unknown branch mutation {other:?}")),
+            };
+            let out = engine.fork_counterfactual(mutation, max_turns)?;
+            Ok(json!({
+                "action": "branch",
+                "branched_at_turn": out.branched_at_turn,
+                "mutation": out.mutation_description,
+                "invariant_still_fails": out.invariant_still_fails,
+                "failure_reason": out.failure_reason,
+                "turns_executed": out.turns_executed,
+                "trace_digest": format!("0x{:016x}", out.trace_digest),
+            }))
+        }
+        other => Err(format!("unknown replay command {other:?}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_debug_replay(
+    scenario: &Path,
+    pa: &[PathBuf],
+    turn: Option<usize>,
+    flight_seq: Option<u64>,
+    step_back: Option<usize>,
+    step_cause: bool,
+    checkpoint_interval: usize,
+    commands: &[String],
+    branch_partition: Option<&str>,
+    branch_asymmetric: bool,
+    branch_drop_timers: bool,
+    branch_permute: bool,
+    interactive: bool,
+    want_json: bool,
+) -> ExitCode {
+    let bytes = match std::fs::read(scenario) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "dreamvm debug replay: failed reading {}: {e}",
+                scenario.display()
+            );
+            return ExitCode::from(crate::EXIT_LOAD_ERROR);
+        }
+    };
+    let art = match read_sim_reproducer(bytes.as_slice()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("dreamvm debug replay: {}: {e}", scenario.display());
+            return ExitCode::from(crate::EXIT_LOAD_ERROR);
+        }
+    };
+    let mut beam_blobs = match collect_beam_blobs(pa) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("dreamvm debug replay: {e}");
+            return ExitCode::from(crate::EXIT_LOAD_ERROR);
+        }
+    };
+    beam_blobs.insert(0, dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM.to_vec());
+    let max_turns = art.max_turns.max(1);
+    let mut cfg = ReplayScenarioConfig::new(art.clone(), beam_blobs);
+    cfg.checkpoint_interval = checkpoint_interval.max(1);
+    let mut engine = match SimReplayEngine::new(cfg) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("dreamvm debug replay: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Initial seek: `--flight-seq`, `--turn`, or default to `max_turns`:
+    if let Some(seq_target) = flight_seq {
+        if let Err(e) = engine.goto_flight_seq(seq_target, max_turns) {
+            eprintln!("dreamvm debug replay: {e}");
+            return ExitCode::FAILURE;
+        }
+    } else {
+        let initial_target = turn.unwrap_or(max_turns);
+        if let Err(e) = engine.goto_turn(initial_target) {
+            eprintln!("dreamvm debug replay: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut events = Vec::new();
+    if let Some(back_k) = step_back {
+        match engine.step_back(back_k) {
+            Ok(t) => events.push(json!({
+                "action": "step_back",
+                "turn": t,
+                "replay_steps_from_checkpoint": engine.last_replay_steps(),
+            })),
+            Err(e) => {
+                eprintln!("dreamvm debug replay: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if step_cause {
+        match engine.step_cause(None) {
+            Ok(Some(jump)) => events.push(json!({
+                "action": "step_cause",
+                "found": true,
+                "recv_turn": jump.recv_turn,
+                "recv_node": jump.recv_node_name,
+                "recv_pid": format_pid_for_dump(jump.recv_pid),
+                "send_turn": jump.send_turn,
+                "send_node": jump.send_node_name,
+                "sender_pid": format_pid_for_dump(jump.sender_pid),
+                "description": jump.description,
+                "causal_serial": jump.causal_serial,
+                "replay_steps_from_checkpoint": jump.replay_steps_from_checkpoint,
+            })),
+            Ok(None) => events.push(json!({ "action": "step_cause", "found": false })),
+            Err(e) => {
+                eprintln!("dreamvm debug replay: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut branch_outcomes = Vec::new();
+    if let Some(pair) = branch_partition {
+        let Some((na, nb)) = pair.split_once(':') else {
+            eprintln!("dreamvm debug replay: --branch-partition expects <node_a>:<node_b>");
+            return ExitCode::from(crate::EXIT_USAGE);
+        };
+        match engine.fork_counterfactual(
+            CounterfactualMutation::InjectPartition {
+                node_a: na.to_owned(),
+                node_b: nb.to_owned(),
+                asymmetric: branch_asymmetric,
+            },
+            max_turns,
+        ) {
+            Ok(out) => branch_outcomes.push(json!({
+                "branched_at_turn": out.branched_at_turn,
+                "mutation": out.mutation_description,
+                "invariant_still_fails": out.invariant_still_fails,
+                "failure_reason": out.failure_reason,
+                "turns_executed": out.turns_executed,
+                "trace_digest": format!("0x{:016x}", out.trace_digest),
+            })),
+            Err(e) => {
+                eprintln!("dreamvm debug replay: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if branch_drop_timers {
+        match engine.fork_counterfactual(
+            CounterfactualMutation::DropTimers {
+                node_idx: None,
+                pid: None,
+            },
+            max_turns,
+        ) {
+            Ok(out) => branch_outcomes.push(json!({
+                "branched_at_turn": out.branched_at_turn,
+                "mutation": out.mutation_description,
+                "invariant_still_fails": out.invariant_still_fails,
+                "failure_reason": out.failure_reason,
+                "turns_executed": out.turns_executed,
+                "trace_digest": format!("0x{:016x}", out.trace_digest),
+            })),
+            Err(e) => {
+                eprintln!("dreamvm debug replay: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if branch_permute {
+        match engine.fork_counterfactual(CounterfactualMutation::PermuteRunnableTurns, max_turns) {
+            Ok(out) => branch_outcomes.push(json!({
+                "branched_at_turn": out.branched_at_turn,
+                "mutation": out.mutation_description,
+                "invariant_still_fails": out.invariant_still_fails,
+                "failure_reason": out.failure_reason,
+                "turns_executed": out.turns_executed,
+                "trace_digest": format!("0x{:016x}", out.trace_digest),
+            })),
+            Err(e) => {
+                eprintln!("dreamvm debug replay: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    for cmd_group in commands {
+        for sub in cmd_group
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match execute_replay_script_cmd(&mut engine, sub, max_turns) {
+                Ok(val) if !val.is_null() => events.push(val),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("dreamvm debug replay: {e}");
+                    return ExitCode::from(crate::EXIT_USAGE);
+                }
+            }
+        }
+    }
+
+    if interactive {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if matches!(trimmed, "quit" | "exit" | "q") {
+                break;
+            }
+            match execute_replay_script_cmd(&mut engine, trimmed, max_turns) {
+                Ok(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                }
+            }
+        }
+    }
+
+    let summary = json!({
+        "scenario": art.scenario,
+        "master_seed": format!("0x{:016x}", art.master_seed),
+        "cursor_turn": engine.cursor_turn(),
+        "inspection": format_inspection_json(&engine),
+        "events": events,
+        "counterfactual_branches": branch_outcomes,
+    });
+    if want_json {
+        println!("{}", serde_json::to_string(&summary).unwrap_or_default());
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_default()
+        );
+    }
+    ExitCode::from(crate::EXIT_SUCCESS)
+}
+
+fn run_debug_lineage(target: &str, incident: Option<u64>, want_json: bool) -> ExitCode {
+    let path = Path::new(target);
+    if path.is_file() {
+        let raw = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "dreamvm debug lineage: failed reading {}: {e}",
+                    path.display()
+                );
+                return ExitCode::from(crate::EXIT_LOAD_ERROR);
+            }
+        };
+        let dump = match read_crashdump(raw.as_slice()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("dreamvm debug lineage: {}: {e}", path.display());
+                return ExitCode::from(crate::EXIT_LOAD_ERROR);
+            }
+        };
+        let mut items = Vec::new();
+        for inc in &dump.incidents {
+            if incident.is_some_and(|want| inc.incident_id != want) {
+                continue;
+            }
+            for ann in &inc.annotations {
+                if ann.principal == "dreamvm:state_lineage" {
+                    items.push(json!({
+                        "incident_id": inc.incident_id,
+                        "crashed_pid": inc.crashed_pid,
+                        "summary": ann.summary,
+                        "transitions": ann.proposed_next_steps,
+                    }));
+                }
+            }
+        }
+        let out = json!({
+            "source": path.display().to_string(),
+            "lineage_incidents": items,
+        });
+        if want_json {
+            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+        } else {
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        }
+        return ExitCode::from(crate::EXIT_SUCCESS);
+    }
+
+    let out = json!({
+        "status": "lineage_spec",
+        "target": target,
+        "ring_slots": dreamvm_core_actor::STATE_LINEAGE_CAP,
+        "arm_call": format!("dreamvm_debug:arm_lineage({target}, true)"),
+        "query_call": format!("dreamvm_debug:lineage({target})"),
+    });
+    if want_json {
+        println!("{}", serde_json::to_string(&out).unwrap_or_default());
+    } else {
+        println!(
+            "StateLineage (16-slot ring) for {target}: arm `{}` | inspect `{}`",
+            out["arm_call"].as_str().unwrap_or_default(),
+            out["query_call"].as_str().unwrap_or_default()
+        );
+    }
+    ExitCode::from(crate::EXIT_SUCCESS)
+}
+
+fn run_debug_arm_context(
+    mfa_or_target: &str,
+    route: &str,
+    ttl_ms: u64,
+    want_json: bool,
+) -> ExitCode {
+    let bounded_ttl = ttl_ms.clamp(1, 3_600_000);
+    let beam_call = if let Some((mf, arity_s)) = mfa_or_target.rsplit_once('/')
+        && let Some((m, f)) = mf.split_once(':')
+        && let Ok(arity) = arity_s.parse::<u8>()
+    {
+        format!(
+            "dreamvm_debug:arm_context({{{m}, {f}, {arity}}}, #{{route => <<\"{route}\">>, ttl_ms => {bounded_ttl}}})"
+        )
+    } else {
+        format!("dreamvm_debug:arm_context({mfa_or_target}, <<\"{route}\">>)")
+    };
+    let out = json!({
+        "status": "armed_context_spec",
+        "match": mfa_or_target,
+        "route": route,
+        "ttl_ms": bounded_ttl,
+        "beam_call": beam_call,
+    });
+    if want_json {
+        println!("{}", serde_json::to_string(&out).unwrap_or_default());
+    } else {
+        println!(
+            "CausalToken ingress spec ({route}, ttl={bounded_ttl}ms): eval `{}`",
+            out["beam_call"].as_str().unwrap_or_default()
+        );
+    }
     ExitCode::from(crate::EXIT_SUCCESS)
 }

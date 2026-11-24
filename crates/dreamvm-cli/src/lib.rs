@@ -30,10 +30,12 @@ pub use dreamvm_runner::{
     register_build_info, run_assembled,
 };
 
+mod bisect_cmd;
 mod build_cmd;
 mod debug_cmd;
 #[doc(hidden)]
 pub mod dev_cmd;
+mod incident_cmd;
 /// Initialize unified `dream.toml` in an existing project directory (`dreamvm init`).
 pub mod init_cmd;
 mod lint_cmd;
@@ -64,8 +66,12 @@ enum Command {
     Dev(dev_cmd::DevArgs),
     /// Check native Rust code for DREAM-specific mistakes.
     Lint(lint_cmd::LintArgs),
-    /// Debug BEAM and polyglot Rust processes over DAP or scoped interrogation verbs.
+    /// Debug BEAM and polyglot Rust processes over DAP, deterministic replay, or scoped interrogation verbs.
     Debug(debug_cmd::DebugArgs),
+    /// Export crash-frozen incidents into minimized `.sim.cbor` deterministic simulation fixtures.
+    Incident(incident_cmd::IncidentArgs),
+    /// Binary-search git commits against a fixed `.sim.cbor` deterministic scenario and seed.
+    Bisect(bisect_cmd::BisectArgs),
     /// Serve the 4-surface Model Context Protocol (MCP) triage and operability server.
     Mcp(mcp_cmd::McpArgs),
     /// Run deterministic multi-node simulation suites (`dreamvm test --sim`).
@@ -130,6 +136,8 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
             }
             Command::Lint(args) => lint_cmd::run(args),
             Command::Debug(args) => debug_cmd::dispatch(args),
+            Command::Incident(args) => incident_cmd::dispatch(args),
+            Command::Bisect(args) => bisect_cmd::dispatch(args),
             Command::Mcp(args) => mcp_cmd::dispatch(args),
             Command::Test(args) => test_sim_cmd::dispatch(args),
             Command::Runner(runner_cmd) => {

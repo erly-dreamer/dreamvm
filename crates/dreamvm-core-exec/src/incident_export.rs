@@ -215,13 +215,7 @@ pub fn reconstruct_sim_scenario_from_incident(
             }
             let ma = cluster.nodes[0].atoms.intern(&mod_name);
             let fa = cluster.nodes[0].atoms.intern(&fun_name);
-            if cluster.nodes[0]
-                .code_server
-                .resolve_export(ma, fa, 0)
-                .is_none()
-            {
-                return None;
-            }
+            cluster.nodes[0].code_server.resolve_export(ma, fa, 0)?;
             let pid = cluster.nodes[0].spawn_beam_mfa(&mod_name, &fun_name, &[]);
             let summary = cluster.run_until_quiescent(1_000, cand_max_turns);
             if let Some(rec) = cluster.nodes[0].completed_record(pid) {

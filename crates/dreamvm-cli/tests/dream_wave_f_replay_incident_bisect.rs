@@ -1,0 +1,594 @@
+//! Wave F Batch 2 end-to-end CLI & engine integration tests covering:
+//! 1. `dreamvm incident export` reconstructing a `.sim.cbor` scenario from a crash-frozen CBOR
+//!    snapshot (`FlightRing` + `CausalToken` + `StateLineage` + mailbox heads) with `ddmin`
+//!    schedule shrinking, followed by `dreamvm test --sim --scenario <out.sim.cbor>` bit-exact
+//!    verification!
+//! 2. `dreamvm debug replay` (`goto`, `step-back` bounded by periodic zero-swizzle
+//!    `ActorSliceCheckpoint`s `O(checkpoint_interval)`, `step-cause` happens-before jumping
+//!    backward across simulated nodes/schedulers from `T_recv` to `T_send`, and counterfactual
+//!    branching healing/partitioning/dropping timers/permuting turns)!
+//! 3. `dreamvm debug dap` advertising `"supportsStepBack": true` and stepping backward across
+//!    CoW line breakpoints via zero-swizzle `ActorSliceCheckpoint` restore!
+//! 4. `dreamvm bisect --scenario <path> --good <rev> --bad <rev>` over a real multi-commit
+//!    temporary `git` repository:
+//!    - pinpointing the exact culprit commit across multiple commits,
+//!    - handling `125` build-error commits cleanly via `skip`, and
+//!    - reporting `"scenario input surface diverged at <commit>"` cleanly when the scenario
+//!      entrypoint/input schema diverged!
+
+#![forbid(unsafe_code)]
+
+use std::io::Cursor;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use assert_cmd::cargo::cargo_bin_cmd;
+use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_exec::SimCluster;
+use dreamvm_core_exec::snapshot_cbor::{SnapshotOptions, capture_live_crashdump};
+use dreamvm_logging::crashdump::write_crashdump;
+use serde_json::{Value, json};
+
+const REPLAY_BISECT_ERL: &str = r#"-module(wave_f_replay_mod).
+-export([
+    sim_entry/0,
+    peer_responder/0,
+    sender_worker/1,
+    dap_stepping_entry/0,
+    dap_helper/1,
+    sim_peer_entry/0,
+    multinode_entry/0
+]).
+
+peer_responder() ->
+    receive
+        {ping_peer, From} ->
+            From ! {peer_ack, erlang:node()},
+            peer_responder()
+    end.
+
+sender_worker(Target) ->
+    Target ! {mutate, 10},
+    Target ! {mutate, 20},
+    Target ! {trigger_crash, bad_payload}.
+
+sim_entry() ->
+    ok = dreamvm_debug:arm_lineage(self(), true),
+    {ok, _} = dreamvm:context(<<"POST /v1/replay">>),
+    Pid = spawn(?MODULE, sender_worker, [self()]),
+    _ = Pid,
+    loop_state(0).
+
+loop_state(Acc) ->
+    receive
+        {mutate, Delta} ->
+            loop_state(Acc + Delta);
+        {trigger_crash, Why} ->
+            %% Optional timer so counterfactual drop-timers / partition branches exercise SimDriver:
+            _T = erlang:send_after(50, self(), late_tick),
+            erlang:error({replay_boom, Why, Acc})
+    end.
+
+dap_stepping_entry() ->
+    A = dap_helper(10),
+    B = dap_helper(A + 5),
+    B.
+
+dap_helper(X) ->
+    Y = X * 2,
+    Y + 1.
+
+sim_peer_entry() ->
+    receive
+        {ping_peer, From, Seq} ->
+            From ! {peer_ack, erlang:node(), Seq},
+            sim_peer_entry()
+    end.
+
+multinode_entry() ->
+    {ok, _} = dreamvm:context(<<"RPC /v1/multinode">>),
+    {sim_peer, 'node_b@sim'} ! {ping_peer, self(), 1},
+    receive
+        {peer_ack, 'node_b@sim', 1} ->
+            {sim_peer, 'node_b@sim'} ! {ping_peer, self(), 2},
+            receive
+                {peer_ack, 'node_b@sim', 2} -> ok
+            after 50 ->
+                {sim_peer, 'node_b@sim'} ! {ping_peer, self(), 2},
+                receive
+                    {peer_ack, 'node_b@sim', 2} -> ok
+                after 50 ->
+                    erlang:error(multinode_partition_timeout)
+                end
+            end
+    after 100 ->
+        erlang:error(first_rpc_failed)
+    end.
+"#;
+
+fn compile_erl_to_dir(erl_src: &str, mod_name: &str, out_dir: &Path) -> std::path::PathBuf {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    std::fs::create_dir_all(out_dir).expect("mkdir");
+    let erl_path = out_dir.join(format!("{mod_name}.erl"));
+    std::fs::write(&erl_path, erl_src).expect("write erl");
+    let st = Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("+debug_info")
+        .arg("-o")
+        .arg(out_dir)
+        .arg(&erl_path)
+        .stdin(Stdio::null())
+        .status()
+        .expect("erlc");
+    assert!(st.success(), "erlc failed for {mod_name}");
+    out_dir.join(format!("{mod_name}.beam"))
+}
+
+#[test]
+fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let beam_path = compile_erl_to_dir(REPLAY_BISECT_ERL, "wave_f_replay_mod", tmp.path());
+    let beam_bytes = std::fs::read(&beam_path).expect("read beam");
+
+    // 1. Run crashing workload in SimCluster and write crash-frozen CBOR dump:
+    let mut sim = SimCluster::new(2, 0xABCD_2026);
+    let loaded = load_beam_module(&beam_bytes, &sim.atoms).expect("load module");
+    sim.load_beam_module(loaded, 1_000, 1_000)
+        .expect("commit module");
+    let _root = sim.spawn_beam_mfa("wave_f_replay_mod", "sim_entry", &[]);
+    sim.run_until_quiescent(1_000, 2_000);
+
+    let dump = capture_live_crashdump(
+        &sim.dir,
+        Some(&sim.code_server),
+        &sim.atoms,
+        &SnapshotOptions {
+            slogan: "replay_boom_incident".to_owned(),
+            ..SnapshotOptions::default()
+        },
+    );
+    let dump_path = tmp.path().join("incident.cbor");
+    let mut dump_bytes = Vec::new();
+    write_crashdump(&dump, &mut dump_bytes).expect("encode crashdump");
+    std::fs::write(&dump_path, &dump_bytes).expect("write crashdump");
+
+    // Verify `dreamvm debug lineage <dump.cbor> --json`:
+    let lin_out = cargo_bin_cmd!("dreamvm")
+        .args(["debug", "lineage", dump_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("debug lineage");
+    assert!(lin_out.status.success());
+    let lin_json: Value = serde_json::from_slice(&lin_out.stdout).expect("json");
+    assert!(
+        !lin_json["lineage_incidents"].as_array().unwrap().is_empty(),
+        "expected StateLineage transitions in dump: {lin_json}"
+    );
+
+    // 2. Export `.sim.cbor` scenario via `dreamvm incident export`:
+    let scenario_path = tmp.path().join("exported.sim.cbor");
+    let exp_out = cargo_bin_cmd!("dreamvm")
+        .args([
+            "incident",
+            "export",
+            "--dump",
+            dump_path.to_str().unwrap(),
+            "--pa",
+            tmp.path().to_str().unwrap(),
+            "--module",
+            "wave_f_replay_mod",
+            "--function",
+            "sim_entry",
+            "--out",
+            scenario_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("incident export");
+    assert!(
+        exp_out.status.success(),
+        "incident export stderr: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_json: Value = serde_json::from_slice(&exp_out.stdout).expect("export json");
+    assert_eq!(exp_json["status"], "exported");
+    assert!(scenario_path.is_file());
+
+    // Verify `dreamvm test --sim --scenario <exported.sim.cbor>` reproduces deterministically:
+    let sim_repro = cargo_bin_cmd!("dreamvm")
+        .args([
+            "test",
+            "--sim",
+            "--scenario",
+            scenario_path.to_str().unwrap(),
+            "--pa",
+            tmp.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("test --sim --scenario");
+    assert!(
+        !sim_repro.status.success(),
+        "reproducer scenario should fail with exit code 1"
+    );
+    let sim_json: Value = serde_json::from_slice(&sim_repro.stdout).expect("sim json");
+    assert_eq!(sim_json["reproduced"], true);
+    assert_eq!(sim_json["bit_identical_digest"], true);
+
+    // 3. Run `dreamvm debug replay` with `--checkpoint-interval 2`, `step-cause`, `step-back 1`,
+    //    and counterfactual branching (`--branch-drop-timers`, `--branch-permute`):
+    let replay_out = cargo_bin_cmd!("dreamvm")
+        .args([
+            "debug",
+            "replay",
+            scenario_path.to_str().unwrap(),
+            "--pa",
+            tmp.path().to_str().unwrap(),
+            "--checkpoint-interval",
+            "2",
+            "--step-cause",
+            "--command",
+            "goto 3; step-back 1",
+            "--branch-drop-timers",
+            "--branch-permute",
+            "--json",
+        ])
+        .output()
+        .expect("debug replay");
+    assert!(
+        replay_out.status.success(),
+        "debug replay stderr: {}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let rep_json: Value = serde_json::from_slice(&replay_out.stdout).expect("replay json");
+    let events = rep_json["events"].as_array().expect("events array");
+    assert!(
+        events.iter().any(|e| {
+            e["action"] == "step_back"
+                && e["replay_steps_from_checkpoint"].as_u64().unwrap_or(99) <= 2
+        }),
+        "step-back must restore from periodic slice checkpoint in <= checkpoint_interval steps: {rep_json}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["action"] == "step_cause" && e["found"] == true),
+        "step-cause must jump from receiver turn back to sender turn: {rep_json}"
+    );
+    assert_eq!(
+        rep_json["counterfactual_branches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 4. Verify DAP `"supportsStepBack": true` and `"stepBack"` over stdio framing:
+    let dap_requests = [
+        json!({ "seq": 1, "type": "request", "command": "initialize", "arguments": {} }),
+        json!({
+            "seq": 2,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "beamPath": tmp.path().to_str().unwrap(),
+                "module": "wave_f_replay_mod",
+                "function": "dap_stepping_entry"
+            }
+        }),
+        json!({
+            "seq": 3,
+            "type": "request",
+            "command": "setBreakpoints",
+            "arguments": {
+                "source": { "name": "wave_f_replay_mod.erl" },
+                "breakpoints": [{ "line": 48 }]
+            }
+        }),
+        json!({ "seq": 4, "type": "request", "command": "configurationDone", "arguments": {} }),
+        json!({ "seq": 5, "type": "request", "command": "continue", "arguments": {} }),
+        json!({ "seq": 6, "type": "request", "command": "stepBack", "arguments": {} }),
+        json!({ "seq": 7, "type": "request", "command": "stackTrace", "arguments": { "threadId": 1 } }),
+        json!({ "seq": 8, "type": "request", "command": "disconnect", "arguments": {} }),
+    ];
+    let mut stdin_payload = Vec::new();
+    for req in &dap_requests {
+        let body = serde_json::to_vec(req).unwrap();
+        stdin_payload
+            .extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        stdin_payload.extend_from_slice(&body);
+    }
+    let dap_out = cargo_bin_cmd!("dreamvm")
+        .args(["debug", "dap", "--stdio"])
+        .write_stdin(stdin_payload)
+        .output()
+        .expect("debug dap");
+    assert!(
+        dap_out.status.success(),
+        "dap stderr: {}",
+        String::from_utf8_lossy(&dap_out.stderr)
+    );
+    let mut reader = Cursor::new(&dap_out.stdout);
+    let mut dap_frames = Vec::new();
+    while let Ok(Some(val)) = read_framed_json(&mut reader) {
+        dap_frames.push(val);
+    }
+    assert!(
+        dap_frames
+            .iter()
+            .any(|f| { f["command"] == "initialize" && f["body"]["supportsStepBack"] == true }),
+        "DAP initialize must advertise supportsStepBack: {dap_frames:?}"
+    );
+    assert!(
+        dap_frames
+            .iter()
+            .any(|f| f["command"] == "stepBack" && f["success"] == true),
+        "DAP stepBack must succeed via ActorSliceCheckpoint restore: {dap_frames:?}"
+    );
+}
+
+fn read_framed_json(cursor: &mut Cursor<&Vec<u8>>) -> std::io::Result<Option<Value>> {
+    use std::io::{BufRead, Read};
+    let mut len_opt = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if cursor.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some(rest) = t.strip_prefix("Content-Length:") {
+            len_opt = rest.trim().parse::<usize>().ok();
+        }
+    }
+    let Some(len) = len_opt else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; len];
+    cursor.read_exact(&mut buf)?;
+    Ok(Some(serde_json::from_slice(&buf).unwrap()))
+}
+
+fn git_in(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Dream Test")
+        .env("GIT_AUTHOR_EMAIL", "test@dream.local")
+        .env("GIT_COMMITTER_NAME", "Dream Test")
+        .env("GIT_COMMITTER_EMAIL", "test@dream.local")
+        .stdin(Stdio::null())
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_divergence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario_dir = tmp.path().join("scen");
+    let beam_path = compile_erl_to_dir(REPLAY_BISECT_ERL, "wave_f_replay_mod", &scenario_dir);
+    let _ = beam_path;
+
+    // Generate a valid `.sim.cbor` artifact via `dreamvm test --sim`:
+    let scenario_path = tmp.path().join("repro.sim.cbor");
+    let _ = cargo_bin_cmd!("dreamvm")
+        .args([
+            "test",
+            "--sim",
+            "--nodes",
+            "1",
+            "--schedulers",
+            "1",
+            "--pa",
+            scenario_dir.to_str().unwrap(),
+            "--module",
+            "wave_f_replay_mod",
+            "--function",
+            "sim_entry",
+            "--out-reproducer",
+            scenario_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("create repro.sim.cbor");
+    assert!(scenario_path.is_file());
+
+    // Build a 6-commit temporary git repository:
+    // c0: good ("ok")
+    // c1: good ("ok")
+    // c2: broken build ("skip" -> 125)
+    // c3: FIRST BAD ("bug" -> 1)
+    // c4: bad ("bug" -> 1)
+    // c5: bad ("bug" -> 1)
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    git_in(&repo, &["init", "-b", "main"]);
+
+    let mut shas = Vec::new();
+    for (idx, state) in ["ok", "ok", "build_err", "bug", "bug", "bug"]
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(repo.join("state.txt"), format!("{state}\n")).expect("write state");
+        std::fs::write(repo.join("seq.txt"), format!("{idx}\n")).expect("write seq");
+        git_in(&repo, &["add", "state.txt", "seq.txt"]);
+        git_in(&repo, &["commit", "-m", &format!("commit-{idx}-{state}")]);
+        shas.push(git_in(&repo, &["rev-parse", "HEAD"]));
+    }
+
+    let probe_script = concat!(
+        "v=$(cat state.txt); ",
+        "if [ \"$v\" = \"ok\" ]; then exit 0; ",
+        "elif [ \"$v\" = \"build_err\" ]; then exit 125; ",
+        "elif [ \"$v\" = \"diverged\" ]; then echo scenario_surface_diverged; exit 126; ",
+        "else exit 1; fi"
+    );
+
+    let bisect_out = cargo_bin_cmd!("dreamvm")
+        .args([
+            "bisect",
+            "--scenario",
+            scenario_path.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--good",
+            &shas[0],
+            "--bad",
+            &shas[5],
+            "--command",
+            probe_script,
+            "--json",
+        ])
+        .output()
+        .expect("dreamvm bisect");
+    assert!(
+        bisect_out.status.success(),
+        "bisect stderr: {}",
+        String::from_utf8_lossy(&bisect_out.stderr)
+    );
+    let bj: Value = serde_json::from_slice(&bisect_out.stdout).expect("bisect json");
+    assert_eq!(
+        bj["first_bad_commit"].as_str().unwrap(),
+        shas[3].as_str(),
+        "expected commit-3-bug as culprit (skipping commit-2-build_err with 125): {bj}"
+    );
+
+    // Now append a commit where the scenario input surface diverged (`126` / `scenario_surface_diverged`)
+    // and verify `dreamvm bisect` reports `"scenario input surface diverged at <commit>"` cleanly!
+    std::fs::write(repo.join("state.txt"), "diverged\n").expect("write diverged");
+    git_in(&repo, &["add", "state.txt"]);
+    git_in(&repo, &["commit", "-m", "commit-6-diverged"]);
+    let sha_diverged = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let div_out = cargo_bin_cmd!("dreamvm")
+        .args([
+            "bisect",
+            "--scenario",
+            scenario_path.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--good",
+            &shas[0],
+            "--bad",
+            &sha_diverged,
+            "--command",
+            probe_script,
+            "--json",
+        ])
+        .output()
+        .expect("dreamvm bisect diverged");
+    assert_eq!(div_out.status.code(), Some(2));
+    let dj: Value = serde_json::from_slice(&div_out.stdout).expect("diverged json");
+    assert_eq!(dj["status"], "surface_diverged");
+    assert!(
+        dj["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!(
+                "scenario input surface diverged at {sha_diverged}"
+            )),
+        "expected explicit divergence message: {dj}"
+    );
+}
+
+#[test]
+fn multinode_step_cause_across_simulated_nodes_and_counterfactual_heal() {
+    use dreamvm_logging::sim_reproducer::{
+        SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, SimFaultEntry,
+        write_sim_reproducer,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _beam_path = compile_erl_to_dir(REPLAY_BISECT_ERL, "wave_f_replay_mod", tmp.path());
+
+    let art = SimCounterexampleArtifact {
+        schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
+        scenario: "wave_f_replay_mod:multinode_entry".to_owned(),
+        master_seed: 0x51A0_F00D,
+        nodes: vec!["node_a@sim".to_owned(), "node_b@sim".to_owned()],
+        schedulers_per_node: 1,
+        reduction_budget: 1_000,
+        max_turns: 20,
+        burst_turns: 1,
+        original_fault_count: 1,
+        faults: vec![SimFaultEntry {
+            step: 2,
+            kind: "partition".to_owned(),
+            node_a: "node_a@sim".to_owned(),
+            node_b: "node_b@sim".to_owned(),
+            param: 0,
+            detail: String::new(),
+        }],
+        failure_reason: "multinode_partition_timeout".to_owned(),
+        trace_digest: 0,
+        schedule_switches: 0,
+        virtual_ms: 100,
+        causal_steps: Vec::new(),
+    };
+
+    let scenario_path = tmp.path().join("multinode.sim.cbor");
+    let mut cbor = Vec::new();
+    write_sim_reproducer(&art, &mut cbor).expect("encode scenario");
+    std::fs::write(&scenario_path, &cbor).expect("write scenario");
+
+    let replay_out = cargo_bin_cmd!("dreamvm")
+        .args([
+            "debug",
+            "replay",
+            scenario_path.to_str().unwrap(),
+            "--pa",
+            tmp.path().to_str().unwrap(),
+            "--turn",
+            "3",
+            "--command",
+            "step-cause; goto 3; branch heal; branch permute",
+            "--json",
+        ])
+        .output()
+        .expect("multinode debug replay");
+    assert!(
+        replay_out.status.success(),
+        "multinode replay stderr: {}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let rj: Value = serde_json::from_slice(&replay_out.stdout).expect("json");
+    let events = rj["events"].as_array().expect("events");
+
+    // 1. `step-cause` at turn 3 (where `node_a@sim` received `{peer_ack, 'node_b@sim', 1}`)
+    //    jumps backward across simulated nodes to `send_node == "node_b@sim"`!
+    assert!(
+        events.iter().any(|e| {
+            e["action"] == "step_cause"
+                && e["found"] == true
+                && e["recv_node"] == "node_a@sim"
+                && e["send_node"] == "node_b@sim"
+        }),
+        "expected cross-node step-cause from node_a@sim back to node_b@sim: {rj}"
+    );
+
+    // 2. Counterfactual `branch heal` at turn 3 heals the partition so the retry succeeds
+    //    (`invariant_still_fails == false`), whereas `branch permute` under the active partition
+    //    still fails (`invariant_still_fails == true`)!
+    assert!(
+        events.iter().any(|e| {
+            e["action"] == "branch"
+                && e["mutation"] == "heal_network()"
+                && e["invariant_still_fails"] == false
+        }),
+        "expected counterfactual heal_network() to resolve the partition timeout: {rj}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["action"] == "branch"
+                && e["mutation"] == "permute_runnable_turns"
+                && e["invariant_still_fails"] == true
+        }),
+        "expected counterfactual permute under unhealed partition to still fail: {rj}"
+    );
+}

@@ -255,6 +255,9 @@ impl SimReplayEngine {
         let mut cluster = MultiNodeSimCluster::new(&node_refs, scheds, cfg.artifact.master_seed);
         cluster.set_burst_turns(1);
         cluster.set_scheduled_faults(cfg.artifact.faults.clone());
+        for sim in &cluster.nodes {
+            sim.set_default_gates(dreamvm_core_actor::gate_bits::FLIGHT_RING);
+        }
         for blob in &cfg.beam_blobs {
             cluster.load_beam_on_all_nodes(blob)?;
         }
@@ -269,6 +272,22 @@ impl SimReplayEngine {
                 let p = cluster.nodes[0].spawn_beam_mfa(m, f, &[]);
                 for shard in &mut cluster.nodes[0].shards {
                     shard.drain_spawns_and_signals();
+                }
+                for peer_sim in cluster.nodes.iter_mut().skip(1) {
+                    let peer_ma = peer_sim.atoms.intern(m);
+                    let peer_fa = peer_sim.atoms.intern("sim_peer_entry");
+                    if peer_sim
+                        .code_server
+                        .get_active(peer_ma)
+                        .is_some_and(|lm| lm.exports.contains_key(&(peer_fa, 0)))
+                    {
+                        let pp = peer_sim.spawn_beam_mfa(m, "sim_peer_entry", &[]);
+                        let reg_atom = peer_sim.atoms.intern("sim_peer");
+                        let _ = peer_sim.dir.register_name(reg_atom, pp);
+                        for shard in &mut peer_sim.shards {
+                            shard.drain_spawns_and_signals();
+                        }
+                    }
                 }
                 Some(p)
             } else {
@@ -373,7 +392,7 @@ impl SimReplayEngine {
             topology_epoch: self.topology_epoch,
             virtual_ms: self.cluster.virtual_ms,
             epoch: self.cluster.epoch,
-            rng: self.cluster.rng.clone(),
+            rng: self.cluster.rng,
             trace_digest: self.cluster.trace_digest,
             schedule_switches: self.cluster.schedule_switches,
             causal_steps: self.cluster.causal_steps.clone(),
@@ -418,7 +437,7 @@ impl SimReplayEngine {
         // Restore zero-swizzle `[RawWord]` actor slices + shard run queues + fabric state!
         self.cluster.virtual_ms = cp.virtual_ms;
         self.cluster.epoch = cp.epoch;
-        self.cluster.rng = cp.rng.clone();
+        self.cluster.rng = cp.rng;
         self.cluster.trace_digest = cp.trace_digest;
         self.cluster.schedule_switches = cp.schedule_switches;
         self.cluster.causal_steps.clone_from(&cp.causal_steps);
