@@ -17,19 +17,17 @@ const TOP_LEVEL_FILES: &[&str] = &[
 
 const TOP_LEVEL_TREES_OR_FILES: &[&str] = &["mise.toml", "licenses", "crates"];
 
-/// Emit Cargo `rerun-if-changed` directives over the included DREAM and erly
+/// Emit Cargo `rerun-if-changed` directives over the included DREAM monorepo
 /// inputs while building a deterministic content stamp (`script_hash` plus the
 /// sorted list of `(archive_path, byte_len, sha256_hex)`).
 pub(crate) fn emit_source_rerun_and_stamp(
     script_hash: u64,
     dream_root: &Path,
-    erly_root: &Path,
 ) -> std::io::Result<String> {
     let mut files = Vec::new();
     collect_workspace_inputs(dream_root, "dreamvm", true, &mut files)?;
-    collect_workspace_inputs(erly_root, "erly", true, &mut files)?;
 
-    let mut stamp = format!("embedded-source-v2\n{script_hash:016x}\n");
+    let mut stamp = format!("embedded-source-v3\n{script_hash:016x}\n");
     for (archive_path, file) in files {
         let (len, digest) = sha256_file(&file)?;
         let _ = write!(stamp, "{archive_path}\t{len}\t");
@@ -41,13 +39,9 @@ pub(crate) fn emit_source_rerun_and_stamp(
     Ok(stamp)
 }
 
-pub(crate) fn pack_source_workspaces(
-    dream_root: &Path,
-    erly_root: &Path,
-) -> std::io::Result<Vec<u8>> {
+pub(crate) fn pack_source_workspace(dream_root: &Path) -> std::io::Result<Vec<u8>> {
     let mut files = Vec::new();
     collect_workspace_inputs(dream_root, "dreamvm", false, &mut files)?;
-    collect_workspace_inputs(erly_root, "erly", false, &mut files)?;
 
     let mut buf = Vec::new();
     {
@@ -386,22 +380,16 @@ mod tests {
     fn source_stamp_tracks_script_hash_and_included_file_changes() {
         let temp = tempfile::tempdir().unwrap();
         let dream = temp.path().join("dreamvm");
-        let erly = temp.path().join("erly");
-        for root in [&dream, &erly] {
-            write_fixture(&root.join("Cargo.toml"), b"[workspace]\n");
-            write_fixture(
-                &root.join("crates/example/src/lib.rs"),
-                b"pub fn run() {}\n",
-            );
-        }
-
-        let first = emit_source_rerun_and_stamp(42, &dream, &erly).unwrap();
-        let second = emit_source_rerun_and_stamp(42, &dream, &erly).unwrap();
-        assert_eq!(first, second);
-        assert_ne!(
-            first,
-            emit_source_rerun_and_stamp(43, &dream, &erly).unwrap()
+        write_fixture(&dream.join("Cargo.toml"), b"[workspace]\n");
+        write_fixture(
+            &dream.join("crates/example/src/lib.rs"),
+            b"pub fn run() {}\n",
         );
+
+        let first = emit_source_rerun_and_stamp(42, &dream).unwrap();
+        let second = emit_source_rerun_and_stamp(42, &dream).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first, emit_source_rerun_and_stamp(43, &dream).unwrap());
 
         // Equal-byte-length edit must still change the content-hashed stamp even
         // within a coarse filesystem mtime tick or mtime-preserving copy.
@@ -414,13 +402,13 @@ mod tests {
             .unwrap()
             .set_modified(original_mtime)
             .unwrap();
-        let same_len_edit = emit_source_rerun_and_stamp(42, &dream, &erly).unwrap();
+        let same_len_edit = emit_source_rerun_and_stamp(42, &dream).unwrap();
         assert_ne!(first, same_len_edit);
 
         write_fixture(&lib_rs, b"pub fn run() { let _ = 1; }\n");
         assert_ne!(
             same_len_edit,
-            emit_source_rerun_and_stamp(42, &dream, &erly).unwrap()
+            emit_source_rerun_and_stamp(42, &dream).unwrap()
         );
     }
 }

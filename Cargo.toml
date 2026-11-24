@@ -752,6 +752,30 @@ opt-level = 2
 opt-level = 2
 [profile.test.package.crypto-bigint]
 opt-level = 2
+[profile.test.package.proptest]
+opt-level = 2
+[profile.test.package.bitcode]
+opt-level = 2
+[profile.test.package.rowan]
+opt-level = 2
+[profile.test.package.tree-sitter]
+opt-level = 2
+[profile.test.package.tree-sitter-erlang]
+opt-level = 2
+[profile.test.package.tree-sitter-elixir]
+opt-level = 2
+[profile.test.package.tree-sitter-gleam]
+opt-level = 2
+[profile.test.package.quinn]
+opt-level = 2
+[profile.test.package.quinn-proto]
+opt-level = 2
+[profile.test.package.ciborium]
+opt-level = 2
+[profile.test.package.md-5]
+opt-level = 2
+[profile.test.package.base64]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

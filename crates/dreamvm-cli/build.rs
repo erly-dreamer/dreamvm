@@ -2,8 +2,9 @@
 //!
 //! Installs the `embedded-source` workspace archive used by `dreamvm build`:
 //!
-//!   - `embedded-source`: the DREAM and erly Cargo workspaces needed by
-//!     `dreamvm build`, written to `$OUT_DIR/embedded_source.zip`.
+//!   - `embedded-source`: the unified DREAM Cargo workspace (`crates/erly-*` +
+//!     `crates/dreamvm-*`) needed by `dreamvm build`, written to
+//!     `$OUT_DIR/embedded_source.zip`.
 //!
 //! OTP and Elixir runtime archives (`embedded-otp` and `embedded-elixir`) and
 //! `mise.toml` toolchain pins are owned by the Layer 6 leaf crate
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 #[path = "build_support.rs"]
 mod build_support;
 
-use build_support::{emit_source_rerun_and_stamp, pack_source_workspaces};
+use build_support::{emit_source_rerun_and_stamp, pack_source_workspace};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -53,20 +54,9 @@ fn embed_source() {
         .join("../..")
         .canonicalize()
         .expect("dreamvm-cli: cannot resolve the DREAM workspace root");
-    let erly_root = dream_root
-        .parent()
-        .expect("DREAM workspace has a parent")
-        .join("erly")
-        .canonicalize()
-        .unwrap_or_else(|error| {
-            panic!(
-                "dreamvm-cli: embedded-source requires the erly workspace beside DREAM: {} ({error})",
-                dream_root.parent().unwrap().join("erly").display()
-            )
-        });
 
-    let want_stamp = emit_source_rerun_and_stamp(build_script_hash(), &dream_root, &erly_root)
-        .unwrap_or_else(|error| {
+    let want_stamp =
+        emit_source_rerun_and_stamp(build_script_hash(), &dream_root).unwrap_or_else(|error| {
             panic!("dreamvm-cli: failed to scan distributable runtime sources: {error}")
         });
     if std::fs::metadata(&output).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
@@ -75,7 +65,7 @@ fn embed_source() {
         return;
     }
 
-    let bytes = pack_source_workspaces(&dream_root, &erly_root).unwrap_or_else(|error| {
+    let bytes = pack_source_workspace(&dream_root).unwrap_or_else(|error| {
         panic!("dreamvm-cli: failed to package distributable runtime sources: {error}")
     });
     let changed = write_if_changed(&output, &bytes);

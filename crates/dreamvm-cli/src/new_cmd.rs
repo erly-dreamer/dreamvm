@@ -307,7 +307,7 @@ fn cargo_toml(name: &str) -> String {
     let version = env!("CARGO_PKG_VERSION");
     format!(
         "[workspace]\n\
-         exclude = [\".dreamvm/source/dreamvm\", \".dreamvm/source/erly\"]\n\
+         exclude = [\".dreamvm/source/dreamvm\"]\n\
          \n\
          [package]\n\
          name = \"{name}\"\n\

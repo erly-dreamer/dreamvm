@@ -48,6 +48,10 @@ fail-fast = false
 [test-groups.cli-subprocesses]
 max-threads = 8
 
+[[profile.default.overrides]]
+filter = 'binary(realotp)'
+test-group = 'cli-subprocesses'
+
 # Generated static-catalog tests compile and link standalone Cargo probes into
 # one shared target and output identity. Give that build state one owner while
 # leaving ordinary CLI subprocess tests concurrent.
