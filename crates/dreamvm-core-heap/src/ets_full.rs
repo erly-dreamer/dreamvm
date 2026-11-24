@@ -12,15 +12,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError};
 
 use dreamvm_core_word::{
-    AtomTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
+    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE,
 };
 
 use crate::bigint::OwnedBigInt;
 use crate::cold_resources::{ColdRef, cold_handle_key};
-use crate::compare::{beam_cmp_cross, beam_eq_exact_cross, collect_map_pairs, extract_bitstring};
+use crate::compare::{
+    ClosureHashParts, beam_cmp_cross, beam_eq_exact_cross, beam_eq_exact_cross_with_atom_table,
+    closure_hash_parts, collect_map_pairs, extract_bitstring,
+};
 use crate::origin_alloc::{Ets, OriginAlloc};
 use crate::region::{
     HeaderLayout, HeapErr, HeapMut, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
@@ -1351,15 +1355,29 @@ const HASH_SEED: u64 = 0x517C_C1B7_2722_0A95;
 /// Never hashes heap pointer addresses, and uses an explicit `HashFrame` work-stack (`0` Rust recursion).
 #[inline]
 pub fn hash_term_exact<'a, S: TermSource<'a>>(src: S, root: RawWord) -> u64 {
+    hash_term_exact_with_funs(src, root, None)
+}
+
+/// Canonical structural value hash resolving local closures through `funs` when present.
+#[inline]
+pub fn hash_term_exact_with_funs<'a, S: TermSource<'a>>(
+    src: S,
+    root: RawWord,
+    funs: Option<&FunIdentityTable>,
+) -> u64 {
     if !root.is_direct_ptr() && (root.0 & TAG_MASK) != TAG_OVERFLOW {
         return root.phash2_mix32() as u64;
     }
-    hash_term_exact_slow(src, root)
+    hash_term_exact_slow(src, root, funs)
 }
 
 #[cold]
 #[inline(never)]
-fn hash_term_exact_slow<'a, S: TermSource<'a>>(src: S, root: RawWord) -> u64 {
+fn hash_term_exact_slow<'a, S: TermSource<'a>>(
+    src: S,
+    root: RawWord,
+    funs: Option<&FunIdentityTable>,
+) -> u64 {
     enum HashFrame {
         Visit(RawWord),
         MapAfterKey {
@@ -1548,13 +1566,35 @@ fn hash_term_exact_slow<'a, S: TermSource<'a>>(src: S, root: RawWord) -> u64 {
                                 acc = mix_hash(acc, w1);
                             }
                             HDR_CLOSURE => {
-                                let env_len = RawWord::header_payload(hdr);
-                                let target = tail.get(1).map_or(0, |w| w.0);
-                                acc = mix_hash(acc, hdr);
-                                acc = mix_hash(acc, target);
-                                if let Some(env) = tail.get(2..2 + env_len) {
-                                    for &e in env.iter().rev() {
-                                        stack.push(HashFrame::Visit(e));
+                                acc = mix_hash(acc, 0xC105_0000);
+                                match closure_hash_parts(tail, funs) {
+                                    ClosureHashParts::Ext { packed, arity } => {
+                                        acc = mix_hash(acc, 1);
+                                        acc = mix_hash(acc, packed);
+                                        acc = mix_hash(acc, arity);
+                                    }
+                                    ClosureHashParts::Local {
+                                        module_atom,
+                                        index,
+                                        old_uniq,
+                                        env,
+                                    } => {
+                                        acc = mix_hash(acc, 2);
+                                        acc = mix_hash(acc, u64::from(module_atom));
+                                        acc = mix_hash(acc, index as u64);
+                                        acc = mix_hash(acc, old_uniq as u64);
+                                        acc = mix_hash(acc, env.len() as u64);
+                                        for &e in env.iter().rev() {
+                                            stack.push(HashFrame::Visit(e));
+                                        }
+                                    }
+                                    ClosureHashParts::Raw { hdr, packed, env } => {
+                                        acc = mix_hash(acc, 3);
+                                        acc = mix_hash(acc, hdr);
+                                        acc = mix_hash(acc, packed);
+                                        for &e in env.iter().rev() {
+                                            stack.push(HashFrame::Visit(e));
+                                        }
                                     }
                                 }
                             }
@@ -1600,6 +1640,18 @@ pub fn term_eq_exact_cross<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
     b: RawWord,
 ) -> bool {
     beam_eq_exact_cross(CmpSrc(sa), a, CmpSrc(sb), b)
+}
+
+/// Cross-source exact structural equality (`=:=`, OTP 29), resolving local closures via `atoms`.
+#[inline(always)]
+pub fn term_eq_exact_cross_with_atoms<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
+    sa: SA,
+    a: RawWord,
+    sb: SB,
+    b: RawWord,
+    atoms: Option<&AtomTable>,
+) -> bool {
+    beam_eq_exact_cross_with_atom_table(CmpSrc(sa), a, CmpSrc(sb), b, atoms)
 }
 
 /// Cross-source OTP 29 total term comparison (`exact == true` for `=:=`/map-key order;
@@ -1779,6 +1831,7 @@ impl SetShard {
         src: S,
         key: RawWord,
         key_hash: u64,
+        atoms: Option<&AtomTable>,
     ) -> Option<usize> {
         if src.ptr_tag(key).is_none() {
             return self.find_immediate_slot(key, key_hash);
@@ -1793,7 +1846,7 @@ impl SetShard {
                 SetSlot::Occupied(e)
                     if e.inline_key.is_non_value()
                         && e.key_hash == key_hash
-                        && term_eq_exact_cross(&e.row, e.key_word, src, key) =>
+                        && term_eq_exact_cross_with_atoms(&e.row, e.key_word, src, key, atoms) =>
                 {
                     return Some(idx);
                 }
@@ -1804,7 +1857,7 @@ impl SetShard {
         None
     }
 
-    fn rehash(&mut self, next_cap: usize) {
+    fn rehash(&mut self, next_cap: usize, atoms: Option<&AtomTable>) {
         cold_path();
         let prev = core::mem::replace(&mut self.slots, alloc_empty_set_slots(next_cap));
         self.len = 0;
@@ -1812,23 +1865,23 @@ impl SetShard {
         self.word_count = 0;
         for slot in prev.into_vec() {
             if let SetSlot::Occupied(entry) = slot {
-                let _ = self.insert_entry_no_grow(entry);
+                let _ = self.insert_entry_no_grow(entry, atoms);
             }
         }
     }
 
-    fn maybe_grow(&mut self) {
+    fn maybe_grow(&mut self, atoms: Option<&AtomTable>) {
         if (self.len + self.tombstones + 1) * 2 > self.slots.len() {
             let next_cap = if (self.len + 1) * 4 <= self.slots.len() {
                 self.slots.len()
             } else {
                 (self.slots.len() * 2).max(16)
             };
-            self.rehash(next_cap);
+            self.rehash(next_cap, atoms);
         }
     }
 
-    fn insert_entry_no_grow(&mut self, entry: SetEntry) -> (i64, i64) {
+    fn insert_entry_no_grow(&mut self, entry: SetEntry, atoms: Option<&AtomTable>) -> (i64, i64) {
         let mask = self.slots.len() - 1;
         let mut idx = ((entry.key_hash >> 4) as usize) & mask;
         let mut first_tombstone: Option<usize> = None;
@@ -1842,11 +1895,12 @@ impl SetShard {
                     } else {
                         cur.inline_key.is_non_value()
                             && cur.key_hash == entry.key_hash
-                            && term_eq_exact_cross(
+                            && term_eq_exact_cross_with_atoms(
                                 &cur.row,
                                 cur.key_word,
                                 &entry.row,
                                 entry.key_word,
+                                atoms,
                             )
                     } =>
                 {
@@ -1876,14 +1930,23 @@ impl SetShard {
         }
     }
 
-    fn insert_row(&mut self, key_hash: u64, key_word: RawWord, row: DetachedRow) -> (i64, i64) {
-        self.maybe_grow();
-        self.insert_entry_no_grow(SetEntry {
-            key_hash,
-            inline_key: inline_key_of(key_word),
-            key_word,
-            row,
-        })
+    fn insert_row(
+        &mut self,
+        key_hash: u64,
+        key_word: RawWord,
+        row: DetachedRow,
+        atoms: Option<&AtomTable>,
+    ) -> (i64, i64) {
+        self.maybe_grow(atoms);
+        self.insert_entry_no_grow(
+            SetEntry {
+                key_hash,
+                inline_key: inline_key_of(key_word),
+                key_word,
+                row,
+            },
+            atoms,
+        )
     }
 
     /// Upserts a flat immediate tuple into the shard: overwrites an existing entry's
@@ -1912,7 +1975,7 @@ impl SetShard {
             }
         }
         let row = DetachedRow::from_flat_immediate_tuple(obj, SPACE_DETACHED);
-        self.insert_row(key_hash, key_word, row)
+        self.insert_row(key_hash, key_word, row, None)
     }
 
     fn remove_at(&mut self, idx: usize) -> Option<DetachedRow> {
@@ -1998,6 +2061,7 @@ impl BagShard {
         src: S,
         key: RawWord,
         key_hash: u64,
+        atoms: Option<&AtomTable>,
     ) -> Option<usize> {
         if src.ptr_tag(key).is_none() {
             return self.find_immediate_slot(key, key_hash);
@@ -2012,9 +2076,9 @@ impl BagShard {
                 BagSlot::Occupied(e)
                     if e.inline_key.is_non_value()
                         && e.key_hash == key_hash
-                        && e.rows
-                            .first()
-                            .is_some_and(|r| term_eq_exact_cross(r, e.key_word, src, key)) =>
+                        && e.rows.first().is_some_and(|r| {
+                            term_eq_exact_cross_with_atoms(r, e.key_word, src, key, atoms)
+                        }) =>
                 {
                     return Some(idx);
                 }
@@ -2074,6 +2138,7 @@ impl BagShard {
         key_word: RawWord,
         row: DetachedRow,
         dedup_rows: bool,
+        atoms: Option<&AtomTable>,
     ) -> (i64, i64) {
         self.maybe_grow();
         let mask = self.slots.len() - 1;
@@ -2091,13 +2156,25 @@ impl BagShard {
                         cur.inline_key.is_non_value()
                             && cur.key_hash == key_hash
                             && cur.rows.first().is_some_and(|r| {
-                                term_eq_exact_cross(r, cur.key_word, &row, key_word)
+                                term_eq_exact_cross_with_atoms(
+                                    r,
+                                    cur.key_word,
+                                    &row,
+                                    key_word,
+                                    atoms,
+                                )
                             })
                     } =>
                 {
                     if dedup_rows
                         && cur.rows.iter().any(|existing| {
-                            term_eq_exact_cross(existing, existing.root, &row, row.root)
+                            term_eq_exact_cross_with_atoms(
+                                existing,
+                                existing.root,
+                                &row,
+                                row.root,
+                                atoms,
+                            )
                         })
                     {
                         return (0, 0);
@@ -4737,9 +4814,11 @@ impl EtsTable {
         let mut out = Vec::new();
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(heap, key);
+                let atoms = self.atoms.as_deref();
+                let hash =
+                    hash_term_exact_with_funs(heap, key, atoms.and_then(AtomTable::fun_table));
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                if let Some(idx) = guard.find_slot_index(heap, key, hash)
+                if let Some(idx) = guard.find_slot_index(heap, key, hash, atoms)
                     && let SetSlot::Occupied(entry) = &guard.slots[idx]
                 {
                     row_binary_refs(&entry.row, &mut out);
@@ -4760,9 +4839,11 @@ impl EtsTable {
                 });
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(heap, key);
+                let atoms = self.atoms.as_deref();
+                let hash =
+                    hash_term_exact_with_funs(heap, key, atoms.and_then(AtomTable::fun_table));
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                if let Some(idx) = guard.find_slot_index(heap, key, hash)
+                if let Some(idx) = guard.find_slot_index(heap, key, hash, atoms)
                     && let BagSlot::Occupied(entry) = &guard.slots[idx]
                 {
                     for row in &entry.rows {
@@ -4949,7 +5030,8 @@ impl EtsTable {
                     let shard_idx = (hash as usize) & self.shard_mask;
                     let row = DetachedRow::from_flat_immediate_tuple(obj, SPACE_DETACHED);
                     let mut guard = shards[shard_idx].write().unwrap();
-                    let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows);
+                    let (di, dw) =
+                        guard.insert_row(hash, key_word, row, *dedup_rows, self.atoms.as_deref());
                     self.record_deltas(di, dw);
                 }
             }
@@ -4960,32 +5042,32 @@ impl EtsTable {
         let key_word = row
             .root_tuple_element_1based(self.keypos_1based)
             .ok_or(HeapErr::BadArg)?;
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&row, key_word);
+                let hash = hash_term_exact_with_funs(&row, key_word, funs);
                 let shard_idx = (hash as usize) & self.shard_mask;
                 let mut guard = shards[shard_idx].write().unwrap();
-                let (di, dw) = guard.insert_row(hash, key_word, row);
+                let (di, dw) = guard.insert_row(hash, key_word, row, atoms);
                 self.record_deltas(di, dw);
             }
             EtsStorage::OrderedSet(store) => {
-                let atoms = self.atoms.as_deref();
                 let mut guard = store.write().unwrap();
                 let (ins, dw) = guard.insert_delta(OrderedEntry { key_word, row }, true, atoms);
                 self.record_deltas(i64::from(ins), dw);
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 tree.with_write_base(&*heap, key_word, atoms, |st| {
                     let (ins, dw) = st.insert_delta(OrderedEntry { key_word, row }, true, atoms);
                     self.record_deltas(i64::from(ins), dw);
                 });
             }
             EtsStorage::Bag { shards, dedup_rows } => {
-                let hash = hash_term_exact(&row, key_word);
+                let hash = hash_term_exact_with_funs(&row, key_word, funs);
                 let shard_idx = (hash as usize) & self.shard_mask;
                 let mut guard = shards[shard_idx].write().unwrap();
-                let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows);
+                let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows, atoms);
                 self.record_deltas(di, dw);
             }
         }
@@ -5003,20 +5085,21 @@ impl EtsTable {
         let key_word = row
             .root_tuple_element_1based(self.keypos_1based)
             .ok_or(HeapErr::BadArg)?;
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&row, key_word);
+                let hash = hash_term_exact_with_funs(&row, key_word, funs);
                 let shard_idx = (hash as usize) & self.shard_mask;
                 let mut guard = shards[shard_idx].write().unwrap();
-                if guard.find_slot_index(&row, key_word, hash).is_some() {
+                if guard.find_slot_index(&row, key_word, hash, atoms).is_some() {
                     return Ok(false);
                 }
-                let (di, dw) = guard.insert_row(hash, key_word, row);
+                let (di, dw) = guard.insert_row(hash, key_word, row, atoms);
                 self.record_deltas(di, dw);
                 Ok(true)
             }
             EtsStorage::OrderedSet(store) => {
-                let atoms = self.atoms.as_deref();
                 let mut guard = store.write().unwrap();
                 let (ins, dw) = guard.insert_delta(OrderedEntry { key_word, row }, false, atoms);
                 if ins {
@@ -5025,7 +5108,6 @@ impl EtsTable {
                 Ok(ins)
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 let ins = tree.with_write_base(&*heap, key_word, atoms, |st| {
                     let (ins, dw) = st.insert_delta(OrderedEntry { key_word, row }, false, atoms);
                     if ins {
@@ -5036,13 +5118,13 @@ impl EtsTable {
                 Ok(ins)
             }
             EtsStorage::Bag { shards, dedup_rows } => {
-                let hash = hash_term_exact(&row, key_word);
+                let hash = hash_term_exact_with_funs(&row, key_word, funs);
                 let shard_idx = (hash as usize) & self.shard_mask;
                 let mut guard = shards[shard_idx].write().unwrap();
-                if guard.find_slot_index(&row, key_word, hash).is_some() {
+                if guard.find_slot_index(&row, key_word, hash, atoms).is_some() {
                     return Ok(false);
                 }
-                let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows);
+                let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows, atoms);
                 self.record_deltas(di, dw);
                 Ok(true)
             }
@@ -5074,12 +5156,14 @@ impl EtsTable {
             prepared.push((key_word, row));
         }
 
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
                 let mut hashed = Vec::with_capacity(prepared.len());
                 let mut shard_order = Vec::with_capacity(prepared.len());
                 for (key_word, row) in prepared {
-                    let hash = hash_term_exact(&row, key_word);
+                    let hash = hash_term_exact_with_funs(&row, key_word, funs);
                     let s_idx = (hash as usize) & self.shard_mask;
                     shard_order.push(s_idx);
                     hashed.push((s_idx, hash, key_word, row));
@@ -5095,7 +5179,7 @@ impl EtsTable {
                 let mut total_dw = 0i64;
                 for (s_idx, hash, key_word, row) in hashed {
                     let pos = shard_order.binary_search(&s_idx).unwrap();
-                    let (di, dw) = guards[pos].1.insert_row(hash, key_word, row);
+                    let (di, dw) = guards[pos].1.insert_row(hash, key_word, row, atoms);
                     total_di += di;
                     total_dw += dw;
                 }
@@ -5107,7 +5191,7 @@ impl EtsTable {
                 let mut hashed = Vec::with_capacity(prepared.len());
                 let mut shard_order = Vec::with_capacity(prepared.len());
                 for (key_word, row) in prepared {
-                    let hash = hash_term_exact(&row, key_word);
+                    let hash = hash_term_exact_with_funs(&row, key_word, funs);
                     let s_idx = (hash as usize) & self.shard_mask;
                     shard_order.push(s_idx);
                     hashed.push((s_idx, hash, key_word, row));
@@ -5123,7 +5207,10 @@ impl EtsTable {
                 let mut total_dw = 0i64;
                 for (s_idx, hash, key_word, row) in hashed {
                     let pos = shard_order.binary_search(&s_idx).unwrap();
-                    let (di, dw) = guards[pos].1.insert_row(hash, key_word, row, *dedup_rows);
+                    let (di, dw) =
+                        guards[pos]
+                            .1
+                            .insert_row(hash, key_word, row, *dedup_rows, atoms);
                     total_di += di;
                     total_dw += dw;
                 }
@@ -5132,7 +5219,6 @@ impl EtsTable {
                 }
             }
             EtsStorage::OrderedSet(store) => {
-                let atoms = self.atoms.as_deref();
                 let mut guard = store.write().unwrap();
                 let mut total_di = 0i64;
                 let mut total_dw = 0i64;
@@ -5146,7 +5232,6 @@ impl EtsTable {
                 }
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 tree.write_exclusive(|topo| {
                     let mut total_di = 0i64;
                     let mut total_dw = 0i64;
@@ -5195,12 +5280,14 @@ impl EtsTable {
             prepared.push((key_word, row));
         }
 
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
                 let mut hashed = Vec::with_capacity(prepared.len());
                 let mut shard_order = Vec::with_capacity(prepared.len());
                 for (key_word, row) in prepared {
-                    let hash = hash_term_exact(&row, key_word);
+                    let hash = hash_term_exact_with_funs(&row, key_word, funs);
                     let s_idx = (hash as usize) & self.shard_mask;
                     shard_order.push(s_idx);
                     hashed.push((s_idx, hash, key_word, row));
@@ -5214,7 +5301,11 @@ impl EtsTable {
                 }
                 for &(s_idx, hash, key_word, ref row) in &hashed {
                     let pos = shard_order.binary_search(&s_idx).unwrap();
-                    if guards[pos].1.find_slot_index(row, key_word, hash).is_some() {
+                    if guards[pos]
+                        .1
+                        .find_slot_index(row, key_word, hash, atoms)
+                        .is_some()
+                    {
                         return Ok(false);
                     }
                 }
@@ -5222,7 +5313,7 @@ impl EtsTable {
                 let mut total_dw = 0i64;
                 for (s_idx, hash, key_word, row) in hashed {
                     let pos = shard_order.binary_search(&s_idx).unwrap();
-                    let (di, dw) = guards[pos].1.insert_row(hash, key_word, row);
+                    let (di, dw) = guards[pos].1.insert_row(hash, key_word, row, atoms);
                     total_di += di;
                     total_dw += dw;
                 }
@@ -5235,7 +5326,7 @@ impl EtsTable {
                 let mut hashed = Vec::with_capacity(prepared.len());
                 let mut shard_order = Vec::with_capacity(prepared.len());
                 for (key_word, row) in prepared {
-                    let hash = hash_term_exact(&row, key_word);
+                    let hash = hash_term_exact_with_funs(&row, key_word, funs);
                     let s_idx = (hash as usize) & self.shard_mask;
                     shard_order.push(s_idx);
                     hashed.push((s_idx, hash, key_word, row));
@@ -5249,7 +5340,11 @@ impl EtsTable {
                 }
                 for &(s_idx, hash, key_word, ref row) in &hashed {
                     let pos = shard_order.binary_search(&s_idx).unwrap();
-                    if guards[pos].1.find_slot_index(row, key_word, hash).is_some() {
+                    if guards[pos]
+                        .1
+                        .find_slot_index(row, key_word, hash, atoms)
+                        .is_some()
+                    {
                         return Ok(false);
                     }
                 }
@@ -5257,7 +5352,10 @@ impl EtsTable {
                 let mut total_dw = 0i64;
                 for (s_idx, hash, key_word, row) in hashed {
                     let pos = shard_order.binary_search(&s_idx).unwrap();
-                    let (di, dw) = guards[pos].1.insert_row(hash, key_word, row, *dedup_rows);
+                    let (di, dw) =
+                        guards[pos]
+                            .1
+                            .insert_row(hash, key_word, row, *dedup_rows, atoms);
                     total_di += di;
                     total_dw += dw;
                 }
@@ -5319,35 +5417,38 @@ impl EtsTable {
     }
 
     pub fn member_in_heap(&self, heap: &HeapMut<'_>, key: RawWord) -> bool {
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(heap, key);
+                let hash = hash_term_exact_with_funs(heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                guard.find_slot_index(heap, key, hash).is_some()
+                guard.find_slot_index(heap, key, hash, atoms).is_some()
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                guard.get(heap, key, self.atoms.as_deref()).is_some()
+                guard.get(heap, key, atoms).is_some()
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 tree.with_read_base(heap, key, atoms, |st| st.get(heap, key, atoms).is_some())
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(heap, key);
+                let hash = hash_term_exact_with_funs(heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                guard.find_slot_index(heap, key, hash).is_some()
+                guard.find_slot_index(heap, key, hash, atoms).is_some()
             }
         }
     }
 
     /// OTP `ets:lookup(Tab, Key)` — returns `[Row, ...]` or `[]`.
     pub fn lookup_in_heap(&self, heap: &mut HeapMut<'_>, key: RawWord) -> RawWord {
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                let Some(idx) = guard.find_slot_index(&*heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(&*heap, key, hash, atoms) else {
                     return RawWord::nil();
                 };
                 let SetSlot::Occupied(entry) = &guard.slots[idx] else {
@@ -5357,13 +5458,12 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let Some(entry) = guard.get(&*heap, key, self.atoms.as_deref()) else {
+                let Some(entry) = guard.get(&*heap, key, atoms) else {
                     return RawWord::nil();
                 };
                 copy_single_row_as_list(&entry.row, heap)
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 tree.with_read_base_in_heap(heap, key, atoms, |st, heap| {
                     let Some(entry) = st.get(&*heap, key, atoms) else {
                         return RawWord::nil();
@@ -5372,9 +5472,9 @@ impl EtsTable {
                 })
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                let Some(idx) = guard.find_slot_index(&*heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(&*heap, key, hash, atoms) else {
                     return RawWord::nil();
                 };
                 let BagSlot::Occupied(entry) = &guard.slots[idx] else {
@@ -5401,12 +5501,14 @@ impl EtsTable {
         if pos_1based == 0 {
             return Err(HeapErr::BadArg);
         }
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
                 let idx = guard
-                    .find_slot_index(&*heap, key, hash)
+                    .find_slot_index(&*heap, key, hash, atoms)
                     .ok_or(HeapErr::BadArg)?;
                 let SetSlot::Occupied(entry) = &guard.slots[idx] else {
                     return Err(HeapErr::BadArg);
@@ -5415,23 +5517,20 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let entry = guard
-                    .get(&*heap, key, self.atoms.as_deref())
-                    .ok_or(HeapErr::BadArg)?;
+                let entry = guard.get(&*heap, key, atoms).ok_or(HeapErr::BadArg)?;
                 copy_row_element_to_heap(&entry.row, pos_1based, heap)
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 tree.with_read_base_in_heap(heap, key, atoms, |st, heap| {
                     let entry = st.get(&*heap, key, atoms).ok_or(HeapErr::BadArg)?;
                     copy_row_element_to_heap(&entry.row, pos_1based, heap)
                 })
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
                 let idx = guard
-                    .find_slot_index(&*heap, key, hash)
+                    .find_slot_index(&*heap, key, hash, atoms)
                     .ok_or(HeapErr::BadArg)?;
                 let BagSlot::Occupied(entry) = &guard.slots[idx] else {
                     return Err(HeapErr::BadArg);
@@ -5452,11 +5551,13 @@ impl EtsTable {
         if pos_1based == 0 {
             return Err(HeapErr::BadArg);
         }
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                let Some(idx) = guard.find_slot_index(&*heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(&*heap, key, hash, atoms) else {
                     return Ok(default_val);
                 };
                 let SetSlot::Occupied(entry) = &guard.slots[idx] else {
@@ -5466,13 +5567,12 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let Some(entry) = guard.get(&*heap, key, self.atoms.as_deref()) else {
+                let Some(entry) = guard.get(&*heap, key, atoms) else {
                     return Ok(default_val);
                 };
                 copy_row_element_to_heap(&entry.row, pos_1based, heap)
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 tree.with_read_base_in_heap(heap, key, atoms, |st, heap| {
                     let Some(entry) = st.get(&*heap, key, atoms) else {
                         return Ok(default_val);
@@ -5481,9 +5581,9 @@ impl EtsTable {
                 })
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                let Some(idx) = guard.find_slot_index(&*heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(&*heap, key, hash, atoms) else {
                     return Ok(default_val);
                 };
                 let BagSlot::Occupied(entry) = &guard.slots[idx] else {
@@ -5496,11 +5596,13 @@ impl EtsTable {
 
     /// OTP `ets:take(Tab, Key)` — removes and returns `[Row, ...]` or `[]`.
     pub fn take_in_heap(&self, heap: &mut HeapMut<'_>, key: RawWord) -> RawWord {
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
-                let Some(idx) = guard.find_slot_index(&*heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(&*heap, key, hash, atoms) else {
                     return RawWord::nil();
                 };
                 let Some(row) = guard.remove_at(idx) else {
@@ -5515,7 +5617,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                let Some(entry) = guard.remove(&*heap, key, self.atoms.as_deref()) else {
+                let Some(entry) = guard.remove(&*heap, key, atoms) else {
                     return RawWord::nil();
                 };
                 self.record_deltas(-1, -(entry.row.words.len() as i64));
@@ -5526,7 +5628,6 @@ impl EtsTable {
                 copy_single_row_as_list(&entry.row, heap)
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 let removed = tree.with_write_base(&*heap, key, atoms, |st| {
                     let rem = st.remove(&*heap, key, atoms);
                     if let Some(e) = &rem {
@@ -5543,9 +5644,9 @@ impl EtsTable {
                 copy_single_row_as_list(&entry.row, heap)
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(&*heap, key);
+                let hash = hash_term_exact_with_funs(&*heap, key, funs);
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
-                let Some(idx) = guard.find_slot_index(&*heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(&*heap, key, hash, atoms) else {
                     return RawWord::nil();
                 };
                 let Some((rows, words)) = guard.remove_bucket_at(idx) else {
@@ -5569,11 +5670,13 @@ impl EtsTable {
 
     /// OTP `ets:delete(Tab, Key)`.
     pub fn delete_key_in_heap(&self, heap: &HeapMut<'_>, key: RawWord) -> bool {
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(heap, key);
+                let hash = hash_term_exact_with_funs(heap, key, funs);
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
-                if let Some(idx) = guard.find_slot_index(heap, key, hash)
+                if let Some(idx) = guard.find_slot_index(heap, key, hash, atoms)
                     && let Some(row) = guard.remove_at(idx)
                 {
                     self.record_deltas(-1, -(row.words.len() as i64));
@@ -5587,7 +5690,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                if let Some(entry) = guard.remove(heap, key, self.atoms.as_deref()) {
+                if let Some(entry) = guard.remove(heap, key, atoms) {
                     self.record_deltas(-1, -(entry.row.words.len() as i64));
                     if self.is_fixed() {
                         self.note_kept(1);
@@ -5597,24 +5700,21 @@ impl EtsTable {
                     false
                 }
             }
-            EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
-                tree.with_write_base(heap, key, atoms, |st| {
-                    if let Some(entry) = st.remove(heap, key, atoms) {
-                        self.record_deltas(-1, -(entry.row.words.len() as i64));
-                        if self.is_fixed() {
-                            self.note_kept(1);
-                        }
-                        true
-                    } else {
-                        false
+            EtsStorage::OrderedCatree(tree) => tree.with_write_base(heap, key, atoms, |st| {
+                if let Some(entry) = st.remove(heap, key, atoms) {
+                    self.record_deltas(-1, -(entry.row.words.len() as i64));
+                    if self.is_fixed() {
+                        self.note_kept(1);
                     }
-                })
-            }
+                    true
+                } else {
+                    false
+                }
+            }),
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(heap, key);
+                let hash = hash_term_exact_with_funs(heap, key, funs);
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
-                if let Some(idx) = guard.find_slot_index(heap, key, hash)
+                if let Some(idx) = guard.find_slot_index(heap, key, hash, atoms)
                     && let Some((rows, words)) = guard.remove_bucket_at(idx)
                 {
                     let n = rows.len();
@@ -5641,13 +5741,21 @@ impl EtsTable {
             .object_tail(tuple_root, TAG_TUPLE)
             .ok_or(HeapErr::BadArg)?;
         let key = *tail.get(self.keypos_1based).ok_or(HeapErr::BadArg)?;
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(heap, key);
+                let hash = hash_term_exact_with_funs(heap, key, funs);
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
-                if let Some(idx) = guard.find_slot_index(heap, key, hash)
+                if let Some(idx) = guard.find_slot_index(heap, key, hash, atoms)
                     && let SetSlot::Occupied(entry) = &guard.slots[idx]
-                    && term_eq_exact_cross(&entry.row, entry.row.root, heap, tuple_root)
+                    && term_eq_exact_cross_with_atoms(
+                        &entry.row,
+                        entry.row.root,
+                        heap,
+                        tuple_root,
+                        atoms,
+                    )
                     && let Some(row) = guard.remove_at(idx)
                 {
                     self.record_deltas(-1, -(row.words.len() as i64));
@@ -5660,8 +5768,14 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                if let Some(entry) = guard.remove_if(heap, key, self.atoms.as_deref(), |entry| {
-                    term_eq_exact_cross(&entry.row, entry.row.root, heap, tuple_root)
+                if let Some(entry) = guard.remove_if(heap, key, atoms, |entry| {
+                    term_eq_exact_cross_with_atoms(
+                        &entry.row,
+                        entry.row.root,
+                        heap,
+                        tuple_root,
+                        atoms,
+                    )
                 }) {
                     self.record_deltas(-1, -(entry.row.words.len() as i64));
                     if self.is_fixed() {
@@ -5672,10 +5786,15 @@ impl EtsTable {
                 Ok(0)
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 let deleted = tree.with_write_base(heap, key, atoms, |st| {
                     if let Some(entry) = st.remove_if(heap, key, atoms, |entry| {
-                        term_eq_exact_cross(&entry.row, entry.row.root, heap, tuple_root)
+                        term_eq_exact_cross_with_atoms(
+                            &entry.row,
+                            entry.row.root,
+                            heap,
+                            tuple_root,
+                            atoms,
+                        )
                     }) {
                         self.record_deltas(-1, -(entry.row.words.len() as i64));
                         if self.is_fixed() {
@@ -5689,18 +5808,18 @@ impl EtsTable {
                 Ok(deleted)
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(heap, key);
+                let hash = hash_term_exact_with_funs(heap, key, funs);
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
-                let Some(idx) = guard.find_slot_index(heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(heap, key, hash, atoms) else {
                     return Ok(0);
                 };
                 let (removed, removed_words, become_empty) =
                     if let BagSlot::Occupied(entry) = &mut guard.slots[idx] {
                         let before = entry.rows.len();
                         let words_before: usize = entry.rows.iter().map(|r| r.words.len()).sum();
-                        entry
-                            .rows
-                            .retain(|r| !term_eq_exact_cross(r, r.root, heap, tuple_root));
+                        entry.rows.retain(|r| {
+                            !term_eq_exact_cross_with_atoms(r, r.root, heap, tuple_root, atoms)
+                        });
                         let words_after: usize = entry.rows.iter().map(|r| r.words.len()).sum();
                         let rem = before - entry.rows.len();
                         (rem, words_before - words_after, entry.rows.is_empty())
@@ -5800,9 +5919,11 @@ impl EtsTable {
         }
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
+                let atoms = self.atoms.as_deref();
+                let hash =
+                    hash_term_exact_with_funs(&*heap, key, atoms.and_then(AtomTable::fun_table));
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
-                let Some(idx) = guard.find_slot_index(&*heap, key, hash) else {
+                let Some(idx) = guard.find_slot_index(&*heap, key, hash, atoms) else {
                     return Ok(false);
                 };
                 let SetSlot::Occupied(entry) = &mut guard.slots[idx] else {
@@ -5939,10 +6060,12 @@ impl EtsTable {
 
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
+                let atoms = self.atoms.as_deref();
+                let hash =
+                    hash_term_exact_with_funs(&*heap, key, atoms.and_then(AtomTable::fun_table));
                 let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
                 let idx = guard
-                    .find_slot_index(&*heap, key, hash)
+                    .find_slot_index(&*heap, key, hash, atoms)
                     .ok_or(HeapErr::BadArg)?;
                 let SetSlot::Occupied(entry) = &mut guard.slots[idx] else {
                     return Err(HeapErr::BadArg);
@@ -6071,11 +6194,13 @@ impl EtsTable {
             }
             EtsStorage::OrderedCatree(tree) => Ok(tree.next_copy(heap, key, self.atoms.as_deref())),
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
+                let atoms = self.atoms.as_deref();
+                let hash =
+                    hash_term_exact_with_funs(&*heap, key, atoms.and_then(AtomTable::fun_table));
                 let start_shard = (hash as usize) & self.shard_mask;
                 let mut after_slot = {
                     let guard = shards[start_shard].read().unwrap();
-                    match guard.find_slot_index(&*heap, key, hash) {
+                    match guard.find_slot_index(&*heap, key, hash, atoms) {
                         Some(slot_idx) => slot_idx + 1,
                         // A key deleted under a fixation still has its place in
                         // the walk, as OTP's pseudo-deleted object does.
@@ -6097,11 +6222,13 @@ impl EtsTable {
                 Ok(None)
             }
             EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(&*heap, key);
+                let atoms = self.atoms.as_deref();
+                let hash =
+                    hash_term_exact_with_funs(&*heap, key, atoms.and_then(AtomTable::fun_table));
                 let start_shard = (hash as usize) & self.shard_mask;
                 let mut after_slot = {
                     let guard = shards[start_shard].read().unwrap();
-                    match guard.find_slot_index(&*heap, key, hash) {
+                    match guard.find_slot_index(&*heap, key, hash, atoms) {
                         Some(slot_idx) => slot_idx + 1,
                         // A key deleted under a fixation still has its place in
                         // the walk, as OTP's pseudo-deleted object does.
@@ -6310,22 +6437,22 @@ impl EtsTable {
         let key_word = row
             .root_tuple_element_1based(self.keypos_1based)
             .ok_or(HeapErr::BadArg)?;
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
             EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&row, key_word);
+                let hash = hash_term_exact_with_funs(&row, key_word, funs);
                 let shard_idx = (hash as usize) & self.shard_mask;
                 let mut guard = shards[shard_idx].write().unwrap();
-                let (di, dw) = guard.insert_row(hash, key_word, row);
+                let (di, dw) = guard.insert_row(hash, key_word, row, atoms);
                 self.record_deltas(di, dw);
             }
             EtsStorage::OrderedSet(store) => {
-                let atoms = self.atoms.as_deref();
                 let mut guard = store.write().unwrap();
                 let (ins, dw) = guard.insert_delta(OrderedEntry { key_word, row }, true, atoms);
                 self.record_deltas(i64::from(ins), dw);
             }
             EtsStorage::OrderedCatree(tree) => {
-                let atoms = self.atoms.as_deref();
                 let row_src = row.clone();
                 tree.with_write_base(&row_src, key_word, atoms, |st| {
                     let (ins, dw) = st.insert_delta(OrderedEntry { key_word, row }, true, atoms);
@@ -6333,10 +6460,10 @@ impl EtsTable {
                 });
             }
             EtsStorage::Bag { shards, dedup_rows } => {
-                let hash = hash_term_exact(&row, key_word);
+                let hash = hash_term_exact_with_funs(&row, key_word, funs);
                 let shard_idx = (hash as usize) & self.shard_mask;
                 let mut guard = shards[shard_idx].write().unwrap();
-                let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows);
+                let (di, dw) = guard.insert_row(hash, key_word, row, *dedup_rows, atoms);
                 self.record_deltas(di, dw);
             }
         }
@@ -6728,21 +6855,22 @@ impl EtsTable {
         got: &mut usize,
     ) -> Result<(), HeapErr> {
         let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
         let mut scan = ScanState::new();
         for (i, &key) in keys.iter().enumerate() {
             if keys[..i]
                 .iter()
-                .any(|&seen| term_eq_exact_cross(&*heap, seen, &*heap, key))
+                .any(|&seen| term_eq_exact_cross_with_atoms(&*heap, seen, &*heap, key, atoms))
             {
                 continue;
             }
-            let hash = hash_term_exact(&*heap, key);
+            let hash = hash_term_exact_with_funs(&*heap, key, funs);
             let shard = (hash as usize) & self.shard_mask;
             let rows: Vec<DetachedRow> = match &self.storage {
                 EtsStorage::Set(shards) => {
                     let guard = shards[shard].read().unwrap();
                     match guard
-                        .find_slot_index(&*heap, key, hash)
+                        .find_slot_index(&*heap, key, hash, atoms)
                         .map(|i| &guard.slots[i])
                     {
                         Some(SetSlot::Occupied(e)) => vec![e.row.clone()],
@@ -6752,7 +6880,7 @@ impl EtsTable {
                 EtsStorage::Bag { shards, .. } => {
                     let guard = shards[shard].read().unwrap();
                     match guard
-                        .find_slot_index(&*heap, key, hash)
+                        .find_slot_index(&*heap, key, hash, atoms)
                         .map(|i| &guard.slots[i])
                     {
                         Some(BagSlot::Occupied(e)) => e.rows.iter().rev().cloned().collect(),
@@ -6777,11 +6905,13 @@ impl EtsTable {
         // Fast single-key probe when a single-clause MatchSpec pins `keypos_1based` to a literal.
         if let Some(key_word) = ms.single_literal_key_at(self.keypos_1based) {
             let consts = ms.consts();
+            let atoms = self.atoms.as_deref();
+            let funs = atoms.and_then(AtomTable::fun_table);
             match &self.storage {
                 EtsStorage::Set(shards) => {
-                    let hash = hash_term_exact(consts, key_word);
+                    let hash = hash_term_exact_with_funs(consts, key_word, funs);
                     let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                    if let Some(idx) = guard.find_slot_index(consts, key_word, hash)
+                    if let Some(idx) = guard.find_slot_index(consts, key_word, hash, atoms)
                         && let SetSlot::Occupied(e) = &guard.slots[idx]
                     {
                         f(&e.row);
@@ -6790,13 +6920,12 @@ impl EtsTable {
                 }
                 EtsStorage::OrderedSet(store) => {
                     let guard = store.read().unwrap();
-                    if let Some(entry) = guard.get(consts, key_word, self.atoms.as_deref()) {
+                    if let Some(entry) = guard.get(consts, key_word, atoms) {
                         f(&entry.row);
                     }
                     return;
                 }
                 EtsStorage::OrderedCatree(tree) => {
-                    let atoms = self.atoms.as_deref();
                     tree.with_read_base(consts, key_word, atoms, |st| {
                         if let Some(entry) = st.get(consts, key_word, atoms) {
                             f(&entry.row);
@@ -6805,9 +6934,9 @@ impl EtsTable {
                     return;
                 }
                 EtsStorage::Bag { shards, .. } => {
-                    let hash = hash_term_exact(consts, key_word);
+                    let hash = hash_term_exact_with_funs(consts, key_word, funs);
                     let guard = shards[(hash as usize) & self.shard_mask].read().unwrap();
-                    if let Some(idx) = guard.find_slot_index(consts, key_word, hash)
+                    if let Some(idx) = guard.find_slot_index(consts, key_word, hash, atoms)
                         && let BagSlot::Occupied(e) = &guard.slots[idx]
                     {
                         for r in &e.rows {

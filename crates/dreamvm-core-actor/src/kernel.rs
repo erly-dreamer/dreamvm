@@ -473,6 +473,9 @@ fn try_detach_inline_4(
                     stack: &mut [(usize, RawWord); 4],
                     sp: &mut usize|
      -> Option<RawWord> {
+        if w.tag() == TAG_OVERFLOW {
+            return None;
+        }
         if !w.is_direct_ptr() {
             return Some(w);
         }
@@ -485,11 +488,14 @@ fn try_detach_inline_4(
                 return None;
             }
             let dst = *len;
-            let h = read_owner_word(src, w, 0);
-            let t = read_owner_word(src, w, 1);
+            let h = read_owner_word(src, w, 0)?;
+            let t = read_owner_word(src, w, 1)?;
             words[dst] = h;
             words[dst + 1] = t;
             *len = dst + 2;
+            if t.tag() == TAG_OVERFLOW || h.tag() == TAG_OVERFLOW {
+                return None;
+            }
             if t.is_direct_ptr() {
                 if *sp >= 4 {
                     return None;
@@ -506,7 +512,7 @@ fn try_detach_inline_4(
             }
             return Some(RawWord::direct(TAG_CONS, SPACE_DETACHED, dst));
         }
-        let hdr = read_owner_word(src, w, 0);
+        let hdr = read_owner_word(src, w, 0)?;
         let layout = decode_header_layout(hdr.0)?;
         if layout.marks_refc_bin
             || (hdr.0 & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
@@ -516,14 +522,19 @@ fn try_detach_inline_4(
         }
         let dst = *len;
         for off in 0..layout.total_words {
-            let field = read_owner_word(src, w, off);
+            let field = read_owner_word(src, w, off)?;
             words[dst + off] = field;
-            if off >= layout.traced_start && off < layout.traced_end && field.is_direct_ptr() {
-                if *sp >= 4 {
+            if off >= layout.traced_start && off < layout.traced_end {
+                if field.tag() == TAG_OVERFLOW {
                     return None;
                 }
-                stack[*sp] = (dst + off, field);
-                *sp += 1;
+                if field.is_direct_ptr() {
+                    if *sp >= 4 {
+                        return None;
+                    }
+                    stack[*sp] = (dst + off, field);
+                    *sp += 1;
+                }
             }
         }
         *len = dst + layout.total_words;
@@ -602,23 +613,44 @@ fn materialize_inline_words(
 }
 
 #[inline(always)]
-fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
-    let idx = ptr.ptr_index() + off;
-    match ptr.ptr_space() {
-        SPACE_YOUNG => src.young[idx],
-        SPACE_OLD => src.old[idx],
-        SPACE_LITERAL => src.lit[idx],
-        _ => RawWord::nil(),
+fn is_heap_ref(w: RawWord) -> bool {
+    w.is_direct_ptr() || w.tag() == TAG_OVERFLOW
+}
+
+#[inline(always)]
+fn heap_ref_tag(w: RawWord) -> Option<u64> {
+    if w.is_direct_ptr() {
+        Some(w.tag())
+    } else {
+        w.as_overflow_ref().map(|(tag, _)| tag)
     }
 }
 
 #[inline(always)]
-fn owner_space_slice(src: &RegionOwner, ptr: RawWord) -> &[RawWord] {
+fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> Option<RawWord> {
+    if !ptr.is_direct_ptr() {
+        return None;
+    }
+    let idx = ptr.ptr_index().checked_add(off)?;
     match ptr.ptr_space() {
-        SPACE_YOUNG => &src.young,
-        SPACE_OLD => &src.old,
-        SPACE_LITERAL => &src.lit,
-        _ => &[],
+        SPACE_YOUNG => src.young.get(idx).copied(),
+        SPACE_OLD => src.old.get(idx).copied(),
+        SPACE_LITERAL => src.lit.get(idx).copied(),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn owner_ref_slice(src: &RegionOwner, ptr: RawWord) -> Option<&[RawWord]> {
+    if !ptr.is_direct_ptr() {
+        return None;
+    }
+    let idx = ptr.ptr_index();
+    match ptr.ptr_space() {
+        SPACE_YOUNG => src.young.get(idx..),
+        SPACE_OLD => src.old.get(idx..),
+        SPACE_LITERAL => src.lit.get(idx..),
+        _ => None,
     }
 }
 
@@ -643,7 +675,7 @@ struct SlabBuilder {
 impl SlabBuilder {
     #[inline]
     fn shares(&self, word: RawWord) -> bool {
-        self.share_literals && word.ptr_space() == SPACE_LITERAL
+        self.share_literals && word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL
     }
 }
 
@@ -710,28 +742,29 @@ fn copy_owner_node_to_slab(
     out: &mut SlabBuilder,
     work: &mut SmallWorklist<(usize, RawWord), 16>,
 ) -> RawWord {
-    if !word.is_direct_ptr() {
+    let Some(ptr_tag) = heap_ref_tag(word) else {
         return word;
-    }
+    };
     if out.shares(word) {
         out.shares_literal = true;
         return word;
     }
-    let ptr_tag = word.tag();
     if ptr_tag == TAG_CONS {
         let first_dst = out.words.len();
         let mut cur = word;
         let mut prev_tail_slot: Option<usize> = None;
-        while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !out.shares(cur) {
+        while heap_ref_tag(cur) == Some(TAG_CONS) && !out.shares(cur) {
+            let Some(&[h, t]) = owner_ref_slice(src, cur).and_then(|s| s.first_chunk::<2>()) else {
+                out.malformed = true;
+                return RawWord::nil();
+            };
             let dst = out.words.len();
             if let Some(tail_slot) = prev_tail_slot {
                 out.words[tail_slot] = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst);
             }
-            let h = read_owner_word(src, cur, 0);
-            let t = read_owner_word(src, cur, 1);
             out.words.push(h);
             out.words.push(t);
-            if h.is_direct_ptr() {
+            if is_heap_ref(h) {
                 if out.shares(h) {
                     out.shares_literal = true;
                 } else {
@@ -742,7 +775,7 @@ fn copy_owner_node_to_slab(
             cur = t;
         }
         if let Some(tail_slot) = prev_tail_slot
-            && cur.is_direct_ptr()
+            && is_heap_ref(cur)
         {
             if out.shares(cur) {
                 out.shares_literal = true;
@@ -753,14 +786,25 @@ fn copy_owner_node_to_slab(
         return RawWord::direct(TAG_CONS, SPACE_DETACHED, first_dst);
     }
 
-    let hdr = read_owner_word(src, word, 0);
+    let Some(tail) = owner_ref_slice(src, word) else {
+        out.malformed = true;
+        return RawWord::nil();
+    };
+    let Some(&hdr) = tail.first() else {
+        out.malformed = true;
+        return RawWord::nil();
+    };
     let Some(layout) = decode_header_layout(hdr.0) else {
         out.malformed = true;
         return RawWord::nil();
     };
     if layout.marks_refc_bin {
         let byte_len = RawWord::header_payload(hdr.0);
-        let src_bin_id = read_owner_word(src, word, 1).0 as u32;
+        let Some(&bin_w) = tail.get(1) else {
+            out.malformed = true;
+            return RawWord::nil();
+        };
+        let src_bin_id = bin_w.0 as u32;
         let Some(arc) = src.bins.freeze_to_shared(src_bin_id, byte_len) else {
             out.malformed = true;
             return RawWord::nil();
@@ -773,26 +817,22 @@ fn copy_owner_node_to_slab(
         return RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
     }
 
+    let Some(obj_slice) = tail.get(..layout.total_words) else {
+        out.malformed = true;
+        return RawWord::nil();
+    };
     if layout.total_words == 2
-        && let Some((slot, generation)) = cold_handle_key(&[hdr, read_owner_word(src, word, 1)])
+        && let Some((slot, generation)) = cold_handle_key(&[obj_slice[0], obj_slice[1]])
     {
         for cold in src.cold.carriers(slot, generation) {
             out.custody.push_unique(cold);
         }
     }
     let dst_idx = out.words.len();
-    let src_idx = word.ptr_index();
-    let space = owner_space_slice(src, word);
-    if let Some(slice) = space.get(src_idx..src_idx + layout.total_words) {
-        out.words.extend_from_slice(slice);
-    } else {
-        for off in 0..layout.total_words {
-            out.words.push(read_owner_word(src, word, off));
-        }
-    }
+    out.words.extend_from_slice(obj_slice);
     for off in layout.traced_start..layout.traced_end {
         let field = out.words[dst_idx + off];
-        if field.is_direct_ptr() {
+        if is_heap_ref(field) {
             if out.shares(field) {
                 out.shares_literal = true;
             } else {
@@ -1597,6 +1637,34 @@ impl PidSlot {
     #[inline]
     pub fn set_native_origin_slot(&self, slot: u16) {
         self.native_origin_slot.store(slot, Ordering::Release);
+    }
+
+    /// Records the spawning parent PID word (`0` if root/unlinked) for `process_info(Pid, parent)`.
+    #[inline]
+    pub fn set_parent_pid(&self, parent: RawWord) {
+        self.parent_pid.store(parent.0, Ordering::Release);
+    }
+
+    /// Returns the spawning parent PID if recorded (`None` when `0`, i.e. root process).
+    #[inline]
+    #[must_use]
+    pub fn parent_pid(&self) -> Option<RawWord> {
+        let raw = self.parent_pid.load(Ordering::Acquire);
+        (raw != 0).then_some(RawWord(raw))
+    }
+
+    /// Returns whether `message_queue_data` is `off_heap` (`false` = OTP 29 default `on_heap`).
+    #[inline]
+    #[must_use]
+    pub fn is_off_heap_message_queue(&self) -> bool {
+        self.off_heap_message_queue.load(Ordering::Acquire)
+    }
+
+    /// Updates `message_queue_data` (`true` = `off_heap`, `false` = `on_heap`) and returns the
+    /// previous setting.
+    #[inline]
+    pub fn set_off_heap_message_queue(&self, off_heap: bool) -> bool {
+        self.off_heap_message_queue.swap(off_heap, Ordering::AcqRel)
     }
 
     /// Reads the `OriginAlloc` `u16` slot bound to this process (`0` if BEAM/unattributed).
@@ -6543,5 +6611,111 @@ mod message_copy_tests {
             cur = receiver.young[cur.ptr_index() + 1];
         }
         assert_eq!(cur, RawWord::nil());
+    }
+
+    #[test]
+    fn boxed_closure_with_boxed_free_vars_detaches_and_rejects_overflow() {
+        let mut sender = RegionOwner::with_capacity(64, 0);
+        let tup_idx = sender.alloc_young(3);
+        sender.young[tup_idx] = RawWord::tuple_header(2);
+        sender.young[tup_idx + 1] = RawWord::small(11);
+        sender.young[tup_idx + 2] = RawWord::small(22);
+        let boxed_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, tup_idx);
+
+        // 5-word closure (`hdr`, `target`, `boxed_tup`, `77`, `88`) spills to `ProcessSlab`.
+        let closure_flags = dreamvm_core_word::CLOSURE_FLAG_HAS_MOD_ID;
+        let closure_packed = (1u64 << 32) | 7u64;
+        let c_idx = sender.alloc_young(5);
+        sender.young[c_idx] = RawWord::closure_header(3, closure_flags);
+        sender.young[c_idx + 1] = RawWord(closure_packed);
+        sender.young[c_idx + 2] = boxed_tup;
+        sender.young[c_idx + 3] = RawWord::small(77);
+        sender.young[c_idx + 4] = RawWord::small(88);
+        let slab_closure = RawWord::direct(TAG_BOXED, SPACE_YOUNG, c_idx);
+
+        // 3-word closure capturing an immediate (`try_detach_inline_4` fast path).
+        let c_small_idx = sender.alloc_young(3);
+        sender.young[c_small_idx] = RawWord::closure_header(1, closure_flags);
+        sender.young[c_small_idx + 1] = RawWord(closure_packed);
+        sender.young[c_small_idx + 2] = RawWord::small(99);
+        let inline_closure = RawWord::direct(TAG_BOXED, SPACE_YOUNG, c_small_idx);
+
+        let det_slab = DetachedTerm::from_owner(&mut sender, slab_closure);
+        let det_slab_shared = DetachedTerm::from_owner_sharing_literals(&mut sender, slab_closure);
+        let det_inline = DetachedTerm::from_owner(&mut sender, inline_closure);
+        assert!(matches!(
+            det_inline,
+            DetachedTerm::InlineWords { len: 3, .. }
+        ));
+
+        for det in [det_slab, det_slab_shared] {
+            let mut receiver = RegionOwner::with_capacity(32, 0);
+            let _offset = receiver.alloc_young(5);
+            let mat = det.materialize_message(&mut receiver);
+            assert_eq!(mat.tag(), TAG_BOXED);
+            assert_eq!(mat.ptr_space(), SPACE_YOUNG);
+            let mc = mat.ptr_index();
+            assert_eq!(
+                receiver.young[mc],
+                RawWord::closure_header(3, closure_flags)
+            );
+            assert_eq!(receiver.young[mc + 1].0, closure_packed);
+            let captured = receiver.young[mc + 2];
+            assert_eq!(captured.tag(), TAG_TUPLE);
+            assert_eq!(captured.ptr_space(), SPACE_YOUNG);
+            assert_eq!(
+                receiver.young[captured.ptr_index() + 1].as_small(),
+                Some(11)
+            );
+            assert_eq!(
+                receiver.young[captured.ptr_index() + 2].as_small(),
+                Some(22)
+            );
+            assert_eq!(receiver.young[mc + 3].as_small(), Some(77));
+            assert_eq!(receiver.young[mc + 4].as_small(), Some(88));
+        }
+
+        let mut receiver2 = RegionOwner::with_capacity(32, 0);
+        let _offset = receiver2.alloc_young(4);
+        let mat2 = det_inline.materialize_message(&mut receiver2);
+        assert_eq!(mat2.tag(), TAG_BOXED);
+        assert_eq!(receiver2.young[mat2.ptr_index() + 2].as_small(), Some(99));
+
+        // Unmaterialized `TAG_OVERFLOW` pointers on `RegionOwner` must fail cleanly as `MalformedTerm`
+        // (neither copied into `InlineWords` nor aliased as `SPACE_LITERAL`).
+        let ov_closure = RawWord::overflow_ref(TAG_BOXED, 0);
+        assert!(matches!(
+            DetachedTerm::try_from_owner(&mut sender, ov_closure),
+            Err(MalformedTerm)
+        ));
+        let wrap_idx = sender.alloc_young(2);
+        sender.young[wrap_idx] = RawWord::tuple_header(1);
+        sender.young[wrap_idx + 1] = RawWord::overflow_ref(TAG_CONS, 0);
+        let ov_wrap = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, wrap_idx);
+        assert!(matches!(
+            DetachedTerm::try_from_owner(&mut sender, ov_wrap),
+            Err(MalformedTerm)
+        ));
+        assert!(matches!(
+            DetachedTerm::detach(&mut sender, ov_wrap, true),
+            Err(MalformedTerm)
+        ));
+    }
+
+    #[test]
+    fn pid_slot_parent_and_message_queue_data_reset_across_reuse() {
+        let slot = PidSlot::new_empty();
+        assert_eq!(slot.parent_pid(), None);
+        assert!(!slot.is_off_heap_message_queue());
+
+        let parent = RawWord::local_pid(0, 1, 7);
+        slot.set_parent_pid(parent);
+        assert_eq!(slot.parent_pid(), Some(parent));
+        assert!(!slot.set_off_heap_message_queue(true));
+        assert!(slot.is_off_heap_message_queue());
+
+        slot.activate(2);
+        assert_eq!(slot.parent_pid(), None);
+        assert!(!slot.is_off_heap_message_queue());
     }
 }

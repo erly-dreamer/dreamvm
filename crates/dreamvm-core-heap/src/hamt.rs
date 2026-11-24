@@ -21,13 +21,14 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use dreamvm_core_word::{
-    BrandWord, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
-    TAG_TUPLE,
+    BrandWord, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
+    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::ProcWordVec;
+use crate::compare::{ClosureHashParts, closure_hash_parts};
 use crate::etf_wire::RawWordSource;
 use crate::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
@@ -475,6 +476,17 @@ pub fn binary_key_hash(bytes: &[u8]) -> u64 {
 /// Zero-transcode 64-bit value hash for DREAM's 32-way CHAMP `HAMT`.
 #[inline]
 pub fn dream_map_hash64(src: &impl RawWordSource, key: RawWord) -> u64 {
+    dream_map_hash64_with_funs(src, key, None)
+}
+
+/// Zero-transcode 64-bit value hash for DREAM's 32-way CHAMP `HAMT`, resolving local
+/// closures through `funs` when present.
+#[inline]
+pub fn dream_map_hash64_with_funs(
+    src: &impl RawWordSource,
+    key: RawWord,
+    funs: Option<&FunIdentityTable>,
+) -> u64 {
     if (key.0 & 0b110) == 0 {
         return splitmix64(key.0);
     }
@@ -523,7 +535,7 @@ pub fn dream_map_hash64(src: &impl RawWordSource, key: RawWord) -> u64 {
             _ => {}
         }
     }
-    dream_map_hash64_compound(src, key)
+    dream_map_hash64_compound(src, key, funs)
 }
 
 #[derive(Clone, Copy)]
@@ -582,7 +594,11 @@ struct MapHashFrame {
 
 #[inline(never)]
 #[cold]
-fn dream_map_hash64_compound(src: &impl RawWordSource, root: RawWord) -> u64 {
+fn dream_map_hash64_compound(
+    src: &impl RawWordSource,
+    root: RawWord,
+    funs: Option<&FunIdentityTable>,
+) -> u64 {
     let mut stack = HashStack::new();
     let mut map_frames: Vec<MapHashFrame> = Vec::new();
     let mut state = 0x517C_C1B7_2722_0A95u64;
@@ -797,13 +813,35 @@ fn dream_map_hash64_compound(src: &impl RawWordSource, root: RawWord) -> u64 {
                                 });
                             }
                             HDR_CLOSURE => {
-                                let env_len = RawWord::header_payload(hdr);
                                 state = mix_step(state, HASH_TAG_CLOSURE);
-                                state = mix_step(state, hdr);
-                                state = mix_step(state, tail.get(1).map_or(0, |w| w.0));
-                                if let Some(env_words) = tail.get(2..2 + env_len) {
-                                    for &e in env_words.iter().rev() {
-                                        stack.push(HashWork::Term(e));
+                                match closure_hash_parts(tail, funs) {
+                                    ClosureHashParts::Ext { packed, arity } => {
+                                        state = mix_step(state, 1);
+                                        state = mix_step(state, packed);
+                                        state = mix_step(state, arity);
+                                    }
+                                    ClosureHashParts::Local {
+                                        module_atom,
+                                        index,
+                                        old_uniq,
+                                        env,
+                                    } => {
+                                        state = mix_step(state, 2);
+                                        state = mix_step(state, u64::from(module_atom));
+                                        state = mix_step(state, index as u64);
+                                        state = mix_step(state, old_uniq as u64);
+                                        state = mix_step(state, env.len() as u64);
+                                        for &e in env.iter().rev() {
+                                            stack.push(HashWork::Term(e));
+                                        }
+                                    }
+                                    ClosureHashParts::Raw { hdr, packed, env } => {
+                                        state = mix_step(state, 3);
+                                        state = mix_step(state, hdr);
+                                        state = mix_step(state, packed);
+                                        for &e in env.iter().rev() {
+                                            stack.push(HashWork::Term(e));
+                                        }
                                     }
                                 }
                             }

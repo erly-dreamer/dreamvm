@@ -12,12 +12,12 @@ use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FunIdentityTable,
-    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
-    NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
-    TAG_TUPLE, local_fun_entry,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
+    EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable,
+    NodeSlot, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE, local_fun_entry,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -100,7 +100,24 @@ pub fn beam_eq_exact(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
     if (a.0 & TAG_MASK) != (b.0 & TAG_MASK) || !a.is_direct_ptr() {
         return false;
     }
-    beam_eq_exact_turn_slow(read, a, b)
+    beam_eq_exact_turn_slow(read, a, b, None)
+}
+
+/// Exact structural equality (`=:=`) resolving local closures via `AtomTable::fun_table()`.
+#[inline(always)]
+pub fn beam_eq_exact_with_atom_table(
+    read: TurnRead<'_, '_>,
+    tables: Option<&AtomTable>,
+    a: RawWord,
+    b: RawWord,
+) -> bool {
+    if a.0 == b.0 {
+        return true;
+    }
+    if (a.0 & TAG_MASK) != (b.0 & TAG_MASK) || !a.is_direct_ptr() {
+        return false;
+    }
+    beam_eq_exact_turn_slow(read, a, b, tables)
 }
 
 /// Exported `--emit=asm` verification seam for `beam_eq_exact` fast-path codegen.
@@ -176,7 +193,24 @@ pub fn beam_eq_exact_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool
     if heap.ptr_tag(a).is_none() || heap.ptr_tag(a) != heap.ptr_tag(b) {
         return false;
     }
-    beam_eq_exact_heap_slow(heap, a, b)
+    beam_eq_exact_heap_slow(heap, a, b, None)
+}
+
+/// Exact structural equality (`=:=`) inside a BIF (`HeapMut`) resolving local closures via `AtomTable::fun_table()`.
+#[inline]
+pub fn beam_eq_exact_in_heap_with_atom_table(
+    heap: &HeapMut<'_>,
+    tables: Option<&AtomTable>,
+    a: RawWord,
+    b: RawWord,
+) -> bool {
+    if a.0 == b.0 {
+        return true;
+    }
+    if heap.ptr_tag(a).is_none() || heap.ptr_tag(a) != heap.ptr_tag(b) {
+        return false;
+    }
+    beam_eq_exact_heap_slow(heap, a, b, tables)
 }
 
 /// Arithmetic-coercing structural equality (`==`) inside a BIF (`HeapMut`), including `TAG_OVERFLOW`.
@@ -229,6 +263,23 @@ pub(crate) fn beam_eq_exact_cross<'a, 'b, SA: CompareSource<'a>, SB: CompareSour
     sb: SB,
     b: RawWord,
 ) -> bool {
+    beam_eq_exact_cross_with_atom_table(sa, a, sb, b, None)
+}
+
+/// Crate-internal cross-source exact structural equality (`=:=`) resolving local closures via `AtomTable`.
+#[inline(always)]
+pub(crate) fn beam_eq_exact_cross_with_atom_table<
+    'a,
+    'b,
+    SA: CompareSource<'a>,
+    SB: CompareSource<'b>,
+>(
+    sa: SA,
+    a: RawWord,
+    sb: SB,
+    b: RawWord,
+    tables: Option<&AtomTable>,
+) -> bool {
     let pa = sa.ptr_tag(a);
     let pb = sb.ptr_tag(b);
     if pa.is_none() && pb.is_none() {
@@ -237,7 +288,7 @@ pub(crate) fn beam_eq_exact_cross<'a, 'b, SA: CompareSource<'a>, SB: CompareSour
     if pa != pb {
         return false;
     }
-    beam_eq_exact_cross_slow(sa, a, sb, b)
+    beam_eq_exact_cross_slow(sa, a, sb, b, tables)
 }
 
 #[cold]
@@ -247,9 +298,10 @@ fn beam_eq_exact_cross_slow<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>
     a: RawWord,
     sb: SB,
     b: RawWord,
+    tables: Option<&AtomTable>,
 ) -> bool {
     cold_path();
-    beam_eq_exact_generic::<false, SA, SB>(sa, a, sb, b)
+    beam_eq_exact_generic::<false, SA, SB>(sa, a, sb, b, tables)
 }
 
 /// Crate-internal cross-source OTP 29 total term comparison across distinct slabs.
@@ -286,16 +338,26 @@ fn beam_cmp_cross_slow<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>
 
 #[cold]
 #[inline(never)]
-fn beam_eq_exact_turn_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
+fn beam_eq_exact_turn_slow(
+    read: TurnRead<'_, '_>,
+    a: RawWord,
+    b: RawWord,
+    tables: Option<&AtomTable>,
+) -> bool {
     cold_path();
-    beam_eq_exact_generic::<true, _, _>(&read, a, &read, b)
+    beam_eq_exact_generic::<true, _, _>(&read, a, &read, b, tables)
 }
 
 #[cold]
 #[inline(never)]
-fn beam_eq_exact_heap_slow(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
+fn beam_eq_exact_heap_slow(
+    heap: &HeapMut<'_>,
+    a: RawWord,
+    b: RawWord,
+    tables: Option<&AtomTable>,
+) -> bool {
     cold_path();
-    beam_eq_exact_generic::<true, _, _>(heap, a, heap, b)
+    beam_eq_exact_generic::<true, _, _>(heap, a, heap, b, tables)
 }
 
 #[cold]
@@ -367,6 +429,7 @@ fn beam_eq_exact_generic<
     a: RawWord,
     sb: SB,
     b: RawWord,
+    tables: Option<&AtomTable>,
 ) -> bool {
     let mut stack: Vec<(RawWord, RawWord)> = Vec::new();
     let mut cur_a = a;
@@ -580,16 +643,40 @@ fn beam_eq_exact_generic<
                         }
                         if !pa.is_empty() {
                             if pa.len() > 1 {
-                                pa.sort_by(|(ka, _), (kb, _)| {
-                                    beam_cmp_generic::<true, SA, SA>(
-                                        sa, *ka, sa, *kb, true, None, None,
-                                    )
-                                });
-                                pb.sort_by(|(ka, _), (kb, _)| {
-                                    beam_cmp_generic::<true, SB, SB>(
-                                        sb, *ka, sb, *kb, true, None, None,
-                                    )
-                                });
+                                fn sort_map_keys<'src, S: CompareSource<'src>>(
+                                    src: S,
+                                    pairs: &mut [(RawWord, RawWord)],
+                                    tables: Option<&AtomTable>,
+                                ) {
+                                    match tables {
+                                        Some(tbl) => tbl.with_read_slice(|slice| {
+                                            let resolver = |id: u32| {
+                                                slice
+                                                    .get(id as usize)
+                                                    .map(String::as_str)
+                                                    .unwrap_or("")
+                                            };
+                                            pairs.sort_by(|(ka, _), (kb, _)| {
+                                                beam_cmp_generic::<true, S, S>(
+                                                    src,
+                                                    *ka,
+                                                    src,
+                                                    *kb,
+                                                    true,
+                                                    Some(&resolver),
+                                                    tables,
+                                                )
+                                            });
+                                        }),
+                                        None => pairs.sort_by(|(ka, _), (kb, _)| {
+                                            beam_cmp_generic::<true, S, S>(
+                                                src, *ka, src, *kb, true, None, None,
+                                            )
+                                        }),
+                                    }
+                                }
+                                sort_map_keys(sa, &mut pa, tables);
+                                sort_map_keys(sb, &mut pb, tables);
                             }
                             for (&(_, va), &(_, vb)) in pa.iter().zip(pb.iter()).rev() {
                                 if !words_trivially_same::<SAME_SRC, SA, SB>(sa, va, sb, vb) {
@@ -604,16 +691,35 @@ fn beam_eq_exact_generic<
                         }
                     }
                     (HDR_CLOSURE, HDR_CLOSURE) => {
-                        if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
-                            return false;
-                        }
-                        let len = RawWord::header_payload(ha.0);
-                        let (Some(ea), Some(eb)) = (ta.get(2..2 + len), tb.get(2..2 + len)) else {
-                            return false;
-                        };
-                        for (&xa, &xb) in ea.iter().zip(eb.iter()).rev() {
-                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
-                                stack.push((xa, xb));
+                        match closures_eq_head(ta, tb, tables.and_then(AtomTable::fun_table)) {
+                            ClosureEq::Equal => {}
+                            ClosureEq::NotEqual => return false,
+                            ClosureEq::CheckWireUniq {
+                                uniq_a,
+                                uniq_b,
+                                env_a,
+                                env_b,
+                            } => {
+                                let (Some(ba), Some(bb)) =
+                                    (extract_bitstring(sa, uniq_a), extract_bitstring(sb, uniq_b))
+                                else {
+                                    return false;
+                                };
+                                if !ba.eq_exact(&bb) {
+                                    return false;
+                                }
+                                for (&xa, &xb) in env_a.iter().zip(env_b.iter()).rev() {
+                                    if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                        stack.push((xa, xb));
+                                    }
+                                }
+                            }
+                            ClosureEq::PushEnv(ea, eb) => {
+                                for (&xa, &xb) in ea.iter().zip(eb.iter()).rev() {
+                                    if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                        stack.push((xa, xb));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1056,6 +1162,155 @@ fn beam_cmp_generic<
 enum ClosureCmp<'a, 'b> {
     Done(Ordering),
     PushEnv(&'a [RawWord], &'b [RawWord]),
+}
+
+/// Shared crate-internal `=:=` head check for two `HDR_CLOSURE` boxed objects.
+pub(crate) enum ClosureEq<'a, 'b> {
+    Equal,
+    NotEqual,
+    CheckWireUniq {
+        uniq_a: RawWord,
+        uniq_b: RawWord,
+        env_a: &'a [RawWord],
+        env_b: &'b [RawWord],
+    },
+    PushEnv(&'a [RawWord], &'b [RawWord]),
+}
+
+#[inline]
+pub(crate) fn closures_eq_head<'a, 'b>(
+    ta: &'a [RawWord],
+    tb: &'b [RawWord],
+    funs: Option<&FunIdentityTable>,
+) -> ClosureEq<'a, 'b> {
+    let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
+        return ClosureEq::NotEqual;
+    };
+    let flags_a = HeaderWord(ha.0).flags();
+    let flags_b = HeaderWord(hb.0).flags();
+    let ext_a = (flags_a & CLOSURE_FLAG_EXT_FUN) != 0;
+    let ext_b = (flags_b & CLOSURE_FLAG_EXT_FUN) != 0;
+    if ext_a != ext_b {
+        return ClosureEq::NotEqual;
+    }
+    if ext_a {
+        return if ha.0 == hb.0 && ta.get(1) == tb.get(1) && ta.get(2) == tb.get(2) {
+            ClosureEq::Equal
+        } else {
+            ClosureEq::NotEqual
+        };
+    }
+    let nat_a = (flags_a & CLOSURE_FLAG_NATIVE_FUN) != 0;
+    let nat_b = (flags_b & CLOSURE_FLAG_NATIVE_FUN) != 0;
+    if nat_a != nat_b {
+        return ClosureEq::NotEqual;
+    }
+    if nat_a {
+        if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
+            return ClosureEq::NotEqual;
+        }
+        let len = RawWord::header_payload(ha.0);
+        let (Some(ea), Some(eb)) = (ta.get(2..2 + len), tb.get(2..2 + len)) else {
+            return ClosureEq::NotEqual;
+        };
+        return if ea.is_empty() {
+            ClosureEq::Equal
+        } else {
+            ClosureEq::PushEnv(ea, eb)
+        };
+    }
+    if let (Some(ea_id), Some(eb_id)) = (local_fun_entry(ta, funs), local_fun_entry(tb, funs)) {
+        if ea_id.module_atom != eb_id.module_atom
+            || ea_id.index != eb_id.index
+            || ea_id.old_uniq != eb_id.old_uniq
+            || ea_id.env_len != eb_id.env_len
+        {
+            return ClosureEq::NotEqual;
+        }
+        let (Some(env_a), Some(env_b)) = (
+            ta.get(ea_id.env_start..ea_id.env_start + ea_id.env_len),
+            tb.get(eb_id.env_start..eb_id.env_start + eb_id.env_len),
+        ) else {
+            return ClosureEq::NotEqual;
+        };
+        if (flags_a & CLOSURE_FLAG_WIRE_FUN) != 0 && (flags_b & CLOSURE_FLAG_WIRE_FUN) != 0 {
+            let (Some(&uniq_a), Some(&uniq_b)) = (ta.get(4), tb.get(4)) else {
+                return ClosureEq::NotEqual;
+            };
+            return ClosureEq::CheckWireUniq {
+                uniq_a,
+                uniq_b,
+                env_a,
+                env_b,
+            };
+        }
+        return if env_a.is_empty() {
+            ClosureEq::Equal
+        } else {
+            ClosureEq::PushEnv(env_a, env_b)
+        };
+    }
+    if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
+        return ClosureEq::NotEqual;
+    }
+    let len = RawWord::header_payload(ha.0);
+    let (Some(ea), Some(eb)) = (ta.get(2..2 + len), tb.get(2..2 + len)) else {
+        return ClosureEq::NotEqual;
+    };
+    if ea.is_empty() {
+        ClosureEq::Equal
+    } else {
+        ClosureEq::PushEnv(ea, eb)
+    }
+}
+
+/// Canonical components hashed for `HDR_CLOSURE` across HAMT and ETS.
+pub(crate) enum ClosureHashParts<'a> {
+    Ext {
+        packed: u64,
+        arity: u64,
+    },
+    Local {
+        module_atom: u32,
+        index: i32,
+        old_uniq: i32,
+        env: &'a [RawWord],
+    },
+    Raw {
+        hdr: u64,
+        packed: u64,
+        env: &'a [RawWord],
+    },
+}
+
+#[inline]
+pub(crate) fn closure_hash_parts<'a>(
+    tail: &'a [RawWord],
+    funs: Option<&FunIdentityTable>,
+) -> ClosureHashParts<'a> {
+    let hdr = tail.first().map_or(0, |w| w.0);
+    let flags = HeaderWord(hdr).flags();
+    let packed = tail.get(1).map_or(0, |w| w.0);
+    if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+        return ClosureHashParts::Ext {
+            packed,
+            arity: tail.get(2).map_or(0, |w| w.0),
+        };
+    }
+    if (flags & CLOSURE_FLAG_NATIVE_FUN) == 0
+        && let Some(entry) = local_fun_entry(tail, funs)
+        && let Some(env) = tail.get(entry.env_start..entry.env_start + entry.env_len)
+    {
+        return ClosureHashParts::Local {
+            module_atom: entry.module_atom,
+            index: entry.index,
+            old_uniq: entry.old_uniq.unwrap_or(0),
+            env,
+        };
+    }
+    let env_len = RawWord::header_payload(hdr);
+    let env = tail.get(2..2 + env_len).unwrap_or(&[]);
+    ClosureHashParts::Raw { hdr, packed, env }
 }
 
 /// The node a pid, port or reference belongs to: this VM, or a slot of its node table.

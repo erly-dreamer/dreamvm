@@ -3007,6 +3007,42 @@ pub fn exchange_pdict_entry(
     previous.map(|word| DetachedTerm::from_owner(heap, word))
 }
 
+impl SavedCall {
+    /// Maximum ring-buffer depth accepted by `process_flag(save_calls, N)` in OTP 29 (`0..=10000`).
+    pub const MAX_SAVE_CALLS: u16 = 10_000;
+}
+
+impl ColdSuspendedState {
+    /// Sets `process_flag(save_calls, depth)`, returning the previous depth or `None` when
+    /// `depth > SavedCall::MAX_SAVE_CALLS`. Setting `0` clears recorded calls as OTP does.
+    pub fn set_save_calls(&mut self, depth: u16) -> Option<u16> {
+        if depth > SavedCall::MAX_SAVE_CALLS {
+            return None;
+        }
+        let prev = core::mem::replace(&mut self.save_calls, depth);
+        if depth == 0 {
+            self.last_calls.clear();
+        } else {
+            while self.last_calls.len() > usize::from(depth) {
+                self.last_calls.pop_front();
+            }
+        }
+        Some(prev)
+    }
+
+    /// Records `call` into the bounded `save_calls` ring buffer when `self.save_calls > 0`.
+    #[inline]
+    pub fn record_saved_call(&mut self, call: SavedCall) {
+        if self.save_calls == 0 {
+            return;
+        }
+        if self.last_calls.len() >= usize::from(self.save_calls) {
+            self.last_calls.pop_front();
+        }
+        self.last_calls.push_back(call);
+    }
+}
+
 /// Delivers `payload` to an off-heap message queue directly onto `heap`.
 pub fn deliver_to_off_heap_queue(heap: &mut RegionOwner, payload: DetachedTerm) -> RawWord {
     payload.materialize_message(heap)
@@ -5422,5 +5458,23 @@ mod tests {
             Err(CooperativePolicyImmutableError)
         );
         assert!(coop.is_cooperative());
+    }
+
+    #[test]
+    fn cold_save_calls_validates_bounds_and_rings_oldest_entries() {
+        let mut cold = ColdSuspendedState::new_empty();
+        assert_eq!(cold.save_calls, 0);
+        assert_eq!(cold.set_save_calls(SavedCall::MAX_SAVE_CALLS + 1), None);
+        assert_eq!(cold.set_save_calls(2), Some(0));
+
+        cold.record_saved_call(SavedCall::Send);
+        cold.record_saved_call(SavedCall::Receive);
+        cold.record_saved_call(SavedCall::Timeout);
+        assert_eq!(cold.last_calls.len(), 2);
+        assert_eq!(cold.last_calls[0], SavedCall::Receive);
+        assert_eq!(cold.last_calls[1], SavedCall::Timeout);
+
+        assert_eq!(cold.set_save_calls(0), Some(2));
+        assert!(cold.last_calls.is_empty());
     }
 }

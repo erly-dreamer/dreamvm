@@ -17,13 +17,23 @@ use dreamvm_core_heap::binary::{
 use dreamvm_core_heap::compare::{
     beam_cmp, beam_cmp_in_heap, beam_cmp_in_heap_with_atom_table, beam_cmp_probe,
     beam_cmp_with_atom_table, beam_eq_arith, beam_eq_arith_in_heap, beam_eq_exact,
-    beam_eq_exact_in_heap, beam_eq_exact_probe,
+    beam_eq_exact_in_heap, beam_eq_exact_in_heap_with_atom_table, beam_eq_exact_probe,
+    beam_eq_exact_with_atom_table,
+};
+use dreamvm_core_heap::etf_wire::etf_term_eq_exact_with_funs;
+use dreamvm_core_heap::ets_full::{
+    EtsTable, EtsTableType, hash_term_exact, hash_term_exact_with_funs,
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
-use dreamvm_core_heap::hamt::map_put_raw;
+use dreamvm_core_heap::hamt::{
+    alloc_empty_hamt_raw, dream_map_hash64, dream_map_hash64_with_funs, hamt_get_in_heap,
+    hamt_insert_raw, map_put_raw,
+};
+use dreamvm_core_heap::portable_hash::phash2_turn_read;
 use dreamvm_core_heap::{HeapErr, HeapMut, RegionOwner};
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_SUBTAG_MASK, HeaderSubtag,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID, CLOSURE_FLAG_WIRE_FUN,
+    ERR_SENTINEL_TAG, FunIdentity, FunIdentityTable, HDR_BIG_INT, HDR_SUBTAG_MASK, HeaderSubtag,
     HeaderWord, RawWord, SMALL_MAX, SMALL_MIN, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
     TAG_FORWARD, TAG_OVERFLOW, TAG_SMALL,
 };
@@ -1579,6 +1589,180 @@ fn cross_node_pid_serial_number_node_creation_order_matches_live_otp29() {
                 nodes.local().is_none(),
                 "comparing terms must not mutate NodeIdentityTable::local"
             );
+        })
+        .unwrap();
+}
+
+#[test]
+fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
+    use std::sync::Arc;
+
+    let atoms = Arc::new(AtomTable::new());
+    let funs = Arc::new(FunIdentityTable::default());
+    let mod_atom = atoms.intern("fun_eq_mod");
+    let mod_id = 42u32;
+    let lambda_idx = 1u32;
+    let index = 7i32;
+    let old_uniq = 123_456i32;
+    funs.record(
+        mod_id,
+        FunIdentity {
+            module_atom: mod_atom,
+            lambdas: vec![(0, 111), (index, old_uniq)].into(),
+        },
+    );
+    atoms.attach_fun_table(funs);
+
+    let mut owner = RegionOwner::with_capacity(256, 0);
+    let mut loaded_fun = RawWord::nil();
+    let mut wire_fun_a = RawWord::nil();
+    let mut wire_fun_diff_creator = RawWord::nil();
+    let mut wire_fun_diff_uniq = RawWord::nil();
+    let mut wire_fun_diff_env = RawWord::nil();
+
+    owner
+        .with_heap_mut(|heap| {
+            let env_a = heap.alloc_tuple(&[RawWord::small(10), RawWord::small(20)]);
+            let env_b = heap.alloc_tuple(&[RawWord::small(10), RawWord::small(20)]);
+            let env_c = heap.alloc_tuple(&[RawWord::small(10), RawWord::small(21)]);
+
+            let packed_loaded = (u64::from(lambda_idx) << 32) | u64::from(mod_id);
+            loaded_fun = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, packed_loaded, &[env_a]);
+
+            let alloc_wire = |heap: &mut HeapMut<'_>,
+                              arity: u8,
+                              old_idx: i32,
+                              uniq_bytes: &[u8],
+                              creator: RawWord,
+                              env: RawWord| {
+                let uniq_bin = alloc_binary_raw(heap, uniq_bytes);
+                let packed = (u64::from(index as u32) << 32) | u64::from(mod_atom);
+                let meta0 = RawWord::small((i64::from(arity) << 32) | i64::from(old_idx as u32));
+                let meta1 = RawWord::small(i64::from(old_uniq));
+                heap.alloc_closure(
+                    CLOSURE_FLAG_WIRE_FUN,
+                    packed,
+                    &[meta0, meta1, uniq_bin, creator, env],
+                )
+            };
+
+            let uniq1 = [0x11u8; 16];
+            let uniq2 = [0x22u8; 16];
+            wire_fun_a = alloc_wire(heap, 1, 0, &uniq1, RawWord::local_pid(0, 1, 1), env_b);
+            wire_fun_diff_creator =
+                alloc_wire(heap, 1, 9, &uniq1, RawWord::local_pid(0, 1, 99), env_a);
+            wire_fun_diff_uniq = alloc_wire(heap, 1, 0, &uniq2, RawWord::local_pid(0, 1, 1), env_b);
+            wire_fun_diff_env = alloc_wire(heap, 1, 0, &uniq1, RawWord::local_pid(0, 1, 1), env_c);
+
+            // 1. Two `WIRE_FUN`s differing only in `creator_pid` / `old_index` are `=:=` even without `AtomTable`.
+            assert!(beam_eq_exact_in_heap(
+                heap,
+                wire_fun_a,
+                wire_fun_diff_creator
+            ));
+            assert!(etf_term_eq_exact_with_funs(
+                &*heap,
+                None,
+                wire_fun_a,
+                wire_fun_diff_creator
+            ));
+            assert_eq!(
+                dream_map_hash64(&*heap, wire_fun_a),
+                dream_map_hash64(&*heap, wire_fun_diff_creator)
+            );
+            assert_eq!(
+                hash_term_exact(&*heap, wire_fun_a),
+                hash_term_exact(&*heap, wire_fun_diff_creator)
+            );
+
+            // 2. Different `uniq` or different captured free variables are `=/=`.
+            assert!(!beam_eq_exact_in_heap(heap, wire_fun_a, wire_fun_diff_uniq));
+            assert!(!etf_term_eq_exact_with_funs(
+                &*heap,
+                None,
+                wire_fun_a,
+                wire_fun_diff_uniq
+            ));
+            assert!(!beam_eq_exact_in_heap(heap, wire_fun_a, wire_fun_diff_env));
+
+            // 3. Loaded `HAS_MOD_ID` closure and decoded `WIRE_FUN` match when `AtomTable::fun_table()` is supplied.
+            assert!(beam_eq_exact_in_heap_with_atom_table(
+                heap,
+                Some(&atoms),
+                loaded_fun,
+                wire_fun_a
+            ));
+            assert!(etf_term_eq_exact_with_funs(
+                &*heap,
+                atoms.fun_table(),
+                loaded_fun,
+                wire_fun_a
+            ));
+            assert_eq!(
+                dream_map_hash64_with_funs(&*heap, loaded_fun, atoms.fun_table()),
+                dream_map_hash64_with_funs(&*heap, wire_fun_a, atoms.fun_table())
+            );
+            assert_eq!(
+                hash_term_exact_with_funs(&*heap, loaded_fun, atoms.fun_table()),
+                hash_term_exact_with_funs(&*heap, wire_fun_a, atoms.fun_table())
+            );
+
+            // 4. HAMT lookup of `wire_fun_diff_creator` finds entry inserted under `wire_fun_a`.
+            let empty_hamt = alloc_empty_hamt_raw(heap);
+            let h1 = hamt_insert_raw(heap, empty_hamt, wire_fun_a, RawWord::small(777)).unwrap();
+            assert_eq!(
+                hamt_get_in_heap(heap, h1, wire_fun_diff_creator),
+                Ok(RawWord::small(777))
+            );
+            assert!(hamt_get_in_heap(heap, h1, wire_fun_diff_uniq).is_err());
+
+            // 5. ETS Set / Bag / OrderedSet find `wire_fun_a` when inserted as `loaded_fun`!
+            for table_type in [
+                EtsTableType::Set,
+                EtsTableType::Bag,
+                EtsTableType::OrderedSet,
+            ] {
+                let tab = EtsTable::with_atoms(table_type, 1, Arc::clone(&atoms)).unwrap();
+                let row_loaded = heap.alloc_tuple(&[loaded_fun, RawWord::small(42)]);
+                tab.insert_in_heap(heap, row_loaded).unwrap();
+                assert!(
+                    tab.member_in_heap(heap, wire_fun_a),
+                    "ETS {table_type:?} must match wire_fun against loaded fun"
+                );
+                assert!(
+                    tab.member_in_heap(heap, wire_fun_diff_creator),
+                    "ETS {table_type:?} must match wire_fun with different creator"
+                );
+                let elem = tab.lookup_element_in_heap(heap, wire_fun_a, 2).unwrap();
+                if table_type == EtsTableType::Bag {
+                    assert_eq!(elem.tag(), TAG_CONS);
+                    assert_eq!(heap.young[elem.ptr_index()], RawWord::small(42));
+                    assert_eq!(heap.young[elem.ptr_index() + 1], RawWord::nil());
+                } else {
+                    assert_eq!(elem, RawWord::small(42));
+                }
+                assert!(tab.delete_key_in_heap(heap, wire_fun_a));
+                assert!(!tab.member_in_heap(heap, loaded_fun));
+            }
+        })
+        .unwrap();
+
+    // 6. `TurnRead` `beam_eq_exact`, `beam_eq_exact_with_atom_table`, and `phash2`.
+    owner
+        .with_turn_read(RawWord::nil(), |read, _| {
+            assert!(beam_eq_exact(*read, wire_fun_a, wire_fun_diff_creator));
+            assert!(!beam_eq_exact(*read, wire_fun_a, wire_fun_diff_uniq));
+            assert!(beam_eq_exact_with_atom_table(
+                *read,
+                Some(&atoms),
+                loaded_fun,
+                wire_fun_a
+            ));
+            let h_loaded = phash2_turn_read(read, &atoms, loaded_fun).unwrap();
+            let h_wire = phash2_turn_read(read, &atoms, wire_fun_a).unwrap();
+            let h_wire_diff = phash2_turn_read(read, &atoms, wire_fun_diff_creator).unwrap();
+            assert_eq!(h_loaded, h_wire);
+            assert_eq!(h_wire, h_wire_diff);
         })
         .unwrap();
 }

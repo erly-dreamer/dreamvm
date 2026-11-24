@@ -13,18 +13,19 @@ use std::sync::Arc;
 
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
-    EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_BIG_INT, HDR_CLOSURE,
-    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
-    NATIVE_FUN_WIRE_MAGIC, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
-    SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, FunIdentityTable,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG,
+    IMM_PORT_TAG, NATIVE_FUN_WIRE_MAGIC, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX,
+    SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
 use crate::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, cold_handle_header,
 };
+use crate::compare::{ClosureEq, closures_eq_head};
 use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_keys};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
@@ -853,6 +854,16 @@ pub fn collect_map_pairs_iter(
 
 /// Iterative exact structural equality (`=:=`) over `RawWordSource` (`0` Rust recursion).
 pub fn etf_term_eq_exact(src: &impl RawWordSource, a_root: RawWord, b_root: RawWord) -> bool {
+    etf_term_eq_exact_with_funs(src, None, a_root, b_root)
+}
+
+/// Iterative exact structural equality (`=:=`) over `RawWordSource`, resolving local closures via `funs`.
+pub fn etf_term_eq_exact_with_funs(
+    src: &impl RawWordSource,
+    funs: Option<&FunIdentityTable>,
+    a_root: RawWord,
+    b_root: RawWord,
+) -> bool {
     if a_root == b_root {
         return true;
     }
@@ -956,13 +967,40 @@ pub fn etf_term_eq_exact(src: &impl RawWordSource, a_root: RawWord, b_root: RawW
                 }
                 return false;
             }
-            if sa == sb && sa == HDR_CLOSURE && ha == hb {
-                let flags = ((ha.0 >> 7) & 0xFF) as u8;
-                if (flags & CLOSURE_FLAG_EXT_FUN) != 0
-                    && ta.get(1) == tb.get(1)
-                    && ta.get(2) == tb.get(2)
-                {
-                    continue;
+            if sa == sb && sa == HDR_CLOSURE {
+                match closures_eq_head(ta, tb, funs) {
+                    ClosureEq::Equal => continue,
+                    ClosureEq::NotEqual => return false,
+                    ClosureEq::CheckWireUniq {
+                        uniq_a,
+                        uniq_b,
+                        env_a,
+                        env_b,
+                    } => {
+                        let (Some(ba), Some(bb)) = (
+                            read_bitstring_data(src, uniq_a),
+                            read_bitstring_data(src, uniq_b),
+                        ) else {
+                            return false;
+                        };
+                        if ba.bit_len != bb.bit_len || cmp_bitstrings(&ba, &bb) != Ordering::Equal {
+                            return false;
+                        }
+                        for (&x, &y) in env_a.iter().zip(env_b.iter()).rev() {
+                            if x != y {
+                                stack.push((x, y));
+                            }
+                        }
+                        continue;
+                    }
+                    ClosureEq::PushEnv(ea, eb) => {
+                        for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
+                            if x != y {
+                                stack.push((x, y));
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
         }
@@ -4519,11 +4557,12 @@ fn finalize_decoded_map(
     ctx: EtfContext<'_>,
     pairs: &mut Vec<(RawWord, RawWord)>,
 ) -> Result<RawWord, EtfDecodeErr> {
+    let funs = ctx.atoms.fun_table();
     if pairs.len() > 1 {
         sort_pairs_iter(arena, Some(ctx.atoms), Some(ctx), pairs);
         for pair_win in pairs.array_windows::<2>() {
             let [(k0, _), (k1, _)] = pair_win;
-            if etf_term_eq_exact(arena, *k0, *k1) {
+            if etf_term_eq_exact_with_funs(arena, funs, *k0, *k1) {
                 return Err(EtfDecodeErr::BadArg);
             }
         }
@@ -4531,7 +4570,7 @@ fn finalize_decoded_map(
     if pairs.len() <= MAX_FLATMAP_ARITY {
         arena.alloc_flatmap(pairs)
     } else {
-        Ok(build_hamt_iter(arena, pairs))
+        Ok(build_hamt_iter_with_funs(arena, pairs, funs))
     }
 }
 
@@ -4555,9 +4594,23 @@ enum HamtBuildTask {
 /// Builds DREAM's 32-way CHAMP large-map trie over `pairs` (unique keys) without recursion
 /// and with zero `TAG_CONS` leaf allocations.
 fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -> RawWord {
+    build_hamt_iter_with_funs(arena, pairs, None)
+}
+
+fn build_hamt_iter_with_funs(
+    arena: &mut impl DecodeArena,
+    pairs: &[(RawWord, RawWord)],
+    funs: Option<&FunIdentityTable>,
+) -> RawWord {
     let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
-        .map(|&(k, v)| (crate::hamt::dream_map_hash64(arena, k), k, v))
+        .map(|&(k, v)| {
+            (
+                crate::hamt::dream_map_hash64_with_funs(arena, k, funs),
+                k,
+                v,
+            )
+        })
         .collect();
 
     let mut tasks = vec![HamtBuildTask::Build {
