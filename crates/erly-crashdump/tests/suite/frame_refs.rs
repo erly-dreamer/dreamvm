@@ -1,6 +1,8 @@
+//! Stack frame and monitor reference tests.
+
 use erly_crashdump::{StackFrame, from_bytes};
 
-const FIXTURE: &[u8] = include_bytes!("fixtures/frame-refs.dump");
+const FIXTURE: &[u8] = include_bytes!("../fixtures/frame-refs.dump");
 
 #[test]
 fn registers_follow_their_frame() {
@@ -128,7 +130,7 @@ fn reference_keys_match_external_word_order() {
 #[test]
 fn monitor_references_resolve_remote_channels() {
     use erly_crashdump::{Atom, LinkMonitorTarget, MonitorTarget, RefKey};
-    let dump = from_bytes(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    let dump = from_bytes(include_bytes!("../fixtures/frame-refs.dump")).unwrap();
     let monitors = dump.link_monitors("<0.186.0>").unwrap();
     assert_eq!(monitors.len(), 1);
     let reference = "#Ref<0.0.23811.1208664848.1816723457.166320>";
@@ -144,7 +146,7 @@ fn monitor_references_resolve_remote_channels() {
         vec![MonitorTarget::Pid(local)]
     );
     assert!(dump.link_monitors("<0.999.0>").is_none());
-    let source = std::str::from_utf8(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    let source = std::str::from_utf8(include_bytes!("../fixtures/frame-refs.dump")).unwrap();
     let source = source.replace(reference, "#Ref<5.1.2.3>").replace(
         "{to,<0.120.0>,",
         "{to,{ledger,'other@host'},#Ref<0.3.2.1>}, {to,<5.120.0>,",
@@ -195,7 +197,7 @@ fn monitor_references_resolve_remote_channels() {
 #[test]
 fn blank_peer_name_leaves_monitor_unresolved() {
     use erly_crashdump::LinkMonitorTarget;
-    let source = std::str::from_utf8(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    let source = std::str::from_utf8(include_bytes!("../fixtures/frame-refs.dump")).unwrap();
     let source = source
         .replace("{to,<0.120.0>,", "{to,<5.120.0>,")
         .replace("=end", "=visible_node:5\nName: \n=end");
@@ -212,7 +214,7 @@ fn blank_peer_name_leaves_monitor_unresolved() {
 
 #[test]
 fn blank_unquoted_monitor_names_are_skipped() {
-    let source = std::str::from_utf8(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    let source = std::str::from_utf8(include_bytes!("../fixtures/frame-refs.dump")).unwrap();
     for target in ["{,}", "{,other@host}", "{ledger,}", "{ , }"] {
         let source = source.replace("{to,<0.120.0>,", &format!("{{to,{target},"));
         let dump = from_bytes(source.as_bytes()).unwrap();

@@ -221,6 +221,7 @@ impl<'a> SectionIndex<'a> {
 /// Term-decoded sections are the ones callers want to atom-search;
 /// scanning header / atoms / memory etc. is wasted work because their
 /// shape is already typed.
+#[cfg(feature = "reader")]
 const TERM_SECTION_TAGS: &[&str] = &[
     "proc_heap",
     "proc_messages",
@@ -229,6 +230,7 @@ const TERM_SECTION_TAGS: &[&str] = &[
     "literals",
 ];
 
+#[cfg(feature = "reader")]
 fn finish_section<'a>(
     source: &'a [u8],
     sections: &mut Vec<SectionRef<'a>>,
@@ -258,6 +260,7 @@ fn finish_section<'a>(
 /// Returns the index, whether `=end` was found (the complement of
 /// `is_truncated`), and the [`AtomHints`] bloom filters for term
 /// sections.
+#[cfg(feature = "reader")]
 pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bool, AtomHints) {
     let mut sections: Vec<SectionRef<'a>> = Vec::new();
     let mut by_tag: HashMap<&'a str, Vec<SectionRef<'a>>> = HashMap::new();
@@ -428,6 +431,7 @@ mod tests {
     // build_index -----------------------------------------------------------
 
     /// Minimal happy path: two sections are indexed with correct byte ranges.
+    #[cfg(feature = "reader")]
     #[test]
     fn build_index_two_sections() {
         let src = b"=erl_crash_dump:0.5\nThu Sep 25 14:23:11 2025\n=atoms\nfoo\nbar\n";
@@ -454,6 +458,7 @@ mod tests {
     }
 
     /// Single-section dump: body runs to EOF.
+    #[cfg(feature = "reader")]
     #[test]
     fn build_index_single_section() {
         let src = b"=memory\ntotal: 1024\n";
@@ -470,6 +475,7 @@ mod tests {
     }
 
     /// Empty input: no sections, no end marker.
+    #[cfg(feature = "reader")]
     #[test]
     fn build_index_empty_input() {
         let src = b"";
@@ -480,6 +486,7 @@ mod tests {
     }
 
     /// `=end` marker is detected; it is NOT added to the section list.
+    #[cfg(feature = "reader")]
     #[test]
     fn build_index_end_marker_detected() {
         let src = b"=atoms\nfoo\n=end\n";
@@ -494,6 +501,7 @@ mod tests {
     }
 
     /// Streaming finalization preserves CRLF offsets and empty bodies.
+    #[cfg(feature = "reader")]
     #[test]
     fn build_index_crlf_and_consecutive_sections() {
         let src = b"=first\r\n=second:id\r\nbody\r\n=end\r\n";
@@ -508,6 +516,7 @@ mod tests {
     }
 
     /// Section with a colon id: tag and id are parsed correctly.
+    #[cfg(feature = "reader")]
     #[test]
     fn build_index_section_with_id() {
         let src = b"=proc:<0.42.0>\nState: Running\n";
@@ -519,6 +528,7 @@ mod tests {
     }
 
     /// Secondary tag index agrees with the primary sections list.
+    #[cfg(feature = "reader")]
     #[test]
     fn build_index_secondary_tag_index_consistent() {
         let src = b"=proc:<0.1.0>\nState: Running\n=proc:<0.2.0>\nState: Waiting\n=atoms\nfoo\n";

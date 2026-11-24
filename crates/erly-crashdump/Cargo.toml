@@ -1,20 +1,23 @@
 [package]
 name = "erly-crashdump"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "OTP erl_crash.dump reader for the erly toolbox."
+publish = true
+description = "OTP erl_crash.dump reader, text encoder, and structured CBOR schemas for the erly toolbox."
 
-# Layer 3: format reader, project-introspection tier (see
-# crates/xtask/src/main.rs::layer_map). Depends only on
+# Layer 3: format reader, encoder, and CBOR schemas (see
+# crates/xtask/src/check_layers.rs::layer_map). Depends only on
 # `erly-symbols` for identity types per ADR 0004. Sans-io per
-# ADR 0002. No salsa per ADR 0003. Surface declared in
-# `docs/crates/erly-crashdump.md`.
+# ADR 0002. Surface declared in `docs/crates/erly-crashdump.md`.
 
 [features]
+default = ["reader"]
+reader = ["dep:base64"]
+encode = ["dep:base64", "cbor"]
+cbor = ["dep:ciborium", "dep:serde", "serde"]
 # Optional serde derives on public types per ADR 0014. Off by
 # default. Enables the matching feature on erly-symbols so the
 # identity types in CrashDump's projections (Atom, Pid, Port,
@@ -22,11 +25,12 @@ description = "OTP erl_crash.dump reader for the erly toolbox."
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { workspace = true }
-# base64 is used by the term decoder for heap binaries (`Yh<size>:<b64>`)
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+# base64 is used by the term decoder/encoder for heap binaries (`Yh<size>:<b64>`)
 # and the distributed-external term encoding (`E<size>:<b64>`).
-base64 = { workspace = true }
-# Optional, gated by the `serde` feature per ADR 0014.
+base64 = { workspace = true, optional = true }
+ciborium = { workspace = true, optional = true }
+# Optional, gated by the `serde` / `cbor` features per ADR 0014.
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -40,5 +44,7 @@ serde_json = "1"
 [[bench]]
 name = "from_bytes"
 harness = false
+required-features = ["reader"]
 
 [lints]
+workspace = true

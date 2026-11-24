@@ -1,9 +1,9 @@
 //! Encode a [`CrashDump`] to OTP's `erl_crash.dump` text format.
 //!
-//! This is the write direction over the data model [`erly_crashdump`]
+//! This is the write direction over the data model [`crate`]
 //! reads: it takes a snapshot of VM state and serialises it to the OTP
 //! text format that crash-dump viewers (`crashdump_viewer`, `observer`)
-//! and [`erly_crashdump`] itself consume.
+//! and [`crate::from_bytes`] consume.
 //!
 //! ## Quick start
 //!
@@ -22,7 +22,7 @@
 //!     ok\n\
 //!     =end\n";
 //! let dump = erly_crashdump::from_bytes(bytes).unwrap();
-//! let text = erly_crashdump_encode::encode(&dump);
+//! let text = erly_crashdump::encode::encode(&dump);
 //! let again = erly_crashdump::from_bytes(text.as_bytes()).unwrap();
 //! assert_eq!(again.header.slogan, "test");
 //! assert_eq!(again.atoms.atoms.len(), 1);
@@ -44,7 +44,7 @@
 //! octal, and UTF-8 handling.
 //!
 //! If you are coming from Rust and have not worked with Erlang crash
-//! dumps: this crate does the rendering step only. The host runtime (a
+//! dumps: this module does the rendering step only. The host runtime (a
 //! real BEAM VM, or a BEAM-compatible VM such as DREAM) builds the
 //! [`CrashDump`] from its live state at crash time and passes it to
 //! [`encode`]; the returned [`String`] is what gets written to disk as
@@ -60,23 +60,12 @@
 //! - [`encode_binary_body`] - encode raw bytes as a `=binary:<HexAddr>`
 //!   section body line, for hosts that emit refc-binary contents.
 //!
-//! ## Related crates
-//!
-//! - [`erly_crashdump`] - the reader this crate is the inverse of. Both
-//!   directions share one `CrashDump` data model.
-//! - [`erly_symbols`] - the identity types (`Pid`, `Port`,
-//!   `MonitorTarget`) carried by a dump.
-//!
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. [`encode`]
-//! is a pure function over the reader's data model; the file-write edge
+//! is a pure function over the crate's data model; the file-write edge
 //! (`std::fs::write`) is a one-line caller concern and stays out of
 //! the core.
-//!
-//! The `serde` feature (off by default) pulls the matching feature on
-//! [`erly_crashdump`] and [`erly_symbols`] so borrowed projections
-//! round-trip; this crate adds no serde-derived types of its own.
 //!
 //! The crate emits the summary sections a crashing VM needs for a
 //! usable triage view (header, memory, processes, ports, ETS,
@@ -85,22 +74,18 @@
 //! binaries) are not emitted; a host that needs them emits that text
 //! directly.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use std::fmt::Write as _;
 
 use base64::Engine as _;
-use erly_crashdump::{
+use erly_symbols::{MonitorTarget, Pid, Port};
+
+use crate::{
     EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgs, MfaArgsKind, PortEntry, PortFlag,
     PortState, ProcessEntry, ProcessState, SavedCall, VHeapUnused,
 };
-use erly_symbols::{MonitorTarget, Pid, Port};
 
-/// The parsed dump this crate renders. Re-exported from `erly-crashdump`
-/// because [`encode`] takes one: a caller should not need a direct
-/// dependency on the parser crate purely to spell the encoder's argument.
-pub use erly_crashdump::CrashDump;
+/// The parsed dump this module renders. Re-exported from the crate root.
+pub use crate::CrashDump;
 
 /// Encode a [`CrashDump`] to the OTP `erl_crash.dump` text format.
 ///
@@ -782,7 +767,7 @@ fn port_flag_token(flag: PortFlag) -> &'static str {
 }
 
 /// Encode raw bytes as a `=binary:<HexAddr>` section body line
-/// (`<hex_size>:<base64>`), the shape [`erly_crashdump`]'s binary
+/// (`<hex_size>:<base64>`), the shape [`crate`]'s binary
 /// decoder expects. Use this when emitting refc-binary contents
 /// alongside the summary sections.
 ///
@@ -792,7 +777,7 @@ fn port_flag_token(flag: PortFlag) -> &'static str {
 /// # Examples
 ///
 /// ```
-/// let line = erly_crashdump_encode::encode_binary_body(b"hello");
+/// let line = erly_crashdump::encode::encode_binary_body(b"hello");
 /// // 5 bytes -> hex "5", then standard base64 of the payload.
 /// assert_eq!(line, "5:aGVsbG8=");
 /// ```

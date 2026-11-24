@@ -62,8 +62,9 @@
 //!   rotation) this crate consumes.
 //! - `dreamvm-resources` holds the per-VM settings, including the native
 //!   `error_logger:warning_map/0` mode.
-//! - `erly-crashdump` and `erly-crashdump-encode` provide the OTP text-format
-//!   encoder this crate maps its [`crashdump::CrashDump`] model onto.
+//! - `erly-crashdump` (with the `encode` feature) provides the CBOR schemas
+//!   and the OTP text-format encoder this crate maps its
+//!   [`crashdump::CrashDump`] model onto.
 //!
 //! # Runtime stance
 //!

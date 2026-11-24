@@ -367,7 +367,7 @@ fn build_crashdump(
     dump.triggering_thread = Some(crashdump_calling_thread());
 
     if let Some(backend) = logging_backend {
-        dump.capture_recent_log_from(backend);
+        dreamvm_logging::crashdump::CrashDumpLogExt::capture_recent_log_from(&mut dump, backend);
     }
 
     dump.build_info = Some(match dreamvm_resources::build_info() {

@@ -3,7 +3,7 @@
 //! Strategy: a hand-written OTP-format crash dump (covering every
 //! section the encoder emits) is parsed via `erly_crashdump::from_bytes`
 //! to get a `CrashDump`, encoded back to text via
-//! `erly_crashdump_encode::encode`, then re-parsed. The two `CrashDump`
+//! `erly_crashdump::encode::encode`, then re-parsed. The two `CrashDump`
 //! values must carry the same field values.
 //!
 //! This is the fidelity proof: the encoder's output has to satisfy the
@@ -16,11 +16,11 @@
 //! and the creation value, so a byte-exact pid round-trip is not the
 //! contract.
 
+use erly_crashdump::encode::{encode, encode_binary_body};
 use erly_crashdump::{
     CrashDump, EtsTableEntry, MfaArgsKind, MonitorTarget, PortEntry, PortState, ProcessState,
     from_bytes,
 };
-use erly_crashdump_encode::{encode, encode_binary_body};
 use erly_symbols::{Atom, Port};
 
 /// A hand-written OTP-format dump exercising header, memory, two
@@ -698,7 +698,7 @@ fn real_fixture_distribution_round_trips() {
     // with CWD = the crate dir, so reach across to the reader's corpus.
     let bytes = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../erly-crashdump/tests/fixtures/with-distribution.dump"
+        "/tests/fixtures/with-distribution.dump"
     ))
     .expect("committed with-distribution.dump fixture must exist");
 

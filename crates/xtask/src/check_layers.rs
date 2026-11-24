@@ -33,7 +33,6 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-types-stdlib", 3),
         ("erly-epmd", 3),
         ("erly-crashdump", 3),
-        ("erly-crashdump-encode", 3),
         ("erly-trace-events", 3),
         ("erly-inet-opts", 3),
         ("erly-mnesia", 3),

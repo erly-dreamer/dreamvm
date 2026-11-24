@@ -2053,7 +2053,6 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "erly-crashdump",
- "erly-crashdump-encode",
  "erly-etf",
  "erly-symbols",
  "inventory",
@@ -2815,25 +2814,16 @@ dependencies = [
 
 [[package]]
 name = "erly-crashdump"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "base64",
+ "ciborium",
  "criterion 0.8.2",
  "erly-symbols",
  "proptest",
  "serde",
  "serde_json",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-crashdump-encode"
-version = "0.1.0"
-dependencies = [
- "base64",
- "erly-crashdump",
- "erly-symbols",
- "serde",
 ]
 
 [[package]]

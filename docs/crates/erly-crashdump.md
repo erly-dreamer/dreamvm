@@ -4,7 +4,7 @@
 
 ## Purpose and ownership
 
-`erly-crashdump` provides a bounded-memory, zero-copy `memmap2` parser (`reader`) for multi-gigabyte OTP `erl_crash.dump` files, an OTP text crashdump emitter (`encode`), and pure structured crashdump/reproducer data models.
+`erly-crashdump` provides a bounded-memory, zero-copy `&[u8]` parser (`reader`) for OTP `erl_crash.dump` files (caller-supplied slice or mmap), an OTP text crashdump emitter (`encode`), and pure structured crashdump/reproducer CBOR schemas (`cbor`, enabled by `encode`).
 
 ## Boundaries
 

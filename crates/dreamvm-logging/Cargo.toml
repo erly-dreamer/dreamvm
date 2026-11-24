@@ -24,8 +24,7 @@ tracing-subscriber = { workspace = true }
 ciborium = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-erly-crashdump = { workspace = true }
-erly-crashdump-encode = { workspace = true }
+erly-crashdump = { workspace = true, default-features = false, features = ["encode"] }
 
 [dev-dependencies]
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
@@ -33,6 +32,7 @@ dreamvm-core-actor = { workspace = true }
 dreamvm-core-exec = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
+erly-crashdump = { workspace = true, features = ["reader", "encode"] }
 toml = { workspace = true }
 
 [lints]

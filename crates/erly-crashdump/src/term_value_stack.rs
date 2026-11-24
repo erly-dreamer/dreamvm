@@ -40,6 +40,10 @@ impl TermValue {
     /// owned term gets them by value without a copy. The `Err` side
     /// carries the original term so fallthrough control flow keeps
     /// ownership without cloning.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(self)` unchanged when `self` is not a [`TermValue::Tuple`].
     pub fn into_tuple(mut self) -> Result<Vec<TermValue>, TermValue> {
         match take_tuple(&mut self) {
             Some(elements) => Ok(elements),
@@ -53,6 +57,10 @@ impl TermValue {
     /// Same role as [`TermValue::into_tuple`]: the boxes are emptied in
     /// place and their contents returned by value, and a shape
     /// mismatch hands the original term back.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(self)` unchanged when `self` is not a [`TermValue::Cons`].
     pub fn into_cons(mut self) -> Result<(TermValue, TermValue), TermValue> {
         match take_cons(&mut self) {
             Some(pair) => Ok(pair),

@@ -75,8 +75,11 @@
 //!   [`erly_symbols::Pid`], [`erly_symbols::Port`],
 //!   [`erly_symbols::NodeName`], [`erly_symbols::MonitorTarget`])
 //!   carried by a parsed dump.
-//! - `erly-crashdump-encode` - the inverse of this crate: serialises a
+//! - [`encode`] - the `encode` feature module that serialises a
 //!   [`CrashDump`] back to OTP text bytes.
+//! - [`cbor`] - the `cbor` / `encode` feature module providing pure
+//!   structured CBOR crashdump and `.sim.cbor` reproducer schemas without
+//!   pulling `memmap2`.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -98,9 +101,16 @@
 #![warn(missing_docs)]
 
 mod build;
+#[cfg(feature = "cbor")]
+pub mod cbor;
+#[cfg(feature = "encode")]
+pub mod encode;
 mod error;
 mod index;
+#[cfg(feature = "reader")]
 mod parse;
+#[cfg(feature = "cbor")]
+pub mod sim_reproducer;
 mod term_value_stack;
 mod types;
 
@@ -112,6 +122,7 @@ pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
 pub use build::CrashDumpBuilder;
 pub use error::CrashDumpError;
 pub use index::{AtomHints, SectionIndex, SectionRef};
+#[cfg(feature = "reader")]
 pub use parse::term::{parse_heap_entry, parse_inline_term};
 pub use types::{
     AllocatorInfo, AtomTable, BinaryData, CrashDump, CrashDumpHeader, DirtyRunQueue,
@@ -124,6 +135,7 @@ pub use types::{
     VHeapUnused, WarningTag,
 };
 
+#[cfg(feature = "reader")]
 use std::str::FromStr;
 
 /// Return `true` if `bytes` looks like an OTP crash dump.
@@ -159,6 +171,8 @@ pub fn probe(bytes: &[u8]) -> bool {
 ///   Per-line malformed values inside section bodies do **not** raise
 ///   `SectionShape`; they are recorded in [`CrashDump::parse_warnings`]
 ///   and the line is skipped.
+#[cfg(feature = "reader")]
+#[allow(clippy::missing_panics_doc)]
 pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     // Step 1: validate UTF-8.
     let text = std::str::from_utf8(bytes).map_err(|e| CrashDumpError::InvalidUtf8 {

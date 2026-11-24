@@ -90,7 +90,7 @@ formats:
 
 - versioned CBOR consumed by `dreamvm crashdump` and `dreamvm mcp` and rendered
   as JSON; and
-- OTP-shaped text emitted through `erly-crashdump-encode`, including
+- OTP-shaped text emitted through `erly-crashdump`'s `encode` feature, including
   reverse-admission `=atoms` tables readable by OTP's `crashdump_viewer` and
   optional `MemoryStats` sections.
 
@@ -123,7 +123,7 @@ encoders without depending upward on execution or node crates.
 - `dreamvm-resources` holds per-VM logging configuration and backend slots.
 - `erly-etf` (`io-lib`) and `erly-symbols` decode and format BEAM log
   events.
-- `erly-crashdump`, `erly-crashdump-encode`, `ciborium`, `serde`, and
+- `erly-crashdump` (with `encode`), `ciborium`, `serde`, and
   `serde_json` serialize crashdumps.
 - `tracing`, `tracing-subscriber`, `log`, `arc-swap`, and `inventory` provide
   host logging and BIF registration.

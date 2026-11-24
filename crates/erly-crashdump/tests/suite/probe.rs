@@ -3,7 +3,7 @@
 //! Covers: positive (real fixture), negative (bytes from a different
 //! format family), and edge (empty / too short).
 
-const MINIMAL_DUMP: &[u8] = include_bytes!("fixtures/minimal.dump");
+const MINIMAL_DUMP: &[u8] = include_bytes!("../fixtures/minimal.dump");
 
 /// A snippet of ETF bytes (ETF version magic 0x83 followed by a
 /// SMALL_TUPLE_EXT tag 0x68). These are the opening bytes of an
@@ -27,9 +27,10 @@ fn probe_returns_true_for_real_crashdump_fixture() {
 // ---------------------------------------------------------------------------
 
 // Proprietary binary formats added in the ADR 0018 sweep.
-const DETS_BYTES: &[u8] = include_bytes!("../../erly-dets/tests/fixtures/set-typical.dets");
-const DISK_LOG_BYTES: &[u8] = include_bytes!("../../erly-disk-log/tests/fixtures/halt-typical.log");
-const GLEAM_BYTES: &[u8] = include_bytes!("../../erly-syntax/tests/fixtures/gleam_external.cache");
+const DETS_BYTES: &[u8] = include_bytes!("../../../erly-dets/tests/fixtures/set-typical.dets");
+const DISK_LOG_BYTES: &[u8] = include_bytes!("../../../erly-disk-log/tests/fixtures/halt-typical.log");
+const GLEAM_BYTES: &[u8] =
+    include_bytes!("../../../erly-gleam-cache/tests/fixtures/gleam_external.cache");
 
 #[test]
 fn probe_returns_false_for_dets() {

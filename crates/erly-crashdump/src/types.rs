@@ -231,6 +231,7 @@ impl<'a> CrashDump<'a> {
     /// valid UTF-8, returns an empty heap plus a [`WarningTag::ProcHeap`]
     /// warning rather than a silent `None`, so callers can tell a
     /// present-but-skipped section from an absent one.
+    #[cfg(feature = "reader")]
     pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)> {
         let section = self
             .sections
@@ -253,6 +254,7 @@ impl<'a> CrashDump<'a> {
 
     /// Read registers in emission order, beside the existing stack frames.
     /// Returns `None` when the process has no stack section.
+    #[cfg(feature = "reader")]
     pub fn stack_registers(&self, pid_str: &str) -> Option<StackRegisters> {
         let section = self
             .sections
@@ -266,6 +268,7 @@ impl<'a> CrashDump<'a> {
     /// Read outgoing monitors, preserving references and resolving pid channels.
     /// Returns `None` when no process section exists, or an empty list when
     /// the section has no outgoing monitors.
+    #[cfg(feature = "reader")]
     pub fn link_monitors(&self, pid_str: &str) -> Option<Vec<LinkMonitor>> {
         let section = self
             .sections
@@ -290,6 +293,7 @@ impl<'a> CrashDump<'a> {
     /// Streaming via callback rather than returning an iterator keeps
     /// peak memory bounded to one heap at a time -- callers that need
     /// every heap in memory call [`Self::load_all_terms`] instead.
+    #[cfg(feature = "reader")]
     pub fn iter_proc_heaps<F>(&self, mut f: F)
     where
         F: FnMut(ProcessHeap, Vec<ParseWarning>),
@@ -317,6 +321,7 @@ impl<'a> CrashDump<'a> {
     /// lines. When the section is present but its body is not valid UTF-8,
     /// returns an empty mailbox plus a [`WarningTag::ProcMessages`] warning
     /// rather than a silent `None`.
+    #[cfg(feature = "reader")]
     pub fn parse_proc_messages(
         &self,
         pid_str: &str,
@@ -343,6 +348,7 @@ impl<'a> CrashDump<'a> {
     /// Stream every `=proc_messages:Pid` section.
     ///
     /// `f` receives the decoded messages and any parse warnings for that section.
+    #[cfg(feature = "reader")]
     pub fn iter_proc_messages<F>(&self, mut f: F)
     where
         F: FnMut(ProcessMessages, Vec<ParseWarning>),
@@ -370,6 +376,7 @@ impl<'a> CrashDump<'a> {
     /// unparseable lines. When the section is present but its body is not
     /// valid UTF-8, returns an empty dictionary plus a
     /// [`WarningTag::ProcDictionary`] warning rather than a silent `None`.
+    #[cfg(feature = "reader")]
     pub fn parse_proc_dictionary(
         &self,
         pid_str: &str,
@@ -396,6 +403,7 @@ impl<'a> CrashDump<'a> {
     /// Stream every `=proc_dictionary:Pid` section.
     ///
     /// `f` receives the decoded dictionary and any parse warnings for that section.
+    #[cfg(feature = "reader")]
     pub fn iter_proc_dictionaries<F>(&self, mut f: F)
     where
         F: FnMut(ProcessDictionary, Vec<ParseWarning>),
@@ -425,6 +433,7 @@ impl<'a> CrashDump<'a> {
     ///
     /// If [`CrashDump::load_all_terms`] has been called, returns clones of
     /// the cached results without re-parsing.
+    #[cfg(feature = "reader")]
     pub fn parse_persistent_terms(&self) -> (Vec<PersistentTermEntry>, Vec<ParseWarning>) {
         if !self.persistent_terms.is_empty() {
             return (
@@ -446,6 +455,7 @@ impl<'a> CrashDump<'a> {
     ///
     /// If [`CrashDump::load_all_terms`] has been called, returns clones of
     /// the cached results without re-parsing.
+    #[cfg(feature = "reader")]
     pub fn parse_literals(&self) -> Option<(LiteralArea, Vec<ParseWarning>)> {
         if self.literals.is_some() {
             return self
@@ -470,6 +480,7 @@ impl<'a> CrashDump<'a> {
     /// [`WarningTag::Binary`] entry whenever `data` is `None`, so a
     /// present-but-skipped section is observable rather than collapsing into
     /// the same `None` as an absent one.
+    #[cfg(feature = "reader")]
     pub fn parse_binary(&self, addr_str: &str) -> Option<(Option<BinaryData>, Vec<ParseWarning>)> {
         let section = self
             .sections
@@ -496,6 +507,7 @@ impl<'a> CrashDump<'a> {
     /// decode failure so callers can observe the malformed section without
     /// inspecting it themselves. Well-formed sections produce `Some(data)` and
     /// an empty warnings vec.
+    #[cfg(feature = "reader")]
     pub fn iter_binaries<F>(&self, mut f: F)
     where
         F: FnMut(Option<BinaryData>, Vec<ParseWarning>),
@@ -526,6 +538,7 @@ impl<'a> CrashDump<'a> {
     /// Convenience for callers that want every term parsed up
     /// front. Subsequent reads of `proc_heaps` / `proc_messages_list`
     /// / etc. see the materialised data. Idempotent.
+    #[cfg(feature = "reader")]
     pub fn load_all_terms(&mut self) {
         if self.proc_heaps.is_empty() {
             let mut heaps = Vec::with_capacity(self.sections.sections_by_tag("proc_heap").len());
@@ -641,6 +654,7 @@ impl<'a> CrashDump<'a> {
 /// Build the warning recorded when a term section's body is present but
 /// not valid UTF-8. Reported with `line: 0` because the failure is a
 /// property of the whole section body, not a single line.
+#[cfg(feature = "reader")]
 fn invalid_utf8_warning(tag: WarningTag, id: &str) -> ParseWarning {
     ParseWarning {
         tag,
@@ -651,6 +665,7 @@ fn invalid_utf8_warning(tag: WarningTag, id: &str) -> ParseWarning {
 
 /// Build the warning recorded when a `=binary` section body cannot be
 /// decoded (invalid UTF-8, malformed size header, base64 failure).
+#[cfg(feature = "reader")]
 fn binary_decode_warning(address: u64) -> ParseWarning {
     ParseWarning {
         tag: WarningTag::Binary,
@@ -659,6 +674,7 @@ fn binary_decode_warning(address: u64) -> ParseWarning {
     }
 }
 
+#[cfg(feature = "reader")]
 fn decode_proc_heap(pid: erly_symbols::Pid, body: &str) -> (ProcessHeap, Vec<ParseWarning>) {
     use crate::parse::term::parse_heap_entry;
     let mut entries = Vec::new();
@@ -681,6 +697,7 @@ fn decode_proc_heap(pid: erly_symbols::Pid, body: &str) -> (ProcessHeap, Vec<Par
     (ProcessHeap { pid, entries }, warnings)
 }
 
+#[cfg(feature = "reader")]
 fn decode_proc_messages(
     pid: erly_symbols::Pid,
     body: &str,
@@ -706,6 +723,7 @@ fn decode_proc_messages(
     (ProcessMessages { pid, messages }, warnings)
 }
 
+#[cfg(feature = "reader")]
 fn decode_proc_dictionary(
     pid: erly_symbols::Pid,
     body: &str,

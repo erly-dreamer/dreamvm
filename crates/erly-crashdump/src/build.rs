@@ -7,7 +7,7 @@
 //! bookkeeping only makes sense for a value that came from parsing.
 //!
 //! A *producer* -- a live BEAM-compatible VM emitting its own
-//! `erl_crash.dump` for `erly-crashdump-encode` to serialise -- has no
+//! `erl_crash.dump` for [`crate::encode`] to serialise -- has no
 //! source bytes to parse. It holds structured state (a process table,
 //! memory counters, loaded modules, ...) and needs to assemble a
 //! [`CrashDump`] from it. The struct's parse-only fields are
@@ -16,7 +16,7 @@
 //! sections the encoder reads and fills the parse-only fields with empty
 //! defaults, yielding a [`CrashDump`] the encoder consumes unchanged.
 //!
-//! Only the sections `erly-crashdump-encode` emits are settable. The
+//! Only the sections [`crate::encode`] emits are settable. The
 //! lazy term-decoded sections (`proc_heaps`, `binaries`, allocators,
 //! timers, ...) stay empty because the encoder does not read them and a
 //! producer-built dump has no source bytes to lazily decode from.
@@ -69,7 +69,7 @@ impl<'a> CrashDump<'a> {
 /// producer naturally holds (a plain `Vec` for the newtype-wrapped
 /// collections, the section struct for the richer ones) and returns
 /// `self` for chaining. [`CrashDumpBuilder::build`] yields the
-/// [`CrashDump`] for `erly_crashdump_encode::encode`.
+/// [`CrashDump`] for `erly_crashdump::encode::encode`.
 pub struct CrashDumpBuilder<'a> {
     header: CrashDumpHeader,
     atoms: AtomTable,
@@ -90,6 +90,7 @@ impl<'a> CrashDumpBuilder<'a> {
     /// `local_node` defaults to `nonode@nohost` (the non-distributed
     /// sentinel, matching the reader's default) and the dump is not
     /// truncated. Prefer [`CrashDump::builder`] as the entry point.
+    #[allow(clippy::missing_panics_doc)]
     pub fn new(header: CrashDumpHeader) -> Self {
         Self {
             header,

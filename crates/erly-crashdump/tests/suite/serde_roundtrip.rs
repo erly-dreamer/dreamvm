@@ -3,8 +3,6 @@
 //! Validates that public types serialize as expected and that the
 //! identity-type validation invariants survive deserialize per ADR 0014.
 
-#![cfg(feature = "serde")]
-
 use erly_crashdump::{
     HeapEntry, MapData, MemoryInfo, ParseWarning, ProcessState, TermValue, WarningTag, from_bytes,
 };

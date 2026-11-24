@@ -10,11 +10,11 @@
 //! defaults; this test proves those defaults do not corrupt the encoded
 //! output.
 
+use erly_crashdump::encode::encode;
 use erly_crashdump::{
     CrashDump, CrashDumpHeader, DistributionSummary, LoadedModuleEntry, LoadedModulesSummary,
     MemoryInfo, MfaArgs, MfaArgsKind, ProcessEntry, ProcessState, SchedulerInfo, from_bytes,
 };
-use erly_crashdump_encode::encode;
 use erly_symbols::{Atom, Pid};
 
 fn local_node() -> Atom {

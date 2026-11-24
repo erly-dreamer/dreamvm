@@ -42,7 +42,6 @@ members = [
     "crates/erly-cprof-blocking",
     "crates/erly-cprof-tokio",
     "crates/erly-crashdump",
-    "crates/erly-crashdump-encode",
     "crates/erly-dets",
     "crates/erly-disk-log",
     "crates/erly-dist-pool-blocking",
@@ -332,12 +331,8 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 # type, so the wire crate names it from the base crate to map a disconnect to a
 # nodedown cause). erly PR `nodedown-reason-reexport` adds the facade re-export.
 erly-erldist = { path = "crates/erly-erldist" }
-# OTP erl_crash.dump text reader: used by dreamvm-logging tests to verify that
-# emit_text produces output that erly-crashdump accepts without errors.
+# OTP erl_crash.dump text reader, encoder, and structured CBOR schemas.
 erly-crashdump = { path = "crates/erly-crashdump" }
-# OTP erl_crash.dump text-format ENCODER (the producer side). dreamvm-logging
-# emits crash dumps via this instead of its hand-rolled emit_text.
-erly-crashdump-encode = { path = "crates/erly-crashdump-encode" }
 erly-erldist-tokio = { path = "crates/erly-erldist-tokio" }
 # TLS distribution transport (-proto_dist inet_tls equivalent). The TLS
 # sibling of erly-erldist-tokio: same dist handshake + codec, run over a
