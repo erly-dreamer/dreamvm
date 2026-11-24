@@ -906,23 +906,22 @@ fn build_typed_shim_fn(
                 __args: &[::dreamvm_core_bif::BifVal<'call>],
             ) -> ::dreamvm_core_bif::BifRet<'call> {
                 static __CALLSITE_ID: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
-                let __cid = *__CALLSITE_ID.get_or_init(::dreamvm_nif::typed_bif::next_dirty_callsite_id);
-                ::dreamvm_nif::typed_bif::run_typed_dirty_bif(
-                    __env,
-                    __args,
-                    #arity_usize,
-                    __cid,
-                    #sched_variant,
-                    |__slabs, __atoms, __resources| {
-                        use ::dreamvm_nif::typed_bif::{
-                            TypedDirtyEncodeReturn as _, TypedDirtySpecialReturn as _,
-                        };
-                        #(#decodes)*
-                        let __out = #inner_name(#(#call_args),*);
-                        let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
-                        (&__wrap).lower_dirty_outcome(__atoms, __resources)
-                    },
-                )
+                let __cid = *__CALLSITE_ID.get_or_init(|| {
+                    ::dreamvm_nif::typed_bif::register_dirty_callsite(
+                        #sched_variant,
+                        #arity_usize,
+                        |__slabs, __atoms, __resources| {
+                            use ::dreamvm_nif::typed_bif::{
+                                TypedDirtyEncodeReturn as _, TypedDirtySpecialReturn as _,
+                            };
+                            #(#decodes)*
+                            let __out = #inner_name(#(#call_args),*);
+                            let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
+                            (&__wrap).lower_dirty_outcome(__atoms, __resources)
+                        },
+                    )
+                });
+                ::dreamvm_nif::typed_bif::run_typed_dirty_bif(__env, __args, __cid)
             }
         };
     }
@@ -953,14 +952,16 @@ fn build_typed_shim_fn(
             } else {
                 quote! {
                     let __scratch = ::dreamvm_nif::core_codec::TurnByteScratch::new();
+                    let __node_ctx = ::dreamvm_nif::typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
                     let __out = {
                         let __read = __env.turn_read();
-                        let __dec = ::dreamvm_nif::core_codec::TurnDecoder::new(
+                        let __dec = ::dreamvm_nif::typed_bif::make_typed_bif_decoder(
                             &__read,
                             __env.atoms,
+                            __env.resources,
                             &__scratch,
-                        )
-                        .with_shared_cold_table(__env.resources);
+                            &__node_ctx,
+                        );
                         #(#decodes)*
                         #inner_name(#(#call_args),*)
                     };
@@ -979,14 +980,16 @@ fn build_typed_shim_fn(
             } else {
                 quote! {
                     let __scratch = ::dreamvm_nif::core_codec::TurnByteScratch::new();
+                    let __node_ctx = ::dreamvm_nif::typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
                     let (#(#call_args,)*) = {
                         let __read = __env.turn_read();
-                        let __dec = ::dreamvm_nif::core_codec::TurnDecoder::new(
+                        let __dec = ::dreamvm_nif::typed_bif::make_typed_bif_decoder(
                             &__read,
                             __env.atoms,
+                            __env.resources,
                             &__scratch,
-                        )
-                        .with_shared_cold_table(__env.resources);
+                            &__node_ctx,
+                        );
                         #(#decodes)*
                         (#(#call_args,)*)
                     };

@@ -1702,6 +1702,15 @@ impl CoreAsyncCtx {
         }
     }
 
+    pub(crate) fn flush_turn_sends(&self, sends: &mut crate::raw_gen_server::TurnSends) {
+        for (to, det) in sends.drain() {
+            match to {
+                dreamvm_core_actor::SentTo::Alias(alias) => self.handle.alias_send(alias, det),
+                other => self.handle.send(other, det),
+            }
+        }
+    }
+
     pub(crate) async fn raise_exit_detached(&self, reason: DetachedTerm) -> RawWord {
         if let Some(atom_id) = reason.as_atom()
             && atom_id == dreamvm_core_word::ATOM_NORMAL
@@ -6234,6 +6243,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }
+        dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(self.resources.table_id(), dead_pid);
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
         self.with_ext((), |ext| {
@@ -6645,6 +6655,52 @@ fn vm_tokio(
     Ok((runtime.handle().clone(), Some(runtime)))
 }
 
+#[cfg(feature = "beam")]
+fn build_dirty_typed_park_module(atoms: &AtomTable) -> dreamvm_core_code::CodeModule {
+    use dreamvm_core_code::{
+        BifIC, CodeModule, FunLabelDesc, FunctionDesc, Insn, InsnTypeHints, JIT_STATE_REFUSED,
+        Opcode,
+    };
+    use dreamvm_core_heap::origin_alloc::{Code, OriginAlloc};
+
+    let mod_atom = atoms.intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_MOD);
+    let fun_atom = atoms.intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_FUN);
+    let arity = 3_u8;
+    let insns = [Insn::pack_ri32(Opcode::BNop, 1, 0, 0), Insn::ret(0)];
+    let mut m = CodeModule::new(mod_atom, &insns, Arc::from([RawWord::nil()]), &[], 0);
+    let mut fns = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
+    fns.push(FunctionDesc {
+        fun_atom,
+        arity,
+        is_exported: true,
+        func_info_pc: 0,
+        entry_pc: 0,
+    });
+    m.functions = fns.into_boxed_slice();
+    let mut exps = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
+    exps.push(FunLabelDesc {
+        fun_atom,
+        arity: u32::from(arity),
+        label: 1,
+        entry_pc: 0,
+    });
+    m.exports_table = exps.into_boxed_slice();
+    let mut hints = Vec::with_capacity_in(2, OriginAlloc::<Code>::new());
+    hints.push(InsnTypeHints::default());
+    hints.push(InsnTypeHints::default());
+    m.insn_type_hints = hints.into_boxed_slice();
+    let mut bics = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
+    bics.push(BifIC::new(0));
+    m.bif_ics = bics.into_boxed_slice();
+    m.exports.insert((fun_atom, arity), 0);
+    m.x_regs_needed = u32::from(arity);
+    if let Some(slot) = m.func_jit_slots.first() {
+        slot.state
+            .store(JIT_STATE_REFUSED, core::sync::atomic::Ordering::Relaxed);
+    }
+    m
+}
+
 impl CoreVm {
     /// Creates a [`CoreVmBuilder`].
     #[must_use]
@@ -6725,6 +6781,7 @@ impl CoreVm {
                     let _ = cs.register_module(m);
                 }
             }
+            let _ = cs.register_module(build_dirty_typed_park_module(&atoms));
             // OTP's preloaded modules are resident before any BEAM code runs, as with
             // the emulator's `erts/preloaded/ebin`; lazy loading would park each first
             // caller on an autoload trap and reorder scheduling. Without an OTP code
@@ -7050,11 +7107,9 @@ impl CoreVm {
                     .settings()
                     .set_printable_range(dreamvm_resources::vm_settings::PrintableRange::Unicode);
             }
-            let dirty_bif_waker_key =
-                core::ptr::from_ref::<SharedColdResourceTable>(shared_resources.as_ref()) as usize;
             let dir_typed_dirty = Arc::clone(&dir);
             let dirty_bif_guard = dreamvm_nif::typed_bif::register_dirty_bif_waker(
-                dirty_bif_waker_key,
+                res_key,
                 Arc::clone(&atoms),
                 Arc::clone(&shared_resources),
                 Arc::new(move |pid| {

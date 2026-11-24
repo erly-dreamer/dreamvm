@@ -2194,6 +2194,7 @@ pub struct SerializedServiceContext<'a> {
     node: &'a Node,
     monitors: &'a mut crate::process_effects::ServiceMonitors,
     current_from: Option<ReplyTo>,
+    sent: crate::raw_gen_server::TurnSends,
 }
 
 impl SerializedServiceContext<'_> {
@@ -2644,7 +2645,7 @@ where
             node: cx.node,
             monitors: &*cx.monitors,
             current_from,
-            sent: None,
+            sent: Some(&mut cx.sent),
         };
         let reply = <S as HandleCall<R>>::handle_call(service, *req, &mut sync_ctx);
         let out_from = sync_ctx.current_from;
@@ -4434,7 +4435,7 @@ where
 fn spawn_serialized_typed_service<S, F>(
     node: &Node,
     placement: Placement,
-    _hibernation: Option<TypedHibernation<S>>,
+    hibernation: Option<TypedHibernation<S>>,
     inspect_fn: Option<TypedStateInspectFn<S>>,
     init: F,
 ) -> Result<ProcessHandle, SpawnError>
@@ -4523,7 +4524,13 @@ where
         owner_down,
         move |core_ctx| {
             run_serialized_service_loop::<S>(
-                core_ctx, node_clone, raw_pid, parent, service, inspect_fn,
+                core_ctx,
+                node_clone,
+                raw_pid,
+                parent,
+                service,
+                hibernation,
+                inspect_fn,
             )
         },
     );
@@ -4552,13 +4559,192 @@ where
     })
 }
 
+struct SerializedState<S> {
+    slot: TypedSlot<S>,
+    hibernation: Option<TypedHibernation<S>>,
+    last_activity: Instant,
+}
+
+impl<S> SerializedState<S> {
+    fn new(service: S, hibernation: Option<TypedHibernation<S>>) -> Self {
+        Self {
+            slot: TypedSlot::Active(service),
+            hibernation,
+            last_activity: Instant::now(),
+        }
+    }
+
+    const fn is_dormant(&self) -> bool {
+        matches!(self.slot, TypedSlot::Dormant(_))
+    }
+
+    const fn active_ref(&self) -> Option<&S> {
+        match &self.slot {
+            TypedSlot::Active(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn park(&mut self, service: S, hibernate: bool) {
+        self.last_activity = Instant::now();
+        self.slot = match &self.hibernation {
+            Some(hooks) if hibernate => TypedSlot::Dormant((hooks.hibernate)(service)),
+            _ => TypedSlot::Active(service),
+        };
+    }
+
+    fn hibernate_now(&mut self) {
+        if let Some(hooks) = &self.hibernation
+            && let TypedSlot::Active(service) = std::mem::replace(&mut self.slot, TypedSlot::Gone)
+        {
+            self.slot = TypedSlot::Dormant((hooks.hibernate)(service));
+        }
+    }
+
+    fn idle_wait(&self) -> Option<Duration> {
+        if self.is_dormant() {
+            return None;
+        }
+        let Some(TypedHibernation {
+            after: HibernateAfter::After(idle),
+            ..
+        }) = self.hibernation
+        else {
+            return None;
+        };
+        Some(idle.saturating_sub(self.last_activity.elapsed()))
+    }
+
+    fn take(&mut self) -> Result<Option<S>, OwnedTerm> {
+        match std::mem::replace(&mut self.slot, TypedSlot::Gone) {
+            TypedSlot::Active(service) => Ok(Some(service)),
+            TypedSlot::Dormant(dormant) => {
+                let resume = self
+                    .hibernation
+                    .as_ref()
+                    .expect("only a hibernating service holds dormant state")
+                    .resume;
+                resume(dormant).map(Some)
+            }
+            TypedSlot::Gone => Ok(None),
+        }
+    }
+}
+
+fn with_serialized_sync_ctx<R>(
+    core_ctx: &CoreAsyncCtx,
+    node: &Node,
+    monitors: &crate::process_effects::ServiceMonitors,
+    current_from: Option<ReplyTo>,
+    f: impl FnOnce(&mut ServiceContext<'_>) -> R,
+) -> (R, Option<ReplyTo>) {
+    let mut sends = crate::raw_gen_server::TurnSends::default();
+    let mut sync_ctx = ServiceContext {
+        raw_pid: core_ctx.raw_pid(),
+        owner: core_ctx.resource_owner(),
+        node,
+        monitors,
+        current_from,
+        sent: Some(&mut sends),
+    };
+    let out = f(&mut sync_ctx);
+    let next_from = sync_ctx.current_from.take();
+    drop(sync_ctx);
+    core_ctx.flush_turn_sends(&mut sends);
+    (out, next_from)
+}
+
+fn run_serialized_terminate<S: TypedGenServer>(
+    service: S,
+    reason: OwnedTerm,
+    core_ctx: &CoreAsyncCtx,
+    node: &Node,
+    monitors: &crate::process_effects::ServiceMonitors,
+) -> Result<(), Box<dyn std::any::Any + Send>> {
+    let mut sends = crate::raw_gen_server::TurnSends::default();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut term_ctx = ServiceContext {
+            raw_pid: core_ctx.raw_pid(),
+            owner: core_ctx.resource_owner(),
+            node,
+            monitors,
+            current_from: None,
+            sent: Some(&mut sends),
+        };
+        service.terminate(reason, &mut term_ctx);
+    }));
+    core_ctx.flush_turn_sends(&mut sends);
+    res
+}
+
+async fn raise_serialized_stop(
+    core_ctx: &CoreAsyncCtx,
+    inner: &crate::homes::CoreNodeInner,
+    stop_reason: &OwnedTerm,
+) -> RawWord {
+    let det = inner.encode_detached(stop_reason).unwrap_or_else(|_| {
+        DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("system_limit")))
+    });
+    core_ctx.raise_exit_detached(det).await
+}
+
+async fn query_self_is_sensitive(
+    core_ctx: &CoreAsyncCtx,
+    inner: &crate::homes::CoreNodeInner,
+) -> bool {
+    #[cfg(not(feature = "beam"))]
+    {
+        let _ = (core_ctx, inner);
+        false
+    }
+    #[cfg(feature = "beam")]
+    {
+        if matches!(
+            inner.backend,
+            crate::core_host::homes::CorePoolBackend::Native(_)
+        ) {
+            return false;
+        }
+        const PROBE_KEY: &str = "$dreamvm_sensitive_probe";
+        let prev = core_ctx
+            .pdict_put::<bool, OwnedTerm>(PROBE_KEY, &true)
+            .await;
+        let info = core_ctx
+            .apply_typed_caught::<((Atom, Atom), Atom), _>(
+                &dreamvm_nif::mfa!("erlang", "process_info", 2),
+                (
+                    core_ctx.self_pid(),
+                    (Atom::known("dictionary"), Atom::known(PROBE_KEY)),
+                ),
+            )
+            .await;
+        match prev {
+            Ok(Some(old)) => {
+                let _ = core_ctx
+                    .pdict_put::<OwnedTerm, OwnedTerm>(PROBE_KEY, &old)
+                    .await;
+            }
+            _ => {
+                let _ = core_ctx
+                    .apply_typed_caught::<OwnedTerm, _>(
+                        &dreamvm_nif::mfa!("erlang", "erase", 1),
+                        (Atom::known(PROBE_KEY),),
+                    )
+                    .await;
+            }
+        }
+        matches!(info, Ok((_, ref v)) if v.as_str() == "undefined")
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_serialized_service_loop<S: TypedGenServer>(
     core_ctx: CoreAsyncCtx,
     node: Node,
     self_pid: RawWord,
     parent: Option<RawWord>,
-    mut service: S,
+    initial_service: S,
+    hibernation: Option<TypedHibernation<S>>,
     inspect_fn: Option<TypedStateInspectFn<S>>,
 ) -> RawWord {
     struct MonitorsState {
@@ -4570,6 +4756,12 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
         fn drop(&mut self) {
             self.monitors.release(&self.inner, self.self_pid);
         }
+    }
+
+    enum WaitEvent {
+        Msg(DetachedTerm),
+        ReceiveTimeout,
+        IdleHibernate,
     }
 
     let inner = Arc::clone(&node.core.inner);
@@ -4584,59 +4776,95 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
     static ATOM_ALIAS_KEY: dreamvm_nif::core_codec::CachedAtomKey =
         dreamvm_nif::core_codec::CachedAtomKey::new("alias");
 
+    let mut state = SerializedState::new(initial_service, hibernation);
     let mut suspended = false;
     let mut deferred_msgs: VecDeque<DetachedTerm> = VecDeque::new();
-    let mut timeout_after: Option<Duration> = None;
+    let mut timeout_deadline: Option<(Duration, Instant)> = None;
 
     loop {
-        let next_msg_opt = if !suspended && let Some(det) = deferred_msgs.pop_front() {
-            Some(det)
-        } else if !suspended && let Some(wait_dur) = timeout_after {
-            core_ctx.recv_raw_timeout(wait_dur).await
+        let wait_ev = if !suspended && let Some(det) = deferred_msgs.pop_front() {
+            WaitEvent::Msg(det)
+        } else if suspended {
+            WaitEvent::Msg(core_ctx.recv_raw().await)
         } else {
-            Some(core_ctx.recv_raw().await)
+            if state.idle_wait() == Some(Duration::ZERO) {
+                state.hibernate_now();
+            }
+            let recv_rem =
+                timeout_deadline.map(|(_, dl)| dl.saturating_duration_since(Instant::now()));
+            let idle_rem = state.idle_wait();
+            match (recv_rem, idle_rem) {
+                (None, None) => WaitEvent::Msg(core_ctx.recv_raw().await),
+                (Some(r), None) => match core_ctx.recv_raw_timeout(r).await {
+                    Some(det) => WaitEvent::Msg(det),
+                    None => WaitEvent::ReceiveTimeout,
+                },
+                (None, Some(i)) => match core_ctx.recv_raw_timeout(i).await {
+                    Some(det) => WaitEvent::Msg(det),
+                    None => WaitEvent::IdleHibernate,
+                },
+                (Some(r), Some(i)) => {
+                    let wait_dur = r.min(i);
+                    match core_ctx.recv_raw_timeout(wait_dur).await {
+                        Some(det) => WaitEvent::Msg(det),
+                        None if r <= i => WaitEvent::ReceiveTimeout,
+                        None => WaitEvent::IdleHibernate,
+                    }
+                }
+            }
         };
 
-        let Some(msg_det) = next_msg_opt else {
-            timeout_after = None;
-            let action = {
-                let mut sync_ctx = ServiceContext {
-                    raw_pid: self_pid,
-                    owner: core_ctx.resource_owner(),
-                    node: &node,
-                    monitors: &mon_state.monitors,
-                    current_from: None,
-                    sent: None,
-                };
-                service.handle_timeout(&mut sync_ctx)
-            };
-            if let Some(stop_reason) = resolve_serialized_action(
-                &mut service,
-                action,
-                &core_ctx,
-                &node,
-                &mut mon_state.monitors,
-                &mut timeout_after,
-            )
-            .await
-            {
-                {
-                    let mut term_ctx = ServiceContext {
-                        raw_pid: self_pid,
-                        owner: core_ctx.resource_owner(),
-                        node: &node,
-                        monitors: &mon_state.monitors,
-                        current_from: None,
-                        sent: None,
-                    };
-                    service.terminate(stop_reason.clone(), &mut term_ctx);
-                }
-                let det = inner.encode_detached(&stop_reason).unwrap_or_else(|_| {
-                    DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("system_limit")))
-                });
-                return core_ctx.raise_exit_detached(det).await;
+        let msg_det = match wait_ev {
+            WaitEvent::IdleHibernate => {
+                state.hibernate_now();
+                continue;
             }
-            continue;
+            WaitEvent::ReceiveTimeout => {
+                let mut service = match state.take() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return RawWord::atom(ATOM_NORMAL),
+                    Err(reason) => return raise_serialized_stop(&core_ctx, &inner, &reason).await,
+                };
+                let (action, _) = with_serialized_sync_ctx(
+                    &core_ctx,
+                    &node,
+                    &mon_state.monitors,
+                    None,
+                    |sync_ctx| service.handle_timeout(sync_ctx),
+                );
+                let mut next_timeout = None;
+                let outcome = resolve_serialized_action(
+                    &mut service,
+                    action,
+                    &core_ctx,
+                    &node,
+                    &mut mon_state.monitors,
+                    &mut next_timeout,
+                )
+                .await;
+                if let Some(stop_reason) = outcome.stop {
+                    if let Err(payload) = run_serialized_terminate(
+                        service,
+                        stop_reason.clone(),
+                        &core_ctx,
+                        &node,
+                        &mon_state.monitors,
+                    ) {
+                        let mut tmp = RegionOwner::with_capacity(16, 2);
+                        let panic_det = dreamvm_core_actor::rust_panic_exit_reason(
+                            &mut tmp,
+                            &inner.atoms,
+                            &*payload,
+                        );
+                        return core_ctx.raise_exit_detached(panic_det).await;
+                    }
+                    return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
+                }
+                state.park(service, outcome.hibernate);
+                timeout_deadline = next_timeout.map(|d| (d, Instant::now() + d));
+                continue;
+            }
+            WaitEvent::Msg(det) => det,
         };
 
         let mut heap = RegionOwner::with_capacity(64, 16);
@@ -4649,108 +4877,149 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
         {
             use crate::raw_gen_server::{EtfTerm, SystemMessage};
             let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
+            let mut sys_sends = crate::raw_gen_server::TurnSends::default();
             match erly_node_substrate::classify_system_message(request.clone()) {
                 SystemMessage::Suspend => {
                     suspended = true;
-                    let _ = from.reply(atom("ok"));
+                    let _ = from.reply_in_turn(self_pid, &atom("ok"), &mut sys_sends);
+                    core_ctx.flush_turn_sends(&mut sys_sends);
                     continue;
                 }
                 SystemMessage::Resume => {
                     suspended = false;
-                    let _ = from.reply(atom("ok"));
+                    let _ = from.reply_in_turn(self_pid, &atom("ok"), &mut sys_sends);
+                    core_ctx.flush_turn_sends(&mut sys_sends);
+                    if let Some((dur, _)) = timeout_deadline {
+                        timeout_deadline = Some((dur, Instant::now() + dur));
+                    }
                     continue;
                 }
                 SystemMessage::GetStatus => {
                     let status = serialized_sys_status(&inner, self_pid, parent, suspended);
-                    let _ = from.reply(status);
+                    let _ = from.reply_in_turn(self_pid, &status, &mut sys_sends);
+                    core_ctx.flush_turn_sends(&mut sys_sends);
+                    if !suspended && let Some((dur, _)) = timeout_deadline {
+                        timeout_deadline = Some((dur, Instant::now() + dur));
+                    }
                     continue;
                 }
                 SystemMessage::GetState => {
-                    let slab_opt = if let Some(f) = inspect_fn {
-                        f(
-                            &service,
-                            Arc::clone(&inner.atoms),
-                            Some(Arc::clone(&inner.resources)),
-                        )
-                        .ok()
-                    } else {
-                        service.inspect().and_then(|d| {
-                            d.render_inspect_slab(
+                    let sensitive = query_self_is_sensitive(&core_ctx, &inner).await;
+                    if sensitive {
+                        let _ = from.reply_in_turn(
+                            self_pid,
+                            &EtfTerm::Tuple(vec![atom("ok"), atom("$redacted")]),
+                            &mut sys_sends,
+                        );
+                        core_ctx.flush_turn_sends(&mut sys_sends);
+                        if !suspended && let Some((dur, _)) = timeout_deadline {
+                            timeout_deadline = Some((dur, Instant::now() + dur));
+                        }
+                        continue;
+                    }
+                    let slab_opt = state.active_ref().and_then(|service_ref| {
+                        if let Some(f) = inspect_fn {
+                            f(
+                                service_ref,
                                 Arc::clone(&inner.atoms),
                                 Some(Arc::clone(&inner.resources)),
                             )
                             .ok()
-                        })
-                    };
-                    if let Some(slab) = slab_opt {
-                        let mut tmp = RegionOwner::with_capacity(16, 0);
-                        if let Some(state_w) = copy_slab_onto_owner(&mut tmp, &slab) {
-                            let ok_w = RawWord::atom(inner.atoms.intern("ok"));
-                            let tup = alloc_tuple_on_owner(&mut tmp, &[ok_w, state_w]);
-                            let reply_det = DetachedTerm::from_owner(&mut tmp, tup);
-                            let mut sends = crate::raw_gen_server::TurnSends::default();
-                            let _ = from.reply_detached_in_turn(self_pid, reply_det, &mut sends);
-                            let mut out = Vec::new();
-                            let mut alias_out = Vec::new();
-                            sends.flush(&mut out, &mut alias_out);
-                            for (to, d) in out {
-                                core_ctx.send_reply_raw(None, to, d);
-                            }
-                            for (al, d) in alias_out {
-                                core_ctx.send_reply_raw(Some(al), RawWord::nil(), d);
-                            }
-                            continue;
+                        } else {
+                            service_ref.inspect().and_then(|d| {
+                                d.render_inspect_slab(
+                                    Arc::clone(&inner.atoms),
+                                    Some(Arc::clone(&inner.resources)),
+                                )
+                                .ok()
+                            })
                         }
+                    });
+                    let inspected_det_opt = slab_opt.and_then(|slab| {
+                        let mut tmp = RegionOwner::with_capacity(16, 0);
+                        let state_w = copy_slab_onto_owner(&mut tmp, &slab)?;
+                        let ok_w = RawWord::atom(inner.atoms.intern("ok"));
+                        let tup = alloc_tuple_on_owner(&mut tmp, &[ok_w, state_w]);
+                        Some(DetachedTerm::from_owner(&mut tmp, tup))
+                    });
+                    if let Some(reply_det) = inspected_det_opt {
+                        let _ = from.reply_detached_in_turn(self_pid, reply_det, &mut sys_sends);
+                    } else {
+                        let _ = from.reply_in_turn(
+                            self_pid,
+                            &EtfTerm::Tuple(vec![atom("ok"), atom(OPAQUE_STATE)]),
+                            &mut sys_sends,
+                        );
                     }
-                    let _ = from.reply(EtfTerm::Tuple(vec![atom("ok"), atom(OPAQUE_STATE)]));
+                    core_ctx.flush_turn_sends(&mut sys_sends);
+                    if !suspended && let Some((dur, _)) = timeout_deadline {
+                        timeout_deadline = Some((dur, Instant::now() + dur));
+                    }
                     continue;
                 }
                 SystemMessage::Terminate { reason } => {
-                    let _ = from.reply(atom("ok"));
+                    let _ = from.reply_in_turn(self_pid, &atom("ok"), &mut sys_sends);
+                    core_ctx.flush_turn_sends(&mut sys_sends);
                     let owned_reason = crate::raw_gen_server::owned_term(&inner, &reason);
-                    {
-                        let mut term_ctx = ServiceContext {
-                            raw_pid: self_pid,
-                            owner: core_ctx.resource_owner(),
-                            node: &node,
-                            monitors: &mon_state.monitors,
-                            current_from: None,
-                            sent: None,
-                        };
-                        service.terminate(owned_reason.clone(), &mut term_ctx);
+                    if let Ok(Some(service)) = state.take() {
+                        let _ = run_serialized_terminate(
+                            service,
+                            owned_reason.clone(),
+                            &core_ctx,
+                            &node,
+                            &mon_state.monitors,
+                        );
                     }
-                    let det = inner.encode_detached(&owned_reason).unwrap_or_else(|_| {
-                        DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("system_limit")))
-                    });
-                    return core_ctx.raise_exit_detached(det).await;
+                    return raise_serialized_stop(&core_ctx, &inner, &owned_reason).await;
                 }
                 SystemMessage::ChangeCode { .. } if suspended => {
-                    let _ = from.reply(atom("ok"));
+                    let _ = from.reply_in_turn(self_pid, &atom("ok"), &mut sys_sends);
+                    core_ctx.flush_turn_sends(&mut sys_sends);
                     continue;
                 }
                 SystemMessage::Debug(_) => {
-                    let _ = from.reply(atom("unknown_debug"));
+                    let _ = from.reply_in_turn(self_pid, &atom("unknown_debug"), &mut sys_sends);
+                    core_ctx.flush_turn_sends(&mut sys_sends);
+                    if !suspended && let Some((dur, _)) = timeout_deadline {
+                        timeout_deadline = Some((dur, Instant::now() + dur));
+                    }
                     continue;
                 }
                 SystemMessage::ReplaceState(_) => {
-                    let _ = from.reply(EtfTerm::Tuple(vec![
-                        atom("error"),
-                        EtfTerm::Tuple(vec![
-                            atom("callback_failed"),
+                    let _ = from.reply_in_turn(
+                        self_pid,
+                        &EtfTerm::Tuple(vec![
+                            atom("error"),
                             EtfTerm::Tuple(vec![
-                                atom(NATIVE_SERVICE_MODULE),
-                                atom("system_replace_state"),
+                                atom("callback_failed"),
+                                EtfTerm::Tuple(vec![
+                                    atom(NATIVE_SERVICE_MODULE),
+                                    atom("system_replace_state"),
+                                ]),
+                                EtfTerm::Tuple(vec![atom("error"), atom("notsup")]),
                             ]),
-                            EtfTerm::Tuple(vec![atom("error"), atom("notsup")]),
                         ]),
-                    ]));
+                        &mut sys_sends,
+                    );
+                    core_ctx.flush_turn_sends(&mut sys_sends);
+                    if !suspended && let Some((dur, _)) = timeout_deadline {
+                        timeout_deadline = Some((dur, Instant::now() + dur));
+                    }
                     continue;
                 }
                 _ => {
-                    let _ = from.reply(EtfTerm::Tuple(vec![
-                        atom("error"),
-                        EtfTerm::Tuple(vec![atom("unknown_system_msg"), request]),
-                    ]));
+                    let _ = from.reply_in_turn(
+                        self_pid,
+                        &EtfTerm::Tuple(vec![
+                            atom("error"),
+                            EtfTerm::Tuple(vec![atom("unknown_system_msg"), request]),
+                        ]),
+                        &mut sys_sends,
+                    );
+                    core_ctx.flush_turn_sends(&mut sys_sends);
+                    if !suspended && let Some((dur, _)) = timeout_deadline {
+                        timeout_deadline = Some((dur, Instant::now() + dur));
+                    }
                     continue;
                 }
             }
@@ -4760,7 +5029,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
             deferred_msgs.push_back(msg_det);
             continue;
         }
-        timeout_after = None;
+        timeout_deadline = None;
 
         #[allow(clippy::large_enum_variant)]
         enum SerializedIncoming<C, I> {
@@ -4867,6 +5136,12 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                 classified.unwrap_or(SerializedIncoming::Unhandled)
             };
 
+        let mut service = match state.take() {
+            Ok(Some(s)) => s,
+            Ok(None) => return RawWord::atom(ATOM_NORMAL),
+            Err(reason) => return raise_serialized_stop(&core_ctx, &inner, &reason).await,
+        };
+
         match incoming {
             SerializedIncoming::GenCall {
                 reply_to,
@@ -4883,16 +5158,19 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     let reason_w = alloc_tuple_on_owner(&mut heap, &[bad_call, req_w]);
                     let reason_det = DetachedTerm::from_owner(&mut heap, reason_w);
                     let owned_reason = inner.owned_term(&reason_det);
-                    {
-                        let mut term_ctx = ServiceContext {
-                            raw_pid: self_pid,
-                            owner: core_ctx.resource_owner(),
-                            node: &node,
-                            monitors: &mon_state.monitors,
-                            current_from: None,
-                            sent: None,
-                        };
-                        service.terminate(owned_reason, &mut term_ctx);
+                    if let Err(payload) = run_serialized_terminate(
+                        service,
+                        owned_reason,
+                        &core_ctx,
+                        &node,
+                        &mon_state.monitors,
+                    ) {
+                        let panic_det = dreamvm_core_actor::rust_panic_exit_reason(
+                            &mut heap,
+                            &inner.atoms,
+                            &*payload,
+                        );
+                        return core_ctx.raise_exit_detached(panic_det).await;
                     }
                     return core_ctx.raise_exit_detached(reason_det).await;
                 };
@@ -4903,6 +5181,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                         node: &node,
                         monitors: &mut mon_state.monitors,
                         current_from: Some(reply_to),
+                        sent: crate::raw_gen_server::TurnSends::default(),
                     };
                     let out = match <S::Calls as DispatchTypedCalls<S>>::invoke_serialized(
                         handler_idx,
@@ -4913,9 +5192,12 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                         AsyncCallStep::Immediate(d) => d,
                         AsyncCallStep::Future(fut) => fut.await,
                     };
-                    (out, cx.current_from.take())
+                    let rem = cx.current_from.take();
+                    core_ctx.flush_turn_sends(&mut cx.sent);
+                    (out, rem)
                 };
 
+                let mut parked = false;
                 while let Some(mut d) = dispatched_opt.take() {
                     if let Some(import) = d.import.take() {
                         let TypedImportInner {
@@ -4929,163 +5211,184 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                                 node: &node,
                                 monitors: &mut mon_state.monitors,
                                 current_from: remaining_from.take(),
+                                sent: crate::raw_gen_server::TurnSends::default(),
                             };
                             let res = cx.invoke_process_import(registration, arguments).await;
-                            (res, cx.current_from.take())
+                            let rem = cx.current_from.take();
+                            core_ctx.flush_turn_sends(&mut cx.sent);
+                            (res, rem)
                         };
-                        {
-                            let mut sync_ctx = ServiceContext {
-                                raw_pid: self_pid,
-                                owner: core_ctx.resource_owner(),
-                                node: &node,
-                                monitors: &mon_state.monitors,
-                                current_from: next_from,
-                                sent: None,
-                            };
-                            dispatched_opt = resume(&mut service, import_res, &mut sync_ctx);
-                            remaining_from = sync_ctx.current_from.take();
-                        }
+                        let (next_disp, rem_from) = with_serialized_sync_ctx(
+                            &core_ctx,
+                            &node,
+                            &mon_state.monitors,
+                            next_from,
+                            |sync_ctx| resume(&mut service, import_res, sync_ctx),
+                        );
+                        dispatched_opt = next_disp;
+                        remaining_from = rem_from;
                         continue;
                     }
 
-                    if let Some(runner) = d.deferred.take() {
-                        if let Some(to) = remaining_from.take() {
-                            runner(node.clone(), to);
-                        }
-                    } else if let Some(prepared) = d.reply.take() {
-                        let det = match prepared {
-                            PreparedCallReply::Envelope(det) => det,
-                            PreparedCallReply::Bare(bare) => {
-                                let mut tmp = RegionOwner::with_capacity(16, 4);
-                                let tag_w = tag_det.materialize_into(&mut tmp);
-                                let reply_w = bare.materialize_into(&mut tmp);
-                                reply_message(&mut tmp, tag_w, reply_w)
+                    let send_call_reply =
+                        |deferred: Option<Box<dyn FnOnce(Node, ReplyTo) + Send>>,
+                         prepared: Option<PreparedCallReply>,
+                         rem_from: Option<ReplyTo>| {
+                            if let Some(runner) = deferred {
+                                if let Some(to) = rem_from {
+                                    runner(node.clone(), to);
+                                }
+                            } else if let Some(prep) = prepared {
+                                let det = match prep {
+                                    PreparedCallReply::Envelope(det) => det,
+                                    PreparedCallReply::Bare(bare) => {
+                                        let mut tmp = RegionOwner::with_capacity(16, 4);
+                                        let tag_w = tag_det.materialize_into(&mut tmp);
+                                        let reply_w = bare.materialize_into(&mut tmp);
+                                        reply_message(&mut tmp, tag_w, reply_w)
+                                    }
+                                };
+                                core_ctx.send_reply_raw(tag_ref_id, client_raw, det);
                             }
                         };
-                        core_ctx.send_reply_raw(tag_ref_id, client_raw, det);
+
+                    if let Some(stop_reason) = d.stop.take() {
+                        let terminated = run_serialized_terminate(
+                            service,
+                            stop_reason.clone(),
+                            &core_ctx,
+                            &node,
+                            &mon_state.monitors,
+                        );
+                        send_call_reply(d.deferred.take(), d.reply.take(), remaining_from.take());
+                        if let Err(payload) = terminated {
+                            let mut tmp = RegionOwner::with_capacity(16, 2);
+                            let panic_det = dreamvm_core_actor::rust_panic_exit_reason(
+                                &mut tmp,
+                                &inner.atoms,
+                                &*payload,
+                            );
+                            return core_ctx.raise_exit_detached(panic_det).await;
+                        }
+                        return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
                     }
 
-                    timeout_after = d.timeout;
-                    if let Some(stop_reason) = d.stop.take() {
-                        {
-                            let mut term_ctx = ServiceContext {
-                                raw_pid: self_pid,
-                                owner: core_ctx.resource_owner(),
-                                node: &node,
-                                monitors: &mon_state.monitors,
-                                current_from: None,
-                                sent: None,
-                            };
-                            service.terminate(stop_reason.clone(), &mut term_ctx);
-                        }
-                        let det = inner.encode_detached(&stop_reason).unwrap_or_else(|_| {
-                            DetachedTerm::immediate(RawWord::atom(
-                                inner.atoms.intern("system_limit"),
-                            ))
-                        });
-                        return core_ctx.raise_exit_detached(det).await;
-                    }
+                    send_call_reply(d.deferred.take(), d.reply.take(), remaining_from.take());
+                    timeout_deadline = d.timeout.map(|dur| (dur, Instant::now() + dur));
+                    state.park(service, d.hibernate);
+                    parked = true;
                     break;
+                }
+                if !parked {
+                    // Malformed reply encoding (`CallDispatch::from_reply` returned `None`):
+                    // preserve service state without dropping it.
+                    let _ = remaining_from;
+                    return RawWord::atom(inner.atoms.intern("system_limit"));
                 }
             }
             SerializedIncoming::Cast(cmsg) => {
-                let action = {
-                    let mut sync_ctx = ServiceContext {
-                        raw_pid: self_pid,
-                        owner: core_ctx.resource_owner(),
-                        node: &node,
-                        monitors: &mon_state.monitors,
-                        current_from: None,
-                        sent: None,
-                    };
-                    service.handle_cast(cmsg, &mut sync_ctx)
-                };
-                if let Some(stop_reason) = resolve_serialized_action(
+                let (action, _) = with_serialized_sync_ctx(
+                    &core_ctx,
+                    &node,
+                    &mon_state.monitors,
+                    None,
+                    |sync_ctx| service.handle_cast(cmsg, sync_ctx),
+                );
+                let mut next_timeout = None;
+                let outcome = resolve_serialized_action(
                     &mut service,
                     action,
                     &core_ctx,
                     &node,
                     &mut mon_state.monitors,
-                    &mut timeout_after,
+                    &mut next_timeout,
                 )
-                .await
-                {
-                    {
-                        let mut term_ctx = ServiceContext {
-                            raw_pid: self_pid,
-                            owner: core_ctx.resource_owner(),
-                            node: &node,
-                            monitors: &mon_state.monitors,
-                            current_from: None,
-                            sent: None,
-                        };
-                        service.terminate(stop_reason.clone(), &mut term_ctx);
+                .await;
+                if let Some(stop_reason) = outcome.stop {
+                    if let Err(payload) = run_serialized_terminate(
+                        service,
+                        stop_reason.clone(),
+                        &core_ctx,
+                        &node,
+                        &mon_state.monitors,
+                    ) {
+                        let panic_det = dreamvm_core_actor::rust_panic_exit_reason(
+                            &mut heap,
+                            &inner.atoms,
+                            &*payload,
+                        );
+                        return core_ctx.raise_exit_detached(panic_det).await;
                     }
-                    let det = inner.encode_detached(&stop_reason).unwrap_or_else(|_| {
-                        DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("system_limit")))
-                    });
-                    return core_ctx.raise_exit_detached(det).await;
+                    return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
                 }
+                state.park(service, outcome.hibernate);
+                timeout_deadline = next_timeout.map(|d| (d, Instant::now() + d));
             }
             SerializedIncoming::Info(imsg) => {
-                let action = {
-                    let mut sync_ctx = ServiceContext {
-                        raw_pid: self_pid,
-                        owner: core_ctx.resource_owner(),
-                        node: &node,
-                        monitors: &mon_state.monitors,
-                        current_from: None,
-                        sent: None,
-                    };
-                    service.handle_info(imsg, &mut sync_ctx)
-                };
-                if let Some(stop_reason) = resolve_serialized_action(
+                let (action, _) = with_serialized_sync_ctx(
+                    &core_ctx,
+                    &node,
+                    &mon_state.monitors,
+                    None,
+                    |sync_ctx| service.handle_info(imsg, sync_ctx),
+                );
+                let mut next_timeout = None;
+                let outcome = resolve_serialized_action(
                     &mut service,
                     action,
                     &core_ctx,
                     &node,
                     &mut mon_state.monitors,
-                    &mut timeout_after,
+                    &mut next_timeout,
                 )
-                .await
-                {
-                    {
-                        let mut term_ctx = ServiceContext {
-                            raw_pid: self_pid,
-                            owner: core_ctx.resource_owner(),
-                            node: &node,
-                            monitors: &mon_state.monitors,
-                            current_from: None,
-                            sent: None,
-                        };
-                        service.terminate(stop_reason.clone(), &mut term_ctx);
+                .await;
+                if let Some(stop_reason) = outcome.stop {
+                    if let Err(payload) = run_serialized_terminate(
+                        service,
+                        stop_reason.clone(),
+                        &core_ctx,
+                        &node,
+                        &mon_state.monitors,
+                    ) {
+                        let panic_det = dreamvm_core_actor::rust_panic_exit_reason(
+                            &mut heap,
+                            &inner.atoms,
+                            &*payload,
+                        );
+                        return core_ctx.raise_exit_detached(panic_det).await;
                     }
-                    let det = inner.encode_detached(&stop_reason).unwrap_or_else(|_| {
-                        DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("system_limit")))
-                    });
-                    return core_ctx.raise_exit_detached(det).await;
+                    return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
                 }
+                state.park(service, outcome.hibernate);
+                timeout_deadline = next_timeout.map(|d| (d, Instant::now() + d));
             }
             SerializedIncoming::ParentExit(stop_reason) => {
-                {
-                    let mut term_ctx = ServiceContext {
-                        raw_pid: self_pid,
-                        owner: core_ctx.resource_owner(),
-                        node: &node,
-                        monitors: &mon_state.monitors,
-                        current_from: None,
-                        sent: None,
-                    };
-                    service.terminate(stop_reason.clone(), &mut term_ctx);
+                if let Err(payload) = run_serialized_terminate(
+                    service,
+                    stop_reason.clone(),
+                    &core_ctx,
+                    &node,
+                    &mon_state.monitors,
+                ) {
+                    let panic_det = dreamvm_core_actor::rust_panic_exit_reason(
+                        &mut heap,
+                        &inner.atoms,
+                        &*payload,
+                    );
+                    return core_ctx.raise_exit_detached(panic_det).await;
                 }
-                let det = inner.encode_detached(&stop_reason).unwrap_or_else(|_| {
-                    DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("system_limit")))
-                });
-                return core_ctx.raise_exit_detached(det).await;
+                return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
             }
-            SerializedIncoming::Unhandled => {}
+            SerializedIncoming::Unhandled => {
+                state.park(service, false);
+            }
         }
     }
+}
+
+struct SerializedActionOutcome {
+    stop: Option<OwnedTerm>,
+    hibernate: bool,
 }
 
 async fn resolve_serialized_action<S: TypedGenServer>(
@@ -5095,15 +5398,34 @@ async fn resolve_serialized_action<S: TypedGenServer>(
     node: &Node,
     monitors: &mut crate::process_effects::ServiceMonitors,
     timeout_out: &mut Option<Duration>,
-) -> Option<OwnedTerm> {
+) -> SerializedActionOutcome {
     loop {
         match action {
-            TypedAction::Continue | TypedAction::Hibernate => return None,
+            TypedAction::Continue => {
+                return SerializedActionOutcome {
+                    stop: None,
+                    hibernate: false,
+                };
+            }
+            TypedAction::Hibernate => {
+                return SerializedActionOutcome {
+                    stop: None,
+                    hibernate: true,
+                };
+            }
             TypedAction::Timeout { after } => {
                 *timeout_out = Some(after);
-                return None;
+                return SerializedActionOutcome {
+                    stop: None,
+                    hibernate: false,
+                };
             }
-            TypedAction::Stop { reason, .. } => return Some(reason),
+            TypedAction::Stop { reason, .. } => {
+                return SerializedActionOutcome {
+                    stop: Some(reason),
+                    hibernate: false,
+                };
+            }
             TypedAction::Import(import) => {
                 let TypedImportInner {
                     registration,
@@ -5116,20 +5438,17 @@ async fn resolve_serialized_action<S: TypedGenServer>(
                         node,
                         monitors,
                         current_from: None,
+                        sent: crate::raw_gen_server::TurnSends::default(),
                     };
-                    cx.invoke_process_import(registration, arguments).await
+                    let out = cx.invoke_process_import(registration, arguments).await;
+                    core_ctx.flush_turn_sends(&mut cx.sent);
+                    out
                 };
-                action = {
-                    let mut sync_ctx = ServiceContext {
-                        raw_pid: core_ctx.raw_pid(),
-                        owner: core_ctx.resource_owner(),
-                        node,
-                        monitors: &*monitors,
-                        current_from: None,
-                        sent: None,
-                    };
-                    resume(service, reply, &mut sync_ctx)
-                };
+                let (next_action, _) =
+                    with_serialized_sync_ctx(core_ctx, node, &*monitors, None, |sync_ctx| {
+                        resume(service, reply, sync_ctx)
+                    });
+                action = next_action;
             }
         }
     }
@@ -9037,6 +9356,13 @@ impl VmConfig {
     #[must_use]
     pub fn node_name(mut self, name: impl Into<String>) -> Self {
         self.core = self.core.node_name(name);
+        self
+    }
+
+    /// Sets the local node creation generation (`0` by default).
+    #[must_use]
+    pub fn creation(mut self, creation: u32) -> Self {
+        self.core = self.core.creation(creation);
         self
     }
 

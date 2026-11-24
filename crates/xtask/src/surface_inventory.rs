@@ -1148,7 +1148,7 @@ mod tests {
             fn f() {}
         };
         assert_eq!(
-            bif_attr(&f.attrs),
+            bif_attr(&f.attrs, &f.sig),
             Some((
                 "dreamvm".into(),
                 "blocking_pool_info".into(),
@@ -1170,7 +1170,7 @@ mod tests {
             fn helper() {}
         };
         assert_eq!(
-            bif_attr(&f.attrs),
+            bif_attr(&f.attrs, &f.sig),
             Some((
                 "dreamvm_internal".into(),
                 "loader_helper".into(),
@@ -1181,6 +1181,26 @@ mod tests {
         assert_eq!(
             beam_verb(&f, "dreamvm-private-test", Path::new("private.rs")).unwrap(),
             None,
+        );
+    }
+
+    #[test]
+    fn bif_attr_infers_typed_arity_and_name() {
+        let f: syn::ItemFn = syn::parse_quote! {
+            #[bif(module = "dreamvm", typed)]
+            fn sum_pair(ctx: &mut CoreBifEnv<'_, '_, '_>, a: i64, b: i64) -> i64 {
+                let _ = ctx;
+                a + b
+            }
+        };
+        assert_eq!(
+            bif_attr(&f.attrs, &f.sig),
+            Some((
+                "dreamvm".into(),
+                "sum_pair".into(),
+                2,
+                SurfaceVisibility::Public,
+            ))
         );
     }
 

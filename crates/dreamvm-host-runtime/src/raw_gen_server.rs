@@ -255,6 +255,11 @@ impl TurnSends {
     pub(crate) fn take_names(&mut self) -> Vec<(usize, u32)> {
         core::mem::take(&mut self.names)
     }
+
+    /// Drains queued `(SentTo, DetachedTerm)` entries preserving destination kind.
+    pub(crate) fn drain(&mut self) -> std::vec::Drain<'_, (SentTo, DetachedTerm)> {
+        self.queued.drain(..)
+    }
 }
 
 /// One `gen_server:call` request with its reply capability.

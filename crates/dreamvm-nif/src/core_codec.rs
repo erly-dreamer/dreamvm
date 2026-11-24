@@ -5256,6 +5256,42 @@ impl<S: TermSink> TermRemap for SinkRemap<'_, S> {
     }
 }
 
+/// Materialize a `SPACE_DETACHED` [`DetachedTermSlab`] whose atoms and node slots came
+/// from `(src_atoms, src_atoms.node_table())` into `sink`, remapping atom IDs, `FlatMap`
+/// key order, and external `NodeSlot`s whenever `src_atoms` or its node table differs
+/// from `sink`.
+pub(crate) fn write_foreign_slab_to_sink<S: TermSink>(
+    slab: &DetachedTermSlab,
+    src_atoms: &AtomTable,
+    src_resources: &SharedColdResourceTable,
+    sink: &mut S,
+) -> Result<RawWord, CoreEncodeError> {
+    let src_nodes = src_atoms
+        .node_table()
+        .unwrap_or_else(|| fallback_node_table());
+    let nodes = (!core::ptr::eq(src_nodes, sink.node_table())).then_some(src_nodes);
+    let atoms = (!core::ptr::eq(src_atoms, sink.atoms())).then_some(src_atoms);
+    if atoms.is_none() && nodes.is_none() {
+        return sink.write_detached_slab(slab);
+    }
+    if slab.words.is_empty() {
+        if let (Some(atoms), Some(atom_id)) = (atoms, slab.root.as_atom()) {
+            let name = atoms.resolve(atom_id).ok_or(CoreEncodeError::SystemLimit)?;
+            return sink.intern_atom_str(&name);
+        }
+        return sink.write_detached_slab(slab);
+    }
+    let remapped = slab.with_turn_read(&[], |read, root| {
+        let mut remap = SinkRemap {
+            sink: &mut *sink,
+            atoms,
+            nodes,
+        };
+        copy_turn_read_to_slab(read, root.raw(), Some(src_resources), Some(&mut remap))
+    })?;
+    sink.write_detached_slab(&remapped)
+}
+
 impl BeamEncode for OwnedTerm {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
         // A term without its own node table keeps its node slots in the codec's.
