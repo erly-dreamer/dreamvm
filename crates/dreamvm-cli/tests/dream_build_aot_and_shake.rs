@@ -134,7 +134,8 @@ unused() -> <<"unreachable_dead_module_payload">>.
     assert!(otp_out.status.success());
     let expected_ans = String::from_utf8(otp_out.stdout).unwrap();
 
-    // 1. Build with `--codegen aot-only --shake modules` (`--eject` to inspect Cargo.lock & .o files!).
+    // 1. Build with `--codegen aot-only --shake modules` AND `snapshot = false` (`--no-snapshot`,
+    //    `--eject` to inspect Cargo.lock, `frozen_atoms.bin`, and `.o` files!).
     let manifest_aot_only = project.join("dream_aot_only.toml");
     let eject_aot_only = project.join("ejected_aot_only");
     let bin_aot_only = project.join("dist/aot_only_bin");
@@ -143,7 +144,7 @@ unused() -> <<"unreachable_dead_module_payload">>.
         format!(
             "[project]\nruntime = \"otp\"\n\n\
              [[project.applications]]\nname = \"aot_app\"\nversion = \"0.1.0\"\npath = {:?}\n\n\
-             [build]\ncodegen = \"aot-only\"\nshake = \"modules\"\nkeep_modules = [\"aot_app_kept\"]\nsnapshot = true\nallocator = \"system\"\n",
+             [build]\ncodegen = \"aot-only\"\nshake = \"modules\"\nkeep_modules = [\"aot_app_kept\"]\nsnapshot = false\nallocator = \"system\"\n",
             app_dir.display().to_string()
         ),
     )
@@ -170,10 +171,18 @@ unused() -> <<"unreachable_dead_module_payload">>.
     assert!(main_rs.contains("#![deny(unsafe_code)]"));
     assert!(main_rs.contains("mod aot_modules;"));
     assert!(main_rs.contains("register_static_aot_modules(aot_modules::STATIC_AOT_SPECS)"));
+    assert!(main_rs.contains("register_static_aot_frozen_atoms(bytes)"));
+    assert!(
+        eject_aot_only
+            .join(".dreamvm/aot/frozen_atoms.bin")
+            .is_file(),
+        "`--codegen aot-only` with `snapshot = false` must emit `.dreamvm/aot/frozen_atoms.bin`"
+    );
 
     let aot_rs = std::fs::read_to_string(eject_aot_only.join("src/aot_modules.rs")).unwrap();
     assert!(aot_rs.contains("#![allow(unsafe_code)]"));
     assert!(aot_rs.contains("dreamvm_aot_entry_aot_app_main_"));
+    assert!(aot_rs.contains("Some(include_bytes!("));
 
     let cargo_toml = std::fs::read_to_string(eject_aot_only.join("Cargo.toml")).unwrap();
     assert!(cargo_toml.contains("lto = \"thin\""));

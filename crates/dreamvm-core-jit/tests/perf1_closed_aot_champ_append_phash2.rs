@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 //! Post-Wave-F `Perf-1` verification suite for `dreamvm-core-jit`:
@@ -22,8 +23,8 @@ use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa};
 use dreamvm_core_jit::aot_object_format::{File, Object, ObjectSymbol};
 use dreamvm_core_jit::{
-    AotModuleMeta, AotRuntimeEngine, JitCompiler, JitEngine, JitModuleEntryFn,
-    StaticNativeArtifact, compile_closed_world_aot_modules,
+    AotModuleMeta, AotRuntimeEngine, ClosedWorldAotContext, JitCompiler, JitEngine,
+    JitModuleEntryFn, SharedJitEngine, StaticNativeArtifact, compile_closed_world_aot_modules,
 };
 use dreamvm_core_word::{AtomTable, FrozenAtomBase, RawWord, scan_beam_iff_atoms};
 
@@ -308,13 +309,20 @@ entry_champ_atom_and_int() ->
     Base40 = build_champ(40, #{}),
     WithTarget = Base40#{target_key => 9999},
     Deep200 = (build_champ(200, #{}))#{target_key => 77777},
+    persistent_term:put({perf1, champ}, WithTarget),
+    persistent_term:put({perf1, flat}, #{target_key => 111, alpha => 222}),
+    DetChamp = persistent_term:get({perf1, champ}),
+    DetFlat = persistent_term:get({perf1, flat}),
     [
         lookup_atom(Base40),
         lookup_atom(WithTarget),
         lookup_atom(Deep200),
+        lookup_atom(DetChamp),
+        lookup_atom(DetFlat),
         lookup_atom(not_a_map),
         lookup_int(Base40),
         lookup_int(Deep200),
+        lookup_int(DetChamp),
         lookup_int(#{1 => only_one}),
         lookup_int(not_a_map)
     ].
@@ -363,6 +371,13 @@ phash_loop(N, Acc) ->
     H3 = erlang:phash2(-N, 1000003),
     phash_loop(N - 1, (Acc + H1 + H2 + H3) band 16#3fffffff).
 
+-spec float_phash_loop(non_neg_integer(), float(), float()) -> float().
+float_phash_loop(0, Acc, _Step) -> Acc;
+float_phash_loop(N, Acc, Step) ->
+    H = erlang:phash2(N, 16),
+    Next = Acc + Step + float(H),
+    float_phash_loop(N - 1, Next, Step).
+
 entry_phash2_matrix() ->
     Mod = id(erlang),
     Ext1 = Mod:phash2({alpha, 12345}),
@@ -374,6 +389,7 @@ entry_phash2_matrix() ->
     BadRangeAtom = phash_checked(123, bad_range),
     ExtBad = try Mod:phash2(123, -5) catch error:E -> E end,
     LoopAcc = phash_loop(250, 0),
+    FloatScaled = trunc(float_phash_loop(80, 0.5, 1.25) * 100.0),
     {
         Ext1,
         Ext2,
@@ -383,10 +399,11 @@ entry_phash2_matrix() ->
         BadRangeBig,
         BadRangeAtom,
         ExtBad,
-        LoopAcc
+        LoopAcc,
+        FloatScaled
     }.
 "#;
-    let beam = compile_erl_with_flags(tmp.path(), "perf1_fastpaths", erl_src, &[]);
+    let beam = compile_erl_with_flags(tmp.path(), "perf1_fastpaths", erl_src, &["+debug_info"]);
     let atoms = AtomTable::new();
     let mut server = CodeServer::new();
     let code_mod = load_beam_module(&beam, &atoms).expect("load perf1_fastpaths.beam");
@@ -427,7 +444,7 @@ fn closed_world_aot_emits_direct_call_relocations_and_inlines_pure_leaves() {
     let tmp = tempfile::tempdir().unwrap();
 
     let leaf_erl = r#"-module(cw_leaf).
--export([const_magic/0, proj_second/1, get_score/1, scale_add/2]).
+-export([const_magic/0, proj_second/1, get_score/1, scale_add/2, guarded_second_unused/2]).
 
 const_magic() -> 42.
 
@@ -436,19 +453,34 @@ proj_second({tag, B, _C}) -> B.
 get_score(M) when is_map(M) -> maps:get(score, M).
 
 scale_add(A, B) when is_integer(A), is_integer(B) -> A + B.
+
+guarded_second_unused(A, B) when is_integer(B) -> A + 1.
 "#;
 
     let mid_erl = r#"-module(cw_mid).
--export([sum_down/2]).
+-export([sum_down/2, may_throw/1, tail_bif_list/1]).
 
 sum_down(0, Acc) -> Acc;
 sum_down(N, Acc) ->
     Step = cw_leaf:scale_add(N, cw_leaf:const_magic()),
     sum_down(N - 1, Acc + Step).
+
+may_throw(throw_now) ->
+    erlang:throw({cross_mod_boom, 77});
+may_throw(Other) ->
+    {ok_mid, Other}.
+
+tail_bif_list(N) ->
+    erlang:tuple_to_list({1, 2, N}).
 "#;
 
     let entry_erl = r#"-module(cw_entry).
--export([run_valid/0, run_lying_stacktrace/0]).
+-export([
+    run_valid/0,
+    run_lying_stacktrace/0,
+    run_unused_int_guard/0,
+    run_detached_and_catch_landing/0
+]).
 
 run_valid() ->
     P = cw_leaf:proj_second({tag, 100, extra}),
@@ -466,6 +498,33 @@ run_lying_stacktrace() ->
             [{TopMod, TopFun, TopArity, _} | _] = Stack,
             {caught, TopMod, TopFun, TopArity}
     end.
+
+run_unused_int_guard() ->
+    Ok = cw_leaf:guarded_second_unused(10, 99),
+    Caught = try cw_leaf:guarded_second_unused(10, bad_non_int) of
+        V -> {unexpected, V}
+    catch
+        error:function_clause:Stack ->
+            [{TopMod, TopFun, TopArity, _} | _] = Stack,
+            {caught_fc, TopMod, TopFun, TopArity}
+    end,
+    {Ok, Caught}.
+
+run_detached_and_catch_landing() ->
+    BigMap = maps:from_list([{N, N * 2} || N <- lists:seq(1, 40)] ++ [{score, 909}]),
+    persistent_term:put({cw, tup}, {tag, 333, z}),
+    persistent_term:put({cw, map}, BigMap),
+    persistent_term:put({cw, flat}, #{score => 444, extra => 1}),
+    DetTup = cw_leaf:proj_second(persistent_term:get({cw, tup})),
+    DetChamp = cw_leaf:get_score(persistent_term:get({cw, map})),
+    DetFlat = cw_leaf:get_score(persistent_term:get({cw, flat})),
+    Caught = try cw_mid:may_throw(throw_now) of
+        Unexpected -> {bad, Unexpected}
+    catch
+        throw:Reason -> {landed_in_entry, literal_anchor_atom, Reason}
+    end,
+    TailBif = cw_mid:tail_bif_list(12345),
+    {DetTup, DetChamp, DetFlat, Caught, {entry_lit_tag, TailBif}}.
 "#;
 
     let leaf_beam = compile_erl_with_flags(tmp.path(), "cw_leaf", leaf_erl, &[]);
@@ -483,14 +542,21 @@ run_lying_stacktrace() ->
     let mid_mod = load_beam_module(&mid_beam, &atoms).unwrap();
     let entry_mod = load_beam_module(&entry_beam, &atoms).unwrap();
 
+    let world = ClosedWorldAotContext::from_modules(&[&leaf_mod, &mid_mod, &entry_mod], &frozen);
+    assert_eq!(
+        world.inlinable_leaf_count(),
+        4,
+        "cw_leaf must have exactly 4 pure leaves (`guarded_second_unused/2` MUST be rejected!)"
+    );
+
     let compiled =
         compile_closed_world_aot_modules(&[&leaf_mod, &mid_mod, &entry_mod], &frozen, None)
             .expect("closed-world AOT compile");
     assert_eq!(compiled.len(), 3);
 
     // Inspect `cw_entry.o` symbol table:
-    // - `cw_mid:sum_down/2` (`> 8` insns recursive) MUST be imported as an undefined `dreamvm_aot_fast_cw_mid_*` symbol (`call rel32` / `bl`)!
-    // - `cw_leaf:*` (`<= 8` insns pure leaves) MUST be inlined directly (NOT imported as undefined symbols in `cw_entry.o`)!
+    // - `cw_mid` AND `cw_leaf` `fast_F_k` symbols are imported so direct `call rel32` AND
+    //   `func_addr` `ExportIC` hot-reload guards resolve via PC-relative linker relocations!
     let entry_obj = File::parse(&*compiled[2].object_bytes).expect("parse cw_entry.o");
     let undef_syms: Vec<String> = entry_obj
         .symbols()
@@ -504,10 +570,10 @@ run_lying_stacktrace() ->
         "cw_entry.o must emit a direct imported symbol relocation to cw_mid's fast_F_k, got {undef_syms:?}"
     );
     assert!(
-        !undef_syms
+        undef_syms
             .iter()
             .any(|s| s.starts_with("dreamvm_aot_fast_cw_leaf_")),
-        "cw_entry.o must inline <= 8-insn pure cw_leaf callees without external fast_F_k relocations, got {undef_syms:?}"
+        "cw_entry.o must import cw_leaf's fast_F_k for `func_addr` ExportIC hot-reload guards, got {undef_syms:?}"
     );
 
     // Link all 3 `.o` files into native `.text` and execute on Cranelift-free `AotRuntimeEngine`!
@@ -530,23 +596,98 @@ run_lying_stacktrace() ->
     }
     let _ = server.global_literals();
     let mut aot_engine = AotRuntimeEngine::new();
-    for ((mod_id, obj), art) in mod_ids.into_iter().zip(compiled).zip(artifacts) {
+    for ((mod_id, obj), art) in mod_ids.iter().copied().zip(&compiled).zip(artifacts) {
         aot_engine
             .register_static_aot(&server, mod_id, obj.meta.beam_sha256, art)
             .expect("register closed-world static AOT module");
     }
 
-    for func in ["run_valid", "run_lying_stacktrace"] {
-        let (aot_res_opt, stats) = aot_engine
-            .execute_beam_mfa_with_stats(&server, &rt_atoms, "cw_entry", func, &[], 4096, 256)
-            .expect("AOT execute");
-        assert!(stats.native_turns >= 1);
-        let aot_res = aot_res_opt.expect("AOT MFA found");
-        let aot_s = format_exec_res(&aot_res, &rt_atoms);
-        let otp_s = eval_otp_string(&[tmp.path()], &format!("cw_entry:{func}()"));
-        assert_eq!(
-            aot_s, otp_s,
-            "closed-world AOT vs OTP parity mismatch on cw_entry:{func}/0"
-        );
+    // Warm `ExportIC`s across two back-to-back runs and verify 100% OTP parity!
+    for _round in 0..2 {
+        for func in [
+            "run_valid",
+            "run_lying_stacktrace",
+            "run_unused_int_guard",
+            "run_detached_and_catch_landing",
+        ] {
+            let (aot_res_opt, stats) = aot_engine
+                .execute_beam_mfa_with_stats(&server, &rt_atoms, "cw_entry", func, &[], 4096, 256)
+                .expect("AOT execute");
+            assert!(stats.native_turns >= 1);
+            let aot_res = aot_res_opt.expect("AOT MFA found");
+            let aot_s = format_exec_res(&aot_res, &rt_atoms);
+            let otp_s = eval_otp_string(&[tmp.path()], &format!("cw_entry:{func}()"));
+            assert_eq!(
+                aot_s, otp_s,
+                "closed-world AOT vs OTP parity mismatch on cw_entry:{func}/0"
+            );
+        }
     }
+
+    // `[P0-1]` Hot-code reload test: replace BOTH `cw_leaf` and `cw_mid` at runtime with 0-literal V2
+    // modules after `cw_entry`'s `ExportIC`s were warmed to V1 `.text` addresses!
+    let v2_dir = tmp.path().join("v2");
+    let leaf_v2_erl = r#"-module(cw_leaf).
+-export([const_magic/0, proj_second/1, get_score/1, scale_add/2]).
+const_magic() -> 1000.
+proj_second({tag, B, _C}) -> B + 500.
+get_score(M) when is_map(M) -> maps:get(score, M) + 200.
+scale_add(A, B) when is_integer(A), is_integer(B) -> A + B + 1.
+"#;
+    let mid_v2_erl = r#"-module(cw_mid).
+-export([sum_down/2]).
+sum_down(0, Acc) -> Acc + 9000;
+sum_down(N, Acc) -> sum_down(N - 1, Acc + cw_leaf:scale_add(N, cw_leaf:const_magic())).
+"#;
+    let leaf_v2_beam = compile_erl_with_flags(&v2_dir, "cw_leaf", leaf_v2_erl, &[]);
+    let mid_v2_beam = compile_erl_with_flags(&v2_dir, "cw_mid", mid_v2_erl, &[]);
+    std::fs::copy(
+        tmp.path().join("cw_entry.beam"),
+        v2_dir.join("cw_entry.beam"),
+    )
+    .unwrap();
+
+    server.register_module(load_beam_module(&leaf_v2_beam, &rt_atoms).unwrap());
+    server.register_module(load_beam_module(&mid_v2_beam, &rt_atoms).unwrap());
+    let _ = server.global_literals();
+
+    let (v2_res_opt, v2_stats) = aot_engine
+        .execute_beam_mfa_with_stats(&server, &rt_atoms, "cw_entry", "run_valid", &[], 4096, 512)
+        .expect("AOT execute after hot reload");
+    assert!(v2_stats.native_turns >= 1);
+    let v2_aot_s = format_exec_res(&v2_res_opt.unwrap(), &rt_atoms);
+    let v2_otp_s = eval_otp_string(&[&v2_dir], "cw_entry:run_valid()");
+    assert_eq!(
+        v2_aot_s, v2_otp_s,
+        "closed-world AOT must invalidate stale V1 leaf/direct-call ExportICs on hot reload!"
+    );
+
+    // `[P1-1]` Verify `SharedJitEngine::try_bind_static_aot` binds demand-loaded static AOT modules
+    // immediately with `0` background Cranelift worker threads!
+    let fresh_entry = load_beam_module(&entry_beam, &rt_atoms).unwrap();
+    let shared_bind_dir = tmp.path().join("shared_bind");
+    std::fs::create_dir_all(&shared_bind_dir).unwrap();
+    let fresh_artifacts = link_and_load_aot_artifacts(
+        &shared_bind_dir,
+        &[
+            ("cw_leaf", &compiled[0].object_bytes, &compiled[0].meta),
+            ("cw_mid", &compiled[1].object_bytes, &compiled[1].meta),
+            ("cw_entry", &compiled[2].object_bytes, &compiled[2].meta),
+        ],
+    );
+    static READY_STATIC_ART: Mutex<Option<StaticNativeArtifact>> = Mutex::new(None);
+    *READY_STATIC_ART.lock().unwrap() = Some(fresh_artifacts.into_iter().nth(2).unwrap());
+    fn take_entry_static_art() -> StaticNativeArtifact {
+        READY_STATIC_ART.lock().unwrap().take().unwrap()
+    }
+    let mut map = std::collections::HashMap::new();
+    map.insert(
+        compiled[2].meta.beam_sha256,
+        take_entry_static_art as fn() -> StaticNativeArtifact,
+    );
+    let shared_jit = SharedJitEngine::new(false)
+        .unwrap()
+        .with_static_aot_artifacts(map);
+    assert!(shared_jit.try_bind_static_aot(&fresh_entry));
+    assert_eq!(shared_jit.live_worker_count(), 0);
 }

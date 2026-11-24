@@ -193,6 +193,12 @@ pub fn register_static_aot_modules(specs: &'static [StaticAotModuleSpec]) {
     core_engine::set_static_aot_modules(specs);
 }
 
+/// Registers the serialized [`dreamvm_core_word::FrozenAtomBase`] table used by `--no-snapshot` AOT builds.
+#[cfg(all(feature = "beam-std", feature = "aot"))]
+pub fn register_static_aot_frozen_atoms(bytes: &'static [u8]) {
+    core_engine::set_static_aot_frozen_atoms(bytes);
+}
+
 /// Returns the embedded OTP archive bytes when `embedded-otp` is enabled.
 #[cfg(feature = "beam-std")]
 #[doc(hidden)]

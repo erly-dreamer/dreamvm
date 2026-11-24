@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dreamvm_build::{
-    AotBuildMode, compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_modules_rs,
+    AotBuildMode, build_bundle_aot_frozen_atoms, compile_bundle_aot_objects,
+    emit_aot_build_rs_with_frozen_atoms, emit_aot_modules_rs_with_frozen_atoms,
     parse_aot_target_triple,
 };
 use dreamvm_config::unified::BuildCodegen;
@@ -68,8 +69,21 @@ pub(super) fn emit_aot_artifacts(
         return Ok(None);
     };
 
-    let frozen_atoms =
-        snapshot_frozen_atoms.unwrap_or_else(|| Arc::clone(FrozenAtomBase::bootstrap()));
+    let (frozen_atoms, standalone_frozen) = match snapshot_frozen_atoms {
+        Some(snap) => (snap, false),
+        None => {
+            let base_opt = matches!(
+                manifest.runtime.profile,
+                super::ManifestRuntimeProfile::Otp | super::ManifestRuntimeProfile::Elixir
+            )
+            .then(dreamvm_embedded_bundles::embedded_frozen_atoms_bytes)
+            .flatten()
+            .and_then(|bytes| FrozenAtomBase::from_static_bytes(bytes).ok());
+            let built = build_bundle_aot_frozen_atoms(&runtime_bundle, base_opt.as_ref())
+                .map_err(|e| e.to_string())?;
+            (built, true)
+        }
+    };
     let mode = match manifest.build.codegen {
         BuildCodegen::AotClosed => AotBuildMode::ClosedWorld,
         BuildCodegen::Aot | BuildCodegen::AotOnly => AotBuildMode::OpenWorld,
@@ -79,6 +93,7 @@ pub(super) fn emit_aot_artifacts(
     let report = compile_bundle_aot_objects(&runtime_bundle, &frozen_atoms, Some(triple), mode)
         .map_err(|e| e.to_string())?;
 
+    let emit_frozen_file = standalone_frozen && !report.objects.is_empty();
     let aot_dir = crate_dir.join(".dreamvm/aot");
     if report.objects.is_empty() {
         super::remove_generated_directory(&aot_dir).map_err(|e| e.to_string())?;
@@ -97,16 +112,25 @@ pub(super) fn emit_aot_artifacts(
                 .map_err(|e| format!("cannot write {}: {e}", obj_path.display()))?;
             expected_files.insert(obj_path);
         }
+        if emit_frozen_file {
+            let frozen_path = aot_dir.join("frozen_atoms.bin");
+            super::write_bytes_if_changed(&frozen_path, frozen_atoms.as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", frozen_path.display()))?;
+            expected_files.insert(frozen_path);
+        }
         super::remove_stale_generated_entries(&aot_dir, &expected_files)
             .map_err(|e| e.to_string())?;
     }
 
-    let aot_mod_src = emit_aot_modules_rs(&report.objects);
+    let aot_mod_src = emit_aot_modules_rs_with_frozen_atoms(&report.objects, emit_frozen_file);
     let aot_mod_path = crate_dir.join("src/aot_modules.rs");
     super::write_bytes_if_changed(&aot_mod_path, aot_mod_src.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", aot_mod_path.display()))?;
 
-    Ok(Some(emit_aot_build_rs(&report.objects)))
+    Ok(Some(emit_aot_build_rs_with_frozen_atoms(
+        &report.objects,
+        emit_frozen_file,
+    )))
 }
 
 /// Removes stale `.dreamvm/aot` objects and `src/aot_modules.rs` when rebuilding with `--codegen jit`.

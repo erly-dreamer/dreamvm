@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::str::FromStr;
@@ -22,7 +22,7 @@ use dreamvm_core_jit::{
     AotArchitecture, AotModuleMeta, AotTargetTriple, ClosedWorldAotContext, JitCompileError,
     compile_module_aot_object, compile_module_aot_object_with_world,
 };
-use dreamvm_core_word::{AtomTable, FrozenAtomBase};
+use dreamvm_core_word::{AtomTable, FrozenAtomBase, scan_beam_iff_atoms};
 
 /// Build-time AOT compilation mode corresponding to `dream.toml` `[build] codegen`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +53,9 @@ pub enum AotBuildError {
         /// Diagnostic detail.
         detail: String,
     },
+    /// Scanning or building a deterministic `FrozenAtomBase` for `--no-snapshot` AOT failed.
+    #[error("failed to build AOT frozen atom base: {0}")]
+    FrozenAtoms(String),
     /// Lowering an admitted module into a relocatable `.o` object failed unexpectedly.
     #[error("failed to compile AOT object for module {module}: {source}")]
     Codegen {
@@ -143,22 +146,9 @@ pub fn parse_aot_target_triple(
     Ok(supported.then_some(triple))
 }
 
-/// Compiles all AOT-eligible bundled application `.beam` modules (plus hot OTP/Elixir core runtime
-/// modules when `Otp` or `Elixir` profile is active) against `frozen_atoms`.
-///
-/// Modules containing atoms outside `frozen_atoms` or exceeding `JIT_FUNC_INSN_LIMIT` are skipped
-/// gracefully and recorded in [`AotBundleReport`].
-///
-/// # Errors
-///
-/// Returns [`AotBuildError`] if an application archive cannot be read or Cranelift object emission
-/// fails with an internal codegen/loader invariant error.
-pub fn compile_bundle_aot_objects(
+fn collect_bundle_aot_candidates(
     bundle: &RuntimeBundle,
-    frozen_atoms: &Arc<FrozenAtomBase>,
-    target_triple: Option<AotTargetTriple>,
-    mode: AotBuildMode,
-) -> Result<AotBundleReport, AotBuildError> {
+) -> Result<Vec<(String, Vec<u8>)>, AotBuildError> {
     let mut code_path = CodePath::new();
     bundle.install(&mut code_path);
 
@@ -214,6 +204,54 @@ pub fn compile_bundle_aot_objects(
             }
         }
     }
+    Ok(raw_candidates)
+}
+
+/// Builds a deterministic [`FrozenAtomBase`] covering `base_frozen` (or `BOOTSTRAP_ATOMS` when
+/// `None`) plus every `AtU8` / `Atom` entry across all AOT-candidate `.beam` modules in `bundle`.
+///
+/// Used when `--no-snapshot` is active so `--codegen aot | aot-only | aot-closed` compiles all
+/// candidate modules with `0` unfrozen-atom skips and shares the exact same atom IDs at runtime.
+///
+/// # Errors
+///
+/// Returns [`AotBuildError`] if reading bundled `.beam` files or encoding the frozen atom table fails.
+pub fn build_bundle_aot_frozen_atoms(
+    bundle: &RuntimeBundle,
+    base_frozen: Option<&FrozenAtomBase>,
+) -> Result<Arc<FrozenAtomBase>, AotBuildError> {
+    let raw_candidates = collect_bundle_aot_candidates(bundle)?;
+    let mut extra_atoms = BTreeSet::<String>::new();
+    for (_, bytes) in &raw_candidates {
+        let _ = scan_beam_iff_atoms(bytes, &mut extra_atoms);
+    }
+    let frozen = match base_frozen {
+        Some(base) => base
+            .extend_with_atoms(extra_atoms)
+            .map_err(|e| AotBuildError::FrozenAtoms(e.to_string()))?,
+        None => FrozenAtomBase::from_atoms(extra_atoms)
+            .map_err(|e| AotBuildError::FrozenAtoms(e.to_string()))?,
+    };
+    Ok(Arc::new(frozen))
+}
+
+/// Compiles all AOT-eligible bundled application `.beam` modules (plus hot OTP/Elixir core runtime
+/// modules when `Otp` or `Elixir` profile is active) against `frozen_atoms`.
+///
+/// Modules containing atoms outside `frozen_atoms` or exceeding `JIT_FUNC_INSN_LIMIT` are skipped
+/// gracefully and recorded in [`AotBundleReport`].
+///
+/// # Errors
+///
+/// Returns [`AotBuildError`] if an application archive cannot be read or Cranelift object emission
+/// fails with an internal codegen/loader invariant error.
+pub fn compile_bundle_aot_objects(
+    bundle: &RuntimeBundle,
+    frozen_atoms: &Arc<FrozenAtomBase>,
+    target_triple: Option<AotTargetTriple>,
+    mode: AotBuildMode,
+) -> Result<AotBundleReport, AotBuildError> {
+    let raw_candidates = collect_bundle_aot_candidates(bundle)?;
 
     let atoms = AtomTable::with_frozen_base(Arc::clone(frozen_atoms));
     let mut loaded_modules: Vec<(String, CodeModule)> = Vec::with_capacity(raw_candidates.len());
@@ -289,11 +327,23 @@ pub fn compile_bundle_aot_objects(
 /// Generates `<crate_dir>/build.rs` passing every `.dreamvm/aot/<stem>.o` object to the Rust linker.
 #[must_use]
 pub fn emit_aot_build_rs(objects: &[AotObjectArtifact]) -> String {
+    emit_aot_build_rs_with_frozen_atoms(objects, false)
+}
+
+/// [`emit_aot_build_rs`] with optional `.dreamvm/aot/frozen_atoms.bin` rerun-if-changed tracking.
+#[must_use]
+pub fn emit_aot_build_rs_with_frozen_atoms(
+    objects: &[AotObjectArtifact],
+    has_frozen_atoms_file: bool,
+) -> String {
     let mut out = String::from(
         "//! GENERATED by `dreamvm build` -- do not edit.\n\
          fn main() {\n\
          \x20   println!(\"cargo:rerun-if-changed=build.rs\");\n",
     );
+    if has_frozen_atoms_file {
+        out.push_str("    println!(\"cargo:rerun-if-changed=.dreamvm/aot/frozen_atoms.bin\");\n");
+    }
     if !objects.is_empty() {
         out.push_str(
             "    let manifest_dir = std::path::PathBuf::from(\n\
@@ -317,6 +367,15 @@ pub fn emit_aot_build_rs(objects: &[AotObjectArtifact]) -> String {
 /// generated symbol-binding module while `src/main.rs` retains `#![deny(unsafe_code)]`).
 #[must_use]
 pub fn emit_aot_modules_rs(objects: &[AotObjectArtifact]) -> String {
+    emit_aot_modules_rs_with_frozen_atoms(objects, false)
+}
+
+/// [`emit_aot_modules_rs`] with optional embedded `.dreamvm/aot/frozen_atoms.bin` for `--no-snapshot`.
+#[must_use]
+pub fn emit_aot_modules_rs_with_frozen_atoms(
+    objects: &[AotObjectArtifact],
+    has_frozen_atoms_file: bool,
+) -> String {
     let mut out = String::from(
         "//! GENERATED by `dreamvm build` -- do not edit.\n\
          #![allow(unsafe_code)]\n\n\
@@ -370,6 +429,14 @@ pub fn emit_aot_modules_rs(objects: &[AotObjectArtifact]) -> String {
         }
     } else {
         out.push('\n');
+    }
+
+    if has_frozen_atoms_file {
+        out.push_str(
+            "pub static AOT_FROZEN_ATOMS_BYTES: Option<&'static [u8]> = Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot/frozen_atoms.bin\")));\n\n",
+        );
+    } else {
+        out.push_str("pub static AOT_FROZEN_ATOMS_BYTES: Option<&'static [u8]> = None;\n\n");
     }
 
     out.push_str("pub static STATIC_AOT_SPECS: &[StaticAotModuleSpec] = &[\n");

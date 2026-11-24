@@ -424,11 +424,14 @@ pub fn compile_module_aot_object_with_world(
 
     type ClosedExtDecl = (
         (u32, u32, u8),
-        Option<FuncId>,
+        FuncId,
         Option<PureBaseClause>,
         Option<ClosedPureLeaf>,
     );
-    // Declare `Linkage::Import` symbols once per referenced external closed-world callee!
+    // Declare `Linkage::Import` (or co-located local export) symbols once per referenced
+    // closed-world callee, including `pure_leaf` callees so the caller can guard inline leaves
+    // against `ExportIC.target_rx_ptr == (func_addr(imp_fref) | EXPORT_IC_RX_FAST_TAG)` across
+    // hot-code reload or purge!
     let mut closed_ext_decls: Vec<ClosedExtDecl> = Vec::new();
     if let Some(world) = closed_world {
         let mut imported_by_sym: HashMap<String, FuncId> = HashMap::new();
@@ -441,9 +444,7 @@ pub fn compile_module_aot_object_with_world(
             let Some(spec) = world.callees.get(&mfa) else {
                 continue;
             };
-            let fid_opt = if spec.pure_leaf.is_some() {
-                None
-            } else if ext.mod_atom == code_mod.name_atom {
+            let fid_opt = if ext.mod_atom == code_mod.name_atom {
                 local_export_fast.get(&(ext.fun_atom, ext.arity)).copied()
             } else if let Some(&existing) = imported_by_sym.get(&spec.symbol_name) {
                 Some(existing)
@@ -454,8 +455,8 @@ pub fn compile_module_aot_object_with_world(
                 imported_by_sym.insert(spec.symbol_name.clone(), fid);
                 Some(fid)
             };
-            if fid_opt.is_some() || spec.pure_leaf.is_some() {
-                closed_ext_decls.push((mfa, fid_opt, spec.base_clause, spec.pure_leaf));
+            if let Some(fid) = fid_opt {
+                closed_ext_decls.push((mfa, fid, spec.base_clause, spec.pure_leaf));
             }
         }
     }
@@ -475,9 +476,9 @@ pub fn compile_module_aot_object_with_world(
                 return None;
             }
             let mut map = HashMap::with_capacity(closed_ext_decls.len());
-            for &(mfa, fid_opt, bc, leaf) in &closed_ext_decls {
-                let fref_opt = fid_opt.map(|fid| obj_mod.declare_func_in_func(fid, func));
-                map.insert(mfa, (fref_opt, bc, leaf));
+            for &(mfa, fid, bc, leaf) in &closed_ext_decls {
+                let fref = obj_mod.declare_func_in_func(fid, func);
+                map.insert(mfa, (fref, bc, leaf));
             }
             Some(map)
         };

@@ -16,7 +16,8 @@ user-built executables.
 
 - Deployed executable entrypoints (`run_assembled`, `run`, `run_with_bundle`,
   `run_with_snapshot`, `compiled_runtime_bundle`, `register_build_info`,
-  `register_static_aot_modules`, and `__snapshot_rt` re-exports).
+  `register_static_aot_modules`, `register_static_aot_frozen_atoms`, and
+  `__snapshot_rt` re-exports).
 - Runtime and operational subcommands (`RunnerCommand`):
   - `run` (single-module BEAM execution and prevalidated `.rodata` boot snapshot
     restoration).

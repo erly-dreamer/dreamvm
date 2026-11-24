@@ -4,14 +4,15 @@
 
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::process::Command;
 
 use dreamvm::CoreVm;
 use dreamvm_build::{
-    AotBuildMode, AppArchiveInput, ShakeMode, capture_bundle_snapshot, compile_bundle_aot_objects,
-    emit_aot_build_rs, emit_aot_modules_rs, pack_application, shake_bundle_archives,
+    AotBuildMode, AppArchiveInput, ShakeMode, build_bundle_aot_frozen_atoms,
+    capture_bundle_snapshot, compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_modules_rs,
+    emit_aot_modules_rs_with_frozen_atoms, pack_application, shake_bundle_archives,
 };
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile};
 use erly_beam_format::ParsedBeam;
@@ -274,9 +275,25 @@ never_called() ->
 
     let aot_rs = emit_aot_modules_rs(&aot_report.objects);
     assert!(aot_rs.contains("#![allow(unsafe_code)]"));
+    assert!(aot_rs.contains("pub static AOT_FROZEN_ATOMS_BYTES: Option<&'static [u8]> = None;"));
     assert!(aot_rs.contains("pub static STATIC_AOT_SPECS"));
     let build_rs = emit_aot_build_rs(&aot_report.objects);
     assert!(build_rs.contains("cargo:rustc-link-arg="));
+
+    // `[P1-1]` `--no-snapshot` AOT frozen-atom builder: compiles all 4 modules with `0` unfrozen skips!
+    let nosnap_frozen = build_bundle_aot_frozen_atoms(&runtime_bundle, None)
+        .expect("build standalone AOT FrozenAtomBase");
+    let nosnap_report = compile_bundle_aot_objects(
+        &runtime_bundle,
+        &nosnap_frozen,
+        None,
+        AotBuildMode::OpenWorld,
+    )
+    .expect("compile OpenWorld AOT with standalone FrozenAtomBase");
+    assert_eq!(nosnap_report.objects.len(), 4);
+    assert_eq!(nosnap_report.skipped_unfrozen, 0);
+    let nosnap_rs = emit_aot_modules_rs_with_frozen_atoms(&nosnap_report.objects, true);
+    assert!(nosnap_rs.contains("Some(include_bytes!("));
 
     let static_snap: &'static dreamvm::PrevalidatedBootImage = Box::leak(Box::new(snap));
     let mut vm = CoreVm::from_snapshot(static_snap).expect("restore snapshot");
@@ -289,4 +306,115 @@ never_called() ->
         }
         other => panic!("expected Value(147), got {other:?}"),
     }
+
+    // `[P1-2]` Verify runtime `.app` retention & transitive `-on_load`/NIF seeding when an
+    // application references `crypto` via atom closure WITHOUT listing `crypto` in `.app`!
+    let rt_tmp = tmp.path().join("rt_mock");
+    let rt_ebin = rt_tmp.join("ebin");
+    compile_erl(
+        &rt_ebin,
+        "crypto",
+        r#"-module(crypto).
+-export([strong_bytes/1]).
+-on_load(init_nif/0).
+init_nif() -> erlang:load_nif("crypto", 0).
+strong_bytes(N) -> N.
+"#,
+        &[],
+    );
+    compile_erl(
+        &rt_ebin,
+        "crypto_unused_helper",
+        r#"-module(crypto_unused_helper).
+-export([unused/0]).
+unused() -> never.
+"#,
+        &[],
+    );
+    compile_erl(
+        &rt_ebin,
+        "snmp_dead",
+        r#"-module(snmp_dead).
+-export([dead/0]).
+dead() -> dead.
+"#,
+        &[],
+    );
+    compile_erl(
+        &ebin,
+        "shake_helper",
+        r#"-module(shake_helper).
+-export([compute/1, desired_runtime_app/0]).
+compute(X) -> X * 4.
+desired_runtime_app() -> crypto.
+"#,
+        &["+debug_info"],
+    );
+    let repacked_app = pack_application("shake_probe", "0.1.0", &app_root).unwrap();
+
+    let mut otp_cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut otp_cursor);
+        let opts =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        // Place `.app` entries BEFORE `.beam` entries to exercise ZIP entry order independence!
+        zw.start_file("lib/crypto-5.5/ebin/crypto.app", opts)
+            .unwrap();
+        zw.write_all(
+            b"{application, crypto, [{vsn, \"5.5\"}, {modules, [crypto, crypto_unused_helper]}, {applications, [kernel, stdlib]}]}.",
+        )
+        .unwrap();
+        zw.start_file("lib/snmp-5.0/ebin/snmp.app", opts).unwrap();
+        zw.write_all(
+            b"{application, snmp, [{vsn, \"5.0\"}, {modules, [snmp_dead]}, {applications, [kernel, stdlib]}]}.",
+        )
+        .unwrap();
+        zw.start_file("lib/crypto-5.5/ebin/crypto.beam", opts)
+            .unwrap();
+        zw.write_all(&std::fs::read(rt_ebin.join("crypto.beam")).unwrap())
+            .unwrap();
+        zw.start_file("lib/crypto-5.5/ebin/crypto_unused_helper.beam", opts)
+            .unwrap();
+        zw.write_all(&std::fs::read(rt_ebin.join("crypto_unused_helper.beam")).unwrap())
+            .unwrap();
+        zw.start_file("lib/snmp-5.0/ebin/snmp_dead.beam", opts)
+            .unwrap();
+        zw.write_all(&std::fs::read(rt_ebin.join("snmp_dead.beam")).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let mock_otp_zip = otp_cursor.into_inner();
+
+    let rt_shaken = shake_bundle_archives(
+        ShakeMode::Modules,
+        RuntimeProfile::Otp,
+        &[AppArchiveInput {
+            name: "shake_probe".to_owned(),
+            version: "0.1.0".to_owned(),
+            zip_bytes: repacked_app,
+        }],
+        Some(&mock_otp_zip),
+        None,
+        &keep,
+    )
+    .expect("shake with runtime archive");
+    let shaken_otp = rt_shaken.otp_zip_bytes.expect("shaken otp.zip");
+    let otp_arch = zip::ZipArchive::new(Cursor::new(shaken_otp)).unwrap();
+    let otp_names: Vec<String> = otp_arch.file_names().map(str::to_owned).collect();
+    assert!(
+        otp_names
+            .iter()
+            .any(|n| n == "lib/crypto-5.5/ebin/crypto.app"),
+        "atom-reached runtime app `crypto.app` MUST be retained: {otp_names:?}"
+    );
+    assert!(
+        otp_names
+            .iter()
+            .any(|n| n == "lib/crypto-5.5/ebin/crypto.beam"),
+        "atom-reached runtime app `-on_load`/NIF `crypto.beam` MUST be seeded: {otp_names:?}"
+    );
+    assert!(
+        !otp_names.iter().any(|n| n.contains("snmp")),
+        "unreferenced `snmp` app and beam MUST be pruned: {otp_names:?}"
+    );
 }

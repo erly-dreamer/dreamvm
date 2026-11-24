@@ -900,6 +900,20 @@ pub fn shake_bundle_archives(
         }
     }
 
+    // Pre-index `-on_load` / NIF modules by owning application so newly reached runtime apps
+    // inside the fixed-point loop seed their NIF/on_load hooks in `O(1)`.
+    let mut on_load_by_app: HashMap<String, Vec<String>> = HashMap::new();
+    for sc in scanned_by_mod.values() {
+        if (sc.has_on_load || sc.loads_nif)
+            && let Some(ref a) = sc.app_name
+        {
+            on_load_by_app
+                .entry(a.clone())
+                .or_default()
+                .push(sc.module_name.clone());
+        }
+    }
+
     // 3. Seed reachability roots.
     let mut reachable: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -911,6 +925,47 @@ pub fn shake_bundle_archives(
             q.push_back(m.to_owned());
         }
     };
+    let expand_reachable_runtime_app =
+        |root_app: &str,
+         rt_apps: &HashMap<String, erly_app_resource::App>,
+         on_load_map: &HashMap<String, Vec<String>>,
+         known: &HashMap<String, ScannedBeam>,
+         reach_apps: &mut HashSet<String>,
+         reach_mods: &mut HashSet<String>,
+         mod_q: &mut VecDeque<String>| {
+            if !reach_apps.insert(root_app.to_owned()) {
+                return;
+            }
+            let mut aq = VecDeque::new();
+            aq.push_back(root_app.to_owned());
+            while let Some(cur_app) = aq.pop_front() {
+                if let Some(res) = rt_apps.get(&cur_app) {
+                    if let Some(ref mc) = res.mod_callback {
+                        seed_mod(mc.module.as_str(), known, reach_mods, mod_q);
+                        let mut arg_atoms = HashSet::new();
+                        collect_term_atoms(&mc.args, &mut arg_atoms);
+                        for a in arg_atoms {
+                            seed_mod(&a, known, reach_mods, mod_q);
+                        }
+                    }
+                    for dep in &res.applications {
+                        if reach_apps.insert(dep.as_str().to_owned()) {
+                            aq.push_back(dep.as_str().to_owned());
+                        }
+                    }
+                    for inc in &res.included_applications {
+                        if reach_apps.insert(inc.as_str().to_owned()) {
+                            aq.push_back(inc.as_str().to_owned());
+                        }
+                    }
+                }
+                if let Some(mods) = on_load_map.get(&cur_app) {
+                    for m in mods {
+                        seed_mod(m, known, reach_mods, mod_q);
+                    }
+                }
+            }
+        };
 
     for m in &boot_primload_roots {
         seed_mod(m, &scanned_by_mod, &mut reachable, &mut queue);
@@ -990,14 +1045,39 @@ pub fn shake_bundle_archives(
         .cloned()
         .collect();
 
-    // 4. Fixed-point closure over `ImpT` + `AtU8` + `LitT` atom references & Elixir protocols!
+    // 4. Fixed-point closure over `ImpT` + `AtU8` + `LitT` atom references, transitive runtime
+    //    applications (`application:ensure_all_started` / `code:priv_dir` + `-on_load`/NIF hooks),
+    //    and Elixir protocols!
     loop {
         while let Some(cur_mod) = queue.pop_front() {
-            if let Some(sc) = scanned_by_mod.get(&cur_mod) {
-                for target in &sc.referenced_atoms {
-                    if scanned_by_mod.contains_key(target) && reachable.insert(target.clone()) {
-                        queue.push_back(target.clone());
-                    }
+            let Some(sc) = scanned_by_mod.get(&cur_mod) else {
+                continue;
+            };
+            if let Some(ref owner_app) = sc.app_name {
+                expand_reachable_runtime_app(
+                    owner_app,
+                    &runtime_apps,
+                    &on_load_by_app,
+                    &scanned_by_mod,
+                    &mut reachable_apps,
+                    &mut reachable,
+                    &mut queue,
+                );
+            }
+            for target in &sc.referenced_atoms {
+                if scanned_by_mod.contains_key(target) && reachable.insert(target.clone()) {
+                    queue.push_back(target.clone());
+                }
+                if runtime_apps.contains_key(target) {
+                    expand_reachable_runtime_app(
+                        target,
+                        &runtime_apps,
+                        &on_load_by_app,
+                        &scanned_by_mod,
+                        &mut reachable_apps,
+                        &mut reachable,
+                        &mut queue,
+                    );
                 }
             }
         }
@@ -1167,9 +1247,6 @@ pub fn shake_bundle_archives(
                 kept.push(entry);
             } else if ext.eq_ignore_ascii_case("app") {
                 if let Some(owner_app) = runtime_entry_app_name(&entry.name) {
-                    if !reachable_apps.contains(&owner_app) {
-                        continue;
-                    }
                     let idx = kept.len();
                     kept.push(entry);
                     pending_app_files.push((idx, owner_app));
@@ -1181,7 +1258,13 @@ pub fn shake_bundle_archives(
             }
         }
 
+        let mut drop_indices: HashSet<usize> = HashSet::new();
         for (idx, owner_app) in pending_app_files {
+            if !reachable_apps.contains(&owner_app) && !rt_surviving_by_app.contains_key(&owner_app)
+            {
+                drop_indices.insert(idx);
+                continue;
+            }
             if let Ok(mut parsed_app) = parse_app_resource(&kept[idx].bytes) {
                 let empty = BTreeSet::new();
                 let surv = rt_surviving_by_app.get(&owner_app).unwrap_or(&empty);
@@ -1191,6 +1274,14 @@ pub fn shake_bundle_archives(
                     kept[idx].bytes = render_app_resource(&parsed_app).into_bytes();
                 }
             }
+        }
+        if !drop_indices.is_empty() {
+            let mut cur_idx = 0usize;
+            kept.retain(|_| {
+                let keep_entry = !drop_indices.contains(&cur_idx);
+                cur_idx += 1;
+                keep_entry
+            });
         }
 
         repack_runtime_zip(label, &kept).map(Some)

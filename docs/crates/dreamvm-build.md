@@ -62,13 +62,16 @@ executable generation around this packer.
   capture a `PrevalidatedBootImage`, and emit a `64 B`-aligned Rust `.rodata`
   snapshot source module ready for compilation into an assembled application
   binary.
-- `compile_bundle_aot_objects`, `emit_aot_modules_rs`, and `emit_aot_build_rs`
+- `build_bundle_aot_frozen_atoms`, `compile_bundle_aot_objects`,
+  `emit_aot_modules_rs`, `emit_aot_modules_rs_with_frozen_atoms`,
+  `emit_aot_build_rs`, and `emit_aot_build_rs_with_frozen_atoms`
   (`src/aot.rs`, `AotBuildMode::OpenWorld` and `AotBuildMode::ClosedWorld`)
-  compile eligible application and hot OTP/Elixir core `.beam` modules against
-  the active `FrozenAtomBase` into relocatable `.o` native objects and generate
-  the `build.rs` linker arguments and `src/aot_modules.rs` `StaticAotModuleSpec`
-  registration table (`#![allow(unsafe_code)]` confined strictly to
-  `aot_modules.rs`).
+  synthesize a deterministic `FrozenAtomBase` when boot-snapshot capture is
+  disabled (`--no-snapshot`), compile eligible application and hot OTP/Elixir
+  core `.beam` modules against the active `FrozenAtomBase` into relocatable `.o`
+  native objects, and generate the `build.rs` linker arguments and
+  `src/aot_modules.rs` `StaticAotModuleSpec` registration table
+  (`#![allow(unsafe_code)]` confined strictly to `aot_modules.rs`).
 - `shake_bundle_archives` and `shake_single_beam_deep` (`src/shake.rs`,
   `ShakeMode::Modules` and `ShakeMode::Deep`) build a conservative whole-program
   reachability graph across bundled application and carried runtime archives

@@ -118,11 +118,15 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   `LiteralPool` or `fun_entry_id` constants. In closed-world mode
   (`ClosedWorldAotContext`), unique cross-module `CallConv::Tail` callees are
   declared as `Linkage::Import` symbols invoked via direct PC-relative
-  `call rel32` / `bl` instructions (skipping `ModuleEpoch` indirection), and
+  `call rel32` / `bl` instructions, and
   pure allocation-free leaf callees of up to 8 instructions are inlined directly
-  into caller SSA while preserving exact OTP stacktraces on guard failure.
-  `bind_static_aot_module`, `AotRuntimeEngine::register_static_aot`, and
-  `JitEngine::register_static_aot` verify `beam_sha256` and publish linked
+  into caller SSA while guarding `ExportIC` epoch and `.text` address identity so
+  hot-code replacement falls back cleanly to open-world dispatch and preserves
+  exact OTP stacktraces on guard failure.
+  `bind_static_aot_module`, `AotRuntimeEngine::register_static_aot`,
+  `JitEngine::register_static_aot`, and
+  `SharedJitEngine::with_static_aot_artifacts` (`StaticAotArtifactMap`,
+  `try_bind_static_aot`) verify `beam_sha256` and publish linked
   `.text` addresses via `StaticNativeArtifact` with zero `mmap` syscalls.
 - **Zero-Stackmap Pre-Callout Sync (`helpers`).** Before invoking any
   `extern "C"` helper in `JitHelperTable` (`BifHelperTable`, `JIT_HELPERS`),

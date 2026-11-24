@@ -507,6 +507,21 @@ impl CoreVm {
         Self::with_config_and_atoms(config, atoms, None)
     }
 
+    /// Creates a new [`CoreVm`] with explicit [`CoreVmConfig`] and pre-indexed [`dreamvm_core_word::FrozenAtomBase`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_config_and_frozen_atoms(
+        config: CoreVmConfig,
+        frozen_atoms: Arc<dreamvm_core_word::FrozenAtomBase>,
+    ) -> Self {
+        let _ = retain_core_bif_registrations();
+        let atoms = Arc::new(AtomTable::with_frozen_base_and_limit(
+            frozen_atoms,
+            config.atom_limit,
+        ));
+        Self::with_config_and_atoms(config, atoms, None)
+    }
+
     pub(crate) fn with_config_and_atoms(
         config: CoreVmConfig,
         atoms: Arc<AtomTable>,

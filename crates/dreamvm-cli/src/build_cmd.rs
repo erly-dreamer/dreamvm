@@ -1718,7 +1718,7 @@ pub(crate) fn generate_main_rs(
             ManifestRuntimeProfile::Elixir => "Elixir",
         };
         let aot_reg = if has_aot_module {
-            "    dreamvm_runner::register_static_aot_modules(aot_modules::STATIC_AOT_SPECS);\n"
+            "    dreamvm_runner::register_static_aot_modules(aot_modules::STATIC_AOT_SPECS);\n    if let Some(bytes) = aot_modules::AOT_FROZEN_ATOMS_BYTES {\n        dreamvm_runner::register_static_aot_frozen_atoms(bytes);\n    }\n"
         } else {
             ""
         };
@@ -5569,7 +5569,27 @@ mod tests {
 
         let aot_mod_rs = std::fs::read_to_string(generated.join("src/aot_modules.rs")).unwrap();
         assert!(aot_mod_rs.contains("#![allow(unsafe_code)]"));
+        assert!(aot_mod_rs.contains("AOT_FROZEN_ATOMS_BYTES: Option<&'static [u8]> = None;"));
         syn::parse_file(&aot_mod_rs).expect("generated aot_modules.rs must be valid Rust");
+
+        // Also verify `--no-snapshot` AOT emits `.dreamvm/aot/frozen_atoms.bin` and compiles `> 0` `.o` objects!
+        let nosnap_toml = format!(
+            "[project]\nruntime = \"minimal\"\n\n\
+             [[project.applications]]\nname = \"mini_app\"\nversion = \"0.1.0\"\npath = {:?}\n\n\
+             [build]\ncodegen = \"aot-only\"\nshake = \"deep\"\nsnapshot = false\n",
+            app_root.display().to_string()
+        );
+        let nosnap_manifest = BuildManifest::parse(&nosnap_toml).unwrap();
+        let nosnap_build_rs =
+            aot::emit_aot_artifacts(&nosnap_manifest, &generated, true, target, None, None, None)
+                .unwrap()
+                .expect("no-snapshot aot build.rs");
+        assert!(nosnap_build_rs.contains("factorial_"));
+        assert!(nosnap_build_rs.contains("frozen_atoms.bin"));
+        assert!(generated.join(".dreamvm/aot/frozen_atoms.bin").is_file());
+        let nosnap_aot_rs = std::fs::read_to_string(generated.join("src/aot_modules.rs")).unwrap();
+        assert!(nosnap_aot_rs.contains("Some(include_bytes!("));
+        syn::parse_file(&nosnap_aot_rs).expect("no-snapshot aot_modules.rs must be valid Rust");
 
         aot::remove_stale_aot_artifacts(&generated).unwrap();
         assert!(!generated.join("src/aot_modules.rs").exists());

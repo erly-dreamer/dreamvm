@@ -972,7 +972,6 @@ struct LazyDbgiSeed {
     raw_dbgi: CodeBytes,
     sorted_mod_atoms: Box<[(CodeBytes, u32)], OriginAlloc<Code>>,
     exports_meta: Box<[(CodeBytes, u32)], OriginAlloc<Code>>,
-    base_table: ModuleTypeTable,
 }
 
 impl Clone for LazyDbgiSeed {
@@ -993,7 +992,6 @@ impl Clone for LazyDbgiSeed {
                     self.exports_meta[i].1,
                 )
             }),
-            base_table: self.base_table.clone(),
         }
     }
 }
@@ -1171,8 +1169,8 @@ impl LazyTypeTable {
         self.cell.get_or_init(|| {
             let taken = self.seed.lock().unwrap_or_else(|e| e.into_inner()).take();
             match taken {
-                Some(seed) => distill_from_lazy_seed(*seed, live_atoms),
-                None => ModuleTypeTable::empty(),
+                Some(seed) => distill_from_lazy_seed(*seed, &self.eager_base, live_atoms),
+                None => self.eager_base.clone(),
             }
         })
     }
@@ -2049,31 +2047,33 @@ pub fn build_lazy_beam_type_table(
         )
     });
     let module_name = alloc_code_slice(mod_name.as_bytes());
-    let eager_base = base_table.clone();
     let seed = LazyDbgiSeed {
         mod_atom,
         module_spec_verified,
         raw_dbgi: alloc_code_slice(dbgi_bytes),
         sorted_mod_atoms,
         exports_meta,
-        base_table,
     };
     LazyTypeTable {
         module_name,
         has_declared_behaviours,
         has_explicit_import_specs,
-        eager_base,
+        eager_base: base_table,
         cell: std::sync::OnceLock::new(),
         seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),
     }
 }
 
-fn distill_from_lazy_seed(seed: LazyDbgiSeed, live_atoms: Option<&AtomTable>) -> ModuleTypeTable {
+fn distill_from_lazy_seed(
+    seed: LazyDbgiSeed,
+    base_table: &ModuleTypeTable,
+    live_atoms: Option<&AtomTable>,
+) -> ModuleTypeTable {
     let Some(dbgi) = decode_slim_dbgi(&seed.raw_dbgi, false) else {
-        return seed.base_table;
+        return base_table.clone();
     };
     if matches!(dbgi, DebugInfo::Empty | DebugInfo::Encrypted { .. }) {
-        return seed.base_table;
+        return base_table.clone();
     }
     let resolve_atom = |s: &str| -> u32 {
         if let Some(at) = live_atoms {
@@ -2090,7 +2090,7 @@ fn distill_from_lazy_seed(seed: LazyDbgiSeed, live_atoms: Option<&AtomTable>) ->
         }
         fnv1a_synthetic_atom_id(s)
     };
-    let mut builder = TableBuilder::from_existing(&seed.base_table);
+    let mut builder = TableBuilder::from_existing(base_table);
     let mod_name = builder.module_name.clone();
     let mut exports_raw_rebuilt: Vec<Export> = Vec::with_capacity(seed.exports_meta.len());
     let mut export_set: HashSet<(u32, u8)> = HashSet::with_capacity(seed.exports_meta.len());

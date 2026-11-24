@@ -61,8 +61,9 @@ pub mod core_build;
 pub mod shake;
 pub mod snapshot;
 pub use aot::{
-    AotBuildError, AotBuildMode, AotBundleReport, AotObjectArtifact, compile_bundle_aot_objects,
-    emit_aot_build_rs, emit_aot_modules_rs, parse_aot_target_triple,
+    AotBuildError, AotBuildMode, AotBundleReport, AotObjectArtifact, build_bundle_aot_frozen_atoms,
+    compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_build_rs_with_frozen_atoms,
+    emit_aot_modules_rs, emit_aot_modules_rs_with_frozen_atoms, parse_aot_target_triple,
 };
 pub use core_build::*;
 pub use shake::{

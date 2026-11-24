@@ -73,8 +73,27 @@ pub struct StaticAotModuleSpec {
 static STATIC_AOT_MODULES: OnceLock<&'static [StaticAotModuleSpec]> = OnceLock::new();
 
 #[cfg(feature = "aot")]
+static STATIC_AOT_FROZEN_ATOMS: OnceLock<&'static [u8]> = OnceLock::new();
+
+#[cfg(feature = "aot")]
 pub(crate) fn set_static_aot_modules(specs: &'static [StaticAotModuleSpec]) {
     let _ = STATIC_AOT_MODULES.set(specs);
+}
+
+#[cfg(feature = "aot")]
+pub(crate) fn set_static_aot_frozen_atoms(bytes: &'static [u8]) {
+    let _ = STATIC_AOT_FROZEN_ATOMS.set(bytes);
+}
+
+#[cfg(feature = "aot")]
+fn static_aot_artifact_map() -> HashMap<[u8; 32], fn() -> dreamvm_core_jit::StaticNativeArtifact> {
+    STATIC_AOT_MODULES
+        .get()
+        .copied()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| (s.beam_sha256, s.make_artifact))
+        .collect()
 }
 
 #[cfg(feature = "aot")]
@@ -127,10 +146,24 @@ struct CraneliftCoreJitBackend {
 
 #[cfg(feature = "jit")]
 impl CraneliftCoreJitBackend {
+    fn build_shared_engine() -> Result<dreamvm_core_jit::SharedJitEngine, String> {
+        let eng = dreamvm_core_jit::SharedJitEngine::new(false).map_err(|e| e.to_string())?;
+        #[cfg(feature = "aot")]
+        let eng = {
+            let map = static_aot_artifact_map();
+            if map.is_empty() {
+                eng
+            } else {
+                eng.with_static_aot_artifacts(map)
+            }
+        };
+        Ok(eng)
+    }
+
     fn new(startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>) -> Result<Self, String> {
         let cell = Arc::new(OnceLock::new());
         if startup_grace.is_none() {
-            let eng = dreamvm_core_jit::SharedJitEngine::new(false).map_err(|e| e.to_string())?;
+            let eng = Self::build_shared_engine()?;
             let _ = cell.set(Ok(eng));
         }
         Ok(Self {
@@ -142,11 +175,9 @@ impl CraneliftCoreJitBackend {
     fn get_or_init_engine(
         cell: &OnceLock<Result<dreamvm_core_jit::SharedJitEngine, String>>,
     ) -> Result<&dreamvm_core_jit::SharedJitEngine, String> {
-        cell.get_or_init(|| {
-            dreamvm_core_jit::SharedJitEngine::new(false).map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+        cell.get_or_init(Self::build_shared_engine)
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -335,15 +366,8 @@ struct AotOnlyCoreBackend {
 #[cfg(all(feature = "aot", not(feature = "jit")))]
 impl AotOnlyCoreBackend {
     fn new() -> Self {
-        let map = STATIC_AOT_MODULES
-            .get()
-            .copied()
-            .unwrap_or(&[])
-            .iter()
-            .map(|s| (s.beam_sha256, s.make_artifact))
-            .collect();
         Self {
-            by_hash: Arc::new(map),
+            by_hash: Arc::new(static_aot_artifact_map()),
         }
     }
 
@@ -677,7 +701,20 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
         CoreVm::from_snapshot_with_config(snapshot, cfg)
             .map_err(|e| format!("failed to restore compiled boot snapshot: {e}"))?
     } else {
-        CoreVm::with_config(cfg)
+        #[cfg(feature = "aot")]
+        let aot_frozen = match STATIC_AOT_FROZEN_ATOMS.get() {
+            Some(&bytes) => Some(Arc::new(
+                dreamvm_core_word::FrozenAtomBase::from_static_bytes(bytes)
+                    .map_err(|e| format!("failed to decode compiled AOT frozen atoms: {e}"))?,
+            )),
+            None => None,
+        };
+        #[cfg(not(feature = "aot"))]
+        let aot_frozen: Option<Arc<dreamvm_core_word::FrozenAtomBase>> = None;
+        match aot_frozen {
+            Some(frozen) => CoreVm::with_config_and_frozen_atoms(cfg, frozen),
+            None => CoreVm::with_config(cfg),
+        }
     };
     vm.claim_os_signals(daemon_cmd::undelivered_os_signal)
         .map_err(|e| format!("failed to claim OS signals: {e}"))?;

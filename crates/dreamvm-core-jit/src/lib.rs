@@ -29,7 +29,7 @@ pub use aot::{
     compile_module_aot_object, compile_module_aot_object_with_world,
 };
 #[cfg(feature = "jit")]
-pub use compiler::{JitCompiler, JitEngine, SharedJitEngine};
+pub use compiler::{JitCompiler, JitEngine, SharedJitEngine, StaticAotArtifactMap};
 #[cfg(feature = "aot-emit")]
 pub use cranelift_object::object as aot_object_format;
 pub use helpers::BifHelperTable;
