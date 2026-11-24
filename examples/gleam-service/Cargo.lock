@@ -93,6 +93,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -207,6 +213,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
+name = "bitcode"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a6ed1b54d8dc333e7be604d00fa9262f4635485ffea923647b6521a5fff045d"
+dependencies = [
+ "arrayvec",
+ "bytemuck",
+ "glam",
+ "serde",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -257,6 +275,12 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 dependencies = [
  "allocator-api2",
 ]
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
@@ -1063,7 +1087,13 @@ dependencies = [
  "dreamvm-core-jit",
  "dreamvm-core-word",
  "erly-app-resource",
+ "erly-beam-disasm",
+ "erly-beam-format",
+ "erly-boot-script",
+ "erly-elixir-dbgi",
+ "erly-etf",
  "erly-symbols",
+ "flate2",
  "sha2",
  "thiserror",
  "zip",
@@ -1104,11 +1134,20 @@ dependencies = [
  "erly-app-resource",
  "erly-beam-disasm",
  "erly-beam-format",
+ "erly-behaviours",
  "erly-boot-script",
  "erly-config",
+ "erly-elixir-dbgi",
+ "erly-elixir-spec",
+ "erly-erl-ast",
  "erly-etf",
+ "erly-gleam-cache",
+ "erly-spec",
+ "erly-spec-lower",
  "erly-symbols",
  "erly-system-info",
+ "erly-types",
+ "flate2",
  "inventory",
  "sha2",
  "tempfile",
@@ -1545,6 +1584,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-behaviours"
+version = "0.1.0"
+dependencies = [
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
 name = "erly-boot-script"
 version = "0.1.0"
 dependencies = [
@@ -1581,6 +1629,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-elixir-dbgi"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-elixir-spec"
+version = "0.1.0"
+dependencies = [
+ "erly-elixir-dbgi",
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-spec",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-epmd"
 version = "0.1.0"
 
@@ -1614,6 +1682,15 @@ dependencies = [
  "erly-epmd",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "erly-erl-ast"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "num-bigint",
 ]
 
 [[package]]
@@ -1726,6 +1803,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-gleam-cache"
+version = "0.1.0"
+dependencies = [
+ "bitcode",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-io-lib"
 version = "0.1.0"
 dependencies = [
@@ -1760,6 +1846,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-spec"
+version = "0.1.0"
+dependencies = [
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-spec-lower"
+version = "0.1.0"
+dependencies = [
+ "erly-erl-ast",
+ "erly-etf",
+ "erly-spec",
+ "erly-symbols",
+ "erly-types",
+]
+
+[[package]]
 name = "erly-supervisor-host-core"
 version = "0.1.0"
 dependencies = [
@@ -1786,6 +1892,13 @@ dependencies = [
 [[package]]
 name = "erly-term-hash"
 version = "0.1.0"
+
+[[package]]
+name = "erly-types"
+version = "0.1.0"
+dependencies = [
+ "erly-symbols",
+]
 
 [[package]]
 name = "errno"
@@ -1989,6 +2102,12 @@ dependencies = [
  "indexmap",
  "stable_deref_trait",
 ]
+
+[[package]]
+name = "glam"
+version = "0.34.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 
 [[package]]
 name = "group"
