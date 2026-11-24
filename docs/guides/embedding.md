@@ -43,7 +43,7 @@ current runtime handle and it borrows it:
 
 ```rust
 use std::time::Duration;
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -71,7 +71,7 @@ has no opinion about where your modules live. Point it at the libraries you
 need:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[tokio::main]
 # async fn main() {
 # let otp_root = std::path::PathBuf::from("/opt/otp");
@@ -88,7 +88,7 @@ BEAM code that reads its command line sees the arguments you configure, as if
 the VM had been started with `erl -mode embedded -extra input.csv`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 let config = VmConfig::new()
     .argument(atom("mode"), ["embedded"])
     .plain_arguments(["input.csv"]);
@@ -106,7 +106,7 @@ Every operation has both forms. Inside a Tokio task, use the async ones:
 
 ```rust
 # use std::time::Duration;
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Encode, Decode, Request)]
 # #[term(tuple)]
 # #[reply(i64)]
@@ -154,8 +154,8 @@ process exits when the body returns, and resources bound to its
 
 ```rust
 # use std::time::Duration;
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::CallError;
+# use dreamvm::prelude::*;
+# use dreamvm::process::CallError;
 # #[derive(Encode, Decode, Request)]
 # #[term(tuple)]
 # #[reply(i64)]
@@ -180,13 +180,13 @@ short-lived process.
 ## Snapshot and sandbox BEAM workloads
 
 When your host evaluates untrusted rules or spins up many short-lived BEAM
-tenants, `dreamvm_native::sandbox` lets you capture a pre-warmed
+tenants, `dreamvm::sandbox` lets you capture a pre-warmed
 `PrevalidatedBootImage` once and instantiate capability-gated isolates sharing
 its immutable bytecode, frozen atoms, and read-only boot heaps zero-copy:
 
 ```rust
-use dreamvm_native::process::raw::EtfTerm;
-use dreamvm_native::sandbox::{
+use dreamvm::process::raw::EtfTerm;
+use dreamvm::sandbox::{
     ExhaustionPolicy, IsolateConfig, IsolateId, IsolateMemoryQuota, IsolateOutcome, SnapshotVm,
     VirtualIoRealm,
 };
@@ -224,7 +224,7 @@ or subprocesses unless explicitly granted.
 ## Shutdown
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[tokio::main]
 # async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 # let vm = Vm::start(VmConfig::new()).await?;
@@ -260,13 +260,13 @@ other way around.
 ## Iterate with `dreamvm dev`
 
 During local development, pass `.enable_dev_reload()` on `VmConfig` and bind
-TCP listeners through `dreamvm_native::dev::take_or_bind_listener` so
+TCP listeners through `dreamvm::dev::take_or_bind_listener` so
 `dreamvm dev` can hot-reload embedded BEAM and leaf crates in process and hand
 listening sockets across outer-binary rebuilds without dropping connections:
 
 ```no_run
-use dreamvm_native::dev::take_or_bind_listener;
-use dreamvm_native::prelude::*;
+use dreamvm::dev::take_or_bind_listener;
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = take_or_bind_listener("127.0.0.1:0")?;

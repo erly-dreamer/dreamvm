@@ -27,7 +27,7 @@ A Rust application can embed DREAM and call Erlang or Elixir code through
 typed imports or eval. Start with [Calling BEAM](../../examples/calling-beam/)
 and [Embedded Elixir](../../examples/embedded-elixir/). Rust-only work that
 needs pids, mailboxes, links, monitors, or supervision can use
-`dreamvm-native` with the `native-processes` feature; see the
+`dreamvm` with the `native-processes` feature; see the
 [native counter](../../examples/native-counter/) and
 [native supervision](../../examples/native-supervision/).
 

@@ -17,7 +17,7 @@ cargo run --manifest-path examples/gleam-service/Cargo.toml
 ```
 
 Register an initialization constructor with
-`dreamvm_native::register_service!("gleam_counter_factory", counter)`. It borrows a
+`dreamvm::register_service!("gleam_counter_factory", counter)`. It borrows a
 value decoded through the ordinary `Decode` contract and returns a
 `ServiceSpec` containing the state factory. The example's OTP supervisor calls
 `dreamvm:spawn_native(gleam_counter_factory, {init, 0}, gleam_counter)`: the first atom selects

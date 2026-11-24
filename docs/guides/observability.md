@@ -308,7 +308,7 @@ separate from live allocation bytes and unique-object sizing.
 Host control logic and tests can query without dropping into Erlang:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 # async fn check(process: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let Some(summary) = process.summary().await? else {
@@ -430,7 +430,7 @@ that is never being dropped.
 Memory statistics are available from Rust:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # async fn check(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 let memory = node.memory_stats().await?;
 println!("live bytes: {}", memory.total_bytes());

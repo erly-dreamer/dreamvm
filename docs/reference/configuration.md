@@ -128,7 +128,7 @@ the base file (`project`, `rust`, `build`, `dev`, `vm`, `limits`, `node`,
 
 ## Composable Cargo features and presets
 
-`dreamvm`, `dreamvm-runner`, and `dreamvm-native` share composable feature tiers:
+`dreamvm` and `dreamvm-runner` share composable feature tiers:
 
 | Preset or feature | Included capabilities |
 | --- | --- |

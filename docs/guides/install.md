@@ -230,7 +230,7 @@ With `dreamvm` on your path, try one of these:
 
 ## What is not available yet
 
-- `cargo install dreamvm-cli` and `cargo add dreamvm-native` do not work
+- `cargo install dreamvm-cli` and `cargo add dreamvm` do not work
   because the crates are not published.
 - The local `mise-dream` plugin is development tooling, not a public release
   channel.

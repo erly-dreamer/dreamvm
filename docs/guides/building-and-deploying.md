@@ -22,7 +22,7 @@ When `dream.toml` is present at the project root:
 1. `[project]` selects `runtime` (`"none"`, `"minimal"`, `"otp"`, or `"elixir"`)
    and any `mix`, `rebar3`, or `gleam` producer (`beam = { kind = "mix" }`).
 2. `[rust]` auto-discovers `native/Cargo.toml`, `native/service/Cargo.toml`, or
-   `Cargo.toml` and links workspace libraries that depend on `dreamvm-native`,
+   `Cargo.toml` and links workspace libraries that depend on `dreamvm`,
    `dreamvm-liveview`, or `rustler` (injecting the safe-Rust `rustler` shim
    automatically when `rustler` is used).
 3. `--locked` enforces committed `Cargo.lock` and BEAM lockfiles (`mix.lock`,

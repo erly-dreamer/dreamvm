@@ -9,7 +9,7 @@ not known ahead of time.
 ## `Encode` and `Decode`
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Clone, Debug, Encode, Decode)]
 struct User {
@@ -37,7 +37,7 @@ When the protocol is a fixed-shape record — the sort of thing Erlang code
 pattern-matches on positionally — use `#[term(tuple)]`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Clone, Debug, Encode, Decode)]
 #[term(tuple)]
 struct Point {
@@ -87,7 +87,7 @@ Field names become atom keys automatically. For an atom in your own code, use
 `atom("...")` from the prelude:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 let ok_reply = (atom("ok"), 42_u64);
 # let _ = ok_reply;
 ```
@@ -108,7 +108,7 @@ Enums are the natural fit for "one of several messages", and they land on the
 Erlang shapes that BEAM code already expects:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Clone, Debug, Encode, Decode)]
 enum Command {
     Stop,                                     // the atom `stop`
@@ -131,7 +131,7 @@ Structs and enums nest freely, as long as every field type also implements the
 traits:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Debug, Encode, Decode)]
 # enum Command { Stop }
 #[derive(Clone, Debug, Encode, Decode)]
@@ -150,7 +150,7 @@ owns its data, so it can be stored in a struct, cross threads, survive a
 suspension point, or be forwarded unchanged:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Clone, Debug, Encode, Decode)]
 struct Wrapper {
     event_id: u64,
@@ -172,7 +172,7 @@ field borrows the binary payload instead of copying it.
 so a call site knows its own return type:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Clone, Debug, Encode, Decode, Request)]
 #[reply(u64)]
 enum CounterCall {
@@ -183,7 +183,7 @@ enum CounterCall {
 
 ```rust
 # use std::time::Duration;
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Debug, Encode, Decode, Request)]
 # #[reply(u64)]
 # enum CounterCall { Increment(u64), Get }

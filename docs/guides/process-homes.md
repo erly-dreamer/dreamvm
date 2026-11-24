@@ -17,7 +17,7 @@ The examples below share this protocol: a `Job` call whose reply is a
 `JobResult`.
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
@@ -43,7 +43,7 @@ most of its time awaiting. The body must not block its thread, because a
 blocked Tokio worker stalls every other future sharing it.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(JobResult)]
 # struct Job { input: i64 }
 # #[derive(Encode, Decode)] #[term(tuple)] struct JobResult { value: i64 }
@@ -75,7 +75,7 @@ how many may exist, and a spawn past the ceiling fails immediately with
 than discovering the limit as thread exhaustion under load.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(JobResult)]
 # struct Job { input: i64 }
 # #[derive(Encode, Decode)] #[term(tuple)] struct JobResult { value: i64 }
@@ -111,7 +111,7 @@ async state machine would obscure it, or when you want Erlang-style message
 handling without `async`/`await` spreading through your call graph.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(JobResult)]
 # struct Job { input: i64 }

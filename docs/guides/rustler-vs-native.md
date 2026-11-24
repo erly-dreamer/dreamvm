@@ -9,7 +9,7 @@ See [Native functions](native-functions.md).
 | Need | Choose | Reason |
 | --- | --- | --- |
 | One Rust crate must also run on standard Erlang/OTP | Rustler 0.37.4 compatibility shim | Keeps the upstream source and BEAM wrapper shape within the supported shim subset. |
-| DREAM-specific typed values and process context | `dreamvm-native` | Uses DREAM's `#[bif]`, typed codec, and selected ownership APIs. |
+| DREAM-specific typed values and process context | `dreamvm` | Uses DREAM's `#[bif]`, typed codec, and selected ownership APIs. |
 | A long-lived Rust service with a pid and mailbox | Native process home | A function call cannot own state or wait for messages. |
 | General C NIF ABI or dynamic `.so` loading | A separate process or another runtime | DREAM does not load C NIF binaries. |
 

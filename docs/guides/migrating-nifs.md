@@ -17,7 +17,7 @@ source and corpus. It no longer assembles a DREAM port.
 ## Plan the selected port
 
 Choose the Rustler shim when one source crate must also run on standard
-Erlang/OTP. Choose `dreamvm-native` when the code is DREAM-specific and needs
+Erlang/OTP. Choose `dreamvm` when the code is DREAM-specific and needs
 its typed codec, process context, or resource model. Preserve the public
 module, function, arity, term shapes, and error behavior whichever path you
 choose. Compare the selected runtime with the stock oracle; compiling the source

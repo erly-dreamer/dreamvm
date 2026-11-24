@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (23 verbs)
+## The BEAM-visible surface (55 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -36,6 +36,38 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:snapshot/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:top/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:top/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_begin_replay_turn__/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_begin_turn__/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_check_idle_passivate__/4` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_claim_boot__/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_commit_merged_branches__/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_commit_turn__/5` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_complete_handoff_freeze__/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_fail_boot__/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_finalize_passivate__/4` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_finish_replay_turn__/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_init_state__/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_mark_ready__/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__actor_set_branch_replay__/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_cancel_reminder__/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_dispatch_call__/4` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_dispatch_cast__/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_drain__/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_info_0__/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_info_1__/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_persist__/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_pre_outbound_call__/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_put_state__/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_record_effect__/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_register_type__/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_request_passivate__/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_rewrite_commit_item__/5` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_rewrite_page__/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_schedule_reminder__/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_state__/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:__bif_try_replay_effect__/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-host-runtime` |
 | `dreamvm_liveview:handle_event/4` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:handle_info/3` | `internal` | `dreamvm-liveview` |

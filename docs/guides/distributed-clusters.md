@@ -89,11 +89,11 @@ TLS — not exposed to the internet with a strong cookie and nothing else.
 ### From a Rust program
 
 A Rust program that embeds DREAM starts a node with `NamedVm` from
-`dreamvm_native::distribution`:
+`dreamvm::distribution`:
 
 ```rust,no_run
-use dreamvm_native::distribution::{NamedNodeConfig, NamedVm};
-use dreamvm_native::prelude::*;
+use dreamvm::distribution::{NamedNodeConfig, NamedVm};
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = NamedVm::start_blocking(

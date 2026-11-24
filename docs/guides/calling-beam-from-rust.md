@@ -18,7 +18,7 @@ dictionary. The [calling-beam example](../../examples/calling-beam/) shows both.
 Starting a VM gives you a `Node`, which is the handle you call through:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,7 +60,7 @@ bytecode but starts with **no BEAM code path**, so `lists` is not there yet.
 During development, point it at installed OTP and Elixir libraries:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let otp_root = std::path::PathBuf::from("/usr/lib/erlang");
 # let elixir_root = std::path::PathBuf::from("/usr/lib/elixir");
@@ -78,7 +78,7 @@ as compiled `.beam` bytes (`VmConfig::with_beam_bytes` at boot,
 `Node::load_beam_bytes` later) or as Erlang source:
 
 ```rust,no_run
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
@@ -106,8 +106,8 @@ BEAM observes the original pid, mailbox, and process dictionary, and
 the Rust body resumes with the decoded result:
 
 ```rust
-# use dreamvm_native::prelude::*;
-use dreamvm_native::process::{AsyncCtx, EvalError};
+# use dreamvm::prelude::*;
+use dreamvm::process::{AsyncCtx, EvalError};
 
 async fn quote_as_me(ctx: &mut AsyncCtx) -> Result<OwnedTerm, EvalError> {
     // Leave a request in our own mailbox for the Erlang code to receive.
@@ -148,8 +148,8 @@ A process context's `call` makes an OTP `gen_server:call` from that process's
 own pid, and decodes the reply as the request's `Reply` type:
 
 ```rust
-# use dreamvm_native::prelude::*;
-use dreamvm_native::process::{AsyncCtx, CallError};
+# use dreamvm::prelude::*;
+use dreamvm::process::{AsyncCtx, CallError};
 use std::time::Duration;
 
 #[derive(Encode, Decode, Request)]
@@ -179,7 +179,7 @@ To reach a `{global, Name}` or `{via, Module, Name}` registration, call through
 for several operations that should share a caller:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[reply(i64)] struct GetCount;
 # struct Counter(i64);
@@ -222,8 +222,8 @@ Passing module and function names as strings is fine for a one-off. For a
 function you call repeatedly, declare it once and get a real Rust signature:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 #[derive(Clone, Copy, Debug, Decode, Encode, Eq, PartialEq)]
 #[term(tuple)]
@@ -284,8 +284,8 @@ task it works but stalls that task, so prefer the async form there.
 If a dynamic target is reused, parse it once:
 
 ```rust,no_run
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::Mfa;
+# use dreamvm::prelude::*;
+# use dreamvm::process::Mfa;
 # use std::time::Duration;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Total { cents: i64 }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -305,9 +305,9 @@ quotes Erlang would need.
 When a process call's target and types are stable, declare `#[import(process)]`:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
-use dreamvm_native::process::AsyncCtx;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
+use dreamvm::process::AsyncCtx;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Quote { net: u64 }
 
 #[beam_module("order_rules")]
@@ -361,8 +361,8 @@ isolation and failure behavior:
 Match the error rather than reading its text:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Total { cents: i64 }
 # #[beam_module("Elixir.CallingBeam.Orders")]

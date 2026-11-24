@@ -18,7 +18,7 @@ reduction costs automatically on live schedulers from observed thread CPU time
 and shallow input byte size (no static `cost = ...` annotation is required):
 
 ```rust
-use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
+use dreamvm::bif::{BifCtx, BifRet, BifVal, bif};
 
 #[bif(module = "my_codec", arity = 1)]
 fn transform<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {

@@ -47,7 +47,7 @@ funs and dynamic apply retain that named function in an invalid-left error.
 - **Native-only processes.** [Native counter](../../examples/native-counter),
   [native supervision](../../examples/native-supervision),
   [process homes](../../examples/process-homes), and
-  [Tokio host](../../examples/tokio-host) use `dreamvm-native` without a BEAM
+  [Tokio host](../../examples/tokio-host) use `dreamvm` without a BEAM
   engine. The SDK consumer check verifies that dependency graph.
 - **Rust calling BEAM.** [Calling BEAM](../../examples/calling-beam),
   [embedded rules](../../examples/embedded-rules), and

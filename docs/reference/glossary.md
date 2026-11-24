@@ -41,7 +41,7 @@ that runs on DREAM is built with `include_erts: false`.
 
 **erly** — the foundation crates DREAM is built on, providing identity types,
 term and ETF codecs, and related primitives. Application code does not depend
-on erly directly — it depends on `dreamvm-native` — but a source build of DREAM
+on erly directly — it depends on `dreamvm` — but a source build of DREAM
 needs an erly checkout alongside it.
 
 **VM** — one running DREAM virtual machine. In Rust, the `Vm` value owns it,

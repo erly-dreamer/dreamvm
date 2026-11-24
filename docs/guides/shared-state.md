@@ -10,7 +10,7 @@ is less than you might expect.
 
 ## The honest starting point
 
-**The Rust SDK has no ETS binding.** There is no `dreamvm_native::ets`, and ETS
+**The Rust SDK has no ETS binding.** There is no `dreamvm::ets`, and ETS
 does not appear in the SDK surface inventory. A Rust-only build
 (`default-features = false, features = ["native-processes"]`) omits ETS from
 the binary entirely, along with the rest of the BEAM engine.
@@ -30,7 +30,7 @@ The default answer, and the one that works everywhere: give the state to a
 process and let everyone else ask it.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # struct RouteTable;
 # impl RouteTable { fn load() -> Self { RouteTable } }
 # impl TypedGenServer for RouteTable {
@@ -38,7 +38,7 @@ process and let everyone else ask it.
 #     type Cast = NoMessage;
 #     type Info = NoMessage;
 # }
-# use dreamvm_native::process::SpawnError;
+# use dreamvm::process::SpawnError;
 # fn start(node: &Node) -> Result<(), SpawnError> {
 node.spawn_service_blocking(
     ServiceSpec::typed(|| RouteTable::load())
@@ -69,9 +69,9 @@ sees.
 From Rust, reach it the same way you reach any BEAM function — a typed import:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::codec::Bytes;
-# use dreamvm_native::imports::beam_module;
+# use dreamvm::prelude::*;
+# use dreamvm::codec::Bytes;
+# use dreamvm::imports::beam_module;
 # #[derive(Decode)]
 # #[term(tuple)]
 # pub struct Row { key: Bytes, hits: u64 }

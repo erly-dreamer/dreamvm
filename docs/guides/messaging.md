@@ -25,7 +25,7 @@ from Elixir.
 A call needs a request type that declares what it replies with:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[derive(Clone, Decode, Encode, Request)]
@@ -55,7 +55,7 @@ On the receiving side, a call arrives as `Delivery::Call { msg, from }`. The
 type system rules out replying twice:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(i64)]
@@ -78,7 +78,7 @@ Use a cast when there is nothing useful to wait for, or when the reply will
 come back later as its own message.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 #[derive(Clone, Decode, Encode)]
 #[term(tuple)]
 struct SetValue(i64);
@@ -105,7 +105,7 @@ how queued messages participate in the process heap and garbage collection;
 it does not change their order or the terms received.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 fn send_info(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
     worker.send_blocking("ping")?;
     Ok(())
@@ -118,7 +118,7 @@ fn send_info(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 `Delivery<T>`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 let spec = ProcessSpec::async_task(move |mut ctx| async move {
     ctx.ready();
     while let Some(delivery) = ctx.recv::<String>().await {
@@ -151,7 +151,7 @@ You do not always hold a handle. A process registered under an atom name can be
 reached through the node, which resolves the name at send time:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # use std::time::Duration;
 # #[derive(Clone, Decode, Encode, Request)]
 # #[term(tuple)]

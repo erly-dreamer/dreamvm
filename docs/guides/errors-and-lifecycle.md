@@ -35,7 +35,7 @@ decides how the process terminates:
   as a deliberate stop rather than a failure.
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 # let connection_lost = false;
 let worker = ProcessSpec::thread(move |mut ctx| {
@@ -70,8 +70,8 @@ abnormally, the other receives the same exit signal and dies too, unless it
 traps exits.
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::AsyncCtx;
+# use dreamvm::prelude::*;
+# use dreamvm::process::AsyncCtx;
 # fn example(ctx: &AsyncCtx, worker_pid: &Pid) -> Result<(), Box<dyn std::error::Error>> {
 ctx.link(worker_pid)?;
 # Ok(())
@@ -90,8 +90,8 @@ A monitor is one-directional and never kills the watcher. Use it when you want
 to know that something died but have your own opinion about what to do next.
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::AsyncCtx;
+# use dreamvm::prelude::*;
+# use dreamvm::process::AsyncCtx;
 # fn example(ctx: &AsyncCtx, worker_pid: &Pid) -> Result<(), Box<dyn std::error::Error>> {
 let monitor = ctx.monitor(worker_pid)?;
 # let _ = monitor;
@@ -110,7 +110,7 @@ A process that traps exits does not die when a linked process exits abnormally.
 The signal is converted into a message instead:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 let worker = ProcessSpec::async_task(|mut ctx| async move {
     // Linked exits now arrive as Delivery::Exit messages.
     while let Some(delivery) = ctx.recv::<String>().await {
@@ -152,7 +152,7 @@ It takes no arguments and returns a `ShutdownOutcome` describing what actually
 happened:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn example(vm: Vm) {
 match vm.stop_blocking() {
     ShutdownOutcome::Drained => println!("application shutdown and hosted retirement completed"),

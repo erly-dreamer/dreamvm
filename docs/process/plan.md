@@ -21,7 +21,7 @@ The [plan index](../plans/README.md) routes specialized work; the
 
 Waves 0 through 6 (`dreamvm-core-*` micro-core foundation, actor kernel,
 whole-module and per-function Cranelift JIT with mid-turn OSR, peripheral crate
-re-hosting, `CoreVm` sole CLI/VM engine, clean-slate `dreamvm-native` and
+re-hosting, `CoreVm` sole CLI/VM engine, clean-slate `dreamvm` and
 `dreamvm-test` facades, `surface-inventory.md`, complete deletion of the 20
 legacy C1/C3 crates, ERTS de-mirroring, and `P1` through `P12` optimizations)
 are integrated and qualified in [status.md](../perf/status.md).

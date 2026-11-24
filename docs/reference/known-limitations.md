@@ -131,7 +131,7 @@ supported callback boundary.
 
 The Rust SDK is active pre-1.0 work. Important current limits include:
 
-- the default `dreamvm-native` feature set links the BEAM engine. Rust-only
+- the default `dreamvm` feature set links the BEAM engine. Rust-only
   applications may disable default features and enable `native-processes` to
   omit bytecode execution, BIF implementations, ETS, ports, distribution, and
   code loading. The [native-process compile boundary](../design/native/native-process-capability-boundary.md)

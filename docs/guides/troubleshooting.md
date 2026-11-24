@@ -81,7 +81,7 @@ what you meant.
 ### `FiberExit` is not found
 
 Process bodies return `Result<(), FiberExit>`, and `FiberExit` is in the
-prelude, so `use dreamvm_native::prelude::*;` is usually the fix.
+prelude, so `use dreamvm::prelude::*;` is usually the fix.
 
 ## Assembling an application
 
@@ -120,7 +120,7 @@ re-resolving. Use it in CI for the same reason you use `cargo build --locked`.
 has to be told where the libraries are:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # let otp_root = std::path::PathBuf::from("/opt/otp");
 let config = VmConfig::new().library_dir(otp_root.join("lib"));
 # let _ = config;

@@ -16,8 +16,8 @@ once. The runnable version is the
 `beam_module` names the BEAM module; each `#[import]` is a body-less signature:
 
 ```rust
-use dreamvm_native::imports::{ImportError, beam_module};
-use dreamvm_native::prelude::*;
+use dreamvm::imports::{ImportError, beam_module};
+use dreamvm::prelude::*;
 
 #[derive(Decode, Encode)]
 #[term(tuple)]
@@ -49,9 +49,9 @@ A plain `#[import]` generates isolated-call wrappers. Each call runs in a fresh
 BEAM process created for it; the three forms differ in how Rust waits:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::Fiber;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
+# use dreamvm::process::Fiber;
 # use std::time::Duration;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }
 # #[beam_module("Elixir.MyApp.Pricing")]
@@ -88,9 +88,9 @@ Declare `#[import(process)]` when the BEAM function must share your process's
 pid, mailbox, and dictionary:
 
 ```rust
-# use dreamvm_native::imports::{ImportError, beam_module};
-# use dreamvm_native::prelude::*;
-use dreamvm_native::process::AsyncCtx;
+# use dreamvm::imports::{ImportError, beam_module};
+# use dreamvm::prelude::*;
+use dreamvm::process::AsyncCtx;
 # #[derive(Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }
 
 #[beam_module("Elixir.MyApp.Pricing")]
@@ -127,8 +127,8 @@ Erlang and Elixir conventionally reply with `{:ok, value}` or
 `{:error, reason}`. Model that as an enum and it decodes directly:
 
 ```rust
-# use dreamvm_native::imports::beam_module;
-# use dreamvm_native::prelude::*;
+# use dreamvm::imports::beam_module;
+# use dreamvm::prelude::*;
 # #[derive(Decode)] #[term(tuple)] struct Product { name: String }
 #[derive(Decode)]
 enum LookupResult {

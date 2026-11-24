@@ -5,7 +5,7 @@ it from Erlang or Elixir. A BIF is a runtime-provided BEAM function; the caller
 uses an ordinary module, function, and arity. For example:
 
 ```rust
-use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
+use dreamvm::bif::{BifCtx, BifRet, BifVal, bif};
 
 #[bif(module = "native_math", arity = 1)]
 fn identity<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
@@ -56,7 +56,7 @@ another process, or do asynchronous or blocking work.
 An OTP behaviour can instead retain its state as BEAM terms and call Rust
 functions; see the
 [event handler example](native-functions.md#supply-callbacks-to-an-otp-behaviour).
-A Rust service registered with `dreamvm_native::register_service!` starts from
+A Rust service registered with `dreamvm::register_service!` starts from
 BEAM code with `dreamvm:spawn_native(Type, Arguments)` or
 `dreamvm:spawn_native(Type, Arguments, Name)`, which returns `{ok, Pid}`; see
 [Use Erlang and Rust](erlang-with-rust.md).

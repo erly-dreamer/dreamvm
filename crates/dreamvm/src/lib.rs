@@ -949,6 +949,8 @@ mod doc_pages {
         RefEnvAndSuspend,
         "docs/reference/rust-sdk/env-and-suspend.md"
     );
+    #[cfg(feature = "grains")]
+    page!(RefGrains, "docs/reference/rust-sdk/grains.md");
     page!(RefImports, "docs/reference/rust-sdk/imports.md");
     page!(RefLifecycle, "docs/reference/rust-sdk/lifecycle.md");
     page!(RefMessaging, "docs/reference/rust-sdk/messaging.md");
@@ -958,6 +960,7 @@ mod doc_pages {
     );
     page!(RefObservability, "docs/reference/rust-sdk/observability.md");
     page!(RefProcessHomes, "docs/reference/rust-sdk/process-homes.md");
+    page!(RefSandbox, "docs/reference/rust-sdk/sandbox.md");
     page!(
         RefTermsAndCodec,
         "docs/reference/rust-sdk/terms-and-codec.md"
@@ -981,6 +984,8 @@ mod doc_pages {
         GuideDistributedClusters,
         "docs/guides/distributed-clusters.md"
     );
+    #[cfg(feature = "grains")]
+    page!(GuideDurableGrains, "docs/guides/durable-grains.md");
     page!(GuideEmbedding, "docs/guides/embedding.md");
     page!(
         GuideErrorsAndLifecycle,
@@ -994,6 +999,7 @@ mod doc_pages {
     page!(GuideOtpApplications, "docs/guides/otp-applications.md");
     page!(GuidePerformance, "docs/guides/performance.md");
     page!(GuideProcessHomes, "docs/guides/process-homes.md");
+    page!(GuideScriptSandbox, "docs/guides/script-sandbox.md");
     page!(GuideSharedState, "docs/guides/shared-state.md");
     page!(GuideSupervision, "docs/guides/supervision.md");
     page!(GuideTroubleshooting, "docs/guides/troubleshooting.md");

@@ -100,7 +100,7 @@ known limitations live in
   are tracked in the
   [performance recovery plan](../plans/otp-performance-gap-closure.md) and
   [process contract](../design/process/rust-beam-process-convergence.md).
-- **Pre-1.0 public SDK hygiene.** Keep `dreamvm-native` free of leaked internal
+- **Pre-1.0 public SDK hygiene.** Keep `dreamvm` free of leaked internal
   heap or shim plumbing types, with zero legacy compatibility aliases.
 - **Network compatibility.** Close the standard-OTP gaps recorded in the
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern
@@ -131,7 +131,7 @@ known limitations live in
   resolver at the port-spawn boundary so embedders can allow, deny, redirect,
   or delegate named commands while preserving ordinary OS child behavior by
   default.
-- **Optional distribution TLS in `dreamvm-node`.** Every `dreamvm-native` and
+- **Optional distribution TLS in `dreamvm-node`.** Every `dreamvm` and
   `dreamvm-test` consumer builds `aws-lc-sys`, so it needs CMake and a C
   toolchain even when it never starts TLS distribution. `rustls` default
   features select `aws-lc-rs` through `dreamvm-node`, `dreamvm-distribution`,

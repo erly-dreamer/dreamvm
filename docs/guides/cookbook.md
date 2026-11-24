@@ -1,7 +1,7 @@
 # Rust process recipes
 
 These small patterns cover mailbox work that appears in many native services.
-They assume `use dreamvm_native::prelude::*;` and a running `Vm`. Recipes that
+They assume `use dreamvm::prelude::*;` and a running `Vm`. Recipes that
 need supervision or receive errors import those names from `process`. Start
 with [Coming from Rust](../guides/coming-from-rust.md) if the process homes or
 typed message codec are new to you.
@@ -14,7 +14,7 @@ phase and decode them later:
 
 ```rust
 # use std::collections::VecDeque;
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Decode)]
 # enum Handshake { Ready }
 # #[derive(Decode)]
@@ -57,8 +57,8 @@ explicit stop command when the service promises to finish work that has
 already reached its mailbox:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::TryRecvError;
+# use dreamvm::prelude::*;
+# use dreamvm::process::TryRecvError;
 # #[derive(Decode)]
 # enum Command { Work(u64) }
 # fn finish_queued(_: Delivery<Command>) {}
@@ -85,7 +85,7 @@ the same `try_recv`.
 A fiber's `try_recv` returns `None` when nothing is queued:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Decode)]
 # enum Command { Work(u64) }
 # fn finish_queued(_: Delivery<Command>) {}
@@ -103,7 +103,7 @@ let worker = ProcessSpec::fiber(|fiber| {
 Reply through the process context when the answer is ready in the same body:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(u64)]
@@ -124,7 +124,7 @@ A typed service that must finish the work elsewhere returns
 answers later through a `Node`:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(u64)]
@@ -165,14 +165,14 @@ A supervisor needs a recipe it can run again, not a service value it can only
 move once. Return fresh state from the child factory:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # struct Counter { value: u64 }
 # impl TypedGenServer for Counter {
 #     type Calls = NoMessage;
 #     type Cast = NoMessage;
 #     type Info = NoMessage;
 # }
-use dreamvm_native::process::{Child, SupervisorSpec};
+use dreamvm::process::{Child, SupervisorSpec};
 use std::time::Duration;
 
 # async fn start(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
@@ -215,11 +215,11 @@ A supervisor child is a factory, not one `ProcessSpec`. Each restart needs a
 fresh process body because the body closure is consumed when it starts:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Decode)]
 # enum Command { Work(u64) }
 # fn handle(_: Delivery<Command>) -> Result<(), FiberExit> { Ok(()) }
-use dreamvm_native::process::{Child, RestartType, Shutdown, SupervisorSpec};
+use dreamvm::process::{Child, RestartType, Shutdown, SupervisorSpec};
 use std::time::Duration;
 
 # async fn start(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
@@ -266,8 +266,8 @@ links, thread admission, and all three homes in a Rust-only runtime.
 supervisor's process handle and also owns the named-child controls:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::{AsyncProcessSpec, Child, SupervisorHandle};
+# use dreamvm::prelude::*;
+# use dreamvm::process::{AsyncProcessSpec, Child, SupervisorHandle};
 # fn report_worker() -> AsyncProcessSpec {
 #     ProcessSpec::async_task(|_ctx| async { Ok(()) })
 # }

@@ -40,7 +40,7 @@ Continue with [typed imports](imports.md) and
 - [The `dreamvm` CLI](dreamvm-cli.md): create, build, run, and diagnose
   projects, and use DREAM as a drop-in `erl`, `mix`, or `iex`.
 - [Interactive development and hot reload](dev-workflow-and-hot-reload.md):
-  reload Elixir, Erlang, Gleam, Rustler NIFs, `dreamvm-native` services,
+  reload Elixir, Erlang, Gleam, Rustler NIFs, `dreamvm` services,
   `config/*.exs`, and dependencies live with `dreamvm dev`.
 - [Install DREAM](install.md) and read the
   [known limitations](../reference/known-limitations.md) before you invest much.

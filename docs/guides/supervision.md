@@ -12,7 +12,7 @@ and watches a replacement take over. The runnable version is the
 The examples share this protocol: a `Run` call answered with `Completed`.
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
@@ -30,11 +30,11 @@ struct Completed {
 
 ## Start a supervisor
 
-Supervisor types live in `dreamvm_native::process` rather than the prelude:
+Supervisor types live in `dreamvm::process` rather than the prelude:
 
 ```rust
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::SupervisorSpec;
+use dreamvm::prelude::*;
+use dreamvm::process::SupervisorSpec;
 use std::time::Duration;
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -80,10 +80,10 @@ supervisor calls the factory to start the child and calls it again for every
 restart, which is how a restarted process gets clean state.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
 # #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
-use dreamvm_native::process::{Child, RestartType, Shutdown};
+use dreamvm::process::{Child, RestartType, Shutdown};
 use std::time::Duration;
 
 # fn main() {
@@ -134,8 +134,8 @@ The pieces:
 ## Start it and call it
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+# use dreamvm::prelude::*;
+# use dreamvm::process::{Child, RestartType, SupervisorSpec};
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
 # #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
@@ -183,8 +183,8 @@ calls the factory again. The replacement process gets a new pid, fresh state,
 and the same registered name:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+# use dreamvm::prelude::*;
+# use dreamvm::process::{Child, RestartType, SupervisorSpec};
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
 # #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
@@ -257,15 +257,15 @@ end.
 While suspended, ordinary calls, casts, and info messages wait in the service's
 mailbox and run in arrival order after `sys:resume`. Typed services do not
 answer `sys` requests, so a `sys` call to one waits until its timeout. See the
-`dreamvm_native::process::raw` module for the status shape.
+`dreamvm::process::raw` module for the status shape.
 
 ## Manage children at runtime
 
 Children can be stopped, restarted, and removed by their identifier:
 
 ```rust
-# use dreamvm_native::prelude::*;
-# use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+# use dreamvm::prelude::*;
+# use dreamvm::process::{Child, RestartType, SupervisorSpec};
 # use std::time::Duration;
 # #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
 # #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
@@ -314,7 +314,7 @@ child the supervisor's `auto_shutdown` does not allow. As in OTP,
 ## Shut down
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start_blocking(VmConfig::new())?;
 let shutdown = vm.stop_blocking();

@@ -3,7 +3,7 @@
 `dreamvm dev` runs a mixed BEAM and Rust project in one persistent development
 session and reloads code, configuration, and dependencies as you save files.
 Elixir, Erlang, Gleam, Phoenix LiveView templates, Rustler NIFs, and
-`dreamvm-native` functions and services update in place while open sockets,
+`dreamvm` functions and services update in place while open sockets,
 ETS tables, and interactive shell history stay alive.
 
 ## Start a development session
@@ -88,13 +88,13 @@ live instances:
 | Opaque `Service` struct fields changed | Only that supervised child terminates and restarts cleanly under its supervisor. |
 | `Resource` struct fields changed | Existing handles from the old generation are quarantined and raise `{:stale_dev_resource, TypeName, OldGen, NewGen}` instead of reading mismatched memory. |
 
-To opt a `dreamvm-native` service or resource into compile-time layout tracking:
+To opt a `dreamvm` service or resource into compile-time layout tracking:
 
 ```no_run
 use std::sync::atomic::AtomicU64;
-use dreamvm_native::prelude::*;
-use dreamvm_native::process::Service;
-use dreamvm_native::resources::resource;
+use dreamvm::prelude::*;
+use dreamvm::process::Service;
+use dreamvm::resources::resource;
 
 #[resource(name = "rate_counter")]
 struct RateCounter {
@@ -136,12 +136,12 @@ succeeds.
 
 When your Rust `main()` owns an HTTP server and embeds DREAM, editing
 `src/main.rs` requires recompiling the outer executable. Bind your listener
-through `dreamvm_native::dev::take_or_bind_listener` and enable dev reload on
+through `dreamvm::dev::take_or_bind_listener` and enable dev reload on
 `VmConfig`:
 
 ```no_run
-use dreamvm_native::dev::take_or_bind_listener;
-use dreamvm_native::prelude::*;
+use dreamvm::dev::take_or_bind_listener;
+use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = take_or_bind_listener("127.0.0.1:4000")?;

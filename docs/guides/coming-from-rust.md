@@ -30,7 +30,7 @@ bounded graceful shutdown.
 The service follows this shape:
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Clone, Decode, Encode, Request)]
 #[term(tuple)]
@@ -70,7 +70,7 @@ impl HandleCall<Increment> for Counter {
 The host starts the VM and service:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(Count)]
@@ -117,7 +117,7 @@ characters and a full atom table.
 
 When a short Rust operation should be callable directly from BEAM, follow
 [Writing native functions](../reference/rust-sdk/native-functions.md). It introduces the
-`dreamvm-native` BIF surface, typed resources, reductions, and the alternative
+`dreamvm` BIF surface, typed resources, reductions, and the alternative
 Rustler compatibility path.
 
 The [complete source](../../examples/native-counter/src/main.rs) adds a second
@@ -175,7 +175,7 @@ Use the default dependency when the application may run BEAM modules:
 
 ```toml
 [dependencies]
-dreamvm-native = { path = "../dreamvm/crates/dreamvm-native" }
+dreamvm = { path = "../dreamvm/crates/dreamvm" }
 ```
 
 Use the Rust-only process runtime when the application does not load or execute
@@ -183,8 +183,8 @@ BEAM code:
 
 ```toml
 [dependencies]
-dreamvm-native = {
-  path = "../dreamvm/crates/dreamvm-native",
+dreamvm = {
+  path = "../dreamvm/crates/dreamvm",
   default-features = false,
   features = ["native-processes"]
 }
@@ -283,7 +283,7 @@ By default DREAM owns a Tokio runtime for typed services and async process
 homes. An async application can lend its existing runtime:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[tokio::main]
 # async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 let vm = Vm::start(

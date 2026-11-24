@@ -60,7 +60,7 @@ derives do that, and `Request` links a request type to the type it replies
 with.
 
 ```rust
-use dreamvm_native::prelude::*;
+use dreamvm::prelude::*;
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
@@ -119,7 +119,7 @@ messages with no OTP envelope — `NoMessage` says this service does not expect
 any.
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Debug, Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(Count)]
@@ -164,7 +164,7 @@ Each call type gets its own `HandleCall` impl, so the reply type is checked per
 request rather than per service:
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Debug, Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(Count)]
@@ -226,7 +226,7 @@ A call whose request matches none of the listed types stops the service with
 ## Start the VM and talk to it
 
 ```rust
-# use dreamvm_native::prelude::*;
+# use dreamvm::prelude::*;
 # #[derive(Clone, Debug, Decode, Encode, Request)]
 # #[term(tuple)]
 # #[reply(Count)]
