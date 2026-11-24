@@ -142,8 +142,7 @@ cargo test
 ```
 
 The generated project carries the exact SDK sources bundled with the `dreamvm`
-executable, so it still builds after being copied away from your checkout,
-while DREAM's crates remain unpublished.
+executable, so it still builds after being copied away from your checkout.
 
 For a new application that keeps Erlang, Elixir, or Gleam beside its Rust code,
 choose that language explicitly:
@@ -183,10 +182,6 @@ dreamvm = "0.1"
 | `beam-core` | Sync `ScriptSandbox` (`tokio` opt-in) | Opt-in (`cluster`) | Yes (pure-Rust `zlib-rs`) | None (100% pure Rust) |
 | `full` (default) | Yes (`+ fiber`) | Yes (`+ mTLS` / optional `quic`) | Yes (`+ jit` / `aot`) | Yes (`ring`, `zstd`, `jemalloc`) |
 
-During the pre-release workspace unification, path-based Rust examples in this
-checkout may import the SDK through `dreamvm-native` (for example with
-`native-processes`) while `dreamvm` converges as the single Layer-10 facade.
-
 To see how Rust processes map onto the runtime, work through the
 [process homes guide](docs/guides/process-homes.md) or run the
 [process-homes example](examples/process-homes/).
@@ -214,7 +209,7 @@ Erlang, Elixir, or Gleam supervision trees. BEAM callers use the normal
 `gen_server` protocol; DREAM does not add a separate bridge protocol.
 
 `dreamvm build` assembles mixed-language applications into standalone
-executables. The generated Cargo project includes DREAM's currently unpublished
+executables. The generated Cargo project bundles the matching DREAM SDK
 sources, so it can be copied away from the original checkout and built there.
 See the [assembly guide](docs/guides/assembly.md) and
 [installation requirements](docs/guides/install.md).
@@ -245,8 +240,7 @@ or Elixir installation to run them.
 The CLI also provides `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`,
 `elixir`, `elixirc`, `iex`, and `mix` compatibility entry points, so an
 existing Mix or rebar3 workflow runs on DREAM without being rewritten. See the
-[installation guide](docs/guides/install.md) before placing them on `PATH`; DREAM does
-not currently publish crates or prebuilt release archives.
+[installation guide](docs/guides/install.md) before placing them on `PATH`.
 
 The [BEAM compatibility matrix](docs/reference/beam-compat-matrix.md) records what is
 supported, module by module.
@@ -262,8 +256,7 @@ The Rust SDK is designed around a few rules:
   contexts.
 - Blocking, suspension, cancellation, and shutdown behavior are visible in the
   API contract.
-- External projects depend on the unified `dreamvm` SDK facade (`dreamvm-native`
-  during pre-release transition) rather than DREAM's internal crates.
+- External projects depend on the `dreamvm` SDK rather than DREAM's internal crates.
 
 Start with [your first DREAM service](docs/guides/getting-started.md). The
 [guides index](docs/guides/README.md) routes Rust-first and BEAM-first

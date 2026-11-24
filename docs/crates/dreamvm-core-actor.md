@@ -10,9 +10,12 @@ turn outcome (`TurnOutcome`), selective-receive mailbox (`MailboxQueue`),
 generational `PidSlotDirectory` and cross-scheduler MPSC `SignalEnvelope` +
 `SchedulerDoorbell` kernel (`kernel`), local timer wheel (`LocalTimerWheel`),
 generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`),
-lock-free `FlightRing` observability (`observability`), and the pure sans-I/O
-OTP protocol state machines (`substrate`, `genserver_core`, and
-`supervisor_host_core`). Both BEAM bytecode
+lock-free `FlightRing` observability (`observability`), durable virtual actor
+substrate (`grain`: fenced `GrainStorageAdapter`, `InMemoryGrainStore`,
+`FsWalGrainStore`, `EffectCompletion` deterministic journal replay,
+`ReentrancyGate`, `ReminderScheduler`, `GrainDirectory`, `ArbiterShard`, and
+`ForwardingBuffer`), and the pure sans-I/O OTP protocol state machines
+(`substrate`, `genserver`, and `supervisor`). Both BEAM bytecode
 actors and Rust processes share one `Pid` representation, one `RegionOwner`
 heap, and one causal message/monitor/link/alias contract.
 

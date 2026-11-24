@@ -29,12 +29,9 @@ The runnable version is the [tokio-host example](../../examples/tokio-host/).
   fibers, I/O, crypto, mutual TLS distribution, and Rustler NIF support.
 
 ```toml
-# Pure-Rust local actors using the unified dreamvm profile surface
+# Pure-Rust local actors using the dreamvm profile surface
 [dependencies]
 dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
-
-# In a pre-release source checkout during workspace convergence:
-# dreamvm-native = { path = "../path/to/dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 ```
 
 Leave the default features on for the full BEAM build.

@@ -978,6 +978,7 @@ fn cmd_preflight() -> Result<(), String> {
         // green preflight could mask a failing BIF-duplicate, shim-caller,
         // compat-matrix, or fixture-provenance check.
         ("xtask check-layers", &["xtask", "check-layers"], None),
+        ("xtask check-profiles", &["xtask", "check-profiles"], None),
         (
             "xtask check-version-stamps",
             &["xtask", "check-version-stamps"],

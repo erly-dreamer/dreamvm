@@ -89,6 +89,7 @@ integrity-core: _guard-cargo-target
     set -uo pipefail
     source scripts/sweep.sh
     sweep_step "layers"                'cargo xtask check-layers'
+    sweep_step "profiles"              'cargo xtask check-profiles'
     sweep_step "version stamps"        'cargo xtask check-version-stamps'
     sweep_step "ecosystem anchors"     'cargo xtask check-ecosystem-anchors'
     sweep_step "corpus status"         'cargo xtask corpus-status --check'

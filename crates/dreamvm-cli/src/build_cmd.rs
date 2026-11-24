@@ -2816,6 +2816,9 @@ fn materialize_application_bundle(
         });
     }
     remove_stale_generated_entries(&destination_dir, &expected_archives)?;
+    dreamvm_build::write_third_party_notices(crate_dir.join(".dreamvm/notices")).map_err(
+        |error| BuildError::BadApplication(format!("cannot write third-party notices: {error}")),
+    )?;
     let mut identity = String::from("DREAM_APPLICATION_BUNDLE_PROVENANCE_V1\n");
     for application in &applications {
         identity.push_str(&format!(
