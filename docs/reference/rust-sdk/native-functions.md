@@ -132,13 +132,61 @@ set with `register_nif_interception!`; the VM validates the module and native
 crate owner. See [Building a mixed
 application](assembly.md#link-native-rust-crates) for crate entries.
 
+### Write a typed BIF with `#[bif(typed)]`
+
+When a BIF has fixed argument and return types rather than polymorphic `BifVal`
+inspection, add `typed` to `#[bif(...)]`. DREAM infers the BEAM arity from the
+Rust parameter list (excluding an optional leading `&mut BifCtx` or
+`&mut CoreBifEnv`), decodes arguments directly via `TurnDecoder` without
+interning dynamic atoms, and encodes the return value onto the caller's heap:
+
+```rust
+use dreamvm_native::bif::bif;
+use dreamvm_native::prelude::*;
+
+#[derive(Encode, Decode)]
+pub enum FeeTier {
+    Gold,
+    Silver,
+}
+
+#[derive(Encode, Decode)]
+pub enum RuleError {
+    ZeroAmount,
+}
+
+#[bif(module = "order_rules", typed)]
+pub fn service_fee(net: u64, tier: FeeTier) -> Result<u64, RuleError> {
+    if net == 0 {
+        return Err(RuleError::ZeroAmount);
+    }
+    match tier {
+        FeeTier::Gold => Ok(net / 20),
+        FeeTier::Silver => Ok(net / 10),
+    }
+}
+# fn main() {}
+```
+
+A `Result<T, DomainErr>` where `DomainErr: Encode` encodes as `{ok, T}` or
+`{error, DomainErr}`; returning `Result<T, BifErr>` raises the `BifErr`
+exception in the caller instead.
+
+For CPU-intensive or blocking I/O helpers that must leave the scheduler thread,
+`#[bif(module = "...", typed, schedule = "dirty_cpu")]` and
+`schedule = "dirty_io"` stage owned arguments onto a persistent off-scheduler
+worker pool and park only the calling BEAM process until completion. Borrowed
+`&[u8]` and `&str` parameters are rejected at compile time on dirty schedules;
+take `Bytes`, `String`, or `Vec<u8>` instead.
+
 ### Keep synchronous work bounded
 
-The callback runs on a scheduler thread. It must not block, sleep, or wait for
-another process. `#[bif]` has no dirty-scheduler option: use an async or thread
-process when work needs blocking or offloaded execution, and a fiber for
-cooperative scheduler operations. See [Environment and
-suspension](env-and-suspend.md) for these boundaries.
+Normal `#[bif]` callbacks run on a scheduler thread and must not block, sleep,
+or wait for another process. Use `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`
+for bounded off-scheduler function calls, an async or thread process when work
+needs its own mailbox or lifecycle, and a fiber for cooperative scheduler
+operations. See [Environment and suspension](env-and-suspend.md) for these
+boundaries.
 
 ## Captured Rust Funs (`Fun<Args, Out>`)
 

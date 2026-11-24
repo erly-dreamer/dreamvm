@@ -26,16 +26,16 @@ pub use imports::{
 };
 pub use types::*;
 
+#[doc(hidden)]
+pub use erly_symbols::Mfa as __Mfa;
+
 /// Construct a compile-time-bounded [`erly_symbols::Mfa`] (`mfa!("Elixir.Enum", "join", 2)`).
 #[macro_export]
 macro_rules! mfa {
     ($module:expr, $function:expr, $arity:expr $(,)?) => {{
         let __arity: u32 = $arity;
-        ::core::assert!(
-            __arity <= 255,
-            "BEAM MFA arity must be in 0..=255"
-        );
-        $crate::__private::Mfa::new(
+        ::core::assert!(__arity <= 255, "BEAM MFA arity must be in 0..=255");
+        $crate::__Mfa::new(
             $crate::Atom::known($module),
             $crate::Atom::known($function),
             __arity,

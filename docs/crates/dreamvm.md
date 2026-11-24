@@ -53,7 +53,10 @@ dedicated BEAM interpreter stacks).
   entry exceeds either limit.
 - `Vm::park_daemon_until_halt_or_stop` drives long-lived daemon and distributed
   node execution across the configured scheduler worker threads until an explicit
-  halt or stop signal arrives.
+  halt or stop signal arrives. `Vm::stop` performs a bounded scheduler drain, and
+  `Vm::run` pairs construction with guaranteed shutdown on both `Ok` and early
+  `Err` returns. `Vm::verify_beam_module_exports` checks all linked
+  `#[beam_module]` `BeamModuleImportDeclaration` entries against loaded exports.
 - `Vm::capture_snapshot_before_listen`, `Vm::from_snapshot`, and
   `Vm::from_snapshot_with_config` (`PrevalidatedBootImage`,
   `SnapshotCaptureError`, `SnapshotDecodeError`) capture quiescent VM state at

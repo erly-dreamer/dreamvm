@@ -108,10 +108,53 @@ them short. The reply and action types map onto OTP's `gen_server` returns:
 | `TypedAction::Hibernate` | `{noreply, State, hibernate}` |
 | `TypedAction::stop(reason)` | `{stop, Reason, State}` |
 
-To answer later, return `TypedCallReply::NoReply` after taking the caller's
-`ReplyTo` with `ServiceContext::take_reply_to`. Send the answer with
-`Node::reply`, from another task or after a later message. The caller's own
-timeout still applies.
+To answer later without blocking the mailbox, return
+`TypedCallReply::defer(async move { ... })`. That releases `&mut self`
+immediately so subsequent mailbox messages keep running while the background
+future computes and sends the reply (or take the caller's `ReplyTo` manually
+with `ServiceContext::take_reply_to` and `Node::reply`).
+
+When a service handler needs to `.await` BEAM calls or async work while keeping
+exclusive `&mut self` custody and serializing subsequent mailbox messages until
+completion, list its request types with `async_calls![...]` and implement
+`AsyncHandleCall<Req>`:
+
+```rust
+use dreamvm_native::prelude::*;
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct FetchAdjusted {
+    delta: i64,
+}
+
+struct Ledger {
+    balance: i64,
+}
+
+impl TypedGenServer for Ledger {
+    type Calls = async_calls![FetchAdjusted];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl AsyncHandleCall<FetchAdjusted> for Ledger {
+    async fn handle_call(
+        &mut self,
+        req: FetchAdjusted,
+        cx: &mut SerializedServiceContext<'_>,
+    ) -> TypedCallReply<i64, Self> {
+        let abs_delta: i64 = cx
+            .apply_typed_caught(&mfa!("erlang", "abs", 1), (req.delta,))
+            .await
+            .unwrap_or(req.delta);
+        self.balance += abs_delta;
+        TypedCallReply::Reply(self.balance)
+    }
+}
+# fn main() {}
+```
 
 Callbacks act as the service process through their `ServiceContext`: `send`
 and `send_self` deliver messages, `send_after`, `start_timer`, and

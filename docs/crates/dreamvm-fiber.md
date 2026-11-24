@@ -47,8 +47,10 @@ fibers.
 
 - `Fiber` is the body's handle: `recv`, `try_recv`, `recv_timeout`, `sleep`,
   `send`, `cast`, `reply`, `call`, `link`, `unlink`, `monitor`, `demonitor`,
-  `exit`, `trap_exit`, `register`, one-shot timers, same-pid `apply` and
-  `apply_caught`, and isolated `eval`. Each verb encodes its arguments into a
+  `exit`, `trap_exit`, `register`, one-shot timers, same-pid `apply`,
+  `apply_caught`, and `apply_typed_caught` (`BeamCohortEncode` cohorts with
+  pre-encode arity checking and `FiberApplyError::ResultDecode(DecodeFailure)`),
+  and isolated `eval` / `eval_args`. Each verb encodes its arguments into a
   detached slab, records a `FiberDesire`, and yields.
 - `Delivery<T>` classifies one mailbox message as a typed call (with its
   `ReplyTo`), cast, info message, trapped exit, monitor `Down`, or foreign

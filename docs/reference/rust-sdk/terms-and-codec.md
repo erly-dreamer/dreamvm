@@ -357,8 +357,22 @@ A failed typed decode is a `DecodeError`: `WrongType { expected, actual }`,
 `MissingField`, `DuplicateField`, `OutOfRange`, or `Resource` for a handle of
 another type or a closed one. Operations that decode a reply keep the term
 that failed, so the caller can inspect it or try another type without
-repeating the operation: `CallError::Decode { source, error }` and
-`EvalError::Decode { source, error }` carry the reply as an `OwnedTerm`.
+repeating the operation:
+
+- `CallError::Decode { source, error }` and `EvalError::Decode { source, error }`
+  keep the reply as an `OwnedTerm`.
+- Cohort-based BEAM calls (`Node::eval_args`, `AsyncCtx::apply_typed_caught`,
+  `Fiber::apply_typed_caught`, and `#[beam_module]` `eval::`, `apply::`, and
+  `fiber::` wrappers) report `ResultDecode(DecodeFailure)`. `DecodeFailure`
+  formats the exact nested field and list-index path where decoding failed
+  (such as `expected i64 at .items[3].price, got atom 'nil'`) and retains
+  `raw_term()` plus `fallback_decode::<T>()` so callers can recover from
+  malformed return terms without re-executing side-effecting BEAM functions.
+
+For heterogeneous multi-argument BEAM calls, `BeamCohortEncode` is implemented
+for `()` through 16-element Rust tuples (`(A0,)`, `(A0, A1)`, ..., up to 16
+arguments). The outer Rust tuple is always the argument list: pass `((x, y),)`
+for a single 2-tuple BEAM argument and `(items,)` for a single list argument.
 
 Rustler-compatible NIF argument decode failures become `error:badarg`. A
 `#[bif]` callback decodes its own arguments and chooses its exception; see

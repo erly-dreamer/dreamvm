@@ -1962,3 +1962,92 @@ mod tests {
         );
     }
 }
+
+#[allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
+mod wave_f_sdk_facade_contracts {
+    use std::time::Duration;
+
+    use sdk::bif::bif;
+    use sdk::imports::{ImportError, beam_module};
+    use sdk::prelude::*;
+    use sdk::process::Fiber;
+
+    #[bif(module = "native_sdk_consumer_typed", typed)]
+    pub fn typed_double(x: i64) -> i64 {
+        x * 2
+    }
+
+    #[bif(module = "native_sdk_consumer_typed", typed, schedule = "dirty_cpu")]
+    pub fn typed_dirty_len(bytes: Bytes) -> usize {
+        bytes.len()
+    }
+
+    #[beam_module("erlang")]
+    pub mod erl_math {
+        #[import]
+        pub fn abs(val: i64) -> i64;
+    }
+
+    #[derive(Encode, Decode, Request)]
+    #[term(tuple)]
+    #[reply(i64)]
+    pub struct AsyncAdd {
+        pub a: i64,
+        pub b: i64,
+    }
+
+    pub struct SerializedAdder;
+
+    impl TypedGenServer for SerializedAdder {
+        type Calls = async_calls![AsyncAdd];
+        type Cast = NoMessage;
+        type Info = NoMessage;
+    }
+
+    impl AsyncHandleCall<AsyncAdd> for SerializedAdder {
+        async fn handle_call(
+            &mut self,
+            req: AsyncAdd,
+            cx: &mut SerializedServiceContext<'_>,
+        ) -> TypedCallReply<i64, Self> {
+            let abs_a = erl_math::apply::abs(cx, req.a).await.unwrap_or(req.a);
+            TypedCallReply::defer(async move { abs_a + req.b })
+        }
+    }
+
+    pub fn fiber_cohort_contract(fiber: &mut Fiber<'_>) -> Result<i64, ImportError> {
+        erl_math::fiber::abs(fiber, -12)
+    }
+
+    #[test]
+    fn facade_run_monitored_cohort_and_typed_bif_work() {
+        let (res, stop) = Vm::run_blocking(VmConfig::new(), |node| -> Result<i64, String> {
+            let timeout = Duration::from_secs(5);
+            let doubled: i64 = node
+                .eval_args_blocking(
+                    &mfa!("native_sdk_consumer_typed", "typed_double", 1),
+                    (21_i64,),
+                    timeout,
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(doubled, 42);
+
+            let (_pid, receipt) = node
+                .spawn_monitored_blocking(ProcessSpec::async_task(|_| async { Ok(()) }))
+                .map_err(|e| e.to_string())?;
+            let reason = receipt.wait_blocking().map_err(|e| e.to_string())?;
+            assert_eq!(reason.as_atom(), Some(atom("normal")));
+
+            let svc = node
+                .spawn_service_blocking(ServiceSpec::typed(|| SerializedAdder))
+                .map_err(|e| e.to_string())?;
+            let sum = svc
+                .call_blocking(AsyncAdd { a: -30, b: 12 }, timeout)
+                .map_err(|e| e.to_string())?;
+            Ok(sum)
+        })
+        .expect("Vm::run_blocking starts");
+        assert_eq!(res, Ok(42));
+        assert_eq!(stop, ShutdownOutcome::Drained);
+    }
+}

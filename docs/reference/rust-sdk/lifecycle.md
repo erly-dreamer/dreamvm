@@ -169,8 +169,28 @@ match reason.as_atom() {
 
 The handle is a cloneable address in one VM. It does not own the process and
 keeps nothing after the exit. If the process is already gone when the monitor
-is registered, the reason is `noproc`. Multiple waiters are independent
-monitors.
+is registered, the reason is `noproc`. If the child may exit in microseconds before a separate `wait` call can attach a
+monitor, spawn and monitor atomically with `Node::spawn_monitored` or
+`Node::spawn_service_monitored`. The returned `BirthMonitorReceipt` registers
+the monitor before the child's first turn runs, so `receipt.wait().await`
+always observes the child's real exit reason rather than `noproc`. Dropping
+`BirthMonitorReceipt` without awaiting demonitors cleanly and leaves the child
+running:
+
+```rust
+# use dreamvm_native::prelude::*;
+# async fn example(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
+let (_child, receipt) = node
+    .spawn_monitored(ProcessSpec::async_task(|mut ctx| async move {
+        ctx.ready();
+        Err(FiberExit::stop("done"))
+    }))
+    .await?;
+let reason = receipt.wait().await?;
+assert_eq!(reason.as_atom(), Some(atom("done")));
+# Ok(())
+# }
+```
 
 Use `wait_timeout` when the caller needs a deadline:
 

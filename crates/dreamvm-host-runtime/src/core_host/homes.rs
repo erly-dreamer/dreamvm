@@ -1196,11 +1196,11 @@ impl CoreNodeInner {
                     arity: decl.arity,
                 });
             }
-            return if mismatches.is_empty() {
+            if mismatches.is_empty() {
                 Ok(())
             } else {
                 Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
-            };
+            }
         }
         #[cfg(feature = "beam")]
         {
@@ -1252,18 +1252,14 @@ impl CoreNodeInner {
                 for reg in
                     dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
                 {
-                    if reg.is_public
-                        && reg.module == decl.module
-                        && reg.function == decl.function
-                    {
+                    if reg.is_public && reg.module == decl.module && reg.function == decl.function {
                         available_arities.push(reg.arity);
                     }
                 }
-                let mut module_exists = dreamvm_core_code::inventory::iter::<
-                    dreamvm_core_bif::CoreBifRegistration,
-                >
-                .into_iter()
-                .any(|r| r.is_public && r.module == decl.module);
+                let mut module_exists =
+                    dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
+                        .into_iter()
+                        .any(|r| r.is_public && r.module == decl.module);
 
                 if let Some(code_mod) = cs.get_active(mod_atom) {
                     module_exists = true;
@@ -2157,9 +2153,10 @@ impl CoreAsyncCtx {
         }
     }
 
-    /// Invokes `M:F(Args)` on **this exact `Pid`** using a heterogeneous [`BeamCohortEncode`]
-    /// tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking `Args::ARITY == target.arity`
-    /// **before** encoding a single word and encoding borrowed inputs synchronously before awaiting.
+    /// Invokes `M:F(Args)` on **this exact `Pid`** using a heterogeneous
+    /// [`dreamvm_nif::BeamCohortEncode`] tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking
+    /// `Args::ARITY == target.arity` **before** encoding a single word and encoding borrowed
+    /// inputs synchronously before awaiting.
     pub fn apply_typed_caught<Resp, Args>(
         &self,
         target: impl core::borrow::Borrow<erly_symbols::Mfa>,
@@ -2184,8 +2181,8 @@ impl CoreAsyncCtx {
             #[cfg(not(feature = "beam"))]
             let avail = module == "__dreamvm_host";
             #[cfg(feature = "beam")]
-            let avail =
-                module == "__dreamvm_host" || !matches!(self.inner.backend, CorePoolBackend::Native(_));
+            let avail = module == "__dreamvm_host"
+                || !matches!(self.inner.backend, CorePoolBackend::Native(_));
             if !avail {
                 Err(EvalError::Unavailable)
             } else {
@@ -2528,7 +2525,7 @@ impl CoreThreadCtx<'_> {
     }
 
     /// Invokes `M:F(Args)` on this OS thread's **own** `Pid` using a heterogeneous
-    /// [`BeamCohortEncode`] tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking
+    /// [`dreamvm_nif::BeamCohortEncode`] tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking
     /// `Args::ARITY == target.arity` **before** encoding a single word.
     pub fn apply_typed_caught<Resp, Args>(
         &mut self,
@@ -4414,12 +4411,9 @@ impl BirthMonitorWatcher {
 
     pub(crate) fn into_receipt(self, child_raw_pid: RawWord) -> CoreBirthMonitorReceipt {
         let words = [self.mon_ref as u32, (self.mon_ref >> 32) as u32, 0];
-        let reference = erly_symbols::Ref::new(
-            self.inner.node_atom.clone(),
-            self.inner.creation(),
-            &words,
-        )
-        .expect("a three-word local reference is valid");
+        let reference =
+            erly_symbols::Ref::new(self.inner.node_atom.clone(), self.inner.creation(), &words)
+                .expect("a three-word local reference is valid");
         let child_pid = self.inner.raw_to_erly_pid(child_raw_pid);
         CoreBirthMonitorReceipt {
             child_raw_pid,

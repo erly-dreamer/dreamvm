@@ -165,13 +165,16 @@ detached argument owners remain retained through worker execution and result
 installation, including caller cancellation, because the VM recovery directory
 holds weak resource associations.
 
-The selected normal and dirty NIF call arena accepts source-free argument
-documents, roots each Rustler `Term` in one call brand, runs the body once,
-and promotes one return or raised document. Explicit badarg and caught body
-panic remain distinct terminals for the lexical owner to install. The
-process capability supplies atom, reference, ETF, and send effects; the
-timeslice capability supplies the call's reduction decision. Destination
-installation remains with the selected process owner after the arena ends.
+The selected normal and dirty NIF call arena roots each Rustler `Term` in one
+call brand, runs the body once, and returns a single-register `BifRet<'call>`
+or detached dirty outcome. Synchronous normal-scheduler calls execute directly
+over `NifCallCtx<'ctx, 'call, 'vm>` (`&'ctx mut BifCtx<'call>`, `&'vm AtomTable`,
+`&'vm SharedColdResourceTable`, and optional `&'vm EtsRegistry`) via
+`run_core_nif_on_ctx` without intermediate `DetachedTermSlab` staging on
+arguments, return values, `Term::list_prepend`, `Term::to_binary`, or
+`num_bigint::BigInt`. Explicit `badarg` and caught body panics remain distinct
+terminals. The process capability supplies atom, reference, ETF, and send
+effects; the timeslice capability supplies the call's reduction decision.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
 

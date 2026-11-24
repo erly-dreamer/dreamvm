@@ -1481,18 +1481,33 @@ fn retire_import_arguments<'a>(
     }
 }
 
-fn build_eval_submodule_items(
-    fn_vis: &Visibility,
-    fn_docs: &[&syn::Attribute],
-    fn_name: &Ident,
-    blocking_fn_name: &Ident,
-    reg_path: &TokenStream2,
+struct SubmoduleImportCtx<'a> {
+    fn_vis: &'a Visibility,
+    fn_docs: &'a [&'a syn::Attribute],
+    fn_name: &'a Ident,
+    reg_path: &'a TokenStream2,
     arity_usize: usize,
-    arg_decls: &[TokenStream2],
-    push_steps: &[TokenStream2],
-    drop_steps: &TokenStream2,
-    ret_shape: &ImportReturnShape,
+    arg_decls: &'a [TokenStream2],
+    push_steps: &'a [TokenStream2],
+    drop_steps: &'a TokenStream2,
+    ret_shape: &'a ImportReturnShape,
+}
+
+fn build_eval_submodule_items(
+    ctx: &SubmoduleImportCtx<'_>,
+    blocking_fn_name: &Ident,
 ) -> TokenStream2 {
+    let SubmoduleImportCtx {
+        fn_vis,
+        fn_docs,
+        fn_name,
+        reg_path,
+        arity_usize,
+        arg_decls,
+        push_steps,
+        drop_steps,
+        ret_shape,
+    } = ctx;
     let wrapper_ret = ret_shape.wrapper_result_ty();
     let decode_expr = ret_shape.decode_expr();
     let pack_expr = quote! {
@@ -1556,18 +1571,21 @@ fn build_eval_submodule_items(
 }
 
 fn build_apply_submodule_items(
-    fn_vis: &Visibility,
-    fn_docs: &[&syn::Attribute],
-    fn_name: &Ident,
+    ctx: &SubmoduleImportCtx<'_>,
     blocking_fn_name: &Ident,
     prepare_fn_name: &Ident,
-    reg_path: &TokenStream2,
-    arity_usize: usize,
-    arg_decls: &[TokenStream2],
-    push_steps: &[TokenStream2],
-    drop_steps: &TokenStream2,
-    ret_shape: &ImportReturnShape,
 ) -> TokenStream2 {
+    let SubmoduleImportCtx {
+        fn_vis,
+        fn_docs,
+        fn_name,
+        reg_path,
+        arity_usize,
+        arg_decls,
+        push_steps,
+        drop_steps,
+        ret_shape,
+    } = ctx;
     let wrapper_ret = ret_shape.wrapper_result_ty();
     let process_import_ty = ret_shape.process_import_ty();
     let prepare_err_ty = match ret_shape {
@@ -1644,17 +1662,20 @@ fn build_apply_submodule_items(
 }
 
 fn build_fiber_submodule_items(
-    fn_vis: &Visibility,
-    fn_docs: &[&syn::Attribute],
-    fn_name: &Ident,
+    ctx: &SubmoduleImportCtx<'_>,
     isolated_fn_name: &Ident,
-    reg_path: &TokenStream2,
-    arity_usize: usize,
-    arg_decls: &[TokenStream2],
-    push_steps: &[TokenStream2],
-    drop_steps: &TokenStream2,
-    ret_shape: &ImportReturnShape,
 ) -> TokenStream2 {
+    let SubmoduleImportCtx {
+        fn_vis,
+        fn_docs,
+        fn_name,
+        reg_path,
+        arity_usize,
+        arg_decls,
+        push_steps,
+        drop_steps,
+        ret_shape,
+    } = ctx;
     let wrapper_ret = ret_shape.wrapper_result_ty();
     let decode_expr = ret_shape.decode_expr();
     let same_pid_pack = quote! {
@@ -1854,59 +1875,34 @@ fn expand_beam_module(
         };
 
         let sub_reg_path = quote!(&super::#reg_name);
-        eval_items.push(build_eval_submodule_items(
-            &sub_vis,
-            &fn_docs,
+        let sub_ctx = SubmoduleImportCtx {
+            fn_vis: &sub_vis,
+            fn_docs: &fn_docs,
             fn_name,
-            &blocking_fn_name,
-            &sub_reg_path,
+            reg_path: &sub_reg_path,
             arity_usize,
-            &arg_decls,
-            &push_steps,
-            &drop_steps,
-            &ret_shape,
-        ));
+            arg_decls: &arg_decls,
+            push_steps: &push_steps,
+            drop_steps: &drop_steps,
+            ret_shape: &ret_shape,
+        };
+        eval_items.push(build_eval_submodule_items(&sub_ctx, &blocking_fn_name));
         apply_items.push(build_apply_submodule_items(
-            &sub_vis,
-            &fn_docs,
-            fn_name,
+            &sub_ctx,
             &blocking_fn_name,
             &prepare_fn_name,
-            &sub_reg_path,
-            arity_usize,
-            &arg_decls,
-            &push_steps,
-            &drop_steps,
-            &ret_shape,
         ));
-        fiber_items.push(build_fiber_submodule_items(
-            &sub_vis,
-            &fn_docs,
-            fn_name,
-            &isolated_fn_name,
-            &sub_reg_path,
-            arity_usize,
-            &arg_decls,
-            &push_steps,
-            &drop_steps,
-            &ret_shape,
-        ));
+        fiber_items.push(build_fiber_submodule_items(&sub_ctx, &isolated_fn_name));
 
         let top_reg_path = quote!(&#reg_name);
+        let top_ctx = SubmoduleImportCtx {
+            fn_vis,
+            reg_path: &top_reg_path,
+            ..sub_ctx
+        };
         let wrapper = if process {
-            let apply_top = build_apply_submodule_items(
-                fn_vis,
-                &fn_docs,
-                fn_name,
-                &blocking_fn_name,
-                &prepare_fn_name,
-                &top_reg_path,
-                arity_usize,
-                &arg_decls,
-                &push_steps,
-                &drop_steps,
-                &ret_shape,
-            );
+            let apply_top =
+                build_apply_submodule_items(&top_ctx, &blocking_fn_name, &prepare_fn_name);
             let wrapper_ret = ret_shape.wrapper_result_ty();
             let decode_expr = ret_shape.decode_expr();
             let same_pid_pack = quote! {
@@ -1942,18 +1938,7 @@ fn expand_beam_module(
                 }
             }
         } else {
-            let eval_top = build_eval_submodule_items(
-                fn_vis,
-                &fn_docs,
-                fn_name,
-                &blocking_fn_name,
-                &top_reg_path,
-                arity_usize,
-                &arg_decls,
-                &push_steps,
-                &drop_steps,
-                &ret_shape,
-            );
+            let eval_top = build_eval_submodule_items(&top_ctx, &blocking_fn_name);
             let wrapper_ret = ret_shape.wrapper_result_ty();
             let decode_expr = ret_shape.decode_expr();
             let isolated_pack = quote! {

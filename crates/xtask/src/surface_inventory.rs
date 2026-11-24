@@ -441,10 +441,12 @@ fn infer_typed_bif_arity(sig: &syn::Signature) -> u32 {
             && let syn::Type::Reference(r) = pt.ty.as_ref()
             && r.mutability.is_some()
             && let syn::Type::Path(p) = r.elem.as_ref()
-            && p.path
-                .segments
-                .last()
-                .is_some_and(|s| matches!(s.ident.to_string().as_str(), "BifCtx" | "BifEnv" | "CoreBifEnv"))
+            && p.path.segments.last().is_some_and(|s| {
+                matches!(
+                    s.ident.to_string().as_str(),
+                    "BifCtx" | "BifEnv" | "CoreBifEnv"
+                )
+            })
         {
             continue;
         }

@@ -1237,11 +1237,10 @@ impl CoreVm {
                     available_arities.push(reg.arity);
                 }
             }
-            let mut module_exists = dreamvm_core_code::inventory::iter::<
-                dreamvm_core_bif::CoreBifRegistration,
-            >
-            .into_iter()
-            .any(|r| r.is_public && r.module == module);
+            let mut module_exists =
+                dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
+                    .into_iter()
+                    .any(|r| r.is_public && r.module == module);
 
             if let Some(code_mod) = cs.get_active(mod_atom) {
                 module_exists = true;

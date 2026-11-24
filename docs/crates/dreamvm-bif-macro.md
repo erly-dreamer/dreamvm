@@ -46,8 +46,8 @@ while remaining absent from public MFA lookup and `module_info(exports)`.
 
 ## Callback forms
 
-The macro recognizes four Rust callback shapes on `dreamvm-core-bif` and emits
-matching `CoreBifRegistration` shims:
+The macro recognizes five Rust callback shapes and emits matching
+`CoreBifRegistration` shims:
 
 1. **Direct stateless (`&mut BifCtx`, `&[BifVal]`)**: sets `wants_process: false`
    and forwards `&mut env.ctx` to the authored body.
@@ -61,6 +61,14 @@ matching `CoreBifRegistration` shims:
 4. **Compatibility process-aware (`&CompatPid`, `&mut CompatNativeCall`,
    `CompatBifArgs`, `&mut CompatProcessCtx`)**: supplies caller PID and
    process-level context over the same `CoreBifEnv` authority.
+5. **Typed (`#[bif(..., typed)]`)**: infers BEAM arity automatically from the
+   Rust parameter list (excluding an optional leading `&mut BifCtx` or
+   `&mut CoreBifEnv` / `&mut BifEnv`), projects arguments via `TurnDecoder`
+   without interning dynamic atoms, and encodes `T`, `Result<T, DomainErr>`,
+   `Result<T, E: TypedBifRaiseError>`, or `BifRet<'call>` onto the caller's
+   young heap. Adding `schedule = "dirty_cpu"` or `schedule = "dirty_io"` stages
+   owned arguments through `SPACE_DETACHED` slabs onto the off-scheduler worker
+   pool and rejects borrowed `&[u8]` or `&str` parameters at compile time.
 
 No legacy owning-term slice, `EnvOps`, or dual-registry shim is emitted; every
 form compiles to a single `CoreBifRegistration` entry.

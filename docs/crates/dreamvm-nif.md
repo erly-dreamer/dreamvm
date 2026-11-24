@@ -59,9 +59,24 @@ to read a process heap outside its destination scope.
   Each import transfers destination-neutral sources or recipes and decodes
   the exact `OwnedTerm` reply. The generated import inventory is immutable;
   each VM owns its own validation state.
-- `#[derive(Encode, Decode)]` implements the selected traits for
-  protocol types. A derived map uses fixed atom field names; tuple protocols
-  retain arity. The codec never interns an atom taken from input.
+- `BeamCohortEncode` encodes 0- through 16-argument Rust tuple cohorts (`()`,
+  `(A0,)`, ..., `(A0, ..., A15)`) directly onto a `BifCtx`, `RegionOwner`, or
+  `SPACE_DETACHED` `ImportArgPack` without intermediate AST allocation, checking
+  `Mfa.arity` before encoding a single word (`mfa!` constructs `erly_symbols::Mfa`
+  values cleanly).
+- `DecodeFailure` preserves the exact returned `OwnedTerm` (`raw_term` and
+  `fallback_decode::<T>()`) alongside a bounded field/index path (`expected i64
+  at .items[3].price, got atom 'nil'`) tracked lazily on `Err` with zero
+  happy-path allocations, so callers inspect or recover from malformed BEAM
+  return terms without re-running side-effecting BEAM functions.
+- `BeamModuleImportDeclaration`, `registered_beam_module_imports`,
+  `BeamExportMismatch`, and `BeamExportVerificationError` back boot-time export
+  and arity verification (`verify_beam_module_exports`) across linked
+  `#[beam_module]` declarations.
+- `typed_bif` (`TypedBifRaiseError`, `TypedBifOut`, `TypedDirtySchedule`, and
+  `run_typed_dirty_bif`) backs `#[bif(typed)]` zero-alloc `TurnDecoder` argument
+  projection, autoref return lowering, and `SPACE_DETACHED` `dirty_cpu` /
+  `dirty_io` worker-pool offload.
 
 ## Ownership and safety
 

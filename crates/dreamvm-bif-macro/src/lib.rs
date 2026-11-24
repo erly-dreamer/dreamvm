@@ -920,7 +920,7 @@ fn build_typed_shim_fn(
                         #(#decodes)*
                         let __out = #inner_name(#(#call_args),*);
                         let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
-                        (&__wrap).into_dirty_outcome(__atoms, __resources)
+                        (&__wrap).lower_dirty_outcome(__atoms, __resources)
                     },
                 )
             }
@@ -1011,7 +1011,7 @@ fn build_typed_shim_fn(
             }
             #body
             let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
-            (&__wrap).into_typed_bif_ret(__env)
+            (&__wrap).lower_typed_bif_ret(__env)
         }
     }
 }
@@ -1385,7 +1385,7 @@ mod tests {
         );
         assert!(pure_typed.contains("SERVICE_FEE_ARITY : u32 = 2u32"));
         assert!(pure_typed.contains("decode_typed_bif_arg"));
-        assert!(pure_typed.contains("into_typed_bif_ret"));
+        assert!(pure_typed.contains("lower_typed_bif_ret"));
 
         let ctx_typed = expand(
             quote! { module = "order_rules", typed },

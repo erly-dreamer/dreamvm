@@ -49,24 +49,29 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:resource_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:resource_info/1` | `experimental` | `dreamvm-host-runtime` |
 
-## The Rust SDK surface: `dreamvm-native` (277 items, 14 modules)
+## The Rust SDK surface: `dreamvm-native` (293 items, 14 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 38 common-path items.
+`use dreamvm_native::prelude::*` names 46 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (38 items)
+### Curated prelude (46 items)
 
+- `AsyncCall`
+- `AsyncHandleCall`
 - `Atom`
 - `AtomLimit`
+- `BeamCohortEncode`
+- `BirthMonitorReceipt`
 - `Bytes`
 - `CallbackCtx`
 - `CallbackError`
 - `CallbackResult`
 - `Decode`
+- `DecodeFailure`
 - `Delivery`
 - `DownObject`
 - `DynInspect`
@@ -86,6 +91,7 @@ The named modules below remain the complete facade.
 - `ProcessLimit`
 - `ProcessSpec`
 - `Request`
+- `SerializedServiceContext`
 - `ServiceContext`
 - `ServiceInitContext`
 - `ServiceSpec`
@@ -96,13 +102,16 @@ The named modules below remain the complete facade.
 - `TypedGenServer`
 - `Vm`
 - `VmConfig`
+- `async_calls`
 - `atom`
 - `calls`
+- `mfa`
 
-### `dreamvm_native::codec` (tier `candidate`, 16 items)
+### `dreamvm_native::codec` (tier `candidate`, 18 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `BeamCohortEncode` | `dreamvm-nif` |
 | `BeamException` | `dreamvm-nif` |
 | `BigInt` | `dreamvm-nif` |
 | `BrandWord` | `dreamvm-core-word` |
@@ -111,6 +120,7 @@ The named modules below remain the complete facade.
 | `ConvError` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
 | `DecodeError` | `dreamvm-nif` |
+| `DecodeFailure` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `EncodeError` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
@@ -132,7 +142,7 @@ The named modules below remain the complete facade.
 | `ReplyTo` | `dreamvm-host-runtime` |
 | `Request` | `dreamvm-nif` |
 
-### `dreamvm_native::bif` (tier `experimental`, 10 items)
+### `dreamvm_native::bif` (tier `experimental`, 11 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -143,6 +153,7 @@ The named modules below remain the complete facade.
 | `BifRet` | `dreamvm-core-bif` |
 | `BifVal` | `dreamvm-core-bif` |
 | `CoreBifEnv` | `dreamvm-core-bif` |
+| `TypedBifRaiseError` | `dreamvm-nif` |
 | `bif` | `dreamvm-bif-macro` |
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
@@ -260,15 +271,19 @@ The named modules below remain the complete facade.
 | `VmClusterError` | `dreamvm-node` |
 | `VmNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 97 items)
+### `dreamvm_native::process` (tier `experimental`, 105 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `AsyncCall` | `dreamvm-host-runtime` |
+| `AsyncCallStep` | `dreamvm-host-runtime` |
 | `AsyncCtx` | `dreamvm-host-runtime` |
+| `AsyncHandleCall` | `dreamvm-host-runtime` |
 | `Atom` | `erly-symbols` |
 | `AtomError` | `erly-symbols` |
 | `AtomInternError` | `dreamvm-host-runtime` |
 | `AutoShutdown` | `dreamvm-host-runtime` |
+| `BirthMonitorReceipt` | `dreamvm-host-runtime` |
 | `BoundedEvalError` | `dreamvm-host-runtime` |
 | `CallCons` | `dreamvm-host-runtime` |
 | `CallError` | `dreamvm-host-runtime` |
@@ -286,6 +301,7 @@ The named modules below remain the complete facade.
 | `CoreFiberStep` | `dreamvm-host-runtime` |
 | `CoreNode` | `dreamvm-host-runtime` |
 | `DEFAULT_STACK_BYTES` | `dreamvm-host-runtime` |
+| `DeferredCallReply` | `dreamvm-host-runtime` |
 | `DispatchTypedCalls` | `dreamvm-host-runtime` |
 | `EntryBudget` | `dreamvm-host-runtime` |
 | `EvalError` | `dreamvm-host-runtime` |
@@ -331,6 +347,7 @@ The named modules below remain the complete facade.
 | `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
+| `SerializedServiceContext` | `dreamvm-host-runtime` |
 | `Service` | `dreamvm-nif-derive` |
 | `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceInitContext` | `dreamvm-host-runtime` |
@@ -358,8 +375,10 @@ The named modules below remain the complete facade.
 | `TypedHibernate` | `dreamvm-host-runtime` |
 | `TypedImport` | `dreamvm-host-runtime` |
 | `WaitError` | `dreamvm-host-runtime` |
+| `async_calls` | `dreamvm-host-runtime` |
 | `atom` | `dreamvm-native` |
 | `calls` | `dreamvm-host-runtime` |
+| `mfa` | `dreamvm-native` |
 | `register_service` | `dreamvm-native` |
 
 ### `dreamvm_native::process::raw` (tier `experimental`, 15 items)
@@ -382,11 +401,12 @@ The named modules below remain the complete facade.
 | `TermConversionError` | `dreamvm-host-runtime` |
 | `Timeout` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process::core` (tier `experimental`, 17 items)
+### `dreamvm_native::process::core` (tier `experimental`, 18 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `CoreAsyncCtx` | `dreamvm-host-runtime` |
+| `CoreBirthMonitorReceipt` | `dreamvm-host-runtime` |
 | `CoreBoundaryOutcome` | `dreamvm-host-runtime` |
 | `CoreCallFuture` | `dreamvm-host-runtime` |
 | `CoreCallReply` | `dreamvm-host-runtime` |
@@ -404,13 +424,17 @@ The named modules below remain the complete facade.
 | `CoreTypedService` | `dreamvm-host-runtime` |
 | `GenCallFrom` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::imports` (tier `experimental`, 3 items)
+### `dreamvm_native::imports` (tier `experimental`, 7 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `BeamExportMismatch` | `dreamvm-nif` |
+| `BeamExportVerificationError` | `dreamvm-nif` |
+| `BeamModuleImportDeclaration` | `dreamvm-nif` |
 | `ImportError` | `dreamvm-nif` |
 | `ProcessImport` | `dreamvm-nif` |
 | `beam_module` | `dreamvm-nif-derive` |
+| `registered_beam_module_imports` | `dreamvm-nif` |
 
 ### `dreamvm_native::resources` (tier `experimental`, 10 items)
 

@@ -71,7 +71,25 @@ library code that asks `init` for arguments or boot status gets an answer.
 `Vm::stop` then reports `ShutdownOutcome::Halted { status }`.
 
 `Vm::stop` consumes the VM, performs a bounded drain, and joins its
-scheduler thread. See [Shut down explicitly](#shut-down-explicitly) for the
+scheduler thread. When scoping a VM to one async or blocking block, `Vm::run`
+and `Vm::run_blocking` run a closure with `Node` and guarantee bounded graceful
+`stop` on both `Ok` and early `?` `Err` returns, returning `(Result<T, E>,
+ShutdownOutcome)`:
+
+```rust
+use dreamvm_native::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (result, outcome) = Vm::run_blocking(VmConfig::new(), |node| -> Result<String, String> {
+        Ok(node.name().as_str().to_owned())
+    })?;
+    assert!(result.is_ok());
+    assert_eq!(outcome, ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+See [Shut down explicitly](#shut-down-explicitly) for the
 limits of that drain.
 
 All `*_blocking` methods run directly on ordinary OS threads and in

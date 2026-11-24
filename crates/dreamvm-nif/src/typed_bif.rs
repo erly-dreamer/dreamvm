@@ -22,6 +22,11 @@ use crate::core_codec::{
 
 /// Decode one `BifVal<'turn>` argument using `dec`, mapping any type or range mismatch
 /// to `BifErr::BadArg` (`0x7D` sentinel) without interning dynamic atoms.
+///
+/// # Errors
+///
+/// Returns [`BifErr::BadArg`] if `arg` does not decode as `T`.
+#[doc(hidden)]
 #[inline]
 pub fn decode_typed_bif_arg<'a, 'turn, T: BeamDecode<'a>>(
     dec: &TurnDecoder<'a, 'turn>,
@@ -50,9 +55,9 @@ impl TypedBifRaiseError for CoreEncodeError {
     fn into_bif_err(self) -> BifErr {
         match self {
             Self::NonFiniteFloat | Self::AtomTooLong | Self::MapDuplicateKey => BifErr::BadArg,
-            Self::InlineCapacityExceeded
-            | Self::MissingResourceTable
-            | Self::SystemLimit => BifErr::SystemLimit,
+            Self::InlineCapacityExceeded | Self::MissingResourceTable | Self::SystemLimit => {
+                BifErr::SystemLimit
+            }
         }
     }
 }
@@ -72,7 +77,7 @@ impl<R> TypedBifOut<R> {
     fn take(&self) -> R {
         self.0
             .take()
-            .expect("TypedBifOut::into_typed_bif_ret called once")
+            .expect("TypedBifOut::lower_typed_bif_ret called once")
     }
 }
 
@@ -80,12 +85,12 @@ impl<R> TypedBifOut<R> {
 #[doc(hidden)]
 pub trait TypedBifSpecialReturn<'call> {
     /// Lower into a single-register `BifRet<'call>`.
-    fn into_typed_bif_ret(self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call>;
+    fn lower_typed_bif_ret(self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call>;
 }
 
 impl<'call> TypedBifSpecialReturn<'call> for &TypedBifOut<BifRet<'call>> {
     #[inline(always)]
-    fn into_typed_bif_ret(self, _env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    fn lower_typed_bif_ret(self, _env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
         self.take()
     }
 }
@@ -96,7 +101,7 @@ where
     E: TypedBifRaiseError,
 {
     #[inline]
-    fn into_typed_bif_ret(self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    fn lower_typed_bif_ret(self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
         match self.take() {
             Ok(val) => encode_value_to_bif_ret(&val, env),
             Err(err) => BifRet::err(err.into_bif_err()),
@@ -109,12 +114,12 @@ where
 #[doc(hidden)]
 pub trait TypedBifEncodeReturn<'call> {
     /// Encode `self` onto `env.ctx` and return `BifRet<'call>`.
-    fn into_typed_bif_ret(&self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call>;
+    fn lower_typed_bif_ret(&self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call>;
 }
 
 impl<'call, R: BeamEncode> TypedBifEncodeReturn<'call> for TypedBifOut<R> {
     #[inline]
-    fn into_typed_bif_ret(&self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    fn lower_typed_bif_ret(&self, env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
         let val = self.take();
         encode_value_to_bif_ret(&val, env)
     }
@@ -157,7 +162,7 @@ pub enum DirtyTypedOutcome {
 #[doc(hidden)]
 pub trait TypedDirtySpecialReturn {
     /// Encode into a `SPACE_DETACHED` [`DirtyTypedOutcome`].
-    fn into_dirty_outcome(
+    fn lower_dirty_outcome(
         self,
         atoms: &Arc<AtomTable>,
         resources: &Arc<SharedColdResourceTable>,
@@ -169,20 +174,19 @@ where
     T: BeamEncode,
     E: TypedBifRaiseError,
 {
-    fn into_dirty_outcome(
+    fn lower_dirty_outcome(
         self,
         atoms: &Arc<AtomTable>,
         resources: &Arc<SharedColdResourceTable>,
     ) -> DirtyTypedOutcome {
         match self.take() {
-            Ok(val) => match encode_to_detached_slab(
-                &val,
-                Arc::clone(atoms),
-                Some(Arc::clone(resources)),
-            ) {
-                Ok(slab) => DirtyTypedOutcome::Value(slab),
-                Err(e) => DirtyTypedOutcome::Err(e.into_bif_err()),
-            },
+            Ok(val) => {
+                match encode_to_detached_slab(&val, Arc::clone(atoms), Some(Arc::clone(resources)))
+                {
+                    Ok(slab) => DirtyTypedOutcome::Value(slab),
+                    Err(e) => DirtyTypedOutcome::Err(e.into_bif_err()),
+                }
+            }
             Err(err) => DirtyTypedOutcome::Err(err.into_bif_err()),
         }
     }
@@ -192,7 +196,7 @@ where
 #[doc(hidden)]
 pub trait TypedDirtyEncodeReturn {
     /// Encode into a `SPACE_DETACHED` [`DirtyTypedOutcome`].
-    fn into_dirty_outcome(
+    fn lower_dirty_outcome(
         &self,
         atoms: &Arc<AtomTable>,
         resources: &Arc<SharedColdResourceTable>,
@@ -200,7 +204,7 @@ pub trait TypedDirtyEncodeReturn {
 }
 
 impl<R: BeamEncode> TypedDirtyEncodeReturn for TypedBifOut<R> {
-    fn into_dirty_outcome(
+    fn lower_dirty_outcome(
         &self,
         atoms: &Arc<AtomTable>,
         resources: &Arc<SharedColdResourceTable>,
@@ -214,6 +218,10 @@ impl<R: BeamEncode> TypedDirtyEncodeReturn for TypedBifOut<R> {
 }
 
 /// Decode one owned argument from a detached `SPACE_DETACHED` slab on a dirty worker.
+///
+/// # Errors
+///
+/// Returns [`BifErr::BadArg`] if `slab` does not decode as `T`.
 #[doc(hidden)]
 pub fn decode_dirty_slab_arg<T: for<'a> BeamDecode<'a>>(
     slab: &DetachedTermSlab,
@@ -375,7 +383,11 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm, F>(
     worker: F,
 ) -> BifRet<'call>
 where
-    F: FnOnce(&[DetachedTermSlab], &Arc<AtomTable>, &Arc<SharedColdResourceTable>) -> DirtyTypedOutcome
+    F: FnOnce(
+            &[DetachedTermSlab],
+            &Arc<AtomTable>,
+            &Arc<SharedColdResourceTable>,
+        ) -> DirtyTypedOutcome
         + Send
         + 'static,
 {
@@ -475,9 +487,8 @@ where
     let pair_bg = Arc::clone(&pair);
     pool_for(schedule).submit(Box::new(move || {
         let _caught = CaughtDispatch::new();
-        let outcome = match catch_unwind(AssertUnwindSafe(|| {
-            worker(&slabs, &atoms_arc, &res_arc)
-        })) {
+        let outcome = match catch_unwind(AssertUnwindSafe(|| worker(&slabs, &atoms_arc, &res_arc)))
+        {
             Ok(out) => out,
             Err(_) => DirtyTypedOutcome::Err(BifErr::BadArg),
         };

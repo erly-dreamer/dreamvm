@@ -422,7 +422,9 @@ pub enum EvalError {
         arity: u32,
     },
     /// Cohort tuple arity did not match `Mfa.arity` (checked before encoding arguments).
-    #[error("arity mismatch calling {module}:{function}/{expected}: cohort supplied {got} argument(s)")]
+    #[error(
+        "arity mismatch calling {module}:{function}/{expected}: cohort supplied {got} argument(s)"
+    )]
     ArityMismatch {
         /// Module name.
         module: String,
@@ -2158,8 +2160,8 @@ impl<S: ?Sized> TypedAction<S> {
 /// Type-level request list node used by [`calls!`](crate::calls).
 pub struct CallCons<Head, Tail>(PhantomData<(Head, Tail)>);
 
-/// Marks a [`Request`] type in [`TypedGenServer::Calls`] (or [`calls!`]) for
-/// lending serialized asynchronous dispatch via [`AsyncHandleCall<R>`].
+/// Marks a [`Request`] type in [`TypedGenServer::Calls`] (or [`calls!`](crate::calls)) for
+/// lending serialized asynchronous dispatch via [`AsyncHandleCall`].
 pub struct AsyncCall<R>(PhantomData<fn() -> R>);
 
 /// Compose multiple [`Request`] types for [`TypedGenServer::Calls`].
@@ -2253,7 +2255,7 @@ impl SerializedServiceContext<'_> {
 
     /// Suspends on `LocalTimerWheel` for `duration` while keeping subsequent
     /// mailbox messages queued until this handler resolves.
-    pub async fn sleep(&self, duration: Duration) {
+    pub async fn sleep(&mut self, duration: Duration) {
         self.async_ctx.sleep(duration).await;
     }
 
@@ -2264,7 +2266,7 @@ impl SerializedServiceContext<'_> {
     ///
     /// Returns [`CallError`] on timeout, `noproc`, target exit, or codec failure.
     pub async fn call<R: Request>(
-        &self,
+        &mut self,
         to: impl Into<CoreDest>,
         req: R,
         timeout: Duration,
@@ -2417,6 +2419,7 @@ impl PrepareProcessImportHost for SerializedServiceContext<'_> {
 }
 
 impl AsyncProcessImportHost for SerializedServiceContext<'_> {
+    #[allow(clippy::manual_async_fn)]
     fn invoke_process_import(
         &mut self,
         registration: &'static BeamImportRegistration,
@@ -2635,24 +2638,19 @@ where
         };
         let raw_pid = cx.raw_pid();
         let current_from = cx.current_from.take();
-        let remaining_from = {
-            let mut sync_ctx = ServiceContext {
-                raw_pid,
-                owner: cx.async_ctx.resource_owner(),
-                node: cx.node,
-                monitors: &*cx.monitors,
-                current_from,
-                sent: None,
-            };
-            let reply = <S as HandleCall<R>>::handle_call(service, *req, &mut sync_ctx);
-            let out_from = sync_ctx.current_from;
-            let dispatched =
-                CallDispatch::from_reply(reply, &cx.node.core.inner, out_from.as_ref());
-            cx.current_from = out_from;
-            return AsyncCallStep::Immediate(dispatched);
+        let mut sync_ctx = ServiceContext {
+            raw_pid,
+            owner: cx.async_ctx.resource_owner(),
+            node: cx.node,
+            monitors: &*cx.monitors,
+            current_from,
+            sent: None,
         };
-        #[allow(unreachable_code)]
-        remaining_from
+        let reply = <S as HandleCall<R>>::handle_call(service, *req, &mut sync_ctx);
+        let out_from = sync_ctx.current_from;
+        let dispatched = CallDispatch::from_reply(reply, &cx.node.core.inner, out_from.as_ref());
+        cx.current_from = out_from;
+        AsyncCallStep::Immediate(dispatched)
     }
 }
 
@@ -2742,7 +2740,8 @@ where
         if let Some((idx, boxed)) = Head::decode_serialized(node, req_det) {
             return Some((idx, boxed));
         }
-        Tail::decode_serialized(node, req_det).map(|(idx, boxed)| (Head::HANDLER_COUNT + idx, boxed))
+        Tail::decode_serialized(node, req_det)
+            .map(|(idx, boxed)| (Head::HANDLER_COUNT + idx, boxed))
     }
 
     fn invoke_serialized<'call, 'ctx>(
@@ -3903,16 +3902,22 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                             let bare_tag = is_bare.then(|| to.tag.materialize_into(heap));
                             (to.tag_ref_id, client_raw, bare_tag)
                         });
-                        result.absorb_call(&self.node, dispatched, reply_to, |prepared| match prepared {
-                            PreparedCallReply::Envelope(det) => {
-                                let (tag_ref_id, client_raw, _) = route?;
-                                Some((tag_ref_id, client_raw, det))
-                            }
-                            PreparedCallReply::Bare(bare) => {
-                                let (tag_ref_id, client_raw, bare_tag) = route?;
-                                let tag_w = bare_tag?;
-                                let reply_w = bare.materialize_into(heap);
-                                Some((tag_ref_id, client_raw, reply_message(heap, tag_w, reply_w)))
+                        result.absorb_call(&self.node, dispatched, reply_to, |prepared| {
+                            match prepared {
+                                PreparedCallReply::Envelope(det) => {
+                                    let (tag_ref_id, client_raw, _) = route?;
+                                    Some((tag_ref_id, client_raw, det))
+                                }
+                                PreparedCallReply::Bare(bare) => {
+                                    let (tag_ref_id, client_raw, bare_tag) = route?;
+                                    let tag_w = bare_tag?;
+                                    let reply_w = bare.materialize_into(heap);
+                                    Some((
+                                        tag_ref_id,
+                                        client_raw,
+                                        reply_message(heap, tag_w, reply_w),
+                                    ))
+                                }
                             }
                         });
                     }
@@ -4449,9 +4454,8 @@ where
         parentage,
     } = placement;
     let parent = initial_link;
-    let (group_leader, dictionary) = parentage.map_or((None, Vec::new()), |p| {
-        (Some(p.group_leader), p.dictionary)
-    });
+    let (group_leader, dictionary) =
+        parentage.map_or((None, Vec::new()), |p| (Some(p.group_leader), p.dictionary));
     let (sched_id, raw_pid, slot_idx) = inner
         .dir
         .try_reserve_pid_round_robin()
@@ -4507,9 +4511,8 @@ where
         }
     };
 
-    let initial_link = initial_link.and_then(|p| {
-        crate::core_host::homes::link_at_spawn(&inner.dir, p, raw_pid).then_some(p)
-    });
+    let initial_link = initial_link
+        .and_then(|p| crate::core_host::homes::link_at_spawn(&inner.dir, p, raw_pid).then_some(p));
     let node_clone = node.clone();
     let home = CoreAsyncCtx::build_serialized_service_future_home(
         Arc::clone(inner),
@@ -4520,12 +4523,7 @@ where
         owner_down,
         move |core_ctx| {
             run_serialized_service_loop::<S>(
-                core_ctx,
-                node_clone,
-                raw_pid,
-                parent,
-                service,
-                inspect_fn,
+                core_ctx, node_clone, raw_pid, parent, service, inspect_fn,
             )
         },
     );
@@ -4764,6 +4762,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
         }
         timeout_after = None;
 
+        #[allow(clippy::large_enum_variant)]
         enum SerializedIncoming<C, I> {
             GenCall {
                 reply_to: ReplyTo,
@@ -4842,32 +4841,31 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
             })
             .flatten();
 
-        let incoming = if let Some((client_pid, client_raw_w, tag_ref_id, tag_w, req_w)) =
-            call_parts
-        {
-            let tag_det = DetachedTerm::from_owner(&mut heap, tag_w);
-            let req_det = DetachedTerm::from_owner(&mut heap, req_w);
-            let raw_client = if client_raw_w.as_pid().is_some() {
-                client_raw_w
+        let incoming =
+            if let Some((client_pid, client_raw_w, tag_ref_id, tag_w, req_w)) = call_parts {
+                let tag_det = DetachedTerm::from_owner(&mut heap, tag_w);
+                let req_det = DetachedTerm::from_owner(&mut heap, req_w);
+                let raw_client = if client_raw_w.as_pid().is_some() {
+                    client_raw_w
+                } else {
+                    RawWord::nil()
+                };
+                let reply_to = ReplyTo {
+                    client_pid,
+                    raw_client,
+                    tag_ref_id,
+                    tag: tag_det.clone(),
+                };
+                SerializedIncoming::GenCall {
+                    reply_to,
+                    client_raw: client_raw_w,
+                    tag_ref_id,
+                    tag_det,
+                    req_det,
+                }
             } else {
-                RawWord::nil()
+                classified.unwrap_or(SerializedIncoming::Unhandled)
             };
-            let reply_to = ReplyTo {
-                client_pid,
-                raw_client,
-                tag_ref_id,
-                tag: tag_det.clone(),
-            };
-            SerializedIncoming::GenCall {
-                reply_to,
-                client_raw: client_raw_w,
-                tag_ref_id,
-                tag_det,
-                req_det,
-            }
-        } else {
-            classified.unwrap_or(SerializedIncoming::Unhandled)
-        };
 
         match incoming {
             SerializedIncoming::GenCall {
@@ -7808,10 +7806,7 @@ impl Node {
             .map_err(|e| self.map_spawn_error(e))?;
         let (init_gate, init_rx) = InitGate::new(wait.waker(self));
         let (core_spec, wait_init, init_timeout) = spec.into_core_spec(self.clone(), init_gate);
-        let core = match self
-            .core
-            .spawn_process_with_monitor(core_spec, Some(entry))
-        {
+        let core = match self.core.spawn_process_with_monitor(core_spec, Some(entry)) {
             Ok(h) => h,
             Err(e) => {
                 watcher.abort_before_spawn();
@@ -8540,7 +8535,10 @@ impl Node {
             if n.stopped.load(Ordering::Acquire) {
                 return Err(EvalError::VmStopped);
             }
-            if matches!(n.backend, crate::core_host::homes::CorePoolBackend::Native(_)) {
+            if matches!(
+                n.backend,
+                crate::core_host::homes::CorePoolBackend::Native(_)
+            ) {
                 return Err(EvalError::Unavailable);
             }
             let packed = ImportArgPack::from_cohort(
@@ -8617,7 +8615,10 @@ impl Node {
                 let n = &self.core.inner;
                 if n.stopped.load(Ordering::Acquire) {
                     Err(EvalError::VmStopped)
-                } else if matches!(n.backend, crate::core_host::homes::CorePoolBackend::Native(_)) {
+                } else if matches!(
+                    n.backend,
+                    crate::core_host::homes::CorePoolBackend::Native(_)
+                ) {
                     Err(EvalError::Unavailable)
                 } else {
                     ImportArgPack::from_cohort(
@@ -8898,6 +8899,7 @@ impl BlockingProcessImportHost for ThreadCtx<'_, '_> {
     }
 }
 
+#[cfg(feature = "beam")]
 pub(crate) fn process_import_reply_pub(
     node: &Node,
     registration: &'static BeamImportRegistration,

@@ -552,14 +552,8 @@ impl ImportArgPack {
         local_node: &Atom,
         creation: u32,
     ) -> Result<Self, CoreEncodeError> {
-        let mut builder = ImportArgBuilder::new(
-            C::ARITY,
-            atoms,
-            resources,
-            nodes,
-            local_node,
-            creation,
-        );
+        let mut builder =
+            ImportArgBuilder::new(C::ARITY, atoms, resources, nodes, local_node, creation);
         cohort.encode_into_import_builder(&mut builder)?;
         builder.finish_encode()
     }
@@ -980,6 +974,42 @@ pub trait AsyncImportHost: ImportArgumentEncoder + Sync {
         args: ImportArgPack,
         timeout: Duration,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_;
+}
+
+impl<H: ImportArgumentEncoder + ?Sized> ImportArgumentEncoder for &H {
+    #[inline]
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        (**self).begin_import_args(arity)
+    }
+
+    #[inline]
+    fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
+        (**self).encode_import_arg(value)
+    }
+}
+
+impl<H: BlockingImportHost + ?Sized> BlockingImportHost for &H {
+    #[inline]
+    fn invoke_import_blocking(
+        &self,
+        registration: &'static BeamImportRegistration,
+        args: ImportArgPack,
+        timeout: Duration,
+    ) -> Result<ImportReply, ImportError> {
+        (**self).invoke_import_blocking(registration, args, timeout)
+    }
+}
+
+impl<H: AsyncImportHost + ?Sized> AsyncImportHost for &H {
+    #[inline]
+    fn invoke_import_async(
+        &self,
+        registration: &'static BeamImportRegistration,
+        args: ImportArgPack,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
+        (**self).invoke_import_async(registration, args, timeout)
+    }
 }
 
 /// Cooperative fiber isolated-process import host (`Fiber`).

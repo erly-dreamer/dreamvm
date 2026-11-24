@@ -99,9 +99,56 @@ mod catalog {
 # fn main() {}
 ```
 
-Declaring an imported function as `-> Result<T, E>` is a compile error. BEAM
-gives tagged tuples no universal meaning, so the protocol type must describe
-the term the function actually returns.
+Declaring an imported function as `-> Result<Out, DomainErr>` (where both `Out`
+and `DomainErr` implement `Decode`) maps `{ok, Out}` to `Ok(Out)` and
+`{error, DomainErr}` to `Err(ImportError::Domain(err))`, while any unexpected
+return shape produces `Err(ImportError::ResultDecode(DecodeFailure))` retaining
+the raw term and field path:
+
+```rust
+# use dreamvm_native::imports::{ImportError, beam_module};
+# use dreamvm_native::prelude::*;
+#[derive(Decode)]
+#[term(tag = "quote")]
+pub struct Quote {
+    pub cents: u64,
+}
+
+#[derive(Decode)]
+pub enum PricingError {
+    OutOfStock,
+}
+
+#[beam_module("Elixir.MyApp.Pricing")]
+pub mod pricing {
+    #[import]
+    pub fn quote(sku: &str, qty: u64) -> Result<Quote, PricingError>;
+}
+
+async fn check_quote(node: &Node) -> Result<Quote, ImportError<PricingError>> {
+    pricing::eval::quote(node, "SKU-1", 2, std::time::Duration::from_secs(2)).await
+}
+# fn main() {}
+```
+
+Each `#[beam_module]` also generates three explicit caller-honest submodules for
+every `#[import]` declaration so call sites state whether they run in an
+isolated process or under the caller's own PID:
+
+- `pricing::eval::quote(&node, sku, qty, timeout).await` runs in an isolated
+  BEAM process with a timeout;
+- `pricing::apply::quote(&mut ctx, sku, qty).await` runs under the caller's PID
+  on `AsyncCtx`, `CallbackCtx`, or `SerializedServiceContext` (supporting
+  borrowed `&str` and `&[u8]` arguments without `'static` bounds); and
+- `pricing::fiber::quote(&mut fiber, sku, qty)` runs under the fiber's PID on
+  `Fiber`.
+
+At startup, `node.verify_beam_module_exports()` checks every linked
+`#[beam_module]` inventory declaration against the loaded `CodeServer` exports,
+returning `BeamExportVerificationError` if any module, function, or arity is
+missing. Dynamic heterogeneous calls use `node.eval_args(&mfa!("mod", "fun", 2),
+(arg0, arg1), timeout).await`, which checks `Mfa.arity` before encoding any
+argument words.
 
 ## Choose a call mode
 

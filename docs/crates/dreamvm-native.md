@@ -65,26 +65,30 @@ The prelude holds the common vocabulary for typed protocols, services,
 receive-loop processes, and embedding. Every prelude item has one named-module
 home:
 
-- `codec`: `Encode`/`Decode` traits and derives, `Bytes`, `ByteList`,
-  `OwnedTerm`, `BigInt`, `BeamException` (retaining structured `OwnedTerm`
-  reasons), `ExceptionClass`, `ConvError`, `EncodeError`/`DecodeError`, and the
-  sink and decoder vocabulary a manual implementation uses (`TermSink`,
-  `TurnDecoder`, `RawWord`, `BrandWord`, and `encode_to_bif_ctx`). Internal
-  macro/scratch helpers (`BifCtxSink`, `CachedAtomKey`, `FlatMapFieldCache`,
-  `TurnByteScratch`) live in `#[doc(hidden)] __private`.
+- `codec`: `Encode`/`Decode` traits and derives, `BeamCohortEncode`,
+  `DecodeFailure` (retaining `raw_term` alongside a field/index path), `Bytes`,
+  `ByteList`, `OwnedTerm`, `BigInt`, `BeamException` (retaining structured
+  `OwnedTerm` reasons), `ExceptionClass`, `ConvError`,
+  `EncodeError`/`DecodeError`, and the sink and decoder vocabulary a manual
+  implementation uses (`TermSink`, `TurnDecoder`, `RawWord`, `BrandWord`, and
+  `encode_to_bif_ctx`). Internal macro/scratch helpers (`BifCtxSink`,
+  `CachedAtomKey`, `FlatMapFieldCache`, `TurnByteScratch`) live in
+  `#[doc(hidden)] __private`.
 - `messaging`: `Request` trait and derive, `Delivery`, `DownObject`,
   `NodeInfo`, `NodeType`, `NodeDownReason`, `ReplyTo`.
-- `process`: `Node`, `ProcessHandle`, `ProcessSpec` and its home aliases,
-  `AsyncCtx`, `ThreadCtx`, `Fiber`, typed services (`TypedGenServer`,
-  `HandleCall`, `calls!`, `ServiceSpec`, `ServiceStart`, `TypedCallReply`,
-  `TypedAction`, `TypedHibernate`), supervision and `SpecError`, the
-  destination vocabulary (`IntoNodeDest`, `NodeDest`, `RESOLVE_TIMEOUT`,
-  `MultiCallOutcome`), the call, send, wait, resolve, spawn, eval (`EvalError`,
-  `BoundedEvalError`, `EntryBudget`), compile,
-  effect, receive, pid-scope, atom, and reference errors, `ProcessMonitor`,
-  the OS-signal trap vocabulary (`OsSignal`, `SignalTrap`, `SignalStream`,
-  `TrapSignalError`),
-  `CoreDest`, the canonical identity types, and the `atom` constructor.
+- `process`: `Node` (`eval_args`, `spawn_monitored`, `spawn_service_monitored`,
+  `verify_beam_module_exports`), `BirthMonitorReceipt`, `ProcessHandle`,
+  `ProcessSpec` and its home aliases, `AsyncCtx`, `ThreadCtx`, `Fiber`, typed
+  services (`TypedGenServer`, `HandleCall`, `AsyncHandleCall`,
+  `SerializedServiceContext`, `DeferredCallReply`, `calls!`, `async_calls!`,
+  `ServiceSpec`, `ServiceStart`, `TypedCallReply`, `TypedAction`,
+  `TypedHibernate`), supervision and `SpecError`, the destination vocabulary
+  (`IntoNodeDest`, `NodeDest`, `RESOLVE_TIMEOUT`, `MultiCallOutcome`), `mfa!`,
+  the call, send, wait, resolve, spawn, eval (`EvalError`, `BoundedEvalError`,
+  `EntryBudget`), compile, effect, receive, pid-scope, atom, and reference
+  errors, `ProcessMonitor`, the OS-signal trap vocabulary (`OsSignal`,
+  `SignalTrap`, `SignalStream`, `TrapSignalError`), `CoreDest`, the canonical
+  identity types, and the `atom` constructor.
 - `process::raw`: the raw-term OTP `gen_server`
   callbacks behind `ServiceSpec::gen_server` and `hibernating_gen_server`.
 - `process::core`: the lower `CoreNode` process layer reached through
@@ -118,10 +122,14 @@ home:
   `CoreQuicConfig`, `QuicDistStats`, and `QuicTransportTuning` (with `dist-quic`).
   `VmNodeExt::named_node_epmd` reads the EPMD address a running `Vm` registered
   with and who owns that daemon.
-- `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
-  `BifErr`, `BifEnv` (`CoreBifEnv`), `BifEnvDecode` (`env.decode` and `env.encode`),
-  and `register_nif_interception!`.
-- `imports`: `#[beam_module]`, `ImportError`, `ProcessImport`.
+- `bif` (with `beam`): `#[bif]` (including `#[bif(typed)]` and
+  `schedule = "dirty_cpu" | "dirty_io"`), `bif_module!`, `BifCtx`, `BifVal`,
+  `BifRet`, `BifErr`, `BifEnv` (`CoreBifEnv`), `BifEnvDecode` (`env.decode` and
+  `env.encode`), `TypedBifRaiseError`, and `register_nif_interception!`.
+- `imports`: `#[beam_module]` (`eval::`, `apply::`, and `fiber::` caller-honest
+  submodules plus `Result<Out, DomainErr>`), `ImportError`, `ProcessImport`,
+  `BeamModuleImportDeclaration`, `BeamExportMismatch`,
+  `BeamExportVerificationError`, and `registered_beam_module_imports`.
 - `resources`: `Resource` (handle type and derive), `#[resource]`, `NifResource`,
   `OnOwnerDown` (receiving canonical `Pid`), `OwnerDownCtx`, `ExitReasonView`,
   `ResourceOwner`, and their errors.

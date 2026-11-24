@@ -582,7 +582,9 @@ pub enum FiberApplyError {
         arity: u32,
     },
     /// Cohort tuple arity did not match `Mfa.arity` (checked before encoding arguments).
-    #[error("arity mismatch calling {module}:{function}/{expected}: cohort supplied {got} argument(s)")]
+    #[error(
+        "arity mismatch calling {module}:{function}/{expected}: cohort supplied {got} argument(s)"
+    )]
     ArityMismatch {
         /// Module name.
         module: String,

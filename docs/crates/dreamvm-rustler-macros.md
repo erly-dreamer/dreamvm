@@ -70,7 +70,7 @@ and the shim ledger, which `dreamvm inspect rustler-compatibility` reads.
 - [`dreamvm-rustler-shim`](dreamvm-rustler-shim.md) — the runtime half.
 - [Migrating Rustler NIFs](../guides/migrating-nifs.md) — the user-facing path.
 
-The NIF expansion records its existing source-free callback in the emitted
-canonical process-BIF declaration. Callback metadata and the ordinary control
-body share the same function, schedule, and arity. Loaded-generation admission
-remains runtime authority; merely reading this metadata cannot activate a NIF.
+The NIF expansion emits a `CoreBifRegistration` shim routing normal-scheduler
+calls into `dreamvm-rustler-shim`'s direct-word `NifCallCtx` and dirty-scheduler
+calls onto the persistent worker pool. Loaded-generation admission remains
+runtime authority; merely reading registration metadata cannot activate a NIF.

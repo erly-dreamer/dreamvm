@@ -1001,8 +1001,16 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
     #[cold]
     #[inline(never)]
     #[must_use]
-    pub fn take_err_summary(&self, root: BrandWord<'turn>, err: &CoreDecodeError) -> (String, String) {
-        let leaf_raw = self.scratch.err_leaf.replace(None).unwrap_or_else(|| root.raw());
+    pub fn take_err_summary(
+        &self,
+        root: BrandWord<'turn>,
+        err: &CoreDecodeError,
+    ) -> (String, String) {
+        let leaf_raw = self
+            .scratch
+            .err_leaf
+            .replace(None)
+            .unwrap_or_else(|| root.raw());
         let truncated = self.scratch.err_truncated.replace(false);
         let path_str = {
             let mut path = self.scratch.err_path.borrow_mut();
@@ -5471,9 +5479,7 @@ impl<'a, T: BeamDecode<'a>> BeamDecode<'a> for Vec<T> {
         let mut cur = word;
         let mut idx = 0usize;
         while let Some((head, tail)) = dec.read.as_cons(cur) {
-            out.push(
-                T::decode_beam(dec, head).map_err(|e| dec.record_index_err(idx, head, e))?,
-            );
+            out.push(T::decode_beam(dec, head).map_err(|e| dec.record_index_err(idx, head, e))?);
             cur = tail;
             idx += 1;
         }

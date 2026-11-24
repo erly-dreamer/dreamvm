@@ -225,6 +225,20 @@ macro_rules! register_service {
     };
 }
 
+/// Construct a compile-time-bounded [`Mfa`](crate::process::Mfa) (`mfa!("Elixir.Enum", "join", 2)`).
+#[macro_export]
+macro_rules! mfa {
+    ($module:expr, $function:expr, $arity:expr $(,)?) => {{
+        let __arity: u32 = $arity;
+        ::core::assert!(__arity <= 255, "BEAM MFA arity must be in 0..=255");
+        $crate::__private::symbols::Mfa::new(
+            $crate::__private::symbols::Atom::known($module),
+            $crate::__private::symbols::Atom::known($function),
+            __arity,
+        )
+    }};
+}
+
 mod fixed_atom {
     /// Construct an atom whose name is fixed in the program.
     ///
@@ -725,6 +739,7 @@ pub mod process {
     //!
     //! [`core`] holds the lower process layer reached through [`Node::core`].
     pub use crate::fixed_atom::atom;
+    pub use crate::mfa;
     #[cfg(feature = "beam")]
     pub use crate::register_service;
     pub use dreamvm_fiber::FiberDest;
@@ -747,7 +762,6 @@ pub mod process {
         WaitError, async_calls, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalStream, SignalTrap, TrapSignalError};
-    pub use dreamvm_nif::mfa;
     pub use dreamvm_nif_derive::NativeService as Service;
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 
@@ -851,11 +865,11 @@ pub mod imports {
     //! Every wrapper returns `Result<T, `[`ImportError`]`>`. A target module
     //! or function that is not exported when the wrapper runs is reported
     //! then, as [`ImportError::Undef`].
+    pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif::{
         BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, ImportError,
         registered_beam_module_imports,
     };
-    pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 

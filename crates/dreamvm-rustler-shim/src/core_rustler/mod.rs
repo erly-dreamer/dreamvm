@@ -999,12 +999,7 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
         if elems.is_empty() {
             return RawWord::EMPTY_TUPLE;
         }
-        self.state
-            .borrow_mut()
-            .call_ctx
-            .ctx
-            .heap
-            .alloc_tuple(elems)
+        self.state.borrow_mut().call_ctx.ctx.heap.alloc_tuple(elems)
     }
 
     fn get_tuple_raw(&self, raw: RawWord) -> Result<Vec<RawWord>, Error> {

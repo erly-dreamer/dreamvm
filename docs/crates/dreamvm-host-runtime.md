@@ -67,8 +67,11 @@ still selects the native pool, and BEAM operations then report
   `TimedOut`, or `Halted { status }` after `init:stop/1` or `halt/1`. Async
   stop runs on `spawn_blocking` and reports a failed join as `ShutdownError`.
   Dropping a `Vm` without stopping kills its Rust processes and joins the
-  scheduler without draining. An owned Tokio runtime is shut down after the
-  core VM.
+  scheduler without draining. `Vm::run` and `Vm::run_blocking` (alongside
+  `CoreVm::run` and `CoreVm::run_blocking`) execute a closure against `Node` and
+  guarantee bounded `stop` on both `Ok` and early `Err` returns, surfacing both
+  the closure result and `ShutdownOutcome`. An owned Tokio runtime is shut down
+  after the core VM.
 - **`Node`.** A cloneable handle to one VM; two `Node`s are equal when they
   share the VM. Local sends and casts (`M: BeamEncode`, including borrowed `&M`)
   encode inline without `spawn_blocking`, while `call`, `ProcessHandle::call`,
@@ -105,11 +108,14 @@ still selects the native pool, and BEAM operations then report
     owner goes down on every path.
   - `intern_atom`, `make_ref`, `try_assume_pid_scope` (imports a local pid
     without a liveness check), `whereis`, `memory_stats`, `trap_signal` and
-    `trap_signal_stream`, `load_beam_bytes`, `encode_term` (VM-bound
-    `OwnedTerm` preserving atom, resource, and node tables), Captured Rust Fun
-    constructors (`fun`, `fun_arity`, `fun_async`, `fun_mut`, `fun_once`,
-    `with_callback_scope` in `src/captured_funs.rs`), and the spawn operations
-    below.
+    `trap_signal_stream`, `load_beam_bytes`, `verify_beam_module_exports`,
+    `eval_args` / `eval_args_blocking` (`BeamCohortEncode` + `DecodeFailure`),
+    `encode_term` (VM-bound `OwnedTerm` preserving atom, resource, and node
+    tables), Captured Rust Fun constructors (`fun`, `fun_arity`, `fun_async`,
+    `fun_mut`, `fun_once`, `with_callback_scope` in `src/captured_funs.rs`),
+    and the spawn operations (`spawn_process`, `spawn_monitored`,
+    `spawn_service`, and `spawn_service_monitored` returning an atomic
+    `BirthMonitorReceipt` registered before the child's first turn).
 
 ### Destinations and errors (`src/node_dest.rs`, `src/errors.rs`)
 
@@ -219,9 +225,18 @@ during its turn and demonitors what remains when it exits.
   on `sys:terminate`; an exit signal, including VM shutdown, ends the service
   without it, as a `gen_server` that does not trap exits. `StopWithReply` runs `terminate` before the reply
   is sent, and a panicking `terminate` still replies.
-- Deferred replies: return `NoReply`, take the `ReplyTo` with
-  `ServiceContext::take_reply_to`, and answer with `Node::reply`. A reply
-  after the caller's timeout is dropped (`tests/late_reply.rs`).
+- Deferred and serialized async replies:
+  - `TypedCallReply::defer(fut)` releases `&mut self` immediately so subsequent
+    mailbox messages continue processing while an independent `Send + 'static`
+    future resolves and delivers the reply.
+  - `AsyncHandleCall<R>` (`async_calls![...]` with `SerializedServiceContext`)
+    runs inside a single pinned `AsyncFutureHome` actor loop without `unsafe`
+    lifetime erasure, holding exclusive `&mut self` across `.await` points
+    (`apply_typed_caught`, `call`, `sleep`, timers, and monitors) with zero
+    concurrent mailbox interleaving until `handle_call` resolves.
+  - Callbacks can also return `NoReply`, take the `ReplyTo` with
+    `ServiceContext::take_reply_to`, and answer with `Node::reply`. A reply
+    after the caller's timeout is dropped (`tests/late_reply.rs`).
 - `ServiceContext` sends, arms and cancels timers, and monitors. It has no
   link operation. The sends and replies of a turn leave as the service's own
   sends when its step returns (`raw_gen_server::TurnSends`), so `send_self`

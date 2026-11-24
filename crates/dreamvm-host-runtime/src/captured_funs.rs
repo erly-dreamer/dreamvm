@@ -849,8 +849,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for CallbackCtx {
             if !matches!(
                 self.node.core().inner.backend,
                 crate::core_host::homes::CorePoolBackend::Native(_)
-            )
-            {
+            ) {
                 return Ok(());
             }
         }
@@ -859,6 +858,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for CallbackCtx {
 }
 
 impl dreamvm_nif::imports::AsyncProcessImportHost for CallbackCtx {
+    #[allow(clippy::manual_async_fn)]
     fn invoke_process_import(
         &mut self,
         registration: &'static dreamvm_nif::imports::BeamImportRegistration,
