@@ -71,6 +71,9 @@ pub mod core_dist;
 pub mod core_node;
 pub mod epmd;
 pub mod error;
+/// Distributed virtual-actor arbiter hash ring, quorum leases, and live teleportation framing.
+#[cfg(feature = "grains")]
+pub mod grain_dist;
 pub mod link_fault;
 #[cfg(feature = "quic")]
 pub mod quic_bridge;

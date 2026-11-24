@@ -6,14 +6,15 @@ Layer: 8
 
 `dreamvm-cluster` owns DREAM's Erlang distribution wire engine, distributed node
 coordination, EPMD service leasing, optional `hub_tier` Core + Edge routing, TLS
-CN/SAN pinning, multi-stream QUIC transport, and optional two-phase-commit (2PC)
+CN/SAN pinning, multi-stream QUIC transport, distributed virtual-actor ("grain")
+hash-ring arbitration and live teleportation, and optional two-phase-commit (2PC)
 cross-node `.beam` hot code reload (`#![forbid(unsafe_code)]`).
 
 `dreamvm-cluster` sits strictly below [`dreamvm-host-runtime`](dreamvm-host-runtime.md)
 (Layer 9) so pure-Rust distributed actor builds (`dreamvm` with `features =
-["actors", "cluster"]`) depend on zero `.beam` loader, bytecode interpreter, or
-Cranelift JIT crates, and plaintext TCP clustering compiles without C toolchain
-dependencies.
+["actors", "cluster"]` or `["actors", "cluster", "grains"]`) depend on zero
+`.beam` loader, bytecode interpreter, or Cranelift JIT crates, and plaintext TCP
+clustering compiles without C toolchain dependencies.
 
 ## Feature Matrix
 
@@ -27,6 +28,11 @@ dependencies.
 - `quic` (aliased as `dist-quic`): enables `tls` and `erly-dist/quic` for
   multi-stream QUIC distribution (`QuicWireBridge`, `NodeQuicConfig`, `64`
   causal actor lanes plus ephemeral bulk streams).
+- `grains`: enables `erly-etf` and exposes `grain_dist` (`ConsistentHashRing`,
+  `ClusterGrainCoordinator`, `GrainProbeReq` / `GrainProbeResp`, `QuorumLease`
+  heartbeat protocol, `Availability` partition branch reconciliation,
+  `GrainCacheHint`, and `<= 64 KiB` `TeleportReassembler` live handoff framing)
+  with zero `.beam` dependencies.
 - `beam-reload`: enables `dreamvm-core-code` and `erly-etf` for sans-I/O 2PC
   cross-node `.beam` code reload (`CoreClusterReload` / `ClusterReload` and ETF
   v131 wire codecs). Activated automatically by `dreamvm-host-runtime` when both
@@ -57,6 +63,21 @@ dependencies.
 - `LocalCluster` and `LinkFaultController` provide in-process multi-node test
   clusters with partition/heal and frame-level fault injection.
 
+### Distributed Grain Arbitration & Live Handoffs (`grain_dist`, `feature = "grains"`)
+
+- `ConsistentHashRing` places `128` virtual nodes per `(NodeName, creation)`
+  incarnation so a crashed node rejoining under the same `NodeName` with a new
+  `creation` strictly advances `ring_view_epoch` and invalidates stale directory
+  entries while separating ring **authority** (Arbiter) from **residence**
+  (`GrainDirectory`).
+- `ClusterGrainCoordinator` drives 1-RTT Arbiter failover residence probes
+  (`GrainProbeReq` / `GrainProbeResp`), majority-quorum `Consistency` `lease_ttl`
+  read/write fencing (`MinorityPartition` / `LeaseExpired`), `Availability`
+  minority `BranchId` persistence and post-heal `merge` reconciliation,
+  `{grain_passivated, ...}` vs `{grain_moved, ...}` directory hints, and
+  `<= 64 KiB` chunked state teleportation with `ForwardingBuffer` to
+  `HandoffFlushed` causal FIFO ordering.
+
 ### Cross-Node 2PC Code Reload (`codec` & `core_cluster_reload`, `feature = "beam-reload"`)
 
 - `CoreClusterReload` coordinates cluster-wide `code:load_file`-style swaps and
@@ -68,6 +89,7 @@ dependencies.
 
 `dreamvm-cluster` (Layer 8) depends downward on `dreamvm-core-word`,
 `dreamvm-core-heap`, `dreamvm-core-actor`, `erly-symbols`, `erly-epmd`,
-`erly-dist`, and optionally `dreamvm-core-code` + `erly-etf` (`beam-reload`).
-Embedded `Vm` / `NamedVm` / `VmCluster` wrappers that own a
-`dreamvm-host-runtime::Vm` live upward in [`dreamvm-host-runtime`](dreamvm-host-runtime.md).
+`erly-dist`, and optionally `erly-etf` (`grains`, `beam-reload`) and
+`dreamvm-core-code` (`beam-reload`). Embedded `Vm` / `NamedVm` / `VmCluster`
+wrappers that own a `dreamvm-host-runtime::Vm` live upward in
+[`dreamvm-host-runtime`](dreamvm-host-runtime.md).
