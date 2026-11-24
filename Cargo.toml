@@ -20,11 +20,6 @@ members = [
     "crates/erly-epmd",
     "crates/erly-dist",
     "crates/erly-inspect",
-    # Temporary pure-Rust substrate crates (folding into dreamvm-core-actor in S3-C).
-    "crates/erly-node-substrate",
-    "crates/erly-node-substrate-conformance",
-    "crates/erly-genserver-core",
-    "crates/erly-supervisor-host-core",
     # L4-L10: DREAM runtime, BIF, execution, JIT, cluster, CLI, SDK, and test crates.
     "crates/dreamvm",
     "crates/dreamvm-acceptance",
@@ -163,21 +158,6 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 erly-dist = { path = "crates/erly-dist", version = "0.1.0-dev" }
 # OTP erl_crash.dump text reader, encoder, and structured CBOR schemas.
 erly-crashdump = { path = "crates/erly-crashdump", version = "0.1.0-dev" }
-erly-node-substrate = { path = "crates/erly-node-substrate", version = "0.1.0-dev" }
-# Substrate-generic gen_server core. DREAM is a bring-your-own-
-# runtime consumer -- it links the core directly and drives it over
-# DreamSubstrateTx as the default service home.
-erly-genserver-core = { path = "crates/erly-genserver-core", version = "0.1.0-dev" }
-# Substrate-generic OTP supervisor core. DREAM
-# links it directly and drives it over DreamSubstrateTx (BYO-runtime).
-erly-supervisor-host-core = { path = "crates/erly-supervisor-host-core", version = "0.1.0-dev" }
-# ADR 0015 C5: erly's NodeSubstrate conformance battery (test-only). DREAM's
-# dreamvm-core-actor runs its substrate against it as a dev-dependency.
-# Host-side pg scope registry (dreamvm-host-runtime). The sans-io core,
-# driven over DreamSubstrateTx -- DREAM brings its own substrate, so it does not
-# consume the tokio bridge.
-# ADR 0015 C9: erpc spawn-request host (dreamvm-host-runtime). Drives erly's
-# ErpcHost over DreamSubstrateTx; replies route through HostOp::SpawnReply.
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs", "signal"] }
 # Concurrent multi-peer drive loop. `join_all` awaits a dynamic set of

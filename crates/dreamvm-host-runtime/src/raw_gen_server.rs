@@ -47,7 +47,7 @@ use dreamvm_nif::imports::{
 use dreamvm_nif::{BeamException, ExceptionClass};
 use dreamvm_resources::core_resource::CoreResourceOwner;
 pub use erly_etf::Term as EtfTerm;
-pub use erly_genserver_core::{SysReply, SystemMessage, Timeout};
+pub use dreamvm_core_actor::genserver::{SysReply, SystemMessage, Timeout};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::core_host::homes::CoreNodeInner;
@@ -1241,7 +1241,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 
     /// `sys:handle_system_msg/6` for a gen_server: the callback first, then the defaults.
     fn system(&mut self, state: G::State, from: ReplyTo, request: EtfTerm) -> ServiceTurnStep {
-        let message = erly_node_substrate::classify_system_message(request);
+        let message = dreamvm_core_actor::substrate::classify_system_message(request);
         let reply = match self.callback(|ctx| G::handle_sys(state, &message, ctx)) {
             Ok(reply) => reply,
             Err(panicked) => return panicked,

@@ -1536,7 +1536,9 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-resources",
  "dreamvm-test",
+ "erly-etf",
  "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]
@@ -1588,9 +1590,9 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-etf",
- "dreamvm-logging",
  "dreamvm-resources",
  "dreamvm-test",
+ "erly-crashdump",
  "rustix",
  "tracing",
 ]
@@ -1758,9 +1760,6 @@ dependencies = [
  "dreamvm-test",
  "dreamvm-test-support",
  "erly-etf",
- "erly-genserver-core",
- "erly-node-substrate",
- "erly-supervisor-host-core",
  "erly-symbols",
  "futures-util",
  "inventory",
@@ -2220,17 +2219,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-genserver-core"
-version = "0.1.0-dev"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
 name = "erly-inspect"
 version = "0.1.0-dev"
 dependencies = [
@@ -2247,24 +2235,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-node-substrate"
-version = "0.1.0-dev"
-dependencies = [
- "erly-dist",
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-node-substrate-conformance"
-version = "0.1.0-dev"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
 ]
 
 [[package]]
@@ -2307,17 +2277,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-supervisor-host-core"
-version = "0.1.0-dev"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-node-substrate-conformance",
- "erly-symbols",
- "thiserror",
 ]
 
 [[package]]

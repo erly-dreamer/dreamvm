@@ -27,7 +27,7 @@ use dreamvm_core_exec::sim_cluster_multi::{
     MultiNodeSimCluster, SimProbeFailure, shrink_sim_counterexample,
 };
 use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord};
-use dreamvm_logging::sim_reproducer::{SimFaultEntry, read_sim_reproducer, write_sim_reproducer};
+use erly_crashdump::sim_reproducer::{SimFaultEntry, read_sim_reproducer, write_sim_reproducer};
 
 const SIM_CLUSTER_ERL: &str = r#"-module(sim_cluster_probe).
 -export([

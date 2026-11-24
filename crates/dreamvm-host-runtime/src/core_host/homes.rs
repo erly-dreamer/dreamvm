@@ -6946,7 +6946,6 @@ impl CoreVm {
         #[cfg(feature = "beam")]
         let (dir, resources, cs_arc, cp_arc, rustler_lease, ets_guard, subsystems_opt, backend) = {
             let _ = retain_host_beam_bifs();
-            dreamvm_rustler_shim::__private::retain_rustler_runtime_adapter();
 
             // BEAM code and distribution name remote nodes through one table, so an
             // external pid that crosses between them keeps its node.

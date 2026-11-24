@@ -6,8 +6,8 @@
 
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, RawWord};
-use dreamvm_logging::crashdump::{CrashDump, IncidentEntry};
-use dreamvm_logging::sim_reproducer::{
+use erly_crashdump::cbor::{CrashDump, IncidentEntry};
+use erly_crashdump::sim_reproducer::{
     SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, SimFaultEntry,
 };
 

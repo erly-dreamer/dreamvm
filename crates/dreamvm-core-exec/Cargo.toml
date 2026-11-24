@@ -3,21 +3,22 @@ name = "dreamvm-core-exec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
+repository.workspace = true
 description = "Single-loop BEAM interpreter and multi-scheduler polyglot actor runtime"
 
 [dependencies]
 tracing = { workspace = true }
-dreamvm-alloc = { path = "../dreamvm-alloc" }
+dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0-dev" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-actor = { workspace = true, features = ["beam"] }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-logging = { path = "../dreamvm-logging" }
-dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-etf = { path = "../dreamvm-etf", version = "0.1.0-dev" }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
+erly-crashdump = { workspace = true, default-features = false, features = ["cbor"] }
 
 
 [target.'cfg(unix)'.dependencies]

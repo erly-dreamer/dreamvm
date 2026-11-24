@@ -23,7 +23,7 @@ use dreamvm_core_word::{
     HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
-use dreamvm_logging::sim_reproducer::{
+use erly_crashdump::sim_reproducer::{
     SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, SimFaultEntry,
 };
 

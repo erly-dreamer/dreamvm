@@ -16,7 +16,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_heap::term_printer::render_term;
 use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, RawWord};
-use dreamvm_logging::sim_reproducer::{SimCounterexampleArtifact, SimFaultEntry};
+use erly_crashdump::sim_reproducer::{SimCounterexampleArtifact, SimFaultEntry};
 
 use crate::sim_cluster_multi::{FabricSnapshot, MultiNodeSimCluster, SimHierarchyRng};
 use crate::snapshot_cbor::format_pid_for_dump;

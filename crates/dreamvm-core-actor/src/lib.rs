@@ -16,6 +16,9 @@
 //!   simultaneous `(&mut sender, &mut receiver)` zero-slab same-scheduler `Send`, `Link`,
 //!   and `Monitor`!
 
+#[cfg(test)]
+extern crate self as dreamvm_core_actor;
+
 use core::hint::select_unpredictable;
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -27,6 +30,16 @@ use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, Opcode};
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
+
+#[cfg(feature = "native-processes")]
+pub mod genserver;
+#[cfg(feature = "native-processes")]
+pub mod substrate;
+#[cfg(feature = "native-processes")]
+pub mod supervisor;
+#[cfg(all(test, feature = "native-processes"))]
+#[path = "../tests/support/substrate_conformance/mod.rs"]
+pub(crate) mod substrate_conformance;
 
 /// A process's reductions per time slice (`CONTEXT_REDS`, erl_vm.h): the
 /// budget every scheduler turn starts from.

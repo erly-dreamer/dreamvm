@@ -44,7 +44,7 @@ use dreamvm_nif::imports::{
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner};
 use dreamvm_resources::env_store::EnvStore;
-pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType};
+pub use dreamvm_core_actor::supervisor::{AutoShutdown, ChildType, Modules, RestartType};
 use erly_symbols::{Atom, Mfa, NodeName, Pid, Ref};
 
 #[cfg(feature = "beam")]
@@ -3133,7 +3133,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
     ) -> ServiceTurnStep {
         use crate::raw_gen_server::{EtfTerm, SystemMessage};
         let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
-        let reply = match erly_node_substrate::classify_system_message(request.clone()) {
+        let reply = match dreamvm_core_actor::substrate::classify_system_message(request.clone()) {
             SystemMessage::Suspend => {
                 self.suspended = true;
                 atom("ok")
@@ -4883,7 +4883,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
             use crate::raw_gen_server::{EtfTerm, SystemMessage};
             let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
             let mut sys_sends = crate::raw_gen_server::TurnSends::default();
-            match erly_node_substrate::classify_system_message(request.clone()) {
+            match dreamvm_core_actor::substrate::classify_system_message(request.clone()) {
                 SystemMessage::Suspend => {
                     suspended = true;
                     let _ = from.reply_in_turn(self_pid, &atom("ok"), &mut sys_sends);

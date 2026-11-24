@@ -1,4 +1,4 @@
-//! Live VM snapshot builder producing the unified [`dreamvm_logging::CrashDump`] CBOR
+//! Live VM snapshot builder producing the unified [`erly_crashdump::cbor::CrashDump`] CBOR
 //! model shared across `dreamvm:snapshot/1`, `dreamvm crashdump query`, and `dreamvm mcp`.
 
 use dreamvm_core_actor::{
@@ -7,10 +7,11 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_logging::crashdump::{
-    CrashDump, FlightEventEntry, FlightRingCoverage, IncidentEntry, MemoryStats, ModuleInfo,
-    NativeActorEntry, NodeInfo, ProcessInfo, SchedulerInfo, ShadowStackEntry, SnapshotPreface,
-    SnapshotTier, TruncationMarker, WaitProfileEntry, write_crashdump,
+use erly_crashdump::cbor::{
+    CrashDump, FlightEventEntry, FlightRingCoverage, IncidentAnnotationEntry, IncidentEntry,
+    MemoryStats, ModuleInfo, NativeActorEntry, NodeInfo, ProcessInfo, SchedulerInfo,
+    ShadowStackEntry, SnapshotPreface, SnapshotTier, TruncationMarker, WaitProfileEntry,
+    write_crashdump,
 };
 
 /// Options controlling `dreamvm:snapshot/1` and live crashdump population.
@@ -375,10 +376,10 @@ pub fn capture_live_crashdump(
                     elided_gap: rec.shadow_dropped,
                 });
             }
-            let mut annotations: Vec<dreamvm_logging::crashdump::IncidentAnnotationEntry> = rec
+            let mut annotations: Vec<IncidentAnnotationEntry> = rec
                 .annotations
                 .iter()
-                .map(|a| dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                .map(|a| IncidentAnnotationEntry {
                     principal: a.principal.clone(),
                     summary: a.summary.clone(),
                     proposed_next_steps: a.proposed_next_steps.clone(),
@@ -395,7 +396,7 @@ pub fn capture_live_crashdump(
             } else {
                 Vec::new()
             };
-            annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+            annotations.push(IncidentAnnotationEntry {
                 principal: "dreamvm:senders_verdict".to_string(),
                 summary: rec.recent_senders_status.verdict_label(),
                 proposed_next_steps: Vec::new(),
@@ -419,7 +420,7 @@ pub fn capture_live_crashdump(
                         )
                     })
                     .collect();
-                annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                annotations.push(IncidentAnnotationEntry {
                     principal: "dreamvm:causal_context".to_string(),
                     summary: format!(
                         "context_id=0x{:016x} serial={} ingress={} origin={}",
@@ -447,7 +448,7 @@ pub fn capture_live_crashdump(
                         )
                     })
                     .collect();
-                annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                annotations.push(IncidentAnnotationEntry {
                     principal: "dreamvm:state_lineage".to_string(),
                     summary: format!("{} state-mutating transition(s)", steps.len()),
                     proposed_next_steps: steps,
@@ -455,7 +456,7 @@ pub fn capture_live_crashdump(
                 });
             }
             if !rec.mailbox_heads.is_empty() {
-                annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                annotations.push(IncidentAnnotationEntry {
                     principal: "dreamvm:mailbox_heads".to_string(),
                     summary: format!("{} unread mailbox head(s)", rec.mailbox_heads.len()),
                     proposed_next_steps: rec.mailbox_heads.clone(),

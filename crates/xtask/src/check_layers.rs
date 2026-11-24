@@ -34,10 +34,6 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-epmd", 3),
         ("erly-dist", 3),
         ("erly-inspect", 3),
-        // Temporary pure-Rust substrate crates (folding into dreamvm-core-actor in S3-C).
-        ("erly-node-substrate", 6),
-        ("erly-genserver-core", 8),
-        ("erly-supervisor-host-core", 8),
         // Layers 10..16: DREAM runtime, BIF, execution, JIT, cluster, CLI, and SDK crates.
         ("dreamvm-alloc", 10),
         ("dreamvm-core-word", 10),
@@ -77,7 +73,6 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
 pub(crate) fn layer_excluded_crates() -> HashSet<&'static str> {
     [
         "xtask",
-        "erly-node-substrate-conformance",
         "dreamvm-test-support",
         "dreamvm-test",
         "dreamvm-test-macro",
