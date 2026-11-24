@@ -2381,7 +2381,9 @@ dependencies = [
 name = "erly-types-stdlib"
 version = "0.1.0-dev"
 dependencies = [
+ "erly-beam",
  "erly-symbols",
+ "erly-syntax",
  "erly-types",
 ]
 

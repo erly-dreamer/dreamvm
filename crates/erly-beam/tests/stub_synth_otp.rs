@@ -1,0 +1,207 @@
+//! OTP 29 differential tests for companion `.beam` stub synthesis and spec stamping.
+
+#![allow(missing_docs)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use erly_beam::{
+    Atom, CompanionFnStub, CompanionStubSpec, ParsedBeam, Term, is_spec_verified,
+    stamp_spec_verified, synthesize_companion_stub,
+};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "erly_beam_stub_test_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn erl_cmd() -> Command {
+    Command::new(std::env::var("ERL").unwrap_or_else(|_| String::from("erl")))
+}
+
+fn erlc_cmd() -> Command {
+    Command::new(std::env::var("ERLC").unwrap_or_else(|_| String::from("erlc")))
+}
+
+#[test]
+fn synthesized_companion_stub_loads_and_executes_on_pinned_otp() {
+    let spec = CompanionStubSpec {
+        module: Atom::known("my_rust_math"),
+        exports: vec![
+            CompanionFnStub {
+                name: Atom::known("add"),
+                arity: 2,
+                drmt_spec: Some(b"add(integer(), integer()) -> integer()".to_vec()),
+            },
+            CompanionFnStub {
+                name: Atom::known("hash"),
+                arity: 1,
+                drmt_spec: None,
+            },
+        ],
+        vsn: None,
+        spec_verified: true,
+        extra_attributes: vec![(
+            Atom::known("rust_crate"),
+            Term::Atom(Atom::known("my_rust_math_nif")),
+        )],
+    };
+
+    let bytes = synthesize_companion_stub(&spec).expect("synthesize stub");
+    assert_eq!(
+        bytes,
+        synthesize_companion_stub(&spec).expect("deterministic synthesis")
+    );
+
+    let parsed = ParsedBeam::parse(&bytes).expect("parse synthesized beam");
+    assert!(is_spec_verified(&bytes).expect("spec verified check"));
+    let exports = parsed.exports().expect("exports");
+    assert!(
+        exports
+            .iter()
+            .any(|e| e.name.as_str() == "add" && e.arity == 2)
+    );
+    assert!(
+        exports
+            .iter()
+            .any(|e| e.name.as_str() == "hash" && e.arity == 1)
+    );
+    assert!(
+        exports
+            .iter()
+            .any(|e| e.name.as_str() == "module_info" && e.arity == 0)
+    );
+    assert!(
+        exports
+            .iter()
+            .any(|e| e.name.as_str() == "module_info" && e.arity == 1)
+    );
+    assert!(parsed.chunk(b"DrmT").is_some());
+
+    let dis = erly_beam::disasm::disassemble(&parsed).expect("disassemble synthesized stub");
+    assert_eq!(dis.module.as_str(), "my_rust_math");
+
+    // Write .beam to temp dir and load + invoke directly inside pinned OTP BEAM!
+    let dir = TempDirGuard::new("otp_load");
+    let beam_path = dir.0.join("my_rust_math.beam");
+    fs::write(&beam_path, &bytes).expect("write beam");
+
+    let eval = r#"
+        {ok, Bin} = file:read_file(os:getenv("STUB_BEAM")),
+        {module, my_rust_math} = code:load_binary(my_rust_math, "my_rust_math.beam", Bin),
+        {ok, {my_rust_math, [
+            {attributes, Attrs},
+            {compile_info, CInf},
+            {exports, Exps}
+        ]}} = beam_lib:chunks(Bin, [attributes, compile_info, exports]),
+        true = ([true] =:= proplists:get_value(dreamvm_companion, Attrs)),
+        true = ([true] =:= proplists:get_value(dreamvm_spec_verified, Attrs)),
+        true = ("dreamvm-companion" =:= proplists:get_value(version, CInf)),
+        true = lists:member({add, 2}, Exps),
+        true = lists:member({hash, 1}, Exps),
+        true = lists:member({module_info, 0}, Exps),
+        true = lists:member({module_info, 1}, Exps),
+        ExportsFromMod = my_rust_math:module_info(exports),
+        true = lists:member({add, 2}, ExportsFromMod),
+        true = erlang:function_exported(my_rust_math, add, 2),
+        {'EXIT', {companion_stub, _}} = (catch my_rust_math:add(1, 2)),
+        {'EXIT', {companion_stub, _}} = (catch my_rust_math:hash(<<"abc">>)),
+        io:format("OTP_STUB_OK~n"),
+        halt().
+    "#;
+
+    let out = erl_cmd()
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(eval)
+        .env("STUB_BEAM", &beam_path)
+        .output()
+        .expect("spawn erl");
+    assert!(
+        out.status.success(),
+        "erl failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("OTP_STUB_OK"));
+}
+
+#[test]
+fn stamp_spec_verified_preserves_erlc_beam_execution_on_otp() {
+    let dir = TempDirGuard::new("stamp_erlc");
+    let erl_path = dir.0.join("sample_erlc_mod.erl");
+    fs::write(
+        &erl_path,
+        "-module(sample_erlc_mod).\n-export([double/1]).\ndouble(X) -> X * 2.\n",
+    )
+    .expect("write erl");
+
+    let compile_out = erlc_cmd()
+        .arg("+debug_info")
+        .arg("-o")
+        .arg(&dir.0)
+        .arg(&erl_path)
+        .output()
+        .expect("spawn erlc");
+    assert!(
+        compile_out.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let beam_path = dir.0.join("sample_erlc_mod.beam");
+    let original = fs::read(&beam_path).expect("read erlc beam");
+    assert!(!is_spec_verified(&original).expect("initially unverified"));
+
+    let stamped = stamp_spec_verified(&original, true).expect("stamp true");
+    assert!(is_spec_verified(&stamped).expect("now verified"));
+
+    let unstamped = stamp_spec_verified(&stamped, false).expect("stamp false");
+    assert!(!is_spec_verified(&unstamped).expect("unstamped"));
+
+    let stamped_path = dir.0.join("sample_erlc_mod_stamped.beam");
+    fs::write(&stamped_path, &stamped).expect("write stamped beam");
+
+    let eval = r#"
+        {ok, Bin} = file:read_file(os:getenv("STAMPED_BEAM")),
+        {module, sample_erlc_mod} = code:load_binary(sample_erlc_mod, "sample_erlc_mod.beam", Bin),
+        42 = sample_erlc_mod:double(21),
+        Attrs = sample_erlc_mod:module_info(attributes),
+        true = ([true] =:= proplists:get_value(dreamvm_spec_verified, Attrs)),
+        io:format("OTP_STAMP_OK~n"),
+        halt().
+    "#;
+    let run_out = erl_cmd()
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(eval)
+        .env("STAMPED_BEAM", &stamped_path)
+        .output()
+        .expect("spawn erl");
+    assert!(
+        run_out.status.success(),
+        "erl failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("OTP_STAMP_OK"));
+}

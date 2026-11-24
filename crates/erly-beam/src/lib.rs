@@ -100,6 +100,7 @@ mod error;
 pub mod ez;
 mod iff;
 mod recs;
+pub mod stub_synth;
 
 // Foreign types this crate's own surface hands back:
 // `DebugInfo::Erlang.abstract_code` is a `Term`, `BeamError::EtfDecode`
@@ -122,6 +123,10 @@ pub use iff::{
 };
 pub use recs::{
     NativeRecordDef, NativeRecordDefault, NativeRecordField, RecsChunkError, decode_recs_chunk,
+};
+pub use stub_synth::{
+    CompanionFnStub, CompanionStubSpec, CompanionSynthError, is_spec_verified, stamp_spec_verified,
+    synthesize_companion_stub,
 };
 
 /// Return `true` if `bytes` looks like a BEAM IFF container.

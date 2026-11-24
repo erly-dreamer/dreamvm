@@ -129,6 +129,8 @@
 #![warn(missing_docs)]
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
+#[cfg(feature = "beam-check")]
+pub mod beam_check;
 mod generated;
 mod signature;
 mod template;

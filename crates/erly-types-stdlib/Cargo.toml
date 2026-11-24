@@ -10,9 +10,15 @@ description = "OTP stdlib type-signature corpus over the erly-types lattice."
 
 # Layer 3: analysis-tier data crate.
 
+[features]
+default = []
+beam-check = ["erly-types/spec-lower", "dep:erly-beam", "dep:erly-syntax"]
+
 [dependencies]
 erly-types = { workspace = true }
 erly-symbols = { workspace = true }
+erly-beam = { workspace = true, optional = true }
+erly-syntax = { workspace = true, features = ["erlang", "elixir"], optional = true }
 
 [lints]
 workspace = true

@@ -1,0 +1,1052 @@
+//! Sans-I/O cross-module `.beam` `-spec` / `@spec` and `-behaviour` /
+//! `@behaviour` verification over [`erly_types::TypeCtx`].
+//!
+//! Parses compiled Erlang (`Dbgi` `erl_abstract_code`) and Elixir (`Dbgi`
+//! `:elixir_v1`) `.beam` artifacts, seeds [`crate::fresh_ctx`] with OTP
+//! stdlib types plus user `-type` / `-opaque` declarations across all modules,
+//! checks spec well-formedness and remote type resolution, verifies behaviour
+//! callback exports and spec compatibility, and can stamp clean modules with
+//! `{dreamvm_spec_verified, [true]}`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use erly_beam::stub_synth::{
+    extract_beam_behaviours, extract_optional_callbacks_attr, stamp_spec_verified,
+};
+use erly_beam::{BeamError, CompanionSynthError, DebugInfo, EncodeError, ParsedBeam};
+use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
+use erly_syntax::erl_ast::{
+    Form, FunctionType, FunctionTypeShape, MapTypeEntry, TypeExpr, parse_forms,
+};
+use erly_syntax::spec::{SpecDb, from_forms};
+use erly_types::kind::{AtomKind, MapShape, TypeKind};
+use erly_types::spec_lower::{LoweredClause, LoweredSpec, LoweredSpecs, lower_spec_db};
+use erly_types::{Type, TypeCtx, ops};
+
+/// One compiled `.beam` artifact submitted for cross-module spec and behaviour
+/// verification.
+#[derive(Debug, Clone)]
+pub struct BeamModuleInput<'a> {
+    /// Expected module atom matching the `.beam` module.
+    pub module: Atom,
+    /// Raw `.beam` container bytes.
+    pub beam_bytes: &'a [u8],
+}
+
+impl<'a> BeamModuleInput<'a> {
+    /// Construct a [`BeamModuleInput`] from a module atom and `.beam` slice.
+    #[must_use]
+    pub const fn new(module: Atom, beam_bytes: &'a [u8]) -> Self {
+        Self { module, beam_bytes }
+    }
+}
+
+/// Classification of a static cross-module spec or behaviour diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecDiagnosticKind {
+    /// Module declares `-behaviour(B)` / `@behaviour B` but does not export
+    /// a required non-optional callback.
+    MissingCallback,
+    /// Implementation `-spec` / `@spec` is incompatible with the behaviour's
+    /// `-callback` / `@callback` spec.
+    CallbackSpecMismatch,
+    /// Spec references a remote `Module:type(...)` that could not be resolved
+    /// against exported `-type`/`-opaque` declarations or OTP stdlib types.
+    UnresolvedRemoteType,
+    /// Exported function spec has an uninhabited argument domain (`none()`).
+    EmptySpecDomain,
+}
+
+/// Structured static diagnostic emitted by [`check_beam_modules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecDiagnostic {
+    /// Module where the issue was detected.
+    pub module: Atom,
+    /// Function or callback name (or module name for module-level issues).
+    pub function: Atom,
+    /// Function/callback arity (or `0` for non-function-specific diagnostics).
+    pub arity: u8,
+    /// Diagnostic category.
+    pub kind: SpecDiagnosticKind,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+/// Aggregate result of [`check_beam_modules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecCheckSummary {
+    /// Number of `.beam` modules inspected.
+    pub checked_modules: usize,
+    /// Number of exported function specs inspected.
+    pub checked_specs: usize,
+    /// Number of behaviour-implementation pairs checked.
+    pub checked_behaviours: usize,
+    /// All diagnostics collected across the module set.
+    pub diagnostics: Vec<SpecDiagnostic>,
+}
+
+impl SpecCheckSummary {
+    /// Returns `true` when zero diagnostics were reported.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
+}
+
+/// Output module produced by [`verify_and_stamp_modules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBeamModule {
+    /// Module name.
+    pub module: Atom,
+    /// Resulting `.beam` bytes (stamped with `{dreamvm_spec_verified, [true]}`
+    /// when this module had no diagnostics).
+    pub beam_bytes: Vec<u8>,
+    /// Whether this module passed cleanly and carries `dreamvm_spec_verified`.
+    pub spec_verified: bool,
+}
+
+/// Combined summary and per-module stamped `.beam` bytes returned by
+/// [`verify_and_stamp_modules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedModulesResult {
+    /// Cross-module verification summary.
+    pub summary: SpecCheckSummary,
+    /// Per-module `.beam` outputs in input order.
+    pub modules: Vec<VerifiedBeamModule>,
+}
+
+/// Fatal parse/decoding error preventing static verification from completing.
+#[derive(Debug)]
+pub enum SpecCheckError {
+    /// Failed to parse `.beam` IFF structure.
+    BeamParse {
+        /// Module name.
+        module: Atom,
+        /// Underlying parser error.
+        source: BeamError,
+    },
+    /// Failed to re-encode stamped `.beam` chunks.
+    BeamEncode {
+        /// Module name.
+        module: Atom,
+        /// Underlying encode error.
+        source: EncodeError,
+    },
+    /// Failed to stamp `-dreamvm_spec_verified` into `Attr`.
+    CompanionSynth {
+        /// Module name.
+        module: Atom,
+        /// Underlying synth error.
+        source: CompanionSynthError,
+    },
+    /// Failed to decode Erlang `Dbgi` abstract forms.
+    ErlangAst {
+        /// Module name.
+        module: Atom,
+        /// Underlying AST parse error.
+        source: erly_syntax::erl_ast::ParseError,
+    },
+    /// Failed to index Erlang `-spec` / `-type` / `-callback` forms.
+    SpecBuild {
+        /// Module name.
+        module: Atom,
+        /// Underlying spec-build error.
+        source: erly_syntax::spec::SpecError,
+    },
+    /// Failed to decode Elixir `:elixir_v1` `Dbgi` metadata.
+    ElixirDbgi {
+        /// Module name.
+        module: Atom,
+        /// Underlying Elixir Dbgi error.
+        source: erly_syntax::elixir_dbgi::DbgiError,
+    },
+    /// Failed to parse Elixir `@spec` / `@type` / `@callback` terms.
+    ElixirSpec {
+        /// Module name.
+        module: Atom,
+        /// Underlying Elixir spec error.
+        source: erly_syntax::elixir_spec::ElixirSpecError,
+    },
+}
+
+impl fmt::Display for SpecCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeamParse { module, source } => {
+                write!(f, "{}: failed to parse .beam: {source}", module.as_str())
+            }
+            Self::BeamEncode { module, source } => {
+                write!(f, "{}: failed to encode .beam: {source}", module.as_str())
+            }
+            Self::CompanionSynth { module, source } => {
+                write!(f, "{}: failed to stamp .beam: {source}", module.as_str())
+            }
+            Self::ErlangAst { module, source } => {
+                write!(
+                    f,
+                    "{}: failed to parse Erlang abstract forms: {source}",
+                    module.as_str()
+                )
+            }
+            Self::SpecBuild { module, source } => {
+                write!(
+                    f,
+                    "{}: failed to index Erlang specs: {source}",
+                    module.as_str()
+                )
+            }
+            Self::ElixirDbgi { module, source } => {
+                write!(
+                    f,
+                    "{}: failed to decode Elixir Dbgi: {source}",
+                    module.as_str()
+                )
+            }
+            Self::ElixirSpec { module, source } => {
+                write!(
+                    f,
+                    "{}: failed to parse Elixir specs: {source}",
+                    module.as_str()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpecCheckError {}
+
+struct AnalyzedModule {
+    module: Atom,
+    module_ref: ModuleRef,
+    exports: BTreeSet<(Atom, u8)>,
+    behaviours: BTreeSet<Atom>,
+    spec_db: SpecDb,
+    lowered: Option<LoweredSpecs>,
+}
+
+/// Run static cross-module spec, remote-type, and behaviour verification across `modules`.
+pub fn check_beam_modules(
+    modules: &[BeamModuleInput<'_>],
+) -> Result<SpecCheckSummary, SpecCheckError> {
+    let ctx = crate::fresh_ctx();
+    let mut analyzed = Vec::with_capacity(modules.len());
+
+    for input in modules {
+        analyzed.push(extract_module_info(input)?);
+    }
+
+    // Pass 1: lower every module's SpecDb into the shared TypeCtx so cross-module
+    // transparent -type / @type bodies and -opaque declarations are all populated.
+    let mut analyzed_refs = BTreeSet::new();
+    let mut exported_types_by_mod: BTreeMap<ModuleRef, BTreeSet<TypeRef>> = BTreeMap::new();
+    let mut declared_types_by_mod: BTreeMap<ModuleRef, BTreeSet<TypeRef>> = BTreeMap::new();
+
+    for m in &mut analyzed {
+        let lowered = lower_spec_db(&ctx, &m.spec_db);
+        analyzed_refs.insert(m.module_ref.clone());
+        exported_types_by_mod.insert(m.module_ref.clone(), m.spec_db.exported_types.clone());
+        let mut all_declared: BTreeSet<TypeRef> = m.spec_db.types.keys().cloned().collect();
+        for tr in &m.spec_db.exported_types {
+            all_declared.insert(tr.clone());
+        }
+        declared_types_by_mod.insert(m.module_ref.clone(), all_declared);
+        m.lowered = Some(lowered);
+    }
+
+    let mut by_atom: BTreeMap<Atom, usize> = BTreeMap::new();
+    for (idx, m) in analyzed.iter().enumerate() {
+        by_atom.insert(m.module.clone(), idx);
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut checked_specs = 0usize;
+    let mut checked_behaviours = 0usize;
+
+    // Pass 2: check exported specs (domain non-emptiness + remote type resolution)
+    // and cross-module behaviour callback exports & spec compatibility.
+    for m in &analyzed {
+        let lowered = m.lowered.as_ref().expect("populated in Pass 1");
+
+        // Anchored strictly on exported `-spec` / `@spec` declarations so Elixir 1.20
+        // `ExCk` omitting private `defp` call-site types never false-positives.
+        for (name, arity) in &m.exports {
+            let fref = FunctionRef::new(m.module_ref.clone(), name.clone(), *arity);
+            let Some(spec) = m.spec_db.specs.get(&fref) else {
+                continue;
+            };
+            checked_specs += 1;
+
+            for clause in &spec.clauses {
+                check_remote_types_in_ft(
+                    &ctx,
+                    &m.module,
+                    &m.module_ref,
+                    name,
+                    *arity,
+                    clause,
+                    &analyzed_refs,
+                    &exported_types_by_mod,
+                    &declared_types_by_mod,
+                    &mut diagnostics,
+                );
+            }
+
+            if let Some(lspec) = lowered.specs.get(&fref) {
+                for clause in &lspec.clauses {
+                    for (idx, &arg_ty) in clause.args.iter().enumerate() {
+                        if ops::is_empty_in(&ctx, arg_ty, Some(&m.module_ref)) {
+                            diagnostics.push(SpecDiagnostic {
+                                module: m.module.clone(),
+                                function: name.clone(),
+                                arity: *arity,
+                                kind: SpecDiagnosticKind::EmptySpecDomain,
+                                message: format!(
+                                    "{}:{}/{} argument {} has uninhabited spec type",
+                                    m.module.as_str(),
+                                    name.as_str(),
+                                    arity,
+                                    idx + 1
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also validate remote type references inside declared `-callback` / `@callback` specs.
+        for (cb_ref, cb) in &m.spec_db.callbacks {
+            for clause in &cb.clauses {
+                check_remote_types_in_ft(
+                    &ctx,
+                    &m.module,
+                    &m.module_ref,
+                    cb_ref.name(),
+                    cb_ref.arity(),
+                    clause,
+                    &analyzed_refs,
+                    &exported_types_by_mod,
+                    &declared_types_by_mod,
+                    &mut diagnostics,
+                );
+            }
+        }
+
+        // Check declared `-behaviour(B)` / `@behaviour B` against `B` when `B` is in the set.
+        for behaviour_atom in &m.behaviours {
+            let Some(&b_idx) = by_atom.get(behaviour_atom) else {
+                continue;
+            };
+            let b_mod = &analyzed[b_idx];
+            let Some(b_lowered) = b_mod.lowered.as_ref() else {
+                continue;
+            };
+            checked_behaviours += 1;
+
+            for cb_ref in b_mod.spec_db.callbacks.keys() {
+                let cb_name = cb_ref.name();
+                let cb_arity = cb_ref.arity();
+                let is_optional = b_mod.spec_db.optional_callbacks.contains(cb_ref);
+
+                if !m.exports.contains(&(cb_name.clone(), cb_arity)) {
+                    if !is_optional {
+                        diagnostics.push(SpecDiagnostic {
+                            module: m.module.clone(),
+                            function: cb_name.clone(),
+                            arity: cb_arity,
+                            kind: SpecDiagnosticKind::MissingCallback,
+                            message: format!(
+                                "module {} declares behaviour {} but does not export required callback {}/{}",
+                                m.module.as_str(),
+                                behaviour_atom.as_str(),
+                                cb_name.as_str(),
+                                cb_arity
+                            ),
+                        });
+                    }
+                    continue;
+                }
+
+                let impl_fref = FunctionRef::new(m.module_ref.clone(), cb_name.clone(), cb_arity);
+                if let (Some(cb_spec), Some(impl_spec)) = (
+                    b_lowered.callbacks.get(cb_ref),
+                    lowered.specs.get(&impl_fref),
+                ) && !specs_compatible(&ctx, &m.module_ref, impl_spec, cb_spec)
+                {
+                    diagnostics.push(SpecDiagnostic {
+                        module: m.module.clone(),
+                        function: cb_name.clone(),
+                        arity: cb_arity,
+                        kind: SpecDiagnosticKind::CallbackSpecMismatch,
+                        message: format!(
+                            "spec for {}:{}/{} is incompatible with callback declared by {}",
+                            m.module.as_str(),
+                            cb_name.as_str(),
+                            cb_arity,
+                            behaviour_atom.as_str()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(SpecCheckSummary {
+        checked_modules: analyzed.len(),
+        checked_specs,
+        checked_behaviours,
+        diagnostics,
+    })
+}
+
+/// Run [`check_beam_modules`] and stamp `{dreamvm_spec_verified, [true]}` onto
+/// every module that produced zero diagnostics (returning updated `.beam` bytes).
+pub fn verify_and_stamp_modules(
+    modules: &[BeamModuleInput<'_>],
+) -> Result<VerifiedModulesResult, SpecCheckError> {
+    let summary = check_beam_modules(modules)?;
+    let failed_modules: BTreeSet<Atom> = summary
+        .diagnostics
+        .iter()
+        .map(|d| d.module.clone())
+        .collect();
+
+    let mut out = Vec::with_capacity(modules.len());
+    for input in modules {
+        let ok = !failed_modules.contains(&input.module);
+        let bytes = if ok {
+            stamp_spec_verified(input.beam_bytes, true).map_err(|source| {
+                SpecCheckError::CompanionSynth {
+                    module: input.module.clone(),
+                    source,
+                }
+            })?
+        } else {
+            input.beam_bytes.to_vec()
+        };
+        out.push(VerifiedBeamModule {
+            module: input.module.clone(),
+            beam_bytes: bytes,
+            spec_verified: ok,
+        });
+    }
+
+    Ok(VerifiedModulesResult {
+        summary,
+        modules: out,
+    })
+}
+
+fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, SpecCheckError> {
+    let parsed =
+        ParsedBeam::parse(input.beam_bytes).map_err(|source| SpecCheckError::BeamParse {
+            module: input.module.clone(),
+            source,
+        })?;
+
+    let raw_exports = parsed
+        .exports()
+        .map_err(|source| SpecCheckError::BeamParse {
+            module: input.module.clone(),
+            source,
+        })?;
+    let mut exports = BTreeSet::new();
+    for exp in raw_exports {
+        if let Ok(arity_u8) = u8::try_from(exp.arity) {
+            exports.insert((exp.name, arity_u8));
+        }
+    }
+
+    let mut behaviours: BTreeSet<Atom> = extract_beam_behaviours(&parsed)
+        .map_err(|source| SpecCheckError::BeamParse {
+            module: input.module.clone(),
+            source,
+        })?
+        .into_iter()
+        .collect();
+
+    let mod_ref = ModuleRef::from_atom(&input.module);
+    let mut spec_db = empty_spec_db(mod_ref.clone());
+
+    if let Some(dbgi_res) = parsed.dbgi() {
+        let dbgi = dbgi_res.map_err(|source| SpecCheckError::BeamParse {
+            module: input.module.clone(),
+            source,
+        })?;
+        match dbgi {
+            DebugInfo::Erlang { abstract_code, .. } => {
+                let erl_mod =
+                    parse_forms(abstract_code).map_err(|source| SpecCheckError::ErlangAst {
+                        module: input.module.clone(),
+                        source,
+                    })?;
+                for form in &erl_mod.forms {
+                    if let Form::Behaviour { name, .. } = form {
+                        behaviours.insert(name.clone());
+                    }
+                }
+                spec_db = from_forms(mod_ref.clone(), erl_mod.forms).map_err(|source| {
+                    SpecCheckError::SpecBuild {
+                        module: input.module.clone(),
+                        source,
+                    }
+                })?;
+                let opt_cbs = extract_optional_callbacks_attr(&parsed).map_err(|source| {
+                    SpecCheckError::BeamParse {
+                        module: input.module.clone(),
+                        source,
+                    }
+                })?;
+                for (name, arity) in opt_cbs {
+                    spec_db.optional_callbacks.insert(FunctionRef::new(
+                        mod_ref.clone(),
+                        name,
+                        arity,
+                    ));
+                }
+            }
+            DebugInfo::Elixir {
+                version,
+                metadata,
+                specs,
+            } => {
+                let ex_dbgi = erly_syntax::elixir_dbgi::parse_module(metadata, specs, version)
+                    .map_err(|source| SpecCheckError::ElixirDbgi {
+                        module: input.module.clone(),
+                        source,
+                    })?;
+                spec_db = erly_syntax::elixir_spec::parse(&ex_dbgi).map_err(|source| {
+                    SpecCheckError::ElixirSpec {
+                        module: input.module.clone(),
+                        source,
+                    }
+                })?;
+            }
+            DebugInfo::Empty | DebugInfo::Other { .. } | DebugInfo::Encrypted { .. } => {}
+        }
+    }
+
+    Ok(AnalyzedModule {
+        module: input.module.clone(),
+        module_ref: mod_ref,
+        exports,
+        behaviours,
+        spec_db,
+        lowered: None,
+    })
+}
+
+fn empty_spec_db(module: ModuleRef) -> SpecDb {
+    SpecDb {
+        module,
+        specs: BTreeMap::new(),
+        types: BTreeMap::new(),
+        callbacks: BTreeMap::new(),
+        optional_callbacks: BTreeSet::new(),
+        exported_types: BTreeSet::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_remote_types_in_ft(
+    ctx: &TypeCtx,
+    module_atom: &Atom,
+    module_ref: &ModuleRef,
+    fn_name: &Atom,
+    fn_arity: u8,
+    ft: &FunctionType,
+    analyzed_refs: &BTreeSet<ModuleRef>,
+    exported_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
+    declared_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
+    diagnostics: &mut Vec<SpecDiagnostic>,
+) {
+    for arg in &ft.args {
+        check_remote_types_in_expr(
+            ctx,
+            module_atom,
+            module_ref,
+            fn_name,
+            fn_arity,
+            arg,
+            analyzed_refs,
+            exported_types_by_mod,
+            declared_types_by_mod,
+            diagnostics,
+        );
+    }
+    check_remote_types_in_expr(
+        ctx,
+        module_atom,
+        module_ref,
+        fn_name,
+        fn_arity,
+        &ft.result,
+        analyzed_refs,
+        exported_types_by_mod,
+        declared_types_by_mod,
+        diagnostics,
+    );
+    for c in &ft.constraints {
+        for arg in &c.args {
+            check_remote_types_in_expr(
+                ctx,
+                module_atom,
+                module_ref,
+                fn_name,
+                fn_arity,
+                arg,
+                analyzed_refs,
+                exported_types_by_mod,
+                declared_types_by_mod,
+                diagnostics,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_remote_types_in_expr(
+    ctx: &TypeCtx,
+    module_atom: &Atom,
+    current_mod_ref: &ModuleRef,
+    fn_name: &Atom,
+    fn_arity: u8,
+    expr: &TypeExpr,
+    analyzed_refs: &BTreeSet<ModuleRef>,
+    exported_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
+    declared_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
+    diagnostics: &mut Vec<SpecDiagnostic>,
+) {
+    match expr {
+        TypeExpr::Var { .. }
+        | TypeExpr::Atom { .. }
+        | TypeExpr::Integer { .. }
+        | TypeExpr::Char { .. }
+        | TypeExpr::BigInteger { .. } => {}
+        TypeExpr::Range { low, high, .. } => {
+            check_remote_types_in_expr(
+                ctx,
+                module_atom,
+                current_mod_ref,
+                fn_name,
+                fn_arity,
+                low,
+                analyzed_refs,
+                exported_types_by_mod,
+                declared_types_by_mod,
+                diagnostics,
+            );
+            check_remote_types_in_expr(
+                ctx,
+                module_atom,
+                current_mod_ref,
+                fn_name,
+                fn_arity,
+                high,
+                analyzed_refs,
+                exported_types_by_mod,
+                declared_types_by_mod,
+                diagnostics,
+            );
+        }
+        TypeExpr::Binary {
+            base_size, unit, ..
+        } => {
+            check_remote_types_in_expr(
+                ctx,
+                module_atom,
+                current_mod_ref,
+                fn_name,
+                fn_arity,
+                base_size,
+                analyzed_refs,
+                exported_types_by_mod,
+                declared_types_by_mod,
+                diagnostics,
+            );
+            check_remote_types_in_expr(
+                ctx,
+                module_atom,
+                current_mod_ref,
+                fn_name,
+                fn_arity,
+                unit,
+                analyzed_refs,
+                exported_types_by_mod,
+                declared_types_by_mod,
+                diagnostics,
+            );
+        }
+        TypeExpr::Union { variants, .. } => {
+            for v in variants {
+                check_remote_types_in_expr(
+                    ctx,
+                    module_atom,
+                    current_mod_ref,
+                    fn_name,
+                    fn_arity,
+                    v,
+                    analyzed_refs,
+                    exported_types_by_mod,
+                    declared_types_by_mod,
+                    diagnostics,
+                );
+            }
+        }
+        TypeExpr::Annotated { body, .. } | TypeExpr::List { element: body, .. } => {
+            check_remote_types_in_expr(
+                ctx,
+                module_atom,
+                current_mod_ref,
+                fn_name,
+                fn_arity,
+                body,
+                analyzed_refs,
+                exported_types_by_mod,
+                declared_types_by_mod,
+                diagnostics,
+            );
+        }
+        TypeExpr::Tuple { elements, .. } => {
+            for el in elements {
+                check_remote_types_in_expr(
+                    ctx,
+                    module_atom,
+                    current_mod_ref,
+                    fn_name,
+                    fn_arity,
+                    el,
+                    analyzed_refs,
+                    exported_types_by_mod,
+                    declared_types_by_mod,
+                    diagnostics,
+                );
+            }
+        }
+        TypeExpr::Map { entries, .. }
+        | TypeExpr::Record {
+            field_overrides: entries,
+            ..
+        } => {
+            for MapTypeEntry { key, value, .. } in entries {
+                check_remote_types_in_expr(
+                    ctx,
+                    module_atom,
+                    current_mod_ref,
+                    fn_name,
+                    fn_arity,
+                    key,
+                    analyzed_refs,
+                    exported_types_by_mod,
+                    declared_types_by_mod,
+                    diagnostics,
+                );
+                check_remote_types_in_expr(
+                    ctx,
+                    module_atom,
+                    current_mod_ref,
+                    fn_name,
+                    fn_arity,
+                    value,
+                    analyzed_refs,
+                    exported_types_by_mod,
+                    declared_types_by_mod,
+                    diagnostics,
+                );
+            }
+        }
+        TypeExpr::Fun { spec, .. } => match spec {
+            FunctionTypeShape::Any => {}
+            FunctionTypeShape::AnyArity { result } => check_remote_types_in_expr(
+                ctx,
+                module_atom,
+                current_mod_ref,
+                fn_name,
+                fn_arity,
+                result,
+                analyzed_refs,
+                exported_types_by_mod,
+                declared_types_by_mod,
+                diagnostics,
+            ),
+            FunctionTypeShape::Fixed { args, result } => {
+                for a in args {
+                    check_remote_types_in_expr(
+                        ctx,
+                        module_atom,
+                        current_mod_ref,
+                        fn_name,
+                        fn_arity,
+                        a,
+                        analyzed_refs,
+                        exported_types_by_mod,
+                        declared_types_by_mod,
+                        diagnostics,
+                    );
+                }
+                check_remote_types_in_expr(
+                    ctx,
+                    module_atom,
+                    current_mod_ref,
+                    fn_name,
+                    fn_arity,
+                    result,
+                    analyzed_refs,
+                    exported_types_by_mod,
+                    declared_types_by_mod,
+                    diagnostics,
+                );
+            }
+        },
+        TypeExpr::Call {
+            module, name, args, ..
+        } => {
+            for a in args {
+                check_remote_types_in_expr(
+                    ctx,
+                    module_atom,
+                    current_mod_ref,
+                    fn_name,
+                    fn_arity,
+                    a,
+                    analyzed_refs,
+                    exported_types_by_mod,
+                    declared_types_by_mod,
+                    diagnostics,
+                );
+            }
+            if let Some(remote_mod) = module {
+                let type_arity = u8::try_from(args.len()).unwrap_or(u8::MAX);
+                let target_mod_ref = ModuleRef::from_atom(remote_mod);
+                let tref = TypeRef::new(target_mod_ref.clone(), name.clone(), type_arity);
+                let resolved = if analyzed_refs.contains(&target_mod_ref) {
+                    if &target_mod_ref == current_mod_ref {
+                        declared_types_by_mod
+                            .get(&target_mod_ref)
+                            .is_some_and(|set| set.contains(&tref))
+                    } else {
+                        exported_types_by_mod
+                            .get(&target_mod_ref)
+                            .is_some_and(|set| set.contains(&tref))
+                    }
+                } else {
+                    ctx.resolve_user_type_body(&tref, args.len()).is_some()
+                        || is_known_otp_stdlib_type(remote_mod.as_str(), name.as_str(), args.len())
+                };
+                if !resolved {
+                    diagnostics.push(SpecDiagnostic {
+                        module: module_atom.clone(),
+                        function: fn_name.clone(),
+                        arity: fn_arity,
+                        kind: SpecDiagnosticKind::UnresolvedRemoteType,
+                        message: format!(
+                            "spec for {}:{}/{} references unresolved remote type {}:{}/{}",
+                            module_atom.as_str(),
+                            fn_name.as_str(),
+                            fn_arity,
+                            remote_mod.as_str(),
+                            name.as_str(),
+                            args.len()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn is_known_otp_stdlib_type(module: &str, name: &str, arity: usize) -> bool {
+    matches!(
+        (module, name, arity),
+        (
+            "erlang",
+            "term"
+                | "any"
+                | "none"
+                | "no_return"
+                | "pid"
+                | "port"
+                | "reference"
+                | "atom"
+                | "boolean"
+                | "binary"
+                | "bitstring"
+                | "float"
+                | "integer"
+                | "neg_integer"
+                | "non_neg_integer"
+                | "pos_integer"
+                | "number"
+                | "string"
+                | "nonempty_string"
+                | "iodata"
+                | "iolist"
+                | "map"
+                | "tuple"
+                | "list"
+                | "nil"
+                | "fun"
+                | "function"
+                | "module"
+                | "mfa"
+                | "arity"
+                | "byte"
+                | "char"
+                | "node"
+                | "timeout",
+            0,
+        ) | ("erlang", "list" | "nonempty_list", 1)
+            | (
+                "erlang",
+                "maybe_improper_list" | "nonempty_improper_list" | "nonempty_maybe_improper_list",
+                2,
+            )
+            | ("queue", "queue", 0 | 1)
+            | ("sets", "set", 0 | 1)
+            | ("gb_sets", "set", 0 | 1)
+            | ("gb_trees", "tree", 0 | 2)
+            | ("dict", "dict", 0 | 2)
+            | ("orddict", "orddict", 0 | 2)
+            | ("ordsets", "ordset", 1)
+            | ("array", "array", 0 | 1)
+            | ("ets", "table" | "tid", 0)
+            | ("rand", "state", 0)
+            | ("re", "mp", 0)
+            | ("unicode", "chardata" | "charlist" | "latin1_chardata", 0)
+            | ("Elixir.String", "t", 0)
+            | ("Elixir.Enum", "t", 0 | 1)
+            | ("Elixir.GenServer", "on_start" | "from" | "server", 0)
+    )
+}
+
+fn specs_compatible(
+    ctx: &TypeCtx,
+    impl_mod: &ModuleRef,
+    impl_spec: &LoweredSpec,
+    cb_spec: &LoweredSpec,
+) -> bool {
+    if impl_spec.clauses.is_empty() || cb_spec.clauses.is_empty() {
+        return false;
+    }
+    impl_spec.clauses.iter().all(|impl_clause| {
+        cb_spec
+            .clauses
+            .iter()
+            .any(|cb_clause| clauses_compatible(ctx, impl_mod, impl_clause, cb_clause))
+    })
+}
+
+fn clauses_compatible(
+    ctx: &TypeCtx,
+    impl_mod: &ModuleRef,
+    impl_clause: &LoweredClause,
+    cb_clause: &LoweredClause,
+) -> bool {
+    if impl_clause.args.len() != cb_clause.args.len() {
+        return false;
+    }
+    for (&impl_arg, &cb_arg) in impl_clause.args.iter().zip(&cb_clause.args) {
+        let impl_a = widen_params_to_any(ctx, impl_arg, 0);
+        let cb_a = widen_params_to_any(ctx, cb_arg, 0);
+        if ops::is_empty_in(ctx, ops::inf(ctx, impl_a, cb_a), Some(impl_mod)) {
+            return false;
+        }
+    }
+    let impl_ret = widen_params_to_any(ctx, impl_clause.ret, 0);
+    let cb_ret = widen_params_to_any(ctx, cb_clause.ret, 0);
+    ops::is_subtype_in(ctx, impl_ret, cb_ret, Some(impl_mod))
+}
+
+fn widen_params_to_any(ctx: &TypeCtx, ty: Type, depth: usize) -> Type {
+    if depth >= 16 {
+        return ctx.any();
+    }
+    match ctx.kind(ty) {
+        TypeKind::Any => ctx.any(),
+        TypeKind::None => ctx.none(),
+        TypeKind::Union(items) => {
+            let mapped = items
+                .into_iter()
+                .map(|t| widen_params_to_any(ctx, t, depth + 1))
+                .collect();
+            ctx.union(mapped)
+        }
+        TypeKind::Intersection(items) => {
+            let mapped = items
+                .into_iter()
+                .map(|t| widen_params_to_any(ctx, t, depth + 1))
+                .collect();
+            ctx.intersection(mapped)
+        }
+        TypeKind::Negation(inner) => ctx.negation(widen_params_to_any(ctx, inner, depth + 1)),
+        TypeKind::Atom(atom) => match atom {
+            AtomKind::Param(_) => ctx.any(),
+            AtomKind::Tuple(elems) => ctx.tuple(
+                elems
+                    .into_iter()
+                    .map(|t| widen_params_to_any(ctx, t, depth + 1))
+                    .collect(),
+            ),
+            AtomKind::ProperList(el) => ctx.proper_list(widen_params_to_any(ctx, el, depth + 1)),
+            AtomKind::Cons(h, t) => ctx.cons(
+                widen_params_to_any(ctx, h, depth + 1),
+                widen_params_to_any(ctx, t, depth + 1),
+            ),
+            AtomKind::ImproperList(il) => ctx.improper_list_tail(
+                widen_params_to_any(ctx, il.head(), depth + 1),
+                widen_params_to_any(ctx, il.term(), depth + 1),
+            ),
+            AtomKind::Map(shape) => ctx.map_with_shape(MapShape {
+                required: shape
+                    .required
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            widen_params_to_any(ctx, k, depth + 1),
+                            widen_params_to_any(ctx, v, depth + 1),
+                        )
+                    })
+                    .collect(),
+                optional: shape
+                    .optional
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            widen_params_to_any(ctx, k, depth + 1),
+                            widen_params_to_any(ctx, v, depth + 1),
+                        )
+                    })
+                    .collect(),
+                rest: shape.rest.map(|(k, v)| {
+                    (
+                        widen_params_to_any(ctx, k, depth + 1),
+                        widen_params_to_any(ctx, v, depth + 1),
+                    )
+                }),
+            }),
+            AtomKind::Function(args, ret) => ctx.function(
+                args.into_iter()
+                    .map(|t| widen_params_to_any(ctx, t, depth + 1))
+                    .collect(),
+                widen_params_to_any(ctx, ret, depth + 1),
+            ),
+            AtomKind::FunctionAnyArity(ret) => {
+                ctx.function_any_arity(widen_params_to_any(ctx, ret, depth + 1))
+            }
+            AtomKind::UserType(tr, args) => ctx.user_type(
+                tr,
+                args.iter()
+                    .map(|&t| widen_params_to_any(ctx, t, depth + 1))
+                    .collect(),
+            ),
+            AtomKind::Opaque(tr, args) => ctx.opaque(
+                tr,
+                args.iter()
+                    .map(|&t| widen_params_to_any(ctx, t, depth + 1))
+                    .collect(),
+            ),
+            _ => ty,
+        },
+    }
+}
