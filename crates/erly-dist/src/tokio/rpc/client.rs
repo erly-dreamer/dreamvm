@@ -486,10 +486,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_test_support::otp_harness::mock_async::{
-        MockAsyncAdapter, MockAsyncError, mock_rpc,
-    };
-    use erly_rpc::RpcEnvelope;
+    use crate::rpc::{LocalCaller, RpcEnvelope};
+    use crate::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
+    use erly_symbols::NodeName;
 
     use super::*;
 

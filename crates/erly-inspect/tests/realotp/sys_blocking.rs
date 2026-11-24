@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 use dreamvm_test_support::otp_harness::{
     OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until,
 };
-use erly_erldist_blocking::DistConnection;
+use erly_dist::blocking::DistConnection;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_inspect::sys::blocking::{SysClient, SysClientError};
 use erly_inspect::sys::{LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState, name_local};
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 fn code_server_name() -> erly_etf::Term {
@@ -15,9 +15,10 @@ fn code_server_name() -> erly_etf::Term {
 }
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SysClient {
+    let client_name = crate::unique_client_name("sysclient");
     fixture
         .connect_live_with_retry(
-            "sysclient",
+            &client_name,
             Duration::from_secs(10),
             |local, peer, cookie, opts| SysClient::connect(local, peer, cookie, opts).ok(),
             |live| {
@@ -55,13 +56,11 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SysClient {
 /// module or boot-eval is required.
 #[test]
 fn sys_live_against_real_otp() {
-    let spec = OtpNodeSpec::new("systest");
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
     let name = code_server_name();
 
     // -- get_status(code_server) --

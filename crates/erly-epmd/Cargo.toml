@@ -18,7 +18,7 @@ blocking = []
 tokio = ["dep:tokio", "dep:thiserror"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0", optional = true }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev", optional = true }
 rand = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "rt", "macros", "sync"], optional = true }

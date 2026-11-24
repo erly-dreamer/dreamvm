@@ -461,18 +461,14 @@ fn clamp_to_otp_filetime(seconds: i64) -> i64 {
 /// - [`FileTimeFormat::Posix`] -> [`FileTime::Posix`] (raw seconds; OTP's
 ///   `adjust_times(FileInfo, posix)` returns the integer unchanged).
 /// - [`FileTimeFormat::Universal`] -> [`FileTime::Calendar`] in UTC, via
-///   `gmtime_r` (mirrors `erlang:posixtime_to_universaltime/1`).
+///   `chrono::Utc` (mirrors `erlang:posixtime_to_universaltime/1`).
 /// - [`FileTimeFormat::Local`] -> [`FileTime::Calendar`] in the process's
-///   local timezone, via `localtime_r` (mirrors
-///   `universaltime_to_localtime(posixtime_to_universaltime(_))`; DST-correct
-///   because the OS owns the zoneinfo lookup).
+///   local timezone, via `chrono::Local` (mirrors
+///   `universaltime_to_localtime(posixtime_to_universaltime(_))`; DST-correct).
 ///
-/// If the OS conversion fails (returns NULL -- only possible for an
-/// out-of-range value, which the prior [`clamp_to_otp_filetime`] makes
-/// unreachable in practice), this degrades to [`FileTime::Posix`] rather than
-/// panicking. The clamp keeps every input within the year range `gmtime_r` /
-/// `localtime_r` accept, so the fallback is a belt-and-suspenders guard, not a
-/// load-bearing path.
+/// If the conversion falls outside `FileTime::Calendar`'s bounds (unreachable
+/// in practice after [`clamp_to_otp_filetime`]), this degrades to
+/// [`FileTime::Posix`] rather than panicking.
 fn posix_to_file_time(seconds: i64, fmt: FileTimeFormat) -> FileTime {
     match fmt {
         FileTimeFormat::Posix => FileTime::Posix { seconds },
@@ -485,59 +481,41 @@ fn posix_to_file_time(seconds: i64, fmt: FileTimeFormat) -> FileTime {
     }
 }
 
-/// Which OS broken-down-time function to call.
+/// Target timezone for calendar tuple conversion.
 enum TimeZone {
-    /// `gmtime_r` -- UTC.
+    /// UTC.
     Utc,
-    /// `localtime_r` -- process local timezone (DST-correct).
+    /// Process local timezone (DST-correct).
     Local,
 }
 
-/// Convert POSIX seconds to a [`FileTime::Calendar`] via the OS's `gmtime_r`
-/// (UTC) or `localtime_r` (local zone).
-///
-/// Returns `None` if the libc call returns NULL (out-of-range input; the
-/// caller's clamp makes this unreachable in practice).
-///
-/// # Safety
-///
-/// This is the crate's only `unsafe` FFI. The contract:
-/// - `gmtime_r` / `localtime_r` take a `*const time_t` (read) and a
-///   `*mut tm` (written), both of which point at stack locals that outlive
-///   the call; no aliasing.
-/// - The reentrant `_r` variants write into the caller-supplied `tm` and do
-///   not touch shared static state (unlike `gmtime` / `localtime`), so they
-///   are thread-safe.
-/// - `localtime_r` reads the `TZ` environment / zoneinfo. It is sound provided
-///   the process does not concurrently mutate `TZ`; under edition 2024
-///   `std::env::set_var` is itself `unsafe`, so that obligation sits with any
-///   would-be `setenv("TZ")` caller. erly / DREAM do not mutate `TZ` at
-///   runtime.
-#[allow(unsafe_code)] // single audited libc FFI; see crate-root lint note.
-fn broken_down_time(seconds: i64, zone: TimeZone) -> Option<FileTime> {
-    // SAFETY: see the function-level # Safety note. `t` and `tm` are stack
-    // locals; the `_r` variants are reentrant and write only into `tm`.
-    let tm = unsafe {
-        let t: libc::time_t = seconds as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        let ret = match zone {
-            TimeZone::Utc => libc::gmtime_r(&t, &mut tm),
-            TimeZone::Local => libc::localtime_r(&t, &mut tm),
-        };
-        if ret.is_null() {
-            return None;
-        }
-        tm
-    };
+fn calendar_from_parts(
+    date: impl chrono::Datelike,
+    time: impl chrono::Timelike,
+) -> Option<FileTime> {
     Some(FileTime::Calendar {
-        // struct tm year is years since 1900; month is 0-11.
-        year: u16::try_from(tm.tm_year + 1900).ok()?,
-        month: u8::try_from(tm.tm_mon + 1).ok()?,
-        day: u8::try_from(tm.tm_mday).ok()?,
-        hour: u8::try_from(tm.tm_hour).ok()?,
-        minute: u8::try_from(tm.tm_min).ok()?,
-        second: u8::try_from(tm.tm_sec).ok()?,
+        year: u16::try_from(date.year()).ok()?,
+        month: u8::try_from(date.month()).ok()?,
+        day: u8::try_from(date.day()).ok()?,
+        hour: u8::try_from(time.hour()).ok()?,
+        minute: u8::try_from(time.minute()).ok()?,
+        second: u8::try_from(time.second()).ok()?,
     })
+}
+
+/// Convert POSIX seconds to a [`FileTime::Calendar`] in UTC or local time
+/// using `chrono` without any `unsafe` libc FFI.
+fn broken_down_time(seconds: i64, zone: TimeZone) -> Option<FileTime> {
+    use chrono::{Local, TimeZone as _, Utc};
+
+    let utc = Utc.timestamp_opt(seconds, 0).single()?;
+    match zone {
+        TimeZone::Utc => calendar_from_parts(utc, utc),
+        TimeZone::Local => {
+            let local = Local.from_utc_datetime(&utc.naive_utc());
+            calendar_from_parts(local, local)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

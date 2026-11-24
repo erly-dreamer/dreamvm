@@ -33,7 +33,7 @@ fn loader_oracle_path() -> PathBuf {
 
 fn fixture_beam_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures")
+        .join("../dreamvm-test-support/fixtures")
         .join(format!("{name}.beam"))
 }
 

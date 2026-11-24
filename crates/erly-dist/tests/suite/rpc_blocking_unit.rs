@@ -3,11 +3,11 @@
 use std::error::Error as StdError;
 
 use dreamvm_test_support::otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_blocking::DistBlockingError;
+use erly_dist::blocking::DistBlockingError;
+use erly_dist::blocking::rpc::{BlockingClient, BlockingError, DEFAULT_RPC_TIMEOUT};
+use erly_dist::rpc::{LocalCaller, RpcEnvelope, ZeroCreation};
+use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, RpcEnvelope, ZeroCreation};
-use erly_rpc_blocking::{BlockingClient, BlockingError, DEFAULT_RPC_TIMEOUT};
 
 /// A minimal wrapper error implementing the trait, mirroring the five-variant
 /// shape every real `-blocking` error carries.

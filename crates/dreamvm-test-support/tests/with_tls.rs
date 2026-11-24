@@ -26,11 +26,11 @@ use dreamvm_test_support::otp_harness::{
     OtpFixture, OtpNodeSpec,
     otp_tls::{OtpTlsConfig, TlsVersion},
 };
-use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_tls_blocking::{
+use erly_dist::blocking::tls::{
     AddressFamily, TlsConnectOptions, connect, tls_config_mutual_auth_from_pem_files,
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
+use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
 
 /// Path to the committed TLS fixture directory, relative to the
@@ -46,7 +46,7 @@ fn fixtures_dir() -> std::path::PathBuf {
         .parent()
         .expect("workspace root")
         .join("crates")
-        .join("erly-dist")
+        .join("erly-erldist-tls-blocking")
         .join("tests")
         .join("fixtures")
         .join("tls")
@@ -54,12 +54,13 @@ fn fixtures_dir() -> std::path::PathBuf {
 
 #[test]
 fn with_tls_boots_node_and_rpc_returns_node_name() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let fixtures = fixtures_dir();
     if !fixtures.join("ca.pem").exists() {
         eprintln!(
             "hint: TLS fixture certs not found under {}; \
              regenerate via the gen_certs module (see \
-             crates/erly-dist/tests/fixtures/tls/README.md); \
+             crates/erly-erldist-tls-blocking/tests/fixtures/tls/README.md); \
              skipping",
             fixtures.display()
         );

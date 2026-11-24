@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use dreamvm_test_support::otp_harness::{OtpFixture, SentinelStep};
 use erly_inspect::app_runtime::blocking::{
     AppRuntimeClient, AppRuntimeClientError, AppTimeout, ApplicationKey, ApplicationKeyValue,
     IntegerOrInfinity, PidOrModule,
@@ -8,9 +8,10 @@ use erly_inspect::app_runtime::blocking::{
 use erly_symbols::{Atom, Pid};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient {
+    let client_name = crate::unique_client_name("app_runtime_blocking");
     fixture
         .connect_live_with_retry(
-            "app_runtime_blocking_appruntime_client",
+            &client_name,
             Duration::from_secs(10),
             |local, peer, cookie, opts| AppRuntimeClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_applications() {
@@ -27,15 +28,14 @@ fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient {
 /// Connect, exercise every public method per the DoD.
 #[test]
 fn app_runtime_live_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("appruntimetest")) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
     // `connect_to_fixture` retries through the fresh-connection NodeDown
     // race and round-trips one `which_applications()` sentinel (also
     // verifying kernel is in the running set) before returning.
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     // -- which_applications() -> contains kernel and stdlib --
     let apps = live.which_applications().expect("which_applications");

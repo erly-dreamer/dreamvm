@@ -6,7 +6,7 @@
 
 `erly-inspect` provides typed sans-I/O `RpcCall` codecs (`rpc_call::{RpcCall, RpcEnvelope}`), stateful observer workflows (`blocking`, `tokio`), nanny-lease cleanup (`anchor`), and multi-node topology/fanout queries (`cluster`) for inspecting live OTP and DREAM nodes: `process_info`, `system_info`, `port_info`, `supervisor`, `sys`, `code`, `code_server_model`, `app_runtime`, `pg`, `global`, `net_kernel`, `persistent_term`, `file`, `tracer_client`, and remote trace/profiler sessions (`trace`, `cprof`, `eprof`, `fprof`, `msacc`, `instrument`, `cover`).
 
-Default features enable all pure sans-I/O codecs and `RpcCall` descriptors (`default = []`). Additive features `blocking`, `tokio`, `anchor`, and `cluster` opt into synchronous/Tokio RPC clients, peer companion leases, and cluster fan-out without symbol collisions when all features are enabled together.
+Default features enable all pure sans-I/O codecs and `RpcCall` descriptors (`default = []`). Additive features `blocking`, `tokio`, `anchor`, `cluster`, and `cover` opt into synchronous/Tokio RPC clients, peer companion leases, cluster fan-out, and remote coverage sessions without symbol collisions when all features are enabled together.
 
 ## Boundaries
 

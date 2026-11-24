@@ -105,7 +105,7 @@ fn loader_candidate_and_logger_terminals_match_pinned_otp() {
     otp.require_canonical_beam().expect("canonical C BEAM");
 
     let fixture_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-support/fixtures");
     assert!(fixture_dir.join(format!("{FIXTURE}.beam")).is_file());
     let target_scratch = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
@@ -732,7 +732,7 @@ fn local_native_record_creation_requires_its_definition_before_loading() {
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk record loader scratch");
     let original = dreamvm_test_support::fixtures::fixture_bytes("native_records");
-    let parsed = erly_beam_format::ParsedBeam::parse(original).expect("valid BEAM container");
+    let parsed = erly_beam::ParsedBeam::parse(original).expect("valid BEAM container");
     let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
     let module = dreamvm_core_code::beam_loader::load_beam_module(original, &atoms)
         .expect("valid record definitions");

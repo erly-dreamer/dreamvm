@@ -20,8 +20,8 @@ pool = ["dep:crossbeam-channel", "dep:futures-util"]
 test-helpers = []
 
 [dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 md-5 = { workspace = true }
 rand = { workspace = true }
 thiserror = { workspace = true }
@@ -29,7 +29,7 @@ trait-variant = { workspace = true }
 
 bytes = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
-erly-epmd = { path = "../erly-epmd", version = "0.1.0-dev", default-features = false, optional = true }
+erly-epmd = { workspace = true, default-features = false, optional = true }
 futures-util = { workspace = true, optional = true }
 if-addrs = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
@@ -42,7 +42,7 @@ x509-parser = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock", "mock-tokio"] }
+dreamvm-test-support = { path = "../dreamvm-test-support", features = ["otp-harness", "mock", "mock-tokio"] }
 if-addrs = { workspace = true }
 proptest = "1"
 rcgen = "0.13"

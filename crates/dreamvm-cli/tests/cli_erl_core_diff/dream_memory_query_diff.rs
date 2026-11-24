@@ -38,7 +38,7 @@ fn result(output: &support::Run) -> String {
 fn ordinary_run_memory_query_matches_pinned_otp() {
     let otp = support::canonical_otp().expect("pinned OTP must be installed");
     let fixture_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-support/fixtures");
     let fixture = fixture_dir.join("memory_query_parity.beam");
     assert!(fixture.is_file(), "committed memory fixture must exist");
 

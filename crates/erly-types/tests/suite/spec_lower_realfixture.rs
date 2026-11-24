@@ -29,7 +29,7 @@ use erly_types::spec_lower::{LoweredSpec, lower_spec_db};
 use erly_types::{TypeCtx, is_subtype};
 
 const GEN_SERVER_BEAM: &[u8] =
-    include_bytes!("../../../dreamvm-test-fixtures/fixtures/otp/gen_server.beam");
+    include_bytes!("../../../dreamvm-test-support/fixtures/otp/gen_server.beam");
 
 /// Mutual subtyping = set equality in the lattice.
 fn same(ctx: &TypeCtx, a: erly_types::Type, b: erly_types::Type) -> bool {

@@ -8,9 +8,9 @@
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock::{MockAdapter, MockWaker, atom, atom_term, mock_rpc};
-use erly_erldist::{Adapter, DistEvent, DistMessage};
+use erly_dist::rpc::{PendingId, Rpc};
+use erly_dist::{Adapter, DistEvent, DistMessage};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc};
 
 use erly_dist::blocking::rpc::{DriveError, drive};
 

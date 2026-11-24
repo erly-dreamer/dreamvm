@@ -8,9 +8,10 @@ use erly_inspect::system_info::blocking::{
 };
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoClient {
+    let client_name = crate::unique_client_name("sysinfo_client");
     fixture
         .connect_live_with_retry(
-            "sysinfo_client",
+            &client_name,
             std::time::Duration::from_secs(10),
             |local, peer, cookie, opts| SystemInfoClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.schedulers_online() {
@@ -27,12 +28,11 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoClient {
 /// Connect, exercise every public method per the DoD.
 #[test]
 fn system_info_blocking_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest")) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     // -- system_info(OtpRelease) --
     let otp_release = live
@@ -138,12 +138,11 @@ fn system_info_blocking_against_real_otp() {
 /// Uses two keys whose values are always present on a live OTP node.
 #[test]
 fn system_info_many_returns_each_requested_key() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest_many")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     let keys = &[
         SystemInfoKey::SchedulersOnline,
@@ -281,12 +280,11 @@ fn heap_trace_and_time_flags_round_trip_against_real_otp() {
 /// filtering with `NodeFilter::This`.
 #[test]
 fn nodes_with_info_iter_visits_at_least_self() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest_iter")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     let opts = NodesInfoOptions {
         connection_id: false,
@@ -312,12 +310,11 @@ fn nodes_with_info_iter_visits_at_least_self() {
 /// `memory_one(Total)` returns a non-zero byte count.
 #[test]
 fn memory_one_returns_subset() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest_mem1")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     let total = live
         .memory_one(MemoryType::Total)

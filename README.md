@@ -212,7 +212,7 @@ it and run the committed factorial fixture:
 mise install
 cargo build --release -p dreamvm-cli
 ./target/release/dreamvm run \
-  crates/dreamvm-test-fixtures/fixtures/factorial.beam \
+  crates/dreamvm-test-support/fixtures/factorial.beam \
   factorial:fact/1 20
 ```
 

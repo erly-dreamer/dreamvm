@@ -94,9 +94,10 @@ Key compatibility invariants:
 
 The crate sets `unsafe_code = "deny"` and opens it in one module under
 ADR 0021: `src/adopt_fd.rs` turns a caller's descriptor number into an owned
-`File` for `file_desc_to_ref_nif/1`. `std`, `rustix`, and `erly-file` construct
-a descriptor from a number only through `BorrowedFd::borrow_raw` and
-`OwnedFd::from_raw_fd`, both `unsafe`.
+`File` for `file_desc_to_ref_nif/1`. `std`, `rustix`, and `erly_inspect::file`
+construct a descriptor from a number only through `BorrowedFd::borrow_raw` and
+`OwnedFd::from_raw_fd`, both `unsafe`. Calendar time formatting in `src/fs_ops.rs`
+uses safe `chrono` without `libc` FFI.
 
 ## Dependencies
 
@@ -104,7 +105,7 @@ a descriptor from a number only through `BorrowedFd::borrow_raw` and
   `dreamvm-core-bif` (layer 5): term words, region builders, cold handles, and
   `CoreBifRegistration`.
 - `dreamvm-resources` (layer 5): `prim_buffer` and per-VM file encoding state.
-- `erly-inspect`, `erly-symbols`, `libc`, `rustix`, and `inventory`.
+- `chrono`, `erly-inspect`, `erly-symbols`, `rustix`, and `inventory`.
 
 ## Verification
 

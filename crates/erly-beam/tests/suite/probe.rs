@@ -30,9 +30,10 @@ fn probe_returns_true_for_real_beam_fixture() {
 // ---------------------------------------------------------------------------
 
 // Proprietary binary formats added in the ADR 0018 sweep.
-const DETS_BYTES: &[u8] = include_bytes!(\"../../../erly-storage/tests/fixtures/dets/set-typical.dets");
+const DETS_BYTES: &[u8] =
+    include_bytes!("../../../erly-storage/tests/fixtures/dets/set-typical.dets");
 const DISK_LOG_BYTES: &[u8] =
-    include_bytes!(\"../../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
+    include_bytes!("../../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
 const GLEAM_BYTES: &[u8] =
     include_bytes!("../../../erly-syntax/tests/fixtures/gleam_external.cache");
 

@@ -18,21 +18,22 @@ const BEAM_BYTES: &[u8] = include_bytes!("../../../erly-symbols/tests/fixtures/t
 
 // ETF family siblings
 const CPROF_BYTES: &[u8] =
-    include_bytes!(\"../../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
+    include_bytes!("../../../erly-trace/tests/fixtures/cprof/typical-analyse-1/cprof.etf");
 const MSACC_BYTES: &[u8] =
-    include_bytes!(\"../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
-const BOOT_BYTES: &[u8] = include_bytes!(\"../../../erly-release/tests/fixtures/start.boot");
+    include_bytes!("../../../erly-trace/tests/fixtures/msacc/typical-data/msacc.etf");
+const BOOT_BYTES: &[u8] = include_bytes!("../../../erly-release/tests/fixtures/start.boot");
 
 // DETS fixture: cookie at bytes[4..8]
-const DETS_BYTES: &[u8] = include_bytes!(\"../../../erly-storage/tests/fixtures/dets/set-typical.dets");
+const DETS_BYTES: &[u8] =
+    include_bytes!("../../../erly-storage/tests/fixtures/dets/set-typical.dets");
 
 // disk_log fixture: LOGMAGIC at bytes[0..4]
 const DISK_LOG_BYTES: &[u8] =
-    include_bytes!(\"../../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
+    include_bytes!("../../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
 
 // ETS snapshot: same disk_log magic
 const ETS_BYTES: &[u8] =
-    include_bytes!(\"../../../erly-storage/tests/fixtures/ets/set-typical/snapshot.ets");
+    include_bytes!("../../../erly-storage/tests/fixtures/ets/set-typical/snapshot.ets");
 
 // Gleam cache: Cap'n Proto packed
 const GLEAM_BYTES: &[u8] =

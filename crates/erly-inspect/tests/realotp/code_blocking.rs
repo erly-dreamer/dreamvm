@@ -9,9 +9,10 @@ use erly_inspect::code::blocking::{
 use erly_symbols::Atom;
 
 fn connect_to_fixture(fixture: &OtpFixture) -> CodeClient {
+    let client_name = crate::unique_client_name("codeclient");
     fixture
         .connect_live_with_retry(
-            "codeclient",
+            &client_name,
             Duration::from_secs(10),
             |local, peer, cookie, opts| CodeClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.all_loaded() {
@@ -28,13 +29,11 @@ fn connect_to_fixture(fixture: &OtpFixture) -> CodeClient {
 /// End-to-end test: all read verbs against a real OTP node.
 #[test]
 fn code_live_read_verbs_against_real_otp() {
-    let spec = OtpNodeSpec::new("codetest");
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     // -- all_loaded() -> non-empty list containing "kernel" --
     let modules = live.all_loaded().expect("all_loaded");
@@ -79,13 +78,11 @@ fn code_live_read_verbs_against_real_otp() {
 /// State-inspection verbs: module_status_all, get_path, get_mode.
 #[test]
 fn code_live_state_inspection_verbs_against_real_otp() {
-    let spec = OtpNodeSpec::new("codestatetest");
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     // -- module_status_all() -> non-empty list containing kernel:Loaded --
     let all_statuses = live.module_status_all().expect("module_status_all");
@@ -186,11 +183,10 @@ fn code_live_bulk_path_and_cache_verbs_against_real_otp() {
 /// Advanced inspection and atomic-loading shapes against pinned OTP.
 #[test]
 fn code_live_advanced_inspection_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("codeadvanced")) {
-        Some(fixture) => fixture,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
     let code = Atom::known("code");
 
     let object = live

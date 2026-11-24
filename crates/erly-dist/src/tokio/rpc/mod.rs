@@ -31,8 +31,8 @@
 //! #     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
 //! # }
 //! # impl std::error::Error for MyError {}
-//! # impl From<erly_rpc_tokio::DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>> for MyError {
-//! #     fn from(_: erly_rpc_tokio::DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>) -> Self { Self }
+//! # impl From<erly_dist::tokio::rpc::DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>> for MyError {
+//! #     fn from(_: erly_dist::tokio::rpc::DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>) -> Self { Self }
 //! # }
 //! # fn adapter() -> dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter {
 //! #     dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter::new(vec![]).0

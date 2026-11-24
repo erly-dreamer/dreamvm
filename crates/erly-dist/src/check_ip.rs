@@ -61,7 +61,7 @@ impl IfaceProvider for SystemIfaceProvider {
     }
 }
 
-/// Type alias for the shareable provider held on [`crate::blocking::AcceptOptions`].
+/// Type alias for the shareable provider held on `crate::blocking::AcceptOptions`.
 pub type SharedIfaceProvider = Arc<dyn IfaceProvider>;
 
 /// Construct a `SharedIfaceProvider` backed by the real system enumeration.
@@ -131,7 +131,7 @@ pub fn check_ip_for_peer(peer: IpAddr) -> bool {
 
 /// Same as [`check_ip_for_peer`] but takes the [`IfaceProvider`]
 /// explicitly. The acceptor uses this overload to honour a custom
-/// provider attached to [`crate::blocking::AcceptOptions`] (production: system;
+/// provider attached to `crate::blocking::AcceptOptions` (production: system;
 /// tests: scripted list).
 pub fn check_ip_for_peer_with_provider(peer: IpAddr, provider: &dyn IfaceProvider) -> bool {
     match provider.get_ifaces() {

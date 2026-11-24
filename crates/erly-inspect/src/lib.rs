@@ -10,9 +10,11 @@
 //! - `tokio` — async Tokio clients and trace/profiler sessions.
 //! - `anchor` — peer-side cleanup-on-disconnect nanny leases.
 //! - `cluster` — multi-node cluster introspection and fleet fan-out.
+//! - `cover` — remote BEAM coverage sessions (implies `anchor`, `cluster`, `blocking`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 mod deps;
 pub mod rpc_call;
@@ -36,11 +38,7 @@ pub mod tracer_client;
 pub mod anchor;
 #[cfg(feature = "cluster")]
 pub mod cluster;
-#[cfg(all(
-    feature = "anchor",
-    feature = "cluster",
-    any(feature = "blocking", feature = "tokio")
-))]
+#[cfg(feature = "cover")]
 pub mod cover;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod cprof;

@@ -217,10 +217,10 @@ mod eep54_tests {
 
     #[test]
     fn cold_eep54_diagnostic_renders_expected_vs_actual_and_materializes_error_info_map() {
-        // Assemble a tiny real OTP `.beam` fixture from `dreamvm-test-fixtures` and attach a
+        // Assemble a tiny real OTP `.beam` fixture from `dreamvm-test-support` and attach a
         // `DrmT` caller signature so `backtrace.rs` runs completely in-memory with zero external I/O!
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../dreamvm-test-fixtures/fixtures/arith.beam");
+            .join("../dreamvm-test-support/fixtures/arith.beam");
         let plain_bytes = std::fs::read(fixture_path).expect("read arith.beam fixture");
         let atoms = AtomTable::with_bootstrap();
         let probe_mod = load_beam_module(&plain_bytes, &atoms).unwrap();

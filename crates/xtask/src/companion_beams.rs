@@ -1,9 +1,9 @@
 //! Companion-beams matrix builder.
 //!
-//! Compiles `crates/erly-companion-beams/companion/erly_companion.erl`
+//! Compiles `crates/erly-beam/companion/erly_companion.erl`
 //! against each supported peer-OTP major via the mise-registered `erlc`,
 //! writing per-major `.beam` blobs to
-//! `crates/erly-companion-beams/beams/erly_companion_otp<N>.beam`.
+//! `crates/erly-beam/beams/erly_companion_otp<N>.beam`.
 //!
 //! `gen` is the rebuild; `check` re-runs `gen` into a temp dir and
 //! asserts byte-equality against the committed blobs (drift gate).
@@ -334,7 +334,7 @@ pub(crate) fn beams_dir() -> PathBuf {
     xtask_dir().join(BEAMS_DIR_REL)
 }
 
-const COMPANION_TEST_DIR_REL: &str = "../erly-companion-beams/companion/test";
+const COMPANION_TEST_DIR_REL: &str = "../erly-beam/companion/test";
 
 /// Compile the companion source AND the EUnit test source against the
 /// pinned test OTP major and run `eunit:test/2` over the test module.

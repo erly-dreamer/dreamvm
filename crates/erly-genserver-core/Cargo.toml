@@ -1,6 +1,6 @@
 [package]
 name = "erly-genserver-core"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,12 +15,12 @@ description = "Substrate-generic gen_server model core shared by erly-genserver-
 # Surface declared in `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
-erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0-dev" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 thiserror.workspace = true
 
 [dev-dependencies]
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0-dev" }
 
 [lints]

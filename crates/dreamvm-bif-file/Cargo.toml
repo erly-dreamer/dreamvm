@@ -8,6 +8,7 @@ license.workspace = true
 description = "Native file and primitive loader operations for DREAM"
 
 [dependencies]
+chrono = { workspace = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
@@ -15,7 +16,6 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 erly-inspect = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
-libc = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]

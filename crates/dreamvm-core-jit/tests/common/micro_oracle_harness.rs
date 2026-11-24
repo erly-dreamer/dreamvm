@@ -38,7 +38,7 @@ pub enum DualExecOutcome {
 }
 
 pub fn shared_fixture_bytes(name: &str) -> Vec<u8> {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-support/fixtures");
     let path = base.join(format!("{name}.beam"));
     std::fs::read(&path)
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()))

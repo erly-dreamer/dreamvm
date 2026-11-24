@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
+use dreamvm_test_support::otp_harness::OtpFixture;
 use erly_etf::Term;
 use erly_inspect::sys::tokio::{ConnectOptions, SysTokioClient, SysTokioClientError};
 use erly_inspect::sys::{LogFlag, StatisticsFlag, SysState, name_local};
@@ -22,7 +22,8 @@ async fn connect_to_fixture(
     fixture: &OtpFixture,
 ) -> SysTokioClient<erly_dist::tokio::DistConnection> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let local = fixture.local_identity("sys_tokio_sys_tokio_client");
+    let client_name = crate::unique_client_name("sys_tokio");
+    let local = fixture.local_identity(&client_name);
     let peer = fixture.peer_node_name();
     let cookie = fixture.cookie().to_owned();
     let options = connect_options(fixture);
@@ -55,11 +56,10 @@ async fn connect_to_fixture(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sys_tokio_methods_round_trip_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("systokio")) {
-        Some(fixture) => fixture,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
-    let client = connect_to_fixture(&fixture).await;
+    let client = connect_to_fixture(fixture).await;
     let name = code_server_name();
 
     let status = client.get_status(name.clone()).await.expect("get_status");

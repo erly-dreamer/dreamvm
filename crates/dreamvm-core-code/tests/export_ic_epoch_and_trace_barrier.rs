@@ -18,7 +18,7 @@ static CODE_ORIGIN_LOCK: Mutex<()> = Mutex::new(());
 
 fn shared_fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures")
+        .join("../dreamvm-test-support/fixtures")
         .join(format!("{name}.beam"))
 }
 

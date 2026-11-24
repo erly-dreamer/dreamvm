@@ -8,11 +8,11 @@
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
-use erly_dist_pool_blocking::{
+use erly_dist::blocking::DistConnection;
+use erly_dist::pool::blocking::{
     ConnectError, FanOutError, FanOutResult, LocalCaller, PeerState, Pool, PoolConfig, PoolEvent,
     ReconnectPolicy,
 };
-use erly_erldist_blocking::DistConnection;
 use erly_symbols::NodeName;
 
 const TIMEOUT: Duration = Duration::from_secs(15);

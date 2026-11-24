@@ -23,9 +23,9 @@ mod code_blocking;
 mod code_server_model;
 #[cfg(feature = "tokio")]
 mod code_tokio;
-#[cfg(all(feature = "anchor", feature = "cluster", feature = "blocking"))]
+#[cfg(feature = "cover")]
 mod cover_blocking;
-#[cfg(all(feature = "anchor", feature = "cluster", feature = "tokio"))]
+#[cfg(all(feature = "cover", feature = "tokio"))]
 mod cover_tokio;
 #[cfg(feature = "blocking")]
 mod cprof_blocking;

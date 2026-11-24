@@ -3,8 +3,8 @@
 //! Encodes typed RPC requests as [`crate::DistMessage`] values and
 //! matches inbound [`crate::DistEvent`] replies back to the pending
 //! caller. Owns no sockets, no timers, no runtime; the caller drives the
-//! underlying connection (typically via [`crate::blocking`] or
-//! [`crate::tokio`]) and feeds the codec dist events as they arrive.
+//! underlying connection (typically via `crate::blocking` or
+//! `crate::tokio`) and feeds the codec dist events as they arrive.
 //!
 //! ## Quick start
 //!
@@ -90,7 +90,7 @@
 //!
 //! - [`crate`] - the distribution protocol codec this module builds on
 //!   (`DistMessage` / `DistEvent` / `Connection`).
-//! - [`crate::blocking`] / [`crate::tokio`] - runtime clients that
+//! - `crate::blocking` / `crate::tokio` - runtime clients that
 //!   drive a dist connection end-to-end.
 //! - `erly-supervisor` / `erly-net-kernel` / `erly-global` - sibling
 //!   BIF-codec crates whose encoders return [`RpcEnvelope`].

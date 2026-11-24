@@ -16,7 +16,7 @@ use dreamvm_core_word::{AtomTable, RawWord};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures/otp")
+        .join("../dreamvm-test-support/fixtures/otp")
         .join(format!("{name}.beam"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }

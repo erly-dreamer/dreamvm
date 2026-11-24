@@ -138,7 +138,7 @@ fn drive_until(
 /// observable atom or term representation for a given step.
 fn oracle_step(scenario: &str, step: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures/mnesia_dist/mnesia_dist.oracle");
+        .join("../dreamvm-test-support/fixtures/mnesia_dist/mnesia_dist.oracle");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read mnesia_dist oracle {}: {e}", path.display()));
     let scen_needle = format!("{{{scenario},");

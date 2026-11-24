@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock::atom;
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
-use erly_erldist::{
+use erly_dist::rpc::{ErpcOptions, ErpcReply, Rpc};
+use erly_dist::tokio::rpc::{
+    AsyncClient, AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, drive_loop,
+};
+use erly_dist::{
     AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, SpawnReplyFlags, SpawnResult,
 };
 use erly_etf::Term;
-use erly_rpc::{ErpcOptions, ErpcReply, Rpc};
-use erly_rpc_tokio::{AsyncClient, AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, drive_loop};
 use erly_symbols::{Atom, MonitorTarget, Pid};
 use tokio::sync::{mpsc, oneshot};
 

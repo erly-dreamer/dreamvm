@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_local_caller};
-use erly_dist_pool_blocking::Pool;
-use erly_dist_pool_blocking::{
+use erly_dist::pool::blocking::Pool;
+use erly_dist::pool::blocking::{
     ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerState, PoolConfig,
     PoolError, PoolEvent, ReconnectPolicy, SkipReason,
 };

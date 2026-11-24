@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
-use erly_erldist_blocking::connect;
+use erly_dist::blocking::connect;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_inspect::cluster::{
     Session,
@@ -10,7 +11,6 @@ use erly_inspect::cluster::{
     process::ProcessInfoKeys,
     system::{NodeFilter, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey},
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 /// Establish a warmed `(DistConnection, Rpc)` against `fixture` using
@@ -126,9 +126,8 @@ fn load_companion_on_peer(
 /// runtime values that would vary between OTP versions or machines.
 #[test]
 fn cluster_verbs_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustertest")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
 
     // Wait out the application_controller boot race before exercising
@@ -140,7 +139,8 @@ fn cluster_verbs_against_real_otp() {
         "kernel and stdlib did not register as running within 5s"
     );
 
-    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly", Duration::from_secs(10));
+    let client_name = crate::unique_client_name("cluster_verbs");
+    let (mut conn, mut rpc) = warmed_dist_session(fixture, &client_name, Duration::from_secs(10));
     let timeout = Duration::from_secs(5);
     let mut session = Session::new(&mut rpc, &mut conn);
 
@@ -421,13 +421,13 @@ fn remaining_session_wrappers_against_real_otp() {
 /// `globally_registered_names`, and `whereis_globally`. No companion needed.
 #[test]
 fn codec_delegated_session_verbs_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustercodec")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
 
     let timeout = Duration::from_secs(5);
-    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "erly_codec", Duration::from_secs(10));
+    let client_name = crate::unique_client_name("cluster_codec");
+    let (mut conn, mut rpc) = warmed_dist_session(fixture, &client_name, Duration::from_secs(10));
     let mut session = Session::new(&mut rpc, &mut conn);
 
     let state = session.net_kernel_state(timeout).expect("net_kernel_state");

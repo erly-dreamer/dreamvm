@@ -20,14 +20,11 @@ use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock::atom;
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
-use erly_etf::Term;
-use erly_rpc_tokio::{
+use erly_dist::tokio::rpc::{
     AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, DriverConfig, ProactiveCancel, StepResult,
     drive_loop,
 };
 use erly_etf::Term;
-use erly_otp_harness::mock::atom;
-use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
 use tokio::sync::{mpsc, oneshot};
 
 // ---------------------------------------------------------------------------
@@ -186,8 +183,8 @@ async fn closed_event_drains_all_wakers() {
 #[tokio::test]
 async fn closed_event_carries_real_reason() {
     use dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter;
-    use erly_erldist::NodeDownReason;
-    use erly_rpc_tokio::ClosedReason;
+    use erly_dist::NodeDownReason;
+    use erly_dist::tokio::rpc::ClosedReason;
 
     // The peer closes on the first poll with NetTickTimeout; the waker should
     // receive that reason, not the ConnectionClosed default.
@@ -532,8 +529,8 @@ async fn async_client_timeout_returns_drive_error() {
 #[tokio::test]
 async fn driver_panic_produces_driver_gone() {
     use dreamvm_test_support::otp_harness::mock_async::MockAsyncError;
-    use erly_rpc::RpcEnvelope;
-    use erly_rpc_tokio::AsyncClient;
+    use erly_dist::rpc::RpcEnvelope;
+    use erly_dist::tokio::rpc::AsyncClient;
 
     #[derive(Debug)]
     struct TestError(String);
@@ -590,11 +587,9 @@ mod stalled_peer {
 
     use dreamvm_test_support::otp_harness::mock::atom;
     use dreamvm_test_support::otp_harness::mock_async::{MockAsyncError, mock_rpc};
-    use erly_erldist::{
-        AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
-    };
+    use erly_dist::tokio::rpc::{AsyncRpcDriver, StepResult};
+    use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason};
     use erly_etf::Term;
-    use erly_rpc_tokio::{AsyncRpcDriver, StepResult};
     use tokio::sync::oneshot;
 
     /// A peer that has stopped reading: the socket accepts nothing, so
@@ -803,7 +798,9 @@ async fn async_rpc_client_drives_borrowed_query_call_with_default_error() {
     #[derive(Debug)]
     struct QueryDecodeError;
 
-    impl From<QueryDecodeError> for DriveError<erly_otp_harness::mock_async::MockAsyncError> {
+    impl From<QueryDecodeError>
+        for DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>
+    {
         fn from(_: QueryDecodeError) -> Self {
             DriveError::DriverGone { label: "decode" }
         }

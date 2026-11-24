@@ -19,7 +19,7 @@ use support::{
 const BOUND: Duration = Duration::from_secs(25);
 
 fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-support/fixtures")
 }
 
 enum PeerEngine {

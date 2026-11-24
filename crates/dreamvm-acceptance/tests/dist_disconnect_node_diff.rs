@@ -268,7 +268,7 @@ fn atom_str(term: &Term) -> Option<String> {
 /// observable atom for a given step.
 fn oracle_step(step: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures/dist_exit_link/exit_link.oracle");
+        .join("../dreamvm-test-support/fixtures/dist_exit_link/exit_link.oracle");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read dist_exit_link oracle {}: {e}", path.display()));
     let needle = format!("{{{step},");

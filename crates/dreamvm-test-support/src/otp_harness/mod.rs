@@ -35,7 +35,7 @@
 //! node for a test means picking a free port for EPMD, letting OTP bind its own
 //! dist listener, spawning both processes, then waiting until the node
 //! shows up in EPMD's table before connecting. This crate owns that
-//! lifecycle; the test connects via [`erly_erldist_blocking`] and
+//! lifecycle; the test connects via [`erly_dist::blocking`] and
 //! drives RPCs against the booted peer.
 //!
 //! ## Main entry points
@@ -60,8 +60,8 @@
 //!
 //! ## Related crates
 //!
-//! - [`erly_erldist_blocking`] - the dist client this fixture feeds.
-//! - [`erly_epmd_blocking`] - the EPMD client used for the readiness
+//! - [`erly_dist::blocking`] - the dist client this fixture feeds.
+//! - [`erly_epmd::blocking`] - the EPMD client used for the readiness
 //!   probe; reusable for direct queries against [`OtpFixture::epmd_port`].
 //! - [`erly_beam::companion`] - the bundled `erly_companion.beam`
 //!   matrix written to the peer's code path when
@@ -98,10 +98,10 @@ pub use erly_dist::rpc::{LocalCaller, Rpc};
 // Serialise fixture startup within one process to limit concurrent boot work.
 pub(crate) static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
-use erly_epmd_blocking::PortResponse;
-pub use erly_erldist::DFlags;
-use erly_erldist::HandshakeRole;
-use erly_erldist_blocking::{AddressFamily, DistConnection};
+pub use erly_dist::DFlags;
+use erly_dist::HandshakeRole;
+use erly_dist::blocking::{AddressFamily, DistConnection};
+use erly_epmd::blocking::PortResponse;
 use erly_inspect::app_runtime::blocking::{AppRuntimeClient, AppRuntimeClientError};
 
 // The fixture surface hands these back: `local_identity` a
@@ -660,6 +660,7 @@ fn spawn_kept_child(command: Command) -> std::io::Result<Child> {
         thread::spawn(move || {
             for (mut command, reply) in receiver {
                 #[cfg(target_os = "linux")]
+                #[allow(unsafe_code)]
                 {
                     use std::os::unix::process::CommandExt;
                     // SAFETY: getpid has no preconditions. Capture before fork.
@@ -1993,14 +1994,14 @@ impl OtpFixture {
         let code_atom = Atom::from_utf8(b"code").expect("static atom");
         let load_binary_atom = Atom::from_utf8(b"load_binary").expect("static atom");
 
+        static NEXT_COMPILE_LOAD_ID: AtomicU64 = AtomicU64::new(1);
         let overall_deadline = Instant::now() + Duration::from_secs(20);
-        let mut attempt: u32 = 0;
         loop {
-            attempt += 1;
             if Instant::now() >= overall_deadline {
                 return Err(CompileAndLoadError::Rpc);
             }
-            let local_short = format!("harness_compile_load_{attempt}");
+            let seq = NEXT_COMPILE_LOAD_ID.fetch_add(1, Ordering::Relaxed);
+            let local_short = format!("harness_compile_load_{seq}");
             let local_id = self.local_identity(&local_short);
             let mut conn =
                 match erly_dist::blocking::connect(&local_id, &peer, self.cookie(), &opts) {
@@ -2337,7 +2338,7 @@ fn probe_epmd_bound(port: u16) -> bool {
 }
 
 /// Poll EPMD on `epmd_port` for `short_name` registration with a
-/// fixed 50ms cadence until either `Found` or `deadline` elapses.
+/// fixed 5ms cadence (`READINESS_POLL_INTERVAL`) until either `Found` or `deadline` elapses.
 /// Returns `true` once the node is registered, `false` on timeout.
 ///
 /// Transient errors (node not yet registered, connection refused

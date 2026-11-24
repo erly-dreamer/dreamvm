@@ -67,7 +67,7 @@ use harness::dist_app_sys_config;
 /// oracle and return the `(n1, n2)` status for a given step name.
 fn oracle_step(step: &str) -> (String, String) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures/r6/failover.oracle");
+        .join("../dreamvm-test-support/fixtures/r6/failover.oracle");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read R6 oracle {}: {e}", path.display()));
     // Locate the step block `{<step>,[{n1,S1},{n2,S2}]}` and pull the two atoms.

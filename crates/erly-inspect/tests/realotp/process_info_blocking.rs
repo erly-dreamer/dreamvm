@@ -11,9 +11,10 @@ use erly_inspect::process_info::{ProcessPriority, ProcessStatus};
 use erly_symbols::{Atom, Pid};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoClient {
+    let client_name = crate::unique_client_name("pitest_client");
     fixture
         .connect_live_with_retry(
-            "pitest_client",
+            &client_name,
             std::time::Duration::from_secs(10),
             |local, peer, cookie, opts| ProcessInfoClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.list_processes() {
@@ -52,12 +53,11 @@ fn process_label_available() -> bool {
 /// Connect, exercise list_processes, info, info_items, and dead-pid handling.
 #[test]
 fn process_info_live_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("processinfotest")) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     // -- list_processes --
     let pids = live.list_processes().expect("list_processes");
@@ -351,12 +351,11 @@ fn process_flag_save_calls_live_against_real_otp() {
 /// `erlang.erl` line 5514: "Failure: badarg if Pid is not a local process".
 #[test]
 fn process_flag_save_calls_nonlocal_pid_is_badrpc() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("processflagnonlocaltest")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     let foreign_node = Atom::from_utf8(b"nonexistent_node@127.0.0.1").expect("valid atom");
     let nonlocal_pid = Pid::new(foreign_node, 1, 0, 1);

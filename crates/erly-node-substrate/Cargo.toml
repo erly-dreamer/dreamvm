@@ -1,6 +1,6 @@
 [package]
 name = "erly-node-substrate"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,8 +18,8 @@ description = "The NodeSubstrate trait: a sans-io seam so OTP-service hosts work
 # `docs/crates/dreamvm-core-actor.md`.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
-erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
+erly-etf = { path = "../erly-etf", version = "0.1.0-dev" }
 erly-dist = { path = "../erly-dist" }
 
 [dev-dependencies]

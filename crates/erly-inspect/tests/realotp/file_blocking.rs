@@ -1,15 +1,16 @@
 use std::time::Duration;
 
-use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use dreamvm_test_support::otp_harness::{OtpFixture, SentinelStep};
 use erly_inspect::file::blocking::{
     FileClient, FileClientError, FileDateTime, FileInfoOptions, FileTimeFormat, WriteFileOption,
 };
 use erly_inspect::file::{Access, FileError, FileTime, FileType, PosixError};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> FileClient {
+    let client_name = crate::unique_client_name("fileclient");
     fixture
         .connect_live_with_retry(
-            "fileclient",
+            &client_name,
             Duration::from_secs(10),
             |local, peer, cookie, opts| FileClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.read_file("/etc/hostname") {
@@ -35,13 +36,11 @@ fn path_str(path: &std::path::Path) -> &str {
 /// End-to-end test: read_file / list_dir / read_file_info against a real OTP node.
 #[test]
 fn file_live_against_real_otp() {
-    let spec = OtpNodeSpec::new("filetest");
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     // -- read_file over a file this test wrote --
     //
@@ -172,11 +171,10 @@ fn file_live_against_real_otp() {
 
 #[test]
 fn file_mutations_and_links_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("filemutation")) {
-        Some(fixture) => fixture,
-        None => return,
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return;
     };
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
     let root = tempfile::tempdir().expect("temporary root");
     let remote_dir = root.path().join("remote");
     let original = remote_dir.join("original.bin");

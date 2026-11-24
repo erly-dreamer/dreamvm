@@ -1907,10 +1907,11 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::{NextState, Pool, PoolLayout, compute_next_state, emit_clean_disconnect};
-    use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
-    use erly_dist_pool_types::{
+    use crate::pool::{
         ConnectError, PeerDownReason, PeerFailure, PoolConfig, PoolEvent, ReconnectPolicy,
     };
+    use crate::rpc::LocalCaller;
+    use crate::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
     use erly_symbols::NodeName;
     use futures_util::StreamExt as _;
     use std::future::Future as _;

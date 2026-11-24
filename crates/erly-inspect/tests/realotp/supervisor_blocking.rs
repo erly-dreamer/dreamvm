@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use dreamvm_test_support::otp_harness::{
     OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until,
 };
-use erly_erldist_blocking::DistConnection;
+use erly_dist::blocking::DistConnection;
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_inspect::supervisor::blocking::{
     ChildState, StartChildResult, SupervisorClient, SupervisorClientError,
@@ -12,7 +13,6 @@ use erly_inspect::supervisor::{
     ChildMutationReason, ChildSpec, ChildSpecType, ChildStart, Modules, Restart, Shutdown,
     sup_local,
 };
-use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::{Atom, Pid};
 
 fn kernel_sup_ref() -> Term {
@@ -20,9 +20,10 @@ fn kernel_sup_ref() -> Term {
 }
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SupervisorClient {
+    let client_name = crate::unique_client_name("supclient");
     fixture
         .connect_live_with_retry(
-            "supclient",
+            &client_name,
             std::time::Duration::from_secs(10),
             |local, peer, cookie, opts| SupervisorClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_children(kernel_sup_ref()) {
@@ -48,13 +49,11 @@ fn unknown_child_id() -> Term {
 /// custom callback module or boot-eval is required.
 #[test]
 fn supervisor_live_against_real_otp() {
-    let spec = OtpNodeSpec::new("suptest");
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
     let sup = kernel_sup_ref();
 
     // -- which_children(kernel_sup) -> non-empty list --
@@ -144,13 +143,11 @@ fn supervisor_live_against_real_otp() {
 /// resolve `kernel_sup`'s pid via `erlang:whereis/1`, then query.
 #[test]
 fn supervisor_live_get_callback_module_against_real_otp() {
-    let spec = OtpNodeSpec::new("suptestcbmod");
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(&fixture);
+    let mut live = connect_to_fixture(fixture);
 
     // Resolve kernel_sup's pid via erlang:whereis(kernel_sup). Poll because
     // the registered name can lag dist coming up during boot.
@@ -159,7 +156,7 @@ fn supervisor_live_get_callback_module_against_real_otp() {
         tail: Box::new(Term::Nil),
     };
     let kernel_sup_pid: Pid = poll_until(
-        || match &one_shot_rpc(&fixture, "erlang", "whereis", whereis_args.clone()) {
+        || match &one_shot_rpc(fixture, "erlang", "whereis", whereis_args.clone()) {
             Term::Pid(pid) => PollStep::Found(pid.clone()),
             // `undefined` (not yet registered) -> keep polling.
             Term::Atom(a) if a.as_str() == "undefined" => PollStep::NotYet,
@@ -255,7 +252,8 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
             Instant::now() < overall_deadline,
             "one_shot_rpc: deadline exceeded after {attempt} attempts"
         );
-        let local_id = fixture.local_identity(&format!("suprpc_{attempt}"));
+        let client_name = crate::unique_client_name("suprpc");
+        let local_id = fixture.local_identity(&client_name);
         let mut conn = match erly_dist::blocking::connect(&local_id, &peer, fixture.cookie(), &opts)
         {
             Ok(c) => c,

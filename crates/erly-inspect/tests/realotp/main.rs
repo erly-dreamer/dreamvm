@@ -1,6 +1,6 @@
 //! Consolidated live-OTP integration test binary for `erly-inspect`.
 
-#[cfg(any(feature = "blocking", feature = "tokio"))]
+#[cfg(any(feature = "blocking", feature = "tokio", feature = "cluster"))]
 pub(crate) fn shared_default_fixture()
 -> Option<&'static dreamvm_test_support::otp_harness::OtpFixture> {
     static FIXTURE: std::sync::OnceLock<Option<dreamvm_test_support::otp_harness::OtpFixture>> =
@@ -12,6 +12,13 @@ pub(crate) fn shared_default_fixture()
             )
         })
         .as_ref()
+}
+
+#[cfg(any(feature = "blocking", feature = "tokio", feature = "cluster"))]
+pub(crate) fn unique_client_name(prefix: &str) -> String {
+    static NEXT_CLIENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_CLIENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}_{seq}")
 }
 
 #[cfg(all(feature = "anchor", feature = "blocking"))]
@@ -32,9 +39,9 @@ mod cluster_fanout;
 mod code_blocking;
 #[cfg(feature = "tokio")]
 mod code_tokio;
-#[cfg(all(feature = "anchor", feature = "cluster", feature = "blocking"))]
+#[cfg(feature = "cover")]
 mod cover_blocking;
-#[cfg(all(feature = "anchor", feature = "cluster", feature = "blocking"))]
+#[cfg(feature = "cover")]
 mod cover_blocking_cluster_realotp;
 #[cfg(feature = "blocking")]
 mod cprof_blocking;

@@ -26,7 +26,7 @@ use crate::support;
 use support::{assert_result_lines_match, dream_bin, otp_root, result_lines, tool_bin};
 
 fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-support/fixtures")
 }
 
 fn probe_eval(entry: &str, fixtures: &Path) -> String {

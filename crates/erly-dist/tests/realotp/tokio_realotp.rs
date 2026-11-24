@@ -9,9 +9,11 @@
 //! the tokio adapter drives the same sans-io state machine to the same
 //! post-handshake state (same peer info, same negotiated flags).
 
+use std::sync::OnceLock;
+
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
-use erly_erldist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
-use erly_erldist_tokio::{AcceptDecision, ConnectOptions, connect};
+use erly_dist::tokio::{AcceptDecision, ConnectOptions, connect};
+use erly_dist::{AsyncAdapter, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
 
 fn shared_readonly_otp_fixture() -> Option<&'static OtpFixture> {
@@ -245,7 +247,7 @@ async fn listener_accept_no_epmd() {
 #[tokio::test]
 async fn bind_adopts_epmd_assigned_creation() {
     use dreamvm_test_support::otp_harness::{EpmdGuard, free_port};
-    use erly_erldist_tokio::{AcceptOptions, bind, connect_at};
+    use erly_dist::tokio::{AcceptOptions, bind, connect_at};
 
     let epmd_port = free_port().expect("free_port: failed to allocate epmd port");
     let _epmd = match EpmdGuard::start(epmd_port) {

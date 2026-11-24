@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
-use erly_dist_pool_tokio::{
+use erly_dist::pool::ReconnectPolicy;
+use erly_dist::pool::tokio::{
     ConnectError, FanOutError, LocalCaller, PeerDownReason, PeerFailure, PeerState, Pool,
     PoolConfig, PoolError, PoolEvent, PoolLayout, SkipReason,
 };
-use erly_dist_pool_types::ReconnectPolicy;
 use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------

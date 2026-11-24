@@ -94,7 +94,7 @@ struct Oracle {
 /// machinery than the three facts it carries.
 fn load_oracle() -> Oracle {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures/r7/takeover_contention.oracle");
+        .join("../dreamvm-test-support/fixtures/r7/takeover_contention.oracle");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read r7 oracle {}: {e}", path.display()));
 

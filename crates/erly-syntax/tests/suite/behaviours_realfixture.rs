@@ -15,9 +15,9 @@ use erly_syntax::behaviours::{FunRef, discover_behaviours, extract_callback_surf
 use erly_syntax::erl_ast::parse_forms;
 
 const GEN_SERVER_BEAM: &[u8] =
-    include_bytes!("../../../dreamvm-test-fixtures/fixtures/otp/gen_server.beam");
+    include_bytes!("../../../dreamvm-test-support/fixtures/otp/gen_server.beam");
 const SUPERVISOR_BEAM: &[u8] =
-    include_bytes!("../../../dreamvm-test-fixtures/fixtures/otp/supervisor.beam");
+    include_bytes!("../../../dreamvm-test-support/fixtures/otp/supervisor.beam");
 const MINIMAL_GEN_SERVER_BEAM: &[u8] = include_bytes!("../fixtures/minimal_gen_server.beam");
 const INCOMPLETE_GEN_SERVER_BEAM: &[u8] = include_bytes!("../fixtures/incomplete_gen_server.beam");
 

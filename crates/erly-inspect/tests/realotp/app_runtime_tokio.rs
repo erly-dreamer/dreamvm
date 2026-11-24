@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
-use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
-use erly_erldist_tokio::DistConnection;
+use dreamvm_test_support::otp_harness::OtpFixture;
+use erly_dist::tokio::DistConnection;
 use erly_inspect::app_runtime::tokio::{
     AppRuntimeClient, AppRuntimeClientError, AppTimeout, ApplicationKey, ApplicationKeyValue,
     ConnectOptions, IntegerOrInfinity, PidOrModule,
@@ -29,7 +29,8 @@ async fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient<DistConnec
     let budget = Duration::from_secs(10);
     let deadline = Instant::now() + budget;
     let opts = connect_options(fixture);
-    let local = fixture.local_identity("app_runtime_tokio_appruntime_tokio_client");
+    let client_name = crate::unique_client_name("app_runtime_tokio");
+    let local = fixture.local_identity(&client_name);
     let peer = fixture.peer_node_name();
     let cookie = fixture.cookie().to_string();
 
@@ -64,14 +65,13 @@ async fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient<DistConnec
 /// Connect, exercise every public method per the DoD.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_runtime_tokio_live_against_real_otp() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("appruntimetokiotest")) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = crate::shared_default_fixture() else {
+        return; // toolchain not available; skip gracefully.
     };
 
     // `connect_to_fixture` retries through the fresh-connection NodeDown race
     // and round-trips one `which_applications()` sentinel before returning.
-    let live = connect_to_fixture(&fixture).await;
+    let live = connect_to_fixture(fixture).await;
 
     // -- which_applications() -> contains kernel and stdlib --
     let apps = live.which_applications().await.expect("which_applications");
