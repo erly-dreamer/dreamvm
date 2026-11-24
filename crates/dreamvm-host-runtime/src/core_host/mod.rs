@@ -27,7 +27,8 @@ pub use homes::{
     CoreAsyncCtx, CoreBirthMonitorReceipt, CoreBootError, CoreBoundaryOutcome, CoreCallFuture,
     CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle,
     CoreProcessSpec, CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome,
-    CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached,
+    CoreSliceBudgetHandle, CoreSlicePolicy, CoreSlicePolicyError, CoreSpawnError, CoreThreadCtx,
+    CoreVm, CoreVmBuilder, CoreVmConfig, DEFAULT_SLICE_REDUCTIONS, decode_from_detached,
     encode_to_detached,
 };
 pub(crate) use homes::{CoreNodeInner, RemoteDest, ReplyRoute, SendRoute};

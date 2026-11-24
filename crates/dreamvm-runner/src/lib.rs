@@ -654,13 +654,18 @@ fn elixir_erl_options_env() -> Vec<String> {
 
 #[cfg(feature = "beam-std")]
 fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
-    if let Some(root) = discover_elixir_root() {
+    if let Some(root) = explicit_env_elixir_root() {
         let lib = elixir_root_lib(&root);
         return elixir_root_flag_pair(&lib);
     }
 
     if has_embedded_elixir {
         let lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT).join("lib");
+        return elixir_root_flag_pair(&lib);
+    }
+
+    if let Some(root) = discover_elixir_root_on_path() {
+        let lib = elixir_root_lib(&root);
         return elixir_root_flag_pair(&lib);
     }
 
@@ -671,6 +676,23 @@ fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
          root."
     );
     Vec::new()
+}
+
+#[cfg(feature = "beam-std")]
+fn explicit_env_elixir_root() -> Option<PathBuf> {
+    let root = std::env::var("DREAM_ELIXIR_ROOT").ok()?;
+    if root.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(root);
+    if p.join("lib").join("elixir").join("ebin").is_dir() {
+        return Some(p);
+    }
+    eprintln!(
+        "dreamvm: DREAM_ELIXIR_ROOT is set but {}/lib/elixir/ebin is not a directory",
+        p.display()
+    );
+    None
 }
 
 #[cfg(feature = "beam-std")]
@@ -690,19 +712,7 @@ fn elixir_root_lib(root: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "beam-std")]
-fn discover_elixir_root() -> Option<PathBuf> {
-    if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
-        let p = PathBuf::from(root);
-        if p.join("lib").join("elixir").join("ebin").is_dir() {
-            return Some(p);
-        }
-        eprintln!(
-            "dreamvm: DREAM_ELIXIR_ROOT is set but {}/lib/elixir/ebin is not a directory",
-            p.display()
-        );
-        return None;
-    }
-
+fn discover_elixir_root_on_path() -> Option<PathBuf> {
     for name in ["elixir", "iex", "mix"] {
         for bin in daemon_cmd::path_candidates(name) {
             let Ok(real) = bin.canonicalize() else {
@@ -848,6 +858,9 @@ pub enum RunnerCommand {
         /// Override the primary log level (`emergency`..`debug`, or `none`/`all`).
         #[arg(long = "log-level", value_name = "LEVEL")]
         log_level: Option<String>,
+        /// Scheduler preemption slice reduction budget (`>= 1` or `"cooperative"`).
+        #[arg(long = "slice-reductions", value_name = "N|cooperative")]
+        slice_reductions: Option<String>,
     },
     /// Validate `dream.toml` or inspect effective 8-rung configuration provenance.
     Config(config_cmd::ConfigArgs),
@@ -1271,6 +1284,7 @@ pub fn dispatch_runner_command(
             config,
             profile,
             log_level,
+            slice_reductions,
         } => {
             let bundle = provider.resolve();
             cmd_run(
@@ -1281,6 +1295,7 @@ pub fn dispatch_runner_command(
                 config,
                 profile,
                 log_level,
+                slice_reductions,
             )
         }
         RunnerCommand::Config(args) => config_cmd::run(args),
@@ -1560,8 +1575,15 @@ fn resolve_vm_config(
     config: Option<&Path>,
     profile: Option<&str>,
     log_level: Option<String>,
+    slice_reductions: Option<String>,
 ) -> Result<dreamvm_config::VmConfig, String> {
-    use dreamvm_config::{CliOverrides, EnvOverrides, VmFlags, resolve};
+    use dreamvm_config::{CliOverrides, EnvOverrides, SlicePolicyConfig, VmFlags, resolve};
+
+    let slice_policy = slice_reductions
+        .as_deref()
+        .map(SlicePolicyConfig::parse)
+        .transpose()
+        .map_err(|e| format!("--slice-reductions: {e}"))?;
 
     let file = daemon_cmd::config::load_dream_toml_for_runtime(
         config,
@@ -1571,6 +1593,7 @@ fn resolve_vm_config(
     .map_err(|e| e.to_string())?;
     let cli = CliOverrides {
         log_level,
+        slice_reductions: slice_policy,
         ..CliOverrides::default()
     };
     let env = EnvOverrides::from_env().map_err(|error| error.to_string())?;
@@ -1629,6 +1652,7 @@ struct RunCodeSources {
 }
 
 #[cfg(feature = "beam-std")]
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     beam_file: PathBuf,
     mfa: &str,
@@ -1637,8 +1661,14 @@ fn cmd_run(
     config: Option<PathBuf>,
     profile: Option<String>,
     log_level: Option<String>,
+    slice_reductions: Option<String>,
 ) -> ExitCode {
-    let vm_config = match resolve_vm_config(config.as_deref(), profile.as_deref(), log_level) {
+    let vm_config = match resolve_vm_config(
+        config.as_deref(),
+        profile.as_deref(),
+        log_level,
+        slice_reductions,
+    ) {
         Ok(cfg) => cfg,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1736,6 +1766,7 @@ fn cmd_run(
         &code_sources.bundle,
         boot_args,
         core_engine::default_engine_mode(),
+        core_engine::core_slice_policy_from_config(vm_config.scheduler.slice_reductions),
     )
 }
 

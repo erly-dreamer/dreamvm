@@ -30,7 +30,10 @@ dedicated BEAM interpreter stacks).
   bootstrap atoms, embedded BEAM support modules (`dreamvm_user_io` from
   [`dreamvm-core-exec`](dreamvm-core-exec.md), `dreamvm_boot`,
   `dreamvm_dist_ac`, and `dreamvm_net_kernel`), and all linked
-  `CoreBifRegistration` entries retained.
+  `CoreBifRegistration` entries retained. `CoreVmConfig::slice_policy`
+  (`CoreSlicePolicy::Preemptive(NonZeroU32)` or `CoreSlicePolicy::Cooperative`),
+  `Vm::slice_budget_handle`, `Vm::set_slice_reductions`, and
+  `Vm::set_slice_policy` configure and live-update preemption slice budgets.
 - `Vm::boot_through_init` boots OTP: it starts `erts_code_purger` and runs
   `erl_init:start(init, BootArgs)`, so OTP's `init:boot/1` runs the boot script,
   `-s`/`-run`/`-eval` and `.erlang`. `dreamvm_boot` is DREAM's boot-time

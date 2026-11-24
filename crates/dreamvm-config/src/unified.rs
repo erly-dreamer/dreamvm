@@ -20,7 +20,8 @@ use serde::de::{self, Deserializer, Visitor};
 use crate::vm_config::{
     BootConfig, BootMode, ClusterConfig, CookieMode, CrashdumpConfig, CrashdumpFormat, DistConfig,
     DistTlsParams, DistTlsVerify, EpmdMode, HealthConfig, LogRotation, LoggingConfig, NativeConfig,
-    NodeNameMode, SchedulerConfig, SecurityConfig, VmConfig, VmFlags, substitute_env_vars,
+    NodeNameMode, SchedulerConfig, SecurityConfig, SlicePolicyConfig, VmConfig, VmFlags,
+    substitute_env_vars,
 };
 
 // ---------------------------------------------------------------------------
@@ -687,6 +688,9 @@ pub struct VmRuntimeTable {
     /// Graceful supervisor drain deadline on `SIGTERM`/`SIGINT` (default `"10s"`).
     #[serde(default)]
     pub shutdown_timeout: Option<DurationSpec>,
+    /// Preemption slice reduction budget (`>= 1` integer or `"cooperative"`, default `4000`).
+    #[serde(default)]
+    pub slice_reductions: Option<SlicePolicyConfig>,
 }
 
 /// `[limits]` section of unified `dream.toml`.
@@ -1481,6 +1485,8 @@ pub struct UnifiedCliOverrides {
     pub shake: Option<TreeShakeMode>,
     /// `-mode interactive|embedded|minimal`.
     pub boot_mode: Option<BootMode>,
+    /// `--slice-reductions <N|cooperative>`.
+    pub slice_reductions: Option<SlicePolicyConfig>,
 }
 
 /// Rung 2: Recognized `DREAM_*` / `ERL_*` / `RELEASE_*` environment variables with source var names.
@@ -1534,6 +1540,8 @@ pub struct UnifiedEnvOverrides {
     pub crashdump_path: Option<(PathBuf, &'static str)>,
     /// `ERL_CRASH_DUMP_SECONDS`.
     pub crashdump_timeout: Option<(DurationSpec, &'static str)>,
+    /// `DREAM_SLICE_REDUCTIONS`.
+    pub slice_reductions: Option<(SlicePolicyConfig, &'static str)>,
 }
 
 impl UnifiedEnvOverrides {
@@ -1773,6 +1781,17 @@ impl UnifiedEnvOverrides {
         } else {
             None
         };
+        let slice_reductions = if let Some(raw) = text("DREAM_SLICE_REDUCTIONS")? {
+            let policy =
+                SlicePolicyConfig::parse(&raw).map_err(|_| UnifiedConfigError::InvalidSetting {
+                    field: "DREAM_SLICE_REDUCTIONS".to_owned(),
+                    value: raw,
+                    expected: "an integer >= 1 or \"cooperative\"",
+                })?;
+            Some((policy, "DREAM_SLICE_REDUCTIONS"))
+        } else {
+            None
+        };
 
         Ok(Self {
             profile,
@@ -1799,6 +1818,7 @@ impl UnifiedEnvOverrides {
             health_bind,
             crashdump_path,
             crashdump_timeout,
+            slice_reductions,
         })
     }
 }
@@ -1883,6 +1903,8 @@ pub struct EffectiveDreamConfig {
     pub shutdown_timeout: DurationSpec,
     /// Code-loading boot mode (`Interactive` by default).
     pub boot_mode: BootMode,
+    /// Preemption slice reduction budget (`Preemptive(4000)` by default).
+    pub slice_reductions: SlicePolicyConfig,
 
     // [limits]
     /// Hard `OriginAlloc` memory ceiling (`None` = unlimited).
@@ -2152,6 +2174,7 @@ impl ResolvedDreamConfig {
                 dirty_cpu_percentages: vm_flags.dirty_cpu_percentages,
                 kernel_poll: vm_flags.kernel_poll,
                 scheduler_bind_type: vm_flags.scheduler_bind_type.clone(),
+                slice_reductions: e.slice_reductions,
             },
             dist: DistConfig {
                 port_range: e.port_range,
@@ -2593,6 +2616,13 @@ pub fn resolve_unified(
         |o| o.vm.shutdown_timeout,
         DurationSpec::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
     );
+    let (slice_reductions, r_slice_reductions) = pick_layered(
+        cli.slice_reductions,
+        env.slice_reductions,
+        &layers,
+        |o| o.vm.slice_reductions,
+        SlicePolicyConfig::default(),
+    );
     let boot_mode = cli.boot_mode.unwrap_or_default();
 
     // -- [limits] --
@@ -2967,6 +2997,7 @@ pub fn resolve_unified(
         async_threads,
         shutdown_timeout,
         boot_mode,
+        slice_reductions,
         max_memory,
         max_processes,
         max_atoms,
@@ -3116,6 +3147,15 @@ pub fn resolve_unified(
             &shutdown_timeout.to_string(),
             r_shutdown,
         ),
+        EffectiveSettingEntry {
+            key: "vm.slice_reductions",
+            display: slice_reductions.to_string(),
+            json: match slice_reductions {
+                SlicePolicyConfig::Preemptive(n) => EffectiveJsonValue::Uint(u64::from(n.get())),
+                SlicePolicyConfig::Cooperative => EffectiveJsonValue::Str("cooperative".to_owned()),
+            },
+            provenance: r_slice_reductions,
+        },
         EffectiveSettingEntry {
             key: "limits.max_memory",
             display: max_memory.map_or_else(|| "unlimited".to_owned(), |b| b.to_string()),
@@ -3939,5 +3979,72 @@ mod tests {
         })
         .unwrap();
         assert_eq!(rt_resolved.active_target, "aarch64-apple-ios");
+    }
+
+    #[test]
+    fn slice_reductions_parses_integers_and_cooperative_and_rejects_zero_or_unknown() {
+        let base_num = UnifiedDreamToml::parse(
+            r#"
+            [vm]
+            slice_reductions = 1000
+            "#,
+        )
+        .unwrap();
+        let res_num = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(base_num),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            res_num.effective.slice_reductions,
+            SlicePolicyConfig::Preemptive(std::num::NonZeroU32::new(1000).unwrap())
+        );
+
+        let base_coop = UnifiedDreamToml::parse(
+            r#"
+            [vm]
+            slice_reductions = "cooperative"
+            "#,
+        )
+        .unwrap();
+        let res_coop = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(base_coop.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            res_coop.effective.slice_reductions,
+            SlicePolicyConfig::Cooperative
+        );
+
+        // Env overrides file; CLI overrides env.
+        let env = UnifiedEnvOverrides::from_lookup(|k| {
+            (k == "DREAM_SLICE_REDUCTIONS").then(|| OsString::from("2500"))
+        })
+        .unwrap();
+        let res_env = resolve_unified(&UnifiedResolveInputs {
+            env,
+            base_file: Some(base_coop),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            res_env.effective.slice_reductions,
+            SlicePolicyConfig::Preemptive(std::num::NonZeroU32::new(2500).unwrap())
+        );
+        assert_eq!(
+            res_env.provenance_of("vm.slice_reductions"),
+            Some(&ConfigRung::Env("DREAM_SLICE_REDUCTIONS"))
+        );
+
+        // Reject 0 and unknown strings.
+        assert!(UnifiedDreamToml::parse("[vm]\nslice_reductions = 0\n").is_err());
+        assert!(UnifiedDreamToml::parse("[vm]\nslice_reductions = \"fast\"\n").is_err());
+        assert!(
+            UnifiedEnvOverrides::from_lookup(|k| {
+                (k == "DREAM_SLICE_REDUCTIONS").then(|| OsString::from("0"))
+            })
+            .is_err()
+        );
     }
 }

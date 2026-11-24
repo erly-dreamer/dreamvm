@@ -426,6 +426,12 @@ pub(super) fn resolve_config(
         }
         fmt
     });
+    let slice_reductions = args
+        .slice_reductions
+        .as_deref()
+        .map(dreamvm_config::SlicePolicyConfig::parse)
+        .transpose()
+        .map_err(|e| DaemonError::usage(format!("--slice-reductions: {e}")))?;
     let explicit = CliOverrides {
         node: args.name.clone(),
         node_name_mode: args.name.as_ref().map(|_| NodeNameMode::Long),
@@ -436,6 +442,7 @@ pub(super) fn resolve_config(
         boot_mode: None,
         health_bind: args.healthz_addr.clone(),
         crashdump_format,
+        slice_reductions,
     };
 
     // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
@@ -927,6 +934,8 @@ pub(crate) fn unified_resolved_to_dream_toml(
     dt.crashdump.format = is_non_default("observability.crashdump.format")
         .then(|| e.crashdump.format.as_str().to_owned());
     dt.scheduler.schedulers = e.schedulers;
+    dt.scheduler.slice_reductions =
+        is_non_default("vm.slice_reductions").then_some(e.slice_reductions);
     dt.scheduler.max_processes =
         is_non_default("limits.max_processes").then_some(e.max_processes as u64);
     dt.scheduler.max_ets_tables = is_non_default("limits.max_ets_tables")

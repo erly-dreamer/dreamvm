@@ -16,10 +16,118 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
+
+/// Default preemption slice reduction budget per scheduler turn (`4000`).
+pub const DEFAULT_SLICE_REDUCTIONS: u32 = 4_000;
+
+/// Preemption slice policy resolved from `[vm] slice_reductions`, `DREAM_SLICE_REDUCTIONS`,
+/// or `--slice-reductions`.
+///
+/// Accepts either a positive integer (`>= 1`, e.g. `4000`) or `"cooperative"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlicePolicyConfig {
+    /// Preempt after `N` reductions per scheduler turn (default `4000`).
+    Preemptive(NonZeroU32),
+    /// Run cooperatively until yield or completion without reduction preemption.
+    Cooperative,
+}
+
+impl Default for SlicePolicyConfig {
+    fn default() -> Self {
+        Self::Preemptive(NonZeroU32::new(DEFAULT_SLICE_REDUCTIONS).expect("4000 is non-zero"))
+    }
+}
+
+impl SlicePolicyConfig {
+    /// Parse `"cooperative"` or an integer `>= 1` fitting in `u32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if `raw` is `"0"`, negative, overflows `u32`,
+    /// or is not `"cooperative"`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed == "cooperative" {
+            return Ok(Self::Cooperative);
+        }
+        let n: u32 = trimmed.parse().map_err(|_| {
+            format!("invalid slice_reductions value `{raw}`: expected an integer >= 1 or \"cooperative\"")
+        })?;
+        let nz = NonZeroU32::new(n).ok_or_else(|| {
+            "invalid slice_reductions value `0`: expected an integer >= 1 or \"cooperative\""
+                .to_owned()
+        })?;
+        Ok(Self::Preemptive(nz))
+    }
+
+    /// Return the configured turn budget (`u32::MAX` for cooperative scheduling).
+    #[must_use]
+    pub const fn turn_budget_or_max(self) -> u32 {
+        match self {
+            Self::Preemptive(n) => n.get(),
+            Self::Cooperative => u32::MAX,
+        }
+    }
+}
+
+impl fmt::Display for SlicePolicyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Preemptive(n) => write!(f, "{}", n.get()),
+            Self::Cooperative => f.write_str("cooperative"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SlicePolicyConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SliceVisitor;
+        impl Visitor<'_> for SliceVisitor {
+            type Value = SlicePolicyConfig;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an integer >= 1 or \"cooperative\"")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let n = u32::try_from(v).map_err(|_| {
+                    E::custom(format!(
+                        "slice_reductions `{v}` exceeds u32::MAX ({})",
+                        u32::MAX
+                    ))
+                })?;
+                let nz = NonZeroU32::new(n).ok_or_else(|| {
+                    E::custom(
+                        "slice_reductions cannot be 0; expected an integer >= 1 or \"cooperative\"",
+                    )
+                })?;
+                Ok(SlicePolicyConfig::Preemptive(nz))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let n = u32::try_from(v).map_err(|_| {
+                    E::custom(format!(
+                        "invalid slice_reductions `{v}`: expected an integer >= 1 or \"cooperative\""
+                    ))
+                })?;
+                let nz = NonZeroU32::new(n).ok_or_else(|| {
+                    E::custom(
+                        "slice_reductions cannot be 0; expected an integer >= 1 or \"cooperative\"",
+                    )
+                })?;
+                Ok(SlicePolicyConfig::Preemptive(nz))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                SlicePolicyConfig::parse(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(SliceVisitor)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // CookieMode: how the daemon handles a missing ~/.erlang.cookie
@@ -756,6 +864,11 @@ pub struct SchedulerConfig {
     /// `scheduler_bindings` in `erlang:system_info/1`. `+sbt` requires support
     /// and topology; `+stbt` tolerates their absence. See [`SchedulerBindType`].
     pub scheduler_bind_type: Option<SchedulerBindType>,
+
+    /// Preemption slice reduction budget per scheduler turn (`slice_reductions`).
+    ///
+    /// Defaults to [`SlicePolicyConfig::Preemptive`] with `4000` reductions.
+    pub slice_reductions: SlicePolicyConfig,
 }
 
 /// Distribution knobs.
@@ -1576,6 +1689,8 @@ pub struct SchedulerTable {
     pub max_processes: Option<u64>,
     /// `max_ets_tables = 65536`.
     pub max_ets_tables: Option<u32>,
+    /// `slice_reductions = 4000` or `"cooperative"`.
+    pub slice_reductions: Option<SlicePolicyConfig>,
 }
 
 /// `[dist]` table.
@@ -2001,6 +2116,8 @@ pub struct EnvOverrides {
     pub release_tmp: Option<String>,
     /// `RELEASE_PROG`, the release launcher name.
     pub release_prog: Option<String>,
+    /// `DREAM_SLICE_REDUCTIONS` -> preemption slice reductions (`>= 1` or `"cooperative"`).
+    pub slice_reductions: Option<SlicePolicyConfig>,
 }
 
 impl EnvOverrides {
@@ -2127,6 +2244,17 @@ impl EnvOverrides {
         let release_root = env_text(&get, "RELEASE_ROOT")?;
         let release_tmp = env_text(&get, "RELEASE_TMP")?;
         let release_prog = env_text(&get, "RELEASE_PROG")?;
+        let slice_reductions = env_text(&get, "DREAM_SLICE_REDUCTIONS")?
+            .map(|value| {
+                SlicePolicyConfig::parse(&value).map_err(|_| {
+                    bad_env(
+                        "DREAM_SLICE_REDUCTIONS",
+                        &value,
+                        "an integer >= 1 or \"cooperative\"",
+                    )
+                })
+            })
+            .transpose()?;
 
         Ok(EnvOverrides {
             node,
@@ -2147,6 +2275,7 @@ impl EnvOverrides {
             release_root,
             release_tmp,
             release_prog,
+            slice_reductions,
         })
     }
 }
@@ -2262,6 +2391,10 @@ pub struct CliOverrides {
     /// Highest precedence; beats `dream.toml [crashdump] format` and the
     /// built-in default (`both`). `None` means the flag was absent.
     pub crashdump_format: Option<CrashdumpFormat>,
+    /// `--slice-reductions <N|cooperative>` -> scheduler preemption slice policy.
+    /// Highest precedence; beats `DREAM_SLICE_REDUCTIONS`, `dream.toml [vm] slice_reductions`,
+    /// and the built-in default (`4000`).
+    pub slice_reductions: Option<SlicePolicyConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2467,6 +2600,11 @@ pub fn resolve(
         dirty_cpu_percentages: vm_flags
             .dirty_cpu_percentages
             .or(defaults.scheduler.dirty_cpu_percentages),
+        slice_reductions: cli
+            .slice_reductions
+            .or(env.slice_reductions)
+            .or(file.scheduler.slice_reductions)
+            .unwrap_or(defaults.scheduler.slice_reductions),
     };
 
     // TLS material comes only from dream.toml (no CLI/env rung -- PEM paths are
@@ -4357,5 +4495,45 @@ mod tests {
         for mode in [BootMode::Interactive, BootMode::Embedded, BootMode::Minimal] {
             assert_eq!(BootMode::parse(mode.as_str()), Some(mode));
         }
+    }
+
+    #[test]
+    fn slice_reductions_resolves_cli_env_file_defaults_and_rejects_invalid() {
+        assert_eq!(
+            SlicePolicyConfig::default(),
+            SlicePolicyConfig::Preemptive(NonZeroU32::new(4000).unwrap())
+        );
+        assert!(SlicePolicyConfig::parse("0").is_err());
+        assert!(SlicePolicyConfig::parse("-1").is_err());
+        assert!(SlicePolicyConfig::parse("never").is_err());
+        assert_eq!(
+            SlicePolicyConfig::parse("cooperative").unwrap(),
+            SlicePolicyConfig::Cooperative
+        );
+
+        let env = EnvOverrides::from_env_with(|k| {
+            (k == "DREAM_SLICE_REDUCTIONS").then(|| OsString::from("cooperative"))
+        })
+        .unwrap();
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(
+            cfg.scheduler.slice_reductions,
+            SlicePolicyConfig::Cooperative
+        );
+
+        let cli = CliOverrides {
+            slice_reductions: Some(SlicePolicyConfig::Preemptive(NonZeroU32::new(500).unwrap())),
+            ..CliOverrides::default()
+        };
+        let cfg_cli = resolve(&cli, &env, &DreamToml::default(), &VmFlags::default());
+        assert_eq!(
+            cfg_cli.scheduler.slice_reductions,
+            SlicePolicyConfig::Preemptive(NonZeroU32::new(500).unwrap())
+        );
     }
 }

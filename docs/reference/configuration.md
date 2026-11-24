@@ -96,6 +96,7 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 | `vm.dirty_cpu_schedulers` | `1..=1024` | matches `schedulers` | Dirty CPU scheduler thread count (`+SDcpu`). |
 | `vm.dirty_io_schedulers` | `1..=1024` | `10` | Dirty I/O scheduler thread count (`+SDio`). |
 | `vm.async_threads` | `1..=1024` | `4` | Tokio worker threads for async Rust process homes. |
+| `vm.slice_reductions` | integer `>= 1` or `"cooperative"` | `4000` | Preemption reduction slice budget per scheduler turn (`"cooperative"` disables reduction preemption). |
 | `vm.shutdown_timeout` | duration (`"10s"`, `"500ms"`) | `"10s"` | Graceful supervisor drain deadline on `SIGTERM` or `SIGINT`. |
 | `limits.max_memory` | byte size (`"2GiB"`, `"512MiB"`, or integer) | unlimited | Hard origin-accounted memory ceiling across heaps, binaries, ETS, atoms, and code. |
 | `limits.max_processes` | integer | `1048576` | Process table limit (`+P`). |
@@ -143,9 +144,10 @@ the base file (`project`, `rust`, `build`, `dev`, `vm`, `limits`, `node`,
 
 `DREAM_CONFIG`, `DREAM_PROFILE`, `DREAM_TARGET`, `DREAM_SCHEDULERS`,
 `DREAM_DIRTY_CPU_SCHEDULERS`, `DREAM_DIRTY_IO_SCHEDULERS`,
-`DREAM_ASYNC_THREADS`, `DREAM_MAX_MEMORY`, `DREAM_MAX_PROCESSES`,
-`DREAM_MAX_ATOMS`, `DREAM_MAX_ETS_TABLES`, `DREAM_MAX_PORTS`, `DREAM_NODE` /
-`RELEASE_NODE` / `RELEASE_DISTRIBUTION`, `DREAM_COOKIE` / `RELEASE_COOKIE`,
-`DREAM_COOKIE_MODE`, `DREAM_EPMD_MODE`, `DREAM_EPMD_ADDRESS`, `ERL_DIST_PORT`,
-`DREAM_LOG_LEVEL`, `DREAM_LOG_FORMAT`, `DREAM_LOG_FILE`,
-`DREAM_HEALTH_BIND`, `ERL_CRASH_DUMP`, and `ERL_CRASH_DUMP_SECONDS`.
+`DREAM_ASYNC_THREADS`, `DREAM_SLICE_REDUCTIONS`, `DREAM_MAX_MEMORY`,
+`DREAM_MAX_PROCESSES`, `DREAM_MAX_ATOMS`, `DREAM_MAX_ETS_TABLES`,
+`DREAM_MAX_PORTS`, `DREAM_NODE` / `RELEASE_NODE` / `RELEASE_DISTRIBUTION`,
+`DREAM_COOKIE` / `RELEASE_COOKIE`, `DREAM_COOKIE_MODE`, `DREAM_EPMD_MODE`,
+`DREAM_EPMD_ADDRESS`, `ERL_DIST_PORT`, `DREAM_LOG_LEVEL`, `DREAM_LOG_FORMAT`,
+`DREAM_LOG_FILE`, `DREAM_HEALTH_BIND`, `ERL_CRASH_DUMP`,
+`ERL_CRASH_DUMP_SECONDS`, `DREAM_NO_BOOT_CACHE`, and `DREAM_NO_EVAL_CACHE`.

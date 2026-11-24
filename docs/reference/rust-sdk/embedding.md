@@ -597,6 +597,33 @@ up to 200 ms for a slot before failing the same way.
 The limit does not apply to Tokio tasks, scheduler fibers, or Tokio's own
 blocking pool.
 
+## Tune scheduler slice preemption
+
+By default, every scheduler turn gives a BEAM process 4 000 reductions before
+preempting it. `VmConfig::slice_reductions` sets an initial positive budget,
+`VmConfig::cooperative_scheduling` disables reduction preemption for pure
+cooperative turns (`u32::MAX` turn budget), and `Node::set_slice_reductions` or
+`Node::set_slice_policy` updates the running VM without restarting:
+
+```rust
+use std::num::NonZeroU32;
+use dreamvm_native::embed::SlicePolicy;
+use dreamvm_native::prelude::*;
+
+let vm = Vm::start_blocking(
+    VmConfig::new().slice_reductions(NonZeroU32::new(500).unwrap()),
+)?;
+let node = vm.node().clone();
+assert_eq!(node.slice_reductions(), NonZeroU32::new(500));
+
+node.set_slice_reductions(NonZeroU32::new(1_000).unwrap())?;
+node.set_slice_policy(SlicePolicy::Cooperative)?;
+assert_eq!(node.slice_budget_handle().load_turn_budget(), u32::MAX);
+
+assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Bound the VM process count
 
 `VmConfig::process_limit` applies one live-process ceiling across the whole VM:

@@ -30,10 +30,16 @@ user-built executables.
     `typer`, `elixir`, `elixirc`, `iex`, `mix`, plus `argv[0]` tool dispatch).
   - Diagnostics and operations (`doctor`, `cluster`, `crashdump`,
     `inspect rustler-compatibility`, and `link`).
-- Tiered native backend selection (`src/core_engine.rs`): Cranelift runtime JIT
-  plus static `.text` AOT binding under feature `jit`, static `.text` AOT-only
-  binding (`0` Cranelift, `0` `memmap2`) under feature `aot`, and pure safe-Rust
-  bytecode interpretation under `beam-core`.
+- Tiered native backend selection (`src/core_engine.rs`) and runtime
+  preemption slice configuration (`--slice-reductions <N|cooperative>`): Cranelift
+  runtime JIT plus static `.text` AOT binding under feature `jit`, static `.text`
+  AOT-only binding (`0` Cranelift, `0` `memmap2`) under feature `aot`, and pure
+  safe-Rust bytecode interpretation under `beam-core`.
+- Automatic private (`0700`) `PrevalidatedBootImage` boot caching
+  (`src/daemon_cmd/boot_cache.rs`, bounded to 8 `.snap` files, `DREAM_NO_BOOT_CACHE=1`
+  opt-out), content-addressed single-`-e` Elixir expression caching
+  (`src/daemon_cmd/eval_cache.rs`, bounded to 128 `.beam` entries, `DREAM_NO_EVAL_CACHE=1`
+  opt-out), and cold-miss parallel module prewarming for standard CLI invocations.
 - Optional binary-level global allocator installation (`alloc-jemalloc` and
   `alloc-mimalloc`) over `dreamvm-core-heap` origin accounting.
 - Optional workstation dev-mode hook registration (`DevModeHooks`) so

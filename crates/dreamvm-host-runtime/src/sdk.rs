@@ -53,8 +53,13 @@ use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::core_host::{
     CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreNodeInner, CoreProcessHandle,
-    CoreProcessSpec, CoreScopeError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm,
-    CoreVmConfig, RemoteDest, ReplyRoute, SendRoute,
+    CoreProcessSpec, CoreScopeError, CoreShutdownOutcome, CoreSliceBudgetHandle, CoreSlicePolicy,
+    CoreSlicePolicyError, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig, RemoteDest,
+    ReplyRoute, SendRoute,
+};
+pub use crate::core_host::{
+    CoreSliceBudgetHandle as SliceBudgetHandle, CoreSlicePolicy as SlicePolicy,
+    CoreSlicePolicyError as SlicePolicyError, DEFAULT_SLICE_REDUCTIONS,
 };
 pub use crate::errors::{
     AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
@@ -7431,6 +7436,48 @@ impl Node {
         self.core.name()
     }
 
+    /// Returns the shared live slice-budget handle for this VM.
+    #[inline]
+    #[must_use]
+    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+        self.core.slice_budget_handle()
+    }
+
+    /// Returns the active preemption slice policy for this VM.
+    #[inline]
+    #[must_use]
+    pub fn slice_policy(&self) -> CoreSlicePolicy {
+        self.core.slice_policy()
+    }
+
+    /// Returns the preemptive slice reduction budget, or `None` when cooperative scheduling is active.
+    #[inline]
+    #[must_use]
+    pub fn slice_reductions(&self) -> Option<std::num::NonZeroU32> {
+        self.core.slice_reductions()
+    }
+
+    /// Dynamically updates the preemptive slice reduction budget for subsequent scheduler turns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSlicePolicyError::VmStopped`] if the VM has already stopped.
+    pub fn set_slice_reductions(
+        &self,
+        reds: std::num::NonZeroU32,
+    ) -> Result<(), CoreSlicePolicyError> {
+        self.core.set_slice_reductions(reds)
+    }
+
+    /// Dynamically updates the scheduler preemption slice policy (`Preemptive(N)` or `Cooperative`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSlicePolicyError::VmStopped`] if the VM has already stopped.
+    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+        self.core.set_slice_policy(policy)
+    }
+
     /// Calls `observer` each time `signal` reaches this process, until the
     /// returned [`SignalTrap`] is dropped.
     ///
@@ -9382,6 +9429,27 @@ impl VmConfig {
     #[must_use]
     pub fn schedulers(mut self, count: usize) -> Self {
         self.core = self.core.schedulers(count);
+        self
+    }
+
+    /// Sets the preemptive reduction slice budget per scheduler turn (`default: 4000`).
+    #[must_use]
+    pub fn slice_reductions(mut self, reds: std::num::NonZeroU32) -> Self {
+        self.core = self.core.slice_reductions(reds);
+        self
+    }
+
+    /// Enables cooperative scheduling (`u32::MAX` turn budget without reduction preemption).
+    #[must_use]
+    pub fn cooperative_scheduling(mut self) -> Self {
+        self.core = self.core.cooperative_scheduling();
+        self
+    }
+
+    /// Configures the scheduler preemption [`CoreSlicePolicy`].
+    #[must_use]
+    pub fn slice_policy(mut self, policy: CoreSlicePolicy) -> Self {
+        self.core = self.core.slice_policy(policy);
         self
     }
 

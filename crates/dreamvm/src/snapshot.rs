@@ -516,10 +516,6 @@ impl PrevalidatedBootImage {
     fn ensure_template(&self) -> Result<&CachedBootTemplate, SnapshotDecodeError> {
         let res = self.template_cache.get_or_init(|| {
             let _ = crate::core_vm::retain_core_bif_registrations();
-            let frozen_atoms = Arc::new(
-                FrozenAtomBase::from_ordered_atoms(&self.atoms)
-                    .map_err(|e| format!("FrozenAtomBase: {e}"))?,
-            );
             let lit_snap = match &self.literal_words {
                 WordsBacking::Static(s) => {
                     dreamvm_core_heap::literal_pool::LiteralSnapshot::from_static_words(s)
@@ -538,19 +534,119 @@ impl PrevalidatedBootImage {
                 ));
             }
             let mut modules_by_id: Vec<Option<Arc<CodeModule>>> = vec![None; self.max_mod_id];
-            for rec in &self.modules {
-                let code_mod = decode_module_meta(
-                    rec.insns.to_code_slice(),
-                    &rec.meta_bytes,
-                    lit_snap.clone(),
-                )
-                .map_err(|e| format!("decode_module_meta(mod_id={}): {e}", rec.mod_id))?;
-                let idx = rec.mod_id as usize;
-                if idx >= modules_by_id.len() {
-                    modules_by_id.resize(idx + 1, None);
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8);
+            let frozen_atoms = if workers > 1 && self.modules.len() >= 16 {
+                let cursor = core::sync::atomic::AtomicUsize::new(0);
+                let mods_ref = self.modules.as_slice();
+                let lit_ref = &lit_snap;
+                let atoms_slice = self.atoms.as_slice();
+                let (frozen_res, batches) = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers - 1);
+                    for _ in 1..workers {
+                        let cursor_ref = &cursor;
+                        handles.push(scope.spawn(
+                            move || -> Result<Vec<(u32, Arc<CodeModule>)>, String> {
+                                let mut local = Vec::with_capacity(mods_ref.len() / workers + 2);
+                                loop {
+                                    let idx = cursor_ref
+                                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                                    let Some(rec) = mods_ref.get(idx) else {
+                                        break;
+                                    };
+                                    let code_mod = decode_module_meta(
+                                        rec.insns.to_code_slice(),
+                                        &rec.meta_bytes,
+                                        lit_ref.clone(),
+                                    )
+                                    .map_err(|e| {
+                                        format!("decode_module_meta(mod_id={}): {e}", rec.mod_id)
+                                    })?;
+                                    local.push((rec.mod_id, Arc::new(code_mod)));
+                                }
+                                Ok(local)
+                            },
+                        ));
+                    }
+                    // Build FrozenAtomBase on the caller thread while workers decode module metadata.
+                    let frozen_res = FrozenAtomBase::from_ordered_atoms(atoms_slice)
+                        .map(Arc::new)
+                        .map_err(|e| format!("FrozenAtomBase: {e}"));
+                    let main_batch = (|| -> Result<Vec<(u32, Arc<CodeModule>)>, String> {
+                        let mut main_batch = Vec::with_capacity(mods_ref.len() / workers + 2);
+                        loop {
+                            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            let Some(rec) = mods_ref.get(idx) else {
+                                break;
+                            };
+                            let code_mod = decode_module_meta(
+                                rec.insns.to_code_slice(),
+                                &rec.meta_bytes,
+                                lit_ref.clone(),
+                            )
+                            .map_err(|e| {
+                                format!("decode_module_meta(mod_id={}): {e}", rec.mod_id)
+                            })?;
+                            main_batch.push((rec.mod_id, Arc::new(code_mod)));
+                        }
+                        Ok(main_batch)
+                    })();
+                    let batches_res = match main_batch {
+                        Err(e) => Err(e),
+                        Ok(main) => {
+                            let mut all = Vec::with_capacity(workers);
+                            all.push(main);
+                            let mut err_opt = None;
+                            for h in handles {
+                                match h.join() {
+                                    Ok(Ok(batch)) => all.push(batch),
+                                    Ok(Err(e)) if err_opt.is_none() => err_opt = Some(e),
+                                    Ok(Err(_)) => {}
+                                    Err(_) if err_opt.is_none() => {
+                                        err_opt = Some(
+                                            "snapshot template decoder worker panicked".to_owned(),
+                                        );
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            match err_opt {
+                                Some(e) => Err(e),
+                                None => Ok(all),
+                            }
+                        }
+                    };
+                    (frozen_res, batches_res)
+                });
+                for (mod_id, code_mod) in batches?.into_iter().flatten() {
+                    let idx = mod_id as usize;
+                    if idx >= modules_by_id.len() {
+                        modules_by_id.resize(idx + 1, None);
+                    }
+                    modules_by_id[idx] = Some(code_mod);
                 }
-                modules_by_id[idx] = Some(Arc::new(code_mod));
-            }
+                frozen_res?
+            } else {
+                let frozen_atoms = Arc::new(
+                    FrozenAtomBase::from_ordered_atoms(&self.atoms)
+                        .map_err(|e| format!("FrozenAtomBase: {e}"))?,
+                );
+                for rec in &self.modules {
+                    let code_mod = decode_module_meta(
+                        rec.insns.to_code_slice(),
+                        &rec.meta_bytes,
+                        lit_snap.clone(),
+                    )
+                    .map_err(|e| format!("decode_module_meta(mod_id={}): {e}", rec.mod_id))?;
+                    let idx = rec.mod_id as usize;
+                    if idx >= modules_by_id.len() {
+                        modules_by_id.resize(idx + 1, None);
+                    }
+                    modules_by_id[idx] = Some(Arc::new(code_mod));
+                }
+                frozen_atoms
+            };
             let static_bins: Vec<Option<Arc<TrackedBinBox>>> = self
                 .boot_bins
                 .iter()
@@ -694,8 +790,7 @@ impl PrevalidatedBootImage {
                     "module id order mismatch".to_owned(),
                 ));
             }
-            let insns = cur.read_insns()?;
-            rec.insns = InsnsBacking::Shared(CodeSlice::from_slice(&insns));
+            rec.insns = InsnsBacking::Shared(cur.read_code_slice_insns()?);
         }
 
         let actor_count = cur.read_u32()? as usize;
@@ -1563,6 +1658,7 @@ impl CoreVm {
             environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 host_pairs.iter().cloned(),
             )),
+            slice_policy: crate::core_vm::CoreSlicePolicy::default(),
         };
         Self::restore_from_snapshot_inner(image, cfg, None)
     }
@@ -2636,16 +2732,20 @@ impl<'a> SnapReader<'a> {
         Ok(out)
     }
 
-    fn read_insns(&mut self) -> Result<Vec<Insn>, SnapshotDecodeError> {
+    fn read_code_slice_insns(&mut self) -> Result<CodeSlice<Insn>, SnapshotDecodeError> {
         let len = self.read_u32()? as usize;
         let bytes = self.take(len.checked_mul(8).ok_or_else(|| {
             SnapshotDecodeError::CorruptPayload("insns length overflow".to_owned())
         })?)?;
-        let mut out = Vec::with_capacity(len);
+        let mut out: Vec<Insn, OriginAlloc<dreamvm_core_heap::origin_alloc::Code>> =
+            Vec::with_capacity_in(
+                len,
+                OriginAlloc::<dreamvm_core_heap::origin_alloc::Code>::new(),
+            );
         for chunk in bytes.as_chunks::<8>().0 {
             out.push(Insn(u64::from_le_bytes(*chunk)));
         }
-        Ok(out)
+        Ok(CodeSlice::from_boxed(out.into_boxed_slice()))
     }
 
     #[inline]

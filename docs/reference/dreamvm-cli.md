@@ -200,6 +200,7 @@ Common options include:
 | `--start APP` | Start an OTP application. Repeat as needed. |
 | `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided. |
 | `--healthz-addr HOST:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
+| `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (also accepted on `run` and tool launchers). |
 | `--check` | Parse configuration and application metadata without starting the node. |
 
 The full command also covers release discovery, code paths, distribution
@@ -253,8 +254,17 @@ for the complete process contract.
 
 ## Use Erlang and Elixir tools
 
-Elixir startup prepares its core modules in parallel. Library modules used
-only by your expression retain ordinary loading on demand.
+On cold cache misses, Erlang and Elixir startup prepares core boot modules in
+parallel, and standard non-distributed runs automatically persist a private
+(`0700`) prevalidated boot snapshot under
+`$XDG_CACHE_HOME/dreamvm/boot-cache/u<uid>/` (falling back to
+`$HOME/.cache/dreamvm/boot-cache/u<uid>/`, bounded to 8 `.snap` files). Repeat
+single-expression `dreamvm elixir -e` commands whose AST compiles cleanly
+without compile-time side effects or warnings also reuse a private
+content-addressed `.beam` cache under `eval-cache/u<uid>/` (bounded to 128
+entries). Set `DREAM_NO_BOOT_CACHE=1` or `DREAM_NO_EVAL_CACHE=1` to bypass
+either cache. Library modules used only by your expression retain ordinary
+loading on demand.
 
 The language-tool commands run the modules included in the selected DREAM
 runtime. They do not shell out to a separately installed Erlang or Elixir

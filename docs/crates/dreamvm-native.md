@@ -96,11 +96,13 @@ home:
   their contexts and replies, and `GenCallFrom`.
 - `embed`: `Vm`, `VmConfig`, `ShutdownOutcome`, `BootError` with its
   `SchedulerRuntimeError`, `BeamBootError`, and `BootExecError` sources,
-  scheduler topology, `ProcessLimit`,
+  scheduler topology, `SlicePolicy`, `SliceBudgetHandle`, `SlicePolicyError`,
+  `DEFAULT_SLICE_REDUCTIONS`, `ProcessLimit`,
   `AtomLimit`, `LimitError`, `BeamEnvironment`,
   child-command policy, and (with `beam`) the runtime and application bundle
   types.
-- `embed::core`: the lower `CoreVm` owner, its config and builder, and (with
+- `embed::core`: the lower `CoreVm` owner, its config and builder,
+  `CoreSlicePolicy`, `CoreSliceBudgetHandle`, `CoreSlicePolicyError`, and (with
   `beam`) `CoreSimVm`, `SnapshotVm`, `PrevalidatedBootImage`,
   `SnapshotCaptureError`, and `SnapshotDecodeError`.
 - `sandbox` (with `beam`): capability-gated multi-tenant isolates and `.rodata`

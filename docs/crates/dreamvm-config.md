@@ -47,7 +47,9 @@ section so typos and misplaced keys fail immediately:
 - `[dev]`: `error_overlay`, `reload_config`, `reload_deps`,
   `restart_on_layout_change`, `strict_reload_types`;
 - `[vm]`: `schedulers`, `dirty_cpu_schedulers`, `dirty_io_schedulers`,
-  `async_threads`, `shutdown_timeout` (human duration `"10s"`, `"500ms"`);
+  `async_threads`, `slice_reductions` (`SlicePolicyConfig`: positive integer
+  `>= 1` or `"cooperative"`, also overridable via `DREAM_SLICE_REDUCTIONS` and
+  `--slice-reductions`), `shutdown_timeout` (human duration `"10s"`, `"500ms"`);
 - `[limits]`: `max_memory` (human byte units `"2GiB"`, `"50MiB"` or integer
   bytes), `max_processes`, `max_atoms`, `max_ets_tables`, `max_ports`,
   `default_max_heap_words`;

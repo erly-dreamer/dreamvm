@@ -20,7 +20,7 @@ use super::dist_bringup::DistBringup;
 use super::*;
 use crate::core_engine::{
     CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured_with_jit_grace,
-    install_core_vm_subsystems,
+    build_core_vm_from_boot_snapshot, install_core_vm_subsystems,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -169,21 +169,112 @@ fn run_core_node_inner(
     let limits = CoreVmLimits {
         process: resolve_process_limit(config.scheduler.max_processes)?,
         atom: resolve_atom_limit(&args, effective_vm_args)?,
+        slice_policy: crate::core_engine::core_slice_policy_from_config(
+            config.scheduler.slice_reductions,
+        ),
     };
     // `dreamvm daemon` is the launcher; the `erl`-family tools arrive with erlexec's flags.
     let daemon = !launch_state.erlexec_prepared;
     let jit_startup_grace = launch_state
         .elixir_cli_startup
         .then(|| Arc::new(AtomicBool::new(true)));
-    let mut vm = build_core_vm_configured_with_jit_grace(
-        mode,
-        scheduler_total,
-        scheduler_online,
-        limits,
-        std::sync::Arc::clone(&environment),
-        jit_startup_grace.clone(),
-    )
-    .map_err(DaemonError::load)?;
+    let CoreInitArgs {
+        mut boot_args,
+        peer_cookies,
+        is_hidden,
+    } = assemble_core_init_args(
+        &args,
+        effective_vm_args,
+        &otp_root_str,
+        boot_bindir(&otp_root_str, &bundle),
+        release_layout.as_ref(),
+        daemon && !args.shell,
+    )?;
+
+    let otp_level = super::config::effective_otp_logger_level(
+        &args,
+        release_layout.as_ref(),
+        effective_vm_args,
+        launch_state.loaded_sys_config.as_deref(),
+    )?;
+    let mut start_apps: Vec<String> = Vec::new();
+    for app in config.boot.start_apps.iter().chain(&args.start) {
+        if !start_apps.contains(app) {
+            start_apps.push(app.clone());
+        }
+    }
+
+    let unicode_stdio = dreamvm::host_locale_is_utf8();
+    let mut cached_boot: Option<boot_cache::BootCacheSelection> = None;
+    let mut restored_image: Option<dreamvm::PrevalidatedBootImage> = None;
+    if config.node.is_none() && config.dist.epmd.is_none() && config.dist.erl_dist_port.is_none() {
+        let mut candidate_boot_args = boot_args.clone();
+        if otp_level.as_deref().unwrap_or("notice") != config.logging.level {
+            insert_before_start_flags(
+                &mut candidate_boot_args,
+                &[
+                    "-kernel".to_owned(),
+                    "logger_level".to_owned(),
+                    config.logging.level.clone(),
+                ],
+            );
+        }
+        let mut flag = vec![
+            "-s".to_owned(),
+            "dreamvm_boot".to_owned(),
+            if daemon { "daemon" } else { "start" }.to_owned(),
+        ];
+        flag.extend(start_apps.iter().cloned());
+        insert_before_start_flags(&mut candidate_boot_args, &flag);
+        candidate_boot_args.splice(0..0, code_server_path_groups(&config.code_paths, &bundle));
+
+        if let Some(sel) = boot_cache::select_boot_cache(
+            &args,
+            &launch_state,
+            &config,
+            release_layout.as_ref(),
+            effective_vm_args,
+            &vm_flags,
+            &env_tuples,
+            &bundle,
+            &candidate_boot_args,
+            unicode_stdio,
+        ) {
+            if let Some(img) = boot_cache::try_load_cached_snapshot(&sel.snap_path) {
+                restored_image = Some(img);
+                cached_boot = Some(sel);
+            } else if let Some(img) =
+                capture_standard_boot_snapshot(sel.profile, &bundle, unicode_stdio)
+            {
+                boot_cache::store_cached_snapshot(&sel.cache_dir, &sel.snap_path, &img);
+                restored_image = Some(img);
+                cached_boot = Some(sel);
+            }
+        }
+    }
+
+    let mut vm = if let Some(ref image) = restored_image {
+        build_core_vm_from_boot_snapshot(
+            image,
+            mode,
+            scheduler_total,
+            scheduler_online,
+            limits,
+            std::sync::Arc::clone(&environment),
+            jit_startup_grace.clone(),
+        )
+        .map_err(DaemonError::load)?
+    } else {
+        build_core_vm_configured_with_jit_grace(
+            mode,
+            scheduler_total,
+            scheduler_online,
+            limits,
+            std::sync::Arc::clone(&environment),
+            jit_startup_grace.clone(),
+        )
+        .map_err(DaemonError::load)?
+    };
     seed_vm_settings(vm.vm_context().settings(), &vm_flags);
     if let Some(bytes) = vm_flags.dist_buf_busy_limit {
         vm.dir().set_dist_buf_busy_limit(bytes as usize);
@@ -198,19 +289,6 @@ fn run_core_node_inner(
         debugger.set_line_breakpoints(line_breakpoints);
     }
     vm.configure_code_path(code_path.clone());
-
-    let CoreInitArgs {
-        mut boot_args,
-        peer_cookies,
-        is_hidden,
-    } = assemble_core_init_args(
-        &args,
-        effective_vm_args,
-        &otp_root_str,
-        boot_bindir(&otp_root_str, &bundle),
-        release_layout.as_ref(),
-        daemon && !args.shell,
-    )?;
 
     let tokio_handle = runtime.handle().clone();
     let break_mode = vm_flags.break_mode;
@@ -349,12 +427,6 @@ fn run_core_node_inner(
     // DREAM's own settings reach OTP as boot arguments. An explicit DREAM log level
     // (`--log-level`, `DREAM_LOG_LEVEL`, `dream.toml`) overrides OTP's sources the way a
     // command-line `-kernel logger_level` overrides `-config`.
-    let otp_level = super::config::effective_otp_logger_level(
-        &args,
-        release_layout.as_ref(),
-        effective_vm_args,
-        launch_state.loaded_sys_config.as_deref(),
-    )?;
     if otp_level.as_deref().unwrap_or("notice") != config.logging.level {
         insert_before_start_flags(
             &mut boot_args,
@@ -369,12 +441,6 @@ fn run_core_node_inner(
     // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dream.toml [boot]
     // start_apps` and `--start` applications, and for `dreamvm daemon` adds the
     // `dream_ring_buffer` logger handler. An `erl`-family tool's log output stays OTP's.
-    let mut start_apps: Vec<String> = Vec::new();
-    for app in config.boot.start_apps.iter().chain(&args.start) {
-        if !start_apps.contains(app) {
-            start_apps.push(app.clone());
-        }
-    }
     let mut flag = vec![
         "-s".to_owned(),
         "dreamvm_boot".to_owned(),
@@ -416,17 +482,42 @@ fn run_core_node_inner(
 
     let (init_flags, plain_args) = init_flag_groups(&boot_args);
     vm.set_init_args(init_flags, plain_args);
-    prewarm_boot_and_elixir_modules(
-        &vm,
-        &code_path,
-        &otp_root_str,
-        &boot_args,
-        launch_state.elixir_cli_startup
-            && effective_vm_args.is_none()
-            && config.code_paths.is_empty(),
-    );
-    vm.boot_through_init(&boot_args)
-        .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
+    if let Some(sel) = cached_boot {
+        let raw_flags_etf = boot_cache::raw_flags_to_etf(&sel.parsed.raw_flags);
+        let plain_bins_etf = boot_cache::plain_args_to_etf(&sel.parsed.plain_args);
+        match sel.profile {
+            boot_cache::BootCacheProfile::Elixir => {
+                let eval_plan = eval_cache::plan_elixir_eval_cache(&bundle, &sel.parsed.plain_args);
+                let eval_etf = eval_cache::eval_plan_to_etf(eval_plan);
+                let _ = vm.spawn_background_beam_mfa(
+                    "dreamvm_boot",
+                    "run_cached_elixir",
+                    &[raw_flags_etf, plain_bins_etf, eval_etf],
+                );
+            }
+            boot_cache::BootCacheProfile::Otp => {
+                let user_instructions = sel.parsed.start_instructions.get(1..).unwrap_or(&[]);
+                let instrs_etf = boot_cache::erl_instructions_to_etf(user_instructions);
+                let _ = vm.spawn_background_beam_mfa(
+                    "dreamvm_boot",
+                    "run_cached_erl",
+                    &[raw_flags_etf, plain_bins_etf, instrs_etf],
+                );
+            }
+        }
+    } else {
+        prewarm_boot_and_elixir_modules(
+            &vm,
+            &code_path,
+            &otp_root_str,
+            &boot_args,
+            launch_state.elixir_cli_startup
+                && effective_vm_args.is_none()
+                && config.code_paths.is_empty(),
+        );
+        vm.boot_through_init(&boot_args)
+            .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
+    }
 
     let seeds: Vec<NodeName> = config
         .cluster
@@ -1484,7 +1575,7 @@ pub(super) fn resolved_async_threads(
         return Ok(otp_async_threads_from_env(configured));
     }
     if !is_daemon && !is_distributed {
-        return Ok(2.min(std::thread::available_parallelism().map_or(1, usize::from)));
+        return Ok(1);
     }
     Ok(1)
 }
@@ -1496,17 +1587,37 @@ const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
     "Elixir.Enum",
     "Elixir.Kernel",
     "erl_scan",
+    "erl_eval",
+    "erl_lint",
+    "erl_parse",
+    "erl_features",
+    "erl_bits",
+    "erl_posix_msg",
     "elixir_tokenizer",
     "epp",
     "string",
     "Elixir.Code",
+    "Elixir.Code.Normalizer",
+    "Elixir.Code.Identifier",
     "Elixir.Kernel.CLI",
     "elixir_config",
     "elixir_sup",
     "elixir_code_server",
+    "elixir_compiler",
+    "elixir_module",
+    "elixir_def",
+    "elixir_fn",
+    "elixir_import",
+    "elixir_locals",
+    "elixir_lexical",
+    "elixir_quote",
     "elixir_erl",
+    "elixir_erl_compiler",
     "elixir_erl_pass",
     "elixir_erl_var",
+    "elixir_erl_try",
+    "elixir_bitstring",
+    "elixir_map",
     "elixir_dispatch",
     "elixir_env",
     "elixir_utils",
@@ -1514,36 +1625,42 @@ const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
     "elixir_aliases",
     "elixir_rewrite",
     "Elixir.Application",
-    "Elixir.Supervisor",
-    "Elixir.Supervisor.Default",
+    "Elixir.Atom",
     "Elixir.Keyword",
     "Elixir.Access",
     "Elixir.Map",
+    "Elixir.List",
     "Elixir.List.Chars",
+    "Elixir.List.Chars.List",
+    "Elixir.List.Chars.BitString",
+    "Elixir.Tuple",
+    "Elixir.String",
+    "Elixir.String.Chars",
+    "Elixir.String.Chars.Atom",
+    "Elixir.String.Chars.BitString",
+    "Elixir.String.Chars.Integer",
+    "Elixir.String.Chars.List",
+    "Elixir.String.Tokenizer",
+    "Elixir.Process",
+    "Elixir.Exception",
+    "Elixir.Macro",
+    "Elixir.Macro.Env",
     "Elixir.System",
     "Elixir.IO",
     "Elixir.Logger",
     "Elixir.Logger.App",
     "Elixir.Logger.Formatter",
     "Elixir.Logger.Utils",
-    "Elixir.Regex",
-    "re",
     "ordsets",
     "eval_bits",
     "erl_anno",
     "erl_internal",
     "elixir",
-    "Elixir.Macro.Env",
-    "Elixir.String.Tokenizer",
-    "Elixir.List.Chars.List",
     "logger_proxy",
     "logger_olp",
-    "queue",
-    "proplists",
+    "io_lib",
+    "io_lib_format",
     "os",
-    "peer",
-    "beam_lib",
-    "Elixir.Module.ParallelChecker",
     "elixir_clauses",
     "elixir_erl_clauses",
     "elixir_erl_for",
@@ -1616,6 +1733,269 @@ fn parse_no_dot_primload_modules(script: &str, out: &mut Vec<String>) {
     }
 }
 
+const SNAPSHOT_ELIXIR_EVAL_MODULES: &[&str] = &[
+    "Elixir.Kernel.CLI",
+    "Elixir.Code",
+    "Elixir.IO",
+    "Elixir.System",
+    "Elixir.String",
+    "Elixir.String.Chars",
+    "Elixir.String.Chars.Atom",
+    "Elixir.String.Chars.BitString",
+    "Elixir.String.Chars.Integer",
+    "Elixir.String.Chars.List",
+    "Elixir.List.Chars.BitString",
+    "Elixir.Enum",
+    "Elixir.Exception",
+    "eval_bits",
+];
+
+const SNAPSHOT_OTP_CLI_MODULES: &[&str] = &[
+    "erl_eval",
+    "erl_scan",
+    "erl_parse",
+    "io_lib",
+    "io_lib_format",
+];
+
+fn prewarm_module_list_parallel(vm: &dreamvm::CoreVm, code_path: &CodePath, mods: &[&str]) {
+    let max_workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut resolved_cows: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(mods.len());
+    let atoms = vm.atoms();
+    let cs = vm.code_server();
+    for &mod_name in mods {
+        if atoms
+            .lookup(mod_name)
+            .and_then(|id| cs.active_id_of(id))
+            .is_some()
+        {
+            continue;
+        }
+        if let Ok(Some((_, bytes))) = code_path.resolve_module_name_cow(mod_name) {
+            resolved_cows.push(bytes);
+        }
+    }
+    if resolved_cows.is_empty() {
+        return;
+    }
+    let options = cs.load_options();
+    if max_workers <= 1 || resolved_cows.len() < 8 {
+        let loaded: Vec<_> = resolved_cows
+            .iter()
+            .filter_map(|cow| {
+                dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options).ok()
+            })
+            .collect();
+        cs.insert_prelowered_modules(options, loaded);
+        return;
+    }
+    let workers = (resolved_cows.len() / 8).clamp(2, max_workers.min(8));
+    let cursor = core::sync::atomic::AtomicUsize::new(0);
+    let slices_ref = resolved_cows.as_slice();
+    let batches: Vec<Vec<dreamvm_core_code::CodeModule>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            let cursor_ref = &cursor;
+            handles.push(scope.spawn(move || {
+                dreamvm_alloc::use_thread_caches();
+                let mut local = Vec::with_capacity(slices_ref.len() / workers + 2);
+                loop {
+                    let idx = cursor_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let Some(cow) = slices_ref.get(idx) else {
+                        break;
+                    };
+                    if let Ok(m) =
+                        dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options)
+                    {
+                        local.push(m);
+                    }
+                }
+                local
+            }));
+        }
+        let mut main_batch = Vec::with_capacity(slices_ref.len() / workers + 2);
+        loop {
+            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let Some(cow) = slices_ref.get(idx) else {
+                break;
+            };
+            if let Ok(m) =
+                dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options)
+            {
+                main_batch.push(m);
+            }
+        }
+        let mut all = Vec::with_capacity(workers);
+        all.push(main_batch);
+        for h in handles {
+            if let Ok(v) = h.join() {
+                all.push(v);
+            }
+        }
+        all
+    });
+    cs.insert_prelowered_modules(options, batches.into_iter().flatten());
+}
+
+const OTP_CLI_PREWARM_COHORT: &[&str] = &[
+    "erl_eval",
+    "erl_scan",
+    "erl_parse",
+    "erl_lint",
+    "erl_features",
+    "erl_bits",
+    "erl_anno",
+    "erl_internal",
+    "io_lib",
+    "io_lib_format",
+    "io_lib_pretty",
+    "os",
+    "filelib",
+    "filename",
+    "shell",
+    "unicode_util",
+    "string",
+];
+
+fn capture_standard_boot_snapshot(
+    profile: boot_cache::BootCacheProfile,
+    bundle: &RuntimeBundle,
+    unicode_stdio: bool,
+) -> Option<dreamvm::PrevalidatedBootImage> {
+    let otp = bundle.otp_archive()?.clone();
+    let bindir = boot_bindir(EMBEDDED_OTP_ROOT, bundle)
+        .to_string_lossy()
+        .into_owned();
+    let mut capture_boot_args = Vec::new();
+    let mut entries = otp.lib_ebin_dirs();
+    if profile == boot_cache::BootCacheProfile::Elixir {
+        let elixir = bundle.elixir_archive()?;
+        let elx_ebins = elixir.lib_ebin_dirs();
+        capture_boot_args.push("-pa".to_owned());
+        capture_boot_args.extend(elx_ebins.iter().map(|p| p.to_string_lossy().into_owned()));
+        for ebin in elx_ebins {
+            if !entries.contains(&ebin) {
+                entries.push(ebin);
+            }
+        }
+    }
+    if !entries.iter().any(|p| p.as_os_str() == ".") {
+        entries.push(PathBuf::from("."));
+    }
+
+    let mut code_path = CodePath::new();
+    code_path.set_path(entries);
+    code_path.add_embedded_archive(otp);
+    bundle.register_archives(&mut code_path);
+
+    capture_boot_args.extend([
+        "-root".to_owned(),
+        EMBEDDED_OTP_ROOT.to_owned(),
+        "-bindir".to_owned(),
+        bindir,
+        "-progname".to_owned(),
+        "erl".to_owned(),
+        "-home".to_owned(),
+        "/".to_owned(),
+        "-noshell".to_owned(),
+        "-noinput".to_owned(),
+        "-boot".to_owned(),
+        "no_dot_erlang".to_owned(),
+    ]);
+    if profile == boot_cache::BootCacheProfile::Elixir {
+        let elixir_lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)
+            .join("lib")
+            .to_string_lossy()
+            .into_owned();
+        let elixir_ebin = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)
+            .join("lib")
+            .join("elixir")
+            .join("ebin")
+            .to_string_lossy()
+            .into_owned();
+        capture_boot_args.extend([
+            "-elixir_root".to_owned(),
+            elixir_lib,
+            "-pa".to_owned(),
+            elixir_ebin,
+        ]);
+    }
+    capture_boot_args.extend([
+        "-s".to_owned(),
+        "dreamvm_boot".to_owned(),
+        "snapshot_barrier".to_owned(),
+        match profile {
+            boot_cache::BootCacheProfile::Otp => "otp",
+            boot_cache::BootCacheProfile::Elixir => "elixir",
+        }
+        .to_owned(),
+    ]);
+
+    let cfg = dreamvm::CoreVmConfig {
+        schedulers: 1,
+        multi_threaded: false,
+        max_turns: 1_000_000,
+        unicode_stdio,
+        seed: 0x5EED_C0DE_2912,
+        process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
+        atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
+        environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(std::ffi::OsString, std::ffi::OsString)>(),
+        )),
+        slice_policy: dreamvm::CoreSlicePolicy::default(),
+    };
+    let mut vm = CoreVm::with_config(cfg);
+    vm.configure_code_path(code_path.clone());
+    if vm.preload_boot_support_modules().is_err() {
+        return None;
+    }
+    for (bytes, label) in [
+        (dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam"),
+        (
+            dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
+            "dreamvm_native.beam",
+        ),
+        (
+            dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
+            "dreamvm_debug.beam",
+        ),
+        (
+            dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM,
+            "dreamvm_sim.beam",
+        ),
+    ] {
+        if vm.load_bytes(bytes, label).is_err() {
+            return None;
+        }
+    }
+
+    let (init_flags, plain_args) = init_flag_groups(&capture_boot_args);
+    vm.set_init_args(init_flags, plain_args);
+    prewarm_module_list_parallel(
+        &vm,
+        &code_path,
+        match profile {
+            boot_cache::BootCacheProfile::Otp => SNAPSHOT_OTP_CLI_MODULES,
+            boot_cache::BootCacheProfile::Elixir => SNAPSHOT_ELIXIR_EVAL_MODULES,
+        },
+    );
+    vm.enable_real_time_clock();
+    if vm.boot_through_init(&capture_boot_args).is_err() {
+        return None;
+    }
+    match vm.run_scheduled_etf("dreamvm_boot", "await_snapshot_ready", &[]) {
+        Ok(dreamvm::CoreExecOutcome::Value(_)) => {}
+        _ => return None,
+    }
+    match vm.capture_snapshot_before_listen() {
+        Ok(image) => Some(image),
+        Err(err) => {
+            tracing::debug!(error = %err, "standard boot snapshot capture skipped");
+            None
+        }
+    }
+}
+
 fn prewarm_boot_and_elixir_modules(
     vm: &dreamvm::CoreVm,
     code_path: &dreamvm_core_code::CodePath,
@@ -1631,8 +2011,8 @@ fn prewarm_boot_and_elixir_modules(
         return;
     }
 
-    let mut wanted: Vec<String> = Vec::with_capacity(224);
-    let mut seen = std::collections::HashSet::with_capacity(256);
+    let mut wanted: Vec<String> = Vec::with_capacity(240);
+    let mut seen = std::collections::HashSet::with_capacity(280);
 
     if boot_uses_standard_clean_script(boot_args) {
         let script_rel = format!(
@@ -1656,6 +2036,11 @@ fn prewarm_boot_and_elixir_modules(
                 if seen.insert(m.clone()) {
                     wanted.push(m);
                 }
+            }
+        }
+        for &m in OTP_CLI_PREWARM_COHORT {
+            if seen.insert(m.to_owned()) {
+                wanted.push(m.to_owned());
             }
         }
     }

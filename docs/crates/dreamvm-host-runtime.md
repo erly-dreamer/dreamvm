@@ -42,7 +42,12 @@ still selects the native pool, and BEAM operations then report
   (`src/core_host/homes.rs`). Its defaults are node `nonode@nohost` with
   creation 0, two schedulers, 16 thread homes with a 200 ms permit wait, a 2 s
   drain timeout, a snapshot of the host environment, and OTP's default process
-  and atom limits. `thread_ceiling(n)` also makes a saturated thread pool
+  and atom limits. `slice_reductions(NonZeroU32)`, `cooperative_scheduling()`, and
+  `slice_policy(SlicePolicy)` configure scheduler reduction preemption on
+  `VmConfig`, while `Node::slice_policy`, `Node::slice_reductions`,
+  `Node::set_slice_reductions`, `Node::set_slice_policy`, and
+  `Node::slice_budget_handle` allow lock-free live updates (`SlicePolicyError::VmStopped`
+  after shutdown). `thread_ceiling(n)` also makes a saturated thread pool
   refuse at once. `ProcessLimit` and `AtomLimit` take `erl +P` and `+t`
   ranges and rounding. `os_signals(true)` claims the process's OS signals for
   this VM; only one VM may hold them. `tokio_handle` lends an application

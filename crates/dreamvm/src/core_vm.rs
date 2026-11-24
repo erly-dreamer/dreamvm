@@ -8,7 +8,9 @@
 //! non-interactive kernel I/O (`user`, `standard_error`, `init`, `user_drv`),
 //! and optional native compilation via [`CoreJitBackend`].
 
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use dreamvm_core_actor::DetachedTerm;
@@ -36,9 +38,29 @@ use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, 
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
 
 use dreamvm_core_exec::DREAMVM_USER_IO_BEAM;
+use sha2::{Digest as _, Sha256};
 const DREAMVM_BOOT_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot.beam");
 const DREAMVM_DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.beam");
 const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_kernel.beam");
+
+/// Returns a deterministic SHA-256 fingerprint over all embedded boot-support `.beam` blobs
+/// preloaded by [`CoreVm::preload_boot_support_modules`].
+#[must_use]
+pub fn boot_support_modules_fingerprint() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for blob in [
+        DREAMVM_USER_IO_BEAM,
+        DREAMVM_BOOT_BEAM,
+        #[cfg(feature = "logging")]
+        dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
+        DREAMVM_DIST_AC_BEAM,
+        DREAMVM_NET_KERNEL_BEAM,
+    ] {
+        hasher.update((blob.len() as u64).to_le_bytes());
+        hasher.update(blob);
+    }
+    hasher.finalize().into()
+}
 
 /// Retains all linked `CoreBifRegistration` slices across peripheral BIF crates.
 pub fn retain_core_bif_registrations() -> usize {
@@ -127,6 +149,232 @@ pub trait CoreJitBackend: Send + Sync {
         let _ = reduction_budget;
         None
     }
+
+    /// Returns a per-worker BEAM runner factory backed by a live [`CoreSliceBudgetHandle`].
+    ///
+    /// Defaults to [`Self::multi_pool_beam_factory`] with the handle's current budget.
+    fn multi_pool_beam_factory_with_handle(
+        &self,
+        slice_budget: CoreSliceBudgetHandle,
+    ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
+        self.multi_pool_beam_factory(slice_budget.load_turn_budget())
+    }
+}
+
+/// Default preemption slice reduction budget per scheduler turn (`4000`).
+pub const DEFAULT_SLICE_REDUCTIONS: u32 = dreamvm_core_actor::CONTEXT_REDS;
+
+/// Per-VM scheduler preemption slice policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreSlicePolicy {
+    /// Preempt BEAM processes after `N` reductions per turn (default `4000`).
+    Preemptive(NonZeroU32),
+    /// Run cooperatively until yield, wait, exit, or halt (`u32::MAX` turn budget).
+    Cooperative,
+}
+
+impl Default for CoreSlicePolicy {
+    fn default() -> Self {
+        Self::Preemptive(NonZeroU32::new(DEFAULT_SLICE_REDUCTIONS).expect("4000 is non-zero"))
+    }
+}
+
+impl CoreSlicePolicy {
+    /// Returns `true` when cooperative scheduling is selected.
+    #[must_use]
+    pub const fn is_cooperative(self) -> bool {
+        matches!(self, Self::Cooperative)
+    }
+
+    /// Returns the turn reduction budget (`u32::MAX` for cooperative scheduling).
+    #[must_use]
+    pub const fn turn_budget_or_max(self) -> u32 {
+        match self {
+            Self::Preemptive(n) => n.get(),
+            Self::Cooperative => u32::MAX,
+        }
+    }
+
+    #[inline]
+    const fn as_encoded_u32(self) -> u32 {
+        match self {
+            Self::Preemptive(n) => n.get(),
+            Self::Cooperative => 0,
+        }
+    }
+}
+
+/// Thread-safe live handle governing scheduler preemption slice reductions (`0` = cooperative).
+#[derive(Clone, Debug)]
+pub struct CoreSliceBudgetHandle {
+    raw: Arc<AtomicU32>,
+}
+
+impl Default for CoreSliceBudgetHandle {
+    fn default() -> Self {
+        Self::new(CoreSlicePolicy::default())
+    }
+}
+
+impl CoreSliceBudgetHandle {
+    /// Creates a new handle initialized from `policy`.
+    #[must_use]
+    pub fn new(policy: CoreSlicePolicy) -> Self {
+        Self {
+            raw: Arc::new(AtomicU32::new(policy.as_encoded_u32())),
+        }
+    }
+
+    /// Loads the effective reduction budget for a single scheduler turn (`u32::MAX` when cooperative).
+    #[inline]
+    #[must_use]
+    pub fn load_turn_budget(&self) -> u32 {
+        let v = self.raw.load(Ordering::Relaxed);
+        if v == 0 { u32::MAX } else { v }
+    }
+
+    /// Returns the active [`CoreSlicePolicy`].
+    #[inline]
+    #[must_use]
+    pub fn policy(&self) -> CoreSlicePolicy {
+        NonZeroU32::new(self.raw.load(Ordering::Relaxed))
+            .map_or(CoreSlicePolicy::Cooperative, CoreSlicePolicy::Preemptive)
+    }
+
+    /// Updates the live slice policy.
+    #[inline]
+    pub fn store_policy(&self, policy: CoreSlicePolicy) {
+        self.raw.store(policy.as_encoded_u32(), Ordering::Relaxed);
+    }
+
+    /// Updates the live preemptive reduction budget.
+    #[inline]
+    pub fn set_reductions(&self, reds: NonZeroU32) {
+        self.raw.store(reds.get(), Ordering::Relaxed);
+    }
+}
+
+/// Errors produced when configuring or updating a VM's [`CoreSlicePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CoreSlicePolicyError {
+    /// Cooperative scheduling cannot be combined with a finite-fuel sandboxed isolate.
+    #[error("cooperative scheduling is incompatible with a sandboxed isolate's finite fuel budget")]
+    CooperativeUnsupportedInIsolate,
+    /// The target VM has already stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+}
+
+/// Builds a `MultiSchedulerPool` interpreter runner that reads `slice_budget` live on every turn.
+#[doc(hidden)]
+#[must_use]
+pub fn make_live_interp_beam_factory(
+    slice_budget: CoreSliceBudgetHandle,
+    initial_pool_budget: u32,
+) -> dreamvm_core_exec::cluster::CustomBeamFactory {
+    Arc::new(move || {
+        use dreamvm_core_actor::{
+            Actor, ExecutionHome, LocalTimerWheel, OutboundMsg, PidSlotDirectory, TurnOutcome,
+            XRegFile,
+        };
+        use dreamvm_core_code::{CodeServer, FAULT_BAD_PC, NUM_F_REGS};
+        use dreamvm_core_exec::cluster::KernelTurnCtx;
+        use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr_tracked};
+
+        let slice_budget = slice_budget.clone();
+        Box::new(
+            move |actor: &mut Actor,
+                  cs: &CodeServer,
+                  atoms: &AtomTable,
+                  dir: &PidSlotDirectory,
+                  xregs: &mut XRegFile,
+                  fregs: &mut [f64; NUM_F_REGS],
+                  timer_wheel: &mut LocalTimerWheel,
+                  outbox: &mut Vec<OutboundMsg>,
+                  events: &mut Vec<dreamvm_core_exec::cluster::KernelTurnEvent>,
+                  terminate_self: &mut Option<DetachedTerm>,
+                  default_young_cap: usize,
+                  default_old_cap: usize|
+                  -> TurnOutcome {
+                let current_budget = slice_budget.load_turn_budget();
+                let billed_before = initial_pool_budget.saturating_sub(actor.hot.reds);
+                actor.hot.reds = current_budget.saturating_sub(billed_before);
+                let start_reds = actor.hot.reds;
+
+                let mut osr_yielded = false;
+                let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                    return TurnOutcome::fault(FAULT_BAD_PC);
+                };
+                let Some(active_mod) = cs.get_by_id(beam.active_mod_id) else {
+                    return TurnOutcome::fault(FAULT_BAD_PC);
+                };
+                let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
+                let mut active_id = beam.active_mod_id;
+                let mut env = InterpTurnEnv {
+                    raising_bif: None,
+                    self_pid: actor.hot.pid,
+                    regs: xregs.regs(),
+                    x_window,
+                    fregs,
+                    pc: &mut actor.hot.pc,
+                    reductions_left: &mut actor.hot.reds,
+                    msg_head: &mut actor.hot.msg_head,
+                    save_cursor: &mut actor.hot.save_cursor,
+                    prio_save_cursor: &mut actor.hot.prio_save_cursor,
+                    heap: &mut actor.exec.heap,
+                    gc_reductions: &mut actor.exec.gc_reductions,
+                    mailbox: &mut actor.exec.mailbox,
+                    cold_suspended: &mut actor.exec.cold_suspended,
+                    call_frames: &mut beam.call_frames,
+                    catch_frames: &mut beam.catch_frames,
+                    saved_words: &mut beam.saved_words,
+                    young_stack_watermark: &mut beam.young_stack_watermark,
+                    ic_table: &mut beam.ic_table,
+                    module: active_mod,
+                    active_mod_id: &mut active_id,
+                    code_server: Some(cs),
+                    atoms: Some(atoms),
+                    timer_wheel,
+                    outbox,
+                };
+                let mut kctx = KernelTurnCtx {
+                    dir,
+                    gates: &mut actor.hot.gates,
+                    trap_exit: &mut actor.hot.trap_exit,
+                    links: &mut actor.exec.links,
+                    monitored_by: &actor.exec.monitors,
+                    events,
+                    terminate_self: None,
+                    default_young_cap,
+                    default_old_cap,
+                    total_reds_base: actor.hot.total_reds,
+                    turn_budget: current_budget,
+                    answering_for_rust_home: false,
+                };
+                let out = run_turn_with_kernel_osr_tracked(
+                    &mut env,
+                    Some(&mut kctx),
+                    false,
+                    &mut osr_yielded,
+                );
+                let x_window = env.x_window;
+                *terminate_self = kctx.terminate_self;
+                beam.active_mod_id = active_id;
+                if let Some(cur_arc) = cs.get_arc_by_id(active_id)
+                    && !Arc::ptr_eq(&beam.module, cur_arc)
+                {
+                    beam.module = Arc::clone(cur_arc);
+                }
+                xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+                actor.hot.young_top = actor.exec.heap.young_top as u32;
+                actor.hot.y_top = beam.saved_words.len() as u32;
+                let used = start_reds.saturating_sub(actor.hot.reds);
+                actor.hot.reds =
+                    initial_pool_budget.saturating_sub(billed_before.saturating_add(used));
+                out
+            },
+        )
+    })
 }
 
 /// Live and peak byte counts reported by `OriginAlloc` across runtime categories.
@@ -199,6 +447,8 @@ pub struct CoreVmConfig {
     /// The VM's environment table: what `os:getenv/1` reads, `os:putenv/2`
     /// writes, and every child process starts from.
     pub environment: Arc<dreamvm_resources::env_store::EnvStore>,
+    /// Per-VM scheduler preemption slice policy (`Preemptive(4000)` by default).
+    pub slice_policy: CoreSlicePolicy,
 }
 
 impl Default for CoreVmConfig {
@@ -213,6 +463,7 @@ impl Default for CoreVmConfig {
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
             environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+            slice_policy: CoreSlicePolicy::default(),
         }
     }
 }
@@ -286,6 +537,9 @@ pub enum CoreVmError {
         /// Configured turn cap.
         max_turns: usize,
     },
+    /// Invalid or incompatible slice preemption policy configuration.
+    #[error(transparent)]
+    SlicePolicy(#[from] CoreSlicePolicyError),
 }
 
 /// Reduction and idle-wait budget for [`CoreVm::run_scheduled_etf_bounded`].
@@ -371,6 +625,8 @@ pub struct CoreVm {
     subsystems: Arc<CoreVmSubsystems>,
     jit_backend: Option<Box<dyn CoreJitBackend>>,
     config: CoreVmConfig,
+    slice_budget: CoreSliceBudgetHandle,
+    initial_multi_slice_budget: u32,
     kernel_io_ready: bool,
     os_signals: Option<dreamvm_os_signal::OsSignalOwner>,
     isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
@@ -548,13 +804,15 @@ impl CoreVm {
         #[cfg(feature = "ets")]
         let ets_guard =
             dreamvm_ets::core_rehost::bind_core_ets_registry(&cs.ets, Arc::clone(&ets_registry));
+        let slice_budget = CoreSliceBudgetHandle::new(config.slice_policy);
+        let initial_multi_slice_budget = slice_budget.load_turn_budget();
         let sched_count = config.schedulers.max(1);
         let (cluster, dir) = if config.multi_threaded && sched_count > 1 {
             let pool = MultiSchedulerPool::new(
                 sched_count,
                 cs,
                 Arc::clone(&atoms),
-                dreamvm_core_actor::CONTEXT_REDS,
+                initial_multi_slice_budget,
             );
             let d = Arc::clone(&pool.dir);
             (CoreClusterBackend::Multi(pool), d)
@@ -673,6 +931,8 @@ impl CoreVm {
             subsystems,
             jit_backend: None,
             config,
+            slice_budget,
+            initial_multi_slice_budget,
             kernel_io_ready: false,
             os_signals: None,
             isolate_state,
@@ -787,6 +1047,8 @@ impl CoreVm {
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
         ));
 
+        let slice_budget = CoreSliceBudgetHandle::new(config.slice_policy);
+        let initial_multi_slice_budget = slice_budget.load_turn_budget();
         Self {
             cluster,
             dir,
@@ -807,6 +1069,8 @@ impl CoreVm {
             subsystems,
             jit_backend: None,
             config,
+            slice_budget,
+            initial_multi_slice_budget,
             kernel_io_ready,
             os_signals: None,
             isolate_state,
@@ -1011,12 +1275,66 @@ impl CoreVm {
         self.shared_cs.set_local_vm_identity(vm_id);
     }
 
+    /// Returns the shared live slice-budget handle for this VM.
+    #[must_use]
+    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+        self.slice_budget.clone()
+    }
+
+    /// Returns the active preemption slice policy for this VM.
+    #[must_use]
+    pub fn slice_policy(&self) -> CoreSlicePolicy {
+        self.slice_budget.policy()
+    }
+
+    /// Dynamically updates the preemptive slice reduction budget for subsequent scheduler turns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSlicePolicyError`] if the update is incompatible with the VM profile.
+    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), CoreSlicePolicyError> {
+        self.set_slice_policy(CoreSlicePolicy::Preemptive(reds))
+    }
+
+    /// Dynamically updates the scheduler slice policy (`Preemptive(N)` or `Cooperative`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreSlicePolicyError::CooperativeUnsupportedInIsolate`] when attempting to enable
+    /// cooperative scheduling on a finite-fuel sandboxed isolate.
+    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+        if self.isolate_state.is_some() && policy.is_cooperative() {
+            return Err(CoreSlicePolicyError::CooperativeUnsupportedInIsolate);
+        }
+        self.slice_budget.store_policy(policy);
+        if let CoreClusterBackend::Multi(pool) = &self.cluster
+            && self.jit_backend.is_none()
+        {
+            let factory = (self.slice_budget.load_turn_budget() != self.initial_multi_slice_budget)
+                .then(|| {
+                    make_live_interp_beam_factory(
+                        self.slice_budget.clone(),
+                        self.initial_multi_slice_budget,
+                    )
+                });
+            pool.set_custom_beam_factory(factory);
+        }
+        Ok(())
+    }
+
     /// Installs an optional [`CoreJitBackend`] (such as Cranelift) for native execution.
     pub fn set_jit_backend(&mut self, backend: Option<Box<dyn CoreJitBackend>>) {
         if let CoreClusterBackend::Multi(pool) = &self.cluster {
-            let factory = backend
-                .as_ref()
-                .and_then(|b| b.multi_pool_beam_factory(dreamvm_core_actor::CONTEXT_REDS));
+            let factory = match backend.as_ref() {
+                Some(b) => b.multi_pool_beam_factory_with_handle(self.slice_budget.clone()),
+                None => (self.slice_budget.load_turn_budget() != self.initial_multi_slice_budget)
+                    .then(|| {
+                        make_live_interp_beam_factory(
+                            self.slice_budget.clone(),
+                            self.initial_multi_slice_budget,
+                        )
+                    }),
+            };
             pool.set_custom_beam_factory(factory);
         }
         self.jit_backend = backend;
@@ -1123,7 +1441,7 @@ impl CoreVm {
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let budget = dreamvm_core_actor::CONTEXT_REDS;
+        let budget = self.slice_budget.load_turn_budget();
         let max_turns = self.config.max_turns;
         let iso_st = self.isolate_state.clone();
         match &mut self.cluster {
@@ -1474,7 +1792,10 @@ fn boot_args_invoke_dreamvm_boot_start(boot_args: &[String]) -> bool {
                 it.next();
             }
             if vals.first().copied() == Some("dreamvm_boot")
-                && matches!(vals.get(1).copied(), None | Some("start" | "daemon"))
+                && matches!(
+                    vals.get(1).copied(),
+                    None | Some("start" | "daemon" | "snapshot_barrier")
+                )
             {
                 return true;
             }
@@ -1724,7 +2045,7 @@ impl CoreVm {
                 let subs = Arc::clone(&self.subsystems);
                 let _vm_context =
                     dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-                let slice_budget = dreamvm_core_actor::CONTEXT_REDS;
+                let slice_budget = self.slice_budget.load_turn_budget();
                 let max_turns = self.config.max_turns;
                 let jit_backend = &mut self.jit_backend;
 
@@ -1971,7 +2292,7 @@ impl CoreVm {
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let budget = dreamvm_core_actor::CONTEXT_REDS;
+        let budget = self.slice_budget.load_turn_budget();
         let out = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => subs.enter_turn_scopes(|| {
                 if let Some(jit) = &mut self.jit_backend {
@@ -2075,7 +2396,7 @@ impl CoreVm {
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let budget = dreamvm_core_actor::CONTEXT_REDS;
+        let budget = self.slice_budget.load_turn_budget();
         let max_turns = self.config.max_turns;
         let iso_st = self.isolate_state.clone();
         let res = match &mut self.cluster {
@@ -2109,12 +2430,14 @@ impl CoreVm {
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
-        let slice_budget = self
-            .isolate_state
-            .as_ref()
-            .map_or(dreamvm_core_actor::CONTEXT_REDS, |st| {
-                st.config.fuel.reds_per_slice.clamp(1, 4_000)
-            });
+        let handle_budget = u64::from(self.slice_budget.load_turn_budget());
+        let remaining_fuel = max_reds.max(1);
+        let slice_budget = if let Some(st) = self.isolate_state.as_ref() {
+            let cap = u64::from(st.config.fuel.reds_per_slice.clamp(1, 4_000));
+            remaining_fuel.min(handle_budget).min(cap) as u32
+        } else {
+            remaining_fuel.min(handle_budget) as u32
+        };
         let iso_st = self.isolate_state.clone();
         let jit_factory = self
             .jit_backend

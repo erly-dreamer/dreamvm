@@ -146,6 +146,7 @@ impl CliOverrides {
             // No `vm.args` flag for crashdump format; the daemon's
             // `--crashdump-format` is the explicit CLI rung.
             crashdump_format: None,
+            slice_reductions: None,
         }
     }
 
@@ -169,6 +170,7 @@ impl CliOverrides {
             boot_mode: self.boot_mode.or(lower.boot_mode),
             health_bind: self.health_bind.or(lower.health_bind),
             crashdump_format: self.crashdump_format.or(lower.crashdump_format),
+            slice_reductions: self.slice_reductions.or(lower.slice_reductions),
         }
     }
 }

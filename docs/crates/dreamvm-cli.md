@@ -133,9 +133,13 @@ drive all CLI execution paths over `CoreVm`:
   scoped OS thread with `BEAM_INTERP_STACK_SIZE`, installing the native OTP
   hosts and code-path hooks on `CoreVm`.
 - `daemon` and `erl` resolve `dream.toml`, release layouts (`start_erl.data`),
-  `vm.args`, `sys.config`, `-configfd`, and `+S`/`+SP`/`+SDcpu`/`+A`/`+t` VM
-  flags before startup (`--check` validates all configuration and capacity bounds
-  without binding sockets).
+  `vm.args`, `sys.config`, `-configfd`, `--slice-reductions`, and
+  `+S`/`+SP`/`+SDcpu`/`+A`/`+t` VM flags before startup (`--check` validates all
+  configuration and capacity bounds without binding sockets). Eligible unnamed
+  non-distributed CLI invocations reuse `dreamvm-runner`'s private (`0700`)
+  `PrevalidatedBootImage` boot cache and single-`-e` Elixir eval cache while
+  re-hydrating per-invocation arguments, environment variables, working
+  directory, and stdio encoding.
 - When a node name (`--name`, `-name`, or `-sname`) is configured,
   `core_daemon` qualifies bare hostnames via `dreamvm_bif_inet::resolver_identity`,
   acquires an embedded or external `EpmdLease` when the registrar is `erl_epmd`

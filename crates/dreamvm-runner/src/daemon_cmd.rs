@@ -91,6 +91,7 @@ macro_rules! daemon_enote {
     };
 }
 
+mod boot_cache;
 mod break_handler;
 pub(crate) mod config;
 mod cookie;
@@ -100,6 +101,7 @@ mod dist_bringup;
 #[cfg(feature = "distribution")]
 pub(crate) use dist_bringup::DistBringup;
 mod erlexec;
+mod eval_cache;
 mod init_args;
 mod signals;
 pub(crate) use signals::register_live_crashdump_vm;
@@ -240,6 +242,10 @@ pub struct DaemonArgs {
     /// Crashdump format: `text`, `cbor`, or `both` (the default).
     #[arg(long = "crashdump-format", value_name = "FORMAT")]
     pub crashdump_format: Option<String>,
+
+    /// Scheduler preemption slice reduction budget (`>= 1` or `"cooperative"`).
+    #[arg(long = "slice-reductions", value_name = "N|cooperative")]
+    pub slice_reductions: Option<String>,
 
     /// Erlang runtime flags that a release wrapper may pass
     /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,

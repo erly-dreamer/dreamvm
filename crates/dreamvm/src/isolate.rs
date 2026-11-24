@@ -52,7 +52,9 @@ use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::core_vm::{CoreExecOutcome, CoreVm, CoreVmConfig, CoreVmError};
+use crate::core_vm::{
+    CoreExecOutcome, CoreSlicePolicy, CoreSlicePolicyError, CoreVm, CoreVmConfig, CoreVmError,
+};
 use crate::snapshot::{PrevalidatedBootImage, SnapshotDecodeError, fresh_os_csprng_u64};
 
 /// Ephemeral in-memory virtual filesystem capacity container when feature `fs` is disabled.
@@ -974,6 +976,10 @@ pub struct IsolateConfig {
     pub memory_quota: IsolateMemoryQuota,
     /// Per-turn and per-window reduction fuel budget.
     pub fuel: IsolateFuelBudget,
+    /// Per-turn scheduler slice preemption policy (`Preemptive(4000)` by default).
+    ///
+    /// [`CoreSlicePolicy::Cooperative`] is rejected when combined with a finite-fuel isolate.
+    pub slice_policy: CoreSlicePolicy,
     /// Default-deny capability realm.
     pub io_realm: VirtualIoRealm,
     /// Optional structured CBOR / host [`AuditSink`].
@@ -1011,6 +1017,13 @@ impl IsolateConfig {
         self
     }
 
+    /// Sets the per-turn [`CoreSlicePolicy`].
+    #[must_use]
+    pub const fn with_slice_policy(mut self, slice_policy: CoreSlicePolicy) -> Self {
+        self.slice_policy = slice_policy;
+        self
+    }
+
     /// Sets the capability-gated [`VirtualIoRealm`].
     #[must_use]
     pub fn with_io_realm(mut self, io_realm: VirtualIoRealm) -> Self {
@@ -1033,6 +1046,7 @@ impl Default for IsolateConfig {
             max_delta_atoms: 4_096,
             memory_quota: IsolateMemoryQuota::default(),
             fuel: IsolateFuelBudget::default(),
+            slice_policy: CoreSlicePolicy::default(),
             io_realm: VirtualIoRealm::default(),
             audit_sink: None,
         }
@@ -1338,6 +1352,11 @@ impl CoreVm {
     /// # Errors
     /// Returns [`CoreVmError`] if boot support module loading fails.
     pub fn new_sandboxed_isolate(config: IsolateConfig) -> Result<Self, CoreVmError> {
+        if config.slice_policy.is_cooperative() {
+            return Err(CoreVmError::SlicePolicy(
+                CoreSlicePolicyError::CooperativeUnsupportedInIsolate,
+            ));
+        }
         let _ = crate::core_vm::retain_core_bif_registrations();
         let boot_atoms = AtomTable::with_limit(AtomLimit::DEFAULT);
         let frozen_base = boot_atoms
@@ -1365,6 +1384,7 @@ impl CoreVm {
             environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 core::iter::empty::<(&str, &str)>(),
             )),
+            slice_policy: config.slice_policy,
         };
         let (atoms, st) = build_isolate_atoms_and_state(frozen_base, config);
         let mut vm =
@@ -1386,6 +1406,11 @@ impl CoreVm {
         image: &PrevalidatedBootImage,
         config: IsolateConfig,
     ) -> Result<Self, SnapshotDecodeError> {
+        if config.slice_policy.is_cooperative() {
+            return Err(SnapshotDecodeError::RehydrateFailed(
+                CoreSlicePolicyError::CooperativeUnsupportedInIsolate.to_string(),
+            ));
+        }
         let seed = match config.io_realm.clock_entropy {
             ClockEntropyProvider::DeterministicSim { entropy_seed, .. } => entropy_seed,
             _ => fresh_os_csprng_u64(),
@@ -1405,6 +1430,7 @@ impl CoreVm {
             environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 core::iter::empty::<(&str, &str)>(),
             )),
+            slice_policy: config.slice_policy,
         };
         Self::restore_from_snapshot_inner(image, vm_cfg, Some(config))
     }

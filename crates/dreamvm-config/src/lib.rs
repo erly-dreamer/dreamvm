@@ -91,12 +91,13 @@ pub use vm_args::{
 };
 pub use vm_config::{
     BareNameHostError, BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable,
-    ConfigError, CookieMode, CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig,
-    DistTable, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EpmdMode, FilenameEncoding,
-    FilenameWarningMode, HealthConfig, HealthTable, LoggingConfig, LoggingTable, NodeNameMode,
-    NodeTableGcDelay, PrintableRange, SchedulerBindType, SchedulerConfig, SchedulerTable,
-    SecurityConfig, SecurityTable, TimeWarpMode, VmConfig, VmCoverageMode, VmFlags, WarningMap,
-    bare_name_host_part, node_name_contradicts_domain, resolve, substitute_env_vars,
+    ConfigError, CookieMode, CrashdumpConfig, CrashdumpFormat, CrashdumpTable,
+    DEFAULT_SLICE_REDUCTIONS, DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml,
+    EnvOverrides, EpmdMode, FilenameEncoding, FilenameWarningMode, HealthConfig, HealthTable,
+    LoggingConfig, LoggingTable, NodeNameMode, NodeTableGcDelay, PrintableRange, SchedulerBindType,
+    SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable, SlicePolicyConfig,
+    TimeWarpMode, VmConfig, VmCoverageMode, VmFlags, WarningMap, bare_name_host_part,
+    node_name_contradicts_domain, resolve, substitute_env_vars,
 };
 
 /// Full OTP release targeted by DREAM's `mise.toml`-pinned compatibility surface.

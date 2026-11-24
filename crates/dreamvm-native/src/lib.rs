@@ -452,9 +452,10 @@ pub mod embed {
     };
     pub use dreamvm_host_runtime::{
         AtomLimit, BeamBootError, BeamBootStage, BeamEnvironment, BeamEnvironmentError, BootError,
-        ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, LimitError,
-        MAX_SCHEDULERS, ProcessLimit, SchedulerTopology, SchedulerTopologyError, ShutdownError,
-        ShutdownOutcome, Vm, VmConfig,
+        ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
+        DEFAULT_SLICE_REDUCTIONS, LimitError, MAX_SCHEDULERS, ProcessLimit, SchedulerTopology,
+        SchedulerTopologyError, ShutdownError, ShutdownOutcome, SliceBudgetHandle, SlicePolicy,
+        SlicePolicyError, Vm, VmConfig,
     };
 
     pub mod core {
@@ -466,7 +467,10 @@ pub mod embed {
         //! out a [`CoreNode`](crate::process::CoreNode) instead of the typed
         //! [`Node`](crate::process::Node). Prefer [`Vm`](super::Vm) unless a test
         //! or runtime integration needs that lower layer directly.
-        pub use dreamvm_host_runtime::{CoreBootError, CoreVm, CoreVmBuilder, CoreVmConfig};
+        pub use dreamvm_host_runtime::{
+            CoreBootError, CoreSliceBudgetHandle, CoreSlicePolicy, CoreSlicePolicyError, CoreVm,
+            CoreVmBuilder, CoreVmConfig, DEFAULT_SLICE_REDUCTIONS,
+        };
         #[cfg(feature = "beam")]
         pub use dreamvm_host_runtime::{
             CoreSimVm, PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError, SnapshotVm,

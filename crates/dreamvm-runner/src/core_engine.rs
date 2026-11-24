@@ -32,6 +32,33 @@ pub(crate) fn register_static_boot_snapshot(snapshot: &'static PrevalidatedBootI
     let _ = ACTIVE_BOOT_SNAPSHOT.set(snapshot);
 }
 
+pub(crate) fn has_static_boot_snapshot() -> bool {
+    ACTIVE_BOOT_SNAPSHOT.get().is_some()
+}
+
+pub(crate) fn dev_mode_hooks_active() -> bool {
+    DEV_MODE_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.is_active)())
+}
+
+pub(crate) fn runner_support_modules_fingerprint() -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(dreamvm::boot_support_modules_fingerprint());
+    for blob in [
+        dreamvm_host_runtime::DREAMVM_MODULE_BEAM,
+        dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
+        dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
+        dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM,
+    ] {
+        hasher.update((blob.len() as u64).to_le_bytes());
+        hasher.update(blob);
+    }
+    hasher.finalize().into()
+}
+
 /// Optional workstation development-loop callbacks registered by `dreamvm-cli`.
 #[derive(Clone, Copy)]
 pub struct DevModeHooks {
@@ -220,12 +247,24 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
         &self,
         reduction_budget: u32,
     ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
-        let Some(grace) = self.startup_grace.clone() else {
-            return Self::get_or_init_engine(&self.engine)
-                .ok()
-                .map(|eng| eng.custom_beam_factory(reduction_budget));
-        };
+        self.multi_pool_beam_factory_with_handle(dreamvm::CoreSliceBudgetHandle::new(
+            std::num::NonZeroU32::new(reduction_budget).map_or(
+                dreamvm::CoreSlicePolicy::Cooperative,
+                dreamvm::CoreSlicePolicy::Preemptive,
+            ),
+        ))
+    }
+
+    fn multi_pool_beam_factory_with_handle(
+        &self,
+        slice_budget: dreamvm::CoreSliceBudgetHandle,
+    ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
+        let initial_pool_budget = slice_budget.load_turn_budget();
+        let grace = self.startup_grace.clone();
         let cell = Arc::clone(&self.engine);
+        if grace.is_none() {
+            let _ = Self::get_or_init_engine(&cell).ok()?;
+        }
         Some(Arc::new(move || {
             use dreamvm_core_actor::{
                 Actor, ExecutionHome, LocalTimerWheel, OutboundMsg, TurnOutcome, XRegFile,
@@ -233,9 +272,11 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
             use dreamvm_core_code::{FAULT_BAD_PC, NUM_F_REGS};
             use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr_tracked};
 
-            let grace = Arc::clone(&grace);
+            let slice_budget = slice_budget.clone();
+            let grace = grace.clone();
             let cell = Arc::clone(&cell);
             let mut jit_runner: Option<dreamvm_core_exec::cluster::CustomBeamRunner> = None;
+            let mut cached_jit_budget = initial_pool_budget;
             let mut init_failed = false;
 
             Box::new(
@@ -252,18 +293,29 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
                       default_young_cap: usize,
                       default_old_cap: usize|
                       -> TurnOutcome {
-                    if !init_failed && !grace.load(core::sync::atomic::Ordering::Relaxed) {
-                        if jit_runner.is_none() {
+                    let current_budget = slice_budget.load_turn_budget();
+                    let in_grace = grace
+                        .as_ref()
+                        .is_some_and(|g| g.load(core::sync::atomic::Ordering::Relaxed));
+                    let billed_before = initial_pool_budget.saturating_sub(actor.hot.reds);
+                    if current_budget != initial_pool_budget {
+                        actor.hot.reds = current_budget.saturating_sub(billed_before);
+                    }
+                    let start_reds = actor.hot.reds;
+
+                    let out = if !init_failed && !in_grace {
+                        if jit_runner.is_none() || cached_jit_budget != current_budget {
                             match Self::get_or_init_engine(&cell) {
                                 Ok(eng) => {
-                                    let f = eng.custom_beam_factory(reduction_budget);
+                                    let f = eng.custom_beam_factory(current_budget);
                                     jit_runner = Some(f());
+                                    cached_jit_budget = current_budget;
                                 }
                                 Err(_) => init_failed = true,
                             }
                         }
                         if let Some(runner) = jit_runner.as_mut() {
-                            return runner(
+                            runner(
                                 actor,
                                 cs,
                                 atoms,
@@ -276,77 +328,153 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
                                 terminate_self,
                                 default_young_cap,
                                 default_old_cap,
+                            )
+                        } else {
+                            let mut osr_yielded = false;
+                            let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                                return TurnOutcome::fault(FAULT_BAD_PC);
+                            };
+                            let Some(active_mod) = cs.get_by_id(beam.active_mod_id) else {
+                                return TurnOutcome::fault(FAULT_BAD_PC);
+                            };
+                            let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
+                            let mut active_id = beam.active_mod_id;
+                            let mut env = InterpTurnEnv {
+                                raising_bif: None,
+                                self_pid: actor.hot.pid,
+                                regs: xregs.regs(),
+                                x_window,
+                                fregs,
+                                pc: &mut actor.hot.pc,
+                                reductions_left: &mut actor.hot.reds,
+                                msg_head: &mut actor.hot.msg_head,
+                                save_cursor: &mut actor.hot.save_cursor,
+                                prio_save_cursor: &mut actor.hot.prio_save_cursor,
+                                heap: &mut actor.exec.heap,
+                                gc_reductions: &mut actor.exec.gc_reductions,
+                                mailbox: &mut actor.exec.mailbox,
+                                cold_suspended: &mut actor.exec.cold_suspended,
+                                call_frames: &mut beam.call_frames,
+                                catch_frames: &mut beam.catch_frames,
+                                saved_words: &mut beam.saved_words,
+                                young_stack_watermark: &mut beam.young_stack_watermark,
+                                ic_table: &mut beam.ic_table,
+                                module: active_mod,
+                                active_mod_id: &mut active_id,
+                                code_server: Some(cs),
+                                atoms: Some(atoms),
+                                timer_wheel,
+                                outbox,
+                            };
+                            let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
+                                dir,
+                                gates: &mut actor.hot.gates,
+                                trap_exit: &mut actor.hot.trap_exit,
+                                links: &mut actor.exec.links,
+                                monitored_by: &actor.exec.monitors,
+                                events,
+                                terminate_self: None,
+                                default_young_cap,
+                                default_old_cap,
+                                total_reds_base: actor.hot.total_reds,
+                                turn_budget: current_budget,
+                                answering_for_rust_home: false,
+                            };
+                            let res = run_turn_with_kernel_osr_tracked(
+                                &mut env,
+                                Some(&mut kctx),
+                                false,
+                                &mut osr_yielded,
                             );
+                            let x_window = env.x_window;
+                            *terminate_self = kctx.terminate_self;
+                            beam.active_mod_id = active_id;
+                            if let Some(cur_arc) = cs.get_arc_by_id(active_id)
+                                && !Arc::ptr_eq(&beam.module, cur_arc)
+                            {
+                                beam.module = Arc::clone(cur_arc);
+                            }
+                            xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+                            actor.hot.young_top = actor.exec.heap.young_top as u32;
+                            actor.hot.y_top = beam.saved_words.len() as u32;
+                            res
                         }
-                    }
+                    } else {
+                        let mut osr_yielded = false;
+                        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        };
+                        let Some(active_mod) = cs.get_by_id(beam.active_mod_id) else {
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        };
+                        let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
+                        let mut active_id = beam.active_mod_id;
+                        let mut env = InterpTurnEnv {
+                            raising_bif: None,
+                            self_pid: actor.hot.pid,
+                            regs: xregs.regs(),
+                            x_window,
+                            fregs,
+                            pc: &mut actor.hot.pc,
+                            reductions_left: &mut actor.hot.reds,
+                            msg_head: &mut actor.hot.msg_head,
+                            save_cursor: &mut actor.hot.save_cursor,
+                            prio_save_cursor: &mut actor.hot.prio_save_cursor,
+                            heap: &mut actor.exec.heap,
+                            gc_reductions: &mut actor.exec.gc_reductions,
+                            mailbox: &mut actor.exec.mailbox,
+                            cold_suspended: &mut actor.exec.cold_suspended,
+                            call_frames: &mut beam.call_frames,
+                            catch_frames: &mut beam.catch_frames,
+                            saved_words: &mut beam.saved_words,
+                            young_stack_watermark: &mut beam.young_stack_watermark,
+                            ic_table: &mut beam.ic_table,
+                            module: active_mod,
+                            active_mod_id: &mut active_id,
+                            code_server: Some(cs),
+                            atoms: Some(atoms),
+                            timer_wheel,
+                            outbox,
+                        };
+                        let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
+                            dir,
+                            gates: &mut actor.hot.gates,
+                            trap_exit: &mut actor.hot.trap_exit,
+                            links: &mut actor.exec.links,
+                            monitored_by: &actor.exec.monitors,
+                            events,
+                            terminate_self: None,
+                            default_young_cap,
+                            default_old_cap,
+                            total_reds_base: actor.hot.total_reds,
+                            turn_budget: current_budget,
+                            answering_for_rust_home: false,
+                        };
+                        let res = run_turn_with_kernel_osr_tracked(
+                            &mut env,
+                            Some(&mut kctx),
+                            false,
+                            &mut osr_yielded,
+                        );
+                        let x_window = env.x_window;
+                        *terminate_self = kctx.terminate_self;
+                        beam.active_mod_id = active_id;
+                        if let Some(cur_arc) = cs.get_arc_by_id(active_id)
+                            && !Arc::ptr_eq(&beam.module, cur_arc)
+                        {
+                            beam.module = Arc::clone(cur_arc);
+                        }
+                        xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+                        actor.hot.young_top = actor.exec.heap.young_top as u32;
+                        actor.hot.y_top = beam.saved_words.len() as u32;
+                        res
+                    };
 
-                    let mut osr_yielded = false;
-                    let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
-                        return TurnOutcome::fault(FAULT_BAD_PC);
-                    };
-                    let Some(active_mod) = cs.get_by_id(beam.active_mod_id) else {
-                        return TurnOutcome::fault(FAULT_BAD_PC);
-                    };
-                    let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
-                    let mut active_id = beam.active_mod_id;
-                    let mut env = InterpTurnEnv {
-                        raising_bif: None,
-                        self_pid: actor.hot.pid,
-                        regs: xregs.regs(),
-                        x_window,
-                        fregs,
-                        pc: &mut actor.hot.pc,
-                        reductions_left: &mut actor.hot.reds,
-                        msg_head: &mut actor.hot.msg_head,
-                        save_cursor: &mut actor.hot.save_cursor,
-                        prio_save_cursor: &mut actor.hot.prio_save_cursor,
-                        heap: &mut actor.exec.heap,
-                        gc_reductions: &mut actor.exec.gc_reductions,
-                        mailbox: &mut actor.exec.mailbox,
-                        cold_suspended: &mut actor.exec.cold_suspended,
-                        call_frames: &mut beam.call_frames,
-                        catch_frames: &mut beam.catch_frames,
-                        saved_words: &mut beam.saved_words,
-                        young_stack_watermark: &mut beam.young_stack_watermark,
-                        ic_table: &mut beam.ic_table,
-                        module: active_mod,
-                        active_mod_id: &mut active_id,
-                        code_server: Some(cs),
-                        atoms: Some(atoms),
-                        timer_wheel,
-                        outbox,
-                    };
-                    let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
-                        dir,
-                        gates: &mut actor.hot.gates,
-                        trap_exit: &mut actor.hot.trap_exit,
-                        links: &mut actor.exec.links,
-                        monitored_by: &actor.exec.monitors,
-                        events,
-                        terminate_self: None,
-                        default_young_cap,
-                        default_old_cap,
-                        total_reds_base: actor.hot.total_reds,
-                        turn_budget: reduction_budget,
-                        answering_for_rust_home: false,
-                    };
-                    let out = run_turn_with_kernel_osr_tracked(
-                        &mut env,
-                        Some(&mut kctx),
-                        false,
-                        &mut osr_yielded,
-                    );
-                    let x_window = env.x_window;
-                    *terminate_self = kctx.terminate_self;
-                    beam.active_mod_id = active_id;
-                    if let Some(cur_arc) = cs.get_arc_by_id(active_id)
-                        && !Arc::ptr_eq(&beam.module, cur_arc)
-                    {
-                        beam.module = Arc::clone(cur_arc);
+                    if current_budget != initial_pool_budget {
+                        let used = start_reds.saturating_sub(actor.hot.reds);
+                        actor.hot.reds =
+                            initial_pool_budget.saturating_sub(billed_before.saturating_add(used));
                     }
-                    xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
-                    actor.hot.young_top = actor.exec.heap.young_top as u32;
-                    actor.hot.y_top = beam.saved_words.len() as u32;
                     out
                 },
             )
@@ -653,11 +781,21 @@ impl CoreJitBackend for AotOnlyCoreBackend {
     }
 }
 
-/// Capacity limits selected by `erl +P` and `+t`.
+/// Capacity limits and VM slice policy selected by `erl +P`, `+t`, and `--slice-reductions`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CoreVmLimits {
     pub process: dreamvm_core_actor::ProcessLimit,
     pub atom: dreamvm_core_word::AtomLimit,
+    pub slice_policy: dreamvm::CoreSlicePolicy,
+}
+
+pub(crate) const fn core_slice_policy_from_config(
+    cfg: dreamvm_config::SlicePolicyConfig,
+) -> dreamvm::CoreSlicePolicy {
+    match cfg {
+        dreamvm_config::SlicePolicyConfig::Preemptive(n) => dreamvm::CoreSlicePolicy::Preemptive(n),
+        dreamvm_config::SlicePolicyConfig::Cooperative => dreamvm::CoreSlicePolicy::Cooperative,
+    }
 }
 
 pub(crate) fn build_core_vm_configured(
@@ -696,8 +834,9 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
         process_limit: limits.process,
         atom_limit: limits.atom,
         environment,
+        slice_policy: limits.slice_policy,
     };
-    let mut vm = if let Some(&snapshot) = ACTIVE_BOOT_SNAPSHOT.get() {
+    let vm = if let Some(&snapshot) = ACTIVE_BOOT_SNAPSHOT.get() {
         CoreVm::from_snapshot_with_config(snapshot, cfg)
             .map_err(|e| format!("failed to restore compiled boot snapshot: {e}"))?
     } else {
@@ -716,6 +855,42 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
             None => CoreVm::with_config(cfg),
         }
     };
+    finish_core_vm_setup(vm, mode, online, jit_startup_grace)
+}
+
+pub(crate) fn build_core_vm_from_boot_snapshot(
+    snapshot: &PrevalidatedBootImage,
+    mode: CoreEngineMode,
+    schedulers_total: usize,
+    schedulers_online: usize,
+    limits: CoreVmLimits,
+    environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
+    jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
+) -> Result<CoreVm, String> {
+    let total = schedulers_total.clamp(1, 1024);
+    let online = schedulers_online.clamp(1, total);
+    let cfg = CoreVmConfig {
+        schedulers: total,
+        multi_threaded: false,
+        max_turns: usize::MAX,
+        unicode_stdio: dreamvm::host_locale_is_utf8(),
+        seed: 0xC0DE_2905_2026,
+        process_limit: limits.process,
+        atom_limit: limits.atom,
+        environment,
+        slice_policy: limits.slice_policy,
+    };
+    let vm = CoreVm::from_snapshot_with_config(snapshot, cfg)
+        .map_err(|e| format!("failed to restore cached boot snapshot: {e}"))?;
+    finish_core_vm_setup(vm, mode, online, jit_startup_grace)
+}
+
+fn finish_core_vm_setup(
+    mut vm: CoreVm,
+    mode: CoreEngineMode,
+    online: usize,
+    jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
+) -> Result<CoreVm, String> {
     vm.claim_os_signals(daemon_cmd::undelivered_os_signal)
         .map_err(|e| format!("failed to claim OS signals: {e}"))?;
     if vm
@@ -986,6 +1161,7 @@ pub(crate) fn run_cmd_on_core_vm(
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
+    slice_policy: dreamvm::CoreSlicePolicy,
 ) -> ExitCode {
     std::thread::scope(|s| {
         match std::thread::Builder::new()
@@ -994,8 +1170,17 @@ pub(crate) fn run_cmd_on_core_vm(
             .spawn_scoped(s, || {
                 dreamvm_alloc::use_thread_caches();
                 run_cmd_on_core_vm_inner(
-                    run_target, resolved, module, function, arity, args, code_path, bundle,
-                    boot_args, mode,
+                    run_target,
+                    resolved,
+                    module,
+                    function,
+                    arity,
+                    args,
+                    code_path,
+                    bundle,
+                    boot_args,
+                    mode,
+                    slice_policy,
                 )
             }) {
             Ok(h) => match h.join() {
@@ -1022,6 +1207,7 @@ fn run_cmd_on_core_vm_inner(
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
+    slice_policy: dreamvm::CoreSlicePolicy,
 ) -> ExitCode {
     let Ok(arity_u8) = u8::try_from(arity) else {
         eprintln!("error: MFA arity {arity} exceeds maximum BEAM arity (255)");
@@ -1049,7 +1235,10 @@ fn run_cmd_on_core_vm_inner(
         mode,
         sched_total,
         sched_online,
-        CoreVmLimits::default(),
+        CoreVmLimits {
+            slice_policy,
+            ..CoreVmLimits::default()
+        },
         std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
     ) {
         Ok(v) => v,

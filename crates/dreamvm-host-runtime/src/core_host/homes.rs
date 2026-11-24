@@ -4,6 +4,7 @@
 //! `with_process`).
 
 use core::future::Future;
+use core::num::NonZeroU32;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::cmp::Reverse;
@@ -125,6 +126,123 @@ impl Drop for OwnerDownOnDrop {
 // ============================================================================
 // Errors
 // ============================================================================
+
+#[cfg(feature = "beam")]
+pub use dreamvm::{
+    CoreSliceBudgetHandle, CoreSlicePolicy, CoreSlicePolicyError, DEFAULT_SLICE_REDUCTIONS,
+};
+
+#[cfg(not(feature = "beam"))]
+/// Default preemption slice reduction budget per scheduler turn (`4000`).
+pub const DEFAULT_SLICE_REDUCTIONS: u32 = 4_000;
+
+#[cfg(not(feature = "beam"))]
+/// Per-VM scheduler preemption slice policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreSlicePolicy {
+    /// Preempt processes after `N` reductions per turn (default `4000`).
+    Preemptive(NonZeroU32),
+    /// Run cooperatively until yield, wait, exit, or halt (`u32::MAX` turn budget).
+    Cooperative,
+}
+
+#[cfg(not(feature = "beam"))]
+impl Default for CoreSlicePolicy {
+    fn default() -> Self {
+        Self::Preemptive(NonZeroU32::new(DEFAULT_SLICE_REDUCTIONS).expect("4000 is non-zero"))
+    }
+}
+
+#[cfg(not(feature = "beam"))]
+impl CoreSlicePolicy {
+    /// Returns `true` when cooperative scheduling is selected.
+    #[must_use]
+    pub const fn is_cooperative(self) -> bool {
+        matches!(self, Self::Cooperative)
+    }
+
+    /// Returns the turn reduction budget (`u32::MAX` for cooperative scheduling).
+    #[must_use]
+    pub const fn turn_budget_or_max(self) -> u32 {
+        match self {
+            Self::Preemptive(n) => n.get(),
+            Self::Cooperative => u32::MAX,
+        }
+    }
+
+    #[inline]
+    const fn as_encoded_u32(self) -> u32 {
+        match self {
+            Self::Preemptive(n) => n.get(),
+            Self::Cooperative => 0,
+        }
+    }
+}
+
+#[cfg(not(feature = "beam"))]
+/// Thread-safe live handle governing scheduler preemption slice reductions (`0` = cooperative).
+#[derive(Clone, Debug)]
+pub struct CoreSliceBudgetHandle {
+    raw: Arc<AtomicU32>,
+}
+
+#[cfg(not(feature = "beam"))]
+impl Default for CoreSliceBudgetHandle {
+    fn default() -> Self {
+        Self::new(CoreSlicePolicy::default())
+    }
+}
+
+#[cfg(not(feature = "beam"))]
+impl CoreSliceBudgetHandle {
+    /// Creates a new handle initialized from `policy`.
+    #[must_use]
+    pub fn new(policy: CoreSlicePolicy) -> Self {
+        Self {
+            raw: Arc::new(AtomicU32::new(policy.as_encoded_u32())),
+        }
+    }
+
+    /// Loads the effective reduction budget for a single scheduler turn (`u32::MAX` when cooperative).
+    #[inline]
+    #[must_use]
+    pub fn load_turn_budget(&self) -> u32 {
+        let v = self.raw.load(Ordering::Relaxed);
+        if v == 0 { u32::MAX } else { v }
+    }
+
+    /// Returns the active [`CoreSlicePolicy`].
+    #[inline]
+    #[must_use]
+    pub fn policy(&self) -> CoreSlicePolicy {
+        NonZeroU32::new(self.raw.load(Ordering::Relaxed))
+            .map_or(CoreSlicePolicy::Cooperative, CoreSlicePolicy::Preemptive)
+    }
+
+    /// Updates the live slice policy.
+    #[inline]
+    pub fn store_policy(&self, policy: CoreSlicePolicy) {
+        self.raw.store(policy.as_encoded_u32(), Ordering::Relaxed);
+    }
+
+    /// Updates the live preemptive reduction budget.
+    #[inline]
+    pub fn set_reductions(&self, reds: NonZeroU32) {
+        self.raw.store(reds.get(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(feature = "beam"))]
+/// Errors produced when configuring or updating a VM's [`CoreSlicePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CoreSlicePolicyError {
+    /// Cooperative scheduling cannot be combined with a finite-fuel sandboxed isolate.
+    #[error("cooperative scheduling is incompatible with a sandboxed isolate's finite fuel budget")]
+    CooperativeUnsupportedInIsolate,
+    /// The target VM has already stopped.
+    #[error("VM is stopped")]
+    VmStopped,
+}
 
 /// Boot failure when constructing a [`CoreVm`].
 #[derive(Debug, thiserror::Error)]
@@ -871,6 +989,9 @@ pub(crate) struct CoreNodeInner {
     #[cfg(feature = "beam")]
     pub(crate) on_stop_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     pub(crate) backend: CorePoolBackend,
+    pub(crate) slice_budget: CoreSliceBudgetHandle,
+    #[cfg_attr(not(feature = "beam"), allow(dead_code))]
+    pub(crate) initial_beam_slice_budget: u32,
     pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) cohort_accounts: Mutex<HashMap<u32, Arc<dreamvm_alloc::NativeAccount>>>,
 }
@@ -4392,6 +4513,61 @@ impl CoreNode {
             },
         )
     }
+
+    /// Returns the shared live slice-budget handle for this VM.
+    #[inline]
+    #[must_use]
+    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+        self.inner.slice_budget.clone()
+    }
+
+    /// Returns the active preemption slice policy for this VM.
+    #[inline]
+    #[must_use]
+    pub fn slice_policy(&self) -> CoreSlicePolicy {
+        self.inner.slice_budget.policy()
+    }
+
+    /// Returns the preemptive slice reduction budget, or `None` when cooperative scheduling is active.
+    #[inline]
+    #[must_use]
+    pub fn slice_reductions(&self) -> Option<NonZeroU32> {
+        match self.slice_policy() {
+            CoreSlicePolicy::Preemptive(n) => Some(n),
+            CoreSlicePolicy::Cooperative => None,
+        }
+    }
+
+    /// Dynamically updates the preemptive slice reduction budget for subsequent scheduler turns.
+    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), CoreSlicePolicyError> {
+        self.set_slice_policy(CoreSlicePolicy::Preemptive(reds))
+    }
+
+    /// Dynamically updates the scheduler slice policy (`Preemptive(N)` or `Cooperative`).
+    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(CoreSlicePolicyError::VmStopped);
+        }
+        self.inner.slice_budget.store_policy(policy);
+        #[cfg(feature = "beam")]
+        if let CorePoolBackend::Beam(pool) = &self.inner.backend
+            && let Some(p) = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            let factory = (self.inner.slice_budget.load_turn_budget()
+                != self.inner.initial_beam_slice_budget)
+                .then(|| {
+                    dreamvm::make_live_interp_beam_factory(
+                        self.inner.slice_budget.clone(),
+                        self.inner.initial_beam_slice_budget,
+                    )
+                });
+            p.set_custom_beam_factory(factory);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct BirthMonitorSharedState {
@@ -5719,6 +5895,7 @@ pub struct CoreVmConfig {
     code_path: Option<CodePath>,
     #[cfg(feature = "beam")]
     unicode_printable_range: bool,
+    slice_policy: CoreSlicePolicy,
 }
 
 impl Default for CoreVmConfig {
@@ -5754,6 +5931,7 @@ impl CoreVmConfig {
             code_path: None,
             #[cfg(feature = "beam")]
             unicode_printable_range: false,
+            slice_policy: CoreSlicePolicy::default(),
         }
     }
 
@@ -5907,6 +6085,27 @@ impl CoreVmConfig {
         self.unicode_printable_range = unicode;
         self
     }
+
+    /// Sets the preemptive reduction slice budget per scheduler turn (`default: 4000`).
+    #[must_use]
+    pub const fn slice_reductions(mut self, reds: NonZeroU32) -> Self {
+        self.slice_policy = CoreSlicePolicy::Preemptive(reds);
+        self
+    }
+
+    /// Enables cooperative scheduling (`u32::MAX` turn budget without reduction preemption).
+    #[must_use]
+    pub const fn cooperative_scheduling(mut self) -> Self {
+        self.slice_policy = CoreSlicePolicy::Cooperative;
+        self
+    }
+
+    /// Configures the scheduler preemption [`CoreSlicePolicy`].
+    #[must_use]
+    pub const fn slice_policy(mut self, policy: CoreSlicePolicy) -> Self {
+        self.slice_policy = policy;
+        self
+    }
 }
 
 /// Fluent builder alias for [`CoreVm`].
@@ -5976,6 +6175,27 @@ impl CoreVmBuilder {
     #[must_use]
     pub fn with_beam_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.config = self.config.with_beam_bytes(bytes);
+        self
+    }
+
+    /// Sets the preemptive reduction slice budget per scheduler turn (`default: 4000`).
+    #[must_use]
+    pub fn slice_reductions(mut self, reds: NonZeroU32) -> Self {
+        self.config = self.config.slice_reductions(reds);
+        self
+    }
+
+    /// Enables cooperative scheduling (`u32::MAX` turn budget without reduction preemption).
+    #[must_use]
+    pub fn cooperative_scheduling(mut self) -> Self {
+        self.config = self.config.cooperative_scheduling();
+        self
+    }
+
+    /// Configures the scheduler preemption [`CoreSlicePolicy`].
+    #[must_use]
+    pub fn slice_policy(mut self, policy: CoreSlicePolicy) -> Self {
+        self.config = self.config.slice_policy(policy);
         self
     }
 
@@ -6818,7 +7038,7 @@ impl CoreVm {
                 sched_count,
                 Arc::clone(&cs_arc),
                 Arc::clone(&atoms),
-                dreamvm_core_actor::CONTEXT_REDS,
+                config.slice_policy.turn_budget_or_max(),
             );
             pool.dir
                 .set_local_node_atom(atoms.intern(node_atom.as_str()));
@@ -7219,6 +7439,8 @@ impl CoreVm {
             #[cfg(feature = "beam")]
             on_stop_hooks: Mutex::new(Vec::new()),
             backend,
+            slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
+            initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
         });
@@ -7310,6 +7532,8 @@ impl CoreVm {
             #[cfg(feature = "beam")]
             on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
+            slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
+            initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
         });
@@ -7374,6 +7598,8 @@ impl CoreVm {
             boot_reports: Mutex::new(Vec::new()),
             on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Beam(Mutex::new(None)),
+            slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
+            initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
         });
@@ -7389,6 +7615,37 @@ impl CoreVm {
     #[must_use]
     pub const fn node(&self) -> &CoreNode {
         &self.node
+    }
+
+    /// Returns the shared live slice-budget handle for this VM.
+    #[inline]
+    #[must_use]
+    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+        self.node.slice_budget_handle()
+    }
+
+    /// Returns the active preemption slice policy for this VM.
+    #[inline]
+    #[must_use]
+    pub fn slice_policy(&self) -> CoreSlicePolicy {
+        self.node.slice_policy()
+    }
+
+    /// Returns the preemptive slice reduction budget, or `None` when cooperative scheduling is active.
+    #[inline]
+    #[must_use]
+    pub fn slice_reductions(&self) -> Option<NonZeroU32> {
+        self.node.slice_reductions()
+    }
+
+    /// Dynamically updates the preemptive slice reduction budget for subsequent scheduler turns.
+    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), CoreSlicePolicyError> {
+        self.node.set_slice_reductions(reds)
+    }
+
+    /// Dynamically updates the scheduler slice policy (`Preemptive(N)` or `Cooperative`).
+    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+        self.node.set_slice_policy(policy)
     }
 
     /// The process directory this VM's schedulers and Rust homes share.
@@ -7658,7 +7915,7 @@ impl CoreSimVm {
     /// Runs deterministic cluster turns until quiescent or `max_turns` is reached.
     pub fn run_until_quiescent(&mut self, max_turns: usize) -> usize {
         self.cluster
-            .run_until_quiescent(dreamvm_core_actor::CONTEXT_REDS, max_turns)
+            .run_until_quiescent(DEFAULT_SLICE_REDUCTIONS, max_turns)
     }
 }
 

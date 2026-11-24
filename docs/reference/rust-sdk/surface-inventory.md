@@ -49,7 +49,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:resource_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:resource_info/1` | `experimental` | `dreamvm-host-runtime` |
 
-## The Rust SDK surface: `dreamvm-native` (293 items, 14 modules)
+## The Rust SDK surface: `dreamvm-native` (301 items, 14 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -158,7 +158,7 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm_native::embed` (tier `experimental`, 30 items)
+### `dreamvm_native::embed` (tier `experimental`, 34 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -175,6 +175,7 @@ The named modules below remain the complete facade.
 | `ChildCommandInstallError` | `dreamvm-host-runtime` |
 | `ChildCommandPolicy` | `dreamvm-host-runtime` |
 | `ChildCommandPolicyError` | `dreamvm-host-runtime` |
+| `DEFAULT_SLICE_REDUCTIONS` | `dreamvm-host-runtime` |
 | `EmbeddedApplication` | `dreamvm-host-runtime` |
 | `EmbeddedArchive` | `dreamvm-host-runtime` |
 | `EmbeddedFileType` | `dreamvm-host-runtime` |
@@ -190,18 +191,25 @@ The named modules below remain the complete facade.
 | `SchedulerTopologyError` | `dreamvm-host-runtime` |
 | `ShutdownError` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
+| `SliceBudgetHandle` | `dreamvm-host-runtime` |
+| `SlicePolicy` | `dreamvm-host-runtime` |
+| `SlicePolicyError` | `dreamvm-host-runtime` |
 | `Vm` | `dreamvm-host-runtime` |
 | `VmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::embed::core` (tier `experimental`, 9 items)
+### `dreamvm_native::embed::core` (tier `experimental`, 13 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `CoreBootError` | `dreamvm-host-runtime` |
 | `CoreSimVm` | `dreamvm-host-runtime` |
+| `CoreSliceBudgetHandle` | `dreamvm-host-runtime` |
+| `CoreSlicePolicy` | `dreamvm-host-runtime` |
+| `CoreSlicePolicyError` | `dreamvm-host-runtime` |
 | `CoreVm` | `dreamvm-host-runtime` |
 | `CoreVmBuilder` | `dreamvm-host-runtime` |
 | `CoreVmConfig` | `dreamvm-host-runtime` |
+| `DEFAULT_SLICE_REDUCTIONS` | `dreamvm-host-runtime` |
 | `PrevalidatedBootImage` | `dreamvm-host-runtime` |
 | `SnapshotCaptureError` | `dreamvm-host-runtime` |
 | `SnapshotDecodeError` | `dreamvm-host-runtime` |
