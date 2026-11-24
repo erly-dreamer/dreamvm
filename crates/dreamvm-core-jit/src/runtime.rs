@@ -244,6 +244,9 @@ pub struct CompiledModule {
     pub fast_func_offsets: Vec<Option<usize>>,
     /// Host capability surface under which inline BIF lowering was validated.
     pub sandbox_surface: dreamvm_core_code::SandboxSurface,
+    /// Retains `ModuleCoverage` backing storage for as long as native RX code referencing its
+    /// counter array addresses can execute.
+    pub coverage_keepalive: Option<Arc<dreamvm_core_code::ModuleCoverage>>,
 }
 
 impl CompiledModule {
@@ -258,6 +261,7 @@ impl CompiledModule {
             helper_callouts_emitted: 0,
             fast_func_offsets: Vec::new(),
             sandbox_surface,
+            coverage_keepalive: None,
         }
     }
 
@@ -312,6 +316,11 @@ pub fn bind_static_aot_module(
     expected_beam_sha256: [u8; 32],
     artifact: StaticNativeArtifact,
 ) -> Result<Arc<CompiledModule>, JitCompileError> {
+    if module.coverage.is_some() {
+        return Err(JitCompileError::NotAdmitted {
+            insns: module.insns.len(),
+        });
+    }
     if expected_beam_sha256 == [0u8; 32] || module.raw_sha256 != expected_beam_sha256 {
         return Err(JitCompileError::AotSha256Mismatch);
     }

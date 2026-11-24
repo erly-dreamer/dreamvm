@@ -8219,6 +8219,8 @@ pub struct SchedulerShard {
     profile: Option<dreamvm_core_actor::trace_registry::SystemProfileSpec>,
     /// Runnable processes bound to this scheduler while it is offline.
     offline_bound: Vec<u32>,
+    /// Round-robin cursor for evacuating unbound runnable processes onto online schedulers.
+    rr_evacuate: u32,
     /// Indices here held by processes another scheduler's pid names, which
     /// `process_flag(scheduler, N)` moved here, with the generation each index's
     /// next pid takes when it is free again.
@@ -8314,6 +8316,7 @@ impl SchedulerShard {
             run_queue: VecDeque::with_capacity(64),
             profile: None,
             offline_bound: Vec::new(),
+            rr_evacuate: 0,
             guests: HashMap::new(),
             timer_wheel,
             default_young_cap: 32,
@@ -8356,7 +8359,9 @@ impl SchedulerShard {
     pub fn drain_spawns_and_signals(&mut self) {
         self.drain_pending_spawns();
         self.drain_all_signals();
-        if !self.offline_bound.is_empty() && !self.is_offline() {
+        if self.is_offline() {
+            self.evacuate_offline_run_queue();
+        } else if !self.offline_bound.is_empty() {
             self.run_queue.extend(self.offline_bound.drain(..));
         }
     }
@@ -8502,6 +8507,14 @@ impl SchedulerShard {
         (owner == self.sched_id).then_some(idx)
     }
 
+    #[inline]
+    fn can_emigrate_actor(actor: &Actor) -> bool {
+        actor.hot.home_tag == HomeTag::Beam
+            && matches!(actor.exec.home, ExecutionHome::Beam(_))
+            && actor.hot.gates & gate_bits::SUSPENDED_CONT == 0
+            && !actor.hot.active_timer.is_some()
+    }
+
     /// The scheduler the process at `slot_idx` is bound to, when that is not
     /// this one and it can move there now: a BEAM process between turns, with
     /// no timeout armed on this scheduler's timer wheel. A Rust process running
@@ -8510,12 +8523,57 @@ impl SchedulerShard {
         let actor = self.slots.get(slot_idx as usize)?.as_ref()?;
         let bound = actor.exec.cold_suspended.as_ref()?.bound_scheduler;
         let dest = bound.checked_sub(1)?;
-        (dest != self.sched_id
-            && actor.hot.home_tag == HomeTag::Beam
-            && matches!(actor.exec.home, ExecutionHome::Beam(_))
-            && actor.hot.gates & gate_bits::SUSPENDED_CONT == 0
-            && !actor.hot.active_timer.is_some())
-        .then_some(dest)
+        (dest != self.sched_id && Self::can_emigrate_actor(actor)).then_some(dest)
+    }
+
+    /// Evacuates unbound runnable BEAM processes off an offline scheduler onto `0..online_schedulers`,
+    /// while parking processes pinned to this scheduler in `self.offline_bound` until this
+    /// scheduler comes back online.
+    fn evacuate_offline_run_queue(&mut self) {
+        if !self.is_offline() || self.run_queue.is_empty() {
+            return;
+        }
+        let online = self.dir.online_schedulers().max(1);
+        let n = self.run_queue.len();
+        for _ in 0..n {
+            let Some(slot_idx) = self.run_queue.pop_front() else {
+                break;
+            };
+            let decision = match self.slots.get(slot_idx as usize).and_then(Option::as_ref) {
+                None => continue,
+                Some(actor) if actor.hot.status != ActorStatus::Runnable => continue,
+                Some(actor) => {
+                    let bound = actor
+                        .exec
+                        .cold_suspended
+                        .as_ref()
+                        .map_or(0, |c| c.bound_scheduler);
+                    if let Some(dest) = bound.checked_sub(1) {
+                        if dest == self.sched_id || !Self::can_emigrate_actor(actor) {
+                            Err(true)
+                        } else {
+                            Ok(dest)
+                        }
+                    } else if Self::can_emigrate_actor(actor) {
+                        let dest = ((usize::from(self.sched_id) + self.rr_evacuate as usize)
+                            % online) as u16;
+                        self.rr_evacuate = self.rr_evacuate.wrapping_add(1);
+                        Ok(dest)
+                    } else {
+                        Err(false)
+                    }
+                }
+            };
+            match decision {
+                Ok(dest) => self.emigrate(slot_idx, dest),
+                Err(true) => {
+                    if !self.offline_bound.contains(&slot_idx) {
+                        self.offline_bound.push(slot_idx);
+                    }
+                }
+                Err(false) => self.run_queue.push_back(slot_idx),
+            }
+        }
     }
 
     /// Hands the runnable process at `slot_idx` to scheduler `dest`, as OTP's
@@ -10517,6 +10575,9 @@ impl SchedulerShard {
                     self.emigrate(slot_idx, dest);
                 } else {
                     self.run_queue.push_back(slot_idx);
+                    if self.is_offline() {
+                        self.evacuate_offline_run_queue();
+                    }
                 }
             }
             TurnOutcomeView::Trap => {
@@ -11942,6 +12003,7 @@ impl SchedulerShard {
         self.autoload_waiters.retain(|&(_, s)| s != slot_idx);
         self.load_binary_waiters.retain(|&(_, s)| s != slot_idx);
         self.run_queue.retain(|&s| s != slot_idx);
+        self.offline_bound.retain(|&s| s != slot_idx);
         if actor.hot.active_timer.is_some() {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
@@ -12515,6 +12577,9 @@ impl SchedulerShard {
                     wake_ns,
                 );
             }
+        }
+        if self.is_offline() {
+            self.evacuate_offline_run_queue();
         }
     }
 }

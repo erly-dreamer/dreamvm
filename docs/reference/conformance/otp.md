@@ -20,11 +20,11 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6836 cases. **5872 actually compared**, of which 4380 agree with C BEAM. 75 suites are fully compared and fully agreeing.
+268 suites, 6839 cases. **5876 actually compared**, of which 4389 agree with C BEAM. 77 suites are fully compared and fully agreeing.
 
-**964 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**963 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**24 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**23 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -59,7 +59,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `distribution_SUITE.erl` (did not finish) | `erts/emulator/test/distribution_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `driver_SUITE.erl` | `erts/emulator/test/driver_SUITE.erl` | 74 | 74 | 4 | 70 | 0 |
 | `dump_SUITE.erl` | `erts/emulator/test/dump_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
-| `efile_SUITE.erl` (did not finish) | `erts/emulator/test/efile_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `efile_SUITE.erl` | `erts/emulator/test/efile_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `erl_debugger_SUITE.erl` | `erts/emulator/test/erl_debugger_SUITE.erl` | 32 | 31 | 2 | 29 | 1 |
 | `erl_drv_thread_SUITE.erl` | `erts/emulator/test/erl_drv_thread_SUITE.erl` | 5 | 5 | 2 | 3 | 0 |
 | `erl_link_SUITE.erl` | `erts/emulator/test/erl_link_SUITE.erl` | 18 | 18 | 9 | 9 | 0 |
@@ -146,7 +146,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `application_SUITE.erl` | `lib/kernel/test/application_SUITE.erl` | 50 | 50 | 49 | 1 | 0 |
 | `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 18 | 17 | 1 | 0 |
 | `code_SUITE.erl` | `lib/kernel/test/code_SUITE.erl` | 61 | 61 | 36 | 25 | 0 |
-| `code_coverage_SUITE.erl` | `lib/kernel/test/code_coverage_SUITE.erl` | 5 | 5 | 0 | 5 | 0 |
+| `code_coverage_SUITE.erl` | `lib/kernel/test/code_coverage_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
 | `disk_log_SUITE.erl` | `lib/kernel/test/disk_log_SUITE.erl` | 70 | 70 | 70 | 0 | 0 |
 | `erl_boot_server_SUITE.erl` | `lib/kernel/test/erl_boot_server_SUITE.erl` | 8 | 4 | 3 | 1 | 4 |
 | `erl_distribution_SUITE.erl` (did not finish) | `lib/kernel/test/erl_distribution_SUITE.erl` | 30 | 0 | 0 | 0 | 30 |
@@ -354,35 +354,6 @@ register classification, exactly as a divergence does.
 - `dream` stopped: **exit**, after 1 case(s).
 
 **ADDRESS.** DREAM aborted during distribution and `os_mon` setup after 1 case. The boot executor stalled with tasks in `status=Runnable` having no current module task (`module=<no-task>`) alongside logger backend cascade exits from `filename:absname/1` `enoent` failures during log directory indexing. This is a scheduler runnable-task resolution and file/distribution harness initialization issue to address.
-### `efile_SUITE.erl`
-
-`erts/emulator/test/efile_SUITE.erl`
-
-- `dream` stopped: **exit**, after 1 case(s).
-
-**ADDRESS.** DREAM cannot finish a suite C BEAM finishes: OTP recorded four cases, DREAM one.
-
-The abort is a boot-eval WEDGE, not a kill. The recorded detail is the
-`render_process_snapshot` output, which is only reachable from
-`DriveOutcome::Wedged` in `crates/dreamvm-sched/src/controllers/boot_executor.rs`,
-so DREAM's escript driver decided the run queue had drained with the target
-still alive and exited non-zero. Every process in the snapshot is
-`status=Waiting`, including `test_server_sup:timetrap/4`, which in OTP-29.0.5 is
-a bare `receive after TruncTO -> kill_the_process(...)` — a pending timer and
-nothing else. The runner was stalled in `erpc:call/5` under
-`rpc:call/5 <- efile_SUITE:iter_max_files_1/1`.
-
-Reproducible, not a load artifact: it aborts the same way on a serial
-re-record. That rules out the contention story but not the mechanism, because
-the drive loop has eight `wedged()` returns and seven of them fire on an
-exhausted idle budget while only `BootWaiter::Quiescent` is unconditional. WHICH
-one this was is not recoverable from this record: the waiter is named on the
-first line of the wedge message and the harness kept only the tail. That trim
-now keeps both ends, so the next re-record names the waiter and this note can
-say what it was waiting on rather than what it was not.
-
-Same signature as `shell_SUITE`, and the same family as the eldap escript
-boot-eval wedge already tracked in the backlog.
 ### `port_SUITE.erl`
 
 `erts/emulator/test/port_SUITE.erl`
@@ -6632,26 +6603,6 @@ ADDRESS. The code server and loader path resolution, preloaded module tracking, 
 4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
 ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
-
-### `code_coverage_SUITE.erl`
-
-`lib/kernel/test/code_coverage_SUITE.erl`
-
-- **`end_per_suite`** — ADDRESS. `code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
-
-ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
-- **`error_info`** — ADDRESS. `code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
-
-ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
-- **`get_coverage`** — ADDRESS. `code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
-
-ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
-- **`init_per_suite`** — ADDRESS. `code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
-
-ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
-- **`toggle_modes`** — ADDRESS. `code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
-
-ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
 
 ### `erl_boot_server_SUITE.erl`
 

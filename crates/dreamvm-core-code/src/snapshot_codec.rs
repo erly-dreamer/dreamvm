@@ -1799,6 +1799,7 @@ pub fn decode_module_meta(
         cow_line_debug: false,
         cow_line_sites: alloc_code_slice(&[]),
         debug_info_lit,
+        coverage: None,
         lit_table_roots: alloc_code_slice(&lit_table_roots),
         imports_table: alloc_code_slice(&imports_table),
         exports_table: alloc_code_slice(&exports_table),

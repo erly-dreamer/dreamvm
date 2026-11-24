@@ -74,6 +74,12 @@ pub struct MicroCoreHarness {
 
 impl MicroCoreHarness {
     pub fn new() -> Self {
+        let _ = std::hint::black_box(
+            dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
+                + dreamvm_bif_io::core_bif_link_anchor()
+                + dreamvm_bif_crypto::core_bif_link_anchor()
+                + dreamvm_bif_stdlib::core_bif_link_anchor(),
+        );
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let mut cs = CodeServer::new();
         // `erts_internal` is preloaded as on OTP: compiled map comprehensions call its

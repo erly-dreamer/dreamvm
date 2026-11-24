@@ -2492,6 +2492,30 @@ pub fn run_turn_with_kernel_osr_tracked(
                     pc += 1;
                 }
             }
+            x if x == Opcode::BCoverageFunc as u8 => {
+                if let Some(cov) = env.module.coverage.as_deref()
+                    && let Some(slot) = cov.func_counters.get(insn.imm_u32() as usize)
+                {
+                    if insn.flags_u8() != 0 {
+                        slot.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        slot.store(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                pc += 1;
+            }
+            x if x == Opcode::BExecutableLine as u8 => {
+                if let Some(cov) = env.module.coverage.as_deref()
+                    && let Some(slot) = cov.line_counters.get(insn.imm_u32() as usize)
+                {
+                    if insn.flags_u8() != 0 {
+                        slot.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        slot.store(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                pc += 1;
+            }
             x if x == Opcode::BBsStartMatch4 as u8 => {
                 match exec_beam_bs_start_match(
                     env,

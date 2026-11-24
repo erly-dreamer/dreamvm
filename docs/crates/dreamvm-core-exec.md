@@ -102,7 +102,17 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
   `PagedActorSlots`, `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`,
   preserving causal per-sender signal ordering (`Send`, `AliasSend`, `Link`,
-  `Unlink`, `Monitor`, `Demonitor`, `Exit`) and `max_heap_size` enforcement. A
+  `Unlink`, `Monitor`, `Demonitor`, `Exit`) and `max_heap_size` enforcement.
+  When `erlang:system_flag(schedulers_online, N)` lowers the online scheduler
+  count, offline shards (`sched_id >= N`) immediately evacuate unbound runnable
+  BEAM processes onto online schedulers `0..N` while parking processes pinned via
+  `process_flag(scheduler, K)` (`K > N`) in `offline_bound` until scheduler `K`
+  comes back online or the process unbinds. Native runtime coverage BIFs
+  (`code:coverage_support/0`, `code:get_coverage_mode/0,1`,
+  `code:set_coverage_mode/1`, `code:get_coverage/2`, and `code:reset_coverage/1`)
+  execute in `beam_ops` gated on `SandboxSurface::TrustedNode` with
+  `erl_kernel_errors` `error_info` frames, while `interp` updates `ModuleCoverage`
+  atomic counters on `BCoverageFunc` and `BExecutableLine`. A
   garbage-collection request from another process runs on the target between its
   turns through the same collector as its own collections.
 - **Collection policy (`interp::gc_turn_roots`).** Ports `erl_gc.c`'s

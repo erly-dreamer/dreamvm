@@ -159,6 +159,7 @@ fn safe_loader_enforces_wx_bounds_and_fail_closed_invariants_under_250_loc() {
 #[test]
 fn committed_beam_fixtures_run_identically_on_cranelift_jit_and_interpreter() {
     let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap();
+    let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
     let atoms = AtomTable::with_bootstrap();
     let mut server = CodeServer::new();
     for fixture in [
@@ -455,6 +456,7 @@ cross_loop(K, Seed, Acc) ->
     assert_eq!(oracle.len(), 4);
 
     {
+        let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
         let atoms = AtomTable::with_bootstrap();
         let mut server = CodeServer::new();
         for beam_name in ["c10_worker.beam", "c10_jit_suite.beam"] {
@@ -583,6 +585,7 @@ overflow_guard_and_body(MaxSmall) ->
     let expected_sum: i64 = parts.next().unwrap().parse().unwrap();
     let expected_ovf: i64 = parts.next().unwrap().parse().unwrap();
 
+    let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
     let atoms = AtomTable::with_bootstrap();
     let mut server = CodeServer::new();
     let bytes = std::fs::read(scratch_dir.join("c10_loop.beam")).unwrap();
@@ -820,6 +823,7 @@ cross_node_pid_sort_tags() ->
         .collect();
     assert_eq!(oracle.len(), 5);
 
+    let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
     let atoms = AtomTable::with_bootstrap();
     let mut server = CodeServer::new();
     for stdlib_mod in [
@@ -1042,6 +1046,7 @@ run_all() ->
         .parse()
         .unwrap();
 
+    let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
     let atoms = AtomTable::with_bootstrap();
     let mut server = CodeServer::new();
     let bytes = std::fs::read(scratch_dir.join("r2_guard_ssa.beam")).unwrap();
@@ -1189,6 +1194,7 @@ safe_all() ->
         .unwrap();
     assert_eq!(expected, 777);
 
+    let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
     let atoms = AtomTable::with_bootstrap();
     let mut server = CodeServer::new();
     let bytes = std::fs::read(scratch_dir.join("r2_large_try.beam")).unwrap();

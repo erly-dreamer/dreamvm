@@ -422,6 +422,13 @@ pub enum Opcode {
     /// Restores the X registers a [`Opcode::BDebugLine`] saved and drops their Y
     /// frame (`i_line_breakpoint_cleanup`); `a16` is the live X count.
     BDebugLineRestore = 0xA1,
+    /// Native runtime line coverage probe (`executable_line`): `flags_u8 != 0` increments
+    /// `line_counters[imm_u32]` atomically; `flags_u8 == 0` stores `1`.
+    BExecutableLine = 0xA2,
+    /// Native runtime function-entry coverage probe injected at `entry_pc` when loaded with
+    /// `CoverageMode != None`: `flags_u8 != 0` increments `func_counters[imm_u32]` atomically;
+    /// `flags_u8 == 0` stores `1`.
+    BCoverageFunc = 0xA3,
 }
 
 /// `pc24` sentinel on `BBsStartMatch4` indicating `no_fail` (type-verified bitstring input).
@@ -2283,6 +2290,123 @@ pub enum ExportLookup {
     Undef,
 }
 
+/// Runtime native code coverage mode (`code:set_coverage_mode/1`, `code:get_coverage_mode/0,1`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+#[repr(u8)]
+pub enum CoverageMode {
+    #[default]
+    None = 0,
+    Function = 1,
+    FunctionCounters = 2,
+    Line = 3,
+    LineCounters = 4,
+}
+
+impl CoverageMode {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::Function),
+            2 => Some(Self::FunctionCounters),
+            3 => Some(Self::Line),
+            4 => Some(Self::LineCounters),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_atom_str(name: &str) -> Option<Self> {
+        match name {
+            "none" => Some(Self::None),
+            "function" => Some(Self::Function),
+            "function_counters" => Some(Self::FunctionCounters),
+            "line" => Some(Self::Line),
+            "line_counters" => Some(Self::LineCounters),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_atom_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Function => "function",
+            Self::FunctionCounters => "function_counters",
+            Self::Line => "line",
+            Self::LineCounters => "line_counters",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_function_counters(self) -> bool {
+        matches!(self, Self::FunctionCounters)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_line_mode(self) -> bool {
+        matches!(self, Self::Line | Self::LineCounters)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_line_counters(self) -> bool {
+        matches!(self, Self::LineCounters)
+    }
+}
+
+/// Per-module native runtime coverage tables allocated under `OriginAlloc<Code>` (`None` when
+/// the module was loaded under [`CoverageMode::None`] without `force_line_counters`).
+pub struct ModuleCoverage {
+    /// Latched coverage mode for this loaded module generation.
+    pub mode: CoverageMode,
+    /// `(fun_atom, arity)` for every tracked function in declaration order (excluding
+    /// compiler-synthesized `module_info/0,1`).
+    pub func_entries: Box<[(u32, u8)], OriginAlloc<Code>>,
+    /// Per-function `(start, len)` slices into [`Self::func_line_slots`] used by `line` and
+    /// `line_counters` modes to derive `get_coverage(function, Mod)` from executed line slots.
+    pub func_line_ranges: Box<[(u32, u32)], OriginAlloc<Code>>,
+    /// Flattened `line_counters` slot indices referenced by each tracked function.
+    pub func_line_slots: Box<[u32], OriginAlloc<Code>>,
+    /// Per-function atomic flags (`0`/`1` in `function`) or execution counters (`function_counters`).
+    pub func_counters: Box<[AtomicU64], OriginAlloc<Code>>,
+    /// `(line, cover_id)` per deduplicated valid `executable_line` location index in encounter order.
+    pub line_entries: Box<[(u32, u32)], OriginAlloc<Code>>,
+    /// Per-line atomic flags (`0`/`1` in `line`) or execution counters (`line_counters`).
+    pub line_counters: Box<[AtomicU64], OriginAlloc<Code>>,
+}
+
+impl ModuleCoverage {
+    /// Zeroes all function and line coverage counters (`code:reset_coverage/1`).
+    pub fn reset(&self) {
+        for slot in &*self.func_counters {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for slot in &*self.line_counters {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Clones static metadata with freshly zeroed counters for isolated module instances.
+    #[must_use]
+    pub fn clone_zeroed(&self) -> Self {
+        Self {
+            mode: self.mode,
+            func_entries: alloc_code_slice(&self.func_entries),
+            func_line_ranges: alloc_code_slice(&self.func_line_ranges),
+            func_line_slots: alloc_code_slice(&self.func_line_slots),
+            func_counters: alloc_code_vec_with(self.func_counters.len(), |_| AtomicU64::new(0)),
+            line_entries: alloc_code_slice(&self.line_entries),
+            line_counters: alloc_code_vec_with(self.line_counters.len(), |_| AtomicU64::new(0)),
+        }
+    }
+}
+
 /// One instrumented `debug_line` of a module: where its [`Opcode::BDebugLine`]
 /// is and which source line it marks (`0` when the line table has none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2365,6 +2489,8 @@ pub struct CodeModule {
     /// `code:get_debug_info/1`'s literal list for a module with a debug table:
     /// its located items when loaded instrumented, else `[]`.
     pub debug_info_lit: RawWord,
+    /// Optional native runtime coverage tables (`None` when loaded under [`CoverageMode::None`]).
+    pub coverage: Option<Arc<ModuleCoverage>>,
     pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
     pub imports_table: Box<[ImportDesc], OriginAlloc<Code>>,
     pub exports_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
@@ -2463,6 +2589,7 @@ impl CodeModule {
             cow_line_debug: false,
             cow_line_sites: alloc_code_slice(&[]),
             debug_info_lit: RawWord::nil(),
+            coverage: None,
             lit_table_roots: alloc_code_slice(&[]),
             imports_table: alloc_code_slice(&[]),
             exports_table: alloc_code_slice(&[]),
@@ -2518,24 +2645,39 @@ impl CodeModule {
     /// Tenant B's inline caches!
     #[must_use]
     pub fn clone_with_fresh_ics(&self) -> Self {
-        let mrx = self.module_rx_entry_ptr.load(Ordering::Acquire);
-        let jit_ka = self.jit_keepalive.get().cloned();
+        let strip_jit = self.coverage.is_some();
+        let mrx = if strip_jit {
+            0
+        } else {
+            self.module_rx_entry_ptr.load(Ordering::Acquire)
+        };
+        let jit_ka = if strip_jit {
+            None
+        } else {
+            self.jit_keepalive.get().cloned()
+        };
         let func_jit_slots = alloc_code_vec_with(self.func_jit_slots.len(), |i| {
             let slot = FuncJitSlot::new();
-            let src = &self.func_jit_slots[i];
-            let rx = src.rx_entry_ptr.load(Ordering::Acquire);
-            if rx != 0 && src.state.load(Ordering::Acquire) == JIT_STATE_READY {
-                slot.rx_entry_ptr.store(rx, Ordering::Release);
-                slot.state.store(JIT_STATE_READY, Ordering::Release);
+            if !strip_jit {
+                let src = &self.func_jit_slots[i];
+                let rx = src.rx_entry_ptr.load(Ordering::Acquire);
+                if rx != 0 && src.state.load(Ordering::Acquire) == JIT_STATE_READY {
+                    slot.rx_entry_ptr.store(rx, Ordering::Release);
+                    slot.state.store(JIT_STATE_READY, Ordering::Release);
+                }
             }
             slot
         });
         let func_fast_rx_ptrs = alloc_code_vec_with(self.func_fast_rx_ptrs.len(), |i| {
-            AtomicU64::new(self.func_fast_rx_ptrs[i].load(Ordering::Acquire))
+            AtomicU64::new(if strip_jit {
+                0
+            } else {
+                self.func_fast_rx_ptrs[i].load(Ordering::Acquire)
+            })
         });
         let func_jit_keepalives = alloc_code_vec_with(self.func_jit_keepalives.len(), |i| {
             let cell = std::sync::OnceLock::new();
-            if let Some(ka) = self.func_jit_keepalives[i].get() {
+            if !strip_jit && let Some(ka) = self.func_jit_keepalives[i].get() {
                 let _ = cell.set(Arc::clone(ka));
             }
             cell
@@ -2595,6 +2737,7 @@ impl CodeModule {
             cow_line_debug: self.cow_line_debug,
             cow_line_sites: alloc_code_slice(&self.cow_line_sites),
             debug_info_lit: self.debug_info_lit,
+            coverage: self.coverage.as_ref().map(|c| Arc::new(c.clone_zeroed())),
             lit_table_roots: alloc_code_slice(&self.lit_table_roots),
             imports_table: alloc_code_slice(&self.imports_table),
             exports_table: alloc_code_slice(&self.exports_table),
@@ -3361,6 +3504,7 @@ impl CodeModule {
             cow_line_debug: true,
             cow_line_sites: alloc_code_slice(&sites),
             debug_info_lit: self.debug_info_lit,
+            coverage: self.coverage.clone(),
             lit_table_roots: self.lit_table_roots.clone(),
             imports_table: self.imports_table.clone(),
             exports_table: self.exports_table.clone(),
@@ -3444,10 +3588,9 @@ impl CodeModule {
         {
             return true;
         }
-        let tbl = match atoms {
-            Some(at) => self.type_table.get_with_atoms(at),
-            None => self.type_table.eager_table(),
-        };
+        // Check only `eager_table()` (`"Attr"`, `"DrmT"`, Elixir `defstruct`, or already-distilled
+        // `OnceLock`) so non-loop Tier-2 entry probes never decompress `"Dbgi"` eagerly.
+        let tbl = self.type_table.eager_table();
         tbl.functions.iter().any(|f| {
             f.source
                 .contains(type_table::TypeSourceFlags::SPEC_VERIFIED)
@@ -3727,6 +3870,7 @@ pub struct CodeServerShared {
     #[cfg(feature = "loader")]
     has_prelowered_modules: core::sync::atomic::AtomicBool,
     from_boot_snapshot: core::sync::atomic::AtomicBool,
+    coverage_mode: core::sync::atomic::AtomicU8,
     sandbox_is_trusted: core::sync::atomic::AtomicBool,
     sandbox_surface: core::sync::atomic::AtomicU8,
     bif_visibility: [AtomicU64; 16],
@@ -3991,6 +4135,7 @@ impl CodeServer {
                 #[cfg(feature = "loader")]
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(false),
+                coverage_mode: core::sync::atomic::AtomicU8::new(CoverageMode::None as u8),
                 sandbox_is_trusted: core::sync::atomic::AtomicBool::new(true),
                 sandbox_surface: core::sync::atomic::AtomicU8::new(
                     dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
@@ -4344,6 +4489,7 @@ impl CodeServer {
                 #[cfg(feature = "loader")]
                 has_prelowered_modules: core::sync::atomic::AtomicBool::new(false),
                 from_boot_snapshot: core::sync::atomic::AtomicBool::new(true),
+                coverage_mode: core::sync::atomic::AtomicU8::new(CoverageMode::None as u8),
                 sandbox_is_trusted: core::sync::atomic::AtomicBool::new(true),
                 sandbox_surface: core::sync::atomic::AtomicU8::new(
                     dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
@@ -5488,12 +5634,30 @@ impl CodeServer {
         cell.get().map(Arc::as_ref)
     }
 
+    /// Current global runtime code coverage mode (`code:get_coverage_mode/0`).
+    #[inline]
+    #[must_use]
+    pub fn coverage_mode(&self) -> CoverageMode {
+        CoverageMode::from_u8(self.coverage_mode.load(Ordering::Acquire))
+            .unwrap_or(CoverageMode::None)
+    }
+
+    /// Updates the global runtime code coverage mode for subsequently loaded modules
+    /// (`code:set_coverage_mode/1`), returning the previous mode.
+    #[inline]
+    pub fn set_coverage_mode(&self, mode: CoverageMode) -> CoverageMode {
+        let prev = self.coverage_mode.swap(mode as u8, Ordering::AcqRel);
+        CoverageMode::from_u8(prev).unwrap_or(CoverageMode::None)
+    }
+
     /// How a module loaded now is lowered: with line-breakpoint instrumentation
-    /// while debugger support and its line breakpoints are on.
+    /// while debugger support and its line breakpoints are on, and with the
+    /// active runtime coverage mode.
     #[cfg(feature = "loader")]
     pub fn load_options(&self) -> beam_loader::LoadOptions {
         beam_loader::LoadOptions {
             line_breakpoints: self.debugger.enabled() && self.debugger.line_breakpoints(),
+            coverage_mode: self.coverage_mode(),
         }
     }
 

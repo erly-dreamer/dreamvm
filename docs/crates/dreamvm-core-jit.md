@@ -108,7 +108,13 @@ three Cargo features (`default = ["jit", "aot-emit"]`):
   float-materialization yield slow paths at compile time while preserving
   explicit yields (`receive` wait, `erlang:yield/0`, traps, and exit), and
   `SharedJitEngine::custom_beam_factory_with_handle` reads `SliceBudgetHandle`
-  per turn (`Relaxed`) for live Preemptive budget tuning.
+  per turn (`Relaxed`) for live Preemptive budget tuning. When a `CodeModule`
+  carries `ModuleCoverage` (`BCoverageFunc` or `BExecutableLine`), `compiler`
+  lowers boolean stores and atomic `Add` increments inline across Tier-1,
+  `CallConv::Tail` `fast_F_k`, and Tier-2 self-loops while retaining
+  `Arc<ModuleCoverage>` on `CompiledModule` and skipping coverage-blind static
+  `.text` AOT binding; modules loaded under `CoverageMode::None` emit zero extra
+  instructions.
 - **Native `MatchSpec` leaf JIT (`match_spec_jit`).** `MatchSpecJitCompiler`
   (`#![forbid(unsafe_code)]`) lowers `dreamvm-core-heap` `MsIrSpec` programs
   (multi-clause tuple/list heads, repeated `$1..$N` bindings, relational and

@@ -152,4 +152,8 @@ required-features = ["jit"]
 name = "s2b_coop_aarch64_and_match_spec_jit"
 required-features = ["jit", "aot-emit"]
 
+[[test]]
+name = "native_coverage_jit"
+required-features = ["jit", "aot-emit"]
+
 

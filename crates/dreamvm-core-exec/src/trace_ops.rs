@@ -2819,7 +2819,18 @@ pub fn try_eval_trace_or_reg_bif<'code>(
         ("erlang", "seq_trace_info", 1) => Some(eval_seq_trace_info(env, kctx, pc, *reds)),
         ("erlang", "seq_trace_print", 1) => Some(eval_seq_trace_print(env, kctx, false)),
         ("erlang", "seq_trace_print", 2) => Some(eval_seq_trace_print(env, kctx, true)),
-        ("erlang", "system_flag", 2) => eval_system_flag(env, kctx, pc, *reds),
+        ("erlang", "system_flag", 2) => {
+            let res = eval_system_flag(env, kctx, pc, *reds);
+            if res.as_ref().is_some_and(Result::is_ok)
+                && kctx
+                    .dir
+                    .running_scheduler(env.self_pid)
+                    .is_some_and(|s| s != 0 && usize::from(s) >= kctx.dir.online_schedulers())
+            {
+                *reds = 0;
+            }
+            res
+        }
         ("erts_internal", "garbage_collect", 1) => {
             let mode = env.regs[0];
             let is_major = env

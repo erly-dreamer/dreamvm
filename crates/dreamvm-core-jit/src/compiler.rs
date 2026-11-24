@@ -1087,6 +1087,7 @@ impl JitCompiler {
             helper_callouts_emitted,
             fast_func_offsets,
             sandbox_surface: self.sandbox_surface,
+            coverage_keepalive: module.coverage.clone(),
         })
     }
 }
@@ -1698,7 +1699,7 @@ pub(crate) fn detect_closed_pure_leaf(
     frozen_atom_limit: Option<u32>,
     frozen_atoms: Option<&dreamvm_core_word::FrozenAtomBase>,
 ) -> Option<ClosedPureLeaf> {
-    if !module.debug_line_sites.is_empty() {
+    if !module.debug_line_sites.is_empty() || module.coverage.is_some() {
         return None;
     }
     let fd = module.functions.get(func_idx)?;
@@ -2664,6 +2665,8 @@ fn discover_tier2_self_loop(
                 || x == Opcode::LoadAtom as u8
                 || x == Opcode::LoadLiteral as u8
                 || x == Opcode::BNop as u8
+                || x == Opcode::BCoverageFunc as u8
+                || x == Opcode::BExecutableLine as u8
                 || x == Opcode::BGetTupleElem as u8
                 || x == Opcode::GetTupleElem as u8
                 || x == Opcode::BGetHd as u8
@@ -3615,6 +3618,8 @@ fn discover_tier2_entry_type_plan(
                 || x == Opcode::LoadAtom as u8
                 || x == Opcode::LoadLiteral as u8
                 || x == Opcode::BNop as u8
+                || x == Opcode::BCoverageFunc as u8
+                || x == Opcode::BExecutableLine as u8
                 || x == Opcode::BTestHeap as u8
                 || x == Opcode::BPutList as u8
                 || x == Opcode::Cons as u8
@@ -3915,6 +3920,8 @@ fn touches_x_reg(module: &CodeModule, insn: Insn, x_idx: usize) -> bool {
             || x == Opcode::BTestHeap as u8
             || x == Opcode::BIfEnd as u8
             || x == Opcode::BNop as u8
+            || x == Opcode::BCoverageFunc as u8
+            || x == Opcode::BExecutableLine as u8
             || x == Opcode::Jump as u8
             || x == Opcode::BCallOnly as u8 =>
         {
@@ -16730,6 +16737,35 @@ impl<'m> LowerState<'m> {
                 self.inline_fast_ops += 1;
                 false
             }
+            x if x == Opcode::BCoverageFunc as u8 || x == Opcode::BExecutableLine as u8 => {
+                self.inline_fast_ops += 1;
+                if self.frozen_atom_limit.is_none()
+                    && let Some(cov) = self.module.coverage.as_deref()
+                {
+                    let counters = if x == Opcode::BCoverageFunc as u8 {
+                        &cov.func_counters
+                    } else {
+                        &cov.line_counters
+                    };
+                    if let Some(slot_ref) = counters.get(insn.imm_u32() as usize) {
+                        let addr_usize = core::ptr::from_ref(slot_ref) as usize;
+                        let addr = bx.ins().iconst(types::I64, addr_usize as i64);
+                        let one = bx.ins().iconst(types::I64, 1);
+                        if insn.flags_u8() != 0 {
+                            let _ = bx.ins().atomic_rmw(
+                                types::I64,
+                                MemFlags::trusted(),
+                                cranelift_codegen::ir::AtomicRmwOp::Add,
+                                addr,
+                                one,
+                            );
+                        } else {
+                            bx.ins().store(MemFlags::trusted(), one, addr, 0);
+                        }
+                    }
+                }
+                false
+            }
             _ => {
                 let a = bx.ins().iconst(types::I64, pc as i64);
                 let b = bx.ins().iconst(types::I64, insn.0 as i64);
@@ -17018,6 +17054,11 @@ impl JitEngine {
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        if code_server.coverage_mode() != dreamvm_core_code::CoverageMode::None {
+            return Err(JitCompileError::NotAdmitted {
+                insns: module.insns.len(),
+            });
+        }
         let compiled = bind_static_aot_module(module, expected_beam_sha256, artifact)?;
         self.compiled_by_id.insert(mod_id, Arc::clone(&compiled));
         Ok(compiled)
@@ -18413,7 +18454,10 @@ impl SharedJitEngine {
         module: &CodeModule,
         target_surface: dreamvm_core_code::SandboxSurface,
     ) -> bool {
-        if module.jit_keepalive_ref().is_some() || self.static_aot.is_empty() {
+        if module.coverage.is_some()
+            || module.jit_keepalive_ref().is_some()
+            || self.static_aot.is_empty()
+        {
             return false;
         }
         let eff_surface = dreamvm_core_code::SandboxSurface::from_u8(
@@ -18714,7 +18758,9 @@ impl SharedJitEngine {
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                             break TurnOutcome::fault(FAULT_BAD_PC);
                         };
-                        if active_mod.jit_keepalive_ref().is_none() {
+                        if active_mod.jit_keepalive_ref().is_none()
+                            && cs.coverage_mode() == dreamvm_core_code::CoverageMode::None
+                        {
                             shared_c.try_bind_static_aot(active_mod, cs.sandbox_surface());
                         }
                         let boot_suppress = cs.boot_in_progress();
@@ -18810,7 +18856,10 @@ impl SharedJitEngine {
                             };
                             if !cs.boot_in_progress() {
                                 if let Some(post_mod) = cs.get_by_id(post_id) {
-                                    if post_mod.jit_keepalive_ref().is_none() {
+                                    if post_mod.jit_keepalive_ref().is_none()
+                                        && cs.coverage_mode()
+                                            == dreamvm_core_code::CoverageMode::None
+                                    {
                                         shared_c
                                             .try_bind_static_aot(post_mod, cs.sandbox_surface());
                                     }
@@ -18920,7 +18969,9 @@ impl SharedJitEngine {
                                 let Some(next_mod) = cs.get_by_id(next_mod_id) else {
                                     break p;
                                 };
-                                if next_mod.jit_keepalive_ref().is_none() {
+                                if next_mod.jit_keepalive_ref().is_none()
+                                    && cs.coverage_mode() == dreamvm_core_code::CoverageMode::None
+                                {
                                     shared_c.try_bind_static_aot(next_mod, cs.sandbox_surface());
                                 }
                                 let next_compiled = next_mod

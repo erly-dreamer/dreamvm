@@ -149,6 +149,20 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `BDebugLineRestore`, as OTP's loader instruments `i_debug_line`; armed
   `(module, line)` breakpoints sit beside the function breakpoints and are
   forgotten with them when the module is reloaded or deleted.
+- **Native runtime code coverage (`CoverageMode`, `ModuleCoverage`, `BExecutableLine`, `BCoverageFunc`).**
+  `CodeServerShared` stores the active global `CoverageMode` (`none`, `function`,
+  `function_counters`, `line`, or `line_counters`), included in `LoadOptions`
+  so prelowered caches never bypass load-time instrumentation. Modules loaded
+  under `CoverageMode::None` without `BEAMFILE_FORCE_LINE_COUNTERS` store
+  `CodeModule::coverage = None` and emit zero coverage instructions. Under
+  `function` or `function_counters`, `beam_loader` emits `BCoverageFunc` at each
+  tracked function `entry_pc` (excluding compiler-synthesized `module_info/0,1`);
+  under `line` or `line_counters` (or when `Line` chunk flag
+  `BEAMFILE_FORCE_LINE_COUNTERS` is set), `beam_loader` deduplicates valid
+  `executable_line` location indices in first-encounter order into
+  `BExecutableLine` probes, derives per-function boolean coverage from executed
+  line slots inside each function, and falls back to `CoverageMode::None` when a
+  module lacks `BEAMFILE_EXECUTABLE_LINE` or valid `executable_line` entries.
 - **Four-language `ModuleTypeTable`, hot-reload signature contracts, narrow `-callback` checks, and cold EEP-54 diagnostics (`type_table`, `eep54`).**
   `build_lazy_beam_type_table`, `distill_beam_type_table`, and
   `CodeModule::attach_gleam_cache[_with_deps]` populate `CodeModule::type_table`

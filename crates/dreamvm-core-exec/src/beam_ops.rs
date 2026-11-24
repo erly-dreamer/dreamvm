@@ -142,6 +142,9 @@ fn resolve_special_bif_slot(
     if atoms
         .with_pair_str(mod_atom, fun_atom, |mname, fname| {
             matches!((mname, fname, arity), ("erts_internal", "get_creation", 0))
+                || (code_server.is_some()
+                    && mname == "code"
+                    && is_code_coverage_bif_name(fname, arity))
         })
         .unwrap_or(false)
     {
@@ -6968,9 +6971,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
-        if let Some(boot_res) =
-            try_eval_host_boot_bif(env, pc, reds, mname.as_str(), fname.as_str(), arity)
-        {
+        if let Some(boot_res) = try_eval_host_boot_bif(
+            env,
+            pc,
+            reds,
+            mname.as_str(),
+            fname.as_str(),
+            arity,
+            is_tail,
+        ) {
             return match boot_res {
                 Ok(val) => {
                     *reds = reds.saturating_sub(1);
@@ -11771,6 +11780,32 @@ fn eval_system_info(
             }
             list
         }
+        "snifs" => {
+            // `erl_bif_info.c` `am_snifs`: `{M, F, A}` for every `bif.tab` entry
+            // (`CANONICAL_BIFS` minus `erts_is_builtin`'s three instruction-only
+            // special cases `erlang:apply/2,3` and `erlang:yield/0`).
+            let mut list = RawWord::nil();
+            for &(m, f, a) in dreamvm_core_bif::canonical_bifs::CANONICAL_BIFS
+                .iter()
+                .rev()
+            {
+                if m == "erlang" && matches!((f, a), ("apply", 2 | 3) | ("yield", 0)) {
+                    continue;
+                }
+                env.saved_words.push(list);
+                let t = alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(atoms.intern(m)),
+                        RawWord::atom(atoms.intern(f)),
+                        RawWord::small(i64::from(a)),
+                    ],
+                );
+                let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, t, tail);
+            }
+            list
+        }
         "taints" | "emu_args" | "dist_ctrl" | "check_io" | "allocated_areas" | "procs" | "dist" => {
             RawWord::nil()
         }
@@ -12954,7 +12989,22 @@ fn eval_records_bif(
     }
 }
 
+fn is_code_coverage_bif_name(fname: &str, arity: u8) -> bool {
+    matches!(
+        (fname, arity),
+        ("coverage_support" | "get_coverage_mode", 0)
+            | (
+                "get_coverage_mode" | "set_coverage_mode" | "reset_coverage",
+                1
+            )
+            | ("get_coverage", 2)
+    )
+}
+
 fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
+    if mname == "code" && is_code_coverage_bif_name(fname, arity) {
+        return true;
+    }
     matches!(
         (mname, fname, arity),
         ("dreamvm_user_io", "host_write", 2)
@@ -13961,6 +14011,7 @@ fn try_eval_host_boot_bif(
     mname: &str,
     fname: &str,
     arity: u8,
+    is_tail: bool,
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     if !is_host_boot_bif_name(mname, fname, arity) {
         return None;
@@ -14220,15 +14271,243 @@ fn try_eval_host_boot_bif(
                 }
             });
             match loaded_debug {
-                None => Some(Err(raise_beam_error(
+                None => {
+                    let arg0 = env.regs[0];
+                    *reds = reds.saturating_sub(1);
+                    Some(Err(raise_bif_error_frames(
+                        env,
+                        pc,
+                        *reds,
+                        RawWord::atom(ATOM_BADARG),
+                        (atoms.intern("code"), atoms.intern("get_debug_info")),
+                        &[arg0],
+                        Some("erl_kernel_errors"),
+                        None,
+                        is_tail,
+                    )))
+                }
+                Some(Some(listing)) => Some(Ok(listing)),
+                Some(None) => Some(Ok(RawWord::atom(atoms.intern("none")))),
+            }
+        }
+        ("code", "coverage_support", 0) => Some(Ok(RawWord::atom(ATOM_TRUE))),
+        ("code", "get_coverage_mode", 0) => {
+            let mode = cs.coverage_mode();
+            Some(Ok(RawWord::atom(atoms.intern(mode.as_atom_str()))))
+        }
+        ("code", "set_coverage_mode", 1) => {
+            let arg0 = env.regs[0];
+            let parsed = arg0
+                .as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .and_then(|s| dreamvm_core_code::CoverageMode::from_atom_str(&s));
+            let Some(new_mode) = parsed else {
+                *reds = reds.saturating_sub(1);
+                return Some(Err(raise_bif_error_frames(
                     env,
                     pc,
                     *reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
-                ))),
-                Some(Some(listing)) => Some(Ok(listing)),
-                Some(None) => Some(Ok(RawWord::atom(atoms.intern("none")))),
+                    (atoms.intern("code"), atoms.intern("set_coverage_mode")),
+                    &[arg0],
+                    Some("erl_kernel_errors"),
+                    None,
+                    is_tail,
+                )));
+            };
+            let prev = cs.set_coverage_mode(new_mode);
+            Some(Ok(RawWord::atom(atoms.intern(prev.as_atom_str()))))
+        }
+        ("code", "get_coverage_mode" | "reset_coverage", 1) => {
+            let arg0 = env.regs[0];
+            let loaded_cov = arg0.as_atom().and_then(|m_atom| {
+                if !cs.is_sandbox_trusted()
+                    && !cs.is_module_allowed_for_introspection(atoms, m_atom)
+                {
+                    return None;
+                }
+                if let Some(module) = cs.get_active(m_atom) {
+                    Some(module.coverage.clone())
+                } else if m_atom == env.module.name_atom {
+                    Some(env.module.coverage.clone())
+                } else {
+                    atoms
+                        .resolve(m_atom)
+                        .is_some_and(|s| {
+                            is_preloaded_module_name(&s)
+                                || is_pure_native_bif_module(Some(cs), m_atom, &s)
+                        })
+                        .then_some(None)
+                }
+            });
+            if fname == "get_coverage_mode" {
+                match loaded_cov {
+                    Some(Some(cov)) => {
+                        Some(Ok(RawWord::atom(atoms.intern(cov.mode.as_atom_str()))))
+                    }
+                    Some(None) => Some(Ok(RawWord::atom(atoms.intern("none")))),
+                    None => {
+                        *reds = reds.saturating_sub(1);
+                        Some(Err(raise_bif_error_frames(
+                            env,
+                            pc,
+                            *reds,
+                            RawWord::atom(ATOM_BADARG),
+                            (atoms.intern("code"), atoms.intern("get_coverage_mode")),
+                            &[arg0],
+                            Some("erl_kernel_errors"),
+                            None,
+                            is_tail,
+                        )))
+                    }
+                }
+            } else {
+                match loaded_cov {
+                    Some(Some(cov)) => {
+                        cov.reset();
+                        Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+                    }
+                    Some(None) | None => {
+                        *reds = reds.saturating_sub(1);
+                        Some(Err(raise_bif_error_frames(
+                            env,
+                            pc,
+                            *reds,
+                            RawWord::atom(ATOM_BADARG),
+                            (atoms.intern("code"), atoms.intern("reset_coverage")),
+                            &[arg0],
+                            Some("erl_kernel_errors"),
+                            None,
+                            is_tail,
+                        )))
+                    }
+                }
+            }
+        }
+        ("code", "get_coverage", 2) => {
+            use dreamvm_core_code::CoverageMode;
+            let level_w = env.regs[0];
+            let mod_w = env.regs[1];
+            let raise_bad = |env: &mut InterpTurnEnv<'_, '_>, reds: &mut u32| {
+                *reds = reds.saturating_sub(1);
+                Some(Err(raise_bif_error_frames(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    (atoms.intern("code"), atoms.intern("get_coverage")),
+                    &[level_w, mod_w],
+                    Some("erl_kernel_errors"),
+                    None,
+                    is_tail,
+                )))
+            };
+            let level_str = level_w.as_atom().and_then(|a| atoms.resolve(a));
+            let Some(cov) = mod_w.as_atom().and_then(|m_atom| {
+                if !cs.is_sandbox_trusted()
+                    && !cs.is_module_allowed_for_introspection(atoms, m_atom)
+                {
+                    return None;
+                }
+                if let Some(module) = cs.get_active(m_atom) {
+                    module.coverage.clone()
+                } else if m_atom == env.module.name_atom {
+                    env.module.coverage.clone()
+                } else {
+                    None
+                }
+            }) else {
+                return raise_bad(env, reds);
+            };
+            match (level_str.as_deref(), cov.mode) {
+                (
+                    Some("function"),
+                    CoverageMode::Function
+                    | CoverageMode::FunctionCounters
+                    | CoverageMode::Line
+                    | CoverageMode::LineCounters,
+                ) => {
+                    let is_cnt = cov.mode.is_function_counters();
+                    let is_line = cov.mode.is_line_mode();
+                    let mut list = RawWord::nil();
+                    for (idx, &(fa, ar)) in cov.func_entries.iter().enumerate().rev() {
+                        let val_w = if is_line {
+                            let hit = cov
+                                .func_line_ranges
+                                .get(idx)
+                                .and_then(|&(start, len)| {
+                                    cov.func_line_slots
+                                        .get(start as usize..(start + len) as usize)
+                                })
+                                .is_some_and(|slots| {
+                                    slots.iter().any(|&s| {
+                                        cov.line_counters.get(s as usize).is_some_and(|c| {
+                                            c.load(core::sync::atomic::Ordering::Relaxed) != 0
+                                        })
+                                    })
+                                });
+                            bool_word(hit)
+                        } else {
+                            let raw_c = cov
+                                .func_counters
+                                .get(idx)
+                                .map_or(0, |c| c.load(core::sync::atomic::Ordering::Relaxed));
+                            if is_cnt {
+                                let clamped = raw_c.min(dreamvm_core_word::SMALL_MAX as u64) as i64;
+                                RawWord::small(clamped)
+                            } else {
+                                bool_word(raw_c != 0)
+                            }
+                        };
+                        env.saved_words.push(list);
+                        let fa_tup = alloc_tuple_gc(
+                            env,
+                            &[RawWord::atom(fa), RawWord::small(i64::from(ar))],
+                        );
+                        let item_tup = alloc_tuple_gc(env, &[fa_tup, val_w]);
+                        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        list = alloc_cons_gc(env, item_tup, tail);
+                    }
+                    Some(Ok(list))
+                }
+                (Some("line"), CoverageMode::Line | CoverageMode::LineCounters) => {
+                    let is_cnt = cov.mode.is_line_counters();
+                    let mut list = RawWord::nil();
+                    for (&(line_no, _), cnt_slot) in
+                        cov.line_entries.iter().zip(cov.line_counters.iter()).rev()
+                    {
+                        let raw_c = cnt_slot.load(core::sync::atomic::Ordering::Relaxed);
+                        let val_w = if is_cnt {
+                            let clamped = raw_c.min(dreamvm_core_word::SMALL_MAX as u64) as i64;
+                            RawWord::small(clamped)
+                        } else {
+                            bool_word(raw_c != 0)
+                        };
+                        env.saved_words.push(list);
+                        let item_tup =
+                            alloc_tuple_gc(env, &[RawWord::small(i64::from(line_no)), val_w]);
+                        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        list = alloc_cons_gc(env, item_tup, tail);
+                    }
+                    Some(Ok(list))
+                }
+                (Some("cover_id_line"), CoverageMode::LineCounters) => {
+                    let mut list = RawWord::nil();
+                    for (&(_, cover_id), cnt_slot) in
+                        cov.line_entries.iter().zip(cov.line_counters.iter()).rev()
+                    {
+                        let raw_c = cnt_slot.load(core::sync::atomic::Ordering::Relaxed);
+                        let clamped = raw_c.min(dreamvm_core_word::SMALL_MAX as u64) as i64;
+                        let val_w = RawWord::small(clamped);
+                        env.saved_words.push(list);
+                        let item_tup =
+                            alloc_tuple_gc(env, &[RawWord::small(i64::from(cover_id)), val_w]);
+                        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        list = alloc_cons_gc(env, item_tup, tail);
+                    }
+                    Some(Ok(list))
+                }
+                _ => raise_bad(env, reds),
             }
         }
         ("code", "get_mode", 0) => Some(Ok(RawWord::atom(atoms.intern("interactive")))),

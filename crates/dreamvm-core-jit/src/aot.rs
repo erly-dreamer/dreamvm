@@ -275,6 +275,7 @@ impl ClosedWorldAotContext {
             if code_mod.insns.is_empty()
                 || code_mod.insns.len() > JIT_FUNC_INSN_LIMIT
                 || !code_mod.debug_line_sites.is_empty()
+                || code_mod.coverage.is_some()
             {
                 continue;
             }
@@ -413,6 +414,7 @@ pub fn compile_module_aot_object_with_options(
     if code_mod.insns.is_empty()
         || code_mod.insns.len() > JIT_FUNC_INSN_LIMIT
         || !code_mod.debug_line_sites.is_empty()
+        || code_mod.coverage.is_some()
     {
         return Err(JitCompileError::NotAdmitted {
             insns: code_mod.insns.len(),

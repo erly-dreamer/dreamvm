@@ -629,6 +629,7 @@ entry_coupled_counter_bigint() ->
 #[test]
 fn hoisted_flatmap_ic_and_safe_to_elide_bifs_match_interp_and_otp29() {
     let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
     let tmp = tempfile::tempdir().expect("tempdir");
     let beam_bytes = compile_erl_to_beam(tmp.path(), "tier2_spec_suite", TIER2_SUITE_ERL);
 

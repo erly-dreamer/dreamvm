@@ -1,65 +1,16 @@
-//! Differential: `code` coverage and the `cover` fallback, DREAM vs pinned OTP 29.
+//! Differential: native runtime `code` coverage and the `cover` module, DREAM vs pinned OTP 29.
 //!
-//! DREAM has no native coverage substrate, so it answers as an OTP built
-//! without `BEAMASM`: `code:coverage_support/0` is `false` and every other
-//! coverage BIF raises `badarg`. OTP's own documentation says so for each
-//! function (`lib/kernel/src/code.erl`, "badarg - If the runtime system does
-//! not support coverage"), and `erts/emulator/beam/erl_bif_coverage.c` returns
-//! `false` or `BIF_ERROR(BADARG)` for each in the non-`BEAMASM` branch.
-//!
-//! The pinned OTP here is a JIT build and no `emu` flavor is installed, so the
-//! unsupported answers cannot be taken live from it; the first test pins them
-//! against the source-derived verdicts. The second test runs OTP's `cover`
-//! module (source instrumentation, no native support needed) on both runtimes
-//! and compares every verdict live. The third is the planned native-coverage
-//! capability: the same probe on both runtimes with `function`,
-//! `function_counters`, `line` and `line_counters` modes.
+//! Verifies all five coverage modes (`none`, `function`, `function_counters`, `line`,
+//! `line_counters`), `force_line_counters` (`cover`-compiled `.beam` chunks), line-less `.beam`
+//! fallback under `line` and `line_counters`, Tier-2 Cranelift JIT hot-loop function and line
+//! counter accuracy (`lists:seq(1, 5000)` + 5,000-iteration tail-recursive loops), `erl_kernel_errors`
+//! `error_info` stacktrace frames, `SandboxSurface::TrustedNode` capability enforcement, and OTP's
+//! `cover` module against live pinned OTP 29.
 
 #[allow(unused_imports)]
 use crate::support;
 
 use support::{erlc, otp_root, tempdir};
-
-const UNSUPPORTED_PROBE_SRC: &str = r#"-module(dream_cov_unsupported_probe).
--export([main/0]).
-
-line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
-
-guarded(Fun) ->
-    try Fun() catch Class:Reason -> {Class, Reason} end.
-
-main() ->
-    line("support", code:coverage_support()),
-    line("get_mode", guarded(fun() -> code:get_coverage_mode() end)),
-    line("get_mode_module", guarded(fun() -> code:get_coverage_mode(lists) end)),
-    line("get_mode_missing", guarded(fun() -> code:get_coverage_mode(no_such_module_xyzzy) end)),
-    line("get_mode_type", guarded(fun() -> code:get_coverage_mode(7) end)),
-    line("set_none", guarded(fun() -> code:set_coverage_mode(none) end)),
-    line("set_function", guarded(fun() -> code:set_coverage_mode(function) end)),
-    line("set_line_counters", guarded(fun() -> code:set_coverage_mode(line_counters) end)),
-    line("set_invalid", guarded(fun() -> code:set_coverage_mode(invalid_mode) end)),
-    line("get_function", guarded(fun() -> code:get_coverage(function, lists) end)),
-    line("get_line", guarded(fun() -> code:get_coverage(line, lists) end)),
-    line("get_bad_level", guarded(fun() -> code:get_coverage(bogus, lists) end)),
-    line("reset", guarded(fun() -> code:reset_coverage(lists) end)),
-    line("reset_missing", guarded(fun() -> code:reset_coverage(no_such_module_xyzzy) end)),
-    halt(0).
-"#;
-
-const UNSUPPORTED_EXPECTED: &str = "support -> false
-get_mode -> {error,badarg}
-get_mode_module -> {error,badarg}
-get_mode_missing -> {error,badarg}
-get_mode_type -> {error,badarg}
-set_none -> {error,badarg}
-set_function -> {error,badarg}
-set_line_counters -> {error,badarg}
-set_invalid -> {error,badarg}
-get_function -> {error,badarg}
-get_line -> {error,badarg}
-get_bad_level -> {error,badarg}
-reset -> {error,badarg}
-reset_missing -> {error,badarg}";
 
 const COVER_TARGET_SRC: &str = r#"-module(dream_cover_target).
 -export([classify/1, sum_list/1, fib/1, run/0]).
@@ -207,37 +158,236 @@ main() ->
     halt(0).
 "#;
 
+const HOT_LINE_TARGET_SRC: &str = r#"-module(dream_cov_hot_target).
+-export([sum_seq/1, sum_loop/2, same_line/1, module_info/2]).
+
+sum_seq(N) ->
+    Seq = lists:seq(1, N),
+    lists:foldl(fun(X, Acc) -> local_inc(Acc, X) end, 0, Seq) + sum_loop(N, 0).
+
+local_inc(Acc, X) ->
+    Acc + X.
+
+sum_loop(0, Acc) ->
+    Acc;
+sum_loop(N, Acc) ->
+    sum_loop(N - 1, Acc + N).
+
+same_line(1) -> alpha; same_line(2) -> beta.
+
+unused_local() -> never_called.
+
+module_info(A, B) -> {A, B, fun unused_local/0}.
+"#;
+
+const EDGE_AND_JIT_PROBE_SRC: &str = r#"-module(dream_cov_edges_probe).
+-export([main/0]).
+
+line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
+
+guarded_with_info(Fun) ->
+    try Fun() of
+        V -> {ok, V}
+    catch
+        Class:Reason:Stk ->
+            [{M, F, Args, Info} | _] = Stk,
+            ErrMod = case lists:keyfind(error_info, 1, Info) of
+                {error_info, Map} -> maps:get(module, Map, none);
+                false -> none
+            end,
+            {Class, Reason, {M, F, length(Args), ErrMod}}
+    end.
+
+reload_bin(Mod, Bin) ->
+    _ = code:purge(Mod),
+    _ = code:delete(Mod),
+    _ = code:purge(Mod),
+    {module, Mod} = code:load_binary(Mod, atom_to_list(Mod) ++ ".beam", Bin),
+    ok.
+
+main() ->
+    Dir = filename:dirname(code:which(?MODULE)),
+    HotSrc = filename:join(Dir, "dream_cov_hot_target.erl"),
+    {ok, dream_cov_hot_target, HotLineBin} = compile:file(HotSrc, [binary, line_coverage]),
+    {ok, FactBin} = file:read_file(filename:join(Dir, "factorial.beam")),
+
+    %% Builtin checks and preloaded module modes
+    line("builtins", [
+        erlang:is_builtin(code, coverage_support, 0),
+        erlang:is_builtin(code, get_coverage_mode, 0),
+        erlang:is_builtin(code, get_coverage_mode, 1),
+        erlang:is_builtin(code, set_coverage_mode, 1),
+        erlang:is_builtin(code, get_coverage, 2),
+        erlang:is_builtin(code, reset_coverage, 1)
+    ]),
+    line("preloaded_modes", {
+        code:get_coverage_mode(erlang),
+        code:get_coverage_mode(init),
+        code:get_coverage_mode(erts_internal)
+    }),
+
+    %% Line-less module loaded under `line_counters` falls back to `none`
+    none = code:set_coverage_mode(line_counters),
+    ok = reload_bin(factorial, FactBin),
+    line("lineless_under_lc_mode", code:get_coverage_mode(factorial)),
+    line("lineless_under_lc_get_fn", guarded_with_info(fun() -> code:get_coverage(function, factorial) end)),
+    line("lineless_under_lc_get_line", guarded_with_info(fun() -> code:get_coverage(line, factorial) end)),
+    line("lineless_under_lc_reset", guarded_with_info(fun() -> code:reset_coverage(factorial) end)),
+
+    %% Pure `+line_coverage` (without `force_line_counters`) under `line` boolean mode:
+    %% `line` succeeds with booleans while `cover_id_line` raises `badarg`.
+    line_counters = code:set_coverage_mode(line),
+    ok = reload_bin(dream_cov_hot_target, HotLineBin),
+    line("pure_line_mode", code:get_coverage_mode(dream_cov_hot_target)),
+    alpha = dream_cov_hot_target:same_line(1),
+    line("pure_line_bool_fn", lists:sort(code:get_coverage(function, dream_cov_hot_target))),
+    line("pure_line_bool_ln", code:get_coverage(line, dream_cov_hot_target)),
+    line("pure_line_cover_id_err", guarded_with_info(fun() ->
+        code:get_coverage(cover_id_line, dream_cov_hot_target)
+    end)),
+
+    %% Tier-2 JIT hot-loop (`lists:seq(1, 5000)` + 5,000-iteration self-tail loop) under `line_counters`
+    line = code:set_coverage_mode(line_counters),
+    ok = reload_bin(dream_cov_hot_target, HotLineBin),
+    25005000 = dream_cov_hot_target:sum_seq(5000),
+    alpha = dream_cov_hot_target:same_line(1),
+    alpha = dream_cov_hot_target:same_line(1),
+    beta = dream_cov_hot_target:same_line(2),
+    {k, v, _} = dream_cov_hot_target:module_info(k, v),
+    line("jit_lc_func", lists:sort(code:get_coverage(function, dream_cov_hot_target))),
+    line("jit_lc_line", code:get_coverage(line, dream_cov_hot_target)),
+    line("jit_lc_cover_id", code:get_coverage(cover_id_line, dream_cov_hot_target)),
+    ok = code:reset_coverage(dream_cov_hot_target),
+    line("jit_lc_after_reset", code:get_coverage(line, dream_cov_hot_target)),
+
+    %% Tier-2 JIT hot-loop under `function_counters`
+    line_counters = code:set_coverage_mode(function_counters),
+    ok = reload_bin(dream_cov_hot_target, HotLineBin),
+    25005000 = dream_cov_hot_target:sum_seq(5000),
+    line("jit_fc_func", lists:sort(code:get_coverage(function, dream_cov_hot_target))),
+    line("jit_fc_line_err", guarded_with_info(fun() ->
+        code:get_coverage(line, dream_cov_hot_target)
+    end)),
+
+    %% Error-info frames across dynamic `erlang:apply/3` and direct calls
+    function_counters = code:set_coverage_mode(none),
+    line("err_set_bad_atom", guarded_with_info(fun() -> erlang:apply(code, set_coverage_mode, [bogus]) end)),
+    line("err_set_bad_type", guarded_with_info(fun() -> code:set_coverage_mode({not_atom}) end)),
+    line("err_get_mode_unloaded", guarded_with_info(fun() -> code:get_coverage_mode(unloaded_mod_xyzzy) end)),
+    line("err_get_cov_none_mod", guarded_with_info(fun() -> code:get_coverage(function, lists) end)),
+    line("err_get_cov_typo_level", guarded_with_info(fun() -> code:get_coverage(cover_line_id, dream_cov_hot_target) end)),
+    line("err_reset_none_mod", guarded_with_info(fun() -> code:reset_coverage(lists) end)),
+    line("err_debug_info_unloaded", guarded_with_info(fun() -> code:get_debug_info(unloaded_mod_xyzzy) end)),
+    line("code_snifs", lists:usort([MFA || {code, _, _} = MFA <- erlang:system_info(snifs)])),
+    line("snifs_count", length(lists:usort(erlang:system_info(snifs)))),
+    halt(0).
+"#;
+
 #[test]
-fn unsupported_native_coverage_answers_as_otp_without_beamasm() {
+fn native_coverage_jit_hot_loops_lineless_and_error_info_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let code_dir = tempdir("code-coverage-unsupported");
+    let code_dir = tempdir("code-coverage-edges-jit");
     erlc(
         &otp_root.join("bin").join("erlc"),
         &code_dir,
-        &[("dream_cov_unsupported_probe", UNSUPPORTED_PROBE_SRC)],
+        &[("dream_cov_edges_probe", EDGE_AND_JIT_PROBE_SRC)],
     );
-    let dream = support::run_erl_eval(
-        true,
+    std::fs::write(
+        code_dir.join("dream_cov_hot_target.erl"),
+        HOT_LINE_TARGET_SRC,
+    )
+    .expect("write hot line target source");
+    std::fs::write(
+        code_dir.join("factorial.beam"),
+        dreamvm_test_support::fixtures::fixture_bytes("factorial"),
+    )
+    .expect("stage factorial fixture");
+    support::assert_erl_eval_matches_otp(
+        "native coverage JIT loops, line-less fallback, and error_info",
         &otp_root,
         &code_dir,
         &[],
-        "dream_cov_unsupported_probe:main().",
+        "dream_cov_edges_probe:main().",
         &[],
+        20,
     );
-    assert_eq!(
-        dream.code(),
-        0,
-        "unsupported coverage probe failed: {}",
-        dream.combined()
+}
+
+#[test]
+fn native_coverage_sandbox_surface_enforces_trusted_node() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let code_dir = tempdir("code-coverage-sandbox");
+    let probe_src = r#"-module(dream_cov_sandbox_probe).
+-export([probe/0]).
+
+catch_call(F) ->
+    try F() catch Class:Reason -> {Class, Reason} end.
+
+probe() ->
+    {
+        erlang:is_builtin(code, coverage_support, 0),
+        erlang:is_builtin(code, set_coverage_mode, 1),
+        catch_call(fun() -> code:coverage_support() end),
+        catch_call(fun() -> code:get_coverage_mode() end),
+        catch_call(fun() -> code:set_coverage_mode(function) end),
+        catch_call(fun() -> erlang:apply(code, coverage_support, []) end)
+    }.
+"#;
+    erlc(
+        &otp_root.join("bin").join("erlc"),
+        &code_dir,
+        &[("dream_cov_sandbox_probe", probe_src)],
     );
-    assert_eq!(
-        support::verdicts(&dream.combined(), " -> "),
-        UNSUPPORTED_EXPECTED,
-        "DREAM must answer like an OTP without native coverage\n{}",
-        dream.combined()
-    );
+    let beam_bytes = std::fs::read(code_dir.join("dream_cov_sandbox_probe.beam"))
+        .expect("read compiled sandbox probe");
+
+    for surface in [
+        dreamvm_core_bif::SandboxSurface::PureScript,
+        dreamvm_core_bif::SandboxSurface::VirtualNode,
+        dreamvm_core_bif::SandboxSurface::TrustedNode,
+    ] {
+        let atoms = std::sync::Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+        let mut cs = dreamvm_core_code::CodeServer::new();
+        let m = dreamvm_core_code::beam_loader::load_beam_module(&beam_bytes, &atoms)
+            .expect("load sandbox probe");
+        cs.register_module(m);
+        cs.set_sandbox_surface_mut(surface);
+        let mut sim = dreamvm_core_exec::SimCluster::with_code_and_atoms(
+            1,
+            7,
+            std::sync::Arc::new(cs),
+            atoms,
+        );
+        let pid = sim.spawn_beam_mfa("dream_cov_sandbox_probe", "probe", &[]);
+        sim.run_until_quiescent(4_000, 64);
+        let rec = sim.completed_record(pid).expect("probe completed");
+        let ret = rec.normal_return.expect("normal return");
+        let mut scratch = dreamvm_core_heap::RegionOwner::with_capacity(64, 8);
+        let rw = ret.materialize_into(&mut scratch);
+        let rendered = scratch
+            .with_turn_read(rw, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(read, &sim.atoms, None, rw, 1024, None)
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .flatten()
+            .expect("render return");
+        if surface == dreamvm_core_bif::SandboxSurface::TrustedNode {
+            assert_eq!(
+                rendered, "{true,true,true,none,none,true}",
+                "TrustedNode must allow code coverage BIFs"
+            );
+        } else {
+            assert_eq!(
+                rendered, "{false,false,{error,undef},{error,undef},{error,undef},{error,undef}}",
+                "Surface {surface:?} must block code coverage BIFs across direct, apply/3, and is_builtin/3"
+            );
+        }
+    }
 }
 
 #[test]
@@ -266,7 +416,6 @@ fn cover_module_instrumentation_matches_pinned_otp() {
 }
 
 #[test]
-#[ignore = "PLANNED CAPABILITY: native code coverage (code:set_coverage_mode/get_coverage/reset_coverage) is not implemented"]
 fn planned_native_coverage_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
