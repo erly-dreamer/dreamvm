@@ -107,6 +107,13 @@ pub(super) fn plan_elixir_eval_cache(
     if ensure_private_dir(&cache_dir).is_err() {
         return EvalCachePlan::None;
     }
+    let seen_path = cache_dir.join(format!("{key}.seen"));
+    if !seen_path.exists() {
+        enforce_bounded_cache(&cache_dir, "seen", MAX_EVAL_CACHE_ENTRIES, Some(&seen_path));
+        let _ = fs::write(&seen_path, b"");
+        return EvalCachePlan::None;
+    }
+    let _ = fs::remove_file(&seen_path);
     enforce_bounded_cache(
         &cache_dir,
         "beam",

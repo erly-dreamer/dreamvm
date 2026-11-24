@@ -189,8 +189,8 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
     );
     assert!(find_files_with_ext(&cache_home.path().join("dreamvm/eval-cache"), "beam").is_empty());
 
-    // 2. Enabling eval cache populates one `.beam` and executes cleanly on miss & hit.
-    for _ in 0..2 {
+    // 2. Enabling eval cache uses fast direct eval on 1st see, compiles `.beam` on 2nd see, and hits `.beam` on 3rd see.
+    for _ in 0..3 {
         let out_cached = Command::new(DREAMVM_BIN)
             .args(["elixir", "-e", r#"IO.puts("cached_eval_ok")"#])
             .env("XDG_CACHE_HOME", cache_home.path())
@@ -450,8 +450,8 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
         "from_custom_home_dot_erlang"
     );
 
-    // 4. Eval-cache uncaught exceptions rewrite synthetic module frames cleanly.
-    for run in 1..=2 {
+    // 4. Eval-cache uncaught exceptions rewrite synthetic module frames cleanly across seen, compile, and hit.
+    for run in 1..=3 {
         let boom = Command::new(DREAMVM_BIN)
             .args(["elixir", "-e", r#"raise "boom""#])
             .env("XDG_CACHE_HOME", cache_home.path())
