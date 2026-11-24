@@ -7809,6 +7809,50 @@ impl Node {
         self.grain::<G>(id)
     }
 
+    /// Calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVm.Grain`) grain
+    /// by `(grain_type, id)` (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] on invalid key, codec error, or target failure.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub async fn call_dynamic_grain<K, Req, Resp>(
+        &self,
+        grain_type: &str,
+        id: &K::Ref<'_>,
+        req: &Req,
+    ) -> Result<Resp, crate::grain_host::GrainError>
+    where
+        K: crate::grain_host::GrainId,
+        Req: crate::grain_host::GrainCodec,
+        Resp: crate::grain_host::GrainCodec,
+    {
+        self.grain_host()
+            .call_dynamic_grain::<K, Req, Resp>(grain_type, id, req)
+            .await
+    }
+
+    /// Sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain
+    /// (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] on invalid key or codec error.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub fn cast_dynamic_grain<K, Msg>(
+        &self,
+        grain_type: &str,
+        id: &K::Ref<'_>,
+        msg: &Msg,
+    ) -> Result<(), crate::grain_host::GrainError>
+    where
+        K: crate::grain_host::GrainId,
+        Msg: crate::grain_host::GrainCodec,
+    {
+        self.grain_host()
+            .cast_dynamic_grain::<K, Msg>(grain_type, id, msg)
+    }
+
     /// Attaches a distributed [`dreamvm_cluster::CoreDreamNode`] to this VM's [`crate::grain_host::GrainHost`],
     /// enabling cross-node consistent-hash arbitration, residence caching, quorum lease fencing,
     /// and live grain teleportation (`features = ["grains", "cluster"]`).
@@ -10617,6 +10661,13 @@ impl Vm {
                 }
             }
         }
+
+        #[cfg(all(feature = "beam-core", feature = "grains"))]
+        crate::grain_host::GrainHost::shutdown_beam_grains_if_present(
+            &self.node.core,
+            graceful,
+            self.node.shutdown_track.drain_timeout,
+        );
 
         // OTP's init stops last: it first shuts down the kernel processes
         // it booted, then it is killed, since it traps exits.

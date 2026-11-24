@@ -40,6 +40,27 @@ fn top_native_wrappers_sim_and_wave_g3_trace_budgets_via_real_beams() {
     let ebin = tmp.join("ebin");
     fs::create_dir_all(&ebin).unwrap();
 
+    let grain_erl = tmp.join("obs_sample_grain.erl");
+    fs::write(
+        &grain_erl,
+        r#"-module(obs_sample_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) ->
+    {ok, 10};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({add, N}, _From, S) ->
+    {reply, S + N, S + N};
+handle_call(get, _From, S) ->
+    {reply, S, S}.
+"#,
+    )
+    .unwrap();
+    compile_erl_to_ebin(&grain_erl, &ebin);
+
     let probe_erl = tmp.join("obs_probe.erl");
     fs::write(
         &probe_erl,
@@ -57,16 +78,28 @@ worker(N) ->
     end.
 
 run_all() ->
-    %% 1. dreamvm:top/0 and dreamvm:top/1
+    %% 1. dreamvm:top/0 and dreamvm:top/1 (including grains => true)
     Top0 = dreamvm:top(),
     true = is_map(Top0),
     true = maps:is_key(schedulers, Top0),
     true = maps:is_key(memory, Top0),
     true = maps:is_key(processes, Top0),
+    false = maps:is_key(grains, Top0),
     TopLim = dreamvm:top(#{sort => memory, limit => 2, native_only => false}),
     true = length(maps:get(processes, TopLim)) =< 2,
     TopNat = dreamvm:top([{native_only, true}, {sort, mailbox}]),
     true = is_list(maps:get(processes, TopNat)),
+    ok = dreamvm_grain:register_type(obs_sample_grain, #{durability => snapshot}),
+    17 = dreamvm_grain:call({obs_sample_grain, <<"g1">>}, {add, 7}),
+    TopGrains = dreamvm:top(#{grains => true, limit => 5}),
+    GrainsMap = maps:get(grains, TopGrains),
+    true = (maps:get(registered_types, GrainsMap) >= 1),
+    true = (maps:get(active_grains, GrainsMap) >= 1),
+    HotGrains = maps:get(hot_grains, GrainsMap),
+    true = (length(HotGrains) >= 1),
+    [Hot0 | _] = HotGrains,
+    true = is_pid(maps:get(pid, Hot0)),
+    true = (maps:get(turns, Hot0) >= 1),
 
     %% 2. dreamvm_native:build_info/0, dreamvm_native:spawn_link/2,3, dreamvm_sim:clear_fs_faults/0
     BI0 = dreamvm:build_info(),
@@ -151,18 +184,34 @@ run_all() ->
 fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sort() {
     let bin = support::dream_bin();
 
-    // 1. Live local VM invocation (`dreamvm top --json --limit 5`).
+    // 1. Live local VM invocation (`dreamvm top --grains --json --limit 5` & human table).
     let mut local_cmd = Command::new(&bin);
-    local_cmd.args(["top", "--json", "--limit", "5"]);
-    let local_out = output_bounded(&mut local_cmd, Duration::from_secs(15));
+    local_cmd.args(["top", "--grains", "--json", "--limit", "5"]);
+    let local_out = output_bounded(&mut local_cmd, Duration::from_secs(10));
     assert!(
         local_out.status.success(),
-        "dreamvm top --json failed:\nstderr:\n{}",
+        "dreamvm top --grains --json failed:\nstderr:\n{}",
         String::from_utf8_lossy(&local_out.stderr)
     );
     let local_json: Value = serde_json::from_slice(&local_out.stdout).expect("valid top JSON");
     assert_eq!(local_json["source"], "local");
     assert!(local_json["schedulers"].as_array().is_some());
+    assert!(local_json["grains"].is_object());
+    assert!(local_json["grains"]["hot_grains"].as_array().is_some());
+
+    let mut table_cmd = Command::new(&bin);
+    table_cmd.args(["top", "--grains", "--limit", "5"]);
+    let table_out = output_bounded(&mut table_cmd, Duration::from_secs(10));
+    assert!(
+        table_out.status.success(),
+        "dreamvm top --grains failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&table_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&table_out.stdout).contains("grains: types="),
+        "expected grains summary line in human top output, got:\n{}",
+        String::from_utf8_lossy(&table_out.stdout)
+    );
 
     // 2. Offline `--dump` mode verifying `--native` filter, `--sort memory`, and `--limit`.
     let tmp = support::tempdir("stage5-top-dump");

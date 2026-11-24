@@ -47,6 +47,9 @@ pub struct TopArgs {
     /// Show only native Rust processes.
     #[arg(long = "native")]
     pub native: bool,
+    /// Include live virtual-actor (`dreamvm_grain`) residency, forwarder, reminder, and hot-grain telemetry.
+    #[arg(long = "grains")]
+    pub grains: bool,
     /// Sort rows descending by `reductions`, `memory`, or `mailbox`.
     #[arg(long = "sort", value_enum, default_value_t = TopSortField::Reductions)]
     pub sort: TopSortField,
@@ -93,6 +96,36 @@ struct TopReport {
     memory: TopMemory,
     schedulers: Vec<TopScheduler>,
     processes: Vec<TopProcess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grains: Option<TopGrains>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct TopGrains {
+    registered_types: u64,
+    active_grains: u64,
+    forwarder_stubs: u64,
+    total_activations: u64,
+    total_passivations: u64,
+    stale_epoch_kills: u64,
+    active_reminders: u64,
+    activations_in_flight: u64,
+    activations_queued: u64,
+    fast_lane_restores: u64,
+    etf_fallback_restores: u64,
+    hot_grains: Vec<TopHotGrain>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TopHotGrain {
+    grain_type: String,
+    kind: String,
+    pid: String,
+    epoch: u64,
+    mailbox_len: u64,
+    turns: u64,
+    reductions: u64,
+    memory_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -224,6 +257,40 @@ fn render_human_table(report: &TopReport) -> String {
             cur,
         );
     }
+    if let Some(ref g) = report.grains {
+        let _ = writeln!(
+            out,
+            "grains: types={}  active={}  stubs={}  activations={}  passivations={}  stale_kills={}  reminders={}  sem_q={}",
+            g.registered_types,
+            g.active_grains,
+            g.forwarder_stubs,
+            g.total_activations,
+            g.total_passivations,
+            g.stale_epoch_kills,
+            g.active_reminders,
+            g.activations_queued,
+        );
+        if !g.hot_grains.is_empty() {
+            let _ = writeln!(
+                out,
+                "{:<22} {:<12} {:<14} {:>8} {:>6} {:>10} {:>10}",
+                "GRAIN_TYPE", "KIND", "PID", "EPOCH", "MBOX", "TURNS", "MEM_B"
+            );
+            for hg in &g.hot_grains {
+                let _ = writeln!(
+                    out,
+                    "{:<22} {:<12} {:<14} {:>8} {:>6} {:>10} {:>10}",
+                    truncate(&hg.grain_type, 22),
+                    truncate(&hg.kind, 12),
+                    truncate(&hg.pid, 14),
+                    hg.epoch,
+                    hg.mailbox_len,
+                    hg.turns,
+                    hg.memory_bytes,
+                );
+            }
+        }
+    }
     out
 }
 
@@ -268,6 +335,13 @@ fn build_top_opts_term(args: &TopArgs) -> Term {
                         .expect("ASCII bool"),
                 ),
             ),
+            pair(
+                "grains",
+                Term::Atom(
+                    Atom::from_utf8(if args.grains { b"true" } else { b"false" })
+                        .expect("ASCII bool"),
+                ),
+            ),
         ],
         tail: Box::new(Term::Nil),
     }
@@ -293,6 +367,10 @@ fn report_from_local_vm(args: &TopArgs) -> Result<TopReport, (u8, String)> {
         (
             Atom::known("native_only"),
             OwnedTerm::from_atom(Atom::known(if args.native { "true" } else { "false" })),
+        ),
+        (
+            Atom::known("grains"),
+            OwnedTerm::from_atom(Atom::known(if args.grains { "true" } else { "false" })),
         ),
     ];
     let reply = node
@@ -432,6 +510,66 @@ fn decode_top_owned_term(source: &str, term: &OwnedTerm) -> Result<TopReport, St
         })
         .collect();
 
+    let grains = get("grains")
+        .and_then(|t| t.decode::<BTreeMap<Atom, OwnedTerm>>().ok())
+        .map(|gm| {
+            let gu = |k: &str| {
+                gm.get(&Atom::known(k))
+                    .and_then(OwnedTerm::as_i64)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .unwrap_or(0)
+            };
+            let hot_grains = gm
+                .get(&Atom::known("hot_grains"))
+                .and_then(|t| t.decode::<Vec<OwnedTerm>>().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| {
+                    let hm: BTreeMap<Atom, OwnedTerm> = item.decode().ok()?;
+                    let hu = |k: &str| {
+                        hm.get(&Atom::known(k))
+                            .and_then(OwnedTerm::as_i64)
+                            .and_then(|n| u64::try_from(n).ok())
+                            .unwrap_or(0)
+                    };
+                    let hatom = |k: &str| {
+                        hm.get(&Atom::known(k))
+                            .and_then(OwnedTerm::as_atom)
+                            .map(|a| a.as_str().to_owned())
+                            .unwrap_or_default()
+                    };
+                    let pid = hm
+                        .get(&Atom::known("pid_str"))
+                        .and_then(|t| t.decode::<String>().ok())
+                        .unwrap_or_else(|| "none".to_owned());
+                    Some(TopHotGrain {
+                        grain_type: hatom("grain_type"),
+                        kind: hatom("kind"),
+                        pid,
+                        epoch: hu("epoch"),
+                        mailbox_len: hu("mailbox_len"),
+                        turns: hu("turns"),
+                        reductions: hu("reductions"),
+                        memory_bytes: hu("memory_bytes"),
+                    })
+                })
+                .collect();
+            TopGrains {
+                registered_types: gu("registered_types"),
+                active_grains: gu("active_grains"),
+                forwarder_stubs: gu("forwarder_stubs"),
+                total_activations: gu("total_activations"),
+                total_passivations: gu("total_passivations"),
+                stale_epoch_kills: gu("stale_epoch_kills"),
+                active_reminders: gu("active_reminders"),
+                activations_in_flight: gu("activations_in_flight"),
+                activations_queued: gu("activations_queued"),
+                fast_lane_restores: gu("fast_lane_restores"),
+                etf_fallback_restores: gu("etf_fallback_restores"),
+                hot_grains,
+            }
+        });
+
     Ok(TopReport {
         source: source.to_owned(),
         total_processes: get_u64("total_processes").unwrap_or(0),
@@ -441,6 +579,7 @@ fn decode_top_owned_term(source: &str, term: &OwnedTerm) -> Result<TopReport, St
         memory,
         schedulers,
         processes,
+        grains,
     })
 }
 
@@ -650,6 +789,7 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         },
         schedulers,
         processes: rows,
+        grains: args.grains.then(TopGrains::default),
     })
 }
 
@@ -671,6 +811,7 @@ fn decode_top_term(source: &str, term: &Term) -> Result<TopReport, String> {
         .iter()
         .filter_map(decode_process)
         .collect();
+    let grains = map_get(entries, "grains").and_then(decode_grains_term);
 
     Ok(TopReport {
         source: source.to_owned(),
@@ -681,6 +822,49 @@ fn decode_top_term(source: &str, term: &Term) -> Result<TopReport, String> {
         memory,
         schedulers,
         processes,
+        grains,
+    })
+}
+
+fn decode_grains_term(term: &Term) -> Option<TopGrains> {
+    let gm = as_map(term)?;
+    let gu = |k: &str| map_get_u64(gm, k).unwrap_or(0);
+    let hot_grains = map_get(gm, "hot_grains")
+        .and_then(as_proper_list)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|item| {
+            let hm = as_map(item)?;
+            let hu = |k: &str| map_get_u64(hm, k).unwrap_or(0);
+            Some(TopHotGrain {
+                grain_type: map_get(hm, "grain_type")
+                    .and_then(as_atom)
+                    .unwrap_or_default(),
+                kind: map_get(hm, "kind").and_then(as_atom).unwrap_or_default(),
+                pid: map_get(hm, "pid_str")
+                    .and_then(as_string)
+                    .unwrap_or_else(|| "none".to_owned()),
+                epoch: hu("epoch"),
+                mailbox_len: hu("mailbox_len"),
+                turns: hu("turns"),
+                reductions: hu("reductions"),
+                memory_bytes: hu("memory_bytes"),
+            })
+        })
+        .collect();
+    Some(TopGrains {
+        registered_types: gu("registered_types"),
+        active_grains: gu("active_grains"),
+        forwarder_stubs: gu("forwarder_stubs"),
+        total_activations: gu("total_activations"),
+        total_passivations: gu("total_passivations"),
+        stale_epoch_kills: gu("stale_epoch_kills"),
+        active_reminders: gu("active_reminders"),
+        activations_in_flight: gu("activations_in_flight"),
+        activations_queued: gu("activations_queued"),
+        fast_lane_restores: gu("fast_lane_restores"),
+        etf_fallback_restores: gu("etf_fallback_restores"),
+        hot_grains,
     })
 }
 

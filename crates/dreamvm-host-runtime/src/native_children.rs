@@ -639,7 +639,8 @@ inventory::submit! {
 
 /// Keeps the `'__dreamvm_host'` registrations linked into every VM that uses this crate.
 pub(crate) fn native_child_bif_link_anchor() -> usize {
-    core::hint::black_box([
+    #[allow(unused_mut)]
+    let mut total = core::hint::black_box([
         cbif_start_native_child_6 as *const (),
         cbif_halt_vm_1 as *const (),
     ])
@@ -647,5 +648,10 @@ pub(crate) fn native_child_bif_link_anchor() -> usize {
         + crate::blocking_pool_info::link_anchor()
         + crate::code_info::link_anchor()
         + crate::native_info::link_anchor()
-        + crate::snapshot_bifs::link_anchor()
+        + crate::snapshot_bifs::link_anchor();
+    #[cfg(feature = "grains")]
+    {
+        total += crate::grain_beam::link_anchor();
+    }
+    total
 }

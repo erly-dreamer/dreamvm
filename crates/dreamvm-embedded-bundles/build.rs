@@ -963,6 +963,7 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
     let mut entries = Vec::new();
     for beam_name in [
         "Elixir.DreamVm.beam",
+        "Elixir.DreamVm.Grain.beam",
         "Elixir.DreamVm.Native.beam",
         "Elixir.DreamVm.Sim.beam",
     ] {

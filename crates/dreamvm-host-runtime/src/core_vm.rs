@@ -55,6 +55,8 @@ pub fn boot_support_modules_fingerprint() -> [u8; 32] {
         crate::logging::DREAMVM_LOG_HANDLER_BEAM,
         DREAMVM_DIST_AC_BEAM,
         DREAMVM_NET_KERNEL_BEAM,
+        crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
+        crate::support_modules::ELIXIR_DREAMVM_GRAIN_BEAM,
     ] {
         hasher.update((blob.len() as u64).to_le_bytes());
         hasher.update(blob);
@@ -83,6 +85,10 @@ pub fn retain_core_bif_registrations() -> usize {
     #[cfg(any(feature = "fs", feature = "net", feature = "os-mon"))]
     {
         total += dreamvm_bif_io::core_bif_link_anchor();
+    }
+    #[cfg(feature = "grains")]
+    {
+        total += crate::grain_beam::link_anchor();
     }
     total
 }
@@ -830,6 +836,13 @@ impl CoreVm {
             CoreClusterBackend::Single(sim) => sim.code_server_view(),
             CoreClusterBackend::Multi(pool) => pool.code_server_view(),
         };
+        #[cfg(feature = "grains")]
+        crate::grain_beam::register_beam_vm_attachment(
+            &atoms,
+            &dir,
+            code_view.clone(),
+            &shared_cs.nodes,
+        );
         #[cfg(feature = "ports")]
         let port_host = {
             let port_code = code_view.clone();
@@ -939,6 +952,13 @@ impl CoreVm {
         let dir = Arc::clone(&sim.dir);
         dir.set_process_limit(config.process_limit);
         let code_view = sim.code_server_view();
+        #[cfg(feature = "grains")]
+        crate::grain_beam::register_beam_vm_attachment(
+            &atoms,
+            &dir,
+            code_view.clone(),
+            &shared_cs.nodes,
+        );
         let cluster = CoreClusterBackend::Single(sim);
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
@@ -1099,6 +1119,14 @@ impl CoreVm {
     #[must_use]
     pub fn atoms(&self) -> &Arc<AtomTable> {
         &self.atoms
+    }
+
+    /// Returns or initializes the VM-scoped [`crate::grain_host::GrainHost`] attached to this
+    /// [`CoreVm`] (`feature = "grains"`, zero `tokio` required).
+    #[cfg(feature = "grains")]
+    #[must_use]
+    pub fn grain_host(&self) -> Arc<crate::grain_host::GrainHost> {
+        crate::grain_host::GrainHost::get_or_init_for_atoms(&self.atoms)
     }
 
     /// Returns the attached Rustler runtime lease, if installed.
@@ -1627,6 +1655,16 @@ impl CoreVm {
                 "dreamvm_net_kernel",
                 DREAMVM_NET_KERNEL_BEAM,
                 "dreamvm_net_kernel.beam",
+            ),
+            (
+                "dreamvm_grain",
+                crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
+                "dreamvm_grain.beam",
+            ),
+            (
+                "Elixir.DreamVm.Grain",
+                crate::support_modules::ELIXIR_DREAMVM_GRAIN_BEAM,
+                "Elixir.DreamVm.Grain.beam",
             ),
         ];
         // OTP's preloaded modules come first, as in the emulator, so the atoms they

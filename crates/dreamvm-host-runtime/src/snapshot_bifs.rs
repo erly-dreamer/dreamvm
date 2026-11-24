@@ -589,6 +589,7 @@ struct TopOptions {
     limit: usize,
     sort: TopSort,
     native_only: bool,
+    grains: bool,
 }
 
 impl Default for TopOptions {
@@ -597,6 +598,7 @@ impl Default for TopOptions {
             limit: 25,
             sort: TopSort::Reductions,
             native_only: false,
+            grains: false,
         }
     }
 }
@@ -645,12 +647,20 @@ fn parse_top_options(env: &mut CoreBifEnv<'_, '_, '_>, arg: RawWord) -> Result<T
                 Some("false") => opts.native_only = false,
                 _ => return Err(BifErr::BadArg),
             },
+            "grains" => match env.atom_str(v).as_deref() {
+                Some("true") => opts.grains = true,
+                Some("false") => opts.grains = false,
+                _ => return Err(BifErr::BadArg),
+            },
             _ => return Err(BifErr::BadArg),
         }
     }
     Ok(opts)
 }
 
+/// `dreamvm:top/0`: live actor, scheduler, memory, and `OriginAlloc` stripe summary.
+///
+/// stability: experimental
 fn impl_dreamvm_top_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -658,6 +668,9 @@ fn impl_dreamvm_top_0<'call>(
     run_dreamvm_top(env, TopOptions::default())
 }
 
+/// `dreamvm:top/1`: live actor, scheduler, memory, `OriginAlloc` stripe, and optional grain summary.
+///
+/// stability: experimental
 fn impl_dreamvm_top_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -979,7 +992,7 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
         }
         let procs_list = env.alloc_proper_list(&proc_items)?;
 
-        let top_pairs = [
+        let mut top_pairs = vec![
             (env.intern_atom("schedulers")?, scheds_list),
             (env.intern_atom("memory")?, mem_map),
             (env.intern_atom("processes")?, procs_list),
@@ -1000,6 +1013,18 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
                 env.alloc_i64(i64::try_from(total_run_queue).unwrap_or(i64::MAX)),
             ),
         ];
+        #[cfg(feature = "grains")]
+        if opts.grains {
+            let grain_host = crate::grain_host::GrainHost::get_or_init(host.node.core());
+            grain_host.beam.bind_atoms(&inner.atoms);
+            let g_map = crate::grain_beam::alloc_grain_info_map_on_bif(
+                env,
+                &grain_host,
+                &inner.nodes,
+                opts.limit,
+            )?;
+            top_pairs.push((env.intern_atom("grains")?, g_map));
+        }
         env.alloc_map_from_pairs(&top_pairs)
     })();
 

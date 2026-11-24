@@ -27,7 +27,7 @@ Direct dependencies are for VM assembly, deployed launchers
 | --- | --- |
 | `actors` | Pure-Rust `Vm`, `Node`, `AsyncTask` / `Thread` / `Service` homes, `TypedGenServer`, supervision, introspection, and shutdown (`0` BEAM bytecode loader/interpreter, `0` `corosensei`, `0` C dependencies) |
 | `cluster` | Distributed `NamedVm`, `VmCluster`, and `VmNodeExt` over [`dreamvm-cluster`](dreamvm-cluster.md) (`tls` and `quic` add PEM mTLS/TLS and QUIC transports; activates `dreamvm-cluster/beam-reload` when combined with `beam-core`, and `dreamvm-cluster/grains` when combined with `grains`) |
-| `grains` | VM-native durable virtual actors (`grain_host::GrainHost`, synchronous `SyncGrainSpec` / `SyncGrainCtx` / `SyncGrainRef` with `tokio` off, async reentrancy-sound `GrainSpec` / `GrainCtx` / `GrainRef` with `tokio` on, and multi-node arbiter routing over [`dreamvm-cluster`](dreamvm-cluster.md) when combined with `cluster`) |
+| `grains` | VM-native durable virtual actors (`grain_host::GrainHost`, synchronous `SyncGrainSpec` / `SyncGrainCtx` / `SyncGrainRef` with `tokio` off, async reentrancy-sound `GrainSpec` / `GrainCtx` / `GrainRef` with `tokio` on, BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVm.Grain` in `grain_beam` when combined with `beam-core`, and multi-node arbiter routing over [`dreamvm-cluster`](dreamvm-cluster.md) when combined with `cluster`) |
 | `beam-core` | Minimal embedded and sandboxed BEAM interpreter (`core_vm::CoreVm`, `isolate`, `script_sandbox`, `snapshot`) with `tokio` off, `corosensei` off, and `ring` off |
 | `full` (default) | Full OTP 29 + Elixir + Cranelift JIT/AOT + `fiber` + `io` + `cluster` + `grains` + `tls` + `config` + `logging` + `rustler-compat` + `dev-reload` (`native-processes` and `beam` remain supported compatibility aliases) |
 
@@ -353,9 +353,12 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   `sources/` by `cargo xtask gen-fixtures`, with provenance:
   `__dreamvm_host` (`set_trap_exit/1` and `raise_exit/1`, which a fiber home
   runs in its own process), `dreamvm` (`spawn_native/2,3` and stubs for
-  VM-supplied functions), `dreamvm_native` (`get_state/1,2`),
-  `dreamvm_host_init` and `dreamvm_boot_driver`. `dreamvm_user_io` comes from
-  [`dreamvm-core-exec`](dreamvm-core-exec.md)'s fixtures. `dreamvm:build_info/0` and `resource_info/0,1`
+  VM-supplied functions, including `dreamvm:top/0,1` with `grains => true`),
+  `dreamvm_native` (`get_state/1,2`), `dreamvm_debug`, `dreamvm_sim`,
+  `dreamvm_grain` and `Elixir.DreamVm.Grain` (the BEAM and Elixir virtual actor
+  behaviours and facades), `dreamvm_host_init`, and `dreamvm_boot_driver`.
+  `dreamvm_user_io` comes from [`dreamvm-core-exec`](dreamvm-core-exec.md)'s
+  fixtures. `dreamvm:build_info/0` and `resource_info/0,1`
   are implemented in [`dreamvm-bif-stdlib`](dreamvm-bif-stdlib.md).
 - `dev_handoff.rs` (`pub mod dev`) provides safe POSIX `SCM_RIGHTS` listener
   registration and handoff (`take_or_bind_listener`, `send_listener_scm_rights`,
@@ -455,16 +458,30 @@ start and stop and process exits to it and returns it from `dist_delegate`.
 - `src/embedded_node.rs` (`feature = "cluster"`): `NamedVm`, `VmCluster`, and
   `VmNodeExt` pairing an embedded `Vm` with [`dreamvm-cluster`](dreamvm-cluster.md).
 - `src/grain_host.rs` (`feature = "grains"`): per-VM `GrainHost` runtime
-  coordinating single-activation and `StatelessWorker` virtual actors,
-  synchronous `SyncGrainSpec` (`0` `tokio`) and async `GrainSpec` (`tokio`)
-  handlers with borrow-bounded `state` / `update` closures (never holding `&mut
-  State` across `.await`), `None` / `CallChain` / `Interleave` reentrancy,
-  deterministic `DurabilityMode::Journal` `EffectCompletion` crash replay,
-  `RequestId` retry coalescing and snapshot-persisted deduplication, durable
-  `ReminderId` scheduling, chained `upcast` and `upcast_entry` migrations,
+  coordinating single-activation and `StatelessWorker` virtual actors on both
+  `Node` and standalone `CoreVm`, synchronous `SyncGrainSpec` (`0` `tokio`) and
+  async `GrainSpec` (`tokio`) handlers with borrow-bounded `state` / `update`
+  closures (never holding `&mut State` across `.await`), polyglot
+  `call_dynamic_grain` / `cast_dynamic_grain` invocation, `None` / `CallChain` /
+  `Interleave` reentrancy, deterministic `DurabilityMode::Journal`
+  `EffectCompletion` crash replay, `RequestId` retry coalescing and
+  snapshot-persisted deduplication, durable `ReminderId` scheduling, chained
+  `upcast` and `upcast_entry` migrations plus background `rewrite_grain_type`,
   `Consistency` quorum-lease fencing vs `Availability` branch `MERGE`
-  reconciliation, and multi-node arbiter routing and `<= 64 KiB` live state
-  teleportation (`Node::enable_grain_cluster` when `cluster` is enabled).
+  reconciliation, Top-K `HotGrainSnapshot` observability (`dreamvm:top(#{grains => true})`),
+  and multi-node arbiter routing and `<= 64 KiB` live state teleportation
+  (`Node::enable_grain_cluster` when `cluster` is enabled).
+- `src/grain_beam.rs` (`all(feature = "beam-core", feature = "grains")`): BEAM
+  `-behaviour(dreamvm_grain)` and Elixir `DreamVm.Grain` execution over real
+  BEAM `Actor` processes (`0` `tokio` required), `state_rev: u64` lost-update
+  protection across `call_chain` and `interleave` reentrancy (`state/0`,
+  `put_state/1`, `call_and_continue`, and `{error, {reentrant_state_conflict,
+  StartRev, CurrentRev}}` rejection), `DREAM_GRAIN_SNAP_V1` dual-lane
+  `[RawWord]` fast-lane and portable ETF snapshot packing and restoration via
+  [`dreamvm-core-heap`](dreamvm-core-heap.md), `dreamvm_grain:*` `TrustedNode`
+  BIF registrations (`SandboxSurface::PureScript` sandboxes reject access), and
+  seamless `Rust <-> Erlang/Elixir` calls and live cluster migration
+  (`tests/grain_beam_and_polyglot.rs`).
 - `src/config/`: unified `dream.toml`, `vm.args`, `sys.config`, and `.app`
   configuration loading and 8-rung precedence resolution (`feature = "config"`).
 - `src/logging/`: OTP `logger` handler bridge, `tracing` subscriber and file

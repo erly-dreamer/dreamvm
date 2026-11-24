@@ -74,7 +74,7 @@ codes change.
 | `build` | Compile declared BEAM and discovered native Rust projects from `dream.toml` (including `[rust] companion_modules` `.beam` stubs and `--verify-specs`) into a single self-contained executable linked against [`dreamvm-runner`](dreamvm-runner.md). |
 | `check --specs` | Run static cross-module `.beam` `-spec` / `@spec` and `-behaviour` / `@behaviour` verification across project build directories or explicit `.beam` paths (`--json`, `--stamp` to write `-dreamvm_spec_verified(true)`). |
 | `lint` | Scan native Rust sources for DREAM-specific anti-patterns (`DVM-L0xx`). |
-| `top` | Display live or crash-snapshot processes, schedulers, memory, mailbox lengths, and `OriginAlloc` `rust_heap_bytes` (`--native`, `--sort`, `--limit`, `--json`, `--node`, `--dump`). |
+| `top` | Display live or crash-snapshot processes, schedulers, memory, mailbox lengths, `OriginAlloc` `rust_heap_bytes`, and active virtual actor grains (`--native`, `--grains`, `--sort`, `--limit`, `--json`, `--node`, `--dump`). |
 
 ## Ownership boundaries
 

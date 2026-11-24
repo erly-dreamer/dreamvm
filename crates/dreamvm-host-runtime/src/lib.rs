@@ -49,6 +49,14 @@ pub mod distribution;
 pub mod embedded_node;
 #[cfg(feature = "runtime-base")]
 pub mod errors;
+/// BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVm.Grain` actor runtime.
+///
+/// stability: experimental
+#[cfg(all(feature = "beam-core", feature = "grains"))]
+pub mod grain_beam;
+/// Durable, location-transparent virtual actor (`GrainHost`) runtime and SDK bindings.
+///
+/// stability: experimental
 #[cfg(feature = "grains")]
 pub mod grain_host;
 #[cfg(feature = "beam-core")]
@@ -69,10 +77,10 @@ mod process_effects;
 pub mod raw_gen_server;
 #[cfg(feature = "runtime-base")]
 pub mod scheduler_topology;
-#[cfg(feature = "runtime-base")]
-pub mod sdk;
 #[cfg(feature = "beam-core")]
 pub mod script_sandbox;
+#[cfg(feature = "runtime-base")]
+pub mod sdk;
 #[cfg(feature = "beam-core")]
 pub mod snapshot;
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
@@ -181,6 +189,6 @@ pub use snapshot::{
 };
 #[cfg(feature = "runtime-base")]
 pub use support_modules::{
-    DREAMVM_DEBUG_MODULE_BEAM, DREAMVM_MODULE_BEAM, DREAMVM_NATIVE_MODULE_BEAM,
-    DREAMVM_SIM_MODULE_BEAM,
+    DREAMVM_DEBUG_MODULE_BEAM, DREAMVM_GRAIN_MODULE_BEAM, DREAMVM_MODULE_BEAM,
+    DREAMVM_NATIVE_MODULE_BEAM, DREAMVM_SIM_MODULE_BEAM, ELIXIR_DREAMVM_GRAIN_BEAM,
 };

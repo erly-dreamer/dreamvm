@@ -7230,6 +7230,13 @@ impl CoreVm {
                 pool.dir.set_online_schedulers(online);
             }
             let dir = Arc::clone(&pool.dir);
+            #[cfg(feature = "grains")]
+            crate::grain_beam::register_beam_vm_attachment(
+                &atoms,
+                &dir,
+                pool.code_server_view(),
+                &cs_arc.nodes,
+            );
 
             // ETS host hooks (`give_away` / `heir` transfer messages).
             #[cfg(feature = "ets")]

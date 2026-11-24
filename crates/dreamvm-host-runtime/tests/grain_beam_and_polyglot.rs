@@ -1,0 +1,1757 @@
+//! Qualification suite for `S6-C` Part 2:
+//! - BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVm.Grain` (`0` `tokio` required on `beam-core + grains`)
+//! - `SandboxSurface::PureScript` isolation (`dreamvm_grain:*` rejected with `ScriptEvalError::Undef`)
+//! - Real BEAM `Actor` identity (`Pid`, `process_info`, `monitor`, reductions) & `StatelessWorker` pools
+//! - `state_rev: u64` lost-update guard across `call_chain` and `interleave` (`put_state/1`, `state/0`,
+//!   `{call_and_continue, ...}`, and `{error, {reentrant_state_conflict, StartRev, CurrentRev}}`)
+//! - `DurabilityMode::Journal` `EffectCompletion` crash replay (`effect/2` + outbound `call/2,3`),
+//!   mid-turn `persist/0,1`, `journal_filter => calls_and_reminders_only`, and `RequestId` deduplication
+//! - `DREAM_GRAIN_SNAP_V1` dual-lane `[RawWord]` fast-lane vs portable ETF fallback & corrupt-snapshot safety
+//! - Rolling `schema => 1 -> 2` `upcast/2` + `upcast_entry/2` + background `dreamvm_grain:rewrite/1`,
+//!   durable `ReminderId` (`one_shot` & `repeating`) + `cancel_reminder/1`, and `1,050`-grain storm
+//! - Multi-node polyglot `VmCluster` (`Rust <-> Elixir/Erlang` `CallChain` reentrancy + crash replay,
+//!   live `TeleportOnly` `drain/1` migration, `Consistency` `lease_ttl` vs `Availability` `merge/3`,
+//!   zombie `StaleEpoch` kill without `passivate/1`, and rapid same-name `(NodeName, creation)` restart).
+
+#![cfg(all(feature = "beam-core", feature = "grains"))]
+#![forbid(unsafe_code)]
+#![allow(missing_docs)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dreamvm_host_runtime::core_vm::{CodePath, CoreExecOutcome, CoreVm, CoreVmConfig};
+use dreamvm_host_runtime::grain_host::{
+    DurabilityMode, GrainError, GrainHost, GrainKey, GrainOptions, InMemoryGrainStore,
+    SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx, SyncGrainSpec,
+};
+use dreamvm_host_runtime::script_sandbox::{ScriptEvalError, ScriptSandboxBuilder};
+use dreamvm_nif::core_codec::OwnedTerm;
+use dreamvm_test::toolchain::{
+    ElixirInstallation, ElixirToolchainError, OtpInstallation, output_bounded,
+};
+use erly_etf::Term;
+
+const DREAMVM_GRAIN_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_grain.beam");
+const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] = include_bytes!("../fixtures/Elixir.DreamVm.Grain.beam");
+
+fn compile_erl_batch(dir: &Path, sources: &[(&str, &str)]) -> PathBuf {
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let ebin = dir.join("ebin");
+    fs::create_dir_all(&ebin).expect("create ebin");
+    fs::write(ebin.join("dreamvm_grain.beam"), DREAMVM_GRAIN_MODULE_BEAM)
+        .expect("write dreamvm_grain.beam");
+    fs::write(
+        ebin.join("Elixir.DreamVm.Grain.beam"),
+        ELIXIR_DREAMVM_GRAIN_BEAM,
+    )
+    .expect("write Elixir.DreamVm.Grain.beam");
+
+    let mut erl_paths = Vec::with_capacity(sources.len());
+    for (name, src) in sources {
+        let p = dir.join(format!("{name}.erl"));
+        fs::write(&p, src).expect("write .erl");
+        erl_paths.push(p);
+    }
+
+    let mut cmd = Command::new(&erlc);
+    cmd.arg("+debug_info")
+        .arg("-pa")
+        .arg(&ebin)
+        .arg("-o")
+        .arg(&ebin);
+    for p in &erl_paths {
+        cmd.arg(p);
+    }
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
+    assert!(
+        out.status.success(),
+        "erlc failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    ebin
+}
+
+fn compile_elixir_file(
+    dir: &Path,
+    ebin: &Path,
+    name: &str,
+    src: &str,
+) -> Option<ElixirInstallation> {
+    let elixir = match ElixirInstallation::discover() {
+        Ok(inst) => inst,
+        Err(ElixirToolchainError::Discovery { .. })
+            if std::env::var_os("DREAM_EMBED_ELIXIR_ARCHIVE").is_some() =>
+        {
+            return None;
+        }
+        Err(err) => panic!("pinned Elixir installation required: {err}"),
+    };
+    let ex_path = dir.join(format!("{name}.ex"));
+    fs::write(&ex_path, src).expect("write .ex");
+    let bin_name = if cfg!(windows) {
+        "elixirc.bat"
+    } else {
+        "elixirc"
+    };
+    let elixirc = elixir.executable(bin_name).expect("elixirc executable");
+    let mut cmd = Command::new(&elixirc);
+    cmd.arg("--ignore-module-conflict")
+        .arg("-pa")
+        .arg(ebin)
+        .arg("-o")
+        .arg(ebin)
+        .arg(&ex_path);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
+    assert!(
+        out.status.success(),
+        "elixirc failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    Some(elixir)
+}
+
+fn new_core_vm_with_ebin(ebin: &Path, elixir_opt: Option<&ElixirInstallation>) -> CoreVm {
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let mut dirs = otp.ebin_dirs().expect("OTP ebin dirs");
+    if let Some(elx) = elixir_opt {
+        let elx_ebin = elx.root().join("lib").join("elixir").join("ebin");
+        if elx_ebin.is_dir() {
+            dirs.push(elx_ebin);
+        }
+    }
+    dirs.push(ebin.to_path_buf());
+
+    let mut vm = CoreVm::with_config(CoreVmConfig {
+        schedulers: 2,
+        multi_threaded: true,
+        ..CoreVmConfig::default()
+    });
+    vm.enable_real_time_clock();
+    vm.configure_code_path(CodePath::from_dirs(dirs));
+    vm.preload_boot_support_modules()
+        .expect("preload boot support modules");
+    for entry in fs::read_dir(ebin).expect("read ebin") {
+        let entry = entry.expect("dir entry");
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("beam") {
+            let fname = p.file_name().unwrap().to_string_lossy();
+            if fname != "dreamvm_grain.beam" && fname != "Elixir.DreamVm.Grain.beam" {
+                vm.load_file(&p).expect("load compiled .beam");
+            }
+        }
+    }
+    vm
+}
+
+fn assert_eval_ok(vm: &mut CoreVm, module: &str, func: &str) {
+    match vm
+        .run_scheduled_etf(module, func, &[])
+        .unwrap_or_else(|e| panic!("{module}:{func}/0 VM error: {e}"))
+    {
+        CoreExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok" => {}
+        other => panic!("expected ok from {module}:{func}/0, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// 1. Tokio-Free `beam-core + grains` Execution, Elixir `DreamVm.Grain`,
+//    `SyncGrainSpec` Interop, Real `Actor` `Pid`, & `PureScript` Sandbox Gate
+// ============================================================================
+
+struct SyncPricingGrain;
+
+impl SyncGrainSpec for SyncPricingGrain {
+    const GRAIN_TYPE: &'static str = "sync_pricing_grain";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = i64;
+
+    fn initial_state(_key: &String) -> i64 {
+        100
+    }
+
+    fn handle_call(qty: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        let unit = ctx.state(|s| *s);
+        Ok(unit * qty)
+    }
+
+    fn handle_cast(new_unit: i64, ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.update(|s| *s = new_unit);
+        ctx.persist()?;
+        Ok(())
+    }
+}
+
+#[test]
+fn beam_core_tokio_free_grains_sync_rust_interop_and_pure_script_sandbox() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let sandbox_probe_erl = r#"
+-module(sandbox_grain_probe).
+-export([try_grain_info/0]).
+try_grain_info() ->
+    dreamvm_grain:info().
+"#;
+
+    let cart_erl = r#"
+-module(core_cart_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_cast/2, passivate/1]).
+
+activate(Id, fresh) ->
+    {ok, #{id => Id, items => 0, pid_seen => self()}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S#{pid_seen := self()}}.
+
+handle_call({add_priced, Sku, Qty}, _From, #{items := Items} = S) ->
+    Total = dreamvm_grain:call({sync_pricing_grain, Sku}, Qty),
+    S1 = S#{items := Items + Total},
+    {reply, {ok, maps:get(items, S1), self()}, S1};
+handle_call(get, _From, S) ->
+    {reply, {ok, maps:get(items, S), self()}, S};
+handle_call(passivate_now, _From, S) ->
+    ok = dreamvm_grain:passivate(),
+    {reply, {bye, self()}, S}.
+
+handle_cast({bonus, Extra}, #{items := Items} = S) ->
+    {noreply, S#{items := Items + Extra}}.
+
+passivate(S) ->
+    persistent_term:put(last_passivated_cart_items, maps:get(items, S)),
+    {ok, S}.
+"#;
+
+    let stateless_erl = r#"
+-module(core_stateless_hash).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, _Restored) ->
+    {ok, stateless}.
+
+handle_call({mul, X}, _From, State) ->
+    {reply, {worker, self(), X * 9}, State}.
+"#;
+
+    let driver_erl = r#"
+-module(core_grain_driver).
+-export([run_base/0, run_elixir/0]).
+
+run_base() ->
+    ok = dreamvm_grain:register_type(core_cart_grain, #{durability => snapshot}),
+    ok = dreamvm_grain:register_type(core_stateless_hash, #{mode => {stateless_worker, 3}}),
+
+    %% Update Rust SyncGrainSpec unit price via cast, then call BEAM grain which calls Rust grain!
+    ok = dreamvm_grain:cast({sync_pricing_grain, <<"sku-1">>}, 25),
+    {ok, 75, Pid1} = dreamvm_grain:call({core_cart_grain, <<"u-1">>}, {add_priced, <<"sku-1">>, 3}),
+    true = is_pid(Pid1),
+    true = is_process_alive(Pid1),
+
+    %% Real BEAM Actor observability (`process_info` & `monitor`).
+    [{memory, Mem}, {reductions, Reds}] = erlang:process_info(Pid1, [memory, reductions]),
+    true = (is_integer(Mem) andalso Mem > 0),
+    true = (is_integer(Reds) andalso Reds > 0),
+    MRef = erlang:monitor(process, Pid1),
+
+    ok = dreamvm_grain:cast({core_cart_grain, <<"u-1">>}, {bonus, 5}),
+    {ok, 80, Pid1} = dreamvm_grain:call({core_cart_grain, <<"u-1">>}, get),
+
+    %% Observability info/0 and info/1 before passivation.
+    Info0 = dreamvm_grain:info(),
+    true = (maps:get(active_grains, Info0) >= 1),
+    TypeInfo = dreamvm_grain:info(core_cart_grain),
+    true = (maps:get(grain_type, TypeInfo) =:= core_cart_grain),
+    true = (maps:get(durability, TypeInfo) =:= snapshot),
+    KeyInfo = dreamvm_grain:info({core_cart_grain, <<"u-1">>}),
+    true = (maps:get(status, KeyInfo) =:= active),
+    true = (maps:get(pid, KeyInfo) =:= Pid1),
+
+    %% Cooperative passivation exits the actor cleanly (`DOWN` normal) & persists snapshot!
+    {bye, Pid1} = dreamvm_grain:call({core_cart_grain, <<"u-1">>}, passivate_now),
+    receive
+        {'DOWN', MRef, process, Pid1, normal} -> ok
+    after 2000 ->
+        erlang:error(missing_grain_down)
+    end,
+    80 = persistent_term:get(last_passivated_cart_items),
+
+    %% Re-activating spawns a fresh Actor PID with durable state 80 intact!
+    {ok, 80, Pid2} = dreamvm_grain:call({core_cart_grain, <<"u-1">>}, get),
+    true = (Pid2 =/= Pid1),
+
+    %% StatelessWorker pool serves calls cleanly.
+    {worker, WPid, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),
+    true = is_pid(WPid),
+    ok.
+
+run_elixir() ->
+    ok = 'Elixir.CoreElixirCounter':register_grain(),
+    {ok, 15} = 'Elixir.DreamVm.Grain':call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 15}),
+    {ok, 22} = dreamvm_grain:call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 7}),
+    ok.
+"#;
+
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("sandbox_grain_probe", sandbox_probe_erl),
+            ("core_cart_grain", cart_erl),
+            ("core_stateless_hash", stateless_erl),
+            ("core_grain_driver", driver_erl),
+        ],
+    );
+
+    let elixir_src = r#"
+defmodule CoreElixirCounter do
+  use DreamVm.Grain,
+    mode: :single,
+    durability: :snapshot
+
+  @impl true
+  def activate(_id, :fresh), do: {:ok, 0}
+  def activate(_id, {:snapshot, s}), do: {:ok, s}
+
+  @impl true
+  def handle_call({:inc, n}, _from, s) do
+    s1 = s + n
+    {:reply, {:ok, s1}, s1}
+  end
+end
+"#;
+    let elixir_opt = compile_elixir_file(tmp.path(), &ebin, "core_elixir_counter", elixir_src);
+
+    // 1. Verify `ScriptSandbox` (`SandboxSurface::PureScript`) strictly rejects `dreamvm_grain`!
+    let probe_beam = fs::read(ebin.join("sandbox_grain_probe.beam")).expect("read probe beam");
+    let mut sandbox = ScriptSandboxBuilder::new()
+        .with_beam_module_named("sandbox_grain_probe", &probe_beam)
+        .with_beam_module_named("dreamvm_grain", DREAMVM_GRAIN_MODULE_BEAM)
+        .build()
+        .expect("build pure_script sandbox");
+
+    let direct_err = sandbox
+        .eval_call::<(), OwnedTerm>("dreamvm_grain", "info", (), 20_000)
+        .expect_err("PureScript must block direct dreamvm_grain:info/0");
+    assert_eq!(
+        direct_err,
+        ScriptEvalError::Undef {
+            module: "dreamvm_grain".to_owned(),
+            function: "info".to_owned(),
+            arity: 0,
+        }
+    );
+
+    let indirect_err = sandbox
+        .eval_call::<(), OwnedTerm>("sandbox_grain_probe", "try_grain_info", (), 20_000)
+        .expect_err("PureScript must block indirect dreamvm_grain:info/0");
+    assert!(
+        matches!(
+            indirect_err,
+            ScriptEvalError::Undef { .. } | ScriptEvalError::Exception { .. }
+        ),
+        "expected Undef or undef Exception in PureScript sandbox, got {indirect_err:?}"
+    );
+
+    // 2. Verify Tokio-free `CoreVm` runs Erlang grains, Elixir `DreamVm.Grain`, and Rust `SyncGrainSpec`!
+    let mut vm = new_core_vm_with_ebin(&ebin, elixir_opt.as_ref());
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.register_sync_grain::<SyncPricingGrain>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register SyncPricingGrain");
+
+    assert_eval_ok(&mut vm, "core_grain_driver", "run_base");
+    if elixir_opt.is_some() {
+        assert_eval_ok(&mut vm, "core_grain_driver", "run_elixir");
+    }
+}
+
+// ============================================================================
+// 2. BEAM `state_rev: u64` Reentrancy Lost-Update Guard (`call_chain` & `interleave`)
+// ============================================================================
+
+#[test]
+fn beam_state_rev_lost_update_guard_call_and_continue_and_conflict_rejection() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let guard_grain_erl = r#"
+-module(reentrant_guard_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_continue/2]).
+
+activate(_Id, fresh) ->
+    {ok, 10};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call(get, _From, S) ->
+    {reply, S};
+handle_call({inner_mul, K}, _From, S) ->
+    {reply, S * K, S * K};
+handle_call({bounce_to, OriginId, K}, _From, _S) ->
+    R = dreamvm_grain:call({reentrant_guard_grain, OriginId}, {inner_mul, K}),
+    {reply, R};
+handle_call({safe_put_and_refresh, PeerId}, _From, S) ->
+    ok = dreamvm_grain:put_state(S + 5),
+    _ = dreamvm_grain:call({reentrant_guard_grain, PeerId}, {bounce_to, <<"A-safe">>, 2}),
+    Latest = dreamvm_grain:state(),
+    {reply, Latest + 1, Latest + 1};
+handle_call({safe_two_tuple, PeerId}, _From, _S) ->
+    _ = dreamvm_grain:call({reentrant_guard_grain, PeerId}, {bounce_to, <<"A-2tup">>, 3}),
+    Latest = dreamvm_grain:state(),
+    {reply, {observed, Latest}};
+handle_call({safe_continue, PeerId}, _From, _S) ->
+    {call_and_continue,
+     {reentrant_guard_grain, PeerId},
+     {bounce_to, <<"A-cont">>, 4},
+     3000,
+     after_bounce};
+handle_call({buggy_stale_3tuple, PeerId}, _From, StaleS0) ->
+    _ = dreamvm_grain:call({reentrant_guard_grain, PeerId}, {bounce_to, <<"A-stale">>, 5}),
+    %% BUGGY HANDLER: returns 3-tuple `{reply, _, StaleS0 + 1}` without calling `dreamvm_grain:state/0`!
+    {reply, would_clobber, StaleS0 + 1};
+handle_call({buggy_stale_noreply, PeerId, NotifyPid}, From, StaleS0) ->
+    _ = dreamvm_grain:call({reentrant_guard_grain, PeerId}, {bounce_to, <<"A-noreply">>, 6}),
+    NotifyPid ! {from_seen, is_pid(From)},
+    {noreply, StaleS0 + 1}.
+
+handle_continue({after_bounce, InnerVal}, LatestState) ->
+    %% `LatestState` MUST already reflect the inner `10 * 4 = 40` update!
+    {reply, {InnerVal, LatestState + 2}, LatestState + 2}.
+"#;
+
+    let interleave_erl = r#"
+-module(interleave_guard_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, _Restored) ->
+    {ok, 100}.
+
+handle_call({slow_stale, WaiterGate}, _From, StaleS0) ->
+    %% Park briefly via helper grain while concurrent caller mutates this grain!
+    _ = dreamvm_grain:call({interleave_helper_grain, <<"h">>}, {hold, WaiterGate}),
+    {reply, stale_overwrite, StaleS0 + 1};
+handle_call({fast_add, Delta}, _From, S) ->
+    {reply, S + Delta, S + Delta};
+handle_call(get, _From, S) ->
+    {reply, S}.
+"#;
+
+    let helper_erl = r#"
+-module(interleave_helper_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, _Restored) ->
+    {ok, ok}.
+
+handle_call({hold, GatePid}, _From, S) ->
+    GatePid ! {entered_hold, self()},
+    receive
+        release_hold -> ok
+    after 2000 ->
+        erlang:error(hold_timeout)
+    end,
+    {reply, released, S}.
+"#;
+
+    let driver_erl = r#"
+-module(state_rev_driver).
+-export([run/0]).
+
+run() ->
+    ok = dreamvm_grain:register_type(reentrant_guard_grain, #{
+        reentrancy => call_chain,
+        durability => journal
+    }),
+    ok = dreamvm_grain:register_type(interleave_guard_grain, #{
+        reentrancy => interleave,
+        durability => none
+    }),
+    ok = dreamvm_grain:register_type(interleave_helper_grain, #{
+        reentrancy => interleave,
+        durability => none
+    }),
+
+    %% 1. `put_state/1` + reentrant `B -> A` + `state/0` refresh -> `(10 + 5) * 2 + 1 = 31`!
+    31 = dreamvm_grain:call({reentrant_guard_grain, <<"A-safe">>}, {safe_put_and_refresh, <<"B">>}),
+    31 = dreamvm_grain:call({reentrant_guard_grain, <<"A-safe">>}, get),
+
+    %% 2. `{reply, Reply}` 2-tuple preserves inner `10 * 3 = 30` state without overwriting!
+    {observed, 30} = dreamvm_grain:call({reentrant_guard_grain, <<"A-2tup">>}, {safe_two_tuple, <<"B">>}),
+    30 = dreamvm_grain:call({reentrant_guard_grain, <<"A-2tup">>}, get),
+
+    %% 3. `{call_and_continue, ...}` passes post-await `LatestState = 40` to `handle_continue/2` -> `42`!
+    {40, 42} = dreamvm_grain:call({reentrant_guard_grain, <<"A-cont">>}, {safe_continue, <<"B">>}),
+    42 = dreamvm_grain:call({reentrant_guard_grain, <<"A-cont">>}, get),
+
+    %% 4. Stale 3-tuple `{reply, _, StaleS0 + 1}` after reentrant mutation MUST reject with
+    %%    `{error, {reentrant_state_conflict, StartRev, CurrentRev}}` and preserve `50`!
+    {error, {reentrant_state_conflict, StartR, CurR}} =
+        dreamvm_grain:call({reentrant_guard_grain, <<"A-stale">>}, {buggy_stale_3tuple, <<"B">>}),
+    true = (CurR > StartR),
+    50 = dreamvm_grain:call({reentrant_guard_grain, <<"A-stale">>}, get),
+
+    %% 5. Stale `{noreply, StaleS0 + 1}` also rejects and preserves `60`!
+    Self = self(),
+    {error, {reentrant_state_conflict, _, _}} =
+        dreamvm_grain:call({reentrant_guard_grain, <<"A-noreply">>}, {buggy_stale_noreply, <<"B">>, Self}),
+    receive {from_seen, true} -> ok after 1000 -> erlang:error(missing_from_seen) end,
+    60 = dreamvm_grain:call({reentrant_guard_grain, <<"A-noreply">>}, get),
+
+    %% 6. `reentrancy => interleave`: unrelated caller mutates while outer turn awaits helper ->
+    %%    outer stale 3-tuple rejected with `reentrant_state_conflict` and `125` preserved!
+    SlowCaller = spawn_link(fun() ->
+        Res = dreamvm_grain:call({interleave_guard_grain, <<"I-1">>}, {slow_stale, Self}),
+        Self ! {slow_done, Res}
+    end),
+    _ = SlowCaller,
+    HoldPid = receive {entered_hold, HP} -> HP after 2000 -> erlang:error(no_hold_enter) end,
+    125 = dreamvm_grain:call({interleave_guard_grain, <<"I-1">>}, {fast_add, 25}),
+    HoldPid ! release_hold,
+    SlowRes = receive {slow_done, R} -> R after 2000 -> erlang:error(no_slow_done) end,
+    {error, {reentrant_state_conflict, IStart, ICur}} = SlowRes,
+    true = (ICur > IStart),
+    125 = dreamvm_grain:call({interleave_guard_grain, <<"I-1">>}, get),
+    ok.
+"#;
+
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("reentrant_guard_grain", guard_grain_erl),
+            ("interleave_guard_grain", interleave_erl),
+            ("interleave_helper_grain", helper_erl),
+            ("state_rev_driver", driver_erl),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "state_rev_driver", "run");
+}
+
+// ============================================================================
+// 3. Journal `EffectCompletion` Replay, Mid-Turn `persist`, `RequestId` Dedup,
+//    & `DREAM_GRAIN_SNAP_V1` Dual-Lane (`FastLane` vs `PortableEtf` + Corrupt Reject)
+// ============================================================================
+
+#[test]
+fn beam_journal_effect_replay_mid_turn_persist_dedup_and_dual_lane_grain_snap_v1() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let ledger_peer_erl = r#"
+-module(ledger_peer_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, _Restored) ->
+    {ok, ok}.
+
+handle_call({authorize, Amount}, _From, S) ->
+    N = persistent_term:get(ledger_peer_calls, 0) + 1,
+    persistent_term:put(ledger_peer_calls, N),
+    {reply, {approved, Amount + 5}, S}.
+"#;
+
+    let wallet_erl = r#"
+-module(journal_wallet_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_cast/2]).
+
+activate(_Id, fresh) ->
+    {ok, 0};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({deposit_with_effects, Amount}, _From, S) ->
+    Execs = persistent_term:get(wallet_deposit_execs, 0) + 1,
+    persistent_term:put(wallet_deposit_execs, Execs),
+    %% Mid-turn persist + external effect + outbound grain call!
+    ok = dreamvm_grain:persist(S + Amount),
+    FeeBonus = dreamvm_grain:effect(ext_gateway, fun() ->
+        EN = persistent_term:get(wallet_ext_effects, 0) + 1,
+        persistent_term:put(wallet_ext_effects, EN),
+        10
+    end),
+    {approved, AuthVal} = dreamvm_grain:call({ledger_peer_grain, <<"p1">>}, {authorize, Amount}),
+    NewS = S + AuthVal + FeeBonus,
+    {reply, NewS, NewS};
+handle_call(get, _From, S) ->
+    {reply, S}.
+
+handle_cast({ephemeral_bump, V}, S) ->
+    %% With `journal_filter => calls_and_reminders_only`, casts update RAM only!
+    {noreply, S + V}.
+"#;
+
+    let snap_grains_erl = r#"
+-module(snap_fast_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) ->
+    {ok, #{nums => [1, 2, 3, 4], tag => ok, text => <<"fast-lane-raw-words">>}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({put_tag, V}, _From, S) ->
+    S1 = S#{val => V},
+    {reply, ok, S1};
+handle_call(read_val, _From, S) ->
+    {reply, {maps:get(val, S), maps:get(text, S)}}.
+"#;
+
+    let snap_fun_erl = r#"
+-module(snap_etf_fun_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) ->
+    {ok, #{mul => 7, token => make_ref(), creator => self()}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({arm_fun, Factor}, _From, S) ->
+    {reply, armed, S#{mul := Factor, token := make_ref()}};
+handle_call({apply_fun, Input}, _From, #{mul := M, token := Tok, creator := C}) ->
+    {reply, {Input * M, is_pid(C) andalso is_reference(Tok)}}.
+"#;
+
+    let driver_erl = r#"
+-module(journal_and_snap_driver).
+-export([phase1_live/0, phase2_after_crash_and_passivate/0, phase3_corrupt_check/0]).
+
+phase1_live() ->
+    persistent_term:put(ledger_peer_calls, 0),
+    persistent_term:put(wallet_deposit_execs, 0),
+    persistent_term:put(wallet_ext_effects, 0),
+
+    ok = dreamvm_grain:register_type(ledger_peer_grain, #{durability => none}),
+    ok = dreamvm_grain:register_type(journal_wallet_grain, #{
+        durability => journal,
+        journal_filter => calls_and_reminders_only
+    }),
+    ok = dreamvm_grain:register_type(snap_fast_grain, #{durability => snapshot}),
+    ok = dreamvm_grain:register_type(snap_etf_fun_grain, #{durability => snapshot}),
+
+    %% Deposit 40 with request_id => 999111 -> AuthVal = 45, FeeBonus = 10 -> NewS = 55!
+    55 = dreamvm_grain:call(
+        {journal_wallet_grain, <<"w-1">>},
+        {deposit_with_effects, 40},
+        #{request_id => 999111}
+    ),
+    %% Second journaled turn without mid-turn snapshot so WAL has trailing entries to replay!
+    95 = dreamvm_grain:call(
+        {journal_wallet_grain, <<"w-1">>},
+        {deposit_with_effects, 25},
+        #{request_id => 999222}
+    ),
+    1 = persistent_term:get(wallet_ext_effects) - 1, %% 2 total live effects so far
+    2 = persistent_term:get(wallet_ext_effects),
+    2 = persistent_term:get(ledger_peer_calls),
+
+    %% Ephemeral cast (`calls_and_reminders_only` -> NOT journaled!).
+    ok = dreamvm_grain:cast({journal_wallet_grain, <<"w-1">>}, {ephemeral_bump, 500}),
+    595 = dreamvm_grain:call({journal_wallet_grain, <<"w-1">>}, get),
+
+    %% Populate fast-lane pure-data grain and ETF-fallback fun-carrying grain!
+    ok = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, {put_tag, 4242}),
+    armed = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {arm_fun, 6}),
+    ok.
+
+phase2_after_crash_and_passivate() ->
+    %% Wallet was hard-evicted without passivating:
+    %% - Replays journaled calls -> recovers `95` (NOT ephemeral cast `500`!).
+    %% - External `effect/2` and outbound `ledger_peer_grain` call MUST NOT re-execute on replay!
+    95 = dreamvm_grain:call({journal_wallet_grain, <<"w-1">>}, get),
+    2 = persistent_term:get(wallet_ext_effects),
+    2 = persistent_term:get(ledger_peer_calls),
+
+    %% Duplicate `request_id => 999222` after crash recovery hits restored dedup ring!
+    ExecsBefore = persistent_term:get(wallet_deposit_execs),
+    95 = dreamvm_grain:call(
+        {journal_wallet_grain, <<"w-1">>},
+        {deposit_with_effects, 999},
+        #{request_id => 999222}
+    ),
+    ExecsBefore = persistent_term:get(wallet_deposit_execs),
+
+    %% Wake passivated `snap_fast_grain` (FastLane) and `snap_etf_fun_grain` (PortableEtf)!
+    {4242, <<"fast-lane-raw-words">>} = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, read_val),
+    {54, true} = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {apply_fun, 9}),
+    ok.
+
+phase3_corrupt_check() ->
+    {error, {corrupt_snapshot, _Reason}} =
+        dreamvm_grain:call({snap_fast_grain, <<"corrupt-1">>}, read_val),
+    %% VM and healthy grains remain completely operational after corrupt snapshot rejection!
+    {4242, <<"fast-lane-raw-words">>} = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, read_val),
+    ok.
+"#;
+
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("ledger_peer_grain", ledger_peer_erl),
+            ("journal_wallet_grain", wallet_erl),
+            ("snap_fast_grain", snap_grains_erl),
+            ("snap_etf_fun_grain", snap_fun_erl),
+            ("journal_and_snap_driver", driver_erl),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+
+    assert_eval_ok(&mut vm, "journal_and_snap_driver", "phase1_live");
+
+    // Simulate hard crash on `journal_wallet_grain` (no passivation snapshot written!).
+    let wallet_key = GrainKey::from_static("journal_wallet_grain", "w-1");
+    host.evict_without_passivate_blocking(&wallet_key, Duration::from_secs(2));
+
+    // Gracefully passivate `snap_fast_grain` and `snap_etf_fun_grain` so both write `DREAM_GRAIN_SNAP_V1`!
+    let fast_key = GrainKey::from_static("snap_fast_grain", "f-1");
+    let fun_key = GrainKey::from_static("snap_etf_fun_grain", "fun-1");
+    host.passivate_grain_blocking(&fast_key, Duration::from_secs(2))
+        .expect("passivate fast grain");
+    host.passivate_grain_blocking(&fun_key, Duration::from_secs(2))
+        .expect("passivate fun grain");
+
+    let info_before = host.info();
+    assert_eval_ok(
+        &mut vm,
+        "journal_and_snap_driver",
+        "phase2_after_crash_and_passivate",
+    );
+    let info_after = host.info();
+
+    assert!(
+        info_after.fast_lane_restores > info_before.fast_lane_restores,
+        "pure-data BEAM grain must restore via DREAM_GRAIN_SNAP_V1 [RawWord] FastLane"
+    );
+    assert!(
+        info_after.etf_fallback_restores > info_before.etf_fallback_restores,
+        "fun/pid BEAM grain must restore via DREAM_GRAIN_SNAP_V1 PortableEtf fallback"
+    );
+
+    // Inject a tampered `DREAM_GRAIN_SNAP_V1` record into `default_store` and assert safe error value!
+    let corrupt_key = GrainKey::from_static("snap_fast_grain", "corrupt-1");
+    let store = host.default_store();
+    let loaded = store.fence_bump_and_load(&corrupt_key, 1).unwrap();
+    let mut bad_bytes = b"DGS1\x01\x00\x00\x00tampered-corrupt-header-payload".to_vec();
+    bad_bytes.resize(96, 0xFF);
+    store
+        .put_snapshot(
+            &corrupt_key,
+            loaded.epoch,
+            &SnapshotRecord {
+                epoch: loaded.epoch,
+                last_turn_seq: 1,
+                schema: 1,
+                payload_kind: SnapshotPayloadKind::FastLaneAndEtf,
+                bytes: bad_bytes,
+                dedup_entries: Vec::new(),
+            },
+            1,
+        )
+        .unwrap();
+
+    assert_eval_ok(&mut vm, "journal_and_snap_driver", "phase3_corrupt_check");
+}
+
+// ============================================================================
+// 4. Rolling `v1 -> v2` `upcast/2` + `upcast_entry/2` + `dreamvm_grain:rewrite/1`,
+//    Durable `ReminderId` (`one_shot` & `repeating`) + `cancel_reminder/1`,
+//    & `1,050`-Grain Activation + Eviction Storm
+// ============================================================================
+
+#[test]
+fn beam_schema_upcast_rewrite_reminders_and_activation_storm() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let mig_v1_erl = r#"
+-module(mig_acct_v1).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) ->
+    {ok, {v1_acct, 10}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({credit_v1, N}, _From, {v1_acct, Bal}) ->
+    NewS = {v1_acct, Bal + N},
+    {reply, Bal + N, NewS};
+handle_call(checkpoint, _From, S) ->
+    ok = dreamvm_grain:persist(S),
+    {reply, persisted, S}.
+"#;
+
+    let mig_v2_erl = r#"
+-module(mig_acct_v2).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, upcast/2, upcast_entry/2]).
+
+activate(_Id, fresh) ->
+    {ok, #{ver => 2, bal => 0, currency => <<"EUR">>}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+upcast(1, {v1_acct, Bal}) ->
+    {ok, #{ver => 2, bal => Bal, currency => <<"EUR">>}}.
+
+upcast_entry(1, {credit_v1, N}) ->
+    {ok, {credit_v2, N, <<"EUR">>}};
+upcast_entry(1, checkpoint) ->
+    {ok, checkpoint}.
+
+handle_call({credit_v2, N, Cur}, _From, #{bal := Bal} = S) ->
+    S1 = S#{bal := Bal + N, currency := Cur},
+    {reply, maps:get(bal, S1), S1};
+handle_call(checkpoint, _From, S) ->
+    {reply, persisted, S};
+handle_call(inspect, _From, S) ->
+    {reply, S}.
+"#;
+
+    let rem_erl = r#"
+-module(beam_alarm_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2]).
+
+activate(_Id, fresh) ->
+    {ok, []};
+activate(_Id, {snapshot, Hits}) ->
+    {ok, Hits}.
+
+handle_call({arm, OneShotDue, RepDue, Interval}, _From, Hits) ->
+    {ok, Id1} = dreamvm_grain:schedule_reminder(once_alarm, {one_shot, OneShotDue}, once_tag),
+    {ok, Id2} = dreamvm_grain:schedule_reminder(rep_alarm, {repeating, RepDue, Interval}, rep_tag),
+    {reply, {Id1, Id2}, Hits};
+handle_call({cancel, Id}, _From, Hits) ->
+    Res = dreamvm_grain:cancel_reminder(Id),
+    {reply, Res, Hits};
+handle_call(hits, _From, Hits) ->
+    {reply, Hits}.
+
+handle_reminder(#{name := Name, payload := Payload}, Hits) ->
+    NewHits = Hits ++ [{Name, Payload}],
+    ok = dreamvm_grain:persist(NewHits),
+    {ok, NewHits}.
+"#;
+
+    let storm_erl = r#"
+-module(storm_counter_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) ->
+    {ok, 0};
+activate(_Id, {snapshot, V}) ->
+    {ok, V}.
+
+handle_call({set_val, V}, _From, _S) ->
+    {reply, V, V};
+handle_call(get_val, _From, S) ->
+    {reply, S}.
+"#;
+
+    let driver_erl = r#"
+-module(upcast_rem_storm_driver).
+-export([
+    seed_v1/0,
+    upgrade_and_rewrite_v2/0,
+    arm_reminders/0,
+    verify_reminders_fired_and_cancel/0,
+    verify_reminders_stopped/0,
+    run_storm/1,
+    verify_storm_after_sweep/0
+]).
+
+seed_v1() ->
+    ok = dreamvm_grain:register_type(mig_acct, #{
+        module => mig_acct_v1,
+        durability => journal,
+        schema => 1
+    }),
+    %% Write v1 snapshot + trailing v1 journal call on 3 accounts!
+    30 = dreamvm_grain:call({mig_acct, <<"a1">>}, {credit_v1, 20}),
+    persisted = dreamvm_grain:call({mig_acct, <<"a1">>}, checkpoint),
+    37 = dreamvm_grain:call({mig_acct, <<"a1">>}, {credit_v1, 7}),
+
+    50 = dreamvm_grain:call({mig_acct, <<"a2">>}, {credit_v1, 40}),
+    persisted = dreamvm_grain:call({mig_acct, <<"a2">>}, checkpoint),
+    59 = dreamvm_grain:call({mig_acct, <<"a2">>}, {credit_v1, 9}),
+
+    70 = dreamvm_grain:call({mig_acct, <<"a3">>}, {credit_v1, 60}),
+    persisted = dreamvm_grain:call({mig_acct, <<"a3">>}, checkpoint),
+    ok.
+
+upgrade_and_rewrite_v2() ->
+    ok = dreamvm_grain:register_type(mig_acct, #{
+        module => mig_acct_v2,
+        durability => journal,
+        schema => 2
+    }),
+    %% Wake `a1` lazily BEFORE background rewrite -> upcasts v1 snap + v1 trailing journal entry!
+    #{ver := 2, bal := 37, currency := <<"EUR">>} =
+        dreamvm_grain:call({mig_acct, <<"a1">>}, inspect),
+
+    %% Background rewrite compacts non-resident `a2` and `a3` (`{ok, 2}`)!
+    {ok, 2} = dreamvm_grain:rewrite(mig_acct),
+    #{ver := 2, bal := 59, currency := <<"EUR">>} =
+        dreamvm_grain:call({mig_acct, <<"a2">>}, inspect),
+    #{ver := 2, bal := 70, currency := <<"EUR">>} =
+        dreamvm_grain:call({mig_acct, <<"a3">>}, inspect),
+    ok.
+
+arm_reminders() ->
+    ok = dreamvm_grain:register_type(beam_alarm_grain, #{durability => snapshot}),
+    BaseDue = erlang:system_time(millisecond) + 600000,
+    {_OnceId, RepId} = dreamvm_grain:call(
+        {beam_alarm_grain, <<"r1">>},
+        {arm, BaseDue, BaseDue + 100, 1000000}
+    ),
+    persistent_term:put(saved_rep_id, RepId),
+    ok.
+
+verify_reminders_fired_and_cancel() ->
+    Hits = dreamvm_grain:call({beam_alarm_grain, <<"r1">>}, hits),
+    [{<<"once_alarm">>, once_tag}, {<<"rep_alarm">>, rep_tag}] = Hits,
+    RepId = persistent_term:get(saved_rep_id),
+    {ok, true} = dreamvm_grain:call({beam_alarm_grain, <<"r1">>}, {cancel, RepId}),
+    ok.
+
+verify_reminders_stopped() ->
+    [{<<"once_alarm">>, once_tag}, {<<"rep_alarm">>, rep_tag}] =
+        dreamvm_grain:call({beam_alarm_grain, <<"r1">>}, hits),
+    ok.
+
+run_storm(Count) ->
+    ok = dreamvm_grain:register_type(storm_counter_grain, #{
+        durability => snapshot,
+        max_concurrent_activations => 64,
+        idle_timeout => 1
+    }),
+    storm_loop(1, Count).
+
+storm_loop(I, Count) when I > Count ->
+    ok;
+storm_loop(I, Count) ->
+    Key = {storm_counter_grain, I},
+    V = I * 3,
+    V = dreamvm_grain:call(Key, {set_val, V}),
+    storm_loop(I + 1, Count).
+
+verify_storm_after_sweep() ->
+    3 = dreamvm_grain:call({storm_counter_grain, 1}, get_val),
+    1575 = dreamvm_grain:call({storm_counter_grain, 525}, get_val),
+    3150 = dreamvm_grain:call({storm_counter_grain, 1050}, get_val),
+    ok.
+"#;
+
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("mig_acct_v1", mig_v1_erl),
+            ("mig_acct_v2", mig_v2_erl),
+            ("beam_alarm_grain", rem_erl),
+            ("storm_counter_grain", storm_erl),
+            ("upcast_rem_storm_driver", driver_erl),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+
+    // 1. Rolling v1 -> v2 upcast + upcast_entry + background rewrite/1:
+    assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "seed_v1");
+    for id in ["a1", "a2", "a3"] {
+        host.evict_without_passivate_blocking(
+            &GrainKey::from_static("mig_acct", id),
+            Duration::from_secs(2),
+        );
+    }
+    assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "upgrade_and_rewrite_v2");
+    // Verify `a2` snapshot in storage now carries `schema == 2`!
+    let a2_loaded = host
+        .default_store()
+        .fence_bump_and_load(&GrainKey::from_static("mig_acct", "a2"), 1)
+        .unwrap();
+    assert_eq!(a2_loaded.snapshot.unwrap().schema, 2);
+
+    // 2. Durable `ReminderId` (`one_shot` & `repeating`) firing across passivation + `cancel_reminder/1`:
+    assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "arm_reminders");
+    let alarm_key = GrainKey::from_static("beam_alarm_grain", "r1");
+    host.passivate_grain_blocking(&alarm_key, Duration::from_secs(2))
+        .expect("passivate alarm grain");
+
+    // Tick reminder wheel +700s ahead: wakes `beam_alarm_grain` and delivers both reminders once!
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(host.tick_due_reminders(now_epoch + 700_000), 2);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eval_ok(
+        &mut vm,
+        "upcast_rem_storm_driver",
+        "verify_reminders_fired_and_cancel",
+    );
+    assert_eq!(host.tick_due_reminders(now_epoch + 5_000_000), 0);
+    assert_eval_ok(
+        &mut vm,
+        "upcast_rem_storm_driver",
+        "verify_reminders_stopped",
+    );
+
+    // 3. `1,050`-grain activation + idle-eviction storm under `max_concurrent_activations => 64`:
+    let act_before = host.info().total_activations;
+    let pass_before = host.info().total_passivations;
+    match vm
+        .run_scheduled_etf(
+            "upcast_rem_storm_driver",
+            "run_storm",
+            &[Term::Integer(1050)],
+        )
+        .unwrap()
+    {
+        CoreExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok" => {}
+        other => panic!("run_storm failed: {other:?}"),
+    }
+    assert!(host.info().total_activations - act_before >= 1050);
+
+    // Advance monotonic sweep timestamp well past `idle_timeout => 1ms` to passivate all 1,050 storm grains!
+    host.sweep_idle_grains(u64::MAX / 4);
+    std::thread::sleep(Duration::from_millis(50));
+    let pass_delta = host.info().total_passivations - pass_before;
+    assert!(
+        pass_delta >= 1050,
+        "expected >= 1050 storm grains passivated, got {pass_delta}"
+    );
+    assert_eval_ok(
+        &mut vm,
+        "upcast_rem_storm_driver",
+        "verify_storm_after_sweep",
+    );
+}
+
+// ============================================================================
+// 5. Multi-Node Polyglot `VmCluster`:
+//    - `Rust (Node 1, Journal) -> Elixir (Node 2) -> Rust (Node 1)` `CallChain` + Crash Replay
+//    - Live BEAM Grain Teleportation (`TeleportOnly` & `dreamvm_grain:drain/1`) + `RequestId` Dedup
+//    - Asymmetric Partition (`Consistency` `lease_ttl => 120` vs `Availability` `merge/3`)
+//    - Zombie `StaleEpoch` Kill (`passivate/1` NOT called) & Same-Name `(NodeName, creation)` Restart
+// ============================================================================
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+mod polyglot_cluster_suite {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
+    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::grain_host::{
+        GrainCtx, GrainSpec, GrainStorageAdapter, ReentrancyPolicy, RequestId,
+    };
+    use dreamvm_host_runtime::{ShutdownOutcome, VmConfig};
+    use dreamvm_nif::{Decode, Encode};
+    use erly_symbols::{Atom, NodeName};
+
+    static ELIXIR_BOUNCE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone, Debug, Encode, Decode)]
+    enum PolyOrderCall {
+        CheckoutViaElixir { elixir_id: String },
+        ApplyDiscount(i64),
+        ReadTotal,
+    }
+
+    struct PolyRustOrderGrain;
+
+    impl GrainSpec for PolyRustOrderGrain {
+        const GRAIN_TYPE: &'static str = "poly_rust_order";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .reentrancy(ReentrancyPolicy::CallChain);
+
+        type Key = String;
+        type State = i64;
+        type Call = PolyOrderCall;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            100
+        }
+
+        async fn handle_call(req: PolyOrderCall, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            match req {
+                PolyOrderCall::CheckoutViaElixir { elixir_id } => {
+                    let my_id = ctx.id().clone();
+                    ctx.update(|s| *s += 50); // 150 before outbound call to Elixir!
+                    let tax: i64 = ctx
+                        .call_dynamic_grain::<String, _, _>(
+                            "Elixir.PolyElixirTaxGrain",
+                            &elixir_id,
+                            &(Atom::known("compute_and_discount"), my_id),
+                        )
+                        .await?;
+                    Ok(ctx.update(|s| {
+                        *s += tax;
+                        *s
+                    }))
+                }
+                PolyOrderCall::ApplyDiscount(d) => Ok(ctx.update(|s| {
+                    *s -= d;
+                    *s
+                })),
+                PolyOrderCall::ReadTotal => Ok(ctx.state(|s| *s)),
+            }
+        }
+    }
+
+    struct ElixirCounterHookGrain;
+
+    impl GrainSpec for ElixirCounterHookGrain {
+        const GRAIN_TYPE: &'static str = "poly_elixir_hook_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = ();
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call(_req: i64, _ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            let n = ELIXIR_BOUNCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(n as i64)
+        }
+    }
+
+    fn build_polyglot_vm_config(
+        otp: &OtpInstallation,
+        elx: &ElixirInstallation,
+        ebin: &Path,
+    ) -> VmConfig {
+        let mut cfg = VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(elx.root().join("lib"))
+            .library_dir(ebin);
+        for entry in fs::read_dir(ebin).expect("read ebin") {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("beam") {
+                let fname = p.file_name().unwrap().to_string_lossy();
+                if fname != "dreamvm_grain.beam" && fname != "Elixir.DreamVm.Grain.beam" {
+                    cfg = cfg.with_beam_bytes(fs::read(&p).unwrap());
+                }
+            }
+        }
+        cfg
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn polyglot_multi_node_cluster_rust_elixir_reentrancy_teleport_partition_and_zombie() {
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let tele_erl = r#"
+-module(poly_beam_tele_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) ->
+    {ok, #{total => 0, blob => <<>>, writes => 0}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({write_blob, Delta, Bytes}, _From, #{total := T, writes := W} = S) ->
+    Blob = binary:copy(<<16#AB>>, Bytes),
+    S1 = S#{total := T + Delta, blob := Blob, writes := W + 1},
+    {reply, {ok, T + Delta, byte_size(Blob), W + 1, node()}, S1};
+handle_call(inspect_on_node, _From, #{total := T, blob := B, writes := W} = S) ->
+    {reply, {ok, T, byte_size(B), W, node()}, S}.
+"#;
+
+        let cons_erl = r#"
+-module(poly_beam_cons_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, passivate/1]).
+
+activate(_Id, fresh) ->
+    {ok, 0};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({add_fenced, N}, _From, S) ->
+    ok = dreamvm_grain:persist(S + N),
+    {reply, {ok, S + N}, S + N};
+handle_call(read, _From, S) ->
+    {reply, {ok, S}, S}.
+
+passivate(S) ->
+    persistent_term:put(zombie_cons_passivated, true),
+    {ok, S}.
+"#;
+
+        let avail_no_merge_erl = r#"
+-module(poly_beam_invalid_avail).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, _R) -> {ok, 0}.
+handle_call(_Req, _From, S) -> {reply, S, S}.
+"#;
+
+        let avail_erl = r#"
+-module(poly_beam_avail_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, merge/3]).
+
+activate(_Id, fresh) ->
+    {ok, #{sum => 0, merged_nodes => []}};
+activate(_Id, {snapshot, S}) ->
+    {ok, S}.
+
+handle_call({add, N}, _From, #{sum := Sum} = S) ->
+    S1 = S#{sum := Sum + N},
+    {reply, {ok, Sum + N}, S1};
+handle_call(read, _From, S) ->
+    {reply, S, S}.
+
+merge(#{sum := WSum, merged_nodes := WNodes} = Winner, #{sum := BSum}, #{node_name := BNode}) ->
+    {ok, Winner#{sum := WSum + BSum, merged_nodes := WNodes ++ [BNode]}}.
+"#;
+
+        let setup_erl = r#"
+-module(poly_cluster_setup).
+-export([register_all/0, check_missing_merge/0, drain_to/1]).
+
+register_all() ->
+    persistent_term:put(zombie_cons_passivated, false),
+    ok = 'Elixir.PolyElixirTaxGrain':register_grain(),
+    ok = dreamvm_grain:register_type(poly_beam_tele_grain, #{durability => snapshot}),
+    ok = dreamvm_grain:register_type(poly_beam_cons_grain, #{
+        durability => snapshot,
+        partition => {consistency, 120}
+    }),
+    ok = dreamvm_grain:register_type(poly_beam_avail_grain, #{
+        durability => journal,
+        partition => availability
+    }),
+    ok.
+
+check_missing_merge() ->
+    {error, missing_merge_handler} =
+        dreamvm_grain:register_type(poly_beam_invalid_avail, #{partition => availability}),
+    ok.
+
+drain_to(TargetNodeAtom) ->
+    dreamvm_grain:drain(TargetNodeAtom).
+"#;
+
+        let ebin = compile_erl_batch(
+            tmp.path(),
+            &[
+                ("poly_beam_tele_grain", tele_erl),
+                ("poly_beam_cons_grain", cons_erl),
+                ("poly_beam_invalid_avail", avail_no_merge_erl),
+                ("poly_beam_avail_grain", avail_erl),
+                ("poly_cluster_setup", setup_erl),
+            ],
+        );
+
+        let elixir_src = r#"
+defmodule PolyElixirTaxGrain do
+  use DreamVm.Grain,
+    mode: :single,
+    durability: :snapshot,
+    reentrancy: :call_chain
+
+  @impl true
+  def activate(_id, :fresh), do: {:ok, 12}
+  def activate(_id, {:snapshot, rate}), do: {:ok, rate}
+
+  @impl true
+  def handle_call({:compute_and_discount, rust_order_id}, _from, rate) do
+    _ = DreamVm.Grain.call({:poly_elixir_hook_counter, "hits"}, 1)
+    130 = DreamVm.Grain.call({:poly_rust_order, rust_order_id}, {:apply_discount, 20})
+    {:reply, rate, rate}
+  end
+end
+"#;
+        let Some(elx) = compile_elixir_file(tmp.path(), &ebin, "poly_elixir_tax_grain", elixir_src)
+        else {
+            return;
+        };
+
+        ELIXIR_BOUNCE_CALLS.store(0, Ordering::SeqCst);
+
+        let epmd_lease = EpmdLease::start(
+            EpmdStrategy::Private,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .expect("isolated EPMD");
+        let epmd_addr = epmd_lease.address();
+        let cookie = "polyglot-s6c-cluster-cookie";
+
+        let n1 = NodeName::parse("poly_n1@127.0.0.1").unwrap();
+        let n2 = NodeName::parse("poly_n2@127.0.0.1").unwrap();
+        let n3 = NodeName::parse("poly_n3@127.0.0.1").unwrap();
+        let voters = [n1.clone(), n2.clone(), n3.clone()];
+
+        let vm1 = NamedVm::start(
+            build_polyglot_vm_config(&otp, &elx, &ebin),
+            NamedNodeConfig::new(n1.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm1");
+        let vm2 = NamedVm::start(
+            build_polyglot_vm_config(&otp, &elx, &ebin),
+            NamedNodeConfig::new(n2.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm2");
+        let vm3 = NamedVm::start(
+            build_polyglot_vm_config(&otp, &elx, &ebin),
+            NamedNodeConfig::new(n3.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm3");
+
+        assert!(vm1.connect(&n2).await.unwrap());
+        assert!(vm1.connect(&n3).await.unwrap());
+        assert!(vm2.connect(&n3).await.unwrap());
+
+        let shared_store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let timeout = Duration::from_secs(10);
+
+        for m in [&vm1, &vm2, &vm3] {
+            m.node()
+                .grain_host()
+                .set_default_store(Arc::clone(&shared_store));
+            m.node()
+                .grain_host()
+                .register_grain::<PolyRustOrderGrain>(Arc::clone(&shared_store))
+                .unwrap();
+            m.node()
+                .grain_host()
+                .register_grain::<ElixirCounterHookGrain>(Arc::clone(&shared_store))
+                .unwrap();
+            let ok_reg: Atom = m
+                .node()
+                .eval(
+                    "poly_cluster_setup",
+                    "register_all",
+                    Vec::<i64>::new(),
+                    timeout,
+                )
+                .await
+                .expect("register_all on member");
+            assert_eq!(ok_reg.as_str(), "ok");
+            m.node()
+                .enable_grain_cluster(Arc::clone(m.core_node()), voters.iter().cloned())
+                .await
+                .expect("enable_grain_cluster");
+        }
+        for m in [&vm1, &vm2, &vm3] {
+            let _ = m.node().grain_host().refresh_connected_ring_members().await;
+        }
+
+        // Verify `Availability` without `merge/3` rejects registration cleanly!
+        let ok_merge_chk: Atom = vm1
+            .node()
+            .eval(
+                "poly_cluster_setup",
+                "check_missing_merge",
+                Vec::<i64>::new(),
+                timeout,
+            )
+            .await
+            .expect("check_missing_merge");
+        assert_eq!(ok_merge_chk.as_str(), "ok");
+
+        let ring = vm1
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let find_key_for = |gt: &'static str, target: &NodeName| -> String {
+            (0..600)
+                .map(|i| format!("k-{gt}-{i}"))
+                .find(|cand| {
+                    let gk = GrainKey::from_static(gt, cand);
+                    ring.owner_for(&gk).unwrap().node == *target
+                })
+                .expect("key on target node")
+        };
+
+        // --------------------------------------------------------------------
+        // A. Polyglot Cross-Node `Rust (n1) -> Elixir (n2) -> Rust (n1)`
+        //    `CallChain` Reentrancy + `Journal` Crash Replay!
+        // --------------------------------------------------------------------
+        let rust_k_n1 = find_key_for("poly_rust_order", &n1);
+        let elx_k_n2 = find_key_for("Elixir.PolyElixirTaxGrain", &n2);
+
+        let rust_ref = vm1
+            .node()
+            .grain_host()
+            .grain::<PolyRustOrderGrain>(&rust_k_n1)
+            .unwrap();
+        let total: i64 = rust_ref
+            .call(PolyOrderCall::CheckoutViaElixir {
+                elixir_id: elx_k_n2.clone(),
+            })
+            .await
+            .expect("Rust(n1) -> Elixir(n2) -> Rust(n1) CallChain");
+        // (100 + 50 - 20) + 12 = 142!
+        assert_eq!(total, 142);
+        assert_eq!(ELIXIR_BOUNCE_CALLS.load(Ordering::SeqCst), 1);
+
+        // Crash Rust grain on `n1` (`evict_without_passivate_blocking`) and wake from WAL:
+        // `Elixir.PolyElixirTaxGrain` on `n2` MUST NOT be re-invoked during replay!
+        vm1.node().grain_host().evict_without_passivate_blocking(
+            &GrainKey::from_static("poly_rust_order", &rust_k_n1),
+            Duration::from_secs(2),
+        );
+        let recovered_total = rust_ref
+            .call(PolyOrderCall::ReadTotal)
+            .await
+            .expect("recover Rust order grain");
+        assert_eq!(recovered_total, 142);
+        assert_eq!(
+            ELIXIR_BOUNCE_CALLS.load(Ordering::SeqCst),
+            1,
+            "outbound polyglot Elixir call must replay from EffectCompletion without re-invoking peer"
+        );
+
+        // --------------------------------------------------------------------
+        // B. Live BEAM Grain Teleportation (`TeleportOnly` & `dreamvm_grain:drain/1`)
+        //    + `GrainMoved` Redirection + Preserved `RequestId` Deduplication!
+        // --------------------------------------------------------------------
+        let tele_id = find_key_for("poly_beam_tele_grain", &n1);
+        let dedup_req_id = RequestId(777_001);
+
+        // Call `tele_id` from `vm3` (caches `n1` in `vm3`'s directory!) with `72 KiB` state (> 64 KiB chunk!).
+        let (ok_tag, t1, sz1, w1, host1): (Atom, i64, i64, i64, Atom) = vm3
+            .node()
+            .grain_host()
+            .call_dynamic_grain_with_id::<String, _, _>(
+                "poly_beam_tele_grain",
+                &tele_id,
+                dedup_req_id,
+                &(Atom::known("write_blob"), 35_i64, 72 * 1024_i64),
+            )
+            .await
+            .expect("initial write_blob on n1 from n3");
+        assert_eq!(ok_tag.as_str(), "ok");
+        assert_eq!(
+            (t1, sz1, w1, host1.as_str()),
+            (35, 72 * 1024, 1, n1.as_str())
+        );
+
+        // Drain local grains on `vm1` to `n2` via `dreamvm_grain:drain/1`!
+        let (drain_ok, drained_count): (Atom, u64) = vm1
+            .node()
+            .eval(
+                "poly_cluster_setup",
+                "drain_to",
+                vec![OwnedTerm::encode(&n2.as_atom()).unwrap()],
+                timeout,
+            )
+            .await
+            .expect("dreamvm_grain:drain(n2)");
+        assert_eq!(drain_ok.as_str(), "ok");
+        assert!(drained_count >= 1);
+        assert_eq!(
+            vm1.node().grain_info().active_grains,
+            0,
+            "source node vm1 must have 0 resident grains after drain_to(n2)"
+        );
+
+        // Calling from `vm3` hits `vm1`'s `GrainMoved` forwarder hint -> redirects to `vm2`!
+        let (_, t2, sz2, w2, host2): (Atom, i64, i64, i64, Atom) = vm3
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_tele_grain",
+                &tele_id,
+                &Atom::known("inspect_on_node"),
+            )
+            .await
+            .expect("inspect after live BEAM grain teleportation");
+        assert_eq!(
+            (t2, sz2, w2, host2.as_str()),
+            (35, 72 * 1024, 1, n2.as_str())
+        );
+
+        // Retrying `dedup_req_id` on migrated `vm2` hits preserved `dedup_entries` (`writes` stays `1`)!
+        let (_, t_dedup, _, w_dedup, _): (Atom, i64, i64, i64, Atom) = vm3
+            .node()
+            .grain_host()
+            .call_dynamic_grain_with_id::<String, _, _>(
+                "poly_beam_tele_grain",
+                &tele_id,
+                dedup_req_id,
+                &(Atom::known("write_blob"), 999_i64, 8_i64),
+            )
+            .await
+            .expect("dedup hit after BEAM grain teleport");
+        assert_eq!((t_dedup, w_dedup), (35, 1));
+
+        // --------------------------------------------------------------------
+        // C. Zombie `StaleEpoch` Kill on BEAM Grain (`passivate/1` NOT Called!)
+        // --------------------------------------------------------------------
+        let z_id = find_key_for("poly_beam_cons_grain", &n1);
+        let z_key = GrainKey::from_static("poly_beam_cons_grain", &z_id);
+        let (_, z_v1): (Atom, i64) = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_cons_grain",
+                &z_id,
+                &(Atom::known("add_fenced"), 10_i64),
+            )
+            .await
+            .expect("activate cons grain on n1");
+        assert_eq!(z_v1, 10);
+
+        let kills_before = vm1.node().grain_info().stale_epoch_kills;
+        let _ = shared_store.fence_bump_and_load(&z_key, 999_999).unwrap();
+        let z_err = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, (Atom, i64)>(
+                "poly_beam_cons_grain",
+                &z_id,
+                &(Atom::known("add_fenced"), 5_i64),
+            )
+            .await
+            .expect_err("stale epoch write must kill zombie BEAM grain");
+        assert!(
+            matches!(z_err, GrainError::StaleEpoch(_)),
+            "expected StaleEpoch, got {z_err:?}"
+        );
+        assert!(vm1.node().grain_info().stale_epoch_kills > kills_before);
+        let z_passivated: bool = vm1
+            .node()
+            .eval(
+                "persistent_term",
+                "get",
+                vec![OwnedTerm::encode(&Atom::known("zombie_cons_passivated")).unwrap()],
+                timeout,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !z_passivated,
+            "zombie-killed BEAM grain must NEVER run passivate/1"
+        );
+
+        // --------------------------------------------------------------------
+        // D. `Consistency` (`lease_ttl => 120ms`) Renewal vs Partition Fencing
+        //    & `Availability` Minority Branch + `merge/3` Reconciliation!
+        // --------------------------------------------------------------------
+        let cons_id = (0..600)
+            .map(|i| format!("cons-live-{i}"))
+            .find(|cand| {
+                ring.owner_for(&GrainKey::from_static("poly_beam_cons_grain", cand))
+                    .unwrap()
+                    .node
+                    == n1
+            })
+            .unwrap();
+        let avail_id = find_key_for("poly_beam_avail_grain", &n1);
+        let avail_key = GrainKey::from_static("poly_beam_avail_grain", &avail_id);
+
+        let (_, c1): (Atom, i64) = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_cons_grain",
+                &cons_id,
+                &(Atom::known("add_fenced"), 20_i64),
+            )
+            .await
+            .expect("cons initial write");
+        assert_eq!(c1, 20);
+
+        let (_, a1): (Atom, i64) = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_avail_grain",
+                &avail_id,
+                &(Atom::known("add"), 100_i64),
+            )
+            .await
+            .expect("avail initial majority write");
+        assert_eq!(a1, 100);
+
+        // Sleep `300ms` (`> 2 * 120ms` lease_ttl) while healthy -> `Consistency` call still succeeds!
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (_, c2): (Atom, i64) = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_cons_grain",
+                &cons_id,
+                &(Atom::known("add_fenced"), 5_i64),
+            )
+            .await
+            .expect("cons write after > 2 * lease_ttl");
+        assert_eq!(c2, 25);
+
+        // Partition `vm1` from majority (`vm2` & `vm3`) and wait `200ms` (`> 120ms` lease_ttl):
+        vm1.core_node().drop_messages(&n2, usize::MAX);
+        vm1.core_node().drop_messages(&n3, usize::MAX);
+        vm2.core_node().drop_messages(&n1, usize::MAX);
+        vm3.core_node().drop_messages(&n1, usize::MAX);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let part_cons_err = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, (Atom, i64)>(
+                "poly_beam_cons_grain",
+                &cons_id,
+                &(Atom::known("add_fenced"), 1_i64),
+            )
+            .await
+            .expect_err("Consistency BEAM grain must halt in minority partition");
+        assert!(
+            matches!(
+                part_cons_err,
+                GrainError::LeaseExpired | GrainError::MinorityPartition
+            ),
+            "expected LeaseExpired or MinorityPartition, got {part_cons_err:?}"
+        );
+
+        // Meanwhile `Availability` BEAM grain on isolated `vm1` continues serving minority branch writes!
+        let (_, avail_branch_v): (Atom, i64) = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_avail_grain",
+                &avail_id,
+                &(Atom::known("add"), 45_i64),
+            )
+            .await
+            .expect("Availability BEAM grain must serve minority branch write");
+        assert_eq!(avail_branch_v, 145);
+        assert_eq!(shared_store.list_branches(&avail_key).unwrap().len(), 1);
+
+        // Heal partition -> quorum lease renews, evict minority copy & wake on `vm1` -> `merge/3` runs!
+        vm1.core_node().clear_link_fault(&n2);
+        vm1.core_node().clear_link_fault(&n3);
+        vm2.core_node().clear_link_fault(&n1);
+        vm3.core_node().clear_link_fault(&n1);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        vm1.node()
+            .grain_host()
+            .evict_without_passivate_blocking(&avail_key, Duration::from_secs(2));
+        let merged_map: std::collections::BTreeMap<Atom, OwnedTerm> = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_avail_grain",
+                &avail_id,
+                &Atom::known("read"),
+            )
+            .await
+            .expect("wake Availability BEAM grain and run merge/3");
+        let merged_sum: i64 = merged_map
+            .get(&Atom::known("sum"))
+            .unwrap()
+            .decode()
+            .unwrap();
+        // Majority winner `100` + minority branch state `145` folded via `merge/3` (`WSum + BSum`) = `245`!
+        assert_eq!(merged_sum, 245);
+        assert!(shared_store.list_branches(&avail_key).unwrap().is_empty());
+
+        // --------------------------------------------------------------------
+        // E. Rapid Same-Name `(NodeName, creation)` Node Restart (`poly_n3@127.0.0.1`)!
+        // --------------------------------------------------------------------
+        let old_n3_creation = vm3.creation();
+        assert_eq!(vm3.stop().await.unwrap(), ShutdownOutcome::Drained);
+
+        let vm3_reborn = NamedVm::start(
+            build_polyglot_vm_config(&otp, &elx, &ebin),
+            NamedNodeConfig::new(n3.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("restart same-name vm3_reborn");
+        assert!(
+            vm3_reborn.creation() != old_n3_creation,
+            "restarted node with same NodeName must receive distinct creation"
+        );
+        assert!(vm3_reborn.connect(&n1).await.unwrap());
+        assert!(vm3_reborn.connect(&n2).await.unwrap());
+
+        vm3_reborn
+            .node()
+            .grain_host()
+            .set_default_store(Arc::clone(&shared_store));
+        let _: Atom = vm3_reborn
+            .node()
+            .eval(
+                "poly_cluster_setup",
+                "register_all",
+                Vec::<i64>::new(),
+                timeout,
+            )
+            .await
+            .unwrap();
+        vm3_reborn
+            .node()
+            .enable_grain_cluster(Arc::clone(vm3_reborn.core_node()), voters.iter().cloned())
+            .await
+            .unwrap();
+
+        for m in [&vm1, &vm2, &vm3_reborn] {
+            let _ = m.node().grain_host().refresh_connected_ring_members().await;
+        }
+
+        let reborn_key = (0..600)
+            .map(|i| format!("reborn-{i}"))
+            .find(|cand| {
+                vm1.node()
+                    .grain_host()
+                    .cluster_coordinator()
+                    .unwrap()
+                    .current_ring()
+                    .owner_for(&GrainKey::from_static("poly_beam_tele_grain", cand))
+                    .unwrap()
+                    .node
+                    == n3
+            })
+            .unwrap();
+        let (_, rt, _, _, rhost): (Atom, i64, i64, i64, Atom) = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, _>(
+                "poly_beam_tele_grain",
+                &reborn_key,
+                &(Atom::known("write_blob"), 88_i64, 64_i64),
+            )
+            .await
+            .expect("route call from vm1 to restarted same-name vm3_reborn");
+        assert_eq!((rt, rhost.as_str()), (88, n3.as_str()));
+
+        assert_eq!(vm1.stop().await.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(vm2.stop().await.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(vm3_reborn.stop().await.unwrap(), ShutdownOutcome::Drained);
+        drop(epmd_lease);
+    }
+}

@@ -23,6 +23,13 @@ pub const DREAMVM_DEBUG_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm
 /// `dreamvm_sim:*` (`sources/dreamvm_sim.erl`).
 pub const DREAMVM_SIM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_sim.beam");
 
+/// `dreamvm_grain:*` (`sources/dreamvm_grain.erl`).
+pub const DREAMVM_GRAIN_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_grain.beam");
+
+/// `DreamVm.Grain` (`sources/dreamvm_grain_elixir.ex`).
+pub const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] =
+    include_bytes!("../fixtures/Elixir.DreamVm.Grain.beam");
+
 /// The embedded `init` surrogate (`sources/dreamvm_host_init.erl`).
 #[cfg(feature = "beam-core")]
 pub(crate) const DREAMVM_HOST_INIT_BEAM: &[u8] =
@@ -40,6 +47,8 @@ pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
     DREAMVM_NATIVE_MODULE_BEAM,
     DREAMVM_DEBUG_MODULE_BEAM,
     DREAMVM_SIM_MODULE_BEAM,
+    DREAMVM_GRAIN_MODULE_BEAM,
+    ELIXIR_DREAMVM_GRAIN_BEAM,
     DREAMVM_HOST_INIT_BEAM,
     DREAMVM_BOOT_DRIVER_BEAM,
     dreamvm_core_exec::DREAMVM_USER_IO_BEAM,

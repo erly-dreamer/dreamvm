@@ -26,14 +26,14 @@ pub use dreamvm_host_runtime::grain_host::{
     DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DedupEntry, DueReminder, DurabilityMode,
     ForwarderReply, ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainCodec, GrainDirectory,
     GrainEpoch, GrainError, GrainHost, GrainHostInfo, GrainId, GrainKey, GrainOptions,
-    GrainResidence, GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore,
-    JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind, LoadedGrainRecord,
-    MemFaultInjector, MergeFn, PartitionPolicy, PassivationOutcome, QuorumLease, ReentrancyGate,
-    ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderRecord, ReminderSchedule,
-    ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord,
-    StaleEpoch, StatelessWorkerPool, StorageError, SyncGrainCtx, SyncGrainRef, SyncGrainSpec,
-    build_snapshot_record, decode_grain_bytes, encode_grain_bytes, filter_should_journal,
-    wake_with_schema_upcast,
+    GrainResidence, GrainStorageAdapter, HandoffTargetBuffer, HotGrainSnapshot, InFlightDedup,
+    InMemoryGrainStore, JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind,
+    LoadedGrainRecord, MemFaultInjector, MergeFn, PartitionPolicy, PassivationOutcome, QuorumLease,
+    ReentrancyGate, ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderRecord,
+    ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind,
+    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, SyncGrainCtx, SyncGrainRef,
+    SyncGrainSpec, build_snapshot_record, decode_grain_bytes, encode_grain_bytes,
+    filter_should_journal, wake_with_schema_upcast,
 };
 #[cfg(feature = "tokio")]
 pub use dreamvm_host_runtime::grain_host::{GrainCall, GrainCtx, GrainRef, GrainSpec};

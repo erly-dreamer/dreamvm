@@ -23,6 +23,10 @@ fn embedded_elixir_archive_contains_valid_dreamvm_wrapper_beams_and_executes_on_
     let expected_entries = [
         ("lib/elixir/ebin/Elixir.DreamVm.beam", "Elixir.DreamVm"),
         (
+            "lib/elixir/ebin/Elixir.DreamVm.Grain.beam",
+            "Elixir.DreamVm.Grain",
+        ),
+        (
             "lib/elixir/ebin/Elixir.DreamVm.Native.beam",
             "Elixir.DreamVm.Native",
         ),
@@ -113,6 +117,40 @@ defmodule :dreamvm_sim do
   def check_fs_fault(t), do: {:chk, t}
   def clear_fs_faults(), do: :ok
 end
+
+defmodule :dreamvm_grain do
+  def register_type(t), do: {:reg1, t}
+  def register_type(t, o), do: {:reg2, t, o}
+  def call(t, r), do: {:call2, t, r}
+  def call(t, r, o), do: {:call3, t, r, o}
+  def cast(t, m), do: {:cast2, t, m}
+  def state(), do: %{cur: 1}
+  def put_state(s), do: {:put, s}
+  def persist(), do: :persisted0
+  def persist(s), do: {:persisted1, s}
+  def effect(lbl, f), do: {:eff, lbl, f.()}
+  def schedule_reminder(n, sch, p), do: {:rem, n, sch, p}
+  def cancel_reminder(id), do: {:cancel, id}
+  def passivate(), do: :passivated
+  def drain(n), do: {:drained, n}
+  def rewrite(t), do: {:rewrote, t}
+  def info(), do: %{grains: 0}
+  def info(t), do: %{grain: t}
+end
+
+defmodule WrapperSampleGrain do
+  use DreamVm.Grain,
+    mode: :single,
+    durability: :journal,
+    reentrancy: :call_chain,
+    schema: 2
+
+  @impl true
+  def activate(id, :fresh), do: {:ok, %{id: id}}
+
+  @impl true
+  def handle_call(:ping, _from, s), do: {:reply, :pong, s}
+end
 """)
 
 {:sn2, :m, :arg} = DreamVm.spawn_native(:m, :arg)
@@ -155,6 +193,30 @@ true = DreamVm.Sim.is_active()
 {:fs, :shard, :write, :io} = DreamVm.Sim.inject_fs_fault(:shard, :write, :io)
 {:chk, :shard} = DreamVm.Sim.check_fs_fault(:shard)
 :ok = DreamVm.Sim.clear_fs_faults()
+
+%{mode: :single, durability: :journal, reentrancy: :call_chain, schema: 2} =
+  WrapperSampleGrain.__grain_options__()
+{:reg2, WrapperSampleGrain, %{module: WrapperSampleGrain, durability: :journal}} =
+  WrapperSampleGrain.register_grain()
+{:reg1, :cart} = DreamVm.Grain.register_type(:cart)
+{:reg2, :cart, %{durability: :snapshot}} = DreamVm.Grain.register_type(:cart, durability: :snapshot)
+{:call2, {:cart, "u1"}, :get} = DreamVm.Grain.call({:cart, "u1"}, :get)
+{:call3, {:cart, "u1"}, :get, %{timeout: 500}} =
+  DreamVm.Grain.call({:cart, "u1"}, :get, timeout: 500)
+{:cast2, {:cart, "u1"}, :poke} = DreamVm.Grain.cast({:cart, "u1"}, :poke)
+%{cur: 1} = DreamVm.Grain.state()
+{:put, %{cur: 2}} = DreamVm.Grain.put_state(%{cur: 2})
+:persisted0 = DreamVm.Grain.persist()
+{:persisted1, %{cur: 3}} = DreamVm.Grain.persist(%{cur: 3})
+{:eff, :io, 99} = DreamVm.Grain.effect(:io, fn -> 99 end)
+{:rem, "tick", {:after_ms, 50}, :ok} =
+  DreamVm.Grain.schedule_reminder("tick", {:after_ms, 50}, :ok)
+{:cancel, 77} = DreamVm.Grain.cancel_reminder(77)
+:passivated = DreamVm.Grain.passivate()
+{:drained, :b@localhost} = DreamVm.Grain.drain(:b@localhost)
+{:rewrote, :cart} = DreamVm.Grain.rewrite(:cart)
+%{grains: 0} = DreamVm.Grain.info()
+%{grain: :cart} = DreamVm.Grain.info(:cart)
 
 IO.puts("ELIXIR_WRAPPERS_OK")
 "#;
