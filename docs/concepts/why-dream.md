@@ -42,6 +42,7 @@ elimination (`--shake=modules|deep`) and `.rodata` boot snapshots (`--snapshot`)
 | Run Erlang or Elixir bytecode | Tiered Cranelift JIT, static `.text` AOT (`--codegen aot-only`, `aot-closed`), and `.rodata` boot snapshots |
 | Call BEAM functions from Rust | Embedded VM, eval, same-pid `apply`, and typed imports |
 | Give Rust work pids, mailboxes, and supervision | `native-processes` and `Async`, `Thread`, `Fiber`, and `TypedGenServer` homes |
+| Model keyed entities as durable virtual actors | Identity-addressed grains (`dreamvm::grain` and `:dreamvm_grain`) with lazy activation, idle passivation, monotonic epoch fencing, causal `CallChain` reentrancy, and deterministic journal replay |
 | Run Phoenix and LiveView | BEAM-only Phoenix and [Tokenboard](../../examples/tokenboard/) Rust LiveView |
 | Start linked Rust services and NIFs from BEAM | Compiled process factories, `#[bif]` functions, and the safe-Rust Rustler shim |
 | Sandbox untrusted or multi-tenant BEAM code | `ScriptSandbox` (synchronous, Tokio-free `beam-core` API) and `SandboxedIsolate` with `SandboxSurface`, `IsolateMemoryQuota`, `IsolateAtomDeltaPolicy`, `IsolateFuelBudget`, and `VirtualIoRealm` |
@@ -86,6 +87,12 @@ Synchronous Tokio-free script sandboxing:
 
 ```console
 cargo test --manifest-path examples/script-sandbox/Cargo.toml
+```
+
+Durable virtual actors with journal replay and reminders:
+
+```console
+cargo test --manifest-path examples/durable-grains/Cargo.toml
 ```
 
 The [guides](../guides/README.md) cover source setup, the Rust process model,

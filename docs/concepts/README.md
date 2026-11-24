@@ -24,6 +24,9 @@ Each page stands alone, but they build:
    differs.
 6. [Trust and isolation boundaries](trust-and-isolation.md) — which kind of
    isolation each boundary provides, and which it does not.
+7. [Virtual actors (grains)](virtual-actors.md) — identity-addressed lifecycles,
+   decoupled arbitration and residence, monotonic epoch fencing, causal
+   reentrancy, and deterministic journal replay.
 
 ## Coming from one side or the other
 
@@ -50,6 +53,8 @@ per-operation semantics, each subsystem has a contract page:
 | Native functions | [Guide](../guides/native-functions.md) | [Contract](../reference/rust-sdk/native-functions.md) |
 | Assembly | [Guide](../guides/assembly.md) | [Contract](../reference/rust-sdk/assembly.md) |
 | Embedding | [Guide](../guides/embedding.md) | [Contract](../reference/rust-sdk/embedding.md) |
+| Virtual actors (grains) | [Guide](../guides/durable-grains.md) | [Contract](../reference/rust-sdk/grains.md) |
+| Script sandbox | [Guide](../guides/script-sandbox.md) | [Contract](../reference/rust-sdk/sandbox.md) |
 | Dev reload | [Guide](../guides/dev-workflow-and-hot-reload.md) | [Contract](../reference/rust-sdk/dev-reload.md) |
 | Observability | [Guide](../guides/observability.md) | [Contract](../reference/rust-sdk/observability.md) |
 | Performance | [Guide](../guides/performance.md) | [Contract](../reference/rust-sdk/performance.md) |

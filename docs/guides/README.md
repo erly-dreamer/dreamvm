@@ -76,6 +76,10 @@ share the same terms, pids, and processes.
   reasons, links, monitors, trapped exits, and graceful shutdown.
 - [Supervision](supervision.md): restart policies, child specs, registered
   names, and dynamic children for native Rust processes.
+- [Durable virtual actors (grains)](durable-grains.md): identity-addressed
+  Rust `GrainSpec`, Tokio-free `SyncGrainSpec`, and Elixir or Erlang
+  `dreamvm_grain` modules with fenced storage, causal `CallChain` reentrancy,
+  and deterministic journal replay.
 - [Shared state](shared-state.md): where data lives when processes share no
   memory — owner processes, ETS, `persistent_term`, and what Rust can reach.
 - [OTP applications](otp-applications.md): the runtime unit that `--start`,
@@ -104,6 +108,9 @@ share the same terms, pids, and processes.
 
 - [Embedding DREAM](embedding.md): keep your `main()`, your CLI, and your Tokio
   runtime, and run the VM inside your application.
+- [Run untrusted BEAM scripts in `ScriptSandbox`](script-sandbox.md): evaluate
+  compiled Erlang or Elixir rules synchronously on the calling thread with
+  strict capability, fuel, atom, and memory bounds and zero Tokio dependency.
 - [Application assembly](assembly.md): describe a mixed application in
   `dream.build.toml` and assemble it into one standalone executable.
 

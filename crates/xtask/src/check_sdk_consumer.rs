@@ -113,6 +113,15 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             "dreamvm-script-sandbox-example",
             native_only,
         ),
+        (
+            "durable-grains",
+            "dreamvm-durable-grains-example",
+            HashSet::from([
+                ("dreamvm".to_owned(), DependencyKind::Normal),
+                ("tokio".to_owned(), DependencyKind::Normal),
+                ("tempfile".to_owned(), DependencyKind::Development),
+            ]),
+        ),
     ];
 
     // Resolve the standalone consumer and example graphs concurrently, once per
@@ -479,6 +488,43 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             return Err(format!(
                 "{name} has unexpected dependencies: found {example_dependencies:?}, expected {expected_dependencies:?}"
             ));
+        }
+
+        if *name == "durable-grains" {
+            let sdk = example_package
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == "dreamvm")
+                .ok_or_else(|| "durable-grains must depend on dreamvm".to_owned())?;
+            let requested: HashSet<&str> = sdk.features.iter().map(String::as_str).collect();
+            let expected = HashSet::from(["actors", "grains"]);
+            if sdk.uses_default_features || requested != expected {
+                return Err(format!(
+                    "durable-grains must disable default features and request `actors` + `grains`; default_features={}, features={:?}",
+                    sdk.uses_default_features, sdk.features
+                ));
+            }
+            let forbidden_beam_packages = [
+                "dreamvm-ets",
+                "dreamvm-bif-io",
+                "dreamvm-core-code",
+                "dreamvm-core-exec",
+                "dreamvm-core-jit",
+            ];
+            let forbidden_found = graph
+                .packages
+                .iter()
+                .map(|package| package.name.as_str())
+                .filter(|pkg| {
+                    forbidden_beam_packages.contains(pkg)
+                        || (pkg.starts_with("dreamvm-bif-") && *pkg != "dreamvm-core-bif")
+                })
+                .collect::<Vec<_>>();
+            if !forbidden_found.is_empty() {
+                return Err(format!(
+                    "durable-grains (`actors, grains`) graph links BEAM engine packages: {forbidden_found:?}"
+                ));
+            }
         }
 
         if matches!(

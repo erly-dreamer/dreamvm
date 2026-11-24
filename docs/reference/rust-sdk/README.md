@@ -113,6 +113,7 @@ boundary for each operation family.
 | Start with | When it fits |
 | --- | --- |
 | `TypedGenServer` | A stateful service with typed calls, casts, or info messages |
+| `GrainSpec` / `SyncGrainSpec` | An identity-addressed virtual actor (`{GrainType, GrainId}`) with lazy activation, epoch-fenced durability, `CallChain` reentrancy, and idle passivation |
 | `ProcessSpec::async_task` | A receive loop that uses async Rust libraries or I/O |
 | `ProcessSpec::thread` | Blocking, thread-affine, or FFI work |
 | `ProcessSpec::fiber` | A short sequential receive loop that should park on the VM scheduler |
@@ -138,6 +139,9 @@ For Rust-only applications:
   Rust worker behind a registered name.
 - [Process homes](../../../examples/process-homes) compares async, thread, and
   fiber receive loops.
+- [Durable grains](../../../examples/durable-grains) runs an identity-addressed
+  payment ledger saga with `CallChain` transfers, `FsWalGrainStore` journal
+  effect replay, `RequestId` deduplication, reminders, and schema upcasting.
 
 For mixed Rust and BEAM applications:
 
@@ -178,6 +182,7 @@ example also retains its stock OTP oracle for differential comparison.
 - [Messaging](messaging.md)
 - [Failures and cancellation](lifecycle.md)
 - [Calling BEAM from Rust](imports.md)
+- [Virtual actors and durable grains](grains.md) (paired with the [durable grains guide](../../guides/durable-grains.md))
 - [Script sandbox and isolates](sandbox.md) (paired with the [script sandbox guide](../../guides/script-sandbox.md))
 - [Writing native functions](native-functions.md)
 - [Dev reload and listener handoff](dev-reload.md)

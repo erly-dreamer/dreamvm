@@ -1,0 +1,320 @@
+# Virtual actors (`dreamvm::grain`) reference
+
+**Stability: experimental.** Trait signatures, option knobs, and storage wire
+records may change before 1.0.
+
+`dreamvm::grain` (gated on the `grains` Cargo feature, enabled by default in
+`full`) provides identity-addressed virtual actors with lazy activation,
+monotonic `GrainEpoch` storage fencing, `RequestId` deduplication, deterministic
+`DurabilityMode::Journal` replay, durable `ReminderId` timers, schema evolution,
+and multi-node cluster arbitration.
+
+For task-oriented walkthroughs in Rust, Elixir, and Erlang, read the
+[durable grains guide](../../guides/durable-grains.md). For architectural
+rationale and workload selection, see
+[Virtual actors (grains)](../../concepts/virtual-actors.md).
+
+## Feature gates and availability
+
+| Cargo feature combination | Exposed `dreamvm::grain` surface |
+| --- | --- |
+| `grains` (including Tokio-free `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info` |
+| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_blocking`, `Node::register_grain_in_memory`, `Node::grain`, `Node::grain_blocking`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
+| `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `Node::enable_grain_cluster`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence`, `ConsistentHashRing`, `RingMember`, `GrainCacheHint`, `TurnExecutionMode`, `cluster_node_slot` |
+
+## Identity, tokens, and codec traits
+
+### `GrainKey` and `GrainId`
+
+`GrainKey` pairs a validated `grain_type: Atom` (`<= 255` UTF-8 bytes) with raw
+instance key bytes (`grain_id: Box<[u8]>`):
+
+- `GrainKey::new(grain_type: Atom, grain_id: impl Into<Box<[u8]>>) -> Self`
+- `GrainKey::from_type_str(grain_type: &str, grain_id: impl AsRef<[u8]>) -> Result<Self, AtomError>`
+- `GrainKey::from_static(grain_type: &'static str, grain_id: impl AsRef<[u8]>) -> Self`
+- `GrainKey::stable_hash(&self) -> u64` and `shard_index(&self, shard_count: usize) -> usize`
+
+`GrainId` maps typed Rust keys onto canonical `GrainKey` bytes while providing
+ergonomic borrowed lookups via its GAT `type Ref<'a>: ?Sized`:
+
+| `G::Key` implementation | Borrowed lookup `&<G::Key as GrainId>::Ref<'_>` | Byte encoding |
+| --- | --- | --- |
+| `String` | `&str` (accepts `"acct-1"` and `&String`) | UTF-8 bytes |
+| `Vec<u8>` | `&[u8]` | Raw byte slice |
+| `u32`, `i32`, `u64`, `i64`, `u128`, `i128` | `&u32`, `&i32`, `&u64`, `&i64`, `&u128`, `&i128` | Big-endian fixed-width bytes |
+
+Custom key types implement `GrainId` by defining `Ref<'a>`, `from_lookup`,
+`as_lookup`, `encode_grain_id`, and `decode_grain_id` (returning
+`Err(GrainError::InvalidKey(_))` on malformed bytes).
+
+### `GrainCodec` and ETF byte helpers
+
+`GrainCodec` is automatically implemented for every `Send + 'static` type that
+implements `BeamEncode` and `for<'de> BeamDecode<'de>` (including types deriving
+`dreamvm::codec::{Encode, Decode}`).
+
+- `encode_grain_bytes<T: BeamEncode>(value: &T) -> Result<Vec<u8>, GrainError>`:
+  encodes `value` as canonical ETF v131 bytes (`131` prefix).
+- `decode_grain_bytes<T: for<'de> BeamDecode<'de>>(bytes: &[u8]) -> Result<T, GrainError>`:
+  decodes canonical ETF v131 bytes into `T` (useful inside `upcast` and
+  `upcast_entry`), returning `Err(GrainError::CorruptSnapshot(_))` on malformed
+  or mismatched payloads.
+
+### Monotonic and causal tokens
+
+- `GrainEpoch(pub u64)`: monotonic incarnation epoch (`GrainEpoch::ZERO` is
+  strictly below every live activation epoch `>= 1`). Volatile grains pack
+  `GrainEpoch::volatile(ring_view_epoch, arbiter_seq)`; durable grains mint
+  epochs via `GrainStorageAdapter::fence_bump_and_load`.
+- `ChainId(pub u128)`: causal call-tree token propagated across `ctx.call_grain`
+  to admit `ReentrancyPolicy::CallChain` cycles while queueing unrelated callers.
+- `RequestId(pub u128)`: caller-supplied or host-minted idempotency token for
+  in-flight coalescing and post-commit duplicate suppression.
+- `ReminderId(pub u128)`: unique durable timer identifier.
+- `BranchId(pub u128)`: unique minority-partition branch identifier under
+  `PartitionPolicy::Availability`.
+
+## `GrainOptions` and policy enums
+
+### Defaults (`GrainOptions::single()`)
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `activation` | `ActivationMode` | `ActivationMode::Single { max_concurrent_activations: 256 }` (`DEFAULT_MAX_CONCURRENT_ACTIVATIONS`) |
+| `durability` | `DurabilityMode` | `DurabilityMode::None` |
+| `journal_filter` | `JournalFilter` | `JournalFilter::All` |
+| `partition` | `PartitionPolicy` | `PartitionPolicy::Consistency { lease_ttl: Duration::from_secs(5) }` (`DEFAULT_LEASE_TTL`) |
+| `reentrancy` | `ReentrancyPolicy` | `ReentrancyPolicy::None` |
+| `idle_timeout` | `Option<Duration>` | `None` (stays resident until explicit `deactivate_on_idle` or `passivate_grain_blocking`) |
+| `drain_window` | `Duration` | `Duration::from_secs(2)` (`DEFAULT_DRAIN_WINDOW`) |
+| `schema` | `u32` | `1` |
+| `dedup_capacity` | `usize` | `256` (`DEFAULT_DEDUP_CAPACITY`) |
+
+### `const` builder methods on `GrainOptions`
+
+- `GrainOptions::single()` and `GrainOptions::stateless_worker(max_local_workers: u32)`
+- `.durability(DurabilityMode::{None, Snapshot, Journal})`
+- `.journal_filter(JournalFilter::{All, CallsAndRemindersOnly})`
+- `.partition(PartitionPolicy::{Consistency { lease_ttl }, Availability})`
+- `.reentrancy(ReentrancyPolicy::{None, CallChain, Interleave})`
+- `.idle_timeout(Option<Duration>)`
+- `.drain_window(Duration)`
+- `.schema(u32)`
+- `.dedup_capacity(usize)`
+- `.max_concurrent_activations(u32)` (updates `ActivationMode::Single` wake cap)
+
+## Asynchronous SDK (`GrainSpec`, `GrainCtx`, `GrainRef`)
+
+Available when `features = ["grains", "tokio"]` are active.
+
+### `GrainSpec`
+
+- `const GRAIN_TYPE: &'static str`: unique atom-compatible type name (`<= 255`
+  UTF-8 bytes).
+- `const OPTIONS: GrainOptions` and `fn options() -> GrainOptions`: static or
+  dynamic configuration.
+- Associated types: `Key: GrainId`, `State: GrainCodec`, `Call: GrainCodec`,
+  `Reply: GrainCodec`, `Cast: GrainCodec`.
+- `fn initial_state(key: &Self::Key) -> Self::State`: constructs initial state
+  when no snapshot exists in storage.
+- `fn handle_call<'ctx>(req: Self::Call, ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<Self::Reply, GrainError>> + Send + use<'ctx, Self>`:
+  handles one request turn.
+- `fn handle_cast<'ctx>(msg: Self::Cast, ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
+  optional fire-and-forget cast handler (defaults to `Ok(())`).
+- `fn on_activate<'ctx>(ctx: &'ctx GrainCtx<Self>, restored: bool) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
+  invoked after snapshot restore and trailing journal replay finish (`restored`
+  is `true` when hydrated from a snapshot or journal). Returning `Err` aborts
+  activation.
+- `fn on_passivate<'ctx>(ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
+  invoked immediately before clean passivation or live migration freeze. **Never**
+  called when a zombie incarnation is evicted due to `StaleEpoch`,
+  `MinorityPartition`, or `LeaseExpired`.
+- `fn on_reminder<'ctx>(reminder: ReminderDelivery, ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
+  invoked when a durable `ReminderId` fires. Returning `Err` leaves the reminder
+  unacknowledged for retry.
+- `fn upcast(from_schema: u32, raw_bytes: &[u8]) -> Result<Vec<u8>, GrainError>`:
+  migrates a stored snapshot payload from `from_schema` to `from_schema + 1`
+  (defaults to `Err(GrainError::MissingUpcast { .. })`).
+- `fn upcast_entry(from_schema: u32, entry_bytes: &[u8]) -> Result<Vec<u8>, GrainError>`:
+  migrates a stored journal entry payload from `from_schema` to `from_schema + 1`
+  (defaults to `Err(GrainError::MissingJournalUpcast { .. })`).
+- `const MERGE: Option<MergeFn<Self::State>> = None` and
+  `fn merge_fn() -> Option<MergeFn<Self::State>>`: reconciliation callback
+  `fn(&mut State, State, &BranchMeta) -> Result<(), GrainError>` required when
+  `PartitionPolicy::Availability` is configured.
+
+### `GrainCtx<G>` methods
+
+- `key(&self) -> &GrainKey` and `id(&self) -> &G::Key`
+- `epoch(&self) -> GrainEpoch` and `chain_id(&self) -> ChainId`
+- `state_rev(&self) -> u64` and `is_replaying(&self) -> bool`
+- `state<R>(&self, f: impl FnOnce(&G::State) -> R) -> R`: synchronous shared
+  borrow of actor state.
+- `update<R>(&self, f: impl FnOnce(&mut G::State) -> R) -> R`: synchronous
+  mutable borrow of actor state; increments `state_rev`.
+- `call_grain<Target, Req>(&self, target_key: &<Target::Key as GrainId>::Ref<'_>, req: Req) -> Result<Req::Reply, GrainError>` (`async`):
+  calls `Target` propagating `chain_id`, minting a deterministic `RequestId`, and
+  logging `EffectCompletion` in `DurabilityMode::Journal`. During committed
+  crash replay, returns the logged reply directly without contacting `Target`.
+- `effect<T: GrainCodec, F: FnOnce() -> Result<T, GrainError>>(&self, op_fn: F) -> Result<T, GrainError>`:
+  executes `op_fn` once when live, logs `EffectCompletion` in `Journal` mode, and
+  returns the logged result without re-running `op_fn` during crash replay.
+- `now_ms(&self) -> Result<u64, GrainError>`: reads epoch milliseconds via
+  `self.effect(...)` so crash replay observes the original timestamp.
+- `persist(&self) -> Result<(), GrainError>`: writes an immediate fenced snapshot
+  in `DurabilityMode::Snapshot`, or logs an effect step and schedules snapshot +
+  WAL compaction at turn commit in `DurabilityMode::Journal` (preventing
+  double-application if a crash occurs mid-turn after `persist()`).
+- `schedule_reminder(&self, name: impl Into<String>, schedule: ReminderSchedule, payload: Vec<u8>) -> Result<ReminderId, GrainError>`:
+  persists and arms a durable reminder via `self.effect(...)`.
+- `cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError>`: cancels
+  a scheduled reminder via `self.effect(...)`.
+- `deactivate_on_idle(&self)`: marks the activation for cooperative passivation
+  once the current turn commits and no messages remain queued.
+
+### `GrainRef<G>` and `GrainCall<G>`
+
+`GrainCall<G>` is implemented automatically for `G::Call` (`Reply = G::Reply`)
+and may also be implemented for individual request structs to project typed
+per-message replies.
+
+- `key(&self) -> &GrainKey`
+- `call<Req: GrainCall<G>>(&self, req: Req) -> Result<Req::Reply, GrainError>` (`async`)
+- `call_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req) -> Result<Req::Reply, GrainError>` (`async`)
+- `call_blocking<Req: GrainCall<G>>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
+- `call_blocking_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
+- `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
+- `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`):
+  freezes the source activation, transfers state and `RequestDedupRing` entries
+  in `<= 64 KiB` frames to `target_node` at a higher epoch, forwards concurrent
+  arrivals in strict FIFO order behind `HandoffFlushed`, and installs a
+  `GrainMoved` redirect hint on the source node.
+
+## Synchronous Tokio-free SDK (`SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`)
+
+Available on all `grains` builds with zero `tokio` dependency:
+
+- `SyncGrainSpec`: synchronous counterpart to `GrainSpec` (`handle_call`,
+  `handle_cast`, `on_activate`, `on_passivate`, `on_reminder`, `upcast`,
+  `upcast_entry`, `MERGE`).
+- `SyncGrainCtx<G>`: provides `key`, `id`, `epoch`, `chain_id`, `is_replaying`,
+  `state`, `update`, `now_ms`, `effect`, `persist`, `schedule_reminder`,
+  `cancel_reminder`, and `deactivate_on_idle`.
+- `SyncGrainRef<G>`: provides `key`, `call_blocking(req, timeout)`,
+  `call_blocking_with_id(req_id, req, timeout)`, and `cast(msg)`.
+
+## `Node` and `GrainHost` management methods
+
+### On `dreamvm::process::Node`
+
+- `node.register_grain::<G: GrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>` (and `register_grain_blocking::<G>`)
+- `node.register_grain_in_memory::<G: GrainSpec>() -> Result<Arc<InMemoryGrainStore>, GrainError>`
+- `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>` (and `grain_blocking::<G>`)
+- `node.register_sync_grain::<G: SyncGrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`
+- `node.sync_grain::<G: SyncGrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> Result<SyncGrainRef<G>, GrainError>`
+- `node.grain_host() -> Arc<GrainHost>`
+- `node.grain_info() -> GrainHostInfo`
+- `node.enable_grain_cluster(core_node, configured_voters) -> Result<Arc<ClusterGrainCoordinator>, GrainError>` (`async`, wrapped by `dreamvm::grain::enable_cluster_grains(vm: &NamedVm, configured_voters)`)
+
+### On `GrainHost`
+
+- `info(&self) -> GrainHostInfo`: snapshots `registered_types`, `active_grains`,
+  `total_activations`, `total_passivations`, `stale_epoch_kills`,
+  `active_reminders`, `activations_in_flight`, and `activations_queued`.
+- `directory(&self) -> &Arc<GrainDirectory>`, `quorum(&self) -> &Arc<QuorumLease>`,
+  and `semaphore(&self) -> &Arc<ActivationSemaphore>`.
+- `tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize`: polls due
+  reminders up to `now_epoch_ms` and dispatches them, waking cold target grains
+  automatically (also driven periodically by the background host ticker).
+- `sweep_idle_grains(self: &Arc<Self>, now_mono_ms: u64)`: passivates resident
+  grains whose `idle_timeout` has elapsed.
+- `passivate_grain_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<(), GrainError>`:
+  forces immediate clean passivation (invoking `on_passivate` and writing a
+  fenced snapshot when durable).
+- `evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration)`:
+  drops the in-memory resident immediately without calling `on_passivate` or
+  writing a snapshot (used to test ungraceful crash recovery).
+- `reconcile_branches(&self, key: &GrainKey, now_ms: u64) -> Result<usize, GrainError>` (`async`),
+  `reconcile_branches_blocking`, and `reconcile_sync_branches`: fold trailing
+  minority branch journal entries, invoke `MERGE` against the primary state (or
+  `initial_state` if the primary timeline never activated), persist a fenced
+  snapshot at a new epoch, and delete merged branch records.
+
+## Durability, deduplication, and zombie teardown invariants
+
+1. **`RequestId` coalescing and snapshot survival:** duplicate calls bearing a
+   `RequestId` that is currently executing attach to the in-flight waiter rather
+   than running `handle_call` twice. Once committed, `(RequestId, reply_bytes)`
+   is stored in `RequestDedupRing` (`dedup_capacity`) and serialized inside
+   `SnapshotRecord.dedup_entries` across WAL compaction, passivation, and
+   `migrate_to`.
+2. **Deterministic `Journal` recovery:** `TurnStart` is appended before running
+   `handle_call`, `handle_cast`, or `on_reminder` (filtered by `JournalFilter`).
+   Each `effect`, `call_grain`, `now_ms`, `persist`, `schedule_reminder`, and
+   `cancel_reminder` records an `EffectCompletion { turn_seq, effect_idx, result_bytes }`,
+   followed by `TurnCommit { turn_seq, reply_bytes }`. On recovery, committed
+   turns replay deterministically from `latest_snapshot` without re-executing
+   external effects; if the final tail turn crashed before `TurnCommit`, logged
+   effects `0..=k` replay from storage and execution resumes live at step `k + 1`.
+3. **Wake and schema upcast order:** on wake, `GrainHost` compares stored
+   `snap.schema` against `options.schema`. If `stored > code`, activation fails
+   with `GrainError::NewerSchema { stored, code }`. If `stored < code`,
+   `upcast(s, bytes)` chains step-by-step from `stored` to `code` before
+   decoding `G::State`, and `upcast_entry(e, bytes)` chains step-by-step on each
+   trailing journal entry before replay.
+4. **Zombie eviction and waiter wakeup:** if any fenced storage write returns
+   `StaleEpoch`, or if `PartitionPolicy::Consistency` loses majority quorum or
+   exceeds `lease_ttl` without heartbeat renewal, the grain marks itself
+   zombie-killed, skips `on_passivate`, invalidates its `GrainDirectory` entry,
+   increments `stale_epoch_kills`, and immediately wakes both the active caller
+   and all queued async or blocking callers with the fencing error instead of
+   waiting for caller timeouts.
+
+## Storage adapter contract (`GrainStorageAdapter`)
+
+Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'static`):
+
+- `fence_bump_and_load(&self, key: &GrainKey, min_next_epoch: u64) -> Result<LoadedGrainRecord, StorageError>`:
+  atomically sets `max_epoch = max(max_epoch + 1, min_next_epoch)` and returns
+  `(epoch, snapshot, journal, reminders)`.
+- `put_snapshot(&self, key: &GrainKey, epoch: u64, snapshot: &SnapshotRecord, prune_journal_through: u64) -> Result<(), StorageError>`:
+  writes `snapshot` and prunes journal entries with
+  `turn_seq <= prune_journal_through` if and only if `epoch == max_epoch`
+  (returning `Err(StorageError::StaleEpoch(_))` otherwise).
+- `append_journal(&self, key: &GrainKey, epoch: u64, records: &[JournalRecord]) -> Result<(), StorageError>`:
+  verifies `epoch == max_epoch` and strictly monotonic `(turn_seq, step_order)`
+  before appending `records` (`Err(StorageError::NonMonotonicJournal { .. })` on
+  out-of-order steps).
+- `put_reminder`, `ack_or_advance_reminder`, and `list_shard_reminders`: persist,
+  acknowledge/delete (`OneShot`) or advance (`Repeating`), and rehydrate
+  `ReminderId`-keyed timers by shard.
+- `put_branch`, `list_branches`, and `delete_branch`: store and clean up
+  `BranchRecord` timelines for `PartitionPolicy::Availability`.
+- `list_keys_by_type(&self, grain_type: &Atom, cursor: u64, limit: usize) -> Result<ListKeysPage, StorageError>`:
+  paginates stored keys of one `grain_type` for background schema compaction
+  (`rewrite/1`), never for unbounded hot-path scans.
+
+Built-in `#![forbid(unsafe_code)]` implementations:
+
+- `InMemoryGrainStore`: lock-striped in-memory adapter with `MemFaultInjector`.
+- `FsWalGrainStore`: `64`-shard persistent filesystem store (`FsWalConfig { compact_pruned_threshold: 1, fsync_on_write: true }` by default).
+
+## `GrainError`
+
+| Variant | Cause |
+| --- | --- |
+| `StaleEpoch(StaleEpoch { attempted_epoch, current_epoch })` | Another incarnation bumped the storage fence past `attempted_epoch`, or a zombie activation aborted queued waiters |
+| `Storage(StorageError)` | Underlying storage failure (`NonMonotonicJournal`, `CorruptData`, `Io`, `NotFound`, or `InjectedFault`) |
+| `MinorityPartition` | `PartitionPolicy::Consistency` activation or turn rejected because `live_voters * 2 <= configured_voters` |
+| `LeaseExpired` | Host node failed to renew its majority-quorum lease within `lease_ttl` under `PartitionPolicy::Consistency` |
+| `ReentrantStateConflict { start_rev, current_rev }` | A reentrant turn mutated state while an outer BEAM turn was suspended and the outer turn returned a stale derived state without reloading `state/0` |
+| `NewerSchema { stored, code }` | Stored snapshot or journal schema `stored` exceeds the running binary's `code` schema (during a rolling downgrade or partial deploy) |
+| `MissingUpcast { from_schema, target_schema }` | `upcast` did not handle step `from_schema -> from_schema + 1` while migrating toward `target_schema` |
+| `MissingJournalUpcast { from_schema, target_schema }` | `upcast_entry` did not handle step `from_schema -> from_schema + 1` while migrating trailing journal records |
+| `MissingMergeHandler` | `PartitionPolicy::Availability` was registered without providing `MERGE` (`merge/3`) |
+| `CorruptSnapshot(String)` | Malformed ETF bytes, `CRC32C` mismatch, or invalid `DREAM_GRAIN_SNAP_V1` fast-lane bounds |
+| `ActivationQueueFull` | Node activation backpressure queue exceeded capacity during a wake storm |
+| `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
+| `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
+| `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, or cluster transport error during `migrate_to` |
+| `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-byte atom limit or `GrainId::decode_grain_id` rejected malformed key bytes |

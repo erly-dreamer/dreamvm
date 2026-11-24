@@ -54,11 +54,17 @@ Key runtime and tooling capabilities built into DREAM:
   `#![forbid(unsafe_code)]`. Rust functions (`#[bif]`) and supported Rustler
   `0.37.4` NIFs link statically into the binary with zero dynamic C `.so`
   loading (`dlopen`).
-- **Capability-gated in-process isolates (`dreamvm_native::sandbox`).** Multi-tenant
-  BEAM workloads run inside `SandboxedIsolate` instances sharing an immutable
-  `PrevalidatedBootImage` while enforcing `IsolateMemoryQuota`, bounded atom
-  deltas (`IsolateAtomDeltaPolicy`), `IsolateFuelBudget`, and default-deny
-  `VirtualIoRealm` policies.
+- **Durable virtual actors (`dreamvm::grain` and `:dreamvm_grain`).** Identity-addressed
+  virtual actors (`{GrainType, GrainId}`) activate lazily on first message
+  arrival, passivate when idle, separate consistent-hash arbitration from
+  directory residence to avoid topology migration storms, fence stale zombies
+  with monotonic `GrainEpoch`s and quorum leases, run cycle-safe `CallChain`
+  reentrancy, and replay `DurabilityMode::Journal` side effects deterministically.
+- **Capability-gated in-process isolates (`dreamvm::sandbox`).** Multi-tenant
+  BEAM workloads run inside `ScriptSandbox` and `SandboxedIsolate` instances
+  sharing an immutable `PrevalidatedBootImage` while enforcing
+  `IsolateMemoryQuota`, bounded atom deltas (`IsolateAtomDeltaPolicy`),
+  `IsolateFuelBudget`, and default-deny `VirtualIoRealm` policies.
 - **Deterministic simulation and time-travel debugging.** `dreamvm test --sim`
   runs multi-node BEAM clusters deterministically on one thread with virtual-clock
   timeout compression and `ddmin` schedule shrinking into `.sim.cbor` artifacts,
@@ -194,6 +200,8 @@ teaches.
 | If you want to... | Start with | What it shows |
 | --- | --- | --- |
 | Add restart policy to a Rust service | [Native supervision](examples/native-supervision/) | A failed async worker is replaced behind the same registered name, in pure Rust with no Erlang required. |
+| Model keyed entities with durable virtual actors | [Durable grains](examples/durable-grains/) | Lazy identity activation, cycle-safe `CallChain` transfers, deterministic `FsWalGrainStore` effect replay, durable reminders, and schema upcasting in pure Rust. |
+| Evaluate untrusted BEAM rules synchronously | [Script sandbox](examples/script-sandbox/) | Tokio-free `beam-core` rule evaluation under `SandboxSurface::PureScript`, CPU fuel limits, and memory quotas. |
 | Use an existing Tokio runtime | [Tokio host](examples/tokio-host/) | Async startup, calls, and shutdown while DREAM borrows the host runtime. |
 | Choose between async, thread, and fiber processes | [Process homes](examples/process-homes/) | One typed protocol across the three native process styles. |
 | Call Erlang or Elixir functions from Rust | [Calling BEAM](examples/calling-beam/) | Typed imports and dynamic eval, the same call from three process homes, and what each failure looks like in Rust. |

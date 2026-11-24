@@ -704,15 +704,19 @@ callback compatibility across modules, reports structured diagnostics or JSON
 
 ```console
 $ dreamvm top --node api@127.0.0.1 --cookie local-dev --sort memory --limit 25
+$ dreamvm top --grains --node api@127.0.0.1 --cookie local-dev
 $ dreamvm top --native --sort mailbox --json --dump erl_crash.dump.cbor
 ```
 
 `dreamvm top` renders scheduler run queues, combined VM and attributed Rust
 (`OriginAlloc`) memory totals, and process rows sorted by `reductions`,
 `memory`, or `mailbox`. Pass `--native` to restrict rows to native Rust
-processes, `--node` (with `--cookie`, `--epmd-address`, and `--name`) to query
-a live distributed node over Erlang distribution RPC, or `--dump FILE` to
-project an offline CBOR snapshot.
+processes, `--grains` to inspect virtual-actor (`dreamvm::grain` and
+`:dreamvm_grain`) residency, activation and passivation totals, activation
+semaphore queue depth, active durable reminders, `StaleEpoch` and quorum-lease
+kills, and hot grains, `--node` (with `--cookie`, `--epmd-address`, and
+`--name`) to query a live distributed node over Erlang distribution RPC, or
+`--dump FILE` to project an offline CBOR snapshot.
 
 ### Check native Rust code
 
