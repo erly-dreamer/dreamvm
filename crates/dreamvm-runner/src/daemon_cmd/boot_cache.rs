@@ -39,6 +39,11 @@ pub(super) enum ErlStartInstruction {
         function: String,
         args: Vec<String>,
     },
+    TerminalS {
+        module: String,
+        function: String,
+        args: Vec<String>,
+    },
     Run {
         module: String,
         function: String,
@@ -308,12 +313,17 @@ pub(super) fn parse_boot_args_for_cache(boot_args: &[String]) -> ParsedBootArgs 
                 raw_flags.push(("S".to_owned(), vals));
                 i = next;
             } else {
-                let rest: Vec<String> = boot_args[i + 1..]
-                    .iter()
-                    .take_while(|a| a.as_str() != "-extra")
-                    .filter(|a| a.as_str() != "--")
-                    .cloned()
-                    .collect();
+                let mut end = i + 1;
+                let mut rest = Vec::new();
+                while end < boot_args.len() && boot_args[end].as_str() != "-extra" {
+                    let arg = boot_args[end].as_str();
+                    if arg == "\\--" {
+                        rest.push("--".to_owned());
+                    } else if arg != "--" {
+                        rest.push(arg.to_owned());
+                    }
+                    end += 1;
+                }
                 if let Some(module) = rest.first() {
                     let function = rest.get(1).cloned().unwrap_or_else(|| "start".to_owned());
                     let args = if rest.len() > 2 {
@@ -321,13 +331,13 @@ pub(super) fn parse_boot_args_for_cache(boot_args: &[String]) -> ParsedBootArgs 
                     } else {
                         Vec::new()
                     };
-                    start_instructions.push(ErlStartInstruction::S {
+                    start_instructions.push(ErlStartInstruction::TerminalS {
                         module: module.clone(),
                         function,
                         args,
                     });
                 }
-                break;
+                i = end;
             }
             continue;
         }
@@ -339,6 +349,7 @@ pub(super) fn parse_boot_args_for_cache(boot_args: &[String]) -> ParsedBootArgs 
             i = next;
             continue;
         }
+        plain_args.push(tok.to_owned());
         i += 1;
     }
 
@@ -365,13 +376,18 @@ fn collect_flag_values(boot_args: &[String], mut i: usize) -> (Vec<String>, usiz
     (vals, i)
 }
 
-fn dot_erlang_exists_for_clean_boot() -> bool {
+fn dot_erlang_exists_for_clean_boot(raw_flags: &[(String, Vec<String>)]) -> bool {
     if Path::new(".erlang").is_file() {
         return true;
     }
-    std::env::var_os("HOME")
+    let home_dir = raw_flags
+        .iter()
+        .rfind(|(flag, vals)| flag == "home" && !vals.is_empty())
+        .and_then(|(_, vals)| vals.last())
         .filter(|v| !v.is_empty())
-        .is_some_and(|home| Path::new(&home).join(".erlang").is_file())
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()));
+    home_dir.is_some_and(|home| Path::new(&home).join(".erlang").is_file())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,7 +533,7 @@ pub(super) fn select_boot_cache(
         }
     }
 
-    if !has_no_dot_erlang && dot_erlang_exists_for_clean_boot() {
+    if !has_no_dot_erlang && dot_erlang_exists_for_clean_boot(&parsed.raw_flags) {
         return None;
     }
     if !saw_noshell_or_noinput {
@@ -647,6 +663,11 @@ pub(super) fn erl_instructions_to_etf(instructions: &[ErlStartInstruction]) -> E
                 function,
                 args,
             } => mfa_instr_etf("s", module, function, args),
+            ErlStartInstruction::TerminalS {
+                module,
+                function,
+                args,
+            } => mfa_instr_etf("terminal_s", module, function, args),
             ErlStartInstruction::Run {
                 module,
                 function,
@@ -742,6 +763,31 @@ mod tests {
         assert_eq!(
             parsed.plain_args,
             vec!["-e".to_owned(), "IO.puts(1)".to_owned()]
+        );
+    }
+
+    #[test]
+    fn parse_boot_args_keeps_pre_extra_plain_args_lone_dash_and_terminal_s() {
+        let args: Vec<String> = [
+            "-noshell", "--", "alpha", "-", "beta", "-S", "my_tool", "run", "arg1", "\\--", "arg2",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let parsed = parse_boot_args_for_cache(&args);
+        assert_eq!(parsed.raw_flags, vec![("noshell".to_owned(), vec![])]);
+        assert_eq!(
+            parsed.plain_args,
+            vec!["alpha".to_owned(), "-".to_owned(), "beta".to_owned()]
+        );
+        assert_eq!(
+            parsed.start_instructions,
+            vec![ErlStartInstruction::TerminalS {
+                module: "my_tool".to_owned(),
+                function: "run".to_owned(),
+                args: vec!["arg1".to_owned(), "--".to_owned(), "arg2".to_owned()],
+            }]
         );
     }
 

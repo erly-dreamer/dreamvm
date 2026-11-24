@@ -200,7 +200,7 @@ Common options include:
 | `--start APP` | Start an OTP application. Repeat as needed. |
 | `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided. |
 | `--healthz-addr HOST:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
-| `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (also accepted on `run` and tool launchers). |
+| `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (accepted on `daemon`, `erl`, and `run`; language tools such as `elixir` and `mix` inherit `[vm] slice_reductions` from `dream.toml` or `DREAM_SLICE_REDUCTIONS`). |
 | `--check` | Parse configuration and application metadata without starting the node. |
 
 The full command also covers release discovery, code paths, distribution

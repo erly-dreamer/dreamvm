@@ -1750,14 +1750,6 @@ const SNAPSHOT_ELIXIR_EVAL_MODULES: &[&str] = &[
     "eval_bits",
 ];
 
-const SNAPSHOT_OTP_CLI_MODULES: &[&str] = &[
-    "erl_eval",
-    "erl_scan",
-    "erl_parse",
-    "io_lib",
-    "io_lib_format",
-];
-
 fn prewarm_module_list_parallel(vm: &dreamvm::CoreVm, code_path: &CodePath, mods: &[&str]) {
     let max_workers = std::thread::available_parallelism().map_or(1, usize::from);
     let mut resolved_cows: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(mods.len());
@@ -1971,14 +1963,16 @@ fn capture_standard_boot_snapshot(
 
     let (init_flags, plain_args) = init_flag_groups(&capture_boot_args);
     vm.set_init_args(init_flags, plain_args);
-    prewarm_module_list_parallel(
+    prewarm_boot_and_elixir_modules(
         &vm,
         &code_path,
-        match profile {
-            boot_cache::BootCacheProfile::Otp => SNAPSHOT_OTP_CLI_MODULES,
-            boot_cache::BootCacheProfile::Elixir => SNAPSHOT_ELIXIR_EVAL_MODULES,
-        },
+        EMBEDDED_OTP_ROOT,
+        &capture_boot_args,
+        profile == boot_cache::BootCacheProfile::Elixir,
     );
+    if profile == boot_cache::BootCacheProfile::Elixir {
+        prewarm_module_list_parallel(&vm, &code_path, SNAPSHOT_ELIXIR_EVAL_MODULES);
+    }
     vm.enable_real_time_clock();
     if vm.boot_through_init(&capture_boot_args).is_err() {
         return None;

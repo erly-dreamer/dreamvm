@@ -6,10 +6,29 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const DREAMVM_BIN: &str = env!("CARGO_BIN_EXE_dreamvm");
+
+fn run_with_stdin(args: &[&str], cache_home: &Path, input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(DREAMVM_BIN)
+        .args(args)
+        .env("XDG_CACHE_HOME", cache_home)
+        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAM_NO_EVAL_CACHE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    {
+        let mut stdin = child.stdin.take().expect("stdin pipe");
+        stdin.write_all(input).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait child")
+}
 
 fn find_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -269,4 +288,146 @@ fn cli_slice_reductions_flag_validation_and_execution() {
         .expect("run slice_reductions 0");
     assert!(!bad_zero.status.success());
     assert!(String::from_utf8_lossy(&bad_zero.stderr).contains("slice_reductions"));
+}
+
+#[test]
+fn noshell_stdin_works_across_cold_miss_and_warm_boot_cache_hit() {
+    let cache_home = tempfile::tempdir().expect("temp cache");
+    let payload = b"hello from stdin\n";
+
+    // Elixir: Run 1 (cache miss) + Run 2 (warm boot-cache + eval-cache hit)
+    for run in 1..=2 {
+        let out = run_with_stdin(
+            &["elixir", "-e", "IO.write(IO.read(:stdio, :all))"],
+            cache_home.path(),
+            payload,
+        );
+        assert!(
+            out.status.success(),
+            "elixir stdin run {run} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "hello from stdin\n",
+            "elixir stdin mismatch on run {run}"
+        );
+    }
+
+    // Erl: Run 1 (cache miss) + Run 2 (warm boot-cache hit)
+    for run in 1..=2 {
+        let out = run_with_stdin(
+            &[
+                "erl",
+                "-noshell",
+                "-eval",
+                r#"L = io:get_line(""), io:put_chars(L), halt(0)."#,
+            ],
+            cache_home.path(),
+            payload,
+        );
+        assert!(
+            out.status.success(),
+            "erl stdin run {run} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "hello from stdin\n",
+            "erl stdin mismatch on run {run}"
+        );
+    }
+}
+
+#[test]
+fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval_stacktrace() {
+    let cache_home = tempfile::tempdir().expect("temp cache");
+
+    // Warm OTP boot cache first
+    let warm = Command::new(DREAMVM_BIN)
+        .args(["erl", "-noshell", "-eval", "halt(0)."])
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAM_NO_BOOT_CACHE")
+        .output()
+        .expect("warm erl cache");
+    assert!(warm.status.success());
+
+    // 1. Bare tokens before `-extra` (after `--`) appear in `init:get_plain_arguments/0`.
+    let plain_out = Command::new(DREAMVM_BIN)
+        .args([
+            "erl",
+            "-noshell",
+            "--",
+            "alpha",
+            "beta",
+            "-eval",
+            r#"io:format("~p~n", [init:get_plain_arguments()]), halt(0)."#,
+        ])
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAM_NO_BOOT_CACHE")
+        .output()
+        .expect("run pre-extra plain args");
+    assert!(plain_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&plain_out.stdout).trim(),
+        r#"["alpha","beta"]"#
+    );
+
+    // 2. Terminal `-S Mod Fun` passes a single charlist list argument (arity 1).
+    let term_s = Command::new(DREAMVM_BIN)
+        .args(["erl", "-noshell", "-S", "init", "get_status"])
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAM_NO_BOOT_CACHE")
+        .output()
+        .expect("run terminal -S");
+    assert!(!term_s.status.success());
+    let term_s_err = String::from_utf8_lossy(&term_s.stderr);
+    assert!(
+        term_s_err.contains("init:get_status/1"),
+        "expected arity-1 -S call in stderr: {term_s_err}"
+    );
+
+    // 3. `-home <DIR>` with `.erlang` bypasses boot cache and evaluates `.erlang`.
+    let custom_home = tempfile::tempdir().expect("custom home");
+    fs::write(
+        custom_home.path().join(".erlang"),
+        "io:put_chars(\"from_custom_home_dot_erlang\\n\").\n",
+    )
+    .expect("write .erlang");
+    let home_out = Command::new(DREAMVM_BIN)
+        .args([
+            "erl",
+            "-noshell",
+            "-home",
+            custom_home.path().to_str().unwrap(),
+            "-eval",
+            "halt(0).",
+        ])
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAM_NO_BOOT_CACHE")
+        .output()
+        .expect("run -home .erlang");
+    assert!(home_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&home_out.stdout).trim(),
+        "from_custom_home_dot_erlang"
+    );
+
+    // 4. Eval-cache uncaught exceptions rewrite synthetic module frames cleanly.
+    for run in 1..=2 {
+        let boom = Command::new(DREAMVM_BIN)
+            .args(["elixir", "-e", r#"raise "boom""#])
+            .env("XDG_CACHE_HOME", cache_home.path())
+            .env_remove("DREAM_NO_BOOT_CACHE")
+            .env_remove("DREAM_NO_EVAL_CACHE")
+            .output()
+            .expect("run raise boom");
+        assert_eq!(boom.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&boom.stderr);
+        assert!(err.contains("RuntimeError"), "run {run}: {err}");
+        assert!(
+            !err.contains("DreamVm.EvalCache"),
+            "synthetic eval module leaked into stacktrace on run {run}: {err}"
+        );
+    }
 }

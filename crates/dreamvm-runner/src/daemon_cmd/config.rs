@@ -1170,6 +1170,7 @@ pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_config::VmArgs {
     use erly_config::{VmArgs, VmFlag};
 
     let mut flags: Vec<VmFlag> = Vec::new();
+    let mut bare_plain: Vec<String> = Vec::new();
     let mut in_extra = false;
     let mut current_flag = None;
     for tok in tokens {
@@ -1181,7 +1182,7 @@ pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_config::VmArgs {
             current_flag = None;
             continue;
         }
-        if !in_extra && (tok.starts_with('-') || tok.starts_with('+')) {
+        if !in_extra && ((tok.starts_with('-') && tok.len() > 1) || tok.starts_with('+')) {
             // The internal `++S` spelling marks command-line `-S` as an ending
             // start argument. Every remaining token belongs to its one list
             // argument, including values beginning with `-` or `+`. A literal
@@ -1200,9 +1201,25 @@ pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_config::VmArgs {
             current_flag = Some(flags.len() - 1);
         } else if let Some(index) = current_flag {
             flags[index].args.push(tok.clone());
+        } else {
+            // OTP `init:parse_boot_args/1` collects unflagged bare tokens
+            // (such as values following `--` or a lone `-`) into plain args
+            // ahead of `-extra`.
+            bare_plain.push(tok.clone());
         }
-        // A leading value with no preceding flag is ignored (malformed input;
-        // OTP has no place to put it either).
+    }
+    if !bare_plain.is_empty() {
+        if let Some(extra_flag) = flags.iter_mut().find(|f| f.name == "-extra") {
+            bare_plain.extend(std::mem::take(&mut extra_flag.args));
+            extra_flag.args = bare_plain;
+        } else {
+            let line = u32::try_from(flags.len() + 1).unwrap_or(u32::MAX);
+            flags.push(VmFlag {
+                line,
+                name: "-extra".to_owned(),
+                args: bare_plain,
+            });
+        }
     }
     VmArgs { flags }
 }

@@ -254,6 +254,7 @@ b2a(L) when is_list(L) -> list_to_atom(L).
 %% `-e` module, compiles/caches a safe `-e` expression, or runs `Elixir.Kernel.CLI:main/1`.
 run_cached_elixir(RawFlags, PlainBins, EvalSpec) ->
     ok = set_proxy_init_args(RawFlags, PlainBins),
+    ok = ensure_noshell_stdin(RawFlags),
     ok = application:set_env(elixir, ansi_enabled, prim_tty:isatty(stdout) == true),
     set_group_leader_user(),
     case EvalSpec of
@@ -262,12 +263,7 @@ run_cached_elixir(RawFlags, PlainBins, EvalSpec) ->
         {cached_eval, ModAtom, BeamBin, PostArgvBins} ->
             case code:load_binary(ModAtom, "nofile", BeamBin) of
                 {module, ModAtom} ->
-                    ArgvStrs = [b2s_utf8(B) || B <- PostArgvBins],
-                    ok = 'Elixir.System':argv(ArgvStrs),
-                    'Elixir.Kernel.CLI':run(fun(_) ->
-                        _ = ModAtom:run(),
-                        ok
-                    end);
+                    run_cached_eval_module(ModAtom, PostArgvBins);
                 {error, _} ->
                     'Elixir.Kernel.CLI':main(init:get_plain_arguments())
             end;
@@ -275,16 +271,64 @@ run_cached_elixir(RawFlags, PlainBins, EvalSpec) ->
             case try_compile_eval_module(ExprBin, ModAtom) of
                 {ok, BeamBin} ->
                     _ = write_eval_cache_file(TmpPathBin, FinalPathBin, BeamBin),
-                    ArgvStrs = [b2s_utf8(B) || B <- PostArgvBins],
-                    ok = 'Elixir.System':argv(ArgvStrs),
-                    'Elixir.Kernel.CLI':run(fun(_) ->
-                        _ = ModAtom:run(),
-                        ok
-                    end);
+                    run_cached_eval_module(ModAtom, PostArgvBins);
                 fallback ->
                     'Elixir.Kernel.CLI':main(init:get_plain_arguments())
             end
     end.
+
+run_cached_eval_module(ModAtom, PostArgvBins) ->
+    ArgvStrs = [b2s_utf8(B) || B <- PostArgvBins],
+    ok = 'Elixir.System':argv(ArgvStrs),
+    'Elixir.Kernel.CLI':run(fun(_) ->
+        try
+            _ = ModAtom:run(),
+            ok
+        catch
+            Class:Reason:Stack ->
+                CleanStack = rewrite_eval_cache_stack(Stack, ModAtom),
+                erlang:raise(Class, Reason, CleanStack)
+        end
+    end).
+
+rewrite_eval_cache_stack(Stack, ModAtom) ->
+    lists:map(
+        fun({M, run, 0, Meta}) when M =:= ModAtom ->
+                {elixir_eval, '__FILE__', 1, Meta};
+           (Frame) ->
+                Frame
+        end,
+        Stack
+    ).
+
+%% Snapshot capture boots with `-noshell -noinput` so `prim_tty` leaves its stdin
+%% reader unspawned. When a restored run did not select `-noinput` (last `-noshell`
+%% vs `-noinput` flag wins, matching `user_sup`), switch `user_drv` to `cooked`
+%% input and synchronize `user` (`group`) before user code reads stdin.
+ensure_noshell_stdin(RawFlags) ->
+    case wants_stdin_cooked(RawFlags, true) of
+        true ->
+            case whereis(user_drv) of
+                undefined -> ok;
+                _ ->
+                    _ = user_drv:start_shell(#{initial_shell => noshell, input => cooked}),
+                    case whereis(user) of
+                        undefined -> ok;
+                        UserPid when is_pid(UserPid) -> _ = io:getopts(UserPid), ok
+                    end
+            end;
+        false ->
+            ok
+    end.
+
+wants_stdin_cooked([], Acc) ->
+    Acc;
+wants_stdin_cooked([{noshell, _} | Rest], _Acc) ->
+    wants_stdin_cooked(Rest, true);
+wants_stdin_cooked([{noinput, _} | Rest], _Acc) ->
+    wants_stdin_cooked(Rest, false);
+wants_stdin_cooked([_ | Rest], Acc) ->
+    wants_stdin_cooked(Rest, Acc).
 
 write_eval_cache_file(TmpPathBin, FinalPathBin, BeamBin) ->
     TmpPath = b2s(TmpPathBin),
@@ -368,6 +412,7 @@ is_safe_eval_ast(_Other) ->
 %% start instructions in exact `init:start_em/1` order.
 run_cached_erl(RawFlags, PlainBins, Instructions) ->
     ok = set_proxy_init_args(RawFlags, PlainBins),
+    ok = ensure_noshell_stdin(RawFlags),
     try
         run_erl_instructions(Instructions)
     catch
@@ -394,6 +439,9 @@ run_erl_one({s, Mod, Fun, ArgBins}) ->
         [] -> [];
         _ -> [[b2a(A) || A <- ArgBins]]
     end,
+    run_erl_apply(Mod, Fun, Args);
+run_erl_one({terminal_s, Mod, Fun, ArgBins}) ->
+    Args = [[b2s(A) || A <- ArgBins]],
     run_erl_apply(Mod, Fun, Args);
 run_erl_one({run, Mod, Fun, ArgBins}) ->
     Args = case ArgBins of

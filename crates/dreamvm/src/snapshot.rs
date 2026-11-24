@@ -1627,13 +1627,6 @@ impl CoreVm {
             actors,
             template_cache: OnceLock::new(),
         };
-        let _ =
-            image
-                .ensure_template()
-                .map_err(|e| SnapshotCaptureError::ActorCompactionFailed {
-                    pid: RawWord::NIL,
-                    detail: e.to_string(),
-                })?;
         Ok(image)
     }
 

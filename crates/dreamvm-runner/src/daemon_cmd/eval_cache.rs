@@ -38,9 +38,11 @@ pub(super) fn eval_cache_disabled() -> bool {
     std::env::var("DREAM_NO_EVAL_CACHE").as_deref() == Ok("1")
 }
 
-pub(super) fn eval_cache_key(elixir_sha256: &str, expr: &str) -> String {
+pub(super) fn eval_cache_key(otp_sha256: &str, elixir_sha256: &str, expr: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"eval-cache-v1\0");
+    hasher.update(b"eval-cache-v2\0");
+    hasher.update(otp_sha256.as_bytes());
+    hasher.update([0]);
     hasher.update(elixir_sha256.as_bytes());
     hasher.update([0]);
     hasher.update(expr.as_bytes());
@@ -76,6 +78,9 @@ pub(super) fn plan_elixir_eval_cache(
     let Some((expr, rest)) = extract_single_elixir_eval(plain_args) else {
         return EvalCachePlan::None;
     };
+    let Some(otp) = bundle.otp_archive() else {
+        return EvalCachePlan::None;
+    };
     let Some(elixir) = bundle.elixir_archive() else {
         return EvalCachePlan::None;
     };
@@ -83,7 +88,7 @@ pub(super) fn plan_elixir_eval_cache(
         return EvalCachePlan::None;
     };
 
-    let key = eval_cache_key(&elixir.sha256(), expr);
+    let key = eval_cache_key(&otp.sha256(), &elixir.sha256(), expr);
     let mod_atom = format!("Elixir.DreamVm.EvalCache.{key}");
     let final_path = cache_dir.join(format!("{key}.beam"));
     let post_argv: Vec<String> = rest.to_vec();
@@ -190,11 +195,13 @@ mod tests {
     }
 
     #[test]
-    fn eval_cache_key_changes_with_expr_and_elixir_hash() {
-        let k1 = eval_cache_key("abc", "IO.puts(1)");
-        let k2 = eval_cache_key("abc", "IO.puts(2)");
-        let k3 = eval_cache_key("def", "IO.puts(1)");
+    fn eval_cache_key_changes_with_expr_and_archive_hashes() {
+        let k1 = eval_cache_key("otp1", "abc", "IO.puts(1)");
+        let k2 = eval_cache_key("otp1", "abc", "IO.puts(2)");
+        let k3 = eval_cache_key("otp1", "def", "IO.puts(1)");
+        let k4 = eval_cache_key("otp2", "abc", "IO.puts(1)");
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
     }
 }
