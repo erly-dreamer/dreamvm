@@ -12036,10 +12036,14 @@ fn statistics_from_kernel(
         "runtime" => pair(env, stats.runtime_ms(process_cpu_ms())),
         "context_switches" => {
             let turns: u64 = shards.iter().map(|s| s.stats.turns()).sum();
-            alloc_tuple_gc(env, &[small(turns), RawWord::small(0)])
+            alloc_tuple_gc(env, &[small(turns.saturating_add(1)), RawWord::small(0)])
         }
         "io" => {
-            let (input, output) = stats.io_bytes();
+            let (port_in, port_out) = stats.io_bytes();
+            let (host_in, host_out) = dreamvm_resources::vm_settings::current_io_accounting()
+                .map_or((0, 0), |acc| acc.totals());
+            let input = port_in.saturating_add(host_in);
+            let output = port_out.saturating_add(host_out);
             let input = alloc_i64_gc(env, i64::try_from(input).unwrap_or(i64::MAX));
             let input = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("input")), input]);
             env.saved_words.push(input);
@@ -12136,20 +12140,29 @@ fn alloc_small_list_gc(env: &mut InterpTurnEnv<'_, '_>, values: &[u64]) -> RawWo
 }
 
 /// CPU time this OS process has consumed, in milliseconds, for
-/// `statistics(runtime)`: user plus system time from `/proc/self/stat`,
-/// counted in the kernel's fixed 100 Hz user-visible clock ticks.
+/// `statistics(runtime)`.
 fn process_cpu_ms() -> u64 {
-    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
-        return 0;
-    };
-    let Some((_, fields)) = stat.rsplit_once(')') else {
-        return 0;
-    };
-    let mut fields = fields.split_whitespace().skip(11);
-    let ticks = |field: Option<&str>| field.and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
-    let user = ticks(fields.next());
-    let system = ticks(fields.next());
-    user.saturating_add(system).saturating_mul(10)
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000).saturating_add(nanos / 1_000_000)
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+            return 0;
+        };
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            return 0;
+        };
+        let mut fields = fields.split_whitespace().skip(11);
+        let ticks = |field: Option<&str>| field.and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+        let user = ticks(fields.next());
+        let system = ticks(fields.next());
+        user.saturating_add(system).saturating_mul(10)
+    }
 }
 
 /// `fun_info(F, pid)` of a local fun: this VM's `init` process since OTP 27
@@ -13807,7 +13820,7 @@ fn os_time_source_gc(
     list
 }
 
-fn alloc_i64_gc(env: &mut InterpTurnEnv<'_, '_>, val: i64) -> RawWord {
+pub(crate) fn alloc_i64_gc(env: &mut InterpTurnEnv<'_, '_>, val: i64) -> RawWord {
     if let Some(sm) = RawWord::try_from_i64(val) {
         return sm;
     }

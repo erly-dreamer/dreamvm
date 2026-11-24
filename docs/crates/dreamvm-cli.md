@@ -3,8 +3,8 @@
 Layer: 9
 
 `dreamvm-cli` is DREAM's developer workstation CLI crate. It provides the
-`dreamvm` workstation executable (`init`, `new`, `build`, `dev`, `lint`,
-`debug`, `incident`, `bisect`, `mcp`, `test`) and delegates runtime, configuration, cluster,
+`dreamvm` workstation executable (`init`, `new`, `build`, `dev`, `check`, `lint`,
+`debug`, `incident`, `bisect`, `mcp`, `top`, `test`) and delegates runtime, configuration, cluster,
 crashdump, doctor, and compatibility launcher execution to
 [`dreamvm-runner`](dreamvm-runner.md). Self-contained application executables
 emitted by `dreamvm build` link [`dreamvm-runner`](dreamvm-runner.md) directly
@@ -15,8 +15,8 @@ rather than `dreamvm-cli`.
 The Cargo package defines two targets:
 
 - `dreamvm_cli`, a `#![forbid(unsafe_code)]` library owning workstation command
-  parsing (`init`, `new`, `build`, `dev`, `lint`, `debug`, `incident`,
-  `bisect`, `mcp`, `test`) and
+  parsing (`init`, `new`, `build`, `dev`, `check`, `lint`, `debug`, `incident`,
+  `bisect`, `mcp`, `top`, `test`) and
   re-exporting the [`dreamvm-runner`](dreamvm-runner.md) entrypoints; and
 - `dreamvm`, a thin binary entrypoint calling `dreamvm_cli::run()`.
 
@@ -71,8 +71,10 @@ codes change.
 | `link` | Manage multi-call compatibility symlinks or launchers (`erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, `run_erl`, `to_erl`, `heart`, and `erl_call`). |
 | `new --native`, `--erlang`, `--elixir`, `--gleam` | Scaffold a copyable Rust-only or mixed-language DREAM project with unified `dream.toml` and Cargo SDK patches. |
 | `dev` | Run the interactive polyglot development loop (`src/dev_cmd.rs`) across BEAM-outer (`mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`) and Rust-outer (`Cargo.toml` binary) projects via [`dreamvm-host-runtime`](dreamvm-host-runtime.md) (`dev_reload`), including zero-config Rustler `:erlang.load_nif/2` compilation, 3-rung `config/*.exs` diffing, background `deps` hot-mounting, `SCM_RIGHTS` listener handoff, and the loopback browser error overlay. |
-| `build` | Compile declared BEAM and discovered native Rust projects from `dream.toml` into a single self-contained executable linked against [`dreamvm-runner`](dreamvm-runner.md). |
+| `build` | Compile declared BEAM and discovered native Rust projects from `dream.toml` (including `[rust] companion_modules` `.beam` stubs and `--verify-specs`) into a single self-contained executable linked against [`dreamvm-runner`](dreamvm-runner.md). |
+| `check --specs` | Run static cross-module `.beam` `-spec` / `@spec` and `-behaviour` / `@behaviour` verification across project build directories or explicit `.beam` paths (`--json`, `--stamp` to write `-dreamvm_spec_verified(true)`). |
 | `lint` | Scan native Rust sources for DREAM-specific anti-patterns (`DVM-L0xx`). |
+| `top` | Display live or crash-snapshot processes, schedulers, memory, mailbox lengths, and `OriginAlloc` `rust_heap_bytes` (`--native`, `--sort`, `--limit`, `--json`, `--node`, `--dump`). |
 
 ## Ownership boundaries
 

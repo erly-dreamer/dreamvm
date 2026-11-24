@@ -57,14 +57,21 @@
 //! host.
 
 pub mod aot;
+pub mod companion_stubs;
 pub mod core_build;
 pub mod notices;
 pub mod shake;
 pub mod snapshot;
+pub mod spec_check;
 pub use aot::{
     AotBuildError, AotBuildMode, AotBundleReport, AotObjectArtifact, build_bundle_aot_frozen_atoms,
     compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_build_rs_with_frozen_atoms,
     emit_aot_modules_rs, emit_aot_modules_rs_with_frozen_atoms, parse_aot_target_triple,
+};
+pub use companion_stubs::{
+    CompanionBuildError, CompanionExportSpec, CompanionModuleInput, is_spec_verified,
+    pack_application_with_companions, stamp_spec_verified, synthesize_companion_beam,
+    write_companion_stubs_to_ebin,
 };
 pub use core_build::*;
 pub use notices::{
@@ -79,6 +86,10 @@ pub use shake::{
 pub use snapshot::{
     SnapshotBuildError, capture_bundle_snapshot, capture_bundle_snapshot_rodata,
     capture_bundle_snapshot_rodata_with_support, capture_bundle_snapshot_with_support,
+};
+pub use spec_check::{
+    BeamArtifactInput, ProjectSpecReport, SpecBuildError, SpecDiagnostic, SpecDiagnosticKind,
+    VerifiedArtifact, discover_beam_artifacts, verify_beam_artifacts,
 };
 
 /// Compiles the Rust snippets in the application assembly reference.

@@ -1434,6 +1434,7 @@ dependencies = [
  "erly-release",
  "erly-symbols",
  "erly-syntax",
+ "erly-types-stdlib",
  "flate2",
  "sha2",
  "tempfile",

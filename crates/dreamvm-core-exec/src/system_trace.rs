@@ -772,6 +772,63 @@ fn set_profile(kctx: &KernelTurnCtx<'_>, spec: Option<SystemProfileSpec>) {
 // Trace sessions
 // ---------------------------------------------------------------------------
 
+/// Parse optional `trace:session_create/3` options (`[]`, `#{budget => {max_queue, N}}`,
+/// or `[{budget, {max_queue, N}}]`), returning `Some(max_queue)` on valid options or
+/// `None` on invalid options (`badarg`).
+fn parse_session_budget_opts(
+    env: &InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    opts: RawWord,
+) -> Option<Option<u64>> {
+    if opts.is_nil() {
+        return Some(None);
+    }
+    let parse_budget_val = |val: RawWord| -> Option<Option<u64>> {
+        if val.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("infinity") {
+            return Some(None);
+        }
+        let [tag_w, cap_w] = tuple2(env.heap, val)?;
+        if tag_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() != Some("max_queue") {
+            return None;
+        }
+        let cap = cap_w.as_small().filter(|&n| n > 0)?;
+        Some(Some(cap as u64))
+    };
+
+    if let Some(pairs) = env
+        .heap
+        .with_turn_read(opts, |read, _| {
+            dreamvm_core_heap::etf_wire::collect_map_pairs_iter(read, opts)
+        })
+        .and_then(|res| res)
+    {
+        let mut budget = None;
+        for (k, v) in pairs {
+            if k.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("budget") {
+                budget = parse_budget_val(v)?;
+            } else {
+                return None;
+            }
+        }
+        return Some(budget);
+    }
+
+    if let Some(items) = unpack_proper_list(env.heap, opts) {
+        let mut budget = None;
+        for item in items {
+            let [k, v] = tuple2(env.heap, item)?;
+            if k.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("budget") {
+                budget = parse_budget_val(v)?;
+            } else {
+                return None;
+            }
+        }
+        return Some(budget);
+    }
+
+    None
+}
+
 /// `erts_internal:trace_session_create/3` (`trace_session_create`): returns the
 /// strong handle `{Ref, {Name, WeakId}}`.
 fn session_create(
@@ -804,7 +861,9 @@ fn session_create(
                 }
             })
     };
-    let (Some(name_atom), Some(tracer), true) = (name.as_atom(), tracer, opts.is_nil()) else {
+    let max_queue = parse_session_budget_opts(env, atoms, opts);
+    let (Some(name_atom), Some(tracer), Some(max_queue)) = (name.as_atom(), tracer, max_queue)
+    else {
         return badarg(
             env,
             pc,
@@ -821,7 +880,7 @@ fn session_create(
         .trace_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .create_session(name_atom, ref_id, tracer);
+        .create_session_with_budget(name_atom, ref_id, tracer, max_queue);
     let ref_w = alloc_local_ref_gc(env, ref_id);
     env.saved_words.push(ref_w);
     let weak = alloc_tuple_gc(env, &[name, RawWord::small(weak_id)]);

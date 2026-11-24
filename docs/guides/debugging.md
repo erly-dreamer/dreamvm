@@ -101,6 +101,22 @@ Every tool advertises `capability` (`read_only` or `mutating`), `runtime_cost`
 guidance, alongside the compaction-resilient `dreamvm://session/summary`
 resource (`<= 2 KiB`).
 
+## Static spec verification and live `top` triage
+
+Check cross-module `-spec` / `@spec` and `-behaviour` / `@behaviour` contracts
+across compiled `.beam` artifacts with `dreamvm check --specs` (adding `--stamp`
+to mark verified modules on disk):
+
+```console
+$ dreamvm check --specs --stamp
+```
+
+Use `dreamvm top` (or `dreamvm:top/0,1` inside the VM) to rank live processes
+by reductions, combined VM plus Rust heap bytes, or mailbox depth, and pass
+`#{budget => {max_queue, N}}` to `trace:session_create/3` when tracing busy
+production actors so excessive events drop safely with `{dropped, Count}` read
+from `trace:info/3`.
+
 ## Related guides
 
 - [Observability](observability.md) for `FlightRing`, `IncidentId`, wait

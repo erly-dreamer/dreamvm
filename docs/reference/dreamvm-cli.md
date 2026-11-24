@@ -30,6 +30,8 @@ the complete options accepted by one command.
 | Bisect git commits against a `.sim.cbor` scenario | `dreamvm bisect` |
 | Serve the four-surface MCP triage server | `dreamvm mcp` |
 | Run deterministic multi-node simulations | `dreamvm test --sim` |
+| Verify `.beam` specs and behaviours statically | `dreamvm check --specs` |
+| Inspect live VM processes and memory | `dreamvm top` |
 | Check native Rust code | `dreamvm lint` |
 
 ## Initialize and inspect configuration (`dreamvm init`, `dreamvm config`)
@@ -537,11 +539,14 @@ objects (`aot-only` omits Cranelift from the final executable, and `aot-closed`
 enables direct cross-module `call` relocations and pure leaf inlining),
 `--shake` (`none`, `modules`, `deep`, paired with `[build] keep_modules` in
 `dream.toml`) to prune unreachable `.beam` modules and strip non-runtime debug
-chunks and unused literals, `--output FILE` to choose the destination,
-`--locked` to enforce committed `Cargo.lock` and BEAM lockfiles, `--snapshot`
-to embed a pre-warmed `.rodata` boot snapshot, or `--eject DIR` to keep the
-generated Rust binary crate for inspection. Release builds enable ThinLTO
-(`lto = "thin"`) by default.
+chunks and unused literals, `--output FILE` to choose the destination, `--verify-specs` to run static
+cross-module spec and behaviour verification over built BEAM applications
+before packing, `--locked` to enforce committed `Cargo.lock` and BEAM
+lockfiles, `--snapshot` to embed a pre-warmed `.rodata` boot snapshot, or
+`--eject DIR` to keep the generated Rust binary crate for inspection. Release
+builds enable ThinLTO (`lto = "thin"`) by default. When `[rust]
+companion_modules` is set in `dream.toml`, `dreamvm build` synthesizes and
+packs matching companion `.beam` discovery stubs for linked `#[bif]` exports.
 
 See [Building and deploying](../guides/building-and-deploying.md) and the
 [unified configuration reference](configuration.md) for the manifest schema,
@@ -680,6 +685,34 @@ with `O(1)` virtual-clock timeout compression, shrinks failing fault and
 interleaving schedules via `ddmin` and preemption coalescing into `.sim.cbor`
 bundles, and verifies bit-identical replay digests with `--replay` or
 `--scenario`.
+
+### Verify BEAM specs and behaviours (`dreamvm check --specs`)
+
+```console
+$ dreamvm check --specs
+$ dreamvm check --specs --stamp --json path/to/ebin
+```
+
+`dreamvm check --specs` walks compiled `.beam` artifacts under project build
+directories (or explicit `.beam` paths and `--manifest-path FILE`), validates
+exported `-spec` / `@spec` annotations and `-behaviour` / `@behaviour`
+callback compatibility across modules, reports structured diagnostics or JSON
+(`--json`), and optionally stamps verified clean `.beam` files with
+`-dreamvm_spec_verified(true)` (`--stamp`).
+
+### Inspect live processes and native memory (`dreamvm top`)
+
+```console
+$ dreamvm top --node api@127.0.0.1 --cookie local-dev --sort memory --limit 25
+$ dreamvm top --native --sort mailbox --json --dump erl_crash.dump.cbor
+```
+
+`dreamvm top` renders scheduler run queues, combined VM and attributed Rust
+(`OriginAlloc`) memory totals, and process rows sorted by `reductions`,
+`memory`, or `mailbox`. Pass `--native` to restrict rows to native Rust
+processes, `--node` (with `--cookie`, `--epmd-address`, and `--name`) to query
+a live distributed node over Erlang distribution RPC, or `--dump FILE` to
+project an offline CBOR snapshot.
 
 ### Check native Rust code
 

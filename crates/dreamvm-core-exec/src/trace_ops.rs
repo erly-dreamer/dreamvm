@@ -175,6 +175,41 @@ pub fn build_exit_trace_detached(
     )
 }
 
+/// Process-scoped `running_ports` trace flag bit (unused in `actor_trace_flags`).
+const TF_RUNNING_PORTS: u32 = 1 << 19;
+
+/// Checks a dynamic session's `#{budget => {max_queue, N}}` backpressure cap
+/// before enqueueing a trace message to a local process tracer.
+pub(crate) fn admit_trace_deliver(
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    events: &[KernelTurnEvent],
+    session: Option<i64>,
+    tracer: RawWord,
+) -> bool {
+    let Some(session_id) = session else {
+        return true;
+    };
+    if tracer.as_pid().is_none() {
+        return true;
+    }
+    let mailbox_len = dir.slot_for_pid(tracer).map_or(0, |s| {
+        let unread = s.msg_queue_len.load(core::sync::atomic::Ordering::Relaxed);
+        let pending = s.pending_signal_len();
+        unread.saturating_add(pending) as usize
+    });
+    let pending_in_turn = events
+        .iter()
+        .filter(|ev| matches!(ev, KernelTurnEvent::TraceDeliver { tracer: t, .. } if *t == tracer))
+        .count();
+    dir.trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_admit_session_event(
+            Some(session_id),
+            mailbox_len.saturating_add(pending_in_turn),
+        )
+}
+
 /// Emits `{trace[_ts], Self, Tag, Data}` when `TF_PROCS` is enabled and `tracer != Self`.
 pub fn emit_proc_trace_event(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -189,7 +224,10 @@ pub fn emit_proc_trace_event(
         return;
     };
     let tag_w = RawWord::atom(atoms.intern(tag_name));
-    for (_, trace_flags, tracer_pid) in own_tracers(env, actor_trace_flags::TF_PROCS) {
+    for (session, trace_flags, tracer_pid) in own_tracers(env, actor_trace_flags::TF_PROCS) {
+        if !admit_trace_deliver(kctx.dir, kctx.events, session, tracer_pid) {
+            continue;
+        }
         let det = build_trace_detached_on_owner(
             env.heap,
             atoms,
@@ -613,9 +651,10 @@ pub fn emit_spawn_traces(
     let parent = env.self_pid;
     let mut traces = Vec::new();
     if parent_traced {
-        for (_, flags, tracer) in own_tracers(env, actor_trace_flags::TF_PROCS) {
+        for (session, flags, tracer) in own_tracers(env, actor_trace_flags::TF_PROCS) {
             let spawn = &[atom("spawn"), child, mfa];
             traces.push((
+                session,
                 parent,
                 tracer,
                 build_trace_detached_on_owner(env.heap, atoms, parent, flags, spawn),
@@ -623,6 +662,7 @@ pub fn emit_spawn_traces(
             if linked {
                 let link = &[atom("link"), child];
                 traces.push((
+                    session,
                     parent,
                     tracer,
                     build_trace_detached_on_owner(env.heap, atoms, parent, flags, link),
@@ -633,6 +673,7 @@ pub fn emit_spawn_traces(
     for t in child_tracers {
         let spawned = &[atom("spawned"), parent, mfa];
         traces.push((
+            t.session,
             child,
             t.tracer,
             build_trace_detached_on_owner(env.heap, atoms, child, t.flags, spawned),
@@ -640,14 +681,50 @@ pub fn emit_spawn_traces(
         if linked {
             let linked_ev = &[atom("getting_linked"), parent];
             traces.push((
+                t.session,
                 child,
                 t.tracer,
                 build_trace_detached_on_owner(env.heap, atoms, child, t.flags, linked_ev),
             ));
         }
     }
+    let dir = kctx.dir;
+    let mut delivered_this_batch: Vec<RawWord> = Vec::new();
+    let mut filtered = Vec::with_capacity(traces.len());
+    for (session, from, tracer, payload) in traces {
+        let in_batch = delivered_this_batch
+            .iter()
+            .filter(|&&t| t == tracer)
+            .count();
+        let allowed = match session {
+            None => true,
+            Some(id) if tracer.as_pid().is_some() => {
+                let qlen = dir.slot_for_pid(tracer).map_or(0, |s| {
+                    let unread = s.msg_queue_len.load(core::sync::atomic::Ordering::Relaxed);
+                    unread.saturating_add(s.pending_signal_len()) as usize
+                });
+                let pending_turn = kctx
+                    .events
+                    .iter()
+                    .filter(|ev| matches!(ev, KernelTurnEvent::TraceDeliver { tracer: t, .. } if *t == tracer))
+                    .count();
+                dir.trace_registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .try_admit_session_event(
+                        Some(id),
+                        qlen.saturating_add(pending_turn).saturating_add(in_batch),
+                    )
+            }
+            Some(_) => true,
+        };
+        if allowed {
+            delivered_this_batch.push(tracer);
+            filtered.push((from, tracer, payload));
+        }
+    }
     let mut sink = port_traces(kctx);
-    for (from, tracer, payload) in traces {
+    for (from, tracer, payload) in filtered {
         sink.deliver(from, tracer, payload);
     }
 }
@@ -1326,28 +1403,30 @@ fn trace_call_for_session(
             None
         };
         let call_atom = RawWord::atom(atoms.intern("call"));
-        let det = if let Some(extra_w) = msg_reloc {
-            build_trace_detached_on_owner(
-                env.heap,
-                atoms,
-                env.self_pid,
-                trace_flags,
-                &[call_atom, mfa_tup, extra_w],
-            )
-        } else {
-            build_trace_detached_on_owner(
-                env.heap,
-                atoms,
-                env.self_pid,
-                trace_flags,
-                &[call_atom, mfa_tup],
-            )
-        };
-        flush_gc_traces(env, kctx.events);
-        kctx.events.push(KernelTurnEvent::TraceDeliver {
-            tracer: tracer_pid,
-            payload: det,
-        });
+        if admit_trace_deliver(kctx.dir, kctx.events, session, tracer_pid) {
+            let det = if let Some(extra_w) = msg_reloc {
+                build_trace_detached_on_owner(
+                    env.heap,
+                    atoms,
+                    env.self_pid,
+                    trace_flags,
+                    &[call_atom, mfa_tup, extra_w],
+                )
+            } else {
+                build_trace_detached_on_owner(
+                    env.heap,
+                    atoms,
+                    env.self_pid,
+                    trace_flags,
+                    &[call_atom, mfa_tup],
+                )
+            };
+            flush_gc_traces(env, kctx.events);
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: tracer_pid,
+                payload: det,
+            });
+        }
     }
 
     // `erts_call_trace`: `return_to` applies to `local` patterns of a process traced
@@ -1428,12 +1507,14 @@ pub fn on_return_traced(
                 continue;
             }
         };
+        let hook_session = hook.session;
         let Some((trace_flags, tracer_pid)) = return_tracer(env, &trace, entry) else {
             continue;
         };
         env.saved_words.push(ret_val);
         let hook = trace;
-        if hook.return_from {
+        if hook.return_from && admit_trace_deliver(kctx.dir, kctx.events, hook_session, tracer_pid)
+        {
             let mfa_tup = alloc_tuple_gc(
                 env,
                 &[
@@ -1457,7 +1538,7 @@ pub fn on_return_traced(
                 payload: det,
             });
         }
-        if hook.return_to {
+        if hook.return_to && admit_trace_deliver(kctx.dir, kctx.events, hook_session, tracer_pid) {
             // `erts_trace_return_to`: the function holding the return address.
             let caller = return_site.and_then(|(mod_id, ret_pc)| {
                 let module = env.code_server.and_then(|cs| cs.get_by_id(mod_id))?;
@@ -1563,6 +1644,7 @@ pub fn unwind_exception_traces(
             break;
         };
         // An exception passes a profile's accounting frame by (`next_catch`).
+        let hook_session = hook.session;
         let ReturnHookAction::Trace(hook) = hook.action else {
             continue;
         };
@@ -1572,6 +1654,9 @@ pub fn unwind_exception_traces(
         let Some((trace_flags, tracer_pid)) = return_tracer(env, &hook, entry) else {
             continue;
         };
+        if !admit_trace_deliver(kc.dir, kc.events, hook_session, tracer_pid) {
+            continue;
+        }
         env.saved_words.push(reason);
         let mfa_tup = alloc_tuple_gc(
             env,
@@ -1805,6 +1890,9 @@ pub fn emit_send_trace(
             (trace_flags, tracer_pid)
         };
         let (msg, to) = (env.saved_words[base], env.saved_words[base + 1]);
+        if !admit_trace_deliver(kctx.dir, kctx.events, session, tracer_pid) {
+            continue;
+        }
         let mut fields = vec![RawWord::atom(op), msg, to];
         fields.extend(extra);
         let det =
@@ -2140,6 +2228,9 @@ pub fn build_receive_trace(
                 }
             }
         };
+        if !admit_trace_deliver(dir, &[], session, tracer) {
+            continue;
+        }
         let mut fields = vec![RawWord::atom(atoms.intern("receive")), msg_word];
         fields.extend(extra);
         let det = build_trace_detached_on_owner(heap, atoms, pid, flags, &fields);
@@ -2968,6 +3059,7 @@ fn trace_flag_mask(name: &str) -> u32 {
         "garbage_collection" => tf::TF_GARBAGE_COLLECTION,
         "running" => tf::TF_RUNNING,
         "running_procs" => tf::TF_RUNNING_PROCS,
+        "running_ports" => TF_RUNNING_PORTS,
         "set_on_spawn" => tf::TF_SET_ON_SPAWN,
         "set_on_first_spawn" => tf::TF_SET_ON_FIRST_SPAWN,
         "set_on_link" => tf::TF_SET_ON_LINK,
@@ -4055,6 +4147,7 @@ fn trace_flag_list(env: &mut InterpTurnEnv<'_, '_>, atoms: &AtomTable, tflags: u
     // `trace_info_pid` conses `ERTS_TFLAG__` in `erl_bif_trace.c` order, so the
     // list reads back in the reverse of that order.
     let pairs = [
+        (TF_RUNNING_PORTS, "running_ports"),
         (actor_trace_flags::TF_RUNNING_PROCS, "running_procs"),
         (actor_trace_flags::TF_SCHED_NO, "scheduler_id"),
         (actor_trace_flags::TF_SILENT, "silent"),
@@ -4214,6 +4307,30 @@ fn eval_session_info(
     };
     let answer =
         |env: &mut InterpTurnEnv<'_, '_>, list: RawWord| Ok(alloc_tuple_gc(env, &[key, list]));
+    if let Some((weak_id, _)) = crate::system_trace::lookup_session(env, kctx, what) {
+        if !is_session_key {
+            return badarg(env);
+        }
+        let (max_queue, dropped) = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_budget(weak_id)
+            .unwrap_or((None, 0));
+        let max_q_w = match max_queue {
+            Some(n) => crate::beam_ops::alloc_i64_gc(env, i64::try_from(n).unwrap_or(i64::MAX)),
+            None => RawWord::atom(atoms.intern("infinity")),
+        };
+        let dropped_w =
+            crate::beam_ops::alloc_i64_gc(env, i64::try_from(dropped).unwrap_or(i64::MAX));
+        let info_list = alloc_keyed_list(
+            env,
+            atoms,
+            &[("dropped", dropped_w), ("max_queue", max_q_w)],
+        );
+        return answer(env, info_list);
+    }
     if let Some(name) = what.as_atom().and_then(|a| atoms.resolve(a)) {
         if !is_session_key {
             return badarg(env);
@@ -4663,6 +4780,7 @@ fn eval_trace_info(
                             | "send"
                             | "receive"
                             | "system"
+                            | "trace"
                             | "new"
                             | "new_processes"
                             | "new_ports"
@@ -4689,6 +4807,43 @@ fn eval_trace_info(
     };
 
     let subj_name = subj.as_atom().and_then(|a| atoms.resolve(a));
+    if subj_name.as_deref() == Some("trace") {
+        let (max_queue, dropped) = match session {
+            None => (None, 0),
+            Some(id) => kctx
+                .dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_budget(id)
+                .unwrap_or((None, 0)),
+        };
+        let max_q_w = match max_queue {
+            Some(n) => crate::beam_ops::alloc_i64_gc(env, i64::try_from(n).unwrap_or(i64::MAX)),
+            None => RawWord::atom(atoms.intern("infinity")),
+        };
+        let dropped_w =
+            crate::beam_ops::alloc_i64_gc(env, i64::try_from(dropped).unwrap_or(i64::MAX));
+        return match item_name.as_str() {
+            "dropped" => Ok(alloc_tuple_gc(env, &[item, dropped_w])),
+            "max_queue" => Ok(alloc_tuple_gc(env, &[item, max_q_w])),
+            "all" => {
+                let all_list = alloc_keyed_list(
+                    env,
+                    atoms,
+                    &[("dropped", dropped_w), ("max_queue", max_q_w)],
+                );
+                Ok(alloc_tuple_gc(env, &[item, all_list]))
+            }
+            _ => Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            )),
+        };
+    }
     if subj_name.as_deref() == Some("on_load")
         && let Some(cs) = env.code_server
     {

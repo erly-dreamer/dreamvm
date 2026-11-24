@@ -3427,6 +3427,101 @@ impl CodeModule {
             .attach_gleam_interface(&iface, &dep_refs, &self.exports, atoms);
         Ok(())
     }
+
+    /// Returns `true` when this module carries `-dreamvm_spec_verified(true)` in
+    /// its `"Attr"` chunk (`{dreamvm_spec_verified, [true]}`) or has been stamped
+    /// with [`type_table::TypeSourceFlags::SPEC_VERIFIED`] in `type_table`.
+    #[must_use]
+    pub fn is_spec_verified(&self, atoms: Option<&dreamvm_core_word::AtomTable>) -> bool {
+        if let Some(at) = atoms
+            && let Some(verified_atom) = at.lookup("dreamvm_spec_verified")
+            && attr_proplist_has_true(
+                self.literal_pool.as_ref(),
+                self.attributes_lit,
+                verified_atom,
+                at,
+            )
+        {
+            return true;
+        }
+        let tbl = match atoms {
+            Some(at) => self.type_table.get_with_atoms(at),
+            None => self.type_table.eager_table(),
+        };
+        tbl.functions.iter().any(|f| {
+            f.source
+                .contains(type_table::TypeSourceFlags::SPEC_VERIFIED)
+                || tbl.params_of(f).iter().any(|p| {
+                    p.source
+                        .contains(type_table::TypeSourceFlags::SPEC_VERIFIED)
+                })
+        })
+    }
+}
+
+fn attr_proplist_has_true(
+    lits: &[RawWord],
+    list_word: RawWord,
+    target_key_atom: u32,
+    atoms: &dreamvm_core_word::AtomTable,
+) -> bool {
+    let mut cur = list_word;
+    let mut steps = 0usize;
+    while cur.tag() == dreamvm_core_word::TAG_CONS
+        && cur.ptr_space() == SPACE_LITERAL
+        && steps < 4096
+    {
+        steps += 1;
+        let idx = cur.ptr_index();
+        let Some(&head) = lits.get(idx) else {
+            break;
+        };
+        let Some(&tail) = lits.get(idx + 1) else {
+            break;
+        };
+        if head.tag() == dreamvm_core_word::TAG_TUPLE && head.ptr_space() == SPACE_LITERAL {
+            let tidx = head.ptr_index();
+            if let Some(&hdr) = lits.get(tidx)
+                && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+                && RawWord::header_payload(hdr.0) == 2
+                && lits.get(tidx + 1).copied() == Some(RawWord::atom(target_key_atom))
+                && let Some(&val) = lits.get(tidx + 2)
+                && attr_val_is_true(lits, val, atoms)
+            {
+                return true;
+            }
+        }
+        cur = tail;
+    }
+    false
+}
+
+fn attr_val_is_true(lits: &[RawWord], val: RawWord, atoms: &dreamvm_core_word::AtomTable) -> bool {
+    let is_true_atom = |w: RawWord| -> bool {
+        w == RawWord::atom(dreamvm_core_word::ATOM_TRUE)
+            || w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("true")
+    };
+    if is_true_atom(val) {
+        return true;
+    }
+    let mut cur = val;
+    let mut steps = 0usize;
+    while cur.tag() == dreamvm_core_word::TAG_CONS && cur.ptr_space() == SPACE_LITERAL && steps < 64
+    {
+        steps += 1;
+        let idx = cur.ptr_index();
+        let Some(&head) = lits.get(idx) else {
+            break;
+        };
+        let Some(&tail) = lits.get(idx + 1) else {
+            break;
+        };
+        if is_true_atom(head) {
+            return true;
+        }
+        cur = tail;
+    }
+    false
 }
 
 /// 2-generation `(curr, old, pending)` slot for a single module atom, plus optional
@@ -7182,5 +7277,68 @@ mod tests {
         let loaded = server.load_with_on_load::<()>(ok_mod, |_| Ok(())).unwrap();
         assert!(Code::live_bytes() > 0);
         assert_eq!(loaded.insns.len(), 2);
+    }
+
+    #[test]
+    fn spec_verified_detects_attr_proplist_true_and_rejects_missing_or_false() {
+        let atoms = dreamvm_core_word::AtomTable::new();
+        let verified_key = atoms.intern("dreamvm_spec_verified");
+        let other_key = atoms.intern("vsn");
+
+        // Build `[{vsn, [1]}, {dreamvm_spec_verified, [true]}]` in `SPACE_LITERAL`.
+        let lits: Vec<RawWord> = vec![
+            // [0..2]: `[true]`
+            RawWord::atom(dreamvm_core_word::ATOM_TRUE),
+            RawWord::nil(),
+            // [2..5]: `{dreamvm_spec_verified, [true]}`
+            RawWord::tuple_header(2),
+            RawWord::atom(verified_key),
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 0),
+            // [5..7]: outer cons node `[ {dreamvm_spec_verified, [true]} ]`
+            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 2),
+            RawWord::nil(),
+            // [7..10]: `{vsn, 1}`
+            RawWord::tuple_header(2),
+            RawWord::atom(other_key),
+            RawWord::small(1),
+            // [10..12]: head cons `[ {vsn, 1}, {dreamvm_spec_verified, [true]} ]`
+            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 7),
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 5),
+        ];
+
+        let mut verified_mod = CodeModule::new(
+            atoms.intern("verified_mod"),
+            &[Insn::ret(0)],
+            Arc::from(lits),
+            &[],
+            0,
+        );
+        verified_mod.attributes_lit =
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 10);
+        assert!(verified_mod.is_spec_verified(Some(&atoms)));
+
+        // Unverified module with only `{vsn, 1}`
+        verified_mod.attributes_lit =
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 12); // out-of-bounds/empty
+        assert!(!verified_mod.is_spec_verified(Some(&atoms)));
+
+        let false_lits = vec![
+            RawWord::atom(dreamvm_core_word::ATOM_FALSE),
+            RawWord::nil(),
+            RawWord::tuple_header(2),
+            RawWord::atom(verified_key),
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 0),
+            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 2),
+            RawWord::nil(),
+        ];
+        let mut false_mod = CodeModule::new(
+            atoms.intern("false_mod"),
+            &[Insn::ret(0)],
+            Arc::from(false_lits),
+            &[],
+            0,
+        );
+        false_mod.attributes_lit = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 5);
+        assert!(!false_mod.is_spec_verified(Some(&atoms)));
     }
 }

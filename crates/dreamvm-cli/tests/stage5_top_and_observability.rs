@@ -1,0 +1,257 @@
+#![forbid(unsafe_code)]
+//! End-to-end Stage 5 runtime tests using real OTP-compiled `.beam` fixtures:
+//! - `dreamvm:top/0,1`, `dreamvm_native:{spawn_link/2,3, build_info/0}`, `dreamvm_sim:clear_fs_faults/0`
+//! - `dreamvm top` (`--json`, `--native`, `--sort`, `--limit`, `--dump`)
+//! - Wave G3 runtime observability:
+//!   - `trace:session_create/3` `#{budget => {max_queue, N}}` dropping excess events & reporting `{dropped, N}`
+//!   - `trace:process/4` `[running_ports]` & `process_info(Pid, running_ports)` -> `badarg`
+//!   - `erlang:statistics(runtime | context_switches | io)`.
+
+mod support;
+
+use std::fs;
+use std::process::Command;
+use std::time::Duration;
+
+use dreamvm_host_runtime::logging::crashdump::{
+    CrashDump, MemoryStats, NativeActorEntry, ProcessInfo, SchedulerInfo, write_crashdump,
+};
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use serde_json::Value;
+
+fn compile_erl_to_ebin(erl_path: &std::path::Path, ebin: &std::path::Path) {
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let erlc = otp.executable("erlc").expect("erlc");
+    let mut cmd = Command::new(&erlc);
+    cmd.arg("+debug_info").arg("-o").arg(ebin).arg(erl_path);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
+    assert!(
+        out.status.success(),
+        "erlc {} failed:\nstdout:\n{}\nstderr:\n{}",
+        erl_path.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn top_native_wrappers_sim_and_wave_g3_trace_budgets_via_real_beams() {
+    let tmp = support::tempdir("stage5-observability");
+    let ebin = tmp.join("ebin");
+    fs::create_dir_all(&ebin).unwrap();
+
+    let probe_erl = tmp.join("obs_probe.erl");
+    fs::write(
+        &probe_erl,
+        r#"-module(obs_probe).
+-export([run_all/0, worker/1]).
+
+worker(N) ->
+    receive
+        stop -> ok
+    after 1 ->
+        case N > 0 of
+            true -> worker(N - 1);
+            false -> ok
+        end
+    end.
+
+run_all() ->
+    %% 1. dreamvm:top/0 and dreamvm:top/1
+    Top0 = dreamvm:top(),
+    true = is_map(Top0),
+    true = maps:is_key(schedulers, Top0),
+    true = maps:is_key(memory, Top0),
+    true = maps:is_key(processes, Top0),
+    TopLim = dreamvm:top(#{sort => memory, limit => 2, native_only => false}),
+    true = length(maps:get(processes, TopLim)) =< 2,
+    TopNat = dreamvm:top([{native_only, true}, {sort, mailbox}]),
+    true = is_list(maps:get(processes, TopNat)),
+
+    %% 2. dreamvm_native:build_info/0, dreamvm_native:spawn_link/2,3, dreamvm_sim:clear_fs_faults/0
+    BI0 = dreamvm:build_info(),
+    BI1 = dreamvm_native:build_info(),
+    true = (BI0 =:= BI1),
+    true = try dreamvm_native:spawn_link(missing_rust_service_type, []) of
+        _ -> false
+    catch
+        error:{unknown_native_type, missing_rust_service_type, _} -> true
+    end,
+    true = try dreamvm_native:spawn_link(missing_rust_service_type, [], reg_missing) of
+        _ -> false
+    catch
+        error:{unknown_native_type, missing_rust_service_type, _} -> true
+    end,
+    {error, not_in_simulation} = dreamvm_sim:clear_fs_faults(),
+
+    %% 3. Wave G3: trace:session_create/3 #{budget => {max_queue, 3}}
+    Self = self(),
+    Tracer = spawn_link(fun() ->
+        receive {go, TestPid} ->
+            timer:sleep(20),
+            TestPid ! {tracer_qlen, element(2, process_info(self(), message_queue_len))}
+        end
+    end),
+    S = trace:session_create(g3_budget_test, Tracer, #{budget => {max_queue, 3}}),
+    1 = trace:process(S, Self, true, [send]),
+    Sink = spawn(fun() -> receive after 200 -> ok end end),
+    [Sink ! {msg, I} || I <- lists:seq(1, 20)],
+    {dropped, DroppedCount} = trace:info(S, trace, dropped),
+    true = (DroppedCount > 0),
+    SessionMeta = trace:session_info(S),
+    true = proplists:get_value(dropped, SessionMeta) =:= DroppedCount,
+    true = proplists:get_value(max_queue, SessionMeta) =:= 3,
+    Tracer ! {go, Self},
+    QLen = receive {tracer_qlen, Q} -> Q after 2000 -> timeout end,
+    true = (QLen =< 3),
+    true = trace:session_destroy(S),
+
+    %% 4. running_ports trace flag + process_info(self(), running_ports) badarg parity
+    S2 = trace:session_create(g3_rports, Self, []),
+    1 = trace:process(S2, Self, true, [running_ports]),
+    {flags, [running_ports]} = trace:info(S2, Self, flags),
+    true = trace:session_destroy(S2),
+    BadargOk = try process_info(Self, running_ports) of
+        _ -> false
+    catch
+        error:badarg -> true
+    end,
+    true = BadargOk,
+
+    %% 5. erlang:statistics(runtime | context_switches | io)
+    {RtTotal, RtDelta} = erlang:statistics(runtime),
+    true = (is_integer(RtTotal) andalso RtTotal >= 0 andalso is_integer(RtDelta) andalso RtDelta >= 0),
+    {CtxSwitches, 0} = erlang:statistics(context_switches),
+    true = (is_integer(CtxSwitches) andalso CtxSwitches >= 1),
+    {{input, InBytes}, {output, OutBytes}} = erlang:statistics(io),
+    true = (is_integer(InBytes) andalso InBytes >= 0 andalso is_integer(OutBytes) andalso OutBytes >= 0),
+    ok.
+"#,
+    )
+    .unwrap();
+    compile_erl_to_ebin(&probe_erl, &ebin);
+
+    let bin = support::dream_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.args(["run", "--pa"])
+        .arg(&ebin)
+        .arg(ebin.join("obs_probe.beam"))
+        .arg("obs_probe:run_all/0");
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
+    assert!(
+        out.status.success(),
+        "obs_probe:run_all/0 failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}
+
+#[test]
+fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sort() {
+    let bin = support::dream_bin();
+
+    // 1. Live local VM invocation (`dreamvm top --json --limit 5`).
+    let mut local_cmd = Command::new(&bin);
+    local_cmd.args(["top", "--json", "--limit", "5"]);
+    let local_out = output_bounded(&mut local_cmd, Duration::from_secs(15));
+    assert!(
+        local_out.status.success(),
+        "dreamvm top --json failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    let local_json: Value = serde_json::from_slice(&local_out.stdout).expect("valid top JSON");
+    assert_eq!(local_json["source"], "local");
+    assert!(local_json["schedulers"].as_array().is_some());
+
+    // 2. Offline `--dump` mode verifying `--native` filter, `--sort memory`, and `--limit`.
+    let tmp = support::tempdir("stage5-top-dump");
+    let dump_path = tmp.join("snap.dump.cbor");
+    let mut dump = CrashDump::new("top_test", "2026-11-24T00:00:00Z", "DREAM 0.1.0-dev");
+    dump.schedulers.push(SchedulerInfo {
+        id: 1,
+        current_process: Some("<0.10.0>".to_owned()),
+        run_queue_len: Some(2),
+    });
+    dump.memory = Some(MemoryStats {
+        total: Some(10_240),
+        processes: Some(4_096),
+        code: Some(2_048),
+        ..Default::default()
+    });
+    dump.processes.push(ProcessInfo {
+        pid: "<0.10.0>".to_owned(),
+        registered_name: Some("beam_worker".to_owned()),
+        state: "Running".to_owned(),
+        spawned_as: None,
+        current_function: Some("demo:loop/1".to_owned()),
+        reductions: Some(9_000),
+        stack_heap_words: Some(128),
+        message_queue_len: Some(12),
+    });
+    dump.processes.push(ProcessInfo {
+        pid: "<0.20.0>".to_owned(),
+        registered_name: Some("rust_small".to_owned()),
+        state: "Waiting".to_owned(),
+        spawned_as: None,
+        current_function: None,
+        reductions: Some(100),
+        stack_heap_words: Some(32),
+        message_queue_len: Some(1),
+    });
+    dump.processes.push(ProcessInfo {
+        pid: "<0.30.0>".to_owned(),
+        registered_name: Some("rust_big".to_owned()),
+        state: "Waiting".to_owned(),
+        spawned_as: None,
+        current_function: None,
+        reductions: Some(50),
+        stack_heap_words: Some(64),
+        message_queue_len: Some(3),
+    });
+    dump.native_actors.push(NativeActorEntry {
+        pid: "<0.20.0>".to_owned(),
+        type_name: "small_svc".to_owned(),
+        home: "async".to_owned(),
+        vm_heap_bytes: 256,
+        rust_heap_bytes: 512,
+        suspend_point: "await_mailbox".to_owned(),
+        held_resources: Vec::new(),
+        inspected_state: None,
+        panic_backtrace: None,
+    });
+    dump.native_actors.push(NativeActorEntry {
+        pid: "<0.30.0>".to_owned(),
+        type_name: "big_svc".to_owned(),
+        home: "thread".to_owned(),
+        vm_heap_bytes: 512,
+        rust_heap_bytes: 65_536,
+        suspend_point: "await_mailbox".to_owned(),
+        held_resources: Vec::new(),
+        inspected_state: None,
+        panic_backtrace: None,
+    });
+    let file = fs::File::create(&dump_path).unwrap();
+    write_crashdump(&dump, file).expect("write crashdump");
+
+    let mut dump_cmd = Command::new(&bin);
+    dump_cmd
+        .args([
+            "top", "--native", "--sort", "memory", "--limit", "1", "--json", "--dump",
+        ])
+        .arg(&dump_path);
+    let dump_out = output_bounded(&mut dump_cmd, Duration::from_secs(15));
+    assert!(
+        dump_out.status.success(),
+        "dreamvm top --dump failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&dump_out.stderr)
+    );
+    let dj: Value = serde_json::from_slice(&dump_out.stdout).expect("valid dump top JSON");
+    assert_eq!(dj["total_processes"], 3);
+    assert_eq!(dj["native_processes"], 2);
+    let procs = dj["processes"].as_array().unwrap();
+    assert_eq!(procs.len(), 1);
+    assert_eq!(procs[0]["pid"], "<0.30.0>");
+    assert_eq!(procs[0]["is_native"], true);
+    assert_eq!(procs[0]["rust_heap_bytes"], 65_536);
+}

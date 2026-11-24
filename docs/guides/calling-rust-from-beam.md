@@ -28,6 +28,26 @@ runs on a scheduler thread. See [Native functions](native-functions.md) for
 reading arguments, building results, exceptions, costs, and NIF wrapper
 registration.
 
+## Discoverable companion `.beam` stubs and static spec checks
+
+Pure-Rust `#[bif]` modules can expose synthesized companion `.beam` stubs so
+`code:which/1`, `erlang:function_exported/3`, Mix, Gleam, and rebar3 discover
+them like ordinary BEAM modules. Declare the module names in `dream.toml`:
+
+```toml
+[rust]
+companion_modules = ["native_math"]
+```
+
+During `dreamvm build` and `dreamvm dev`, DREAM scans linked Rust crates for
+matching `#[bif]` exports and writes validated `.beam` stubs without runtime
+wrapper boilerplate. You can also verify cross-module `-spec` and `-behaviour`
+contracts across compiled BEAM modules and stamp verified bytecode with:
+
+```console
+$ dreamvm check --specs --stamp
+```
+
 ## Choose a function or process
 
 Use a function for a short operation with a direct return value. Use a Rust

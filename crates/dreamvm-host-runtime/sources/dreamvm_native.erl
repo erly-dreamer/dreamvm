@@ -14,12 +14,23 @@
 %%
 %% `info/0,1` and `resource_info/0,1` are supplied by the VM runtime.
 -module(dreamvm_native).
--export([get_state/1, get_state/2,
+-export([spawn_link/2, spawn_link/3,
+         build_info/0,
+         get_state/1, get_state/2,
          inspect_state/1, inspect_state/2,
          info/0, info/1,
          resource_info/0, resource_info/1]).
 
 -define(DEFAULT_TIMEOUT, 5000).
+
+spawn_link(Type, Arguments) ->
+    dreamvm:spawn_native(Type, Arguments).
+
+spawn_link(Type, Arguments, Name) ->
+    dreamvm:spawn_native(Type, Arguments, Name).
+
+build_info() ->
+    dreamvm:build_info().
 
 get_state(Target) ->
     get_state(Target, ?DEFAULT_TIMEOUT, [Target]).

@@ -359,6 +359,31 @@ For native Rust processes and resources, `dreamvm_native:info/0,1` and
 exact per-actor `OriginAlloc` `rust_heap_bytes` attributed via
 `AccountingContext` scopes on every poll, callback, and finalizer.
 
+## Live cluster and process triage (`dreamvm:top/0,1` and `dreamvm top`)
+
+Sample schedulers, combined VM and Rust memory totals, and the busiest processes
+from BEAM code or the command line:
+
+```erlang
+Top = dreamvm:top(#{sort => memory, limit => 25, native_only => false}).
+```
+
+From the shell, query a live distributed node, inspect a local VM, or read an
+offline CBOR crashdump:
+
+```console
+$ dreamvm top --node api@127.0.0.1 --cookie local-dev --sort memory
+$ dreamvm top --native --sort mailbox --json --dump erl_crash.dump.cbor
+```
+
+To prevent live trace subscribers from exhausting memory under load, bound
+named trace sessions with a queue budget and read back dropped event counts:
+
+```erlang
+Session = trace:session_create(bounded_trace, TracerPid, #{budget => {max_queue, 1000}}),
+{dropped, Dropped} = trace:info(Session, trace, dropped).
+```
+
 ## Snapshots and crashdumps
 
 Capture a live unified CBOR snapshot without stopping the node using

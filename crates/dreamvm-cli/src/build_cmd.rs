@@ -78,6 +78,7 @@ pub(crate) struct ResolvedRustBuild {
     pub build_tool: RustBuildTool,
     pub rustflags: Vec<String>,
     pub lockfile_path: Option<PathBuf>,
+    pub companion_modules: Vec<String>,
 }
 
 impl Default for ResolvedRustBuild {
@@ -91,6 +92,7 @@ impl Default for ResolvedRustBuild {
             build_tool: RustBuildTool::Cargo,
             rustflags: Vec::new(),
             lockfile_path: None,
+            companion_modules: Vec::new(),
         }
     }
 }
@@ -533,6 +535,7 @@ impl BuildManifest {
                 build_tool: eff.rust_build_tool,
                 rustflags: eff.rust_rustflags.clone(),
                 lockfile_path: None,
+                companion_modules: eff.rust_companion_modules.clone(),
             },
             build: ResolvedBuildPolicy {
                 codegen: eff.codegen,
@@ -1819,6 +1822,10 @@ pub struct BuildArgs {
     /// `.rodata` heap and code snapshot (`boot_snapshot.rs`) for sub-200 us startup.
     #[arg(long)]
     snapshot: bool,
+    /// Run cross-module static spec and behaviour verification over compiled BEAM
+    /// applications before packing the release archive.
+    #[arg(long = "verify-specs")]
+    verify_specs: bool,
 }
 
 fn parse_build_codegen(value: &str) -> Result<BuildCodegen, String> {
@@ -1930,6 +1937,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
         target: args.target.as_deref(),
         locked: args.locked,
         snapshot: args.snapshot,
+        verify_specs: args.verify_specs,
     };
     match generate_and_build(&manifest, &manifest_bytes, &args.manifest, options) {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
@@ -1947,6 +1955,7 @@ struct BuildOptions<'a> {
     target: Option<&'a str>,
     locked: bool,
     snapshot: bool,
+    verify_specs: bool,
 }
 
 /// Emit the runner crate, seed and verify `Cargo.lock`, stamp `main.rs`, and build.
@@ -2098,6 +2107,45 @@ fn generate_and_build(
         );
         EXIT_BUILD_FAILED
     })?;
+    if options.verify_specs && !effective_manifest.applications.is_empty() {
+        let app_roots: Vec<PathBuf> = effective_manifest
+            .applications
+            .iter()
+            .map(|app| {
+                if app.path.is_absolute() {
+                    app.path.clone()
+                } else {
+                    manifest_dir.join(&app.path)
+                }
+            })
+            .collect();
+        match dreamvm_build::discover_beam_artifacts(&app_roots)
+            .and_then(|inputs| dreamvm_build::verify_beam_artifacts(&inputs, false))
+        {
+            Ok(report) if report.summary.is_clean() => {
+                eprintln!(
+                    "dreamvm build: --verify-specs verified {} BEAM module(s)",
+                    report.summary.checked_modules
+                );
+            }
+            Ok(report) => {
+                for diag in &report.summary.diagnostics {
+                    eprintln!(
+                        "dreamvm build: spec check {}:{}/{}: {}",
+                        diag.module.as_str(),
+                        diag.function.as_str(),
+                        diag.arity,
+                        diag.message
+                    );
+                }
+                return Err(EXIT_BUILD_FAILED);
+            }
+            Err(error) => {
+                eprintln!("dreamvm build: --verify-specs failed: {error}");
+                return Err(EXIT_BUILD_FAILED);
+            }
+        }
+    }
     let mut application_bundle = match materialize_application_bundle(
         &effective_manifest,
         &manifest_dir,
@@ -2677,6 +2725,34 @@ fn enforce_application_bundle_limits(
     Ok(())
 }
 
+fn resolve_companion_modules_for_manifest(
+    manifest: &BuildManifest,
+    manifest_dir: &Path,
+) -> Result<Vec<dreamvm_build::CompanionModuleInput>, BuildError> {
+    if manifest.rust.companion_modules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let crate_roots: Vec<PathBuf> = manifest
+        .native
+        .crates
+        .iter()
+        .filter_map(|c| {
+            c.path.as_ref().map(|p| {
+                if p.is_absolute() {
+                    p.clone()
+                } else {
+                    manifest_dir.join(p)
+                }
+            })
+        })
+        .collect();
+    crate::companion_discovery::discover_companion_modules(
+        &manifest.rust.companion_modules,
+        &crate_roots,
+    )
+    .map_err(BuildError::BadApplication)
+}
+
 fn materialize_application_bundle(
     manifest: &BuildManifest,
     manifest_dir: &Path,
@@ -2688,7 +2764,8 @@ fn materialize_application_bundle(
             crate_dir.join(".dreamvm").display()
         ))
     })?;
-    if manifest.applications.is_empty() {
+    let companions = resolve_companion_modules_for_manifest(manifest, manifest_dir)?;
+    if manifest.applications.is_empty() && companions.is_empty() {
         remove_generated_directory(&crate_dir.join(".dreamvm/applications"))?;
         return Ok(MaterializedApplicationBundle::default());
     }
@@ -2699,18 +2776,64 @@ fn materialize_application_bundle(
             destination_dir.display()
         ))
     })?;
+    let mut applications = Vec::with_capacity(manifest.applications.len().max(1));
+    let mut expected_archives = std::collections::BTreeSet::new();
+    if manifest.applications.is_empty() {
+        let stage_root = crate_dir.join(".dreamvm/companion_app_stage");
+        let _ = std::fs::remove_dir_all(&stage_root);
+        let stage_ebin = stage_root.join("ebin");
+        std::fs::create_dir_all(&stage_ebin).map_err(|error| {
+            BuildError::BadApplication(format!("cannot create {}: {error}", stage_ebin.display()))
+        })?;
+        let app_mods: String = companions
+            .iter()
+            .map(|c| format!("'{}'", c.module))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let app_file = format!(
+            "{{application, dreamvm_companions, [\n  {{description, \"DREAM companion BIF stubs\"}},\n  {{vsn, \"0.1.0\"}},\n  {{modules, [{app_mods}]}},\n  {{registered, []}},\n  {{applications, [kernel, stdlib]}}\n]}}.\n"
+        );
+        std::fs::write(
+            stage_ebin.join("dreamvm_companions.app"),
+            app_file.as_bytes(),
+        )
+        .map_err(|error| {
+            BuildError::BadApplication(format!("cannot write companion .app file: {error}"))
+        })?;
+        dreamvm_build::write_companion_stubs_to_ebin(&stage_ebin, &companions).map_err(|e| {
+            BuildError::BadApplication(format!("cannot synthesize companion stubs: {e}"))
+        })?;
+        let bytes = pack_application("dreamvm_companions", "0.1.0", &stage_root).map_err(|e| {
+            BuildError::BadApplication(format!("cannot pack companion application: {e}"))
+        })?;
+        let _ = std::fs::remove_dir_all(&stage_root);
+        let digest = sha256_hex(&bytes);
+        let destination = destination_dir.join("dreamvm_companions-0.1.0.zip");
+        write_bytes_if_changed(&destination, &bytes)
+            .map(|_| ())
+            .map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot write {}: {error}",
+                    destination.display()
+                ))
+            })?;
+        expected_archives.insert(destination);
+        applications.push(dreamvm_resources::ApplicationBuildInfo {
+            name: "dreamvm_companions".to_owned(),
+            version: "0.1.0".to_owned(),
+            sha256: digest,
+        });
+    }
     let bundled_names: std::collections::BTreeSet<_> = manifest
         .applications
         .iter()
         .map(|application| application.name.as_str())
         .collect();
     let mut roots = Vec::<(PathBuf, &str)>::new();
-    let mut applications = Vec::with_capacity(manifest.applications.len());
     let mut archive_bytes = 0_u64;
     let mut uncompressed_bytes = 0_u64;
     let mut archive_entries = 0_usize;
-    let mut expected_archives = std::collections::BTreeSet::new();
-    for application in &manifest.applications {
+    for (idx, application) in manifest.applications.iter().enumerate() {
         let root = if application.path.is_absolute() {
             application.path.clone()
         } else {
@@ -2757,13 +2880,29 @@ fn materialize_application_bundle(
             true,
         )
         .map_err(producer_error_as_application_error)?;
-        let bytes = pack_application(&application.name, &application.version, &canonical_root)
+        let bytes = if idx == 0 && !companions.is_empty() {
+            dreamvm_build::pack_application_with_companions(
+                &application.name,
+                &application.version,
+                &canonical_root,
+                &companions,
+            )
             .map_err(|error| {
                 BuildError::BadApplication(format!(
-                    "cannot pack {}: {error}",
+                    "cannot pack {} with companions: {error}",
                     canonical_root.display()
                 ))
-            })?;
+            })?
+        } else {
+            pack_application(&application.name, &application.version, &canonical_root).map_err(
+                |error| {
+                    BuildError::BadApplication(format!(
+                        "cannot pack {}: {error}",
+                        canonical_root.display()
+                    ))
+                },
+            )?
+        };
         let digest = sha256_hex(&bytes);
         archive_bytes = archive_bytes
             .checked_add(bytes.len() as u64)

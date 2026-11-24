@@ -23,7 +23,8 @@
          compat_report/0,
          native_info/0, native_info/1,
          snapshot/1,
-         incident_info/1]).
+         incident_info/1,
+         top/0, top/1]).
 
 spawn_native(Type, Arguments) ->
     case start(Type, Arguments, Type) of
@@ -95,4 +96,10 @@ snapshot(_Opts) ->
     erlang:nif_error(undefined).
 
 incident_info(_IncidentId) ->
+    erlang:nif_error(undefined).
+
+top() ->
+    erlang:nif_error(undefined).
+
+top(_Opts) ->
     erlang:nif_error(undefined).

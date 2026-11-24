@@ -24,6 +24,25 @@ its safe Rustler compatibility shim, and hot-reloads edits to `.ex`, `.heex`,
 `native/*/src/*.rs`, `config/*.exs`, and `mix.exs` dependencies in place; see
 [Interactive development and hot reload](dev-workflow-and-hot-reload.md).
 
+## Embedded Elixir wrappers and companion modules
+
+Elixir code running on DREAM can use the bundled `DreamVm.Native`,
+`DreamVm.Debug`, and `DreamVm.Sim` modules directly for typed service starting,
+build metadata, breakpoints, `ShadowRing` capture, and deterministic simulation
+faults:
+
+```elixir
+{:ok, pid} = DreamVm.Native.spawn_link(:worker, [seed: 1], :worker_srv)
+info = DreamVm.Native.build_info()
+```
+
+When exposing pure-Rust `#[bif]` functions directly under an Elixir module
+atom (such as `Elixir.MyApp.Native`), list the module in `dream.toml` under
+`[rust] companion_modules` so `dreamvm dev` and `dreamvm build` synthesize
+discoverable `.beam` stubs. Verify cross-module `@spec` and `@behaviour`
+contracts with `dreamvm check --specs`, and inspect live native heap and
+scheduler metrics with `dreamvm top`.
+
 ## Start a compiled Rust service from Elixir
 
 A runtime-installed Rust service factory can participate in an Elixir

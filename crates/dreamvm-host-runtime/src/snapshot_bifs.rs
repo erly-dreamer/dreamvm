@@ -577,6 +577,438 @@ fn impl_dreamvm_incident_info_1<'call>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopSort {
+    Reductions,
+    Memory,
+    Mailbox,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TopOptions {
+    limit: usize,
+    sort: TopSort,
+    native_only: bool,
+}
+
+impl Default for TopOptions {
+    fn default() -> Self {
+        Self {
+            limit: 25,
+            sort: TopSort::Reductions,
+            native_only: false,
+        }
+    }
+}
+
+fn parse_top_options(env: &mut CoreBifEnv<'_, '_, '_>, arg: RawWord) -> Result<TopOptions, BifErr> {
+    let mut opts = TopOptions::default();
+    if arg.is_nil() {
+        return Ok(opts);
+    }
+    let pairs: Vec<(RawWord, RawWord)> = if env.is_map(arg) {
+        env.collect_map_pairs(arg).ok_or(BifErr::BadArg)?
+    } else {
+        let Some(Some(list)) = env
+            .try_fold_list(arg, Vec::new(), |mut acc, item| {
+                if let Some(&[k, v]) = env.tuple_elements(item) {
+                    acc.push((k, v));
+                    Ok::<_, ()>(acc)
+                } else {
+                    Err(())
+                }
+            })
+            .ok()
+        else {
+            return Err(BifErr::BadArg);
+        };
+        list
+    };
+
+    for (k, v) in pairs {
+        let Some(key) = env.atom_str(k) else {
+            return Err(BifErr::BadArg);
+        };
+        match key.as_str() {
+            "limit" => match env.as_i64(v) {
+                Some(n) if n > 0 => opts.limit = usize::try_from(n).unwrap_or(usize::MAX).min(4096),
+                _ => return Err(BifErr::BadArg),
+            },
+            "sort" => match env.atom_str(v).as_deref() {
+                Some("reductions") => opts.sort = TopSort::Reductions,
+                Some("memory") => opts.sort = TopSort::Memory,
+                Some("mailbox") => opts.sort = TopSort::Mailbox,
+                _ => return Err(BifErr::BadArg),
+            },
+            "native_only" => match env.atom_str(v).as_deref() {
+                Some("true") => opts.native_only = true,
+                Some("false") => opts.native_only = false,
+                _ => return Err(BifErr::BadArg),
+            },
+            _ => return Err(BifErr::BadArg),
+        }
+    }
+    Ok(opts)
+}
+
+fn impl_dreamvm_top_0<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    run_dreamvm_top(env, TopOptions::default())
+}
+
+fn impl_dreamvm_top_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(arg) = args.first().map(|v| v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let opts = match parse_top_options(env, arg) {
+        Ok(o) => o,
+        Err(e) => return BifRet::err(e),
+    };
+    run_dreamvm_top(env, opts)
+}
+
+/// `dreamvm:top/0,1`: live actor, scheduler, memory, and `OriginAlloc` stripe summary.
+fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions) -> BifRet<'call> {
+    use std::sync::atomic::Ordering;
+
+    let Some(host) = NativeChildHost::for_vm(env.atoms) else {
+        return env.ret_error_atom("notsup");
+    };
+    let inner = &host.node.core().inner;
+    let dir = &inner.dir;
+    let cs = host.node.core().current_code_server();
+
+    let native_list = dir.native_processes();
+    let mut native_by_pid: BTreeMap<u64, NativeProcess> = BTreeMap::new();
+    let mut origin_totals: BTreeMap<u16, u64> = BTreeMap::new();
+    for np in &native_list {
+        native_by_pid.insert(np.pid.0, *np);
+        if np.origin_slot != 0 {
+            origin_totals
+                .entry(np.origin_slot)
+                .or_insert_with(|| dreamvm_alloc::origin_live_bytes(np.origin_slot) as u64);
+        }
+    }
+    let total_rust_bytes: u64 = origin_totals.values().copied().sum();
+
+    struct ProcRow {
+        pid: RawWord,
+        pid_str: String,
+        reg_name: Option<String>,
+        status: &'static str,
+        reductions: u64,
+        vm_heap_bytes: u64,
+        rust_heap_bytes: u64,
+        memory_bytes: u64,
+        mailbox_len: u64,
+        mfa: Option<(u32, u32, i64)>,
+        is_native: bool,
+        home: Option<&'static str>,
+        native_type: Option<String>,
+    }
+
+    let all_pids = dir.all_live_pids();
+    let mut total_processes: u64 = 0;
+    let mut total_native_processes: u64 = 0;
+    let mut total_vm_heap_bytes: u64 = 0;
+    let mut rows: Vec<ProcRow> = Vec::with_capacity(all_pids.len());
+
+    for pid in all_pids {
+        let Some(slot) = dir.slot_for_pid(pid) else {
+            continue;
+        };
+        total_processes += 1;
+        let vm_heap_bytes = slot
+            .total_heap_words
+            .load(Ordering::Acquire)
+            .saturating_mul(8);
+        total_vm_heap_bytes = total_vm_heap_bytes.saturating_add(vm_heap_bytes);
+
+        let np_opt = native_by_pid.get(&pid.0).copied();
+        let origin_slot = np_opt.map_or_else(|| slot.native_origin_slot(), |np| np.origin_slot);
+        let is_native = np_opt.is_some() || origin_slot != 0;
+        if is_native {
+            total_native_processes += 1;
+        }
+        if opts.native_only && !is_native {
+            continue;
+        }
+        let rust_heap_bytes = if origin_slot != 0 {
+            origin_totals
+                .get(&origin_slot)
+                .copied()
+                .unwrap_or_else(|| dreamvm_alloc::origin_live_bytes(origin_slot) as u64)
+        } else {
+            0
+        };
+        let memory_bytes = vm_heap_bytes.saturating_add(rust_heap_bytes);
+        let mailbox_len = u64::from(
+            slot.msg_queue_len
+                .load(Ordering::Acquire)
+                .saturating_add(slot.pending_signal_len()),
+        );
+        let wp = slot.wait_profile_snapshot(0);
+        // `executing_ns` approximates actor work when per-process reductions are not published.
+        let reductions = wp.executing_ns / 1_000;
+        let bits = slot.proc_flags_bits.load(Ordering::Acquire);
+        let status = if (bits & dreamvm_core_actor::PROC_FLAG_SUSPENDED) != 0 {
+            "suspended"
+        } else if (bits & dreamvm_core_actor::PROC_FLAG_WAITING) != 0 {
+            "waiting"
+        } else {
+            "runnable"
+        };
+        let packed_mfa = slot.cur_mfa_packed.load(Ordering::Acquire);
+        let mfa = if packed_mfa == 0 {
+            None
+        } else {
+            let ar = if (packed_mfa & (1u64 << 62)) != 0 {
+                -1
+            } else {
+                ((packed_mfa >> 48) & 0xFF) as i64
+            };
+            let m = ((packed_mfa >> 24) & 0xFF_FFFF) as u32;
+            let f = (packed_mfa & 0xFF_FFFF) as u32;
+            Some((m, f, ar))
+        };
+        let reg_name = dir
+            .registered_name_of(pid)
+            .and_then(|a| inner.atoms.resolve(a));
+        let home = np_opt.map(|np| home_atom(env, &np));
+        let native_type = np_opt.map(|np| type_label(env, &np));
+        rows.push(ProcRow {
+            pid,
+            pid_str: format_pid_for_dump(pid),
+            reg_name,
+            status,
+            reductions,
+            vm_heap_bytes,
+            rust_heap_bytes,
+            memory_bytes,
+            mailbox_len,
+            mfa,
+            is_native,
+            home,
+            native_type,
+        });
+    }
+
+    rows.sort_by(|a, b| match opts.sort {
+        TopSort::Reductions => b
+            .reductions
+            .cmp(&a.reductions)
+            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+            .then_with(|| a.pid.0.cmp(&b.pid.0)),
+        TopSort::Memory => b
+            .memory_bytes
+            .cmp(&a.memory_bytes)
+            .then_with(|| b.reductions.cmp(&a.reductions))
+            .then_with(|| a.pid.0.cmp(&b.pid.0)),
+        TopSort::Mailbox => b
+            .mailbox_len
+            .cmp(&a.mailbox_len)
+            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+            .then_with(|| a.pid.0.cmp(&b.pid.0)),
+    });
+    rows.truncate(opts.limit);
+
+    let mut total_code_bytes: u64 = 0;
+    if let Some(ref server) = cs {
+        for mod_atom in server.modules_with_code() {
+            if let Some(m) = server.get_active(mod_atom) {
+                total_code_bytes =
+                    total_code_bytes.saturating_add(m.insns.len().saturating_mul(8) as u64);
+            }
+            if let Some(m) = server.get_old(mod_atom) {
+                total_code_bytes =
+                    total_code_bytes.saturating_add(m.insns.len().saturating_mul(8) as u64);
+            }
+        }
+    }
+
+    let online = dir.online_schedulers();
+    let sched_stats: Vec<(u32, u64, u64, u64)> = dir
+        .shards
+        .iter()
+        .take(online)
+        .enumerate()
+        .map(|(idx, shard)| {
+            (
+                (idx + 1) as u32,
+                shard.stats.run_queue_length(),
+                shard.stats.reductions(),
+                shard.stats.turns(),
+            )
+        })
+        .collect();
+    let total_reds: u64 = sched_stats.iter().map(|s| s.2).sum();
+    let total_run_queue: u64 = sched_stats.iter().map(|s| s.1).sum();
+
+    let res = (|| -> Result<RawWord, BifErr> {
+        let mut sched_items = Vec::with_capacity(sched_stats.len());
+        for (id, qlen, reds, turns) in sched_stats {
+            let pairs = [
+                (env.intern_atom("id")?, env.alloc_i64(i64::from(id))),
+                (
+                    env.intern_atom("run_queue_len")?,
+                    env.alloc_i64(i64::try_from(qlen).unwrap_or(i64::MAX)),
+                ),
+                (
+                    env.intern_atom("reductions")?,
+                    env.alloc_i64(i64::try_from(reds).unwrap_or(i64::MAX)),
+                ),
+                (
+                    env.intern_atom("turns")?,
+                    env.alloc_i64(i64::try_from(turns).unwrap_or(i64::MAX)),
+                ),
+            ];
+            sched_items.push(env.alloc_map_from_pairs(&pairs)?);
+        }
+        let scheds_list = env.alloc_proper_list(&sched_items)?;
+
+        let mut stripe_items = Vec::with_capacity(origin_totals.len());
+        for (slot_id, bytes) in origin_totals {
+            let spairs = [
+                (env.intern_atom("slot")?, env.alloc_i64(i64::from(slot_id))),
+                (
+                    env.intern_atom("bytes")?,
+                    env.alloc_i64(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                ),
+            ];
+            stripe_items.push(env.alloc_map_from_pairs(&spairs)?);
+        }
+        let stripes_list = env.alloc_proper_list(&stripe_items)?;
+
+        let total_mem_bytes = total_vm_heap_bytes
+            .saturating_add(total_rust_bytes)
+            .saturating_add(total_code_bytes);
+        let mem_pairs = [
+            (
+                env.intern_atom("processes_bytes")?,
+                env.alloc_i64(i64::try_from(total_vm_heap_bytes).unwrap_or(i64::MAX)),
+            ),
+            (
+                env.intern_atom("native_rust_bytes")?,
+                env.alloc_i64(i64::try_from(total_rust_bytes).unwrap_or(i64::MAX)),
+            ),
+            (
+                env.intern_atom("code_bytes")?,
+                env.alloc_i64(i64::try_from(total_code_bytes).unwrap_or(i64::MAX)),
+            ),
+            (
+                env.intern_atom("total_vm_bytes")?,
+                env.alloc_i64(i64::try_from(total_mem_bytes).unwrap_or(i64::MAX)),
+            ),
+            (env.intern_atom("origin_alloc_stripes")?, stripes_list),
+        ];
+        let mem_map = env.alloc_map_from_pairs(&mem_pairs)?;
+
+        let mut proc_items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let reg_w = match row.reg_name {
+                Some(ref name) => env.intern_atom(name)?,
+                None => env.intern_atom("undefined")?,
+            };
+            let mfa_w = match row.mfa {
+                Some((m, f, a)) => {
+                    let m_name = inner
+                        .atoms
+                        .resolve(m)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let f_name = inner
+                        .atoms
+                        .resolve(f)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let m_atom = env.intern_atom(&m_name)?;
+                    let f_atom = env.intern_atom(&f_name)?;
+                    let a_word = env.alloc_i64(a);
+                    env.alloc_tuple(&[m_atom, f_atom, a_word])?
+                }
+                None => env.intern_atom("undefined")?,
+            };
+            let home_w = match row.home {
+                Some(h) => env.intern_atom(h)?,
+                None => env.intern_atom("undefined")?,
+            };
+            let type_w = match row.native_type {
+                Some(ref t) => env.intern_atom(t)?,
+                None => env.intern_atom("undefined")?,
+            };
+            let p_pairs = [
+                (env.intern_atom("pid")?, row.pid),
+                (
+                    env.intern_atom("pid_str")?,
+                    env.alloc_bytes(row.pid_str.as_bytes())?,
+                ),
+                (env.intern_atom("registered_name")?, reg_w),
+                (env.intern_atom("status")?, env.intern_atom(row.status)?),
+                (
+                    env.intern_atom("reductions")?,
+                    env.alloc_i64(i64::try_from(row.reductions).unwrap_or(i64::MAX)),
+                ),
+                (
+                    env.intern_atom("memory_bytes")?,
+                    env.alloc_i64(i64::try_from(row.memory_bytes).unwrap_or(i64::MAX)),
+                ),
+                (
+                    env.intern_atom("vm_heap_bytes")?,
+                    env.alloc_i64(i64::try_from(row.vm_heap_bytes).unwrap_or(i64::MAX)),
+                ),
+                (
+                    env.intern_atom("rust_heap_bytes")?,
+                    env.alloc_i64(i64::try_from(row.rust_heap_bytes).unwrap_or(i64::MAX)),
+                ),
+                (
+                    env.intern_atom("mailbox_len")?,
+                    env.alloc_i64(i64::try_from(row.mailbox_len).unwrap_or(i64::MAX)),
+                ),
+                (env.intern_atom("current_function")?, mfa_w),
+                (
+                    env.intern_atom("is_native")?,
+                    env.intern_atom(if row.is_native { "true" } else { "false" })?,
+                ),
+                (env.intern_atom("home")?, home_w),
+                (env.intern_atom("native_type")?, type_w),
+            ];
+            proc_items.push(env.alloc_map_from_pairs(&p_pairs)?);
+        }
+        let procs_list = env.alloc_proper_list(&proc_items)?;
+
+        let top_pairs = [
+            (env.intern_atom("schedulers")?, scheds_list),
+            (env.intern_atom("memory")?, mem_map),
+            (env.intern_atom("processes")?, procs_list),
+            (
+                env.intern_atom("total_processes")?,
+                env.alloc_i64(i64::try_from(total_processes).unwrap_or(i64::MAX)),
+            ),
+            (
+                env.intern_atom("native_processes")?,
+                env.alloc_i64(i64::try_from(total_native_processes).unwrap_or(i64::MAX)),
+            ),
+            (
+                env.intern_atom("total_reductions")?,
+                env.alloc_i64(i64::try_from(total_reds).unwrap_or(i64::MAX)),
+            ),
+            (
+                env.intern_atom("run_queue")?,
+                env.alloc_i64(i64::try_from(total_run_queue).unwrap_or(i64::MAX)),
+            ),
+        ];
+        env.alloc_map_from_pairs(&top_pairs)
+    })();
+
+    match res {
+        Ok(w) => env.ret_raw(w),
+        Err(e) => BifRet::err(e),
+    }
+}
+
 macro_rules! register_bif {
     ($entry:ident, $implementation:path, $module:literal, $function:literal, $arity:literal) => {
         fn $entry<'call>(
@@ -617,6 +1049,8 @@ register_bif!(
     "incident_info",
     1
 );
+register_bif!(cbif_dreamvm_top_0, impl_dreamvm_top_0, "dreamvm", "top", 0);
+register_bif!(cbif_dreamvm_top_1, impl_dreamvm_top_1, "dreamvm", "top", 1);
 register_bif!(
     cbif_dreamvm_native_info_0,
     impl_dreamvm_native_info_0,
@@ -650,6 +1084,8 @@ pub(crate) fn link_anchor() -> usize {
     core::hint::black_box([
         cbif_dreamvm_snapshot_1 as *const (),
         cbif_dreamvm_incident_info_1 as *const (),
+        cbif_dreamvm_top_0 as *const (),
+        cbif_dreamvm_top_1 as *const (),
         cbif_dreamvm_native_info_0 as *const (),
         cbif_dreamvm_native_info_1 as *const (),
         cbif_dreamvm_native_resource_info_0 as *const (),

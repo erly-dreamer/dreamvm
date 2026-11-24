@@ -10,7 +10,8 @@
     set_link_delay/3,
     advance_time/1,
     inject_fs_fault/3,
-    check_fs_fault/1
+    check_fs_fault/1,
+    clear_fs_faults/0
 ]).
 
 is_active() -> erlang:nif_error(undef).
@@ -23,3 +24,4 @@ set_link_delay(_NodeA, _NodeB, _DelayMs) -> erlang:nif_error(undef).
 advance_time(_DeltaMs) -> erlang:nif_error(undef).
 inject_fs_fault(_Node, _PathPrefix, _Fault) -> erlang:nif_error(undef).
 check_fs_fault(_Path) -> erlang:nif_error(undef).
+clear_fs_faults() -> erlang:nif_error(undef).

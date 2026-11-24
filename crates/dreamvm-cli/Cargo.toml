@@ -29,6 +29,9 @@ dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = fa
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-runner = { workspace = true, default-features = false, features = ["server"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
+erly-beam = { workspace = true }
+erly-dist = { workspace = true, features = ["tokio"] }
+erly-etf = { workspace = true }
 erly-release = { workspace = true }
 erly-symbols = { workspace = true }
 flate2 = { workspace = true }
@@ -41,6 +44,7 @@ syn = { workspace = true, features = ["visit"] }
 tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 toml = { workspace = true }
 ureq = { workspace = true }
 zip = { workspace = true }
@@ -76,13 +80,9 @@ assert_cmd = { workspace = true }
 criterion = { workspace = true }
 dreamvm-test-support = { path = "../dreamvm-test-support" }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
-erly-beam = { workspace = true }
-erly-dist = { workspace = true, features = ["tokio"] }
 erly-epmd = { workspace = true, default-features = false, features = ["tokio"] }
-erly-etf = { workspace = true }
 predicates = { workspace = true }
 rcgen = { workspace = true }
-tokio = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 signal-hook = { workspace = true }

@@ -88,6 +88,16 @@ executable generation around this packer.
   non-macro `Dbgi`) and compact unreferenced `LitT` entries while verifying
   every rewritten `FOR1...BEAM` container via `ParsedBeam::parse_executable` and
   `load_beam_module`.
+- `synthesize_companion_beam`, `write_companion_stubs_to_ebin`, and
+  `pack_application_with_companions` (`src/companion_stubs.rs`) wrap
+  `erly_beam::stub_synth` to synthesize deterministic `.beam` companion stubs
+  for pure-Rust `#[bif]` modules (`[rust] companion_modules` in `dream.toml`),
+  validate them through `dreamvm-core-code`, and register them in `.app`
+  manifests.
+- `discover_beam_artifacts` and `verify_beam_artifacts` (`src/spec_check.rs`)
+  wrap `erly_types_stdlib::beam_check` to perform static cross-module
+  `-spec`/`@spec` and `-behaviour`/`@behaviour` verification and stamp clean
+  modules with `-dreamvm_spec_verified(true)`.
 
 ## Dependencies
 
@@ -98,7 +108,7 @@ executable generation around this packer.
   relocatable `.o` AOT emission, `.beam` structural and lowering validation, and
   application archive limits.
 - `erly-beam` (`disasm`), `erly-release`, `erly-syntax` (`elixir_dbgi`),
-  `erly-etf`, `erly-symbols`, `flate2`, `sha2`, `thiserror`, and `zip`.
+  `erly-types-stdlib` (`beam-check`), `erly-etf`, `erly-symbols`, `flate2`,
   `sha2`, `thiserror`, and `zip`.
 
 ## Verification

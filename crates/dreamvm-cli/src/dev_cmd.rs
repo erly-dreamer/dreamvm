@@ -27,9 +27,10 @@ use dreamvm_host_runtime::Node;
 use dreamvm_host_runtime::core_vm::CoreVm;
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::dev_reload::{
-    DevCompileDiagnostic, DevCrateReloadReport, DevReloadRegistry, ForeignNifClassification,
-    PrecompiledNifDiagnostic, ResourceReloadAction, ServiceReloadAction, build_dev_leaf_cdylib,
-    classify_nif_artifact, discover_leaf_rust_crates, infer_package_from_nif_path,
+    DevCompileDiagnostic, DevCrateReloadReport, DevReloadRegistry, DiscoveredLeafCrate,
+    ForeignNifClassification, PrecompiledNifDiagnostic, ResourceReloadAction, ServiceReloadAction,
+    build_dev_leaf_cdylib, classify_nif_artifact, discover_leaf_rust_crates,
+    infer_package_from_nif_path,
 };
 use erly_symbols::Atom;
 
@@ -2388,6 +2389,7 @@ fn run_beam_outer(
     }
 
     if args.once {
+        let _ = sync_companion_modules_to_dev_ebin(root, &leaves);
         eprintln!(
             "[dreamvm dev] verified {:?} topology at {} ({} leaf Rust crate(s))",
             tool,
@@ -2396,6 +2398,8 @@ fn run_beam_outer(
         );
         return ExitCode::from(EXIT_SUCCESS);
     }
+
+    let companion_ebin = sync_companion_modules_to_dev_ebin(root, &leaves);
 
     // Precompile Gleam / Rebar3 projects before booting the persistent in-process `CoreVm`!
     match tool {
@@ -2448,8 +2452,15 @@ fn run_beam_outer(
             } else {
                 vec!["-S".to_owned(), "mix".to_owned()]
             };
-            let flags =
-                dreamvm_runner::iex_erl_flags_for_bundle(std::mem::take(&mut mix_args), &bundle);
+            let mut flags = Vec::new();
+            if let Some(ref c_ebin) = companion_ebin {
+                flags.push("-pa".to_owned());
+                flags.push(c_ebin.to_string_lossy().into_owned());
+            }
+            flags.extend(dreamvm_runner::iex_erl_flags_for_bundle(
+                std::mem::take(&mut mix_args),
+                &bundle,
+            ));
             dreamvm_runner::run_as_erl_tool_with_bundle("iex", flags, bundle, false)
         }
         BeamBuildTool::Gleam => {
@@ -2474,12 +2485,11 @@ fn run_beam_outer(
             }
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
-        BeamBuildTool::DreamManifest => dreamvm_runner::run_as_erl_tool_with_bundle(
-            "erl",
-            args.runner_args.clone(),
-            bundle,
-            false,
-        ),
+        BeamBuildTool::DreamManifest => {
+            let mut flags = collect_pa_flags_for_ebins(root);
+            flags.extend(args.runner_args.clone());
+            dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
+        }
     };
 
     stop_watcher.store(true, Ordering::Release);
@@ -2489,8 +2499,58 @@ fn run_beam_outer(
     exit
 }
 
+fn sync_companion_modules_to_dev_ebin(
+    root: &Path,
+    leaves: &[DiscoveredLeafCrate],
+) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(root.join("dream.toml")).ok()?;
+    let doc = dreamvm_host_runtime::config::UnifiedDreamToml::parse(&raw).ok()?;
+    let resolved = dreamvm_host_runtime::config::resolve_unified(
+        &dreamvm_host_runtime::config::UnifiedResolveInputs {
+            subcommand: dreamvm_host_runtime::config::SubcommandKind::Dev,
+            cli: Default::default(),
+            env: Default::default(),
+            runtime_file: None,
+            local_file: None,
+            base_file: Some(doc),
+            host_target: None,
+        },
+    )
+    .ok()?;
+    let eff = &resolved.effective;
+    if eff.rust_companion_modules.is_empty() {
+        return None;
+    }
+    let mut crate_roots: Vec<PathBuf> = leaves.iter().map(|l| l.crate_dir.clone()).collect();
+    if let Some(ref rust_manifest) = eff.rust_manifest {
+        let abs = if rust_manifest.is_absolute() {
+            rust_manifest.clone()
+        } else {
+            root.join(rust_manifest)
+        };
+        if let Some(parent) = abs.parent()
+            && !crate_roots.contains(&parent.to_path_buf())
+        {
+            crate_roots.push(parent.to_path_buf());
+        }
+    }
+    let modules = crate::companion_discovery::discover_companion_modules(
+        &eff.rust_companion_modules,
+        &crate_roots,
+    )
+    .ok()?;
+    let companion_ebin = root.join(".dreamvm/companion_ebin");
+    dreamvm_build::write_companion_stubs_to_ebin(&companion_ebin, &modules).ok()?;
+    Some(companion_ebin)
+}
+
 fn collect_pa_flags_for_ebins(root: &Path) -> Vec<String> {
     let mut flags = Vec::new();
+    let companion_ebin = root.join(".dreamvm/companion_ebin");
+    if companion_ebin.is_dir() {
+        flags.push("-pa".to_owned());
+        flags.push(companion_ebin.to_string_lossy().into_owned());
+    }
     for (_app, ebin) in discover_new_dep_ebins(root, &BTreeSet::new()) {
         flags.push("-pa".to_owned());
         flags.push(ebin.to_string_lossy().into_owned());
@@ -2587,9 +2647,10 @@ fn beam_outer_watch_loop(
         let next_rust = snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
         if next_rust != rust_stamps {
             rust_stamps = next_rust;
-            for leaf in discover_leaf_rust_crates(root) {
+            let leaves = discover_leaf_rust_crates(root);
+            for leaf in &leaves {
                 match build_dev_leaf_cdylib(
-                    &leaf,
+                    leaf,
                     &session.dream_crates_dir,
                     &session.work_dir,
                     &session.cargo_target_dir,
@@ -2599,6 +2660,20 @@ fn beam_outer_watch_loop(
                             .registry
                             .load_crate_generation(&leaf.package_name, &cdylib_path)
                         {
+                            if let Some(companion_ebin) =
+                                sync_companion_modules_to_dev_ebin(root, &leaves)
+                                && let Some(live) = session.live_vm_handle()
+                                && let Ok(entries) = std::fs::read_dir(companion_ebin)
+                            {
+                                for entry in entries.flatten() {
+                                    let ep = entry.path();
+                                    if ep.extension().is_some_and(|e| e == "beam")
+                                        && let Ok(bytes) = std::fs::read(&ep)
+                                    {
+                                        let _ = live.node.load_beam_bytes(&bytes);
+                                    }
+                                }
+                            }
                             notify_live_vm_after_rust_reload(session, &leaf.package_name, &report);
                             if let Some(ov) = overlay {
                                 ov.clear();

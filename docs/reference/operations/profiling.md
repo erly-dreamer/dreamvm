@@ -202,10 +202,21 @@ trailing `out`. The separate `exiting` flag selects exit-scheduling events.
 Use session process selectors to configure processes across scheduler homes:
 
 ```erlang
-Session = trace:session_create(my_trace, self(), []),
-Matched = trace:process(Session, existing, true, [call]),
+Session = trace:session_create(my_trace, self(), #{budget => {max_queue, 2000}}),
+Matched = trace:process(Session, existing, true, [call, running_ports]),
 trace:function(Session, {my_module, work, 1}, true, [local]).
 ```
+
+Pass `#{budget => {max_queue, N}}` (or `[{budget, {max_queue, N}}]`) to
+`trace:session_create/3` to drop excess trace events before a slow subscriber's
+mailbox grows unboundedly. Query `trace:info(Session, trace, dropped)` or
+`trace:session_info(Session)` to inspect the dropped count and configured queue
+limit.
+
+For combined BEAM scheduler, process mailbox, and attributed Rust `OriginAlloc`
+heap sampling without configuring trace sessions, run `dreamvm:top/0,1` inside
+the VM or `dreamvm top [--native] [--sort memory|reductions|mailbox]` from the
+CLI.
 
 `existing` changes current processes. `all` also sets the tracing defaults for
 future processes. Both return the number of existing processes affected;

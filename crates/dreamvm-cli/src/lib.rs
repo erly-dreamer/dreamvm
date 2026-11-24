@@ -32,6 +32,8 @@ pub use dreamvm_runner::{
 
 mod bisect_cmd;
 mod build_cmd;
+mod check_cmd;
+mod companion_discovery;
 mod debug_cmd;
 #[doc(hidden)]
 pub mod dev_cmd;
@@ -42,6 +44,7 @@ mod lint_cmd;
 mod mcp_cmd;
 mod new_cmd;
 mod test_sim_cmd;
+mod top_cmd;
 
 #[derive(Parser)]
 #[command(
@@ -66,6 +69,10 @@ enum Command {
     Dev(dev_cmd::DevArgs),
     /// Check native Rust code for DREAM-specific mistakes.
     Lint(lint_cmd::LintArgs),
+    /// Run static cross-module spec and behaviour verification (`--specs`).
+    Check(check_cmd::CheckArgs),
+    /// Inspect live VM processes, schedulers, memory, and native `OriginAlloc` usage.
+    Top(top_cmd::TopArgs),
     /// Debug BEAM and polyglot Rust processes over DAP, deterministic replay, or scoped interrogation verbs.
     Debug(debug_cmd::DebugArgs),
     /// Export crash-frozen incidents into minimized `.sim.cbor` deterministic simulation fixtures.
@@ -135,6 +142,8 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
                 dev_cmd::run(args, bundle)
             }
             Command::Lint(args) => lint_cmd::run(args),
+            Command::Check(args) => check_cmd::run(args),
+            Command::Top(args) => top_cmd::run(args),
             Command::Debug(args) => debug_cmd::dispatch(args),
             Command::Incident(args) => incident_cmd::dispatch(args),
             Command::Bisect(args) => bisect_cmd::dispatch(args),
