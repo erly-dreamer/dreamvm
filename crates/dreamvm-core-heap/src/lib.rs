@@ -424,6 +424,8 @@ pub mod ets_full;
 #[forbid(unsafe_code)]
 pub mod flatmap;
 #[forbid(unsafe_code)]
+pub mod grain_snap;
+#[forbid(unsafe_code)]
 pub mod hamt;
 #[forbid(unsafe_code)]
 pub mod literal_pool;

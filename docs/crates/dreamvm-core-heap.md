@@ -173,6 +173,17 @@ Format (`etf_wire`) wire encoding and decoding.
   multi-fragment messages avoid repeated growth copies), and sliced
   `EtfDecodeCursor` decoding without intermediate `erly_etf::Term` AST
   allocation.
+- **Dual-lane virtual-actor snapshots (`grain_snap`).**
+  `DREAM_GRAIN_SNAP_V1` packs pure-data actor state graphs into a
+  self-contained `[RawWord]` fast lane (evacuating `SPACE_LITERAL` and
+  `SPACE_OLD` subterms into `SPACE_YOUNG`, recording dynamic atoms above
+  `frozen_atom_ceiling`, deduplicating `RefcBin` payloads, and framing with
+  `code_blake3_hash` + Castagnoli `CRC32C`), with automatic `etf_wire`
+  portable fallback for non-fast-lane terms (`HDR_CLOSURE`, `Pid`, `Port`,
+  references, cold handles) and rolling code upgrades. `restore_grain_snapshot_v1`
+  verifies `CRC32C`, word/object boundaries, `SPACE_YOUNG` pointer targets,
+  `RefcBin`/`SubBin` bounds, and atom IDs in safe Rust before materializing
+  into a target `RegionOwner` and re-keying any remapped dynamic-atom maps.
 
 ## Out of scope
 
@@ -224,3 +235,7 @@ Synchronous and sans-I/O.
 - `tests/cold_custody.rs`: last-custody retirement, explicit retire then custody
   drop retiring once, minor/promotion/full GC sweeps, heap drop, heap-to-heap,
   detached-row and read-back carriers, and Rust-holder identity.
+- `tests/grain_snap.rs`: `DREAM_GRAIN_SNAP_V1` fast-lane and `PortableEtf`
+  round-trips, `SPACE_LITERAL`/`SPACE_OLD` evacuation, cross-VM delta-atom
+  remapping across `FlatMap` and `HAMT`, forged/corrupt snapshot rejection, and
+  sub-50 microsecond fast-lane restore latency.
