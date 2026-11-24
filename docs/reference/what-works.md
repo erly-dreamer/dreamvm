@@ -75,8 +75,11 @@ activation; see [Native functions](rust-sdk/native-functions.md).
 The [ported-NIF directory](../../examples/ported-nif/) retains a stock OTP
 Rustler oracle. It is not a current DREAM assembly example. Runtime-installed
 compiled Rust service factories support BEAM callers; see
-[Use Erlang and Rust](../guides/erlang-with-rust.md). Generated native execution
-remains unavailable.
+[Use Erlang and Rust](../guides/erlang-with-rust.md). Bytecode executes with
+Tier-1 and Tier-2 Cranelift JIT compilation by default, and `dreamvm build`
+supports build-time `.text` AOT compilation (`--codegen aot|aot-only|aot-closed`),
+`.rodata` boot snapshots (`--snapshot`), and whole-program `.beam` tree-shaking
+(`--shake=modules|deep`); see [CLI reference](dreamvm-cli.md).
 
 ## Run the checks
 

@@ -139,8 +139,11 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   can establish an in-process full mesh. The facade does not provide sparse or
   dynamic membership, production discovery, or an automatic reconnect loop;
 - multiple embedded VMs share one OS process, allocator, native code, and
-  process-wide host facilities. They provide independent VM state and lifecycle,
-  not hostile-tenant or crash isolation;
+  process-wide host facilities. Configuring a VM with `SandboxedIsolate`
+  enforces per-isolate memory quotas, atom-delta caps, reduction fuel, and
+  default-deny virtual I/O, while hardware side-channel or crash isolation
+  against actively hostile native workloads still requires a separate OS
+  process/VM boundary;
 - filesystem code paths and minimal bundles are load-only unless the embedder
   names applications with `VmConfig::start_application`; OTP and Elixir
   runtime profiles start their base applications automatically;
@@ -181,12 +184,17 @@ claim.
 ## Not currently supported
 
 - General C NIF ABI compatibility.
-- Hostile-tenant isolation inside one process. Separate-process sandboxing and
-  restricted cluster gateways are design work, not current runtime features.
+- Hardware/OS-level hostile-tenant isolation inside one OS process (`SandboxedIsolate`
+  provides memory quotas, fuel preemption, atom-delta bounds, and virtual I/O
+  confinement within one process; untrusted side-channel or crash boundaries
+  still require an OS or hypervisor sandbox).
 - wxErlang and GUI runtime integration.
 
-WASM guests, serverless snapshots, and similar ideas are not supported
-features. Their presence in design notes is not a delivery commitment.
+WebAssembly guest plugins, live mid-flight process checkpoint/restore, and bare-metal
+unikernels are not currently supported features (build-time `.rodata` boot snapshots via
+`dreamvm build --snapshot`, `.text` AOT compilation via `--codegen aot|aot-only|aot-closed`,
+and `.beam` tree-shaking via `--shake=modules|deep` are supported; see
+[CLI reference](dreamvm-cli.md)).
 
 ## Reporting a discrepancy
 

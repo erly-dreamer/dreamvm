@@ -251,7 +251,7 @@ fn run_probe_at_commit(
         resolved_pa.push(wt.worktree_dir.clone());
     }
 
-    // Compile any `.erl` files in `resolved_pa` if `erlc` is available on PATH:
+    // Compile any `.erl` files in `resolved_pa` via DREAM's built-in `erlc` entrypoint:
     let mut temp_ebin: Option<tempfile::TempDir> = None;
     let mut erl_files = Vec::new();
     for p in &resolved_pa {
@@ -272,8 +272,11 @@ fn run_probe_at_commit(
         let Ok(tdir) = tempfile::tempdir() else {
             return ProbeVerdict::Skip("tempdir failed".to_owned());
         };
-        let mut cmd = Command::new("erlc");
-        cmd.arg("-o").arg(tdir.path());
+        let Ok(self_exe) = std::env::current_exe() else {
+            return ProbeVerdict::Skip("current_exe unavailable".to_owned());
+        };
+        let mut cmd = Command::new(self_exe);
+        cmd.arg("erlc").arg("-o").arg(tdir.path());
         for ef in &erl_files {
             cmd.arg(ef);
         }

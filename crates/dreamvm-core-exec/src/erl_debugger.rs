@@ -8,7 +8,7 @@
 //!
 //! The inspection BIFs read another process only while it is suspended. The
 //! target answers them between its turns, like `process_info` from another
-//! process ([`answer_inspection`]), and reports its stop as OTP describes it:
+//! process (`answer_inspection`), and reports its stop as OTP describes it:
 //! the live argument registers (`rp->arity`) and one frame per activation,
 //! oldest first from OTP's `<terminate process normally>` return address.
 

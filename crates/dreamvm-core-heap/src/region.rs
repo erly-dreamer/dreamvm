@@ -4452,10 +4452,9 @@ mod tests {
         assert_eq!(shared_cold.live_count(), 0);
         let _ = shared_cold.drain_finalizers();
 
-        // Compact throughput probe: 64 KiB direct-Young byte list + 16,384 `{ok, Int}` tuples.
+        // Verify 64 KiB direct-Young byte list + 16,384 `{ok, Int}` tuples minor GC evacuation.
         let bench_bytes = vec![b'x'; 65_536];
         let mut bench_heap = RegionOwner::with_capacity(262_144, 64);
-        let t_build = std::time::Instant::now();
         let (mut b_roots, _) = bench_heap
             .with_heap_mut(|heap| {
                 let bl = heap.alloc_byte_list(&bench_bytes);
@@ -4467,15 +4466,8 @@ mod tests {
                 [bl, tlist]
             })
             .unwrap();
-        let build_us = t_build.elapsed().as_secs_f64() * 1e6;
-        let t_gc = std::time::Instant::now();
         let b_stats = bench_heap.collect_minor(&mut b_roots, None);
-        let gc_us = t_gc.elapsed().as_secs_f64() * 1e6;
         assert_eq!(b_stats.copied_young_words, 2 * 65_536 + 5 * 16_384);
-        println!(
-            "[perf-2-gc] 64KiB byte-list + 16k {{ok,Int}} tuples (212,992 words): build={build_us:.1} us, minor_gc={gc_us:.1} us ({:.2} ns/word)",
-            (gc_us * 1e3) / (b_stats.copied_young_words as f64)
-        );
     }
 
     #[test]
