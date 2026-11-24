@@ -84,6 +84,7 @@ pub enum FsFaultKind {
     Eio,
     Eacces,
     CorruptRead,
+    ShortWrite,
 }
 
 impl FsFaultKind {
@@ -94,6 +95,7 @@ impl FsFaultKind {
             "eio" => Some(Self::Eio),
             "eacces" => Some(Self::Eacces),
             "corrupt_read" => Some(Self::CorruptRead),
+            "short_write" => Some(Self::ShortWrite),
             _ => None,
         }
     }
@@ -105,6 +107,7 @@ impl FsFaultKind {
             Self::Eio => "eio",
             Self::Eacces => "eacces",
             Self::CorruptRead => "corrupt_read",
+            Self::ShortWrite => "short_write",
         }
     }
 }
@@ -2326,7 +2329,7 @@ impl MultiNodeSimCluster {
                 .fabric
                 .drain_due_frames(self.virtual_ms, &mut self.trace_digest);
 
-            for _ in 0..32 {
+            for _ in 0..4_096 {
                 let mut any_progress = false;
                 for sim in &mut self.nodes {
                     for shard in &mut sim.shards {
@@ -2358,6 +2361,13 @@ impl MultiNodeSimCluster {
             }
 
             if ready.is_empty() {
+                if self.nodes.iter().any(|sim| {
+                    sim.shards
+                        .iter()
+                        .any(SchedulerShard::has_pending_inbox_work)
+                }) {
+                    continue;
+                }
                 if timer_advances >= max_turns {
                     break;
                 }
@@ -2481,7 +2491,7 @@ impl MultiNodeSimCluster {
                 .fabric
                 .drain_due_frames(self.virtual_ms, &mut self.trace_digest);
 
-            for _ in 0..32 {
+            for _ in 0..4_096 {
                 let mut any_progress = false;
                 for sim in &mut self.nodes {
                     for shard in &mut sim.shards {
@@ -2513,6 +2523,13 @@ impl MultiNodeSimCluster {
             }
 
             if ready.is_empty() {
+                if self.nodes.iter().any(|sim| {
+                    sim.shards
+                        .iter()
+                        .any(SchedulerShard::has_pending_inbox_work)
+                }) {
+                    continue;
+                }
                 if timer_advances >= 256 {
                     return None;
                 }
