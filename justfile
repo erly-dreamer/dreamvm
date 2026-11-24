@@ -3,7 +3,7 @@
 # Tiers. Each answers one question, and `just preflight` composes them.
 #
 # `just integrity` -- are the repo's cross-cutting invariants intact? Layer
-#                     rules, version stamps, BIF duplicates, shim callers,
+#                     rules, version stamps, BIF duplicates,
 #                     toolchain resolution, compat
 #                     matrix, doc links and style, surface inventory, fixture
 #                     provenance, trace oracle. Seconds for the whole set, and
@@ -26,7 +26,7 @@
 #                     prerequisites, nextest +
 #                     doctests, launcher compatibility differential, and
 #                     the full `just gate` integrity set (check-layers,
-#                     check-bif-duplicates, check-shim-callers,
+#                     check-bif-duplicates,
 #                     check-compat-matrix, surface inventory, fixture and trace
 #                     checks, external Rust consumers, and native SDK lints),
 #                     with the ordinary C1 composition exercised in nextest.
@@ -94,7 +94,6 @@ integrity-core: _guard-cargo-target
     sweep_step "corpus status"         'cargo xtask corpus-status --check'
     sweep_step "corpus classification" 'cargo xtask check-corpus-classification'
     sweep_step "BIF duplicates"        'cargo xtask check-bif-duplicates'
-    sweep_step "shim callers"          'cargo xtask check-shim-callers'
     sweep_step "test deadlines"        'cargo xtask check-test-deadlines'
     sweep_step "toolchain resolution"  'cargo xtask check-toolchain-resolution'
     sweep_step "compat matrix"         'cargo xtask check-compat-matrix'

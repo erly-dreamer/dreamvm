@@ -1,8 +1,8 @@
 //! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `lists:keymember/3`,
 //! `lists:keysearch/3`, `lists:subtract/2`, `lists:reverse/1`, and `lists:seq/2,3`.
 
-use dreamvm_core_bif::compat_v1_shim::decline_call;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, lists_key_search};
+use dreamvm_core_bif::yielding::decline_call;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::ets_full::hash_term_exact;
 use dreamvm_core_heap::term_cmp::term_eq_exact;
@@ -520,7 +520,7 @@ pub fn core_bif_link_anchor() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_core_bif::compat_v1_shim::{BifColdOutcome, take_pending_cold_outcome};
+    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
     use dreamvm_core_bif::{CoreBifRegistry, RegionOwnerBifExt};
     use dreamvm_core_heap::RegionOwner;
     use dreamvm_core_heap::ets::EtsRegistry;

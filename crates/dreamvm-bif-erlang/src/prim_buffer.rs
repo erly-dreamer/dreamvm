@@ -12,10 +12,11 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatExceptionSpec, CompatNativeCall, CompatOutcome, CompatTermRef,
-};
+use dreamvm_core_bif::registry::CoreBifEnv;
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::region::{TrackedBinBox, alloc_tracked_bin_box};
+use dreamvm_core_word::RawWord;
 
 /// Coalesce small writes up to this byte capacity before flushing to a segment.
 const COALESCE_LIMIT: usize = 4096;
@@ -163,18 +164,23 @@ pub(crate) fn rehydrate_prim_buffer(
     )
 }
 
-fn with_queue<R>(buffer: Option<CompatTermRef<'_>>, f: impl FnOnce(&mut Queue) -> R) -> Option<R> {
-    buffer?.with_resource::<PrimBuffer, _>(|buffer| f(&mut buffer.queue()))
+fn with_queue<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    buffer: Option<RawWord>,
+    f: impl FnOnce(&mut Queue) -> R,
+) -> Option<R> {
+    let arc = env.get_resource_arc::<PrimBuffer>(buffer?)?;
+    Some(f(&mut arc.queue()))
 }
 
-fn byte_count(term: Option<CompatTermRef<'_>>) -> Option<usize> {
-    term?.as_u64().and_then(|v| usize::try_from(v).ok())
+fn byte_count(env: &CoreBifEnv<'_, '_, '_>, term: Option<RawWord>) -> Option<usize> {
+    env.as_u64(term?).and_then(|v| usize::try_from(v).ok())
 }
 
 /// Validates a complete proper list of whole-byte binaries before mutating the
 /// buffer queue. Aligned off-heap binaries are shared zero-copy; heap and
 /// bit-offset binaries are packed into one shared backing.
-fn inspect_iovec(list: CompatTermRef<'_>) -> Option<IoVec> {
+fn inspect_iovec(env: &mut CoreBifEnv<'_, '_, '_>, list: RawWord) -> Option<IoVec> {
     enum Pending {
         Shared(Arc<TrackedBinBox>, Range<usize>),
         Copied(Range<usize>),
@@ -183,17 +189,17 @@ fn inspect_iovec(list: CompatTermRef<'_>) -> Option<IoVec> {
     let mut copied = Vec::new();
     let mut size = 0usize;
     let mut rest = list;
-    while let Some((head, tail)) = rest.list_head_tail() {
-        let bits = head.bit_size()?;
+    while let Some((head, tail)) = env.as_cons(rest) {
+        let bits = env.bit_size(head)?;
         if bits % 8 != 0 {
             return None;
         }
         if bits != 0 {
-            if let Some((backing, window)) = head.shared_refc_window() {
+            if let Some((backing, window)) = env.shared_refc_window(head) {
                 size += window.len();
                 pending.push(Pending::Shared(backing, window));
             } else {
-                let bytes = head.copy_aligned_bitstring_bytes()?;
+                let bytes = env.copy_aligned_bitstring_bytes(head)?;
                 size += bytes.len();
                 let start = copied.len();
                 copied.extend_from_slice(&bytes);
@@ -220,32 +226,34 @@ fn inspect_iovec(list: CompatTermRef<'_>) -> Option<IoVec> {
 }
 
 pub(crate) fn impl_prim_buffer_new_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_built(|b| {
-        b.resource(PrimBuffer {
-            queue: Mutex::new(Queue::default()),
-            external_lock: AtomicBool::new(false),
-        })
-    })
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let w = env.alloc_resource(PrimBuffer {
+        queue: Mutex::new(Queue::default()),
+        external_lock: AtomicBool::new(false),
+    });
+    env.ret_raw(w)
 }
 
 pub(crate) fn impl_prim_buffer_size_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    match with_queue(args.get(0), |queue| queue.size()) {
-        Some(size) => call.return_u64(size as u64),
-        None => call.raise(CompatExceptionSpec::Badarg),
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    match with_queue(env, args.first().map(|v| v.raw()), |queue| queue.size()) {
+        Some(size) => {
+            let w = env.alloc_u64(size as u64);
+            env.ret_raw(w)
+        }
+        None => BifRet::err(BifErr::BadArg),
     }
 }
 
 pub(crate) fn impl_prim_buffer_peek_head_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let head = with_queue(args.get(0), |queue| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let head = with_queue(env, args.first().map(|v| v.raw()), |queue| {
         queue.flush_accumulator();
         queue
             .segments
@@ -253,19 +261,22 @@ pub(crate) fn impl_prim_buffer_peek_head_1<'call>(
             .map(|head| (Arc::clone(&head.backing), head.window.clone()))
     });
     let Some(Some((backing, window))) = head else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_built(|b| b.shared_binary_window(backing, window))
+    match env.alloc_shared_binary_window(backing, window) {
+        Ok(w) => env.ret_raw(w),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(count) = byte_count(args.get(1)) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(count) = byte_count(env, args.get(1).map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let read = with_queue(args.get(0), |queue| {
+    let read = with_queue(env, args.first().map(|v| v.raw()), |queue| {
         queue.flush_accumulator();
         (count <= queue.queued).then(|| {
             let bytes = queue.copy_front(count);
@@ -274,35 +285,36 @@ pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
         })
     });
     match read {
-        Some(Some(bytes)) => call.return_bytes(&bytes),
-        _ => call.raise(CompatExceptionSpec::Badarg),
+        Some(Some(bytes)) => env.ret_bytes(&bytes),
+        _ => BifRet::err(BifErr::BadArg),
     }
 }
 
 pub(crate) fn impl_prim_buffer_write_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let (Some(buffer), Some(list)) = (args.get(0), args.get(1)) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(buffer), Some(list)) = (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(iovec) = inspect_iovec(list) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(iovec) = inspect_iovec(env, list) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    if with_queue(Some(buffer), |queue| queue.write(iovec)).is_none() {
-        return call.raise(CompatExceptionSpec::Badarg);
+    if with_queue(env, Some(buffer), |queue| queue.write(iovec)).is_none() {
+        return BifRet::err(BifErr::BadArg);
     }
-    call.return_atom_str("ok")
+    env.ret_atom_str("ok")
 }
 
 pub(crate) fn impl_prim_buffer_skip_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(count) = byte_count(args.get(1)) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(count) = byte_count(env, args.get(1).map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let skipped = with_queue(args.get(0), |queue| {
+    let skipped = with_queue(env, args.first().map(|v| v.raw()), |queue| {
         queue.flush_accumulator();
         let fits = count <= queue.queued;
         if fits {
@@ -311,73 +323,77 @@ pub(crate) fn impl_prim_buffer_skip_2<'call>(
         fits
     });
     if skipped == Some(true) {
-        call.return_atom_str("ok")
+        env.ret_atom_str("ok")
     } else {
-        call.raise(CompatExceptionSpec::Badarg)
+        BifRet::err(BifErr::BadArg)
     }
 }
 
 pub(crate) fn impl_prim_buffer_find_byte_index_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(needle) = args
         .get(1)
-        .and_then(|t| t.as_i64())
+        .and_then(|t| env.as_i64(t.raw()))
         .and_then(|v| i32::try_from(v).ok())
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    let found = with_queue(args.get(0), |queue| {
+    let found = with_queue(env, args.first().map(|v| v.raw()), |queue| {
         queue.flush_accumulator();
         u8::try_from(needle).ok().map(|needle| queue.find(needle))
     });
     match found {
-        Some(Some(Some(index))) => call.return_built(|b| {
-            let ok = b.atom_str("ok")?;
-            let index = b.u64(index as u64)?;
-            b.tuple(&[ok, index])
-        }),
-        Some(Some(None)) => call.return_atom_str("not_found"),
-        _ => call.raise(CompatExceptionSpec::Badarg),
+        Some(Some(Some(index))) => {
+            let idx = env.alloc_u64(index as u64);
+            env.ret_ok_tuple(idx)
+        }
+        Some(Some(None)) => env.ret_atom_str("not_found"),
+        _ => BifRet::err(BifErr::BadArg),
     }
 }
 
 pub(crate) fn impl_prim_buffer_try_lock_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let acquired = args.get(0).and_then(|t| {
-        t.with_resource::<PrimBuffer, _>(|buffer| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let acquired = args
+        .first()
+        .and_then(|t| env.get_resource_arc::<PrimBuffer>(t.raw()))
+        .map(|buffer| {
             buffer
                 .external_lock
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
-        })
-    });
+        });
     match acquired {
-        Some(true) => call.return_atom_str("acquired"),
-        Some(false) => call.return_atom_str("busy"),
-        None => call.raise(CompatExceptionSpec::Badarg),
+        Some(true) => env.ret_atom_str("acquired"),
+        Some(false) => env.ret_atom_str("busy"),
+        None => BifRet::err(BifErr::BadArg),
     }
 }
 
 pub(crate) fn impl_prim_buffer_unlock_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let released = args.get(0).and_then(|t| {
-        t.with_resource::<PrimBuffer, _>(|buffer| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let released = args
+        .first()
+        .and_then(|t| env.get_resource_arc::<PrimBuffer>(t.raw()))
+        .map(|buffer| {
             buffer
                 .external_lock
                 .compare_exchange(true, false, Ordering::Release, Ordering::Relaxed)
                 .is_ok()
-        })
-    });
+        });
     match released {
-        Some(true) => call.return_atom_str("ok"),
-        Some(false) => call.raise(CompatExceptionSpec::ErrorName("lock_order_violation")),
-        None => call.raise(CompatExceptionSpec::Badarg),
+        Some(true) => env.ret_atom_str("ok"),
+        Some(false) => raise_cold_raw(
+            ExcClass::Error,
+            RawWord::atom(env.atoms.intern("lock_order_violation")),
+        ),
+        None => BifRet::err(BifErr::BadArg),
     }
 }
 

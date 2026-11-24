@@ -1,4 +1,4 @@
-error: #[bif] requires a BifCtx/CoreBifEnv -> BifRet or CompatNativeCall -> CompatOutcome callback
+error: #[bif] requires a BifCtx/CoreBifEnv -> BifRet callback
  --> tests/compile_fail/owning_signature.rs:6:1
   |
 6 | fn owning(value: u32) -> u32 {

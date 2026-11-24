@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use dreamvm_core_bif::BifCtx;
 use dreamvm_core_bif::BifErr;
-use dreamvm_core_bif::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, LiveExports};
+use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, LiveExports};
 use dreamvm_core_heap::cold_resources::{ColdResourceTable, SharedColdResourceTable};
 use dreamvm_core_heap::etf_wire::{
     DecodeSlice, DetachedEtfSlab, EtfContext, EtfDecodeCursor, ExportEntries, VmIdentity,

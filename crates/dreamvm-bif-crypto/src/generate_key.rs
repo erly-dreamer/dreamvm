@@ -219,13 +219,19 @@ pub(crate) fn generate_evp_key(
             Ok((pair.public_key().as_ref().to_vec(), seed))
         }
         "mlkem512" | "mlkem768" | "mlkem1024" => {
-            #[allow(deprecated)]
+            #[expect(
+                deprecated,
+                reason = "OTP crypto:generate_key returns FIPS 203 expanded private keys; ml-kem 0.3 has no non-deprecated expanded-key encoder"
+            )]
             use ml_kem::ExpandedKeyEncoding;
             use ml_kem::kem::{Kem, KeyExport};
             macro_rules! generate {
                 ($kem:ty) => {{
                     let (private, public) = <$kem>::generate_keypair();
-                    #[allow(deprecated)]
+                    #[expect(
+                        deprecated,
+                        reason = "OTP crypto:generate_key returns FIPS 203 expanded private keys"
+                    )]
                     let private = private.to_expanded_bytes().to_vec();
                     Ok((public.to_bytes().to_vec(), private))
                 }};
@@ -243,7 +249,10 @@ pub(crate) fn generate_evp_key(
                 ($params:ty) => {{
                     let private = SigningKey::<$params>::generate();
                     let public = private.verifying_key().encode().to_vec();
-                    #[allow(deprecated)]
+                    #[expect(
+                        deprecated,
+                        reason = "OTP crypto:generate_key returns FIPS 204 expanded ML-DSA private keys; ml-dsa 0.1 has no non-deprecated expanded encoder"
+                    )]
                     let private = private.expanded_key().to_expanded().to_vec();
                     Ok((public, private))
                 }};

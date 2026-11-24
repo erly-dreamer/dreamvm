@@ -18,7 +18,7 @@ lives beside the layer map in `check_layers.rs`.
 
 It links `dreamvm-core-bif`, `dreamvm-ets`, and pure BIF crates as direct
 dependencies so the registry integrity checks (`check-bif-duplicates`,
-`check-shim-callers`, `check-compat-matrix`) can walk the inventory-collected
+`check-compat-matrix`) can walk the inventory-collected
 `CoreBifRegistration` entries alongside source AST `#[bif]` attributes. It
 consumes `cargo_metadata` to read the workspace dependency graph for layer
 enforcement.
@@ -42,9 +42,6 @@ Layer + integrity gates (wired into `just gate`):
   production registrations. Flag core-exec or core-bif intercepted MFAs that
   are also in the BIF table without an `// #[interp_override_ok]`
   acknowledgement.
-- `check-shim-callers`: report any direct `bif_*_shim` call outside
-  registry field initialisers, the macro crate, and test files (the
-  correct cross-BIF pattern is `bif_X_inner`).
 - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md`
   against the BIF, core execution (`dreamvm-core-exec` and `dreamvm-core-bif`),
   and built-in native hosted-child inventories:
@@ -443,7 +440,7 @@ baseline without measuring anything more.
   enforces both the upward-edge rule and same-layer DAG acyclicity;
   every workspace crate is in `layer_map` or the excluded set
   (verified by a unit test).
-- The integrity gates (`check-bif-duplicates`, `check-shim-callers`,
+- The integrity gates (`check-bif-duplicates`,
   `check-compat-matrix`, `check-doc-style`, `check-fixture-provenance`) are
   wired into `just gate` AND `just preflight`, so a green preflight implies a
   green gate set.

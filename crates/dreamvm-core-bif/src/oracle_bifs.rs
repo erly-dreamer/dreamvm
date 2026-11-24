@@ -3270,7 +3270,7 @@ struct CharactersToUtf8 {
     out_buf: Vec<u8>,
 }
 
-impl crate::compat_v1_shim::CoreYieldingBif for CharactersToUtf8 {
+impl crate::yielding::CoreYieldingBif for CharactersToUtf8 {
     fn step(
         &mut self,
         ctx: &mut crate::BifCtx<'_>,
@@ -3278,8 +3278,8 @@ impl crate::compat_v1_shim::CoreYieldingBif for CharactersToUtf8 {
         _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
         roots: &mut dreamvm_core_heap::ProcWordVec,
         reductions_budget: u32,
-    ) -> crate::compat_v1_shim::CoreYieldStep {
-        use crate::compat_v1_shim::CoreYieldStep;
+    ) -> crate::yielding::CoreYieldStep {
+        use crate::yielding::CoreYieldStep;
 
         let max_elems = (reductions_budget.max(1) as usize) << UNICODE_ELEMENTS_PER_RED_SHIFT;
         let (step, processed) =
@@ -3385,10 +3385,7 @@ fn characters_to_utf8_streamed<'call>(
             if extra > 0 {
                 env.ctx.charge_work(extra);
             }
-            crate::compat_v1_shim::yield_core_bif(
-                Box::new(CharactersToUtf8 { in_enc, out_buf }),
-                roots,
-            )
+            crate::yielding::yield_core_bif(Box::new(CharactersToUtf8 { in_enc, out_buf }), roots)
         }
         Utf8ChunkStep::BadArg => BifRet::err(BifErr::BadArg),
         Utf8ChunkStep::Error(rest) => {

@@ -8,7 +8,7 @@
 //! - Synchronous nonblocking `socket2` fast paths writing `{ok, ...}` / `ok` / `{error, Posix}`
 //!   and `<= 64 B` `HeapBin` / `> 64 B` zero-copy `RefcBin` straight into `BifCtx<'call>`,
 //! - `WouldBlock` cold trap seam stashing `CoreTrapIoDescriptor` (fd, handle, interest,
-//!   timeout_ms, op) and returning `CompatOutcome::cold_bif_ret()` (`0x67D` in `%rax`),
+//!   timeout_ms, op) and returning `BifRet::cold_outcome()` (`0x77D` in `%rax`),
 //! - Two-word `HDR_COLD_HANDLE` socket handles with lock-free drop-outside-mutex cleanup and
 //!   explicit per-instance [`CoreSocketCounters`] (never global `OriginAlloc::live_bytes()`),
 //! - Explicit `TAG_OVERFLOW`, `HDR_BIG_INT`, and `MAX_*` `SystemLimit` guards before `Vec` allocs.
@@ -22,7 +22,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
-use dreamvm_core_bif::compat_v1_shim::{CompatOutcome, ExcClass, raise_cold_raw};
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
     RegionOwnerBifExt,
@@ -109,7 +109,7 @@ pub enum CoreIoOp {
 }
 
 /// Compact non-boxing `TrapIo` descriptor stashed in TLS when nonblocking socket I/O
-/// returns `WouldBlock` and the entrypoint returns `CompatOutcome::cold_bif_ret()` (`0x67D`).
+/// returns `WouldBlock` and the entrypoint returns `BifRet::cold_outcome()` (`0x77D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreTrapIoDescriptor {
     /// Operation that parked.
@@ -3104,7 +3104,7 @@ fn handle_socket_would_block<'call>(
     // OTP 29 `prim_socket` NIFs return bare atom `select` whenever a real `SelectRef`
     // (`HDR_LOCAL_REF`) was supplied, registering a select waiter that delivers
     // `{'$socket', {'$socket', Sock}, select, SelectRef}` on readiness.
-    // Direct `nowait` micro-core callers continue receiving `0x67D` (`CompatOutcome::cold_bif_ret()`).
+    // Direct `nowait` micro-core callers continue receiving `0x77D` (`BifRet::cold_outcome()`).
     if let Some(ref_id) = select_ref {
         if !res.register_select(CorePendingSelect {
             caller_pid: env.self_pid,
@@ -3118,7 +3118,7 @@ fn handle_socket_would_block<'call>(
         reg.wake_reactor();
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("select"))))
     } else {
-        CompatOutcome::cold_bif_ret()
+        BifRet::cold_outcome()
     }
 }
 

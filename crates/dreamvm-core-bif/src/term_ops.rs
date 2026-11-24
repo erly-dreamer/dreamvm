@@ -1,0 +1,1057 @@
+#![forbid(unsafe_code)]
+
+//! Direct `CoreBifEnv` / `RawWord` term inspection and heap construction helpers.
+//!
+//! Provides `#![forbid(unsafe_code)]` term decoding and allocation directly over
+//! [`CoreBifEnv`] and [`HeapMut`].
+
+use core::any::Any;
+use core::hint::cold_path;
+use core::ops::{Deref, Range};
+use std::sync::Arc;
+
+use dreamvm_core_heap::bigint::{
+    bigint_to_f64_in_heap, from_i64, from_sign_and_limbs, from_u64, is_integer_in_heap,
+    to_i64_in_heap,
+};
+use dreamvm_core_heap::binary::{
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
+    extract_otp_bitstring_raw, try_alloc_binary_raw,
+};
+use dreamvm_core_heap::cold_resources::{
+    ColdHandleId, ColdKind, ResourceArc, ResourceDtor, alloc_cold_handle_in_heap,
+    read_cold_handle_in_heap,
+};
+use dreamvm_core_heap::compare::{beam_cmp_in_heap_with_atom_table, beam_eq_exact_in_heap};
+use dreamvm_core_heap::etf_wire::collect_map_pairs_iter;
+use dreamvm_core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
+    alloc_flatmap_with_descriptor_raw,
+};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_head_size, hamt_insert_raw};
+use dreamvm_core_heap::region::{
+    BinBacking, HeapMut, OffHeapBinTable, TrackedBinBox, compute_flatmap_flags,
+};
+use dreamvm_core_word::{
+    ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP,
+    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord,
+    SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+};
+
+use crate::registry::CoreBifEnv;
+use crate::{BifErr, BifRet, BifVal};
+
+/// Maximum binary allocation accepted by native builders (`256 MiB`).
+pub const MAX_BINARY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum container (list / map) length accepted by native builders (`16M` entries).
+pub const MAX_CONTAINER_LEN: usize = 16 * 1024 * 1024;
+
+/// Maximum tuple arity accepted by native builders (`16M` elements, matching OTP).
+pub const MAX_TUPLE_ARITY: usize = 16 * 1024 * 1024;
+
+/// Maximum `BigInt` limb count (`~128 MiB`, matching `dreamvm-core-heap::bigint`).
+pub const MAX_BIGINT_LIMBS: usize = 1 << 24;
+
+/// Maximum atom character length per OTP specification.
+pub const MAX_ATOM_CHARS: usize = 255;
+
+#[inline(always)]
+pub const fn exceeds_atom_char_limit(name: &str) -> bool {
+    name.len() > MAX_ATOM_CHARS
+}
+
+#[inline(always)]
+const fn is_immediate_word(w: RawWord) -> bool {
+    (w.0 & 0b110) == 0
+}
+
+#[inline(always)]
+const fn is_cons_word(w: RawWord) -> bool {
+    let t = w.0 & TAG_MASK;
+    t == TAG_CONS || (t == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
+}
+
+#[inline(always)]
+const fn is_tuple_word(w: RawWord) -> bool {
+    let t = w.0 & TAG_MASK;
+    t == TAG_TUPLE || (t == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_TUPLE)
+}
+
+#[inline(always)]
+fn exceeds_char_limit(s: &str, max_chars: usize) -> bool {
+    s.len() > max_chars && s.chars().nth(max_chars).is_some()
+}
+
+#[inline(always)]
+fn sub_or_match_window(hdr: u64, tail: &[RawWord]) -> Option<(RawWord, usize, u8, usize, u8)> {
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_SUB_BIN => {
+            let sub = tail.get(..4)?;
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            Some((
+                sub[1],
+                sub[2].0 as usize,
+                bit_off_rem,
+                sub[3].0 as usize,
+                bit_len_rem,
+            ))
+        }
+        HDR_MATCH_CTX => {
+            let mc = tail.get(..4)?;
+            let bit_off = mc[2].0;
+            let bit_lim = mc[3].0;
+            let bit_rem = bit_lim.checked_sub(bit_off)?;
+            Some((
+                mc[1],
+                (bit_off >> 3) as usize,
+                (bit_off & 7) as u8,
+                (bit_rem >> 3) as usize,
+                (bit_rem & 7) as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn unpack_heap_bin_inline(
+    words: &[RawWord],
+    byte_off: usize,
+    byte_len: usize,
+) -> Option<[u8; ON_HEAP_BIN_LIMIT]> {
+    if byte_len > ON_HEAP_BIN_LIMIT {
+        return None;
+    }
+    let mut out = [0u8; ON_HEAP_BIN_LIMIT];
+    for (i, dst) in out.iter_mut().take(byte_len).enumerate() {
+        let abs = byte_off + i;
+        let w = words.get(abs >> 3)?.0;
+        *dst = ((w >> ((abs & 7) * 8)) & 0xFF) as u8;
+    }
+    Some(out)
+}
+
+fn unpack_heap_bin_words(words: &[RawWord], byte_off: usize, byte_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(byte_len);
+    for i in 0..byte_len {
+        let abs = byte_off + i;
+        let w = words.get(abs >> 3)?.0;
+        out.push(((w >> ((abs & 7) * 8)) & 0xFF) as u8);
+    }
+    Some(out)
+}
+
+fn freeze_or_clone_refc(
+    bins: &mut OffHeapBinTable,
+    bin_id: u32,
+    total_len: usize,
+) -> Option<Arc<TrackedBinBox>> {
+    let slot = bins.slots.get(bin_id as usize)?;
+    match slot.backing.as_ref()? {
+        BinBacking::Shared(arc) => (total_len <= arc.len()).then(|| Arc::clone(arc)),
+        BinBacking::Writable(_) => bins.freeze_to_shared(bin_id, total_len),
+    }
+}
+
+fn read_root_byte(heap: &HeapMut<'_>, orig_word: RawWord, abs_byte: usize) -> Option<u8> {
+    let tail = heap.object_tail(orig_word, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let total = RawWord::header_payload(hdr);
+            if abs_byte >= total {
+                return None;
+            }
+            let w = tail.get(1 + (abs_byte >> 3))?.0;
+            Some(((w >> ((abs_byte & 7) * 8)) & 0xFF) as u8)
+        }
+        HDR_REFC_BIN => {
+            let total = RawWord::header_payload(hdr);
+            if abs_byte >= total {
+                return None;
+            }
+            let bin_id = tail.get(1)?.0 as u32;
+            heap.bins.get_slice(bin_id, total)?.get(abs_byte).copied()
+        }
+        _ => None,
+    }
+}
+
+fn extract_unaligned_whole_bytes(
+    heap: &HeapMut<'_>,
+    orig: RawWord,
+    byte_off: usize,
+    bit_off_rem: u8,
+    byte_len: usize,
+) -> Option<Vec<u8>> {
+    if byte_len == 0 {
+        return Some(Vec::new());
+    }
+    let base_bit = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
+    let mut out = Vec::with_capacity(byte_len);
+    for byte_i in 0..byte_len {
+        let bit_start = base_bit + byte_i * 8;
+        let mut acc = 0u8;
+        for b in 0..8 {
+            let abs_bit = bit_start + b;
+            let src_byte = read_root_byte(heap, orig, abs_bit >> 3)?;
+            let bit = (src_byte >> (7 - (abs_bit & 7))) & 1;
+            acc = (acc << 1) | bit;
+        }
+        out.push(acc);
+    }
+    Some(out)
+}
+
+/// Zero-copy view over byte-aligned BEAM binary or bitstring bytes.
+pub enum AlignedBytes {
+    Inline {
+        buf: [u8; ON_HEAP_BIN_LIMIT],
+        len: usize,
+    },
+    Shared {
+        arc: Arc<TrackedBinBox>,
+        range: Range<usize>,
+    },
+    Owned(Vec<u8>),
+}
+
+impl AlignedBytes {
+    #[inline(always)]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Shared { arc, range } => &arc[range.clone()],
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn subslice_range(&self, sub: &[u8]) -> Option<Range<usize>> {
+        self.as_slice().subslice_range(sub).map(|r| r.start..r.end)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { buf, len } => buf[..len].to_vec(),
+            Self::Shared { arc, range } => arc[range].to_vec(),
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+impl Deref for AlignedBytes {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// List visit element emitted by [`CoreBifEnv::visit_list`].
+pub enum ListItem {
+    Element(RawWord),
+    ImproperTail(RawWord),
+}
+
+#[inline]
+pub fn alloc_tuple_in_heap(heap: &mut HeapMut<'_>, elems: &[RawWord]) -> RawWord {
+    if elems.is_empty() {
+        return RawWord::EMPTY_TUPLE;
+    }
+    let need = 1 + elems.len();
+    let top = heap.young_top;
+    if let Some(dst) = heap.young.get_mut(top..top + need) {
+        dst[0] = RawWord::tuple_header(elems.len());
+        dst[1..].copy_from_slice(elems);
+        heap.young_top = top + need;
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
+    } else {
+        heap.overflow_mut().alloc_tuple(elems)
+    }
+}
+
+pub fn build_map_from_unique_pairs(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    mut pairs: Vec<(RawWord, RawWord)>,
+) -> Result<RawWord, BifErr> {
+    if pairs.len() <= MAX_FLATMAP_ARITY {
+        let all_imm = pairs.iter().all(|(k, _)| is_immediate_word(*k));
+        if all_imm {
+            return alloc_flatmap_pairs_raw(heap, &pairs).map_err(BifErr::from_heap_err);
+        }
+        if pairs.iter().all(|(k, _)| k.is_atom()) {
+            pairs.sort_unstable_by_key(|(k, _)| k.0);
+        } else {
+            pairs.sort_by(|(ka, _), (kb, _)| {
+                beam_cmp_in_heap_with_atom_table(heap, Some(atoms), *ka, *kb, true)
+            });
+        }
+        let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
+        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
+        let flags = compute_flatmap_flags(&keys);
+        let kt_word = alloc_flatmap_keys(heap, &keys);
+        return alloc_flatmap_with_descriptor_raw(heap, flags, kt_word, &vals)
+            .map_err(BifErr::from_heap_err);
+    }
+
+    let mut map = alloc_empty_hamt_raw(heap);
+    for (k, v) in pairs {
+        map = hamt_insert_raw(heap, map, k, v).map_err(BifErr::from_heap_err)?;
+    }
+    Ok(map)
+}
+
+impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
+    #[inline]
+    pub fn atom_str(&self, raw: RawWord) -> Option<String> {
+        let id = raw.as_atom()?;
+        self.atoms.resolve(id)
+    }
+
+    #[inline]
+    pub fn is_atom_str(&self, raw: RawWord, expected: &str) -> bool {
+        let Some(id) = raw.as_atom() else {
+            return false;
+        };
+        self.atoms
+            .with_read_slice(|slice| slice.get(id as usize).is_some_and(|s| s == expected))
+    }
+
+    #[inline]
+    pub fn intern_atom(&self, name: &str) -> Result<RawWord, BifErr> {
+        if exceeds_char_limit(name, MAX_ATOM_CHARS) {
+            return Err(BifErr::SystemLimit);
+        }
+        Ok(RawWord::atom(self.atoms.intern(name)))
+    }
+
+    #[inline(always)]
+    pub fn as_i64(&self, raw: RawWord) -> Option<i64> {
+        if let Some(v) = raw.as_small() {
+            return Some(v);
+        }
+        to_i64_in_heap(&self.ctx.heap, raw)
+    }
+
+    #[inline(always)]
+    pub fn as_isize(&self, raw: RawWord) -> Option<isize> {
+        self.as_i64(raw).and_then(|v| isize::try_from(v).ok())
+    }
+
+    #[inline]
+    pub fn as_u64(&self, raw: RawWord) -> Option<u64> {
+        if let Some(v) = raw.as_small() {
+            return u64::try_from(v).ok();
+        }
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT
+            || RawWord::big_int_is_negative(hdr)
+            || RawWord::header_payload(hdr) != 1
+        {
+            return None;
+        }
+        tail.get(1).map(|w| w.0)
+    }
+
+    #[inline]
+    pub fn as_integer_sign_magnitude(&self, raw: RawWord) -> Option<(bool, Vec<u64>)> {
+        if let Some(v) = raw.as_small() {
+            if v == 0 {
+                return Some((false, Vec::new()));
+            }
+            return Some((v < 0, vec![v.unsigned_abs()]));
+        }
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+            return None;
+        }
+        let len = RawWord::header_payload(hdr);
+        if len == 0 {
+            return None;
+        }
+        let limbs_slice = tail.get(1..1 + len)?;
+        if limbs_slice.last().is_none_or(|w| w.0 == 0) {
+            return None;
+        }
+        let limbs: Vec<u64> = limbs_slice.iter().map(|w| w.0).collect();
+        Some((RawWord::big_int_is_negative(hdr), limbs))
+    }
+
+    #[inline]
+    pub fn as_f64(&self, raw: RawWord) -> Option<f64> {
+        if is_immediate_word(raw) || is_cons_word(raw) || is_tuple_word(raw) {
+            return None;
+        }
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_FLOAT {
+            return None;
+        }
+        let val = f64::from_bits(tail.get(1)?.0);
+        val.is_finite().then_some(val)
+    }
+
+    #[inline]
+    pub fn as_number_f64(&self, raw: RawWord) -> Option<f64> {
+        if let Some(f) = self.as_f64(raw) {
+            return Some(f);
+        }
+        bigint_to_f64_in_heap(&self.ctx.heap, raw).ok().flatten()
+    }
+
+    #[inline(always)]
+    pub fn is_integer(&self, raw: RawWord) -> bool {
+        if raw.as_small().is_some() {
+            return true;
+        }
+        is_integer_in_heap(&self.ctx.heap, raw)
+    }
+
+    #[inline(always)]
+    pub fn is_pid(&self, raw: RawWord) -> bool {
+        if (raw.0 & IMM_BYTE_MASK) == IMM_PID_TAG {
+            return true;
+        }
+        let Some(tail) = self.ctx.heap.object_tail(raw, TAG_BOXED) else {
+            return false;
+        };
+        let Some(&hdr) = tail.first() else {
+            return false;
+        };
+        (hdr.0 & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID && ((hdr.0 >> 7) & 0b11) == 0
+    }
+
+    #[inline(always)]
+    pub fn is_map(&self, raw: RawWord) -> bool {
+        let Some(tail) = self.ctx.heap.object_tail(raw, TAG_BOXED) else {
+            return false;
+        };
+        let Some(&hdr) = tail.first() else {
+            return false;
+        };
+        matches!(hdr.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE)
+    }
+
+    #[inline]
+    pub fn is_binary(&self, raw: RawWord) -> bool {
+        let Some(tail) = self.ctx.heap.object_tail(raw, TAG_BOXED) else {
+            return false;
+        };
+        let Some(&hdr_w) = tail.first() else {
+            return false;
+        };
+        let hdr = hdr_w.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN | HDR_REFC_BIN => true,
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                sub_or_match_window(hdr, tail).is_some_and(|(_, _, _, _, rem)| rem == 0)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn local_ref_id(&self, raw: RawWord) -> Option<u64> {
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let [header, id, ..] = tail else {
+            return None;
+        };
+        ((header.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF).then_some(id.0)
+    }
+
+    #[inline]
+    pub fn is_port(&self, raw: RawWord) -> bool {
+        if (raw.0 & IMM_BYTE_MASK) == IMM_PORT_TAG {
+            return true;
+        }
+        let Some(tail) = self.ctx.heap.object_tail(raw, TAG_BOXED) else {
+            return false;
+        };
+        let Some(&hdr) = tail.first() else {
+            return false;
+        };
+        (hdr.0 & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID && ((hdr.0 >> 7) & 0b11) == 1
+    }
+
+    #[inline]
+    pub fn tuple_elements(&self, raw: RawWord) -> Option<&[RawWord]> {
+        if raw.0 == EMPTY_TUPLE_RAW {
+            return Some(&[]);
+        }
+        let tail = self.ctx.heap.object_tail(raw, TAG_TUPLE)?;
+        let hdr = tail.first()?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return None;
+        }
+        let arity = RawWord::header_payload(hdr);
+        tail.get(1..1 + arity)
+    }
+
+    #[inline]
+    pub fn tuple_len(&self, raw: RawWord) -> Option<usize> {
+        self.tuple_elements(raw).map(<[RawWord]>::len)
+    }
+
+    #[inline]
+    pub fn tuple_element(&self, raw: RawWord, index: usize) -> Option<RawWord> {
+        self.tuple_elements(raw)?.get(index).copied()
+    }
+
+    #[inline(always)]
+    pub fn as_cons(&self, raw: RawWord) -> Option<(RawWord, RawWord)> {
+        let pair = self.ctx.heap.object_tail(raw, TAG_CONS)?.get(..2)?;
+        Some((pair[0], pair[1]))
+    }
+
+    pub fn try_fold_list<Acc, E>(
+        &self,
+        mut cur: RawWord,
+        mut acc: Acc,
+        mut f: impl FnMut(Acc, RawWord) -> Result<Acc, E>,
+    ) -> Result<Option<Acc>, E> {
+        loop {
+            if cur.is_nil() {
+                return Ok(Some(acc));
+            }
+            let Some((head, tail)) = self.as_cons(cur) else {
+                return Ok(None);
+            };
+            acc = f(acc, head)?;
+            cur = tail;
+        }
+    }
+
+    pub fn visit_list(
+        &self,
+        mut cur: RawWord,
+        element_limit: usize,
+        mut visit: impl FnMut(ListItem) -> bool,
+    ) -> usize {
+        let mut count = 0usize;
+        while is_cons_word(cur) && count < element_limit {
+            let Some((head, tail)) = self.as_cons(cur) else {
+                return count;
+            };
+            count += 1;
+            let keep = visit(ListItem::Element(head));
+            cur = tail;
+            if !keep {
+                return count;
+            }
+        }
+        if !cur.is_nil() && !is_cons_word(cur) {
+            let _ = visit(ListItem::ImproperTail(cur));
+        }
+        count
+    }
+
+    pub fn bit_size(&self, raw: RawWord) -> Option<u64> {
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN | HDR_REFC_BIN => (RawWord::header_payload(hdr) as u64).checked_mul(8),
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (_, _, _, byte_len, bit_len_rem) = sub_or_match_window(hdr, tail)?;
+                (byte_len as u64)
+                    .checked_mul(8)?
+                    .checked_add(u64::from(bit_len_rem))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_aligned_bytes(&mut self, raw: RawWord) -> Option<AlignedBytes> {
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let words = tail.get(1..1 + len.div_ceil(8))?;
+                if len <= ON_HEAP_BIN_LIMIT {
+                    let buf = unpack_heap_bin_inline(words, 0, len)?;
+                    Some(AlignedBytes::Inline { buf, len })
+                } else {
+                    Some(AlignedBytes::Owned(unpack_heap_bin_words(words, 0, len)?))
+                }
+            }
+            HDR_REFC_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let bin_id = tail.get(1)?.0 as u32;
+                let arc = freeze_or_clone_refc(self.ctx.heap.bins, bin_id, len)?;
+                Some(AlignedBytes::Shared { arc, range: 0..len })
+            }
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
+                    sub_or_match_window(hdr, tail)?;
+                if bit_len_rem != 0 {
+                    return None;
+                }
+                if bit_off_rem == 0 {
+                    let orig_tail = self.ctx.heap.object_tail(orig, TAG_BOXED)?;
+                    let orig_hdr = orig_tail.first()?.0;
+                    match orig_hdr & HDR_SUBTAG_MASK {
+                        HDR_REFC_BIN => {
+                            let total = RawWord::header_payload(orig_hdr);
+                            let end = byte_off.checked_add(byte_len)?;
+                            if end > total {
+                                return None;
+                            }
+                            let bin_id = orig_tail.get(1)?.0 as u32;
+                            let arc = freeze_or_clone_refc(self.ctx.heap.bins, bin_id, total)?;
+                            Some(AlignedBytes::Shared {
+                                arc,
+                                range: byte_off..end,
+                            })
+                        }
+                        HDR_HEAP_BIN => {
+                            let total = RawWord::header_payload(orig_hdr);
+                            let end = byte_off.checked_add(byte_len)?;
+                            if end > total {
+                                return None;
+                            }
+                            let words = orig_tail.get(1..1 + total.div_ceil(8))?;
+                            if byte_len <= ON_HEAP_BIN_LIMIT {
+                                let buf = unpack_heap_bin_inline(words, byte_off, byte_len)?;
+                                Some(AlignedBytes::Inline { buf, len: byte_len })
+                            } else {
+                                Some(AlignedBytes::Owned(unpack_heap_bin_words(
+                                    words, byte_off, byte_len,
+                                )?))
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    Some(AlignedBytes::Owned(extract_unaligned_whole_bytes(
+                        &self.ctx.heap,
+                        orig,
+                        byte_off,
+                        bit_off_rem,
+                        byte_len,
+                    )?))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn shared_refc_window(
+        &mut self,
+        raw: RawWord,
+    ) -> Option<(Arc<TrackedBinBox>, Range<usize>)> {
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        let (orig, start, len) = match hdr & HDR_SUBTAG_MASK {
+            HDR_REFC_BIN => (raw, 0, RawWord::header_payload(hdr)),
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
+                    sub_or_match_window(hdr, tail)?;
+                if bit_off_rem != 0 || bit_len_rem != 0 {
+                    return None;
+                }
+                (orig, byte_off, byte_len)
+            }
+            _ => return None,
+        };
+        let orig_tail = self.ctx.heap.object_tail(orig, TAG_BOXED)?;
+        let orig_hdr = orig_tail.first()?.0;
+        if (orig_hdr & HDR_SUBTAG_MASK) != HDR_REFC_BIN {
+            return None;
+        }
+        let total = RawWord::header_payload(orig_hdr);
+        let end = start.checked_add(len).filter(|&end| end <= total)?;
+        let bin_id = orig_tail.get(1)?.0 as u32;
+        let arc = freeze_or_clone_refc(self.ctx.heap.bins, bin_id, total)?;
+        Some((arc, start..end))
+    }
+
+    pub fn copy_aligned_bitstring_bytes(&self, raw: RawWord) -> Option<Vec<u8>> {
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let words = tail.get(1..1 + len.div_ceil(8))?;
+                unpack_heap_bin_words(words, 0, len)
+            }
+            HDR_REFC_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let bin_id = tail.get(1)?.0 as u32;
+                Some(self.ctx.heap.bins.get_slice(bin_id, len)?.to_vec())
+            }
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
+                    sub_or_match_window(hdr, tail)?;
+                if bit_len_rem != 0 {
+                    return None;
+                }
+                if bit_off_rem == 0 {
+                    let orig_tail = self.ctx.heap.object_tail(orig, TAG_BOXED)?;
+                    let orig_hdr = orig_tail.first()?.0;
+                    match orig_hdr & HDR_SUBTAG_MASK {
+                        HDR_REFC_BIN => {
+                            let total = RawWord::header_payload(orig_hdr);
+                            let end = byte_off.checked_add(byte_len)?;
+                            if end > total {
+                                return None;
+                            }
+                            let bin_id = orig_tail.get(1)?.0 as u32;
+                            Some(
+                                self.ctx
+                                    .heap
+                                    .bins
+                                    .get_slice(bin_id, total)?
+                                    .get(byte_off..end)?
+                                    .to_vec(),
+                            )
+                        }
+                        HDR_HEAP_BIN => {
+                            let total = RawWord::header_payload(orig_hdr);
+                            let end = byte_off.checked_add(byte_len)?;
+                            if end > total {
+                                return None;
+                            }
+                            let words = orig_tail.get(1..1 + total.div_ceil(8))?;
+                            unpack_heap_bin_words(words, byte_off, byte_len)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    extract_unaligned_whole_bytes(
+                        &self.ctx.heap,
+                        orig,
+                        byte_off,
+                        bit_off_rem,
+                        byte_len,
+                    )
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn map_len(&self, raw: RawWord) -> Option<usize> {
+        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_FLATMAP => Some(RawWord::header_payload(hdr)),
+            HDR_HAMT_NODE => hamt_head_size(tail),
+            _ => None,
+        }
+    }
+
+    pub fn collect_map_pairs(&self, map: RawWord) -> Option<Vec<(RawWord, RawWord)>> {
+        collect_map_pairs_iter(&self.ctx.heap, map)
+    }
+
+    pub fn try_for_each_map_entry<E>(
+        &self,
+        map: RawWord,
+        mut f: impl FnMut(RawWord, RawWord) -> Result<bool, E>,
+    ) -> Result<Option<usize>, E> {
+        let Some(pairs) = collect_map_pairs_iter(&self.ctx.heap, map) else {
+            return Ok(None);
+        };
+        let mut visited = 0usize;
+        for (k, v) in pairs {
+            visited += 1;
+            if !f(k, v)? {
+                break;
+            }
+        }
+        Ok(Some(visited))
+    }
+
+    #[inline]
+    pub fn read_cold_id(&self, raw: RawWord) -> Option<ColdHandleId> {
+        read_cold_handle_in_heap(&self.ctx.heap, raw)
+    }
+
+    #[inline]
+    pub fn get_resource_arc<T: Any + Send + Sync + 'static>(
+        &self,
+        raw: RawWord,
+    ) -> Option<ResourceArc<T>> {
+        let id = read_cold_handle_in_heap(&self.ctx.heap, raw)?;
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
+        self.resources
+            .get_resource_arc::<T>(id.slot_idx, id.generation)
+    }
+
+    #[inline]
+    pub fn with_resource<T: Any + Send + Sync + 'static, R>(
+        &self,
+        raw: RawWord,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let id = read_cold_handle_in_heap(&self.ctx.heap, raw)?;
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
+        self.resources
+            .with_resource::<T, _>(id.slot_idx, id.generation, f)
+    }
+
+    // --- Heap Constructors ---
+
+    #[inline(always)]
+    pub fn alloc_i64(&mut self, value: i64) -> RawWord {
+        if (SMALL_MIN..=SMALL_MAX).contains(&value) {
+            RawWord::small(value)
+        } else {
+            self.alloc_i64_slow(value)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_i64_slow(&mut self, value: i64) -> RawWord {
+        cold_path();
+        from_i64(&mut self.ctx.heap, value)
+    }
+
+    #[inline(always)]
+    pub fn alloc_u64(&mut self, value: u64) -> RawWord {
+        if value <= SMALL_MAX as u64 {
+            RawWord::small(value as i64)
+        } else {
+            self.alloc_u64_slow(value)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_u64_slow(&mut self, value: u64) -> RawWord {
+        cold_path();
+        from_u64(&mut self.ctx.heap, value)
+    }
+
+    #[inline]
+    pub fn alloc_bigint_from_limbs(
+        &mut self,
+        is_negative: bool,
+        limbs: &[u64],
+    ) -> Result<RawWord, BifErr> {
+        if limbs.len() > MAX_BIGINT_LIMBS {
+            return Err(BifErr::SystemLimit);
+        }
+        Ok(from_sign_and_limbs(&mut self.ctx.heap, is_negative, limbs))
+    }
+
+    #[inline]
+    pub fn alloc_f64(&mut self, value: f64) -> Result<RawWord, BifErr> {
+        if !value.is_finite() {
+            return Err(BifErr::BadArg);
+        }
+        Ok(self.ctx.heap.alloc_float(value))
+    }
+
+    #[inline]
+    pub fn alloc_bytes(&mut self, data: &[u8]) -> Result<RawWord, BifErr> {
+        if data.len() > MAX_BINARY_BYTES {
+            return Err(BifErr::SystemLimit);
+        }
+        try_alloc_binary_raw(&mut self.ctx.heap, data).map_err(|_| BifErr::SystemLimit)
+    }
+
+    pub fn alloc_shared_binary_window(
+        &mut self,
+        backing: Arc<TrackedBinBox>,
+        window: Range<usize>,
+    ) -> Result<RawWord, BifErr> {
+        if window.start > window.end || window.end > backing.len() {
+            return Err(BifErr::BadArg);
+        }
+        let whole = window.start == 0 && window.end == backing.len();
+        let refc = alloc_shared_refc_bin_raw(&mut self.ctx.heap, backing);
+        if whole {
+            return Ok(refc);
+        }
+        alloc_sub_bin_raw(&mut self.ctx.heap, 0, 0, refc, window.start, window.len())
+            .map_err(BifErr::from_heap_err)
+    }
+
+    pub fn alloc_extract_otp_sub_binary(
+        &mut self,
+        bin: RawWord,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<RawWord, BifErr> {
+        let bit_offset = byte_offset.checked_mul(8).ok_or(BifErr::BadArg)?;
+        let bit_len = byte_len.checked_mul(8).ok_or(BifErr::BadArg)?;
+        extract_otp_bitstring_raw(&mut self.ctx.heap, bin, bit_offset, bit_len)
+            .map_err(BifErr::from_heap_err)
+    }
+
+    #[inline(always)]
+    pub fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
+        self.ctx.heap.alloc_cons(head, tail)
+    }
+
+    pub fn alloc_proper_list(&mut self, elems: &[RawWord]) -> Result<RawWord, BifErr> {
+        if elems.len() > MAX_CONTAINER_LEN {
+            return Err(BifErr::SystemLimit);
+        }
+        let mut acc = RawWord::nil();
+        for &elem in elems.iter().rev() {
+            acc = self.ctx.heap.alloc_cons(elem, acc);
+        }
+        Ok(acc)
+    }
+
+    pub fn alloc_improper_list(
+        &mut self,
+        elems: &[RawWord],
+        tail: RawWord,
+    ) -> Result<RawWord, BifErr> {
+        if elems.len() > MAX_CONTAINER_LEN {
+            return Err(BifErr::SystemLimit);
+        }
+        let mut acc = tail;
+        for &elem in elems.iter().rev() {
+            acc = self.ctx.heap.alloc_cons(elem, acc);
+        }
+        Ok(acc)
+    }
+
+    pub fn alloc_charlist(&mut self, s: &str) -> Result<RawWord, BifErr> {
+        if exceeds_char_limit(s, MAX_CONTAINER_LEN) {
+            return Err(BifErr::SystemLimit);
+        }
+        let mut acc = RawWord::nil();
+        for ch in s.chars().rev() {
+            acc = self.ctx.heap.alloc_cons(RawWord::small(ch as i64), acc);
+        }
+        Ok(acc)
+    }
+
+    pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> Result<RawWord, BifErr> {
+        if elems.len() > MAX_TUPLE_ARITY {
+            return Err(BifErr::SystemLimit);
+        }
+        Ok(alloc_tuple_in_heap(&mut self.ctx.heap, elems))
+    }
+
+    pub fn alloc_map_from_pairs(
+        &mut self,
+        pairs: &[(RawWord, RawWord)],
+    ) -> Result<RawWord, BifErr> {
+        if pairs.len() > MAX_CONTAINER_LEN {
+            return Err(BifErr::SystemLimit);
+        }
+        let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(pairs.len());
+        for &(kr, vr) in pairs {
+            if is_immediate_word(kr) {
+                if let Some((_, existing_v)) = unique.iter_mut().find(|(ek, _)| *ek == kr) {
+                    *existing_v = vr;
+                    continue;
+                }
+            } else if let Some((_, existing_v)) = unique
+                .iter_mut()
+                .find(|(ek, _)| beam_eq_exact_in_heap(&self.ctx.heap, *ek, kr))
+            {
+                *existing_v = vr;
+                continue;
+            }
+            unique.push((kr, vr));
+        }
+        build_map_from_unique_pairs(&mut self.ctx.heap, self.atoms, unique)
+    }
+
+    pub fn alloc_resource<T: Any + Send + Sync + 'static>(&mut self, value: T) -> RawWord {
+        let cold = self.resources.alloc_resource(value);
+        alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold)
+    }
+
+    pub fn alloc_resource_sized<T: Any + Send + Sync + 'static>(
+        &mut self,
+        value: T,
+        backing_bytes: usize,
+    ) -> RawWord {
+        let (cold, _holder) =
+            self.resources
+                .alloc_resource_arc_sized(Arc::new(value), None, backing_bytes);
+        alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold)
+    }
+
+    pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
+        &mut self,
+        value: T,
+        dtor: impl FnOnce(&dyn Any) + Send + 'static,
+    ) -> RawWord {
+        let cold = self.resources.alloc_resource_with_dtor(value, dtor);
+        alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold)
+    }
+
+    pub fn alloc_resource_arc<T: Any + Send + Sync + 'static>(
+        &mut self,
+        arc: Arc<T>,
+        dtor: Option<ResourceDtor>,
+    ) -> (RawWord, ResourceArc<T>) {
+        let (cold, holder) = self.resources.alloc_resource_arc(arc, dtor);
+        (alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold), holder)
+    }
+
+    #[inline(always)]
+    pub fn ret_raw(&self, raw: RawWord) -> BifRet<'call> {
+        BifRet::ok(BifVal::from_raw_unchecked_call(raw))
+    }
+
+    #[inline(always)]
+    pub fn ret_atom_str(&self, name: &str) -> BifRet<'call> {
+        match self.intern_atom(name) {
+            Ok(w) => self.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        }
+    }
+
+    #[inline(always)]
+    pub fn ret_bytes(&mut self, bytes: &[u8]) -> BifRet<'call> {
+        match self.alloc_bytes(bytes) {
+            Ok(w) => self.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        }
+    }
+
+    #[inline(always)]
+    pub fn ret_ok_tuple(&mut self, payload: RawWord) -> BifRet<'call> {
+        let w = self.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), payload);
+        self.ret_raw(w)
+    }
+
+    #[inline(always)]
+    pub fn ret_error_tuple(&mut self, payload: RawWord) -> BifRet<'call> {
+        let w = self
+            .ctx
+            .heap
+            .alloc_tuple2(RawWord::atom(ATOM_ERROR), payload);
+        self.ret_raw(w)
+    }
+
+    #[inline(always)]
+    pub fn ret_error_atom(&mut self, reason: &str) -> BifRet<'call> {
+        match self.intern_atom(reason) {
+            Ok(r) => self.ret_error_tuple(r),
+            Err(e) => BifRet::err(e),
+        }
+    }
+}
+
+/// Allocates a binary without size limit checks in `HeapMut` (convenience wrapper).
+#[inline(always)]
+pub fn alloc_binary_in_heap(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
+    alloc_binary_raw(heap, bytes)
+}

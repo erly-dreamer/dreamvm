@@ -10,7 +10,7 @@
 //! - Two-word `HDR_COLD_HANDLE` file handles backed by [`SharedColdResourceTable`] with
 //!   lock-free drop-outside-mutex resource reclamation and explicit per-instance byte/op counters,
 //! - Zero `Handle::block_on` on scheduler threads (synchronous fast path + optional
-//!   [`CoreDirtyIoDescriptor`] offload descriptor returning [`CompatOutcome::cold_bif_ret()`]),
+//!   [`CoreDirtyIoDescriptor`] offload descriptor returning [`BifRet::cold_outcome()`]),
 //! - Explicit `TAG_OVERFLOW`, `HDR_BIG_INT`, and `MAX_*` `SystemLimit` guards before `Vec` allocs.
 
 use std::cell::RefCell;
@@ -27,7 +27,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
-use dreamvm_core_bif::compat_v1_shim::CompatOutcome;
 use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
 };
@@ -103,7 +102,7 @@ static GLOBAL_FILE_REGISTRY: LazyLock<Arc<CoreFileRegistry>> =
 /// Enables or disables thread-local dirty-I/O descriptor offloading above `threshold_bytes`.
 ///
 /// When `Some(threshold)` is active, transfers with `byte_len > threshold` stash a
-/// [`CoreDirtyIoDescriptor`] and return `CompatOutcome::cold_bif_ret()` (`0x67D`).
+/// [`CoreDirtyIoDescriptor`] and return `BifRet::cold_outcome()` (`0x77D`).
 /// When `None` (default), operations execute inline without blocking any async executor.
 pub fn set_core_file_dirty_offload_threshold(threshold_bytes: Option<usize>) -> Option<usize> {
     DIRTY_OFFLOAD_CONFIG.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), threshold_bytes))
@@ -2655,7 +2654,7 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
             alloc_ok_tuple(env.ctx, bin)
         }
         Ok(None) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => CompatOutcome::cold_bif_ret(),
+        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
 }
@@ -2746,7 +2745,7 @@ pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
     };
     match do_write_handle(&res, id, &data) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => CompatOutcome::cold_bif_ret(),
+        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
 }
@@ -2782,7 +2781,7 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
             alloc_ok_tuple(env.ctx, bin)
         }
         Ok(None) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => CompatOutcome::cold_bif_ret(),
+        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
 }
@@ -2867,7 +2866,7 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
     };
     match do_pwrite_handle(&res, id, off as u64, &data) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => CompatOutcome::cold_bif_ret(),
+        Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
 }
@@ -4608,7 +4607,7 @@ fn check_read_file_dirty_offload(reg: &CoreFileRegistry, path: &Path) -> Option<
             byte_len: usize::try_from(meta.len()).unwrap_or(usize::MAX),
             path: Some(raw_p),
         });
-        return Some(CompatOutcome::cold_bif_ret());
+        return Some(BifRet::cold_outcome());
     }
     None
 }
@@ -4627,7 +4626,7 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
     };
     let reg = file_registry_from_env(env);
     if check_read_file_dirty_offload(&reg, &path).is_some() {
-        return CompatOutcome::cold_bif_ret();
+        return BifRet::cold_outcome();
     }
     match read_file_with_virtual(&reg, &path) {
         Ok(bytes) => {
@@ -4653,7 +4652,7 @@ pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
     };
     let reg = file_registry_from_env(env);
     if check_read_file_dirty_offload(&reg, &path).is_some() {
-        return CompatOutcome::cold_bif_ret();
+        return BifRet::cold_outcome();
     }
     match read_file_with_virtual(&reg, &path) {
         Ok(bytes) => {

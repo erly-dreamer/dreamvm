@@ -6,9 +6,8 @@
 //!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
 //!   cfg-gated harnesses the default clippy never compiles), test, and the full
 //!   `just gate` integrity set (check-layers, check-bif-duplicates,
-//!   check-shim-callers, check-compat-matrix,
-//!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
-//!   consumers, and native SDK lints).
+//!   check-compat-matrix, check-doc-style, surface-inventory,
+//!   fixture/oracle checks, external Rust consumers, and native SDK lints).
 //! - `check-preflight-prerequisites`: run only the strict, read-only
 //!   environment check (pinned tools, offline Hex fixtures, nextest, PTY
 //!   support) that `preflight` applies after preparing dependencies. Useful
@@ -149,11 +148,6 @@
 //!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
 //!   pattern) are reported with the MFA. Wired into `just gate` for fast-fail
 //!   before commits land.
-//! - `check-shim-callers`: walk workspace source files and report any direct
-//!   call to a `bif_*_shim` function outside `BIF_REGISTRY` /
-//!   `PROCESS_BIF_REGISTRY` field initialisers, the macro crate, and test
-//!   files. The correct pattern for intra-crate cross-BIF chaining is to call
-//!   `bif_X_inner` instead. Wired into `just gate`.
 //! - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md` against
 //!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
@@ -213,7 +207,6 @@ mod check_layers;
 mod check_parity_hygiene;
 mod check_rustler_oracle;
 mod check_sdk_consumer;
-mod check_shim_callers;
 mod check_test_deadlines;
 mod check_toolchain_resolution;
 mod corpus;
@@ -313,7 +306,6 @@ pub(crate) fn main() {
             let write = args.any(|a| a == "--write-baseline");
             exit_on_err(check_parity_hygiene::cmd_check_parity_hygiene(write))
         }
-        Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
         Some("check-test-deadlines") => {
             exit_on_err(check_test_deadlines::cmd_check_test_deadlines())
         }
@@ -507,10 +499,6 @@ pub(crate) fn usage() {
     eprintln!(
         "  check-bif-duplicates  detect duplicate (module, name, arity) BIF registrations \
          in the inventory and source declarations; fast-fail gate"
-    );
-    eprintln!(
-        "  check-shim-callers    detect direct bif_*_shim calls outside registry declarations; \
-         fast-fail gate (use bif_X_inner for cross-BIF chaining)"
     );
     eprintln!(
         "  check-test-deadlines  reject a test budget that its nextest cap can never let fire"
@@ -929,11 +917,6 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-bif-duplicates",
             &["xtask", "check-bif-duplicates"],
-            None,
-        ),
-        (
-            "xtask check-shim-callers",
-            &["xtask", "check-shim-callers"],
             None,
         ),
         (

@@ -1,7 +1,7 @@
 //! Micro-Core `CoreBifRegistration` entries for `os_mon:init/1` and `os_mon:stop/1`.
 
-use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_word::{ATOM_OK, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 

@@ -7,11 +7,11 @@ use std::panic::RefUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use dreamvm_core_bif::compat_v1_shim::{ExcClass, await_dirty_bif_ret, raise_cold_raw};
 use dreamvm_core_bif::nif_rustler_bridge::{
     ActiveExportFn, CoreRustlerRuntimeAdapter, CoreVmRustlerCallbacks, CoreVmRustlerLease,
     DetachedTermSlab, MakeExportStubFn,
 };
+use dreamvm_core_bif::yielding::{ExcClass, await_dirty_bif_ret, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt as _};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{ATOM_ERROR, RawWord};
@@ -1129,9 +1129,7 @@ mod tests {
         CoreModuleNifLoader, SimpleCoreProcessHost, with_core_resource_domain,
     };
     use crate::{Resource, ResourceArc};
-    use dreamvm_core_bif::compat_v1_shim::{
-        BifColdOutcome, CompatExceptionReason, take_pending_cold_outcome,
-    };
+    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
@@ -1198,11 +1196,8 @@ mod tests {
     fn assert_cold_exception_atom(atoms: &AtomTable, expected: &str) {
         let pending = take_pending_cold_outcome().expect("pending cold exception");
         match *pending {
-            BifColdOutcome::Exception {
-                reason_detached_or_raw: CompatExceptionReason::Raw(raw),
-                ..
-            } => {
-                let atom_id = raw.as_atom().expect("atom reason");
+            BifColdOutcome::Exception { reason_raw, .. } => {
+                let atom_id = reason_raw.as_atom().expect("atom reason");
                 assert_eq!(atoms.resolve(atom_id).as_deref(), Some(expected));
             }
             _ => panic!("expected raw cold exception `{expected}`"),

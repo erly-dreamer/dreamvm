@@ -1,6 +1,9 @@
 //! ML-KEM FIPS 203 post-quantum KEM helpers behind OTP's `crypto.beam` wrappers.
 
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "OTP crypto uses FIPS 203 expanded private key encoding; ml-kem 0.3 has no non-deprecated expanded-key API"
+)]
 use ml_kem::ExpandedKeyEncoding;
 use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, Encapsulate};
@@ -41,10 +44,12 @@ macro_rules! mlkem_ops {
         }
 
         fn decapsulate(private: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, KemFailure> {
-            #[allow(deprecated)]
             let bytes: ml_kem::ExpandedDecapsulationKey<$kem> =
                 Array::try_from(private).map_err(|_| KemFailure::Provider)?;
-            #[allow(deprecated)]
+            #[expect(
+                deprecated,
+                reason = "OTP decapsulate_key/3 supplies expanded FIPS 203 decapsulation keys"
+            )]
             let key =
                 DecapsulationKey::from_expanded_bytes(&bytes).map_err(|_| KemFailure::Provider)?;
             // FIPS 203 implicit rejection returns a deterministic secret.

@@ -1,18 +1,16 @@
-//! Direct Micro-Core `CoreBifRegistration` entries for all 45 OTP `crypto` NIF leaves,
-//! backed by `CompatNativeCall` (`compat_v1_shim`), `SharedColdResourceTable` (`HDR_COLD_HANDLE`),
+//! Direct Micro-Core `CoreBifRegistration` entries for all 44 OTP `crypto` NIF leaves,
+//! backed by `CoreBifEnv`, `SharedColdResourceTable` (`HDR_COLD_HANDLE`),
 //! and the crate's pure-Rust cryptographic engines.
 
 use std::sync::Mutex;
 
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatExceptionSpec, CompatListItem, CompatNativeCall, CompatOutcome,
-    CompatTermRef, CompatV1BifKind, dispatch_v1_as_core_bif,
-};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifRet, BifVal};
+use dreamvm_core_bif::term_ops::ListItem;
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw, raise_nif_error_raw};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::read_binary;
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_TUPLE,
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_TUPLE,
 };
 use dreamvm_resources::CancelToken;
 use erly_symbols::Atom;
@@ -120,55 +118,55 @@ struct CoreAeadRes {
     state: AeadState,
 }
 
-fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
-    if let Some(bytes) = root.as_aligned_bytes() {
-        return Some(bytes.into_owned());
+fn flatten_iodata_ref(env: &mut CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<Vec<u8>> {
+    if let Some(bytes) = env.as_aligned_bytes(root) {
+        return Some(bytes.into_vec());
     }
     if root.is_nil() {
         return Some(Vec::new());
     }
-    let _ = root.list_head_tail()?;
+    let _ = env.as_cons(root)?;
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         if cur.is_nil() {
             continue;
         }
-        if let Some(bytes) = cur.as_aligned_bytes() {
+        if let Some(bytes) = env.as_aligned_bytes(cur) {
             out.extend_from_slice(&bytes);
             continue;
         }
         let mut iter = cur;
-        while let Some((head, tail)) = iter.list_head_tail() {
+        while let Some((head, tail)) = env.as_cons(iter) {
             if !tail.is_nil() {
                 stack.push(tail);
             }
-            if let Some(byte) = head.as_u64().and_then(|v| u8::try_from(v).ok()) {
+            if let Some(byte) = env.as_u64(head).and_then(|v| u8::try_from(v).ok()) {
                 out.push(byte);
                 break;
-            } else if let Some(bytes) = head.as_aligned_bytes() {
+            } else if let Some(bytes) = env.as_aligned_bytes(head) {
                 out.extend_from_slice(&bytes);
                 break;
             } else if head.is_nil() {
                 break;
-            } else if head.list_head_tail().is_some() {
+            } else if env.as_cons(head).is_some() {
                 iter = head;
             } else {
                 return None;
             }
         }
-        if iter.list_head_tail().is_none() && !iter.is_nil() && iter.as_aligned_bytes().is_none() {
+        if env.as_cons(iter).is_none() && !iter.is_nil() && env.as_aligned_bytes(iter).is_none() {
             return None;
         }
     }
     Some(out)
 }
 
-fn read_u32_ref(term: CompatTermRef<'_>) -> Option<u32> {
-    if let Some(u) = term.as_u64() {
+fn read_u32_ref(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<u32> {
+    if let Some(u) = env.as_u64(term) {
         return u32::try_from(u).ok();
     }
-    let (neg, limbs) = term.as_integer_sign_magnitude()?;
+    let (neg, limbs) = env.as_integer_sign_magnitude(term)?;
     if neg {
         return None;
     }
@@ -179,20 +177,17 @@ fn read_u32_ref(term: CompatTermRef<'_>) -> Option<u32> {
     }
 }
 
-fn read_i32_ref(term: CompatTermRef<'_>) -> Option<i32> {
-    if let Some(i) = term.as_i64() {
-        return i32::try_from(i).ok();
-    }
-    None
+fn read_i32_ref(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<i32> {
+    env.as_i64(term).and_then(|i| i32::try_from(i).ok())
 }
 
-fn read_u64_positive(term: CompatTermRef<'_>) -> Result<u64, bool> {
+fn read_u64_positive(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Result<u64, bool> {
     // Ok(n > 0), Err(true) => zero, Err(false) => non-integer / negative / > u64
-    if let Some(u) = term.as_u64() {
+    if let Some(u) = env.as_u64(term) {
         return if u == 0 { Err(true) } else { Ok(u) };
     }
-    if term.is_integer()
-        && let Some((neg, limbs)) = term.as_integer_sign_magnitude()
+    if env.is_integer(term)
+        && let Some((neg, limbs)) = env.as_integer_sign_magnitude(term)
     {
         if !neg && limbs.is_empty() {
             return Err(true);
@@ -208,41 +203,61 @@ fn read_u64_positive(term: CompatTermRef<'_>) -> Result<u64, bool> {
     Err(false)
 }
 
+fn raise_error_name<'call>(env: &CoreBifEnv<'_, 'call, '_>, name: &str) -> BifRet<'call> {
+    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern(name)))
+}
+
+fn raise_crypto_nif_error<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    file: &str,
+    kind: &str,
+    line: i64,
+    message: &str,
+) -> BifRet<'call> {
+    let kind_atom = RawWord::atom(env.atoms.intern(kind));
+    let Ok(file_list) = env.alloc_charlist(file) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    let loc = alloc_tuple2_on_heap(&mut env.ctx.heap, file_list, RawWord::small(line));
+    let Ok(msg_list) = env.alloc_charlist(message) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    let reason = match env.alloc_tuple(&[kind_atom, loc, msg_list]) {
+        Ok(r) => r,
+        Err(e) => return BifRet::err(e),
+    };
+    raise_nif_error_raw(reason)
+}
+
 fn raise_hash_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     kind: CryptoHashNifErrorKind,
-) -> CompatOutcome<'call> {
-    call.raise(CompatExceptionSpec::CryptoNifError {
-        file: "hash.c",
-        kind: kind.reason_id(),
-        line: kind.c_line(),
-        argument: kind.c_argument(),
-        message: kind.message(),
-    })
+) -> BifRet<'call> {
+    let _ = kind.c_argument();
+    raise_crypto_nif_error(
+        env,
+        "hash.c",
+        kind.reason_id(),
+        kind.c_line(),
+        kind.message(),
+    )
 }
 
 fn raise_cipher<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     failure: CipherFailure,
-) -> CompatOutcome<'call> {
-    let spec = match failure {
-        CipherFailure::Badarg => CompatExceptionSpec::Badarg,
-        CipherFailure::Allocation => CompatExceptionSpec::SystemLimit,
+) -> BifRet<'call> {
+    match failure {
+        CipherFailure::Badarg => BifRet::err(BifErr::BadArg),
+        CipherFailure::Allocation => BifRet::err(BifErr::SystemLimit),
         CipherFailure::Api {
             file,
             kind,
             line,
-            argument,
+            argument: _,
             message,
-        } => CompatExceptionSpec::CryptoNifError {
-            file,
-            kind,
-            line,
-            argument,
-            message,
-        },
-    };
-    call.raise(spec)
+        } => raise_crypto_nif_error(env, file, kind, line, message),
+    }
 }
 
 // ============================================================================
@@ -250,100 +265,106 @@ fn raise_cipher<'call>(
 // ============================================================================
 
 fn impl_hash_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(algo_ref) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [algo_v, data_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let Some(data_ref) = args.get(1) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(mut state) = env.atom_str(algo_v.raw()).and_then(|s| new_hash_state(&s)) else {
+        return raise_hash_nif(env, CryptoHashNifErrorKind::OneShotBadDigestType);
     };
-    let Some(mut state) = algo_ref.as_atom_str().and_then(|s| new_hash_state(&s)) else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::OneShotBadDigestType);
-    };
-    let Some(bytes) = data_ref.as_aligned_bytes() else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::OneShotNotIolist);
+    let Some(bytes) = env.as_aligned_bytes(data_v.raw()) else {
+        return raise_hash_nif(env, CryptoHashNifErrorKind::OneShotNotIolist);
     };
     state.update(&bytes);
-    call.return_bytes(state.finalize_default().as_bytes())
+    env.ret_bytes(state.finalize_default().as_bytes())
 }
 
 fn impl_hash_init_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(algo_str) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::InitBadDigestType);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [algo_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Some(algo_str) = env.atom_str(algo_v.raw()) else {
+        return raise_hash_nif(env, CryptoHashNifErrorKind::InitBadDigestType);
     };
     let Some(inner) = new_hash_state(&algo_str) else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::InitBadDigestType);
+        return raise_hash_nif(env, CryptoHashNifErrorKind::InitBadDigestType);
     };
-    call.return_built(|b| b.resource(CoreHashRes { inner }))
+    let res = env.alloc_resource(CoreHashRes { inner });
+    env.ret_raw(res)
 }
 
 fn impl_hash_update_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(mut state) = args
-        .get(0)
-        .and_then(|t| t.with_resource::<CoreHashRes, _>(|r| r.inner.clone()))
-    else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::UpdateBadState);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [state_v, data_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(mut state) = env.with_resource::<CoreHashRes, _>(state_v.raw(), |r| r.inner.clone())
+    else {
+        return raise_hash_nif(env, CryptoHashNifErrorKind::UpdateBadState);
+    };
+    let Some(bytes) = env.as_aligned_bytes(data_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
     state.update(&bytes);
-    call.return_built(|b| b.resource(CoreHashRes { inner: state }))
+    let res = env.alloc_resource(CoreHashRes { inner: state });
+    env.ret_raw(res)
 }
 
 fn impl_hash_final_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(state) = args
-        .get(0)
-        .and_then(|t| t.with_resource::<CoreHashRes, _>(|r| r.inner.clone()))
-    else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::FinalBadState);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [state_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    call.return_bytes(state.finalize_default().as_bytes())
+    let Some(state) = env.with_resource::<CoreHashRes, _>(state_v.raw(), |r| r.inner.clone())
+    else {
+        return raise_hash_nif(env, CryptoHashNifErrorKind::FinalBadState);
+    };
+    env.ret_bytes(state.finalize_default().as_bytes())
 }
 
 fn impl_hash_final_xof_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(state) = args
-        .get(0)
-        .and_then(|t| t.with_resource::<CoreHashRes, _>(|r| r.inner.clone()))
-    else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::XofBadState);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [state_v, bits_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let Some(out_bits) = args.get(1).and_then(read_u32_ref) else {
-        return raise_hash_nif(call, CryptoHashNifErrorKind::XofBadLength);
+    let Some(state) = env.with_resource::<CoreHashRes, _>(state_v.raw(), |r| r.inner.clone())
+    else {
+        return raise_hash_nif(env, CryptoHashNifErrorKind::XofBadState);
+    };
+    let Some(out_bits) = read_u32_ref(env, bits_v.raw()) else {
+        return raise_hash_nif(env, CryptoHashNifErrorKind::XofBadLength);
     };
     let out_len = (out_bits >> 3) as usize;
     match state {
         HashOrXofInner::Fixed(hash) => {
             let digest = hash.finalize();
             if digest.as_bytes().len() != out_len {
-                raise_hash_nif(call, CryptoHashNifErrorKind::XofLowLevel)
+                raise_hash_nif(env, CryptoHashNifErrorKind::XofLowLevel)
             } else {
-                call.return_bytes(digest.as_bytes())
+                env.ret_bytes(digest.as_bytes())
             }
         }
         HashOrXofInner::Xof(hash) => {
             let mut buf = Vec::new();
             if buf.try_reserve_exact(out_len).is_err() {
-                return call.raise(CompatExceptionSpec::SystemLimit);
+                return BifRet::err(BifErr::SystemLimit);
             }
             buf.resize(out_len, 0);
             hash.into_reader().read(&mut buf);
-            call.charge_extra_reductions(u32::try_from(out_len.div_ceil(16)).unwrap_or(u32::MAX));
-            call.return_bytes(&buf)
+            env.ctx
+                .charge_work(u32::try_from(out_len.div_ceil(16)).unwrap_or(u32::MAX));
+            env.ret_bytes(&buf)
         }
     }
 }
@@ -353,14 +374,15 @@ fn impl_hash_final_xof_nif<'call>(
 // ============================================================================
 
 fn parse_cipher_options(
-    root: CompatTermRef<'_>,
+    env: &CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
     option_index: i64,
 ) -> Result<CipherOptions, CipherFailure> {
     let mut options = CipherOptions {
         encrypt: true,
         padding: CipherPadding::Undefined,
     };
-    if let Some(atom) = root.as_atom_str() {
+    if let Some(atom) = env.atom_str(root) {
         return match atom.as_str() {
             "true" => Ok(options),
             "false" | "undefined" => {
@@ -377,8 +399,8 @@ fn parse_cipher_options(
     if root.is_nil() {
         return Ok(options);
     }
-    let Some(elems) = root
-        .try_fold_list(Vec::new(), |mut acc, item| {
+    let Some(elems) = env
+        .try_fold_list(root, Vec::new(), |mut acc, item| {
             acc.push(item);
             Ok::<_, ()>(acc)
         })
@@ -394,17 +416,17 @@ fn parse_cipher_options(
     let mut saw_encrypt = false;
     let mut saw_padding = false;
     for elem in elems {
-        if elem.tuple_len() != Some(2) {
+        if env.tuple_len(elem) != Some(2) {
             return Err(api_badarg(
                 141,
                 option_index,
                 "Options must be a property list!",
             ));
         }
-        let Some(k) = elem.tuple_element(0).and_then(|t| t.as_atom_str()) else {
+        let Some(k) = env.tuple_element(elem, 0).and_then(|t| env.atom_str(t)) else {
             return Err(api_badarg(176, option_index, "Bad tag in option!"));
         };
-        let v_atom = elem.tuple_element(1).and_then(|t| t.as_atom_str());
+        let v_atom = env.tuple_element(elem, 1).and_then(|t| env.atom_str(t));
         match k.as_str() {
             "encrypt" => {
                 if saw_encrypt {
@@ -453,67 +475,74 @@ fn parse_cipher_options(
     Ok(options)
 }
 
-fn init_cipher_from_compat_args(
-    args: CompatBifArgs<'_>,
+fn init_cipher_from_args(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    args: &[BifVal<'_>],
     cipher_override: Option<&str>,
     option_index: usize,
 ) -> Result<StreamState, CipherFailure> {
-    let opt_ref = args.get(option_index).ok_or(CipherFailure::Badarg)?;
-    let options = parse_cipher_options(opt_ref, option_index as i64)?;
+    let opt_raw = args
+        .get(option_index)
+        .map(|v| v.raw())
+        .ok_or(CipherFailure::Badarg)?;
+    let options = parse_cipher_options(env, opt_raw, option_index as i64)?;
     let key = args
         .get(1)
-        .and_then(flatten_iodata_ref)
+        .and_then(|v| flatten_iodata_ref(env, v.raw()))
         .ok_or_else(|| api_badarg(230, 1, "Bad key"))?;
     let owned_name;
     let cipher_name = match cipher_override {
         Some(s) => s,
         None => {
             owned_name = args
-                .get(0)
-                .and_then(|t| t.as_atom_str())
+                .first()
+                .and_then(|v| env.atom_str(v.raw()))
                 .ok_or_else(|| api_badarg(237, 0, "Cipher id is not an atom"))?;
             owned_name.as_str()
         }
     };
-    let iv_ref = args.get(2).ok_or(CipherFailure::Badarg)?;
-    let iv_is_undef = iv_ref.is_atom_str("undefined");
-    let iv_bytes = flatten_iodata_ref(iv_ref);
+    let iv_raw = args.get(2).map(|v| v.raw()).ok_or(CipherFailure::Badarg)?;
+    let iv_is_undef = env.is_atom_str(iv_raw, "undefined");
+    let iv_bytes = flatten_iodata_ref(env, iv_raw);
     init_stream_state_raw(cipher_name, &key, iv_bytes.as_deref(), iv_is_undef, options)
 }
 
 fn impl_ng_crypto_init_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(arg0) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(arg0) = args.first() else {
+        return BifRet::err(BifErr::BadArg);
     };
-    if let Some(cipher_name) = arg0.as_atom_str() {
-        return match init_cipher_from_compat_args(args, Some(&cipher_name), 3) {
-            Ok(state) => call.return_built(|b| {
-                b.resource(CoreCipherRes {
+    if let Some(cipher_name) = env.atom_str(arg0.raw()) {
+        return match init_cipher_from_args(env, args, Some(&cipher_name), 3) {
+            Ok(state) => {
+                let res = env.alloc_resource(CoreCipherRes {
                     state: Mutex::new(Some(state)),
-                })
-            }),
-            Err(f) => raise_cipher(call, f),
+                });
+                env.ret_raw(res)
+            }
+            Err(f) => raise_cipher(env, f),
         };
     }
     let Some(encrypt) = args
         .get(3)
-        .and_then(|t| t.as_atom_str())
+        .and_then(|v| env.atom_str(v.raw()))
         .and_then(|s| match s.as_str() {
             "true" => Some(true),
             "false" => Some(false),
             _ => None,
         })
     else {
-        let has_res = arg0.with_resource::<CoreCipherRes, _>(|_| ()).is_some();
+        let has_res = env
+            .with_resource::<CoreCipherRes, _>(arg0.raw(), |_| ())
+            .is_some();
         if !has_res {
-            return raise_cipher(call, api_badarg(707, 0, "Expected cipher name atom"));
+            return raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"));
         }
-        return raise_cipher(call, api_badarg(695, 3, "Expected true or false"));
+        return raise_cipher(env, api_badarg(695, 3, "Expected true or false"));
     };
-    let reset_ok = arg0.with_resource::<CoreCipherRes, _>(|res| {
+    let reset_ok = env.with_resource::<CoreCipherRes, _>(arg0.raw(), |res| {
         let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
         let current = guard.as_ref()?;
         let mut next = current.clone();
@@ -522,24 +551,24 @@ fn impl_ng_crypto_init_nif<'call>(
         Some(())
     });
     if matches!(reset_ok, Some(Some(()))) {
-        call.return_arg(args, 0)
+        BifRet::ok(*arg0)
     } else {
-        raise_cipher(call, api_badarg(707, 0, "Expected cipher name atom"))
+        raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"))
     }
 }
 
 fn impl_ng_crypto_update_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(data) = args.get(1).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, api_badarg(745, 1, "expected binary"));
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(data) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, api_badarg(745, 1, "expected binary"));
     };
     if data.len() > i32::MAX as usize {
-        return raise_cipher(call, api_badarg(745, 1, "too long data"));
+        return raise_cipher(env, api_badarg(745, 1, "too long data"));
     }
-    let Some(res_out) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreCipherRes, _>(|res| {
+    let Some(res_out) = args.first().and_then(|v| {
+        env.with_resource::<CoreCipherRes, _>(v.raw(), |res| {
             let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(current) = guard.as_ref() else {
                 return Err(api_badarg(729, 0, "Bad State"));
@@ -550,20 +579,20 @@ fn impl_ng_crypto_update_nif<'call>(
             Ok(output)
         })
     }) else {
-        return raise_cipher(call, api_badarg(729, 0, "Bad State"));
+        return raise_cipher(env, api_badarg(729, 0, "Bad State"));
     };
     match res_out {
-        Ok(bytes) => call.return_bytes(&bytes),
-        Err(f) => raise_cipher(call, f),
+        Ok(bytes) => env.ret_bytes(&bytes),
+        Err(f) => raise_cipher(env, f),
     }
 }
 
 fn impl_ng_crypto_final_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(res_out) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreCipherRes, _>(|res| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(res_out) = args.first().and_then(|v| {
+        env.with_resource::<CoreCipherRes, _>(v.raw(), |res| {
             let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(current) = guard.as_ref() else {
                 return Err(api_badarg(771, 0, "Bad State"));
@@ -574,100 +603,104 @@ fn impl_ng_crypto_final_nif<'call>(
             Ok(output)
         })
     }) else {
-        return raise_cipher(call, api_badarg(771, 0, "Bad State"));
+        return raise_cipher(env, api_badarg(771, 0, "Bad State"));
     };
     match res_out {
-        Ok(bytes) => call.return_bytes(&bytes),
-        Err(f) => raise_cipher(call, f),
+        Ok(bytes) => env.ret_bytes(&bytes),
+        Err(f) => raise_cipher(env, f),
     }
 }
 
 fn impl_ng_crypto_get_data_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(Some(data)) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreCipherRes, _>(|res| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(Some(data)) = args.first().and_then(|v| {
+        env.with_resource::<CoreCipherRes, _>(v.raw(), |res| {
             let guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(StreamState::data)
         })
     }) else {
-        return raise_cipher(call, api_badarg(882, 0, "Bad State"));
+        return raise_cipher(env, api_badarg(882, 0, "Bad State"));
     };
-    call.return_built(|b| {
-        let k_enc = b.atom_str("encrypt")?;
-        let v_enc = b.atom_str(if data.encrypt { "true" } else { "false" })?;
-        let k_ps = b.atom_str("padding_size")?;
-        let v_ps = b.i64(data.padding_size)?;
-        let k_pt = b.atom_str("padding_type")?;
-        let v_pt = b.atom_str(match data.padding {
-            CipherPadding::Undefined => "undefined",
-            CipherPadding::None => "none",
-            CipherPadding::Pkcs => "pkcs_padding",
-            CipherPadding::Zero => "zero",
-            CipherPadding::Random => "random",
-        })?;
-        let k_sz = b.atom_str("size")?;
-        let v_sz = b.i64(data.size)?;
-        b.map_from_pairs(&[(k_enc, v_enc), (k_ps, v_ps), (k_pt, v_pt), (k_sz, v_sz)])
-    })
+    let k_enc = RawWord::atom(env.atoms.intern("encrypt"));
+    let v_enc = RawWord::atom(
+        env.atoms
+            .intern(if data.encrypt { "true" } else { "false" }),
+    );
+    let k_ps = RawWord::atom(env.atoms.intern("padding_size"));
+    let v_ps = env.alloc_i64(data.padding_size);
+    let k_pt = RawWord::atom(env.atoms.intern("padding_type"));
+    let v_pt = RawWord::atom(env.atoms.intern(match data.padding {
+        CipherPadding::Undefined => "undefined",
+        CipherPadding::None => "none",
+        CipherPadding::Pkcs => "pkcs_padding",
+        CipherPadding::Zero => "zero",
+        CipherPadding::Random => "random",
+    }));
+    let k_sz = RawWord::atom(env.atoms.intern("size"));
+    let v_sz = env.alloc_i64(data.size);
+    match env.alloc_map_from_pairs(&[(k_enc, v_enc), (k_ps, v_ps), (k_pt, v_pt), (k_sz, v_sz)]) {
+        Ok(m) => env.ret_raw(m),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 fn impl_ng_crypto_one_time_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(data) = args.get(3).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, api_badarg(851, 3, "expected binary as data"));
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(data) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, api_badarg(851, 3, "expected binary as data"));
     };
     if data.len() > i32::MAX as usize {
-        return raise_cipher(call, api_badarg(854, 3, "too long data"));
+        return raise_cipher(env, api_badarg(854, 3, "too long data"));
     }
-    let state = match init_cipher_from_compat_args(args, None, 4) {
+    let state = match init_cipher_from_args(env, args, None, 4) {
         Ok(s) => s,
-        Err(f) => return raise_cipher(call, f),
+        Err(f) => return raise_cipher(env, f),
     };
     match run_one_time_cipher(state, &data) {
-        Ok(bytes) => call.return_bytes(&bytes),
-        Err(f) => raise_cipher(call, f),
+        Ok(bytes) => env.ret_bytes(&bytes),
+        Err(f) => raise_cipher(env, f),
     }
 }
 
 fn impl_aead_cipher_nif_7<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let encrypt = match args.get(6).and_then(|t| t.as_atom_str()).as_deref() {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let encrypt = match args.get(6).and_then(|v| env.atom_str(v.raw())).as_deref() {
         Some("true" | "undefined") => true,
         Some("false") => false,
-        _ => return raise_cipher(call, aead_badarg(180, 6, "Bad enc flag")),
+        _ => return raise_cipher(env, aead_badarg(180, 6, "Bad enc flag")),
     };
-    let Some(cipher) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return raise_cipher(call, aead_badarg(187, 0, "non-atom cipher type"));
+    let Some(cipher) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+        return raise_cipher(env, aead_badarg(187, 0, "non-atom cipher type"));
     };
-    let Some(key) = args.get(1).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, aead_badarg(189, 1, "non-binary key"));
+    let Some(key) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, aead_badarg(189, 1, "non-binary key"));
     };
-    let Some(iv) = args.get(2).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, aead_badarg(191, 2, "non-binary iv"));
+    let Some(iv) = args.get(2).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, aead_badarg(191, 2, "non-binary iv"));
     };
-    let Some(data) = args.get(3).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, aead_badarg(193, 3, "non-binary text"));
+    let Some(data) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, aead_badarg(193, 3, "non-binary text"));
     };
-    let Some(aad) = args.get(4).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, aead_badarg(197, 4, "non-binary AAD"));
+    let Some(aad) = args.get(4).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, aead_badarg(197, 4, "non-binary AAD"));
     };
     let tag_vec: Option<Vec<u8>>;
     let tag_len_opt: Option<usize>;
     if encrypt {
-        let Some(len) = args.get(5).and_then(read_u32_ref) else {
-            return raise_cipher(call, aead_badarg(201, 5, "Bad Tag length"));
+        let Some(len) = args.get(5).and_then(|v| read_u32_ref(env, v.raw())) else {
+            return raise_cipher(env, aead_badarg(201, 5, "Bad Tag length"));
         };
         tag_len_opt = Some(len as usize);
         tag_vec = None;
     } else {
-        let Some(t) = args.get(5).and_then(flatten_iodata_ref) else {
-            return raise_cipher(call, aead_badarg(205, 5, "non-binary Tag"));
+        let Some(t) = args.get(5).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+            return raise_cipher(env, aead_badarg(205, 5, "non-binary Tag"));
         };
         tag_len_opt = None;
         tag_vec = Some(t);
@@ -685,105 +718,107 @@ fn impl_aead_cipher_nif_7<'call>(
         .into_iter()
         .any(|l| l > i32::MAX as usize)
     {
-        return raise_cipher(call, aead_badarg(215, 5, "binary too long"));
+        return raise_cipher(env, aead_badarg(215, 5, "binary too long"));
     }
     let algo = match aead_cipher_valid(&cipher, key.len(), false) {
         Ok(a) => a,
-        Err(f) => return raise_cipher(call, f),
+        Err(f) => return raise_cipher(env, f),
     };
     match aead_run_resolved(algo, &key, &iv, &data, &aad, &tag) {
-        Ok(AeadOutput::Encrypted { ciphertext, tag }) => call.return_built(|b| {
-            let ct = b.bytes(&ciphertext)?;
-            let tg = b.bytes(&tag)?;
-            b.tuple(&[ct, tg])
-        }),
-        Ok(AeadOutput::Plain(plain)) => call.return_bytes(&plain),
-        Ok(AeadOutput::AuthenticationFailed) => call.return_atom_str("error"),
-        Err(f) => raise_cipher(call, f),
+        Ok(AeadOutput::Encrypted { ciphertext, tag }) => {
+            let Ok(ct) = env.alloc_bytes(&ciphertext) else {
+                return BifRet::err(BifErr::SystemLimit);
+            };
+            let Ok(tg) = env.alloc_bytes(&tag) else {
+                return BifRet::err(BifErr::SystemLimit);
+            };
+            let tup = alloc_tuple2_on_heap(&mut env.ctx.heap, ct, tg);
+            env.ret_raw(tup)
+        }
+        Ok(AeadOutput::Plain(plain)) => env.ret_bytes(&plain),
+        Ok(AeadOutput::AuthenticationFailed) => env.ret_raw(RawWord::atom(ATOM_ERROR)),
+        Err(f) => raise_cipher(env, f),
     }
 }
 
 fn impl_aead_cipher_init_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let encrypt = match args.get(3).and_then(|t| t.as_atom_str()).as_deref() {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let encrypt = match args.get(3).and_then(|v| env.atom_str(v.raw())).as_deref() {
         Some("true") => true,
         Some("false") => false,
-        _ => return raise_cipher(call, aead_badarg(95, 3, "Bad enc flag")),
+        _ => return raise_cipher(env, aead_badarg(95, 3, "Bad enc flag")),
     };
-    let Some(cipher) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return raise_cipher(call, aead_badarg(102, 0, "non-atom cipher type"));
+    let Some(cipher) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+        return raise_cipher(env, aead_badarg(102, 0, "non-atom cipher type"));
     };
-    let Some(key) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_cipher(call, aead_badarg(105, 1, "non-binary key"));
+    let Some(key) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_cipher(env, aead_badarg(105, 1, "non-binary key"));
     };
-    let Some(tag_len_u32) = args.get(2).and_then(read_u32_ref) else {
-        return raise_cipher(call, aead_badarg(109, 2, "Bad Tag length"));
+    let Some(tag_len_u32) = args.get(2).and_then(|v| read_u32_ref(env, v.raw())) else {
+        return raise_cipher(env, aead_badarg(109, 2, "Bad Tag length"));
     };
     let tag_len = tag_len_u32 as usize;
     if tag_len > i32::MAX as usize || key.len() > i32::MAX as usize {
-        return raise_cipher(call, aead_badarg(113, 1, "key or tag too long"));
+        return raise_cipher(env, aead_badarg(113, 1, "key or tag too long"));
     }
     let algo = match aead_cipher_valid(&cipher, key.len(), true) {
         Ok(a) => a,
-        Err(f) => return raise_cipher(call, f),
+        Err(f) => return raise_cipher(env, f),
     };
-    let state = AeadState::new(algo, key.into_owned(), tag_len, encrypt);
-    call.return_built(|b| b.resource(CoreAeadRes { state }))
+    let state = AeadState::new(algo, key.into_vec(), tag_len, encrypt);
+    let res = env.alloc_resource(CoreAeadRes { state });
+    env.ret_raw(res)
 }
 
 fn impl_aead_cipher_nif_4<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(iv) = args.get(1).and_then(flatten_iodata_ref) else {
-        // Validate state first per aead.c::aead_cipher_nif/4
-        let has_state = args
-            .get(0)
-            .and_then(|t| t.with_resource::<CoreAeadRes, _>(|_| true))
-            .unwrap_or(false);
-        if !has_state {
-            return raise_cipher(call, aead_badarg(244, 0, "Bad State"));
-        }
-        return raise_cipher(call, aead_badarg(249, 1, "non-binary iv"));
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(state_v) = args.first() else {
+        return raise_cipher(env, aead_badarg(244, 0, "Bad State"));
     };
-    let has_state = args
-        .get(0)
-        .and_then(|t| t.with_resource::<CoreAeadRes, _>(|_| true))
+    let has_state = env
+        .with_resource::<CoreAeadRes, _>(state_v.raw(), |_| true)
         .unwrap_or(false);
+    let Some(iv) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        // Validate state first per aead.c::aead_cipher_nif/4
+        if !has_state {
+            return raise_cipher(env, aead_badarg(244, 0, "Bad State"));
+        }
+        return raise_cipher(env, aead_badarg(249, 1, "non-binary iv"));
+    };
     if !has_state {
-        return raise_cipher(call, aead_badarg(244, 0, "Bad State"));
+        return raise_cipher(env, aead_badarg(244, 0, "Bad State"));
     }
-    let Some(data) = args.get(2).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, aead_badarg(251, 2, "non-binary text"));
+    let Some(data) = args.get(2).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, aead_badarg(251, 2, "non-binary text"));
     };
     if data.len() > i32::MAX as usize {
-        return raise_cipher(call, aead_badarg(251, 2, "non-binary text"));
+        return raise_cipher(env, aead_badarg(251, 2, "non-binary text"));
     }
-    let Some(aad) = args.get(3).and_then(flatten_iodata_ref) else {
-        return raise_cipher(call, aead_badarg(256, 3, "non-binary AAD"));
+    let Some(aad) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return raise_cipher(env, aead_badarg(256, 3, "non-binary AAD"));
     };
-    let Some(outcome) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreAeadRes, _>(|res| {
-            let state = &res.state;
-            let split = if state.encrypt {
-                None
-            } else {
-                let Some(s) = data.len().checked_sub(state.tag_len) else {
-                    return Err(aead_error(270, "Bad in data"));
-                };
-                Some(s)
+    let Some(outcome) = env.with_resource::<CoreAeadRes, _>(state_v.raw(), |res| {
+        let state = &res.state;
+        let split = if state.encrypt {
+            None
+        } else {
+            let Some(s) = data.len().checked_sub(state.tag_len) else {
+                return Err(aead_error(270, "Bad in data"));
             };
-            state.run_appended(&iv, &data, &aad, split)
-        })
+            Some(s)
+        };
+        state.run_appended(&iv, &data, &aad, split)
     }) else {
-        return raise_cipher(call, aead_badarg(244, 0, "Bad State"));
+        return raise_cipher(env, aead_badarg(244, 0, "Bad State"));
     };
     match outcome {
-        Ok(AeadAppendedOutput::Bytes(bytes)) => call.return_bytes(&bytes),
-        Ok(AeadAppendedOutput::AuthenticationFailed) => call.return_atom_str("error"),
-        Err(f) => raise_cipher(call, f),
+        Ok(AeadAppendedOutput::Bytes(bytes)) => env.ret_bytes(&bytes),
+        Ok(AeadAppendedOutput::AuthenticationFailed) => env.ret_raw(RawWord::atom(ATOM_ERROR)),
+        Err(f) => raise_cipher(env, f),
     }
 }
 
@@ -792,273 +827,295 @@ fn impl_aead_cipher_nif_4<'call>(
 // ============================================================================
 
 fn impl_hash_equals_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [a_v, b_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
     let (Some(a), Some(b)) = (
-        args.get(0).and_then(|t| t.as_aligned_bytes()),
-        args.get(1).and_then(|t| t.as_aligned_bytes()),
+        env.as_aligned_bytes(a_v.raw()),
+        env.as_aligned_bytes(b_v.raw()),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     if a.len() != b.len() {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let eq = crate::hash_equals::constant_time_eq(&a, &b);
-    call.return_atom_str(if eq { "true" } else { "false" })
+    env.ret_raw(RawWord::atom(if eq { ATOM_TRUE } else { ATOM_FALSE }))
 }
 
 fn impl_do_exor<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [a_v, b_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
     let (Some(a), Some(b)) = (
-        args.get(0).and_then(|t| t.as_aligned_bytes()),
-        args.get(1).and_then(|t| t.as_aligned_bytes()),
+        env.as_aligned_bytes(a_v.raw()),
+        env.as_aligned_bytes(b_v.raw()),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     if a.len() != b.len() {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
-    call.return_bytes(&out)
+    env.ret_bytes(&out)
 }
 
 fn impl_info_fips<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_atom_str("not_supported")
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    env.ret_atom_str("not_supported")
 }
 
 fn impl_enable_fips_mode_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    match args.get(0).and_then(|t| t.as_atom_str()).as_deref() {
-        Some("true") => call.return_atom_str("false"),
-        Some("false") => call.return_atom_str("true"),
-        _ => call.raise(CompatExceptionSpec::Badarg),
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    match args.first().and_then(|v| env.atom_str(v.raw())).as_deref() {
+        Some("true") => env.ret_raw(RawWord::atom(ATOM_FALSE)),
+        Some("false") => env.ret_raw(RawWord::atom(ATOM_TRUE)),
+        _ => BifRet::err(BifErr::BadArg),
     }
 }
 
 fn impl_cipher_info_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(info) = args
-        .get(0)
-        .and_then(|t| t.as_atom_str())
+        .first()
+        .and_then(|v| env.atom_str(v.raw()))
         .and_then(|s| crate::info::lookup_cipher_info(&s))
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_built(|b| {
-        let kb = b.atom_str("block_size")?;
-        let vb = b.i64(i64::from(info.block_size))?;
-        let ki = b.atom_str("iv_length")?;
-        let vi = b.i64(i64::from(info.iv_length))?;
-        let kk = b.atom_str("key_length")?;
-        let vk = b.i64(i64::from(info.key_length))?;
-        let km = b.atom_str("mode")?;
-        let vm = b.atom_str(info.mode)?;
-        let kp = b.atom_str("prop_aead")?;
-        let vp = b.atom_str(if info.prop_aead { "true" } else { "false" })?;
-        let kt = b.atom_str("type")?;
-        let vt = match info.nid {
-            Some(n) => b.i64(n)?,
-            None => b.atom_str("undefined")?,
-        };
-        b.map_from_pairs(&[(kb, vb), (ki, vi), (kk, vk), (km, vm), (kp, vp), (kt, vt)])
-    })
+    let kb = RawWord::atom(env.atoms.intern("block_size"));
+    let vb = env.alloc_i64(i64::from(info.block_size));
+    let ki = RawWord::atom(env.atoms.intern("iv_length"));
+    let vi = env.alloc_i64(i64::from(info.iv_length));
+    let kk = RawWord::atom(env.atoms.intern("key_length"));
+    let vk = env.alloc_i64(i64::from(info.key_length));
+    let km = RawWord::atom(env.atoms.intern("mode"));
+    let vm = RawWord::atom(env.atoms.intern(info.mode));
+    let kp = RawWord::atom(env.atoms.intern("prop_aead"));
+    let vp = RawWord::atom(if info.prop_aead {
+        ATOM_TRUE
+    } else {
+        ATOM_FALSE
+    });
+    let kt = RawWord::atom(env.atoms.intern("type"));
+    let vt = match info.nid {
+        Some(n) => env.alloc_i64(n),
+        None => RawWord::atom(ATOM_UNDEFINED),
+    };
+    match env.alloc_map_from_pairs(&[(kb, vb), (ki, vi), (kk, vk), (km, vm), (kp, vp), (kt, vt)]) {
+        Ok(m) => env.ret_raw(m),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 fn impl_hash_info<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(info) = args
-        .get(0)
-        .and_then(|t| t.as_atom_str())
+        .first()
+        .and_then(|v| env.atom_str(v.raw()))
         .and_then(|s| crate::info::lookup_hash_info(&s))
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_built(|b| {
-        let kb = b.atom_str("block_size")?;
-        let vb = b.i64(i64::from(info.block_size))?;
-        let ks = b.atom_str("size")?;
-        let vs = b.i64(i64::from(info.size))?;
-        let kt = b.atom_str("type")?;
-        let vt = match info.nid {
-            Some(n) => b.i64(n)?,
-            None => b.atom_str("undefined")?,
-        };
-        b.map_from_pairs(&[(kb, vb), (ks, vs), (kt, vt)])
-    })
+    let kb = RawWord::atom(env.atoms.intern("block_size"));
+    let vb = env.alloc_i64(i64::from(info.block_size));
+    let ks = RawWord::atom(env.atoms.intern("size"));
+    let vs = env.alloc_i64(i64::from(info.size));
+    let kt = RawWord::atom(env.atoms.intern("type"));
+    let vt = match info.nid {
+        Some(n) => env.alloc_i64(n),
+        None => RawWord::atom(ATOM_UNDEFINED),
+    };
+    match env.alloc_map_from_pairs(&[(kb, vb), (ks, vs), (kt, vt)]) {
+        Ok(m) => env.ret_raw(m),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 fn return_erly_atoms<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     atoms: Vec<Atom>,
-) -> CompatOutcome<'call> {
-    call.return_built(|b| {
-        let mut elems = Vec::with_capacity(atoms.len());
-        for a in &atoms {
-            elems.push(b.atom_str(a.as_str())?);
-        }
-        b.proper_list(&elems)
-    })
+) -> BifRet<'call> {
+    let mut elems = Vec::with_capacity(atoms.len());
+    for a in &atoms {
+        let Ok(w) = env.intern_atom(a.as_str()) else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        elems.push(w);
+    }
+    match env.alloc_proper_list(&elems) {
+        Ok(list) => env.ret_raw(list),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 fn impl_hash_algorithms<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    return_erly_atoms(call, crate::supports::hash_atoms())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    return_erly_atoms(env, crate::supports::hash_atoms())
 }
 
 fn impl_pubkey_algorithms<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    return_erly_atoms(call, crate::supports::public_key_atoms())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    return_erly_atoms(env, crate::supports::public_key_atoms())
 }
 
 fn impl_cipher_algorithms<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    return_erly_atoms(call, crate::supports::cipher_atoms())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    return_erly_atoms(env, crate::supports::cipher_atoms())
 }
 
 fn impl_kem_algorithms_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    return_erly_atoms(call, crate::supports::kem_atoms())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    return_erly_atoms(env, crate::supports::kem_atoms())
 }
 
 fn impl_mac_algorithms<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    return_erly_atoms(call, crate::supports::mac_atoms())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    return_erly_atoms(env, crate::supports::mac_atoms())
 }
 
 fn impl_curve_algorithms<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    return_erly_atoms(call, crate::supports::curve_atoms())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    return_erly_atoms(env, crate::supports::curve_atoms())
 }
 
 fn impl_rsa_opts_algorithms<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    return_erly_atoms(call, crate::supports::rsa_opt_atoms())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    return_erly_atoms(env, crate::supports::rsa_opt_atoms())
 }
 
 fn impl_strong_rand_bytes_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(count) = args.get(0).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(count) = args.first().and_then(|v| env.as_i64(v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if !(0..=i64::from(i32::MAX)).contains(&count) {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let count = count as usize;
     if count > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT
         && dreamvm_core_heap::binary::check_offheap_binary_quota(count).is_err()
     {
-        return call.raise(CompatExceptionSpec::SystemLimit);
+        return BifRet::err(BifErr::SystemLimit);
     }
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(count).is_err() {
-        return call.return_atom_str("false");
+        return env.ret_raw(RawWord::atom(ATOM_FALSE));
     }
     bytes.resize(count, 0);
     if crate::rand_selected::fill_random_bytes(&mut bytes).is_err() {
-        return call.return_atom_str("false");
+        return env.ret_raw(RawWord::atom(ATOM_FALSE));
     }
-    call.return_bytes(&bytes)
+    env.ret_bytes(&bytes)
 }
 
 fn impl_strong_rand_range_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(range) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(range) = args.first().and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if range.len() > i32::MAX as usize {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let bound = BigUint::from_bytes_be(&range);
     let Some(result) = rand_below(&bound) else {
-        return call.return_atom_str("false");
+        return env.ret_raw(RawWord::atom(ATOM_FALSE));
     };
-    call.return_bytes(&bn_bytes(&result))
+    env.ret_bytes(&bn_bytes(&result))
 }
 
 fn impl_rand_uniform_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [from_v, to_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
     let (Some(from_b), Some(to_b)) = (
-        args.get(0).and_then(|t| t.as_aligned_bytes()),
-        args.get(1).and_then(|t| t.as_aligned_bytes()),
+        env.as_aligned_bytes(from_v.raw()),
+        env.as_aligned_bytes(to_v.raw()),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let (Some(from), Some(to)) = (unsigned_mpint(&from_b), unsigned_mpint(&to_b)) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     if from >= to {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let Some(offset) = rand_below(&(&to - &from)) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let result = bn_bytes(&(from + offset));
     let Ok(length) = u32::try_from(result.len()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let mut mpint = Vec::with_capacity(4 + result.len());
     mpint.extend_from_slice(&length.to_be_bytes());
     mpint.extend_from_slice(&result);
-    call.return_bytes(&mpint)
+    env.ret_bytes(&mpint)
 }
 
 fn impl_mod_exp_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(base) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [base_v, exp_v, mod_v, fmt_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let Some(exp) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(base) = env.as_aligned_bytes(base_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(mod_b) = args.get(2).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(exp) = env.as_aligned_bytes(exp_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(mod_b) = env.as_aligned_bytes(mod_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if base.len() > i32::MAX as usize
         || exp.len() > i32::MAX as usize
         || mod_b.len() > i32::MAX as usize
     {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
-    let Some(format @ (0 | 4)) = args.get(3).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(format @ (0 | 4)) = env.as_i64(fmt_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let modulus = BigUint::from_bytes_be(&mod_b);
     if modulus.is_zero() {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let result = BigUint::from_bytes_be(&base).modpow(&BigUint::from_bytes_be(&exp), &modulus);
     let digits = if result.is_zero() {
@@ -1067,15 +1124,15 @@ fn impl_mod_exp_nif<'call>(
         result.to_bytes_be()
     };
     if digits.len() > (i32::MAX as usize / 8) {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     if format == 0 {
-        return call.return_bytes(&digits);
+        return env.ret_bytes(&digits);
     }
     let extra_zero = digits.first().is_some_and(|b| b & 0x80 != 0);
     let encoded_len = digits.len() + usize::from(extra_zero);
     let Ok(encoded_len_u32) = u32::try_from(encoded_len) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let mut encoded = Vec::with_capacity(4 + encoded_len);
     encoded.extend_from_slice(&encoded_len_u32.to_be_bytes());
@@ -1083,77 +1140,89 @@ fn impl_mod_exp_nif<'call>(
         encoded.push(0);
     }
     encoded.extend_from_slice(&digits);
-    call.return_bytes(&encoded)
+    env.ret_bytes(&encoded)
 }
 
 fn impl_mac_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(data) = args.get(3).and_then(flatten_iodata_ref) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(data) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if data.len() > i32::MAX as usize {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
-    let Some(key) = args.get(2).and_then(flatten_iodata_ref) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(key) = args.get(2).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(mac_type) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(mac_type) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let subtype = match mac_type.as_str() {
-        "hmac" | "cmac" => match args.get(1).and_then(|t| t.as_atom_str()) {
+        "hmac" | "cmac" => match args.get(1).and_then(|v| env.atom_str(v.raw())) {
             Some(s) => s,
-            None => return call.raise(CompatExceptionSpec::Badarg),
+            None => return BifRet::err(BifErr::BadArg),
         },
         _ => String::new(),
     };
     match compute_mac(&mac_type, &subtype, &key, &data, &CancelToken::never()) {
-        Ok(bytes) => call.return_bytes(&bytes),
-        Err(MacFailure::Badarg) => call.raise(CompatExceptionSpec::Badarg),
-        Err(MacFailure::Error) => call.raise(CompatExceptionSpec::ErrorName("error")),
-        Err(MacFailure::Cancelled) => call.raise(CompatExceptionSpec::RustPanic),
+        Ok(bytes) => env.ret_bytes(&bytes),
+        Err(MacFailure::Badarg) => BifRet::err(BifErr::BadArg),
+        Err(MacFailure::Error) => raise_error_name(env, "error"),
+        Err(MacFailure::Cancelled) => raise_cold_raw(ExcClass::Error, RawWord::atom(ATOM_BADARG)),
     }
 }
 
 fn impl_pbkdf2_hmac_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let pbkdf2_badarg =
-        |line: i64, arg: i64, message: &'static str| CompatExceptionSpec::CryptoNifError {
-            file: "pbkdf2_hmac.c",
-            kind: "badarg",
-            line,
-            argument: arg,
-            message,
-        };
-    let iter_count = match args.get(3).map(read_u64_positive) {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let iter_count = match args.get(3).map(|v| read_u64_positive(env, v.raw())) {
         Some(Ok(v)) => v,
-        Some(Err(true)) => return call.raise(pbkdf2_badarg(79, 3, "Must be > 0")),
-        _ => return call.raise(pbkdf2_badarg(77, 3, "Not integer")),
+        Some(Err(true)) => {
+            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 79, "Must be > 0");
+        }
+        _ => return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 77, "Not integer"),
     };
-    let out_len = match args.get(4).map(read_u64_positive) {
+    let out_len = match args.get(4).map(|v| read_u64_positive(env, v.raw())) {
         Some(Ok(v)) => v,
-        Some(Err(true)) => return call.raise(pbkdf2_badarg(84, 4, "Must be > 0")),
-        _ => return call.raise(pbkdf2_badarg(82, 4, "Not integer")),
+        Some(Err(true)) => {
+            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 84, "Must be > 0");
+        }
+        _ => return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 82, "Not integer"),
     };
-    let digest = match args.get(0).and_then(|t| t.as_atom_str()) {
+    let digest = match args.first().and_then(|v| env.atom_str(v.raw())) {
         Some(name) => match Pbkdf2Digest::public(&name) {
             Some(d) => d,
             None if Pbkdf2Digest::registered_but_ineligible(&name) => {
-                return call.raise(pbkdf2_badarg(40, 0, "Not eligible digest type"));
+                return raise_crypto_nif_error(
+                    env,
+                    "pbkdf2_hmac.c",
+                    "badarg",
+                    40,
+                    "Not eligible digest type",
+                );
             }
-            None => return call.raise(pbkdf2_badarg(36, 0, "Bad digest type")),
+            None => {
+                return raise_crypto_nif_error(
+                    env,
+                    "pbkdf2_hmac.c",
+                    "badarg",
+                    36,
+                    "Bad digest type",
+                );
+            }
         },
-        None => return call.raise(pbkdf2_badarg(36, 0, "Bad digest type")),
+        None => {
+            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 36, "Bad digest type");
+        }
     };
-    let Some(pw) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(pbkdf2_badarg(43, 1, "Not binary"));
+    let Some(pw) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 43, "Not binary");
     };
-    let Some(salt) = args.get(2).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(pbkdf2_badarg(46, 2, "Not binary"));
+    let Some(salt) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 46, "Not binary");
     };
     match derive_key(
         digest,
@@ -1163,22 +1232,16 @@ fn impl_pbkdf2_hmac_nif<'call>(
         out_len,
         &CancelToken::never(),
     ) {
-        Ok(bytes) => call.return_bytes(&bytes),
-        Err(Pbkdf2WorkError::LowLevel) => call.raise(CompatExceptionSpec::CryptoNifError {
-            file: "pbkdf2_hmac.c",
-            kind: "error",
-            line: 63,
-            argument: -1,
-            message: "Low-level call failed",
-        }),
-        Err(Pbkdf2WorkError::Allocation) => call.raise(CompatExceptionSpec::CryptoNifError {
-            file: "pbkdf2_hmac.c",
-            kind: "error",
-            line: 56,
-            argument: -1,
-            message: "Can't allocate binary",
-        }),
-        Err(Pbkdf2WorkError::Cancelled) => call.raise(CompatExceptionSpec::RustPanic),
+        Ok(bytes) => env.ret_bytes(&bytes),
+        Err(Pbkdf2WorkError::LowLevel) => {
+            raise_crypto_nif_error(env, "pbkdf2_hmac.c", "error", 63, "Low-level call failed")
+        }
+        Err(Pbkdf2WorkError::Allocation) => {
+            raise_crypto_nif_error(env, "pbkdf2_hmac.c", "error", 56, "Can't allocate binary")
+        }
+        Err(Pbkdf2WorkError::Cancelled) => {
+            raise_cold_raw(ExcClass::Error, RawWord::atom(ATOM_BADARG))
+        }
     }
 }
 
@@ -1187,129 +1250,136 @@ fn impl_pbkdf2_hmac_nif<'call>(
 // ============================================================================
 
 fn raise_key_failure<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     failure: KeyFailure,
-) -> CompatOutcome<'call> {
-    let spec = match failure {
-        KeyFailure::Badarg => CompatExceptionSpec::Badarg,
-        KeyFailure::Notsup => CompatExceptionSpec::ErrorName("notsup"),
-        KeyFailure::Error => CompatExceptionSpec::ErrorName("error"),
-        KeyFailure::UnknownKeyType => CompatExceptionSpec::CryptoNifError {
-            file: "evp.c",
-            kind: "badarg",
-            line: 259,
-            argument: 0,
-            message: "Bad key type",
-        },
-        KeyFailure::GenerateCurveDefinition => CompatExceptionSpec::CryptoNifError {
-            file: "ec.c",
-            kind: "badarg",
-            line: 391,
-            argument: 0,
-            message: "Couldn't get Curve definition",
-        },
-        KeyFailure::ComputeCurveDefinition => CompatExceptionSpec::CryptoNifError {
-            file: "ec.c",
-            kind: "error",
-            line: 84,
-            argument: 1,
-            message: "Bad curve def. Expect 5-tuple.",
-        },
-    };
-    call.raise(spec)
+) -> BifRet<'call> {
+    match failure {
+        KeyFailure::Badarg => BifRet::err(BifErr::BadArg),
+        KeyFailure::Notsup => raise_error_name(env, "notsup"),
+        KeyFailure::Error => raise_error_name(env, "error"),
+        KeyFailure::UnknownKeyType => {
+            raise_crypto_nif_error(env, "evp.c", "badarg", 259, "Bad key type")
+        }
+        KeyFailure::GenerateCurveDefinition => {
+            raise_crypto_nif_error(env, "ec.c", "badarg", 391, "Couldn't get Curve definition")
+        }
+        KeyFailure::ComputeCurveDefinition => {
+            raise_crypto_nif_error(env, "ec.c", "error", 84, "Bad curve def. Expect 5-tuple.")
+        }
+    }
 }
 
-fn read_opt_bin_key(term: CompatTermRef<'_>) -> Result<Option<Vec<u8>>, KeyFailure> {
-    if let Some(b) = term.as_aligned_bytes() {
-        return Ok(Some(b.into_owned()));
+fn read_opt_bin_key(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    term: RawWord,
+) -> Result<Option<Vec<u8>>, KeyFailure> {
+    if let Some(b) = env.as_aligned_bytes(term) {
+        return Ok(Some(b.into_vec()));
     }
-    if term.is_atom_str("undefined") {
+    if env.is_atom_str(term, "undefined") {
         Ok(None)
     } else {
         Err(KeyFailure::Badarg)
     }
 }
 
-fn read_dh_params_ref(term: CompatTermRef<'_>) -> Result<(BigUint, BigUint), KeyFailure> {
-    let Some(elems) = term.try_fold_list(Vec::new(), |mut acc, item| {
-        let b = item.as_aligned_bytes().ok_or(KeyFailure::Badarg)?;
-        acc.push(BigUint::from_bytes_be(&b));
-        Ok::<_, KeyFailure>(acc)
-    })?
-    else {
-        return Err(KeyFailure::Badarg);
-    };
+fn read_dh_params_ref(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    term: RawWord,
+) -> Result<(BigUint, BigUint), KeyFailure> {
+    let mut elems = Vec::new();
+    let mut cur = term;
+    loop {
+        if cur.is_nil() {
+            break;
+        }
+        let Some((head, tail)) = env.as_cons(cur) else {
+            return Err(KeyFailure::Badarg);
+        };
+        let b = env.as_aligned_bytes(head).ok_or(KeyFailure::Badarg)?;
+        elems.push(BigUint::from_bytes_be(&b));
+        cur = tail;
+    }
     let [p, g] = <[BigUint; 2]>::try_from(elems).map_err(|_| KeyFailure::Badarg)?;
     Ok((p, g))
 }
 
 fn return_bin_pair<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     public: &[u8],
     private: &[u8],
-) -> CompatOutcome<'call> {
-    call.return_built(|b| {
-        let pub_b = b.bytes(public)?;
-        let priv_b = b.bytes(private)?;
-        b.tuple(&[pub_b, priv_b])
-    })
+) -> BifRet<'call> {
+    let Ok(pub_b) = env.alloc_bytes(public) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    let Ok(priv_b) = env.alloc_bytes(private) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    let tup = alloc_tuple2_on_heap(&mut env.ctx.heap, pub_b, priv_b);
+    env.ret_raw(tup)
 }
 
 fn impl_rsa_generate_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(bits @ 256..) = args.get(0).and_then(read_u32_ref) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(bits @ 256..) = args.first().and_then(|v| read_u32_ref(env, v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(exp_b) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(exp_b) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
     let req = RsaRequest {
         modulus_bits: bits as usize,
         exponent: rsa::BigUint::from_bytes_be(&exp_b),
     };
     match rsa_generate_work(req, CancelToken::never()) {
-        Ok(key) => call.return_built(|b| {
+        Ok(key) => {
             let mut vals = Vec::with_capacity(key.components.len());
             for comp in &key.components {
-                vals.push(b.bytes(comp)?);
+                let Ok(w) = env.alloc_bytes(comp) else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                vals.push(w);
             }
-            b.proper_list(&vals)
-        }),
-        Err(RsaWorkError::LowLevel) => call.raise(CompatExceptionSpec::ErrorName("error")),
-        Err(RsaWorkError::Cancelled) => call.raise(CompatExceptionSpec::RustPanic),
+            match env.alloc_proper_list(&vals) {
+                Ok(list) => env.ret_raw(list),
+                Err(e) => BifRet::err(e),
+            }
+        }
+        Err(RsaWorkError::LowLevel) => raise_error_name(env, "error"),
+        Err(RsaWorkError::Cancelled) => raise_cold_raw(ExcClass::Error, RawWord::atom(ATOM_BADARG)),
     }
 }
 
 fn impl_dh_generate_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let _priv = match args
-        .get(0)
+        .first()
         .ok_or(KeyFailure::Badarg)
-        .and_then(read_opt_bin_key)
+        .and_then(|v| read_opt_bin_key(env, v.raw()))
     {
         Ok(v) => v,
-        Err(f) => return raise_key_failure(call, f),
+        Err(f) => return raise_key_failure(env, f),
     };
     let (prime, generator) = match args
         .get(1)
         .ok_or(KeyFailure::Badarg)
-        .and_then(read_dh_params_ref)
+        .and_then(|v| read_dh_params_ref(env, v.raw()))
     {
         Ok(v) => v,
-        Err(f) => return raise_key_failure(call, f),
+        Err(f) => return raise_key_failure(env, f),
     };
-    let Some(mpint) = args.get(2).and_then(read_u32_ref) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(mpint) = args.get(2).and_then(|v| read_u32_ref(env, v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(length) = args.get(3).and_then(read_u32_ref) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(length) = args.get(3).and_then(|v| read_u32_ref(env, v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
     if mpint != 0 || prime < BigUint::from(5_u8) {
-        return raise_key_failure(call, KeyFailure::Badarg);
+        return raise_key_failure(env, KeyFailure::Badarg);
     }
     let private = {
         use rand::RngCore as _;
@@ -1324,102 +1394,102 @@ fn impl_dh_generate_key_nif<'call>(
         BigUint::from_bytes_be(&bytes) % range + BigUint::from(2_u8)
     };
     let public = generator.modpow(&private, &prime);
-    return_bin_pair(call, &public.to_bytes_be(), &private.to_bytes_be())
+    return_bin_pair(env, &public.to_bytes_be(), &private.to_bytes_be())
 }
 
 fn impl_dh_compute_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(other_b) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(other_b) = args.first().and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(priv_b) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(priv_b) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
     let (prime, _) = match args
         .get(2)
         .ok_or(KeyFailure::Badarg)
-        .and_then(read_dh_params_ref)
+        .and_then(|v| read_dh_params_ref(env, v.raw()))
     {
         Ok(v) => v,
-        Err(f) => return raise_key_failure(call, f),
+        Err(f) => return raise_key_failure(env, f),
     };
     if prime < BigUint::from(2_u8) {
-        return raise_key_failure(call, KeyFailure::Badarg);
+        return raise_key_failure(env, KeyFailure::Badarg);
     }
     let shared = BigUint::from_bytes_be(&other_b)
         .modpow(&BigUint::from_bytes_be(&priv_b), &prime)
         .to_bytes_be();
-    call.return_bytes(&shared)
+    env.ret_bytes(&shared)
 }
 
 fn impl_ec_generate_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(curve_t) = args.get(0) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(curve_t) = args.first().map(|v| v.raw()) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(curve) = curve_t.tuple_element(1).and_then(|t| t.as_atom_str()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(curve) = env.tuple_element(curve_t, 1).and_then(|t| env.atom_str(t)) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
     let private = match args
         .get(1)
         .ok_or(KeyFailure::Badarg)
-        .and_then(read_opt_bin_key)
+        .and_then(|v| read_opt_bin_key(env, v.raw()))
     {
         Ok(v) => v,
-        Err(f) => return raise_key_failure(call, f),
+        Err(f) => return raise_key_failure(env, f),
     };
     if private.is_none() {
-        let Some(def) = curve_t.tuple_element(0) else {
-            return raise_key_failure(call, KeyFailure::Badarg);
+        let Some(def) = env.tuple_element(curve_t, 0) else {
+            return raise_key_failure(env, KeyFailure::Badarg);
         };
-        if def.tuple_len() != Some(5) {
-            return raise_key_failure(call, KeyFailure::GenerateCurveDefinition);
+        if env.tuple_len(def) != Some(5) {
+            return raise_key_failure(env, KeyFailure::GenerateCurveDefinition);
         }
     }
     match generate_ec_named(&curve, private.as_deref()) {
-        Ok((pub_b, priv_b)) => return_bin_pair(call, &pub_b, &priv_b),
-        Err(f) => raise_key_failure(call, f),
+        Ok((pub_b, priv_b)) => return_bin_pair(env, &pub_b, &priv_b),
+        Err(f) => raise_key_failure(env, f),
     }
 }
 
 fn impl_ecdh_compute_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(other) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(other) = args.first().and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(curve_t) = args.get(1) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(curve_t) = args.get(1).map(|v| v.raw()) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(def) = curve_t.tuple_element(0) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(def) = env.tuple_element(curve_t, 0) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    if def.tuple_len() != Some(5) {
-        return raise_key_failure(call, KeyFailure::ComputeCurveDefinition);
+    if env.tuple_len(def) != Some(5) {
+        return raise_key_failure(env, KeyFailure::ComputeCurveDefinition);
     }
-    let Some(curve) = curve_t.tuple_element(1).and_then(|t| t.as_atom_str()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(curve) = env.tuple_element(curve_t, 1).and_then(|t| env.atom_str(t)) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(private) = args.get(2).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(private) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
     match compute_ec_named(&curve, &other, &private) {
-        Ok(secret) => call.return_bytes(&secret),
-        Err(f) => raise_key_failure(call, f),
+        Ok(secret) => env.ret_bytes(&secret),
+        Err(f) => raise_key_failure(env, f),
     }
 }
 
 fn impl_evp_generate_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(curve) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(curve) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
     if !matches!(
         curve.as_str(),
@@ -1446,165 +1516,144 @@ fn impl_evp_generate_key_nif<'call>(
             | "slh_dsa_sha2_256s"
             | "slh_dsa_sha2_256f"
     ) {
-        return raise_key_failure(call, KeyFailure::UnknownKeyType);
+        return raise_key_failure(env, KeyFailure::UnknownKeyType);
     }
     let private = match args
         .get(1)
         .ok_or(KeyFailure::Badarg)
-        .and_then(read_opt_bin_key)
+        .and_then(|v| read_opt_bin_key(env, v.raw()))
     {
         Ok(v) => v,
-        Err(f) => return raise_key_failure(call, f),
+        Err(f) => return raise_key_failure(env, f),
     };
     match generate_evp_key(&curve, private.as_deref()) {
-        Ok((pub_b, priv_b)) => return_bin_pair(call, &pub_b, &priv_b),
-        Err(f) => raise_key_failure(call, f),
+        Ok((pub_b, priv_b)) => return_bin_pair(env, &pub_b, &priv_b),
+        Err(f) => raise_key_failure(env, f),
     }
 }
 
 fn impl_evp_compute_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(curve) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(curve) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(other) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(other) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(private) = args.get(2).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_key_failure(call, KeyFailure::Badarg);
+    let Some(private) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_key_failure(env, KeyFailure::Badarg);
     };
     match compute_evp_key(&curve, &other, &private) {
-        Ok(shared) => call.return_bytes(&shared),
-        Err(f) => raise_key_failure(call, f),
+        Ok(shared) => env.ret_bytes(&shared),
+        Err(f) => raise_key_failure(env, f),
     }
 }
 
 fn impl_encapsulate_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(variant) = args
-        .get(0)
-        .and_then(|t| t.as_atom_str())
+        .first()
+        .and_then(|v| env.atom_str(v.raw()))
         .and_then(|s| MlKemVariant::from_atom(&s))
     else {
-        return call.raise(CompatExceptionSpec::ErrorName("error"));
+        return raise_error_name(env, "error");
     };
-    let Some(public) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::ErrorName("error"));
+    let Some(public) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_error_name(env, "error");
     };
     match encapsulate(variant, &public) {
-        Ok((secret, ciphertext)) => call.return_built(|b| {
-            let s = b.bytes(&secret)?;
-            let c = b.bytes(&ciphertext)?;
-            b.tuple(&[s, c])
-        }),
-        Err(KemFailure::Provider) => call.raise(CompatExceptionSpec::ErrorName("error")),
+        Ok((secret, ciphertext)) => return_bin_pair(env, &secret, &ciphertext),
+        Err(KemFailure::Provider) => raise_error_name(env, "error"),
     }
 }
 
 fn impl_decapsulate_key_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(variant) = args
-        .get(0)
-        .and_then(|t| t.as_atom_str())
+        .first()
+        .and_then(|v| env.atom_str(v.raw()))
         .and_then(|s| MlKemVariant::from_atom(&s))
     else {
-        return call.raise(CompatExceptionSpec::ErrorName("error"));
+        return raise_error_name(env, "error");
     };
-    let Some(private) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::ErrorName("error"));
+    let Some(private) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_error_name(env, "error");
     };
-    let Some(ciphertext) = args.get(2).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::ErrorName("error"));
+    let Some(ciphertext) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_error_name(env, "error");
     };
     match decapsulate(variant, &private, &ciphertext) {
-        Ok(secret) => call.return_bytes(&secret),
-        Err(KemFailure::Provider) => call.raise(CompatExceptionSpec::ErrorName("error")),
+        Ok(secret) => env.ret_bytes(&secret),
+        Err(KemFailure::Provider) => raise_error_name(env, "error"),
     }
 }
 
-fn raise_pkey<'call>(
-    call: &mut CompatNativeCall<'call>,
-    failure: PkeyFailure,
-) -> CompatOutcome<'call> {
-    let spec = match failure {
-        PkeyFailure::Badarg => CompatExceptionSpec::Badarg,
-        PkeyFailure::BadDigestType(argument) => CompatExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind: "badarg",
-            line: 278,
-            argument,
-            message: "Bad digest type",
-        },
-        PkeyFailure::BadDigestList => CompatExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind: "badarg",
-            line: 329,
-            argument: 2,
-            message: "Bad list",
-        },
-        PkeyFailure::ExpectedDigestHead => CompatExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind: "badarg",
-            line: 331,
-            argument: 2,
-            message: "Expected 'digest' as head",
-        },
-        PkeyFailure::BadDigestElement => CompatExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind: "badarg",
-            line: 333,
-            argument: 2,
-            message: "Bad 2nd element in list",
-        },
-        PkeyFailure::BadDigestSize => CompatExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind: "badarg",
-            line: 338,
-            argument: 2,
-            message: "Bad binary size for the algorithm",
-        },
-        PkeyFailure::UnknownAlgorithm => CompatExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind: "error",
-            line: 616,
-            argument: -1,
-            message: "Can't create PKEY_CTX from name",
-        },
-        PkeyFailure::Notsup => CompatExceptionSpec::ErrorName("notsup"),
-        PkeyFailure::Provider => CompatExceptionSpec::ErrorName("error"),
-        PkeyFailure::Allocation => CompatExceptionSpec::SystemLimit,
-    };
-    call.raise(spec)
+fn raise_pkey<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, failure: PkeyFailure) -> BifRet<'call> {
+    match failure {
+        PkeyFailure::Badarg => BifRet::err(BifErr::BadArg),
+        PkeyFailure::BadDigestType(_argument) => {
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 278, "Bad digest type")
+        }
+        PkeyFailure::BadDigestList => {
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 329, "Bad list")
+        }
+        PkeyFailure::ExpectedDigestHead => {
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 331, "Expected 'digest' as head")
+        }
+        PkeyFailure::BadDigestElement => {
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 333, "Bad 2nd element in list")
+        }
+        PkeyFailure::BadDigestSize => raise_crypto_nif_error(
+            env,
+            "pkey.c",
+            "badarg",
+            338,
+            "Bad binary size for the algorithm",
+        ),
+        PkeyFailure::UnknownAlgorithm => raise_crypto_nif_error(
+            env,
+            "pkey.c",
+            "error",
+            616,
+            "Can't create PKEY_CTX from name",
+        ),
+        PkeyFailure::Notsup => raise_error_name(env, "notsup"),
+        PkeyFailure::Provider => raise_error_name(env, "error"),
+        PkeyFailure::Allocation => BifRet::err(BifErr::SystemLimit),
+    }
 }
 
-fn read_pkey_input(root: CompatTermRef<'_>) -> Result<SignInput, PkeyFailure> {
-    if let Some(arity) = root.tuple_len() {
+fn read_pkey_input(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+) -> Result<SignInput, PkeyFailure> {
+    if let Some(arity) = env.tuple_len(root) {
         if arity != 2 {
             return Err(PkeyFailure::BadDigestList);
         }
-        let tag = root
-            .tuple_element(0)
-            .and_then(|t| t.as_atom_str())
+        let tag = env
+            .tuple_element(root, 0)
+            .and_then(|t| env.atom_str(t))
             .ok_or(PkeyFailure::ExpectedDigestHead)?;
         if tag != "digest" {
             return Err(PkeyFailure::ExpectedDigestHead);
         }
-        let bytes = root
-            .tuple_element(1)
-            .and_then(flatten_iodata_ref)
+        let bytes = env
+            .tuple_element(root, 1)
+            .and_then(|t| flatten_iodata_ref(env, t))
             .ok_or(PkeyFailure::BadDigestElement)?;
         Ok(SignInput {
             bytes,
             prehashed: true,
         })
     } else {
-        let bytes = flatten_iodata_ref(root).ok_or(PkeyFailure::Badarg)?;
+        let bytes = flatten_iodata_ref(env, root).ok_or(PkeyFailure::Badarg)?;
         Ok(SignInput {
             bytes,
             prehashed: false,
@@ -1612,29 +1661,38 @@ fn read_pkey_input(root: CompatTermRef<'_>) -> Result<SignInput, PkeyFailure> {
     }
 }
 
-fn read_bin_list(root: CompatTermRef<'_>, max: usize) -> Result<Vec<Vec<u8>>, PkeyFailure> {
-    let Some(parts) = root.try_fold_list(Vec::new(), |mut acc, elem| {
-        if acc.len() >= max {
+fn read_bin_list(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+    max: usize,
+) -> Result<Vec<Vec<u8>>, PkeyFailure> {
+    let mut parts = Vec::new();
+    let mut cur = root;
+    loop {
+        if cur.is_nil() {
+            return Ok(parts);
+        }
+        let Some((elem, tail)) = env.as_cons(cur) else {
+            return Err(PkeyFailure::Badarg);
+        };
+        if parts.len() >= max {
             return Err(PkeyFailure::Badarg);
         }
-        let b = elem.as_aligned_bytes().ok_or(PkeyFailure::Badarg)?;
-        acc.push(b.into_owned());
-        Ok(acc)
-    })?
-    else {
-        return Err(PkeyFailure::Badarg);
-    };
-    Ok(parts)
+        let b = env.as_aligned_bytes(elem).ok_or(PkeyFailure::Badarg)?;
+        parts.push(b.into_vec());
+        cur = tail;
+    }
 }
 
 fn read_pkey_options(
-    root: CompatTermRef<'_>,
+    env: &CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
     index: usize,
     algorithm: &str,
     digest: &str,
     for_verify: bool,
 ) -> Result<RsaOptions, PkeyFailure> {
-    let Some(elems) = root.try_fold_list(Vec::new(), |mut acc, elem| {
+    let Some(elems) = env.try_fold_list(root, Vec::new(), |mut acc, elem| {
         acc.push(elem);
         Ok::<_, PkeyFailure>(acc)
     })?
@@ -1648,27 +1706,27 @@ fn read_pkey_options(
     let mut salt = None;
     let mut mgf1_digest = None;
     for elem in elems {
-        if elem.tuple_len() != Some(2) {
+        if env.tuple_len(elem) != Some(2) {
             return Err(PkeyFailure::Badarg);
         }
-        let name = elem
-            .tuple_element(0)
-            .and_then(|t| t.as_atom_str())
+        let name = env
+            .tuple_element(elem, 0)
+            .and_then(|t| env.atom_str(t))
             .ok_or(PkeyFailure::Badarg)?;
-        let val = elem.tuple_element(1).ok_or(PkeyFailure::Badarg)?;
+        let val = env.tuple_element(elem, 1).ok_or(PkeyFailure::Badarg)?;
         match name.as_str() {
             "rsa_padding" => {
-                padding = val.as_atom_str().ok_or(PkeyFailure::Badarg)?;
+                padding = env.atom_str(val).ok_or(PkeyFailure::Badarg)?;
             }
             "rsa_mgf1_md" => {
-                let md = val.as_atom_str().ok_or(PkeyFailure::Badarg)?;
+                let md = env.atom_str(val).ok_or(PkeyFailure::Badarg)?;
                 if digest_len(&md).is_none() {
                     return Err(PkeyFailure::BadDigestType(index as i64));
                 }
                 mgf1_digest = Some(md);
             }
             "rsa_pss_saltlen" => {
-                let v = read_i32_ref(val).ok_or(PkeyFailure::Badarg)?;
+                let v = read_i32_ref(env, val).ok_or(PkeyFailure::Badarg)?;
                 if v < -2 {
                     return Err(PkeyFailure::Badarg);
                 }
@@ -1703,24 +1761,30 @@ fn read_pkey_options(
     Ok(RsaOptions { padding })
 }
 
-fn read_ec_key_ref(root: CompatTermRef<'_>) -> Result<(String, Vec<u8>), PkeyFailure> {
-    if root.tuple_len() != Some(2) {
+fn read_ec_key_ref(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+) -> Result<(String, Vec<u8>), PkeyFailure> {
+    if env.tuple_len(root) != Some(2) {
         return Err(PkeyFailure::Badarg);
     }
-    let curve = root
-        .tuple_element(0)
-        .and_then(|p| p.tuple_element(1))
-        .and_then(|n| n.as_atom_str())
+    let curve = env
+        .tuple_element(root, 0)
+        .and_then(|p| env.tuple_element(p, 1))
+        .and_then(|n| env.atom_str(n))
         .ok_or(PkeyFailure::Badarg)?;
-    let key = root
-        .tuple_element(1)
-        .and_then(|k| k.as_aligned_bytes())
+    let key = env
+        .tuple_element(root, 1)
+        .and_then(|k| env.as_aligned_bytes(k))
         .ok_or(PkeyFailure::Badarg)?;
-    Ok((curve, key.into_owned()))
+    Ok((curve, key.into_vec()))
 }
 
-fn read_eddsa_key_ref(root: CompatTermRef<'_>) -> Result<(String, Vec<u8>), PkeyFailure> {
-    let Some(elems) = root.try_fold_list(Vec::new(), |mut acc, elem| {
+fn read_eddsa_key_ref(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+) -> Result<(String, Vec<u8>), PkeyFailure> {
+    let Some(elems) = env.try_fold_list(root, Vec::new(), |mut acc, elem| {
         acc.push(elem);
         Ok::<_, PkeyFailure>(acc)
     })?
@@ -1730,47 +1794,54 @@ fn read_eddsa_key_ref(root: CompatTermRef<'_>) -> Result<(String, Vec<u8>), Pkey
     if elems.len() != 2 {
         return Err(PkeyFailure::Badarg);
     }
-    let key = elems[0].as_aligned_bytes().ok_or(PkeyFailure::Badarg)?;
-    let curve = elems[1].as_atom_str().ok_or(PkeyFailure::Badarg)?;
-    Ok((curve, key.into_owned()))
+    let key = env.as_aligned_bytes(elems[0]).ok_or(PkeyFailure::Badarg)?;
+    let curve = env.atom_str(elems[1]).ok_or(PkeyFailure::Badarg)?;
+    Ok((curve, key.into_vec()))
 }
 
 fn read_mldsa_priv_ref(
-    root: CompatTermRef<'_>,
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
 ) -> Result<(crate::mldsa::PrivateEncoding, Vec<u8>), PkeyFailure> {
-    if let Some(b) = root.as_aligned_bytes() {
-        return Ok((crate::mldsa::PrivateEncoding::Expanded, b.into_owned()));
+    if let Some(b) = env.as_aligned_bytes(root) {
+        return Ok((crate::mldsa::PrivateEncoding::Expanded, b.into_vec()));
     }
-    if root.tuple_len() != Some(2) {
+    if env.tuple_len(root) != Some(2) {
         return Err(PkeyFailure::Badarg);
     }
-    let kind = match root
-        .tuple_element(0)
-        .and_then(|t| t.as_atom_str())
+    let kind = match env
+        .tuple_element(root, 0)
+        .and_then(|t| env.atom_str(t))
         .as_deref()
     {
         Some("seed") => crate::mldsa::PrivateEncoding::Seed,
         Some("expandedkey") => crate::mldsa::PrivateEncoding::Expanded,
         _ => return Err(PkeyFailure::Badarg),
     };
-    let bytes = root
-        .tuple_element(1)
-        .and_then(|t| t.as_aligned_bytes())
+    let bytes = env
+        .tuple_element(root, 1)
+        .and_then(|t| env.as_aligned_bytes(t))
         .ok_or(PkeyFailure::Badarg)?;
-    Ok((kind, bytes.into_owned()))
+    Ok((kind, bytes.into_vec()))
 }
 
-fn run_pkey_sign(args: CompatBifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
+fn run_pkey_sign(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    args: &[BifVal<'_>],
+) -> Result<Vec<u8>, PkeyFailure> {
     let algorithm = args
-        .get(0)
-        .and_then(|t| t.as_atom_str())
+        .first()
+        .and_then(|v| env.atom_str(v.raw()))
         .ok_or(PkeyFailure::Badarg)?;
     let digest = args
         .get(1)
-        .and_then(|t| t.as_atom_str())
+        .and_then(|v| env.atom_str(v.raw()))
         .ok_or(PkeyFailure::Badarg)?;
     check_digest(&algorithm, &digest)?;
-    let source = read_pkey_input(args.get(2).ok_or(PkeyFailure::Badarg)?)?;
+    let source = read_pkey_input(
+        env,
+        args.get(2).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
+    )?;
     let prehashed = source.prehashed;
     let input = if algorithm == "dss" {
         check_prehashed_size(&digest, &source)?;
@@ -1779,17 +1850,18 @@ fn run_pkey_sign(args: CompatBifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
         resolve_input(&algorithm, &digest, source)?
     };
     let options = read_pkey_options(
-        args.get(4).ok_or(PkeyFailure::Badarg)?,
+        env,
+        args.get(4).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
         4,
         &algorithm,
         &digest,
         false,
     )?;
     check_algorithm(&algorithm)?;
-    let key_ref = args.get(3).ok_or(PkeyFailure::Badarg)?;
+    let key_ref = args.get(3).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?;
     match algorithm.as_str() {
         "rsa" => {
-            let key = rsa_private_from_parts(&read_bin_list(key_ref, 16)?)?;
+            let key = rsa_private_from_parts(&read_bin_list(env, key_ref, 16)?)?;
             match options.padding {
                 RsaPadding::Pkcs1 => rsa_sign_pkcs1(&digest, &input, key),
                 RsaPadding::Pss {
@@ -1810,15 +1882,15 @@ fn run_pkey_sign(args: CompatBifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
             }
         }
         "ecdsa" => {
-            let (curve, private) = read_ec_key_ref(key_ref)?;
+            let (curve, private) = read_ec_key_ref(env, key_ref)?;
             ecdsa_sign(&curve, &input, &private)
         }
         "eddsa" => {
-            let (curve, private) = read_eddsa_key_ref(key_ref)?;
+            let (curve, private) = read_eddsa_key_ref(env, key_ref)?;
             eddsa_sign(&input, &curve, &private)
         }
         "dss" => {
-            let components = read_bin_list(key_ref, 4)?;
+            let components = read_bin_list(env, key_ref, 4)?;
             if components.len() != 4 {
                 return Err(PkeyFailure::Badarg);
             }
@@ -1836,23 +1908,29 @@ fn run_pkey_sign(args: CompatBifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
         _ => {
             let variant =
                 crate::mldsa::Variant::from_atom(&algorithm).ok_or(PkeyFailure::Badarg)?;
-            let (encoding, private) = read_mldsa_priv_ref(key_ref)?;
+            let (encoding, private) = read_mldsa_priv_ref(env, key_ref)?;
             crate::mldsa::sign(variant, &input, &private, encoding).map_err(mldsa_failure)
         }
     }
 }
 
-fn run_pkey_verify(args: CompatBifArgs<'_>) -> Result<bool, PkeyFailure> {
+fn run_pkey_verify(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    args: &[BifVal<'_>],
+) -> Result<bool, PkeyFailure> {
     let algorithm = args
-        .get(0)
-        .and_then(|t| t.as_atom_str())
+        .first()
+        .and_then(|v| env.atom_str(v.raw()))
         .ok_or(PkeyFailure::Badarg)?;
     let digest = args
         .get(1)
-        .and_then(|t| t.as_atom_str())
+        .and_then(|v| env.atom_str(v.raw()))
         .ok_or(PkeyFailure::Badarg)?;
     check_digest(&algorithm, &digest)?;
-    let source = read_pkey_input(args.get(2).ok_or(PkeyFailure::Badarg)?)?;
+    let source = read_pkey_input(
+        env,
+        args.get(2).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
+    )?;
     let prehashed = source.prehashed;
     let input = if algorithm == "dss" {
         check_prehashed_size(&digest, &source)?;
@@ -1861,7 +1939,8 @@ fn run_pkey_verify(args: CompatBifArgs<'_>) -> Result<bool, PkeyFailure> {
         resolve_input(&algorithm, &digest, source)?
     };
     let options = read_pkey_options(
-        args.get(5).ok_or(PkeyFailure::Badarg)?,
+        env,
+        args.get(5).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
         5,
         &algorithm,
         &digest,
@@ -1869,13 +1948,13 @@ fn run_pkey_verify(args: CompatBifArgs<'_>) -> Result<bool, PkeyFailure> {
     )?;
     let signature = args
         .get(3)
-        .and_then(|t| t.as_aligned_bytes())
+        .and_then(|v| env.as_aligned_bytes(v.raw()))
         .ok_or(PkeyFailure::Badarg)?;
     check_algorithm(&algorithm)?;
-    let key_ref = args.get(4).ok_or(PkeyFailure::Badarg)?;
+    let key_ref = args.get(4).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?;
     match algorithm.as_str() {
         "rsa" => {
-            let parts = read_bin_list(key_ref, 2)?;
+            let parts = read_bin_list(env, key_ref, 2)?;
             if parts.len() != 2 {
                 return Err(PkeyFailure::Badarg);
             }
@@ -1921,15 +2000,15 @@ fn run_pkey_verify(args: CompatBifArgs<'_>) -> Result<bool, PkeyFailure> {
             }
         }
         "ecdsa" => {
-            let (curve, public) = read_ec_key_ref(key_ref)?;
+            let (curve, public) = read_ec_key_ref(env, key_ref)?;
             ecdsa_verify(&curve, &input, &signature, &public)
         }
         "eddsa" => {
-            let (curve, public) = read_eddsa_key_ref(key_ref)?;
+            let (curve, public) = read_eddsa_key_ref(env, key_ref)?;
             eddsa_verify(&input, &signature, &curve, &public)
         }
         "dss" => {
-            let components = read_bin_list(key_ref, 4)?;
+            let components = read_bin_list(env, key_ref, 4)?;
             if components.len() != 4 {
                 return Err(PkeyFailure::Badarg);
             }
@@ -1948,156 +2027,153 @@ fn run_pkey_verify(args: CompatBifArgs<'_>) -> Result<bool, PkeyFailure> {
         _ => {
             let variant =
                 crate::mldsa::Variant::from_atom(&algorithm).ok_or(PkeyFailure::Badarg)?;
-            let public = key_ref.as_aligned_bytes().ok_or(PkeyFailure::Badarg)?;
+            let public = env.as_aligned_bytes(key_ref).ok_or(PkeyFailure::Badarg)?;
             crate::mldsa::verify(variant, &input, &signature, &public).map_err(mldsa_failure)
         }
     }
 }
 
 fn impl_pkey_sign_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    match run_pkey_sign(args) {
-        Ok(sig) => call.return_bytes(&sig),
-        Err(f) => raise_pkey(call, f),
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    match run_pkey_sign(env, args) {
+        Ok(sig) => env.ret_bytes(&sig),
+        Err(f) => raise_pkey(env, f),
     }
 }
 
 fn impl_pkey_verify_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    match run_pkey_verify(args) {
-        Ok(ok) => call.return_atom_str(if ok { "true" } else { "false" }),
-        Err(f) => raise_pkey(call, f),
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    match run_pkey_verify(env, args) {
+        Ok(ok) => env.ret_raw(RawWord::atom(if ok { ATOM_TRUE } else { ATOM_FALSE })),
+        Err(f) => raise_pkey(env, f),
     }
 }
 
-fn raise_crypt<'call>(
-    call: &mut CompatNativeCall<'call>,
-    failure: CryptFailure,
-) -> CompatOutcome<'call> {
-    let spec = match failure {
+fn raise_crypt<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, failure: CryptFailure) -> BifRet<'call> {
+    match failure {
         CryptFailure::Nif {
             kind,
             line,
-            argument,
+            argument: _,
             message,
-        } => CompatExceptionSpec::CryptoNifError {
-            file: "pkey.c",
-            kind,
-            line,
-            argument,
-            message,
-        },
-        CryptFailure::Notsup => CompatExceptionSpec::ErrorName("notsup"),
-    };
-    call.raise(spec)
+        } => raise_crypto_nif_error(env, "pkey.c", kind, line, message),
+        CryptFailure::Notsup => raise_error_name(env, "notsup"),
+    }
 }
 
 fn read_rsa_crypt_parts(
-    root: CompatTermRef<'_>,
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
     private: bool,
 ) -> Result<Vec<Vec<u8>>, CryptFailure> {
     let min = if private { 3 } else { 2 };
     let max = if private { 8 } else { 2 };
-    if !root.is_nil() && root.list_head_tail().is_none() {
+    if !root.is_nil() && env.as_cons(root).is_none() {
         return Err(rsa_nif_badarg(1185, 2, "Expected a list of binaries"));
     }
-    let Some(parts) = root.try_fold_list(Vec::new(), |mut acc, elem| {
-        if acc.len() >= max {
+    let mut parts = Vec::new();
+    let mut cur = root;
+    loop {
+        if cur.is_nil() {
+            break;
+        }
+        let Some((elem, tail)) = env.as_cons(cur) else {
+            return Err(rsa_nif_badarg(1185, 2, "Expected a list of binaries"));
+        };
+        if parts.len() >= max {
             return Err(rsa_nif_badarg(1185, 2, "Expected a list of binaries"));
         }
-        let b = elem
-            .as_aligned_bytes()
+        let b = env
+            .as_aligned_bytes(elem)
             .ok_or_else(|| rsa_nif_badarg(1185, 2, "Expected a list of binaries"))?;
-        acc.push(b.into_owned());
-        Ok(acc)
-    })?
-    else {
-        return Err(rsa_nif_badarg(1185, 2, "Expected a list of binaries"));
-    };
+        parts.push(b.into_vec());
+        cur = tail;
+    }
     if parts.len() < min {
         return Err(rsa_nif_badarg(1185, 2, "Expected a list of binaries"));
     }
     Ok(parts)
 }
 
-fn read_rsa_crypt_options(root: CompatTermRef<'_>) -> Result<CryptOptions, CryptFailure> {
-    if !root.is_nil() && root.list_head_tail().is_none() {
+fn read_rsa_crypt_options(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+) -> Result<CryptOptions, CryptFailure> {
+    if !root.is_nil() && env.as_cons(root).is_none() {
         return Err(rsa_nif_badarg(1185, 3, "Expected a list"));
     }
     let mut padding = String::from("rsa_pkcs1_padding");
     let mut digest = None;
     let mut mgf_digest = None;
     let mut label = Vec::new();
-    let mut signature_md = None;
-    let mut failure = None;
-    root.visit_list(1024, |item| {
-        let CompatListItem::Element(value) = item else {
-            return true;
+    let mut items = Vec::new();
+    let mut cur = root;
+    while !cur.is_nil() && items.len() < 1024 {
+        let Some((head, tail)) = env.as_cons(cur) else {
+            break;
         };
-        let res = (|| {
-            if value.tuple_len() != Some(2) {
-                return Err(rsa_nif_badarg(
-                    1214,
-                    3,
-                    "Expect only two-tuples in the list",
-                ));
-            }
-            let option_name = value
-                .tuple_element(0)
-                .and_then(|k| k.as_atom_str())
-                .ok_or_else(|| rsa_nif_badarg(1287, 3, "Unknown option"))?;
-            let opt_val = value
-                .tuple_element(1)
-                .ok_or_else(|| rsa_nif_badarg(1287, 3, "Unknown option"))?;
-            match option_name.as_str() {
-                "rsa_padding" | "rsa_pad" => {
-                    padding = opt_val.as_atom_str().ok_or_else(|| {
-                        rsa_nif_badarg(1239, 3, "Bad padding type in option rsa_padding")
-                    })?;
-                }
-                "rsa_oaep_md" | "rsa_mgf1_md" | "signature_md" => {
-                    let wrong_type = if option_name == "signature_md" {
-                        "Atom expected as argument to option signature_md"
-                    } else if option_name == "rsa_mgf1_md" {
-                        "Atom expected as argument to option rsa_mgf1_md"
-                    } else {
-                        "Atom expected as argument to option rsa_oaep_md"
-                    };
-                    let md = opt_val
-                        .as_atom_str()
-                        .ok_or_else(|| rsa_nif_badarg(1276, 3, wrong_type))?;
-                    if !supported_digest(&md) {
-                        return Err(rsa_nif_badarg(278, 3, "Bad digest type"));
-                    }
-                    match option_name.as_str() {
-                        "rsa_oaep_md" => digest = Some(md),
-                        "rsa_mgf1_md" => mgf_digest = Some(md),
-                        _ => signature_md = Some(md),
-                    }
-                }
-                "rsa_oaep_label" => {
-                    label = opt_val
-                        .as_aligned_bytes()
-                        .ok_or_else(|| {
-                            rsa_nif_badarg(1268, 3, "Binary expected for option rsa_oaep_label")
-                        })?
-                        .into_owned();
-                }
-                _ => return Err(rsa_nif_badarg(1287, 3, "Unknown option")),
-            }
-            Ok(())
-        })();
-        if let Err(e) = res {
-            failure = Some(e);
+        items.push(ListItem::Element(head));
+        cur = tail;
+    }
+    let mut signature_md = None;
+    for item in items {
+        let ListItem::Element(value) = item else {
+            continue;
+        };
+        if env.tuple_len(value) != Some(2) {
+            return Err(rsa_nif_badarg(
+                1214,
+                3,
+                "Expect only two-tuples in the list",
+            ));
         }
-        failure.is_none()
-    });
-    if let Some(f) = failure {
-        return Err(f);
+        let option_name = env
+            .tuple_element(value, 0)
+            .and_then(|k| env.atom_str(k))
+            .ok_or_else(|| rsa_nif_badarg(1287, 3, "Unknown option"))?;
+        let opt_val = env
+            .tuple_element(value, 1)
+            .ok_or_else(|| rsa_nif_badarg(1287, 3, "Unknown option"))?;
+        match option_name.as_str() {
+            "rsa_padding" | "rsa_pad" => {
+                padding = env.atom_str(opt_val).ok_or_else(|| {
+                    rsa_nif_badarg(1239, 3, "Bad padding type in option rsa_padding")
+                })?;
+            }
+            "rsa_oaep_md" | "rsa_mgf1_md" | "signature_md" => {
+                let wrong_type = if option_name == "signature_md" {
+                    "Atom expected as argument to option signature_md"
+                } else if option_name == "rsa_mgf1_md" {
+                    "Atom expected as argument to option rsa_mgf1_md"
+                } else {
+                    "Atom expected as argument to option rsa_oaep_md"
+                };
+                let md = env
+                    .atom_str(opt_val)
+                    .ok_or_else(|| rsa_nif_badarg(1276, 3, wrong_type))?;
+                if !supported_digest(&md) {
+                    return Err(rsa_nif_badarg(278, 3, "Bad digest type"));
+                }
+                match option_name.as_str() {
+                    "rsa_oaep_md" => digest = Some(md),
+                    "rsa_mgf1_md" => mgf_digest = Some(md),
+                    _ => signature_md = Some(md),
+                }
+            }
+            "rsa_oaep_label" => {
+                label = env
+                    .as_aligned_bytes(opt_val)
+                    .ok_or_else(|| {
+                        rsa_nif_badarg(1268, 3, "Binary expected for option rsa_oaep_label")
+                    })?
+                    .into_vec();
+            }
+            _ => return Err(rsa_nif_badarg(1287, 3, "Unknown option")),
+        }
     }
     let padding = match padding.as_str() {
         "rsa_pkcs1_padding" => RsaCryptPadding::Pkcs1,
@@ -2127,34 +2203,38 @@ fn read_rsa_crypt_options(root: CompatTermRef<'_>) -> Result<CryptOptions, Crypt
 }
 
 fn impl_pkey_crypt_nif<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    match args.get(0).and_then(|t| t.as_atom_str()).as_deref() {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    match args.first().and_then(|v| env.atom_str(v.raw())).as_deref() {
         Some("rsa") => {}
-        Some("dss" | "ecdsa" | "eddsa") => return raise_crypt(call, CryptFailure::Notsup),
-        _ => return raise_crypt(call, rsa_nif_badarg(244, 0, "Bad algorithm")),
+        Some("dss" | "ecdsa" | "eddsa") => return raise_crypt(env, CryptFailure::Notsup),
+        _ => return raise_crypt(env, rsa_nif_badarg(244, 0, "Bad algorithm")),
     }
-    let Some(input) = args.get(1).and_then(|t| t.as_aligned_bytes()) else {
-        return raise_crypt(call, rsa_nif_badarg(1348, 1, "Expected binary"));
+    let Some(input) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return raise_crypt(env, rsa_nif_badarg(1348, 1, "Expected binary"));
     };
-    let private = args.get(4).is_some_and(|t| t.is_atom_str("true"));
-    let encrypt = args.get(5).is_some_and(|t| t.is_atom_str("true"));
+    let private = args
+        .get(4)
+        .is_some_and(|v| env.is_atom_str(v.raw(), "true"));
+    let encrypt = args
+        .get(5)
+        .is_some_and(|v| env.is_atom_str(v.raw(), "true"));
     let parts = match args
         .get(2)
         .ok_or_else(|| rsa_nif_badarg(1185, 2, "Expected a list of binaries"))
-        .and_then(|r| read_rsa_crypt_parts(r, private))
+        .and_then(|r| read_rsa_crypt_parts(env, r.raw(), private))
     {
         Ok(p) => p,
-        Err(f) => return raise_crypt(call, f),
+        Err(f) => return raise_crypt(env, f),
     };
     let options = match args
         .get(3)
         .ok_or_else(|| rsa_nif_badarg(1185, 3, "Expected a list"))
-        .and_then(read_rsa_crypt_options)
+        .and_then(|v| read_rsa_crypt_options(env, v.raw()))
     {
         Ok(o) => o,
-        Err(f) => return raise_crypt(call, f),
+        Err(f) => return raise_crypt(env, f),
     };
     match rsa_crypt_op(
         &input,
@@ -2164,8 +2244,8 @@ fn impl_pkey_crypt_nif<'call>(
         private,
         encrypt,
     ) {
-        Ok(bytes) => call.return_bytes(&bytes),
-        Err(f) => raise_crypt(call, f),
+        Ok(bytes) => env.ret_bytes(&bytes),
+        Err(f) => raise_crypt(env, f),
     }
 }
 
@@ -2179,7 +2259,7 @@ macro_rules! register_crypto_bif {
             env: &mut CoreBifEnv<'_, 'call, '_>,
             args: &[BifVal<'call>],
         ) -> BifRet<'call> {
-            dispatch_v1_as_core_bif(env, args, CompatV1BifKind::Stateless($impl_fn), None)
+            $impl_fn(env, args)
         }
 
         inventory::submit! {
@@ -2449,12 +2529,7 @@ fn cbif_ng_crypto_one_time_nif_5<'call>(
     if let Some(ret) = try_ng_crypto_one_time_nif_5_fast(env, args) {
         return ret;
     }
-    dispatch_v1_as_core_bif(
-        env,
-        args,
-        CompatV1BifKind::Stateless(impl_ng_crypto_one_time_nif),
-        None,
-    )
+    impl_ng_crypto_one_time_nif(env, args)
 }
 
 inventory::submit! {
@@ -2552,12 +2627,7 @@ fn cbif_aead_cipher_nif_7<'call>(
     if let Some(ret) = try_aead_cipher_nif_7_fast(env, args) {
         return ret;
     }
-    dispatch_v1_as_core_bif(
-        env,
-        args,
-        CompatV1BifKind::Stateless(impl_aead_cipher_nif_7),
-        None,
-    )
+    impl_aead_cipher_nif_7(env, args)
 }
 
 inventory::submit! {
@@ -2638,12 +2708,7 @@ fn cbif_aead_cipher_nif_4<'call>(
     if let Some(ret) = try_aead_cipher_nif_4_fast(env, args) {
         return ret;
     }
-    dispatch_v1_as_core_bif(
-        env,
-        args,
-        CompatV1BifKind::Stateless(impl_aead_cipher_nif_4),
-        None,
-    )
+    impl_aead_cipher_nif_4(env, args)
 }
 
 inventory::submit! {

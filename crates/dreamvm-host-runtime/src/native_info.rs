@@ -16,12 +16,8 @@
 //! A pid that is neither a pid nor a continuation raises `badarg`.
 
 use dreamvm_core_actor::{NativeKind, NativePending, NativeProcess};
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatBuildErr, CompatBuilt, CompatExceptionSpec, CompatNativeBuild,
-    CompatNativeCall, CompatOutcome, CompatTermRef, CompatV1BifKind, dispatch_v1_as_core_bif,
-};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifRet, BifVal};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_word::RawWord;
 
 use dreamvm_nif::imports::BeamImportRegistration;
@@ -57,14 +53,10 @@ const fn pending_atom(pending: NativePending) -> &'static str {
 }
 
 /// The processes the VM serves, in scheduler and slot order.
-fn native_processes(call: &CompatNativeCall<'_>) -> Vec<NativeProcess> {
-    call.with_atoms(NativeChildHost::for_vm)
+fn native_processes(env: &CoreBifEnv<'_, '_, '_>) -> Vec<NativeProcess> {
+    NativeChildHost::for_vm(env.atoms)
         .map(|host| host.node.core().inner.dir.native_processes())
         .unwrap_or_default()
-}
-
-fn pid_built<'call>(pid: RawWord) -> CompatBuilt<'call> {
-    CompatBuilt::from_bif_val(BifVal::from_raw_unchecked_call(pid))
 }
 
 /// `(scheduler, slot)` orders pids the way `native_processes` does.
@@ -72,41 +64,41 @@ fn position(pid: RawWord) -> Option<(u16, u32)> {
     pid.as_pid().map(|(scheduler, _, slot)| (scheduler, slot))
 }
 
-fn type_atom(call: &CompatNativeCall<'_>, process: &NativeProcess) -> Option<String> {
+fn type_atom(env: &CoreBifEnv<'_, '_, '_>, process: &NativeProcess) -> Option<String> {
     match process.type_name {
-        Some(atom) => call.with_atoms(|atoms| atoms.resolve(atom)),
+        Some(atom) => env.atoms.resolve(atom),
         None => Some(kind_type(process.kind).to_owned()),
     }
 }
 
-fn page<'call>(
-    b: &mut CompatNativeBuild<'_, 'call>,
+fn page(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     rows: &[(RawWord, String)],
     more: bool,
-) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+) -> Result<RawWord, BifErr> {
     let mut entries = Vec::with_capacity(rows.len());
     for (pid, kind) in rows {
-        let kind = b.atom_str(kind)?;
-        entries.push(b.tuple(&[pid_built(*pid), kind])?);
+        let kind = env.intern_atom(kind)?;
+        entries.push(env.alloc_tuple(&[*pid, kind])?);
     }
-    let list = b.proper_list(&entries)?;
+    let list = env.alloc_proper_list(&entries)?;
     let continuation = match rows.last() {
         Some((last, _)) if more => {
-            let tag = b.atom_str(CONTINUATION_TAG)?;
-            b.tuple(&[tag, pid_built(*last)])?
+            let tag = env.intern_atom(CONTINUATION_TAG)?;
+            env.alloc_tuple(&[tag, *last])?
         }
-        _ => b.atom_str(END)?,
+        _ => env.intern_atom(END)?,
     };
-    b.tuple(&[list, continuation])
+    env.alloc_tuple(&[list, continuation])
 }
 
 /// One page of native processes after `after`, or from the start.
 fn native_page<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     after: Option<(u16, u32)>,
-) -> CompatOutcome<'call> {
+) -> BifRet<'call> {
     let mut remaining =
-        native_processes(call)
+        native_processes(env)
             .into_iter()
             .filter(|process| match (after, position(process.pid)) {
                 (Some(after), Some(at)) => at > after,
@@ -115,20 +107,23 @@ fn native_page<'call>(
     let rows: Vec<(RawWord, String)> = remaining
         .by_ref()
         .take(PAGE)
-        .filter_map(|process| Some((process.pid, type_atom(call, &process)?)))
+        .filter_map(|process| Some((process.pid, type_atom(env, &process)?)))
         .collect();
     let more = remaining.next().is_some();
-    call.return_built(|b| page(b, &rows, more))
+    match page(env, &rows, more) {
+        Ok(w) => env.ret_raw(w),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 /// `dreamvm:native_info/0`: the first page of native processes.
 ///
 /// stability: experimental
 fn impl_native_info_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    native_page(call, None)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    native_page(env, None)
 }
 
 /// VM-wide code diagnostics every native process reports.
@@ -143,35 +138,32 @@ struct CodeDiagnostics {
 
 /// Without BEAM execution no module is loaded, so nothing dangles or was intercepted.
 #[cfg(not(feature = "beam"))]
-fn code_diagnostics(_call: &CompatNativeCall<'_>) -> CodeDiagnostics {
+fn code_diagnostics(_env: &CoreBifEnv<'_, '_, '_>) -> CodeDiagnostics {
     CodeDiagnostics::default()
 }
 
 /// An import is dangling once its module is loaded without the function; an
 /// import of a module that is not loaded yet is still pending, not dangling.
 #[cfg(feature = "beam")]
-fn code_diagnostics(call: &CompatNativeCall<'_>) -> CodeDiagnostics {
-    let Some(code) = call
-        .with_atoms(NativeChildHost::for_vm)
-        .and_then(|host| host.node.core().current_code_server())
+fn code_diagnostics(env: &CoreBifEnv<'_, '_, '_>) -> CodeDiagnostics {
+    let Some(code) =
+        NativeChildHost::for_vm(env.atoms).and_then(|host| host.node.core().current_code_server())
     else {
         return CodeDiagnostics::default();
     };
-    let dangling_imports = call.with_atoms(|atoms| {
-        registered_imports()
-            .filter(|import| {
-                let Some(loaded) =
-                    lookup_atom_existing(atoms, import.module).and_then(|m| code.get_active(m))
-                else {
-                    return false;
-                };
-                let exported = lookup_atom_existing(atoms, import.function)
-                    .zip(u8::try_from(import.arity).ok())
-                    .is_some_and(|(function, arity)| loaded.find_export(function, arity).is_some());
-                !exported
-            })
-            .collect()
-    });
+    let dangling_imports = registered_imports()
+        .filter(|import| {
+            let Some(loaded) =
+                lookup_atom_existing(env.atoms, import.module).and_then(|m| code.get_active(m))
+            else {
+                return false;
+            };
+            let exported = lookup_atom_existing(env.atoms, import.function)
+                .zip(u8::try_from(import.arity).ok())
+                .is_some_and(|(function, arity)| loaded.find_export(function, arity).is_some());
+            !exported
+        })
+        .collect();
     CodeDiagnostics {
         dangling_imports,
         nif_interceptions: code.observed_nif_interceptions(),
@@ -185,125 +177,133 @@ fn crate_name(kind: NativeKind) -> &'static str {
     }
 }
 
-fn process_fields<'call>(
-    b: &mut CompatNativeBuild<'_, 'call>,
+fn process_fields(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     process: &NativeProcess,
     type_name: &str,
     diagnostics: &CodeDiagnostics,
     held_resources: &[(&'static str, usize)],
-) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+) -> Result<RawWord, BifErr> {
     let home = if process.kind == NativeKind::RustFiber {
         "scheduler"
     } else {
         "host_runtime"
     };
     let krate = {
-        let name = b.bytes(crate_name(process.kind).as_bytes())?;
-        let version = b.bytes(env!("CARGO_PKG_VERSION").as_bytes())?;
+        let name = env.alloc_bytes(crate_name(process.kind).as_bytes())?;
+        let version = env.alloc_bytes(env!("CARGO_PKG_VERSION").as_bytes())?;
         let pairs = [
-            (b.atom_str("name")?, name),
-            (b.atom_str("version")?, version),
+            (env.intern_atom("name")?, name),
+            (env.intern_atom("version")?, version),
         ];
-        b.map_from_pairs(&pairs)?
+        env.alloc_map_from_pairs(&pairs)?
     };
     let (rust_memory, resources_val) = if dreamvm_alloc::is_global_observed() {
         let bytes = dreamvm_alloc::origin_live_bytes(process.origin_slot);
-        let mem_built = b.i64(i64::try_from(bytes).unwrap_or(i64::MAX))?;
-        let mut res_list = b.nil()?;
+        let mem_built = env.alloc_i64(i64::try_from(bytes).unwrap_or(i64::MAX));
+        let mut res_list = RawWord::nil();
         for &(label, count) in held_resources.iter().rev() {
-            let lbl = b.atom_str(label)?;
-            let cnt = b.i64(i64::try_from(count).unwrap_or(i64::MAX))?;
-            let pair = b.tuple(&[lbl, cnt])?;
-            res_list = b.cons(pair, res_list)?;
+            let lbl = env.intern_atom(label)?;
+            let cnt = env.alloc_i64(i64::try_from(count).unwrap_or(i64::MAX));
+            let pair = env.alloc_tuple(&[lbl, cnt])?;
+            res_list = env.alloc_cons(pair, res_list);
         }
         (mem_built, res_list)
     } else {
-        let u1 = b.atom_str("unknown")?;
-        let u2 = b.atom_str("unknown")?;
+        let u1 = env.intern_atom("unknown")?;
+        let u2 = env.intern_atom("unknown")?;
         (u1, u2)
     };
-    let mut dangling_imports = b.nil()?;
+    let mut dangling_imports = RawWord::nil();
     for import in diagnostics.dangling_imports.iter().rev() {
         let entry = [
-            (b.atom_str("module")?, b.bytes(import.module.as_bytes())?),
             (
-                b.atom_str("function")?,
-                b.bytes(import.function.as_bytes())?,
+                env.intern_atom("module")?,
+                env.alloc_bytes(import.module.as_bytes())?,
             ),
-            (b.atom_str("arity")?, b.i64(i64::from(import.arity))?),
+            (
+                env.intern_atom("function")?,
+                env.alloc_bytes(import.function.as_bytes())?,
+            ),
+            (
+                env.intern_atom("arity")?,
+                env.alloc_i64(i64::from(import.arity)),
+            ),
         ];
-        let entry = b.map_from_pairs(&entry)?;
-        dangling_imports = b.cons(entry, dangling_imports)?;
+        let entry = env.alloc_map_from_pairs(&entry)?;
+        dangling_imports = env.alloc_cons(entry, dangling_imports);
     }
-    let mut nif_interceptions = b.nil()?;
+    let mut nif_interceptions = RawWord::nil();
     for package in diagnostics.nif_interceptions.iter().rev() {
-        let package = b.bytes(package.as_bytes())?;
-        nif_interceptions = b.cons(package, nif_interceptions)?;
+        let package = env.alloc_bytes(package.as_bytes())?;
+        nif_interceptions = env.alloc_cons(package, nif_interceptions);
     }
     let fields = [
-        ("type", b.atom_str(type_name)?),
-        ("home", b.atom_str(home)?),
+        ("type", env.intern_atom(type_name)?),
+        ("home", env.intern_atom(home)?),
         ("crate", krate),
         ("rust_memory", rust_memory),
-        ("pending", b.atom_str(pending_atom(process.pending))?),
+        ("pending", env.intern_atom(pending_atom(process.pending))?),
         ("resources", resources_val),
         ("dangling_imports", dangling_imports),
         ("nif_interceptions", nif_interceptions),
     ];
     let mut pairs = Vec::with_capacity(fields.len());
     for (key, value) in fields {
-        pairs.push((b.atom_str(key)?, value));
+        pairs.push((env.intern_atom(key)?, value));
     }
-    b.map_from_pairs(&pairs)
+    env.alloc_map_from_pairs(&pairs)
 }
 
 /// The position a continuation `{Tag, LastPid}` resumes after.
-fn continuation_position(arg: CompatTermRef<'_>) -> Option<(u16, u32)> {
-    if arg.tuple_len() != Some(2) {
+fn continuation_position(env: &CoreBifEnv<'_, '_, '_>, arg: RawWord) -> Option<(u16, u32)> {
+    let elems = env.tuple_elements(arg)?;
+    let &[tag, last] = elems else {
+        return None;
+    };
+    if !env.is_atom_str(tag, CONTINUATION_TAG) || !env.is_pid(last) {
         return None;
     }
-    let (tag, last) = (arg.tuple_element(0)?, arg.tuple_element(1)?);
-    if !tag.is_atom_str(CONTINUATION_TAG) || !last.is_pid() {
-        return None;
-    }
-    position(last.raw())
+    position(last)
 }
 
 /// `dreamvm:native_info/1`: one native process, or the next page.
 ///
 /// stability: experimental
 fn impl_native_info_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(arg) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(arg) = args.first().map(|v| v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    if arg.is_pid() {
+    if env.is_pid(arg) {
         // A pid of another node, a BEAM process and a dead pid have no native view.
-        let process = native_processes(call)
+        let process = native_processes(env)
             .into_iter()
-            .find(|process| process.pid == arg.raw());
+            .find(|process| process.pid == arg);
         let Some(process) = process else {
-            return call.return_atom_str("undefined");
+            return env.ret_atom_str("undefined");
         };
-        let Some(type_name) = type_atom(call, &process) else {
-            return call.return_atom_str("undefined");
+        let Some(type_name) = type_atom(env, &process) else {
+            return env.ret_atom_str("undefined");
         };
-        let diagnostics = code_diagnostics(call);
-        let held: Vec<(&'static str, usize)> = call
-            .with_atoms(NativeChildHost::for_vm)
+        let diagnostics = code_diagnostics(env);
+        let held: Vec<(&'static str, usize)> = NativeChildHost::for_vm(env.atoms)
             .zip(dreamvm_resources::core_resource::CorePid::from_raw(
                 process.pid,
             ))
             .map(|(host, cpid)| host.node.core().inner.owners.held_resources_for(cpid))
             .unwrap_or_default();
-        return call.return_built(|b| process_fields(b, &process, &type_name, &diagnostics, &held));
+        return match process_fields(env, &process, &type_name, &diagnostics, &held) {
+            Ok(w) => env.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        };
     }
-    let after = continuation_position(arg);
+    let after = continuation_position(env, arg);
     match after {
-        Some(after) => native_page(call, Some(after)),
-        None => call.raise(CompatExceptionSpec::Badarg),
+        Some(after) => native_page(env, Some(after)),
+        None => BifRet::err(BifErr::BadArg),
     }
 }
 
@@ -313,7 +313,7 @@ macro_rules! register_bif {
             env: &mut CoreBifEnv<'_, 'call, '_>,
             args: &[BifVal<'call>],
         ) -> BifRet<'call> {
-            dispatch_v1_as_core_bif(env, args, CompatV1BifKind::Stateless($implementation), None)
+            $implementation(env, args)
         }
 
         inventory::submit! {

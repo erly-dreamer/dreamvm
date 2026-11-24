@@ -14,11 +14,9 @@ use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatBuilt, CompatExceptionSpec, CompatNativeCall, CompatOutcome,
-    CompatProcessCtx, CompatTermRef,
-};
-use dreamvm_core_heap::cold_resources::ColdRef;
+use dreamvm_core_bif::registry::CoreBifEnv;
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::cold_resources::{ColdRef, ResourceArc};
 use dreamvm_core_word::RawWord;
 use rustix::termios::{
     self, InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios,
@@ -95,19 +93,21 @@ pub(crate) fn rehydrate_tty_resource(
     ))
 }
 
-fn tty_arg(arg: Option<CompatTermRef<'_>>) -> Option<Arc<TtyResource>> {
-    arg?.get_resource::<TtyResource>()
-        .map(|res| Arc::clone(res.as_arc()))
+fn tty_res(env: &CoreBifEnv<'_, '_, '_>, arg: Option<RawWord>) -> Option<ResourceArc<TtyResource>> {
+    env.get_resource_arc::<TtyResource>(arg?)
 }
 
-/// The tty resource's handle, which the select message carries back.
+fn tty_arg(env: &CoreBifEnv<'_, '_, '_>, arg: Option<RawWord>) -> Option<Arc<TtyResource>> {
+    tty_res(env, arg).map(|res| Arc::clone(res.as_arc()))
+}
+
 /// The tty resource's custody, which an armed select holds until it delivers.
-fn tty_handle(arg: Option<CompatTermRef<'_>>) -> Option<ColdRef> {
-    arg?.get_resource::<TtyResource>()?.cold_ref().cloned()
+fn tty_handle(env: &CoreBifEnv<'_, '_, '_>, arg: Option<RawWord>) -> Option<ColdRef> {
+    tty_res(env, arg)?.cold_ref().cloned()
 }
 
-fn std_stream(arg: Option<CompatTermRef<'_>>) -> Option<Option<StdStream>> {
-    match arg?.as_atom_str()?.as_str() {
+fn std_stream(env: &CoreBifEnv<'_, '_, '_>, arg: Option<RawWord>) -> Option<Option<StdStream>> {
+    match env.atom_str(arg?)?.as_str() {
         "stdin" => Some(None),
         "stdout" => Some(Some(StdStream::Out)),
         "stderr" => Some(Some(StdStream::Err)),
@@ -154,52 +154,46 @@ pub(crate) fn errno_atom(errno: rustix::io::Errno) -> Option<&'static str> {
 
 /// `{error, {Function, Errno}}` (`make_errno_error`).
 fn errno_error<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     function: &str,
     errno: rustix::io::Errno,
-) -> CompatOutcome<'call> {
+) -> BifRet<'call> {
     let name = errno_name(errno);
-    call.return_error_built(|b| {
-        let f = b.atom_str(function)?;
-        let e = b.atom_str(&name)?;
-        b.tuple(&[f, e])
-    })
-}
-
-fn enotsup<'call>(call: &mut CompatNativeCall<'call>) -> CompatOutcome<'call> {
-    call.return_error_atom("enotsup")
-}
-
-fn badarg<'call>(call: &mut CompatNativeCall<'call>) -> CompatOutcome<'call> {
-    call.raise(CompatExceptionSpec::Badarg)
+    let (Ok(f), Ok(e)) = (env.intern_atom(function), env.intern_atom(&name)) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    let Ok(tup) = env.alloc_tuple(&[f, e]) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    env.ret_error_tuple(tup)
 }
 
 pub(crate) fn impl_isatty_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(stream) = std_stream(args.get(0)) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(stream) = std_stream(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let fd = fd_of(stream);
     if termios::isatty(fd) {
-        return call.return_atom_str("true");
+        return env.ret_atom_str("true");
     }
     match termios::tcgetattr(fd) {
         Err(rustix::io::Errno::NOTTY | rustix::io::Errno::INVAL) | Ok(_) => {
-            call.return_atom_str("false")
+            env.ret_atom_str("false")
         }
-        Err(_) => call.return_atom_str("ebadf"),
+        Err(_) => env.ret_atom_str("ebadf"),
     }
 }
 
 pub(crate) fn impl_tty_create_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     // Only stdout or stderr: `tty_get_fd` must succeed and not name fd 0.
-    let Some(Some(out)) = std_stream(args.get(0)) else {
-        return badarg(call);
+    let Some(Some(out)) = std_stream(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let original = termios::tcgetattr(out.borrowed()).ok();
     let mode = if original.is_some() {
@@ -215,11 +209,8 @@ pub(crate) fn impl_tty_create_1<'call>(
             modified: false,
         }),
     };
-    call.return_built(|b| {
-        let ok = b.atom_str("ok")?;
-        let tty = b.resource(resource)?;
-        b.tuple(&[ok, tty])
-    })
+    let tty = env.alloc_resource(resource);
+    env.ret_ok_tuple(tty)
 }
 
 /// OTP's raw-mode mask (`tty_init_nif`): it leaves `ISIG` on, so Ctrl+C still
@@ -247,11 +238,11 @@ fn raw_mode(original: &Termios) -> Termios {
     raw
 }
 
-fn map_atom_value(map: CompatTermRef<'_>, key: &str) -> Option<Option<String>> {
+fn map_atom_value(env: &CoreBifEnv<'_, '_, '_>, map: RawWord, key: &str) -> Option<Option<String>> {
     let mut found = None;
-    map.try_for_each_map_entry::<()>(|k, v| {
-        if k.as_atom_str().as_deref() == Some(key) {
-            found = Some(v.as_atom_str());
+    env.try_for_each_map_entry::<()>(map, |k, v| {
+        if env.atom_str(k).as_deref() == Some(key) {
+            found = Some(env.atom_str(v));
             return Ok(false);
         }
         Ok(true)
@@ -261,27 +252,27 @@ fn map_atom_value(map: CompatTermRef<'_>, key: &str) -> Option<Option<String>> {
 }
 
 pub(crate) fn impl_tty_init_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(options) = args.get(1).filter(|t| t.is_map()) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(options) = args.get(1).map(|v| v.raw()).filter(|&w| env.is_map(w)) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(tty) = tty_arg(args.get(0)) else {
-        return badarg(call);
+    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(input) = map_atom_value(options, "input") else {
-        return badarg(call);
+    let Some(input) = map_atom_value(env, options, "input") else {
+        return BifRet::err(BifErr::BadArg);
     };
     let raw = input.as_deref() == Some("raw");
     let mut state = tty.state.lock().unwrap_or_else(PoisonError::into_inner);
     if state.mode == TtyMode::Unavailable {
         return if raw {
             drop(state);
-            enotsup(call)
+            env.ret_error_atom("enotsup")
         } else {
             drop(state);
-            call.return_atom_str("ok")
+            env.ret_atom_str("ok")
         };
     }
     state.mode = if raw {
@@ -291,7 +282,7 @@ pub(crate) fn impl_tty_init_2<'call>(
     };
     let Some(original) = state.original.clone() else {
         drop(state);
-        return call.return_atom_str("ok");
+        return env.ret_atom_str("ok");
     };
     if raw || state.modified {
         let wanted = if raw {
@@ -301,7 +292,7 @@ pub(crate) fn impl_tty_init_2<'call>(
         };
         if let Err(errno) = termios::tcsetattr(tty.out.borrowed(), OptionalActions::Now, &wanted) {
             drop(state);
-            return errno_error(call, "tcsetattr", errno);
+            return errno_error(env, "tcsetattr", errno);
         }
         state.modified = raw;
         if raw {
@@ -311,17 +302,17 @@ pub(crate) fn impl_tty_init_2<'call>(
         }
     }
     drop(state);
-    call.return_atom_str("ok")
+    env.ret_atom_str("ok")
 }
 
 /// `setlocale/1`. Like OTP, this sets the host process's `LC_CTYPE` locale,
 /// also when an embedded VM opens a terminal.
 pub(crate) fn impl_setlocale_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    if tty_arg(args.get(0)).is_none() {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    if tty_arg(env, args.first().map(|v| v.raw())).is_none() {
+        return BifRet::err(BifErr::BadArg);
     }
     // `setlocale(LC_CTYPE, "")` then `nl_langinfo(CODESET) == "UTF-8"`; on
     // Windows OTP switches the console to UTF-8 and answers true.
@@ -329,25 +320,25 @@ pub(crate) fn impl_setlocale_1<'call>(
     let utf8 = crate::locale_ffi::ctype_is_utf8();
     #[cfg(not(unix))]
     let utf8 = true;
-    call.return_atom_str(if utf8 { "true" } else { "false" })
+    env.ret_atom_str(if utf8 { "true" } else { "false" })
 }
 
 pub(crate) fn impl_tty_encoding_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_atom_str("utf8")
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    env.ret_atom_str("utf8")
 }
 
 pub(crate) fn impl_tty_is_open_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    if tty_arg(args.get(0)).is_none() {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    if tty_arg(env, args.first().map(|v| v.raw())).is_none() {
+        return BifRet::err(BifErr::BadArg);
     }
-    let Some(stream) = std_stream(args.get(1)) else {
-        return badarg(call);
+    let Some(stream) = std_stream(env, args.get(1).map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let fd = fd_of(stream);
     let mut fds = [rustix::event::PollFd::new(
@@ -355,21 +346,21 @@ pub(crate) fn impl_tty_is_open_2<'call>(
         rustix::event::PollFlags::HUP,
     )];
     match rustix::event::poll(&mut fds, Some(&rustix::event::Timespec::default())) {
-        Err(errno) => errno_error(call, "tty_is_open", errno),
-        Ok(0) => call.return_atom_str("true"),
+        Err(errno) => errno_error(env, "tty_is_open", errno),
+        Ok(0) => env.ret_atom_str("true"),
         Ok(_) if fds[0].revents().contains(rustix::event::PollFlags::HUP) => {
-            call.return_atom_str("false")
+            env.ret_atom_str("false")
         }
-        Ok(_) => badarg(call),
+        Ok(_) => BifRet::err(BifErr::BadArg),
     }
 }
 
 pub(crate) fn impl_tty_window_size_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(tty) = tty_arg(args.get(0)) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let size = termios::tcgetwinsize(rustix::stdio::stdin())
         .or_else(|_| termios::tcgetwinsize(tty.out.borrowed()));
@@ -381,13 +372,14 @@ pub(crate) fn impl_tty_window_size_1<'call>(
         Err(_) => (None, None),
     };
     if width.is_none() && height.is_none() {
-        return enotsup(call);
+        return env.ret_error_atom("enotsup");
     }
-    call.return_ok_built(|b| {
-        let w = b.i64(width.unwrap_or(-1))?;
-        let h = b.i64(height.unwrap_or(-1))?;
-        b.tuple(&[w, h])
-    })
+    let w = env.alloc_i64(width.unwrap_or(-1));
+    let h = env.alloc_i64(height.unwrap_or(-1));
+    let Ok(tup) = env.alloc_tuple(&[w, h]) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    env.ret_ok_tuple(tup)
 }
 
 /// Where `write_nif/2` sends a VM's terminal output: `(is_stderr, bytes)`.
@@ -418,18 +410,21 @@ pub fn with_thread_output<R>(output: Option<TtyOutput>, f: impl FnOnce() -> R) -
 }
 
 pub(crate) fn impl_write_nif_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(tty) = tty_arg(args.get(0)) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(bytes) = args.get(1).and_then(crate::core_bifs::flatten_iodata_ref) else {
-        return badarg(call);
+    let Some(bytes) = args
+        .get(1)
+        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
     if let Some(output) = THREAD_OUTPUT.with(|cell| cell.borrow().clone()) {
         output(tty.out == StdStream::Err, &bytes);
-        return call.return_atom_str("ok");
+        return env.ret_atom_str("ok");
     }
     let mut rest: &[u8] = &bytes;
     while !rest.is_empty() {
@@ -438,30 +433,30 @@ pub(crate) fn impl_write_nif_2<'call>(
             Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
             Err(errno) => {
                 let name = errno_name(errno);
-                return call.return_error_atom(&name);
+                return env.ret_error_atom(&name);
             }
         }
     }
-    call.return_atom_str("ok")
+    env.ret_atom_str("ok")
 }
 
 pub(crate) fn impl_read_nif_3<'call>(
-    target_pid: RawWord,
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-    _process: &mut CompatProcessCtx<'_>,
-) -> CompatOutcome<'call> {
-    let Some(tty_ref) = args.get(0) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let target_pid = env.self_pid;
+    let Some(tty) = tty_handle(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(tty) = tty_handle(Some(tty_ref)) else {
-        return badarg(call);
+    let Some(limit) = args
+        .get(2)
+        .and_then(|n| env.as_isize(n.raw()))
+        .filter(|n| *n >= 0)
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(limit) = args.get(2).and_then(|n| n.as_isize()).filter(|n| *n >= 0) else {
-        return badarg(call);
-    };
-    let Some(select_ref) = args.get(1).and_then(|r| r.local_ref_id()) else {
-        return badarg(call);
+    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_id(r.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let limit = usize::try_from(limit).unwrap_or(0).min(1024);
 
@@ -481,38 +476,37 @@ pub(crate) fn impl_read_nif_3<'call>(
     };
     let n = match read {
         Ok(n) => n,
-        Err(None) => return call.return_error_atom("closed"),
-        Err(Some(errno)) => return errno_error(call, "read", errno),
+        Err(None) => return env.ret_error_atom("closed"),
+        Err(Some(errno)) => return errno_error(env, "read", errno),
     };
     arm_select(TtySelect {
         target_pid,
         tty,
         select_ref,
     });
-    call.return_ok_built(|b| b.bytes(&buf[..n]))
+    match env.alloc_bytes(&buf[..n]) {
+        Ok(bin) => env.ret_ok_tuple(bin),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 pub(crate) fn impl_tty_select_2<'call>(
-    target_pid: RawWord,
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-    _process: &mut CompatProcessCtx<'_>,
-) -> CompatOutcome<'call> {
-    let Some(tty_ref) = args.get(0) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let target_pid = env.self_pid;
+    let Some(tty) = tty_handle(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(tty) = tty_handle(Some(tty_ref)) else {
-        return badarg(call);
-    };
-    let Some(select_ref) = args.get(1).and_then(|r| r.local_ref_id()) else {
-        return badarg(call);
+    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_id(r.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     arm_select(TtySelect {
         target_pid,
         tty,
         select_ref,
     });
-    call.return_atom_str("ok")
+    env.ret_atom_str("ok")
 }
 
 // ---------------------------------------------------------------------------
@@ -520,14 +514,14 @@ pub(crate) fn impl_tty_select_2<'call>(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn impl_isprint_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     // C `isprint((char) i)`: the printable ASCII range.
-    let Some(c) = args.get(0).and_then(|t| t.as_isize()) else {
-        return badarg(call);
+    let Some(c) = args.first().and_then(|t| env.as_isize(t.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_atom_str(if (0x20..=0x7E).contains(&c) {
+    env.ret_atom_str(if (0x20..=0x7E).contains(&c) {
         "true"
     } else {
         "false"
@@ -547,28 +541,34 @@ fn wcwidth(cp: u32) -> Option<usize> {
 }
 
 pub(crate) fn impl_wcwidth_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(cp) = args
-        .get(0)
-        .and_then(|t| t.as_isize())
+        .first()
+        .and_then(|t| env.as_isize(t.raw()))
         .and_then(|c| i32::try_from(c).ok())
     else {
-        return badarg(call);
+        return BifRet::err(BifErr::BadArg);
     };
     match u32::try_from(cp).ok().and_then(wcwidth) {
-        Some(width) => call.return_built(|b| b.i64(width as i64)),
-        None => call.return_error_atom("not_printable"),
+        Some(width) => {
+            let w = env.alloc_i64(width as i64);
+            env.ret_raw(w)
+        }
+        None => env.ret_error_atom("not_printable"),
     }
 }
 
 pub(crate) fn impl_wcswidth_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(bytes) = args.get(0).and_then(crate::core_bifs::flatten_iodata_ref) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(bytes) = args
+        .first()
+        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
     let mut width = 0usize;
     for chunk in bytes.as_chunks::<4>().0 {
@@ -579,17 +579,18 @@ pub(crate) fn impl_wcswidth_1<'call>(
         }
         match wcwidth(cp) {
             Some(w) => width += w,
-            None => return call.return_error_atom("not_printable"),
+            None => return env.ret_error_atom("not_printable"),
         }
     }
-    call.return_ok_built(|b| b.i64(width as i64))
+    let w = env.alloc_i64(width as i64);
+    env.ret_ok_tuple(w)
 }
 
 pub(crate) fn impl_sizeof_wchar_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_built(|b| b.i64(4))
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    env.ret_raw(RawWord::small(4))
 }
 
 // ---------------------------------------------------------------------------
@@ -607,8 +608,8 @@ fn database() -> Option<Arc<terminfo::Database>> {
 
 /// A capability argument: an iolist, here always ending in the NUL that
 /// `prim_tty` appends for the C string.
-fn cap_name(arg: Option<CompatTermRef<'_>>) -> Option<String> {
-    let mut bytes = arg.and_then(crate::core_bifs::flatten_iodata_ref)?;
+fn cap_name(env: &mut CoreBifEnv<'_, '_, '_>, arg: Option<RawWord>) -> Option<String> {
+    let mut bytes = crate::core_bifs::flatten_iodata_ref(env, arg?)?;
     if let Some(nul) = bytes.iter().position(|b| *b == 0) {
         bytes.truncate(nul);
     }
@@ -616,16 +617,16 @@ fn cap_name(arg: Option<CompatTermRef<'_>>) -> Option<String> {
 }
 
 pub(crate) fn impl_setupterm_nif_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     // `setupterm(NULL, -1, &errret)` reads `$TERM` from the environment.
     match terminfo::Database::from_env() {
         Ok(db) => {
             *TERMINFO.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(db));
-            call.return_atom_str("ok")
+            env.ret_atom_str("ok")
         }
-        Err(_) => errno_error(call, "setupterm", rustix::io::Errno::NOENT),
+        Err(_) => errno_error(env, "setupterm", rustix::io::Errno::NOENT),
     }
 }
 
@@ -641,11 +642,11 @@ fn termcap_full_name(code: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn impl_tigetnum_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(code) = cap_name(args.get(0)) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(code) = cap_name(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let value = database()
         .zip(termcap_full_name(&code))
@@ -654,28 +655,29 @@ pub(crate) fn impl_tigetnum_nif_1<'call>(
             _ => None,
         })
         .unwrap_or(-1);
-    call.return_built(|b| b.i64(value))
+    let w = env.alloc_i64(value);
+    env.ret_raw(w)
 }
 
 pub(crate) fn impl_tigetflag_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(code) = cap_name(args.get(0)) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(code) = cap_name(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let set = database()
         .zip(termcap_full_name(&code))
         .is_some_and(|(db, full)| matches!(db.raw(full), Some(terminfo::Value::True)));
-    call.return_atom_str(if set { "true" } else { "false" })
+    env.ret_atom_str(if set { "true" } else { "false" })
 }
 
 pub(crate) fn impl_tigetstr_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(name) = cap_name(args.get(0)) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(name) = cap_name(env, args.first().map(|v| v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     // `tigetstr` takes a terminfo name; `(char *) -1` marks a name that is
     // not a string capability.
@@ -683,14 +685,17 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
         .iter()
         .find(|(n, _, _)| *n == name.as_str())
     else {
-        return badarg(call);
+        return BifRet::err(BifErr::BadArg);
     };
     match database().and_then(|db| match db.raw(full) {
         Some(terminfo::Value::String(s)) => Some(s.clone()),
         _ => None,
     }) {
-        Some(value) => call.return_ok_built(|b| b.bytes(&value)),
-        None => call.return_atom_str("false"),
+        Some(value) => match env.alloc_bytes(&value) {
+            Ok(bin) => env.ret_ok_tuple(bin),
+            Err(e) => BifRet::err(e),
+        },
+        None => env.ret_atom_str("false"),
     }
 }
 
@@ -713,24 +718,26 @@ fn strip_padding(input: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn impl_tputs_nif_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(mut cap) = args.get(0).and_then(crate::core_bifs::flatten_iodata_ref) else {
-        return badarg(call);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::term_ops::ListItem;
+    let Some(mut cap) = args
+        .first()
+        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
     if let Some(nul) = cap.iter().position(|b| *b == 0) {
         cap.truncate(nul);
     }
     let mut params = Vec::new();
     let mut ok = true;
-    if let Some(list) = args.get(1) {
-        list.visit_list(9, |item| {
+    if let Some(list) = args.get(1).map(|v| v.raw()) {
+        env.visit_list(list, 9, |item| {
             let number = match item {
-                dreamvm_core_bif::compat_v1_shim::CompatListItem::Element(head) => {
-                    head.as_isize().and_then(|n| i32::try_from(n).ok())
-                }
-                dreamvm_core_bif::compat_v1_shim::CompatListItem::ImproperTail(_) => None,
+                ListItem::Element(head) => env.as_isize(head).and_then(|n| i32::try_from(n).ok()),
+                ListItem::ImproperTail(_) => None,
             };
             match number {
                 Some(n) => params.push(terminfo::expand::Parameter::Number(n)),
@@ -740,7 +747,7 @@ pub(crate) fn impl_tputs_nif_2<'call>(
         });
     }
     if !ok {
-        return badarg(call);
+        return BifRet::err(BifErr::BadArg);
     }
     let expanded = if params.is_empty() {
         cap
@@ -753,45 +760,52 @@ pub(crate) fn impl_tputs_nif_2<'call>(
             .expand(&mut out, &params, &mut context)
             .is_err()
         {
-            return errno_error(call, "tparm", rustix::io::Errno::INVAL);
+            return errno_error(env, "tparm", rustix::io::Errno::INVAL);
         }
         out
     };
     let output = strip_padding(&expanded);
-    call.return_ok_built(|b| b.bytes(&output))
+    match env.alloc_bytes(&output) {
+        Ok(bin) => env.ret_ok_tuple(bin),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 pub(crate) fn impl_tinfo_nif_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     use crate::prim_tty_caps::{BOOLEAN, NUMBER, STRING};
 
-    fn table<'call>(
-        b: &mut dreamvm_core_bif::compat_v1_shim::CompatNativeBuild<'_, 'call>,
+    fn table(
+        env: &mut CoreBifEnv<'_, '_, '_>,
         caps: &[(&str, &str, &str)],
-    ) -> Result<CompatBuilt<'call>, dreamvm_core_bif::compat_v1_shim::CompatBuildErr> {
+    ) -> Result<RawWord, BifErr> {
         // `tty_tinfo_make_map` conses in table order, so the list is reversed.
         let mut entries = Vec::with_capacity(caps.len());
         for &(name, code, full) in caps.iter().rev() {
             let pairs = [
-                (b.atom_str("name")?, b.string_charlist(name)?),
-                (b.atom_str("code")?, b.string_charlist(code)?),
-                (b.atom_str("full_name")?, b.string_charlist(full)?),
+                (env.intern_atom("name")?, env.alloc_charlist(name)?),
+                (env.intern_atom("code")?, env.alloc_charlist(code)?),
+                (env.intern_atom("full_name")?, env.alloc_charlist(full)?),
             ];
-            entries.push(b.map_from_pairs(&pairs)?);
+            entries.push(env.alloc_map_from_pairs(&pairs)?);
         }
-        b.proper_list(&entries)
+        env.alloc_proper_list(&entries)
     }
 
-    call.return_built(|b| {
+    let res = (|| -> Result<RawWord, BifErr> {
         let pairs = [
-            (b.atom_str("bool")?, table(b, BOOLEAN)?),
-            (b.atom_str("num")?, table(b, NUMBER)?),
-            (b.atom_str("str")?, table(b, STRING)?),
+            (env.intern_atom("bool")?, table(env, BOOLEAN)?),
+            (env.intern_atom("num")?, table(env, NUMBER)?),
+            (env.intern_atom("str")?, table(env, STRING)?),
         ];
-        b.map_from_pairs(&pairs)
-    })
+        env.alloc_map_from_pairs(&pairs)
+    })();
+    match res {
+        Ok(w) => env.ret_raw(w),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 //! Wave 4.1 Sub-Batch 1B Differential Verification Suite (`ADR 0008`):
-//! Proves zero-alloc `CoreBifRegistration` / `compat_v1_shim` / `SharedColdResourceTable`
+//! Proves zero-alloc `CoreBifRegistration` / `CoreBifEnv` / `SharedColdResourceTable`
 //! peripheral BIFs across `crypto`, `zstd`, `zlib`, `re`, `jiffy`, `asn1`, `password`,
 //! `os_mon`, `persistent_term`, `counters`, `atomics`, `prim_buffer`, `lists`, `maps`,
 //! `os`, `code`, `erts_internal`, and `erlang` execute real OTP 29.0.5 `.beam` modules

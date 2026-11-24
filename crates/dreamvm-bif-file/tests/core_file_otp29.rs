@@ -272,7 +272,7 @@ fn call_file_ret(
         .unwrap();
     match raw_bits {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-        Err(255) => dreamvm_core_bif::compat_v1_shim::CompatOutcome::cold_bif_ret(),
+        Err(255) => BifRet::cold_outcome(),
         Err(code) => BifRet::err(BifErr::from_code(code)),
     }
 }

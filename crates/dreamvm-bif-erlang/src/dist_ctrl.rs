@@ -22,32 +22,38 @@
 //! `erts_internal:dist_ctrl_put_data/2` does, so a list that is not an iolist
 //! raises `badarg` before the handle is looked at.
 
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatExceptionSpec, CompatNativeCall, CompatOutcome, CompatTermRef,
-};
 use dreamvm_core_bif::dist_entries::{self, DhandleEntry};
+use dreamvm_core_bif::registry::CoreBifEnv;
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_word::RawWord;
 
 /// Resolves a dist handle `{ConnId, Ref}` against this VM's dist entries.
-fn resolve_dhandle(call: &CompatNativeCall<'_>, handle: CompatTermRef<'_>) -> Option<DhandleEntry> {
-    if handle.tuple_len()? != 2 {
+fn resolve_dhandle(env: &CoreBifEnv<'_, '_, '_>, handle: RawWord) -> Option<DhandleEntry> {
+    let elems = env.tuple_elements(handle)?;
+    let &[conn_w, ref_w] = elems else {
         return None;
-    }
-    let conn_id = u32::try_from(handle.tuple_element(0)?.as_i64()?).ok()?;
-    let ref_id = handle.tuple_element(1)?.local_ref_id()?;
-    call.with_atoms(|atoms| dist_entries::resolve_dhandle(atoms, conn_id, ref_id))
+    };
+    let conn_id = u32::try_from(env.as_i64(conn_w)?).ok()?;
+    let ref_id = env.local_ref_id(ref_w)?;
+    dist_entries::resolve_dhandle(env.atoms, conn_id, ref_id)
 }
 
-/// Declares one `erlang:$name/$arity` BIF that raises `$spec` for every call.
+fn raise_notsup<'call>(env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern("notsup")))
+}
+
+/// Declares one `erlang:$name/$arity` BIF that raises `notsup` for every call.
 macro_rules! unresolved_dist_handle {
-    ($entry:ident, $name:literal, $arity:literal, $spec:expr) => {
+    ($entry:ident, $name:literal, $arity:literal) => {
         mod $entry {
             use super::*;
 
             fn raise<'call>(
-                call: &mut CompatNativeCall<'call>,
-                _args: CompatBifArgs<'call>,
-            ) -> CompatOutcome<'call> {
-                call.raise($spec)
+                env: &mut CoreBifEnv<'_, 'call, '_>,
+                _args: &[BifVal<'call>],
+            ) -> BifRet<'call> {
+                raise_notsup(env)
             }
 
             stateless_bif!(entry, raise, "erlang", $name, $arity);
@@ -59,33 +65,23 @@ macro_rules! unresolved_dist_handle {
     };
 }
 
-const NOTSUP: CompatExceptionSpec = CompatExceptionSpec::ErrorName("notsup");
-
-unresolved_dist_handle!(get_data, "dist_ctrl_get_data", 1, NOTSUP);
-unresolved_dist_handle!(
-    get_data_notification,
-    "dist_ctrl_get_data_notification",
-    1,
-    NOTSUP
-);
-unresolved_dist_handle!(get_opt, "dist_ctrl_get_opt", 2, NOTSUP);
-unresolved_dist_handle!(set_opt, "dist_ctrl_set_opt", 3, NOTSUP);
+unresolved_dist_handle!(get_data, "dist_ctrl_get_data", 1);
+unresolved_dist_handle!(get_data_notification, "dist_ctrl_get_data_notification", 1);
+unresolved_dist_handle!(get_opt, "dist_ctrl_get_opt", 2);
+unresolved_dist_handle!(set_opt, "dist_ctrl_set_opt", 3);
 
 mod input_handler {
     use super::*;
 
-    fn run<'call>(
-        call: &mut CompatNativeCall<'call>,
-        args: CompatBifArgs<'call>,
-    ) -> CompatOutcome<'call> {
+    fn run<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
         let resolves = args
-            .get(0)
-            .is_some_and(|handle| resolve_dhandle(call, handle).is_some());
-        call.raise(if resolves {
-            CompatExceptionSpec::Badarg
+            .first()
+            .is_some_and(|handle| resolve_dhandle(env, handle.raw()).is_some());
+        if resolves {
+            BifRet::err(BifErr::BadArg)
         } else {
-            NOTSUP
-        })
+            raise_notsup(env)
+        }
     }
 
     stateless_bif!(entry, run, "erlang", "dist_ctrl_input_handler", 2);
@@ -99,22 +95,21 @@ mod put_data {
     use super::*;
     use crate::core_bifs::flatten_iodata_ref;
 
-    fn run<'call>(
-        call: &mut CompatNativeCall<'call>,
-        args: CompatBifArgs<'call>,
-    ) -> CompatOutcome<'call> {
-        let (Some(handle), Some(data)) = (args.get(0), args.get(1)) else {
-            return call.raise(CompatExceptionSpec::Badarg);
+    fn run<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
+        let (Some(handle), Some(data)) =
+            (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
+        else {
+            return BifRet::err(BifErr::BadArg);
         };
         // A list is flattened first; only an iolist reaches the handle check.
-        if data.list_head_tail().is_some() && flatten_iodata_ref(data).is_none() {
-            return call.raise(CompatExceptionSpec::Badarg);
+        if env.as_cons(data).is_some() && flatten_iodata_ref(env, data).is_none() {
+            return BifRet::err(BifErr::BadArg);
         }
-        call.raise(if resolve_dhandle(call, handle).is_some() {
-            NOTSUP
+        if resolve_dhandle(env, handle).is_some() {
+            raise_notsup(env)
         } else {
-            CompatExceptionSpec::Badarg
-        })
+            BifRet::err(BifErr::BadArg)
+        }
     }
 
     stateless_bif!(entry, run, "erlang", "dist_ctrl_put_data", 2);
@@ -127,23 +122,21 @@ mod put_data {
 mod get_stat {
     use super::*;
 
-    fn run<'call>(
-        call: &mut CompatNativeCall<'call>,
-        args: CompatBifArgs<'call>,
-    ) -> CompatOutcome<'call> {
+    fn run<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
         let current = args
-            .get(0)
-            .and_then(|handle| resolve_dhandle(call, handle))
+            .first()
+            .and_then(|handle| resolve_dhandle(env, handle.raw()))
             .is_some_and(|entry| entry.current);
         if !current {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         }
         // Nothing has been received, sent or queued on a pending connection.
-        call.return_built(|b| {
-            let ok = b.atom_str("ok")?;
-            let zero = b.i64(0)?;
-            b.tuple(&[ok, zero, zero, zero])
-        })
+        let ok = RawWord::atom(dreamvm_core_word::ATOM_OK);
+        let zero = RawWord::small(0);
+        match env.alloc_tuple(&[ok, zero, zero, zero]) {
+            Ok(w) => env.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        }
     }
 
     stateless_bif!(entry, run, "erlang", "dist_get_stat", 1);

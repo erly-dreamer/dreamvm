@@ -16,29 +16,27 @@
 //! and are owned by the runtime crates.
 
 use dreamvm_bif_macro::bif;
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatBuildErr, CompatBuilt, CompatExceptionSpec, CompatNativeBuild,
-    CompatNativeCall, CompatOutcome,
-};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
+use dreamvm_core_word::RawWord;
 use dreamvm_resources::{
     ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
 };
 
 /// A binary term, or `undefined` when the provenance field is unavailable.
-fn optional_binary<'call>(
-    b: &mut CompatNativeBuild<'_, 'call>,
+fn optional_binary(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     value: Option<&str>,
-) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+) -> Result<RawWord, BifErr> {
     match value {
-        Some(value) => b.bytes(value.as_bytes()),
-        None => b.atom_str("undefined"),
+        Some(value) => env.alloc_bytes(value.as_bytes()),
+        None => env.intern_atom("undefined"),
     }
 }
 
-fn application_entries<'call>(
-    b: &mut CompatNativeBuild<'_, 'call>,
+fn application_entries(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     applications: &[ApplicationBuildInfo],
-) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+) -> Result<RawWord, BifErr> {
     let mut entries = Vec::with_capacity(applications.len());
     for application in applications {
         let pairs = [
@@ -48,30 +46,36 @@ fn application_entries<'call>(
         ];
         let mut fields = Vec::with_capacity(pairs.len());
         for (key, value) in pairs {
-            fields.push((b.atom_str(key)?, b.bytes(value.as_bytes())?));
+            fields.push((env.intern_atom(key)?, env.alloc_bytes(value.as_bytes())?));
         }
-        entries.push(b.map_from_pairs(&fields)?);
+        entries.push(env.alloc_map_from_pairs(&fields)?);
     }
-    b.proper_list(&entries)
+    env.alloc_proper_list(&entries)
 }
 
-fn native_entries<'call>(
-    b: &mut CompatNativeBuild<'_, 'call>,
+fn native_entries(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     natives: &[NativeCrate],
-) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+) -> Result<RawWord, BifErr> {
     let mut entries = Vec::with_capacity(natives.len());
     for native in natives {
         let fields = [
-            (b.atom_str("name")?, b.bytes(native.name.as_bytes())?),
             (
-                b.atom_str("rustler_shim")?,
-                b.atom_str(if native.rustler_shim { "true" } else { "false" })?,
+                env.intern_atom("name")?,
+                env.alloc_bytes(native.name.as_bytes())?,
             ),
-            (b.atom_str("source")?, b.bytes(native.source.as_bytes())?),
+            (
+                env.intern_atom("rustler_shim")?,
+                env.intern_atom(if native.rustler_shim { "true" } else { "false" })?,
+            ),
+            (
+                env.intern_atom("source")?,
+                env.alloc_bytes(native.source.as_bytes())?,
+            ),
         ];
-        entries.push(b.map_from_pairs(&fields)?);
+        entries.push(env.alloc_map_from_pairs(&fields)?);
     }
-    b.proper_list(&entries)
+    env.alloc_proper_list(&entries)
 }
 
 /// `dreamvm:build_info/0`: the provenance a `dreamvm build` executable stamped.
@@ -79,23 +83,23 @@ fn native_entries<'call>(
 /// stability: experimental
 #[bif(module = "dreamvm", name = "build_info", arity = 0)]
 fn dreamvm_build_info<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let info = build_info();
-    call.return_built(|b| {
+    let res = (|| -> Result<RawWord, BifErr> {
         let (applications, natives) = match info {
             Some(info) => (
-                application_entries(b, &info.applications)?,
-                native_entries(b, &info.natives)?,
+                application_entries(env, &info.applications)?,
+                native_entries(env, &info.natives)?,
             ),
-            None => (b.proper_list(&[])?, b.proper_list(&[])?),
+            None => (RawWord::nil(), RawWord::nil()),
         };
         let fields = [
             (
                 "application_bundle_sha256",
                 optional_binary(
-                    b,
+                    env,
                     info.and_then(|info| info.application_bundle_sha256.as_deref()),
                 )?,
             ),
@@ -103,42 +107,49 @@ fn dreamvm_build_info<'call>(
             (
                 "elixir_archive_sha256",
                 optional_binary(
-                    b,
+                    env,
                     info.and_then(|info| info.elixir_archive_sha256.as_deref()),
                 )?,
             ),
             (
                 "generated",
-                b.atom_str(if info.is_some() { "true" } else { "false" })?,
+                env.intern_atom(if info.is_some() { "true" } else { "false" })?,
             ),
             (
                 "lockfile_sha256",
-                optional_binary(b, info.map(|info| info.lockfile_sha256.as_str()))?,
+                optional_binary(env, info.map(|info| info.lockfile_sha256.as_str()))?,
             ),
             (
                 "manifest_sha256",
-                optional_binary(b, info.map(|info| info.manifest_sha256.as_str()))?,
+                optional_binary(env, info.map(|info| info.manifest_sha256.as_str()))?,
             ),
             ("natives", natives),
             (
                 "otp_archive_sha256",
-                optional_binary(b, info.and_then(|info| info.otp_archive_sha256.as_deref()))?,
+                optional_binary(
+                    env,
+                    info.and_then(|info| info.otp_archive_sha256.as_deref()),
+                )?,
             ),
             (
                 "runtime_profile",
-                optional_binary(b, info.map(|info| info.runtime_profile.as_str()))?,
+                optional_binary(env, info.map(|info| info.runtime_profile.as_str()))?,
             ),
             (
                 "rust_target",
-                optional_binary(b, info.map(|info| info.rust_target.as_str()))?,
+                optional_binary(env, info.map(|info| info.rust_target.as_str()))?,
             ),
         ];
         let mut pairs = Vec::with_capacity(fields.len());
         for (key, value) in fields {
-            pairs.push((b.atom_str(key)?, value));
+            pairs.push((env.intern_atom(key)?, value));
         }
-        b.map_from_pairs(&pairs)
-    })
+        env.alloc_map_from_pairs(&pairs)
+    })();
+    match res {
+        Ok(w) => env.ret_raw(w),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 /// `dreamvm:resource_info/0`: live counts per registered resource label.
@@ -146,17 +157,21 @@ fn dreamvm_build_info<'call>(
 /// stability: candidate
 #[bif(module = "dreamvm", name = "resource_info", arity = 0)]
 fn dreamvm_resource_info_all<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let counts = resource_info_all();
-    call.return_built(|b| {
+    let res = (|| -> Result<RawWord, BifErr> {
         let mut pairs = Vec::with_capacity(counts.len());
         for (name, count) in counts {
-            pairs.push((b.atom_str(name)?, b.u64(count as u64)?));
+            pairs.push((env.intern_atom(name)?, env.alloc_u64(count as u64)));
         }
-        b.map_from_pairs(&pairs)
-    })
+        env.alloc_map_from_pairs(&pairs)
+    })();
+    match res {
+        Ok(w) => env.ret_raw(w),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 /// `dreamvm:resource_info/1`: one label's live count, or `undefined`.
@@ -164,15 +179,18 @@ fn dreamvm_resource_info_all<'call>(
 /// stability: candidate
 #[bif(module = "dreamvm", name = "resource_info", arity = 1)]
 fn dreamvm_resource_info_one<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(name) = args.get(0).and_then(|name| name.as_atom_str()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(name) = args.first().and_then(|name| env.atom_str(name.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     match resource_info_one(&name) {
-        Some(count) => call.return_u64(count as u64),
-        None => call.return_atom_str("undefined"),
+        Some(count) => {
+            let w = env.alloc_u64(count as u64);
+            env.ret_raw(w)
+        }
+        None => env.ret_atom_str("undefined"),
     }
 }
 

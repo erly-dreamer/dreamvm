@@ -8,10 +8,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatNativeCall, CompatOutcome, await_dirty_bif_ret, dispatch_stateless_v1,
-};
-use dreamvm_core_bif::nif_rustler_bridge::{DetachedTermSlab, ResourceTableRef};
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+use dreamvm_core_bif::term_ops::alloc_tuple_in_heap;
+use dreamvm_core_bif::yielding::{await_dirty_bif_ret, trap_to};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
@@ -564,35 +563,6 @@ fn next_dirty_job_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn trap_to_dirty_park_v1<'c>(
-    call: &mut CompatNativeCall<'c>,
-    bif_args: CompatBifArgs<'c>,
-) -> CompatOutcome<'c> {
-    let (Some(cid), Some(jid)) = (bif_args.raw_arg(0), bif_args.raw_arg(1)) else {
-        return call.badarg();
-    };
-    let mut cur = call.begin_young_cursor();
-    if cur.begin_tuple().is_err() {
-        return CompatOutcome::from_bif_err(BifErr::SystemLimit);
-    }
-    for idx in 2..bif_args.len() {
-        if cur.write_arg(bif_args, idx).is_err() {
-            return CompatOutcome::from_bif_err(BifErr::SystemLimit);
-        }
-    }
-    if cur.end_tuple().is_err() {
-        return CompatOutcome::from_bif_err(BifErr::SystemLimit);
-    }
-    let Ok(built_tup) = cur.finish() else {
-        return CompatOutcome::from_bif_err(BifErr::SystemLimit);
-    };
-    call.trap_to(
-        DIRTY_TYPED_PARK_MOD,
-        DIRTY_TYPED_PARK_FUN,
-        &[cid.raw(), jid.raw(), built_tup.raw()],
-    )
-}
-
 /// Private `nif_start` continuation (`__dreamvm_dirty_typed_park:await_slot/3`) that submits
 /// the detached dirty job on first entry, parks the caller on `AwaitDirty`, and materializes
 /// the `SPACE_DETACHED` outcome when `SignalEnvelope::DirtyNifDone` wakes the actor.
@@ -772,18 +742,16 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
         // Side-effect-free export trap into `__dreamvm_dirty_typed_park:await_slot/3`,
         // safe even if Cranelift's fast BIF probe runs before the general call path.
         let job_id = next_dirty_job_id();
-        let mut trap_in = Vec::with_capacity(2 + args.len());
-        trap_in.push(BifVal::small(callsite_id as i64));
-        trap_in.push(BifVal::small(job_id as i64));
-        trap_in.extend_from_slice(args);
-        return dispatch_stateless_v1(
-            env.ctx,
-            env.atoms,
-            ResourceTableRef::None,
-            Some(env.self_pid),
-            &trap_in,
-            None,
-            trap_to_dirty_park_v1,
+        let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw()).collect();
+        let built_tup = alloc_tuple_in_heap(&mut env.ctx.heap, &raw_args);
+        return trap_to(
+            DIRTY_TYPED_PARK_MOD,
+            DIRTY_TYPED_PARK_FUN,
+            &[
+                RawWord::small(callsite_id as i64),
+                RawWord::small(job_id as i64),
+                built_tup,
+            ],
         );
     }
 

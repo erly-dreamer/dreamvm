@@ -15,7 +15,7 @@ use dreamvm_core_word::{
     AtomTable, HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
-use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
+use crate::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet};
 
 /// Minimum pair count before map BIFs enter a yielding continuation.

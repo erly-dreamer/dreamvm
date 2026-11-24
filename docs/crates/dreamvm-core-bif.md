@@ -61,7 +61,7 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   and the answers of an emulator without lock counting or an interpreter loop
   (`lcnt_*`, `interpreter_size/0`, `disassemble/1`). They register in
   `oracle_bifs`' table beside `same/2`, `flat_size/1` and `size_shared/1`.
-- **BIFs that continue in Erlang code (`CompatNativeCall::trap_to`).** A BIF
+- **BIFs that continue in Erlang code (`yielding::trap_to`).** A BIF
   that OTP finishes in an Erlang function (`BIF_TRAP` to an export) returns
   `BifColdOutcome::Trap` with that function and its arguments; the runtime
   calls it through the export in the BIF's place, so it returns to the BIF's
@@ -115,11 +115,6 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
 
 ### Deferred (with engineering reason)
 
-- **Rich cold BIF outcome carrier (`BifErr::ColdOutcome` for exceptions,
-  yields, and I/O traps) and `#[bif]` v1/v2 compatibility adapter.** Waiting on
-  workspace graduation of `dreamvm-core-*` into `crates/` so `dreamvm-bif-*`
-  crates and `dreamvm-bif-macro` can target the shared `BifCtx<'call>` surface
-  in a coordinated cutover.
 
 ## Runtime stance
 
@@ -131,7 +126,8 @@ active actor turn.
 - Unit tests in `src/lib.rs` and `src/registry.rs` verify `BifRet` register
   size (`8` bytes), `ERR_SENTINEL_TAG` encoding, core BIF fast paths, and
   dispatch table lookups.
-- Integration tests in `tests/nif_rustler_bridge_otp29.rs` verify Rustler
-  `Term<'a>` round-trips, `OwnedEnv` cross-heap messaging, `NewBinary` /
-  `SubBin` slicing, `ResourceArc<T>` lifecycle and finalization, and
-  `phash2` parity against OTP 29.
+- Integration tests in `tests/native_bif_surface_otp29.rs` and
+  `tests/nif_rustler_bridge_otp29.rs` verify `CoreBifEnv`, `term_ops`,
+  `CoreYieldingBif` continuations, Rustler `Term<'a>` round-trips, `OwnedEnv`
+  cross-heap messaging, `NewBinary` / `SubBin` slicing, `ResourceArc<T>`
+  lifecycle and finalization, and `phash2` parity against OTP 29.

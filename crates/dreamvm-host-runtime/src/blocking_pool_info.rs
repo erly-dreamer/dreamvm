@@ -14,7 +14,7 @@
 //! flight, and no pool declares a ceiling: `pool_size` is `unknown`.
 
 use dreamvm_bif_macro::bif;
-use dreamvm_core_bif::compat_v1_shim::{CompatBifArgs, CompatNativeCall, CompatOutcome};
+use dreamvm_core_bif::{BifRet, BifVal, CoreBifEnv};
 
 use crate::native_children::NativeChildHost;
 
@@ -23,27 +23,31 @@ use crate::native_children::NativeChildHost;
 /// stability: experimental
 #[bif(module = "dreamvm", name = "blocking_pool_info", arity = 0)]
 fn blocking_pool_info<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let pool = call.with_atoms(NativeChildHost::for_vm).map(|host| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let pool = NativeChildHost::for_vm(env.atoms).map(|host| {
         (
             host.node.core().thread_pool().active_permits(),
             host.node.max_threads,
         )
     });
-    call.return_built(|b| {
-        let in_flight = b.u64(pool.map_or(0, |(in_flight, _)| in_flight as u64))?;
-        let pool_size = match pool {
-            Some((_, ceiling)) => b.u64(ceiling as u64)?,
-            None => b.atom_str("unknown")?,
-        };
-        let pairs = [
-            (b.atom_str("in_flight")?, in_flight),
-            (b.atom_str("pool_size")?, pool_size),
-        ];
-        b.map_from_pairs(&pairs)
-    })
+    let in_flight = env.alloc_u64(pool.map_or(0, |(in_flight, _)| in_flight as u64));
+    let pool_size = match pool {
+        Some((_, ceiling)) => env.alloc_u64(ceiling as u64),
+        None => match env.intern_atom("unknown") {
+            Ok(w) => w,
+            Err(e) => return BifRet::err(e),
+        },
+    };
+    let pairs = [
+        (env.intern_atom("in_flight").unwrap(), in_flight),
+        (env.intern_atom("pool_size").unwrap(), pool_size),
+    ];
+    match env.alloc_map_from_pairs(&pairs) {
+        Ok(m) => env.ret_raw(m),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 /// Keeps the `dreamvm:blocking_pool_info/0` and `dreamvm:compat_report/0`

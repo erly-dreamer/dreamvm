@@ -59,7 +59,10 @@ fn sign_for<P: MlDsaParams>(
                 .map_err(|_| MldsaFailure::InvalidKey)?;
             // The RustCrypto expanded decoder can panic on structurally bad
             // caller bytes. Contain that failure at the native argument edge.
-            #[allow(deprecated)]
+            #[expect(
+                deprecated,
+                reason = "OTP crypto supports {expandedkey, Bin} and raw expanded ML-DSA private keys; ml-dsa 0.1 has no non-deprecated expanded decoder"
+            )]
             let signature = catch_unwind(AssertUnwindSafe(|| {
                 ExpandedSigningKey::<P>::from_expanded(&bytes)
                     .try_sign(message)

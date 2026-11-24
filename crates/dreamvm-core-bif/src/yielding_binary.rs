@@ -10,7 +10,7 @@ use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord};
 
-use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
+use crate::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet};
 
 /// Search bytes scanned per reduction (`>> 8`).

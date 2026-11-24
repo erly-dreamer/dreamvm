@@ -3,8 +3,8 @@
 
 use std::sync::Mutex;
 
-use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
 use dreamvm_core_heap::binary::{ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};

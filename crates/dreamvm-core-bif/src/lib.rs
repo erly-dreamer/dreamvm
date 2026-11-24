@@ -23,7 +23,9 @@ pub mod registry;
 #[doc(hidden)]
 pub mod scheduler_thread;
 pub mod stdlib_ext;
+pub mod term_ops;
 pub mod turn_signals;
+pub mod yielding;
 pub mod yielding_binary;
 pub mod yielding_iodata;
 pub mod yielding_lists;
@@ -43,8 +45,6 @@ pub use stdlib_ext::{
     bif_maps_values, bif_tuple_to_list,
 };
 
-#[forbid(unsafe_code)]
-pub mod compat_v1_shim;
 pub mod nif_rustler_bridge;
 
 use dreamvm_core_heap::binary::{
@@ -207,7 +207,7 @@ impl<'call> BifRet<'call> {
     }
 
     /// Returns the raw 8-bit error subcode when `self.is_err()`, preserving extended codes
-    /// such as `compat_v1_shim::COLD_ERR_CODE` (`7`) without collapsing them to `BifErr::BadArg`.
+    /// such as `COLD_ERR_CODE` (`7`) without collapsing them to `BifErr::BadArg`.
     #[inline(always)]
     pub const fn err_code(self) -> Option<u8> {
         if (self.raw & 0xFF) == ERR_SENTINEL_TAG {
@@ -217,10 +217,22 @@ impl<'call> BifRet<'call> {
         }
     }
 
-    /// Returns `true` when `self` carries the `compat_v1_shim` cold-outcome sentinel (`0x77D`).
+    /// Cold-outcome sentinel subcode (`0x77D` in `%rax`).
+    pub const COLD_ERR_CODE: u8 = 7;
+
+    /// Returns the single-register cold-outcome sentinel (`0x77D`).
+    #[inline(always)]
+    pub const fn cold_outcome() -> Self {
+        Self {
+            raw: ((Self::COLD_ERR_CODE as u64) << 8) | ERR_SENTINEL_TAG,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Returns `true` when `self` carries the cold-outcome sentinel (`0x77D`).
     #[inline(always)]
     pub const fn is_cold_outcome(self) -> bool {
-        self.raw == ((7_u64 << 8) | ERR_SENTINEL_TAG)
+        self.raw == ((Self::COLD_ERR_CODE as u64) << 8) | ERR_SENTINEL_TAG
     }
 
     #[inline(always)]

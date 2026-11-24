@@ -59,8 +59,8 @@ tag_uint = ((byte & 0xC0) << 10) | (byte & 0x1F)
 
 - `dreamvm-core-word` (layer 4) and `dreamvm-core-heap` (layer 5): term words
   and region allocation.
-- `dreamvm-core-bif` (layer 5): `CoreBifRegistration` and `compat_v1_shim`
-  builders.
+- `dreamvm-core-bif` (layer 5): `CoreBifRegistration`, `CoreBifEnv`, and
+  `term_ops` builders.
 - `inventory`: static BIF slice registration.
 
 ## Verification

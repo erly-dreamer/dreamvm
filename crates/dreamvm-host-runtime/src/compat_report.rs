@@ -13,9 +13,9 @@ use std::sync::OnceLock;
 #[cfg(feature = "beam")]
 use dreamvm_bif_macro::bif;
 #[cfg(feature = "beam")]
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatBuildErr, CompatBuilt, CompatNativeBuild, CompatNativeCall, CompatOutcome,
-};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
+#[cfg(feature = "beam")]
+use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, RawWord};
 
 const EMBEDDED_OTP_MATRIX_TOML: &str = include_str!("../../../otp-matrix.toml");
 const EMBEDDED_MISE_TOML: &str = include_str!("../../../mise.toml");
@@ -348,11 +348,153 @@ fn live_linked_bif_counts() -> (usize, usize, usize) {
 }
 
 #[cfg(feature = "beam")]
-fn bool_atom<'call>(
-    b: &mut CompatNativeBuild<'_, 'call>,
-    flag: bool,
-) -> Result<CompatBuilt<'call>, CompatBuildErr> {
-    b.atom_str(if flag { "true" } else { "false" })
+fn build_compat_report<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    report: &CompatReport,
+) -> Result<RawWord, BifErr> {
+    let bool_w = |flag: bool| -> Result<RawWord, BifErr> {
+        Ok(RawWord::atom(if flag { ATOM_TRUE } else { ATOM_FALSE }))
+    };
+    let toolchain_pairs = [
+        (
+            env.intern_atom("dreamvm_version")?,
+            env.alloc_bytes(report.toolchain.dreamvm_version.as_bytes())?,
+        ),
+        (
+            env.intern_atom("elixir_version")?,
+            env.alloc_bytes(report.toolchain.elixir_version.as_bytes())?,
+        ),
+        (
+            env.intern_atom("erts_version")?,
+            env.alloc_bytes(report.toolchain.erts_version.as_bytes())?,
+        ),
+        (
+            env.intern_atom("gleam_version")?,
+            env.alloc_bytes(report.toolchain.gleam_version.as_bytes())?,
+        ),
+        (
+            env.intern_atom("otp_release")?,
+            env.alloc_bytes(report.toolchain.otp_release.as_bytes())?,
+        ),
+        (
+            env.intern_atom("rebar3_version")?,
+            env.alloc_bytes(report.toolchain.rebar3_version.as_bytes())?,
+        ),
+        (
+            env.intern_atom("rust_toolchain")?,
+            env.alloc_bytes(report.toolchain.rust_toolchain.as_bytes())?,
+        ),
+    ];
+    let toolchain_map = env.alloc_map_from_pairs(&toolchain_pairs)?;
+
+    let matrix_pairs = [
+        (
+            env.intern_atom("auto_loaded_modules")?,
+            env.alloc_u64(report.matrix.auto_loaded_modules as u64),
+        ),
+        (
+            env.intern_atom("documented_modules")?,
+            env.alloc_u64(report.matrix.documented_modules as u64),
+        ),
+        (
+            env.intern_atom("dreamvm_extension_bifs")?,
+            env.alloc_u64(report.matrix.dreamvm_extension_bifs as u64),
+        ),
+        (
+            env.intern_atom("faithful_or_partial_modules")?,
+            env.alloc_u64(report.matrix.faithful_or_partial_modules as u64),
+        ),
+        (
+            env.intern_atom("internal_or_unimplemented_modules")?,
+            env.alloc_u64(report.matrix.internal_or_unimplemented_modules as u64),
+        ),
+        (
+            env.intern_atom("native_bif_modules")?,
+            env.alloc_u64(report.matrix.native_bif_modules as u64),
+        ),
+        (
+            env.intern_atom("registered_native_bifs")?,
+            env.alloc_u64(report.matrix.registered_native_bifs as u64),
+        ),
+    ];
+    let matrix_map = env.alloc_map_from_pairs(&matrix_pairs)?;
+
+    let capability_pairs = [
+        (env.intern_atom("aot")?, bool_w(report.capabilities.aot)?),
+        (
+            env.intern_atom("c_openssl")?,
+            bool_w(report.capabilities.c_openssl)?,
+        ),
+        (
+            env.intern_atom("c_pcre2")?,
+            bool_w(report.capabilities.c_pcre2)?,
+        ),
+        (
+            env.intern_atom("distribution")?,
+            bool_w(report.capabilities.distribution)?,
+        ),
+        (env.intern_atom("jit")?, bool_w(report.capabilities.jit)?),
+        (
+            env.intern_atom("native_processes")?,
+            bool_w(report.capabilities.native_processes)?,
+        ),
+        (
+            env.intern_atom("runtime_profile")?,
+            env.alloc_bytes(report.capabilities.runtime_profile.as_bytes())?,
+        ),
+        (
+            env.intern_atom("rustler")?,
+            bool_w(report.capabilities.rustler)?,
+        ),
+    ];
+    let capabilities_map = env.alloc_map_from_pairs(&capability_pairs)?;
+
+    let mut ordering_atoms =
+        Vec::with_capacity(report.boundaries.bucket2_unspecified_orderings.len());
+    for item in report.boundaries.bucket2_unspecified_orderings {
+        ordering_atoms.push(env.intern_atom(item)?);
+    }
+    let ordering_list = env.alloc_proper_list(&ordering_atoms)?;
+
+    let boundary_pairs = [
+        (
+            env.intern_atom("bucket2_unspecified_orderings")?,
+            ordering_list,
+        ),
+        (
+            env.intern_atom("c_nif_dlopen")?,
+            bool_w(report.boundaries.c_nif_dlopen)?,
+        ),
+        (
+            env.intern_atom("compat_matrix_doc")?,
+            env.alloc_bytes(report.boundaries.compat_matrix_doc.as_bytes())?,
+        ),
+        (
+            env.intern_atom("erl_ddll_dlopen")?,
+            bool_w(report.boundaries.erl_ddll_dlopen)?,
+        ),
+        (
+            env.intern_atom("hostile_tenant_in_process_sandbox")?,
+            bool_w(report.boundaries.hostile_tenant_in_process_sandbox)?,
+        ),
+        (
+            env.intern_atom("parity_gaps_doc")?,
+            env.alloc_bytes(report.boundaries.parity_gaps_doc.as_bytes())?,
+        ),
+        (
+            env.intern_atom("small_integer_bits")?,
+            env.alloc_u64(u64::from(report.boundaries.small_integer_bits)),
+        ),
+    ];
+    let boundaries_map = env.alloc_map_from_pairs(&boundary_pairs)?;
+
+    let root_pairs = [
+        (env.intern_atom("boundaries")?, boundaries_map),
+        (env.intern_atom("capabilities")?, capabilities_map),
+        (env.intern_atom("matrix")?, matrix_map),
+        (env.intern_atom("toolchain")?, toolchain_map),
+    ];
+    env.alloc_map_from_pairs(&root_pairs)
 }
 
 /// `dreamvm:compat_report/0`: machine-verified toolchain pins, compatibility
@@ -362,149 +504,14 @@ fn bool_atom<'call>(
 #[cfg(feature = "beam")]
 #[bif(module = "dreamvm", name = "compat_report", arity = 0)]
 fn compat_report<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let report = CompatReport::for_host_vm();
-    call.return_built(|b| {
-        let toolchain_pairs = [
-            (
-                b.atom_str("dreamvm_version")?,
-                b.bytes(report.toolchain.dreamvm_version.as_bytes())?,
-            ),
-            (
-                b.atom_str("elixir_version")?,
-                b.bytes(report.toolchain.elixir_version.as_bytes())?,
-            ),
-            (
-                b.atom_str("erts_version")?,
-                b.bytes(report.toolchain.erts_version.as_bytes())?,
-            ),
-            (
-                b.atom_str("gleam_version")?,
-                b.bytes(report.toolchain.gleam_version.as_bytes())?,
-            ),
-            (
-                b.atom_str("otp_release")?,
-                b.bytes(report.toolchain.otp_release.as_bytes())?,
-            ),
-            (
-                b.atom_str("rebar3_version")?,
-                b.bytes(report.toolchain.rebar3_version.as_bytes())?,
-            ),
-            (
-                b.atom_str("rust_toolchain")?,
-                b.bytes(report.toolchain.rust_toolchain.as_bytes())?,
-            ),
-        ];
-        let toolchain_map = b.map_from_pairs(&toolchain_pairs)?;
-
-        let matrix_pairs = [
-            (
-                b.atom_str("auto_loaded_modules")?,
-                b.u64(report.matrix.auto_loaded_modules as u64)?,
-            ),
-            (
-                b.atom_str("documented_modules")?,
-                b.u64(report.matrix.documented_modules as u64)?,
-            ),
-            (
-                b.atom_str("dreamvm_extension_bifs")?,
-                b.u64(report.matrix.dreamvm_extension_bifs as u64)?,
-            ),
-            (
-                b.atom_str("faithful_or_partial_modules")?,
-                b.u64(report.matrix.faithful_or_partial_modules as u64)?,
-            ),
-            (
-                b.atom_str("internal_or_unimplemented_modules")?,
-                b.u64(report.matrix.internal_or_unimplemented_modules as u64)?,
-            ),
-            (
-                b.atom_str("native_bif_modules")?,
-                b.u64(report.matrix.native_bif_modules as u64)?,
-            ),
-            (
-                b.atom_str("registered_native_bifs")?,
-                b.u64(report.matrix.registered_native_bifs as u64)?,
-            ),
-        ];
-        let matrix_map = b.map_from_pairs(&matrix_pairs)?;
-
-        let capability_pairs = [
-            (b.atom_str("aot")?, bool_atom(b, report.capabilities.aot)?),
-            (
-                b.atom_str("c_openssl")?,
-                bool_atom(b, report.capabilities.c_openssl)?,
-            ),
-            (
-                b.atom_str("c_pcre2")?,
-                bool_atom(b, report.capabilities.c_pcre2)?,
-            ),
-            (
-                b.atom_str("distribution")?,
-                bool_atom(b, report.capabilities.distribution)?,
-            ),
-            (b.atom_str("jit")?, bool_atom(b, report.capabilities.jit)?),
-            (
-                b.atom_str("native_processes")?,
-                bool_atom(b, report.capabilities.native_processes)?,
-            ),
-            (
-                b.atom_str("runtime_profile")?,
-                b.bytes(report.capabilities.runtime_profile.as_bytes())?,
-            ),
-            (
-                b.atom_str("rustler")?,
-                bool_atom(b, report.capabilities.rustler)?,
-            ),
-        ];
-        let capabilities_map = b.map_from_pairs(&capability_pairs)?;
-
-        let mut ordering_atoms =
-            Vec::with_capacity(report.boundaries.bucket2_unspecified_orderings.len());
-        for item in report.boundaries.bucket2_unspecified_orderings {
-            ordering_atoms.push(b.atom_str(item)?);
-        }
-        let ordering_list = b.proper_list(&ordering_atoms)?;
-
-        let boundary_pairs = [
-            (b.atom_str("bucket2_unspecified_orderings")?, ordering_list),
-            (
-                b.atom_str("c_nif_dlopen")?,
-                bool_atom(b, report.boundaries.c_nif_dlopen)?,
-            ),
-            (
-                b.atom_str("compat_matrix_doc")?,
-                b.bytes(report.boundaries.compat_matrix_doc.as_bytes())?,
-            ),
-            (
-                b.atom_str("erl_ddll_dlopen")?,
-                bool_atom(b, report.boundaries.erl_ddll_dlopen)?,
-            ),
-            (
-                b.atom_str("hostile_tenant_in_process_sandbox")?,
-                bool_atom(b, report.boundaries.hostile_tenant_in_process_sandbox)?,
-            ),
-            (
-                b.atom_str("parity_gaps_doc")?,
-                b.bytes(report.boundaries.parity_gaps_doc.as_bytes())?,
-            ),
-            (
-                b.atom_str("small_integer_bits")?,
-                b.u64(u64::from(report.boundaries.small_integer_bits))?,
-            ),
-        ];
-        let boundaries_map = b.map_from_pairs(&boundary_pairs)?;
-
-        let root_pairs = [
-            (b.atom_str("boundaries")?, boundaries_map),
-            (b.atom_str("capabilities")?, capabilities_map),
-            (b.atom_str("matrix")?, matrix_map),
-            (b.atom_str("toolchain")?, toolchain_map),
-        ];
-        b.map_from_pairs(&root_pairs)
-    })
+    match build_compat_report(env, &report) {
+        Ok(m) => env.ret_raw(m),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 /// Retains the `dreamvm:compat_report/0` BIF registration in every VM linking this crate.

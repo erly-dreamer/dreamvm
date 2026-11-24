@@ -18,7 +18,7 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
 ## Module organization and public exports
 
 - **`src/core_bifs.rs` (`#![forbid(unsafe_code)]`)**: registers `CoreBifRegistration`
-  entries backed by `CompatNativeCall` and `SharedColdResourceTable` handles for
+  entries backed by `CoreBifEnv` and `SharedColdResourceTable` handles for
   `erlang` (`decode_packet/3`, `md5*`, `crc32*`, `adler32*`, `universaltime*`,
   `localtime*`, `posixtime*`, `system_time`, `monotonic_time`, `time_offset`,
   `convert_time_unit`, `unique_integer`, `fun_info`, `iolist_*`,
@@ -36,8 +36,8 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   resource caching, and `get` summing all stripes. An `atomics` or `write_concurrency` counters array
   carries its backing size, which its references charge to the binary virtual
   heap and `info/1` reports as `memory`.
-- **`src/stateless.rs`**: the `stateless_bif!` macro that registers a compat
-  stateless function as a `CoreBifRegistration` and declares the entry point a
+- **`src/stateless.rs`**: the `stateless_bif!` macro that registers a stateless
+  `CoreBifEnv` function as a `CoreBifRegistration` and declares the entry point a
   link anchor retains. The three modules below use it.
 - **`src/dist_ctrl.rs`**: `erlang:dist_ctrl_input_handler/2`,
   `dist_ctrl_get_data/1`, `dist_ctrl_get_data_notification/1`,
@@ -70,7 +70,7 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `set_raw_tty_active`, `set_break_active`, `cook_stdout_nl`) over safe
   `rustix::termios` calls so `dreamvm-cli` exit paths (`erlang:halt`, break menu,
   signals, panics) always restore a raw interactive TTY to cooked mode.
-- **`src/decode_packet.rs`**: thin `RegionOwner` / `CompatNativeCall` term
+- **`src/decode_packet.rs`**: thin `RegionOwner` / `CoreBifEnv` term
   adapter over `erly-packet`'s sans-I/O packet parser covering `raw`, `1`, `2`,
   `4`, `line`, `asn1`, `sunrm`, `cdr`, `fcgi`, `tpkt`, `ssl_tls`, `http`,
   `http_bin`, `httph`, and `httph_bin`.

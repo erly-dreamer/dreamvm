@@ -36,8 +36,7 @@ declares the BEAM arity. Static `cost = ...` attributes are rejected: live
 execution calibrates `(base_cost, per_kb_cost)` automatically per registered
 slot on `RealDriver`, while callbacks whose output or internal work exceeds
 shallow input headers can add explicit deterministic reductions via
-`BifCtx::charge_bytes`, `BifCtx::charge_items`, or `BifCtx::charge_work` (or
-`CompatNativeCall::charge_extra_reductions`).
+`BifCtx::charge_bytes`, `BifCtx::charge_items`, or `BifCtx::charge_work`.
 
 `capability = "..."` gates registration behind a VM construction-time
 capability string. `visibility = "private_nif"` marks the entry private so it
@@ -46,7 +45,7 @@ while remaining absent from public MFA lookup and `module_info(exports)`.
 
 ## Callback forms
 
-The macro recognizes five Rust callback shapes and emits matching
+The macro recognizes three Rust callback shapes and emits matching
 `CoreBifRegistration` shims:
 
 1. **Direct stateless (`&mut BifCtx`, `&[BifVal]`)**: sets `wants_process: false`
@@ -55,13 +54,7 @@ The macro recognizes five Rust callback shapes and emits matching
    `wants_process: true` (or honors an explicit `wants_process` attribute) and
    forwards `&mut CoreBifEnv` directly so the callback can inspect atom tables,
    shared cold resources, or caller metadata.
-3. **Compatibility stateless (`&mut CompatNativeCall`, `CompatBifArgs`)**: wraps
-   `CoreBifEnv` in `dreamvm_core_bif::compat_v1_shim::CompatNativeCall` for
-   zero-copy slice and builder helpers over `RegionOwner`.
-4. **Compatibility process-aware (`&CompatPid`, `&mut CompatNativeCall`,
-   `CompatBifArgs`, `&mut CompatProcessCtx`)**: supplies caller PID and
-   process-level context over the same `CoreBifEnv` authority.
-5. **Typed (`#[bif(..., typed)]`)**: infers BEAM arity automatically from the
+3. **Typed (`#[bif(..., typed)]`)**: infers BEAM arity automatically from the
    Rust parameter list (excluding an optional leading `&mut BifCtx` or
    `&mut CoreBifEnv` / `&mut BifEnv`), projects arguments via `TurnDecoder`
    without interning dynamic atoms, and encodes `T`, `Result<T, DomainErr>`,
@@ -78,20 +71,17 @@ form compiles to a single `CoreBifRegistration` entry.
 For a callback named `identity`, expansion emits:
 
 - `identity_inner`, preserving the authored body, visibility, and attributes;
-- `identity_v2_shim` (or `identity_compat_v1_shim`), the `CoreBifRegistration`
-  entry point;
+- `identity_v2_shim`, the `CoreBifRegistration` entry point;
 - `IDENTITY_MODULE`, `IDENTITY_NAME`, and `IDENTITY_ARITY` constants; and
 - an `inventory::submit! { CoreBifRegistration { ... } }` block.
 
-Generated shims and constants carry `#[doc(hidden)]`. Direct calls to generated
-`_shim` functions bypass interpreter reduction accounting and are guarded by
-`cargo xtask check-shim-callers`.
+Generated shims and constants carry `#[doc(hidden)]`. Callers in Rust should invoke
+the `*_inner` body directly rather than calling generated `_shim` wrappers.
 
 ## Path resolution and syntax
 
 Proc macros inspect syntax before type resolution, so parameter types must end
-in `BifCtx`, `CoreBifEnv`, `CompatNativeCall`, `CompatBifArgs`, `CompatPid`, or
-`CompatProcessCtx` rather than opaque type aliases.
+in `BifCtx`, `CoreBifEnv`, or `BifEnv` rather than opaque type aliases.
 
 Generated paths resolve `dreamvm-core-bif` directly when the crate depends on it
 (preserving Cargo package renames via `proc-macro-crate`), or route through

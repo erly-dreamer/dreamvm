@@ -13,7 +13,7 @@ use dreamvm_core_word::{
     TAG_CONS,
 };
 
-use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
+use crate::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet};
 
 /// Iolist work units per reduction (`>> 4`).

@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::region::TurnRead;

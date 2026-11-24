@@ -1095,7 +1095,7 @@ impl core::fmt::Debug for CoreBifFailure {
 /// Its words stay valid across collections: every collection that runs while
 /// the call is in flight roots `args` and `roots` and writes them back.
 pub struct YieldingBif {
-    work: Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>,
+    work: Box<dyn dreamvm_core_bif::yielding::CoreYieldingBif>,
     /// The call's arguments, for its exception's error info.
     args: dreamvm_core_heap::ProcWordVec,
     /// The words `work` keeps between slices.
@@ -1128,123 +1128,20 @@ impl YieldingBif {
     }
 }
 
-fn alloc_ascii_charlist_in_heap(heap: &mut dreamvm_core_heap::HeapMut<'_>, s: &str) -> RawWord {
-    let mut list = RawWord::nil();
-    for b in s.bytes().rev() {
-        let head = RawWord::small(i64::from(b));
-        let top = heap.young_top;
-        if let Some(dst) = heap.young.get_mut(top..top + 2) {
-            dst[0] = head;
-            dst[1] = list;
-            heap.young_top = top + 2;
-            list = RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
-        } else {
-            list = heap.overflow_mut().alloc_cons(head, list);
-        }
-    }
-    list
-}
-
-fn alloc_tuple_in_heap(heap: &mut dreamvm_core_heap::HeapMut<'_>, elems: &[RawWord]) -> RawWord {
-    if elems.is_empty() {
-        return RawWord::EMPTY_TUPLE;
-    }
-    let need = 1 + elems.len();
-    let top = heap.young_top;
-    if let Some(dst) = heap.young.get_mut(top..top + need) {
-        dst[0] = RawWord::tuple_header(elems.len());
-        dst[1..].copy_from_slice(elems);
-        heap.young_top = top + need;
-        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
-    } else {
-        heap.overflow_mut().alloc_tuple(elems)
-    }
-}
-
-fn materialize_cold_exception_in_heap(
-    ctx: &mut dreamvm_core_bif::BifCtx<'_>,
-    atoms: &AtomTable,
-    args_raw: &[RawWord],
-    class: dreamvm_core_bif::compat_v1_shim::ExcClass,
-    reason: dreamvm_core_bif::compat_v1_shim::CompatExceptionReason,
-    culprit_idx: Option<u16>,
-    spec: Option<dreamvm_core_bif::compat_v1_shim::CompatExceptionSpec>,
+fn cold_failure(
+    class: dreamvm_core_bif::yielding::ExcClass,
+    reason: RawWord,
+    is_nif_error: bool,
 ) -> CoreBifFailure {
-    use dreamvm_core_bif::compat_v1_shim::{CompatExceptionReason, CompatExceptionSpec, ExcClass};
-    let mut class_atom = match class {
+    use dreamvm_core_bif::yielding::ExcClass;
+    let class_atom = match class {
         ExcClass::Error => ATOM_ERROR,
         ExcClass::Exit => ATOM_EXIT,
         ExcClass::Throw => ATOM_THROW,
     };
-    let is_nif_error = matches!(
-        spec,
-        Some(CompatExceptionSpec::NifError | CompatExceptionSpec::CryptoNifError { .. })
-    );
-    let culprit = culprit_idx
-        .and_then(|i| args_raw.get(i as usize).copied())
-        .unwrap_or(RawWord::nil());
-
-    let reason_word = match reason {
-        CompatExceptionReason::Raw(w) => w,
-        CompatExceptionReason::Badfield {
-            module_atom,
-            record_atom,
-            field_raw,
-        } => {
-            let badfield = atoms.intern("badfield");
-            let mn = alloc_tuple_in_heap(
-                &mut ctx.heap,
-                &[RawWord::atom(module_atom), RawWord::atom(record_atom)],
-            );
-            let inner = alloc_tuple_in_heap(&mut ctx.heap, &[mn, field_raw]);
-            alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::atom(badfield), inner])
-        }
-        CompatExceptionReason::UserRaise { reason_arg, .. } => args_raw
-            .get(reason_arg)
-            .copied()
-            .unwrap_or(RawWord::atom(ATOM_BADARG)),
-        CompatExceptionReason::None => match spec {
-            // `badarg` with `cause => badopt` in the call's error_info.
-            Some(CompatExceptionSpec::BadOption) => {
-                dreamvm_core_bif::registry::set_error_cause("badopt");
-                RawWord::atom(ATOM_BADARG)
-            }
-            Some(CompatExceptionSpec::Badarith) => RawWord::atom(ATOM_BADARITH),
-            Some(CompatExceptionSpec::FunctionClause) => {
-                RawWord::atom(atoms.intern("function_clause"))
-            }
-            Some(CompatExceptionSpec::SystemLimit) => RawWord::atom(atoms.intern("system_limit")),
-            Some(CompatExceptionSpec::ErrorName(name)) => RawWord::atom(atoms.intern(name)),
-            Some(CompatExceptionSpec::ExitBadarg) => {
-                class_atom = ATOM_EXIT;
-                RawWord::atom(ATOM_BADARG)
-            }
-            Some(CompatExceptionSpec::Badmap) => {
-                alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::atom(ATOM_BADMAP), culprit])
-            }
-            Some(CompatExceptionSpec::Badrecord) => {
-                alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::atom(ATOM_BADRECORD), culprit])
-            }
-            Some(CompatExceptionSpec::CryptoNifError {
-                file,
-                kind,
-                line,
-                message,
-                ..
-            }) => {
-                let kind_atom = RawWord::atom(atoms.intern(kind));
-                let file_list = alloc_ascii_charlist_in_heap(&mut ctx.heap, file);
-                let loc = alloc_tuple_in_heap(&mut ctx.heap, &[file_list, RawWord::small(line)]);
-                let msg_list = alloc_ascii_charlist_in_heap(&mut ctx.heap, message);
-                alloc_tuple_in_heap(&mut ctx.heap, &[kind_atom, loc, msg_list])
-            }
-            _ => RawWord::atom(ATOM_BADARG),
-        },
-    };
-
     CoreBifFailure::Cold {
         class_atom,
-        reason: reason_word,
+        reason,
         is_nif_error,
     }
 }
@@ -1469,12 +1366,10 @@ fn eval_core_bif_slot(
     slot: usize,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    use dreamvm_core_bif::compat_v1_shim::{
-        BifColdOutcome, CompatOutcome, take_pending_cold_outcome,
-    };
     use dreamvm_core_bif::registry::{
         fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
     };
+    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
     type CoreBifAttempt = Option<(
         (Option<Result<RawWord, CoreBifFailure>>, u32),
@@ -1529,7 +1424,7 @@ fn eval_core_bif_slot(
                 if let Some(w) = warn_opt {
                     emit_fairness_warning(&w);
                 }
-                if ret == CompatOutcome::cold_bif_ret() {
+                if ret.is_cold_outcome() {
                     let Some(cold) = take_pending_cold_outcome() else {
                         return (
                             Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()))),
@@ -1557,20 +1452,11 @@ fn eval_core_bif_slot(
                         }
                         BifColdOutcome::Exception {
                             class,
-                            reason_detached_or_raw,
-                            culprit_idx,
-                            spec,
+                            reason_raw,
+                            is_nif_error,
                         } => {
                             return (
-                                Some(Err(materialize_cold_exception_in_heap(
-                                    cenv.ctx,
-                                    atoms,
-                                    call_args,
-                                    class,
-                                    reason_detached_or_raw,
-                                    culprit_idx,
-                                    spec,
-                                ))),
+                                Some(Err(cold_failure(class, reason_raw, is_nif_error))),
                                 total_reds,
                             );
                         }
@@ -1837,12 +1723,10 @@ pub fn try_eval_jit_core_bif_fast(
     slot: usize,
     args_raw: &[RawWord],
 ) -> FastJitBifOutcome {
-    use dreamvm_core_bif::compat_v1_shim::{
-        BifColdOutcome, CompatOutcome, take_pending_cold_outcome,
-    };
     use dreamvm_core_bif::registry::{
         fallback_ets_registry, fallback_persistent_term_table, fallback_resource_table,
     };
+    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
     if dreamvm_core_heap::quota::has_active_isolate_quota() {
         return FastJitBifOutcome::Skip;
@@ -1892,7 +1776,7 @@ pub fn try_eval_jit_core_bif_fast(
             if let Some(w) = warn_opt {
                 emit_fairness_warning(&w);
             }
-            if ret == CompatOutcome::cold_bif_ret() {
+            if ret.is_cold_outcome() {
                 let Some(cold) = take_pending_cold_outcome() else {
                     return (
                         Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()))),
@@ -1906,20 +1790,11 @@ pub fn try_eval_jit_core_bif_fast(
                     }
                     BifColdOutcome::Exception {
                         class,
-                        reason_detached_or_raw,
-                        culprit_idx,
-                        spec,
+                        reason_raw,
+                        is_nif_error,
                     } => {
                         return (
-                            Some(Err(materialize_cold_exception_in_heap(
-                                cenv.ctx,
-                                atoms,
-                                args_raw,
-                                class,
-                                reason_detached_or_raw,
-                                culprit_idx,
-                                spec,
-                            ))),
+                            Some(Err(cold_failure(class, reason_raw, is_nif_error))),
                             total_reds,
                         );
                     }
@@ -5021,7 +4896,7 @@ enum YieldedSlices {
     /// The BIF gave up the rest of the turn without billing it
     /// ([`CoreYieldStep::GiveUp`]).
     ///
-    /// [`CoreYieldStep::GiveUp`]: dreamvm_core_bif::compat_v1_shim::CoreYieldStep::GiveUp
+    /// [`CoreYieldStep::GiveUp`]: dreamvm_core_bif::yielding::CoreYieldStep::GiveUp
     GaveUp,
 }
 
@@ -5036,7 +4911,7 @@ fn run_yielding_slices(
     bif: &mut YieldingBif,
     reds: &mut u32,
 ) -> YieldedSlices {
-    use dreamvm_core_bif::compat_v1_shim::CoreYieldStep;
+    use dreamvm_core_bif::yielding::CoreYieldStep;
     let Some(atoms) = env.atoms else {
         return YieldedSlices::Done(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
     };
@@ -5062,7 +4937,7 @@ fn run_yielding_slices(
         lambda,
         creator: fun_info_init_pid(env),
     };
-    let live = dreamvm_core_bif::compat_v1_shim::LiveExports {
+    let live = dreamvm_core_bif::yielding::LiveExports {
         active: &active,
         make_stub: &make_stub,
         local_funs: local_funs
@@ -5075,7 +4950,11 @@ fn run_yielding_slices(
             return YieldedSlices::Unfinished;
         }
         let budget = *reds;
-        let YieldingBif { work, args, roots } = bif;
+        let YieldingBif {
+            work,
+            args: _,
+            roots,
+        } = bif;
         let mut gave_up = false;
         let slice = env.heap.with_bif_ctx(|ctx| {
             let mut resources = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
@@ -5094,14 +4973,12 @@ fn run_yielding_slices(
                 } => (reductions, Some(Err(CoreBifFailure::Fast(err, culprit)))),
                 CoreYieldStep::Exception {
                     class,
-                    reason,
-                    spec,
+                    reason_raw,
+                    is_nif_error,
                     reductions,
                 } => (
                     reductions,
-                    Some(Err(materialize_cold_exception_in_heap(
-                        ctx, atoms, args, class, reason, None, spec,
-                    ))),
+                    Some(Err(cold_failure(class, reason_raw, is_nif_error))),
                 ),
             }
         });
@@ -5348,7 +5225,7 @@ pub(crate) fn resume_parked_bif(
         ));
     }
     let work = *work
-        .downcast::<Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>>()
+        .downcast::<Box<dyn dreamvm_core_bif::yielding::CoreYieldingBif>>()
         .expect("only core-exec parks a BIF call");
     let bif = Box::new(YieldingBif { work, args, roots });
     Some(park_or_finish_yielding_bif(
@@ -9858,7 +9735,7 @@ struct YieldingTermToBinary {
     local_id: dreamvm_core_heap::etf_wire::VmIdentity,
 }
 
-impl dreamvm_core_bif::compat_v1_shim::CoreYieldingBif for YieldingTermToBinary {
+impl dreamvm_core_bif::yielding::CoreYieldingBif for YieldingTermToBinary {
     fn step(
         &mut self,
         ctx: &mut dreamvm_core_bif::BifCtx<'_>,
@@ -9866,9 +9743,9 @@ impl dreamvm_core_bif::compat_v1_shim::CoreYieldingBif for YieldingTermToBinary 
         resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
         roots: &mut dreamvm_core_heap::ProcWordVec,
         reductions_budget: u32,
-    ) -> dreamvm_core_bif::compat_v1_shim::CoreYieldStep {
+    ) -> dreamvm_core_bif::yielding::CoreYieldStep {
         let _ = (ctx, atoms, resources, roots, reductions_budget);
-        dreamvm_core_bif::compat_v1_shim::CoreYieldStep::Failed {
+        dreamvm_core_bif::yielding::CoreYieldStep::Failed {
             err: BifErr::BadArg,
             culprit: RawWord::nil(),
             reductions: 1,
@@ -9882,9 +9759,9 @@ impl dreamvm_core_bif::compat_v1_shim::CoreYieldingBif for YieldingTermToBinary 
         _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
         roots: &mut dreamvm_core_heap::ProcWordVec,
         reductions_budget: u32,
-        exports: dreamvm_core_bif::compat_v1_shim::LiveExports<'_>,
-    ) -> dreamvm_core_bif::compat_v1_shim::CoreYieldStep {
-        use dreamvm_core_bif::compat_v1_shim::CoreYieldStep;
+        exports: dreamvm_core_bif::yielding::LiveExports<'_>,
+    ) -> dreamvm_core_bif::yielding::CoreYieldStep {
+        use dreamvm_core_bif::yielding::CoreYieldStep;
         use dreamvm_etf::core_wire::{CoreEncodeStep, CoreEtfErr};
 
         let Some(enc) = self.encoder.as_mut() else {

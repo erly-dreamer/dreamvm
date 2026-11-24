@@ -1838,8 +1838,8 @@ fn call_isolated<'ctx, 'call, 'vm>(
 #[cold]
 #[inline(never)]
 fn bif_panicked<'call>(atoms: &AtomTable) -> BifRet<'call> {
-    crate::compat_v1_shim::raise_cold_raw(
-        crate::compat_v1_shim::ExcClass::Error,
+    crate::yielding::raise_cold_raw(
+        crate::yielding::ExcClass::Error,
         RawWord::atom(atoms.intern("rust_panic")),
     )
 }
@@ -4173,19 +4173,8 @@ fn cbif_ets_all<'call>(
 mod adaptive_cost_tests {
     use super::*;
     use crate::RegionOwnerBifExt;
-    use crate::compat_v1_shim::{
-        CompatBifArgs, CompatNativeCall, CompatOutcome, CompatV1BifKind, dispatch_v1_as_core_bif,
-    };
     use dreamvm_core_heap::RegionOwner;
     use std::cell::Cell;
-
-    fn compat_charge_19<'call>(
-        call: &mut CompatNativeCall<'call>,
-        _args: CompatBifArgs<'call>,
-    ) -> CompatOutcome<'call> {
-        call.charge_extra_reductions(19);
-        CompatOutcome::ok(BifVal::small(19))
-    }
 
     thread_local! {
         static TEST_CLOCK_NS: Cell<u64> = const { Cell::new(0) };
@@ -4382,12 +4371,7 @@ mod adaptive_cost_tests {
             assert_eq!(shallow_args_byte_weight(&ctx.heap, &[b(hamt)]), 40 * 16);
 
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            let _ = dispatch_v1_as_core_bif(
-                &mut env,
-                &[],
-                CompatV1BifKind::Stateless(compat_charge_19),
-                None,
-            );
+            env.ctx.charge_work(19);
             assert_eq!(env.ctx.extra_reds, 12 + 19);
 
             // Calibrate `slot` on RealDriver synthetic clock (`45 us = 300 reds`).

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Single-register BIF ABI, core BIF registry, NIF/Rustler bridge, and v1 lexical compatibility shim"
+description = "Single-register BIF ABI, core BIF registry, yielding BIFs, and NIF/Rustler bridge"
 
 [dependencies]
 dreamvm-core-word = { workspace = true }

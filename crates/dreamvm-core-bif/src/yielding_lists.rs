@@ -9,7 +9,7 @@ use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord, SPACE_YOUNG, TAG_CONS};
 
-use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
+use crate::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet, BifVal};
 
 /// Cells reversed per reduction (`>> 6`).

@@ -1,6 +1,6 @@
 //! Direct Micro-Core `CoreBifRegistration` entries for OTP kernel-boot, runtime, and stdlib BIFs
 //! across `os`, `re`, `zlib`, `atomics`, `prim_buffer`, `erlang`, `erts_internal` (including the
-//! `write_concurrency` backend of `counters.erl`), and `code`, backed by `CompatNativeCall` (`compat_v1_shim`) and `SharedColdResourceTable`.
+//! `write_concurrency` backend of `counters.erl`), and `code`, backed by `CoreBifEnv` and `SharedColdResourceTable`.
 
 #![forbid(unsafe_code)]
 
@@ -13,13 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use adler::{Adler32, adler32_slice};
 use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _, Utc};
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatBuildErr, CompatBuilt, CompatExceptionSpec, CompatNativeBuild,
-    CompatNativeCall, CompatOutcome, CompatTermRef, CompatV1BifKind, dispatch_v1_as_core_bif,
-};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
-use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifRet, BifVal};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, set_error_cause};
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw, trap_to};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_word::RawWord;
 
 use crate::checksum::{Md5Context, adler32_combine, adler32_update, crc32_bytes, crc32_combine};
@@ -53,18 +50,26 @@ use crate::zlib_mod::{EosBehavior, ZlibMode};
 
 static NEXT_UNIQUE_INT: AtomicI64 = AtomicI64::new(1);
 
+fn raise_error_name<'call>(env: &CoreBifEnv<'_, 'call, '_>, name: &str) -> BifRet<'call> {
+    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern(name)))
+}
+
 /// Streams contiguous byte slices of Erlang `iodata` into `sink` without
 /// allocating a flattened `Vec<u8>`, batching list bytes into a 4 KiB stack
 /// buffer. Returns `false` if `root` is not valid iodata.
-fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bool {
-    if let Some(bytes) = root.as_aligned_bytes() {
+fn stream_iodata_ref(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+    mut sink: impl FnMut(&[u8]),
+) -> bool {
+    if let Some(bytes) = env.as_aligned_bytes(root) {
         sink(&bytes);
         return true;
     }
     if root.is_nil() {
         return true;
     }
-    if root.list_head_tail().is_none() {
+    if env.as_cons(root).is_none() {
         return false;
     }
     let mut buf = [0u8; 4096];
@@ -79,7 +84,7 @@ fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bo
             cur = next;
             continue;
         }
-        if let Some(bytes) = cur.as_aligned_bytes() {
+        if let Some(bytes) = env.as_aligned_bytes(cur) {
             if buf_len > 0 {
                 sink(&buf[..buf_len]);
                 buf_len = 0;
@@ -92,8 +97,8 @@ fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bo
             continue;
         }
         let mut iter = cur;
-        while let Some((head, tail)) = iter.list_head_tail() {
-            if let Some(byte) = head.as_u64().and_then(|v| u8::try_from(v).ok()) {
+        while let Some((head, tail)) = env.as_cons(iter) {
+            if let Some(byte) = env.as_u64(head).and_then(|v| u8::try_from(v).ok()) {
                 buf[buf_len] = byte;
                 buf_len += 1;
                 if buf_len == buf.len() {
@@ -101,7 +106,7 @@ fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bo
                     buf_len = 0;
                 }
                 iter = tail;
-            } else if let Some(bytes) = head.as_aligned_bytes() {
+            } else if let Some(bytes) = env.as_aligned_bytes(head) {
                 if buf_len > 0 {
                     sink(&buf[..buf_len]);
                     buf_len = 0;
@@ -110,7 +115,7 @@ fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bo
                 iter = tail;
             } else if head.is_nil() {
                 iter = tail;
-            } else if head.list_head_tail().is_some() {
+            } else if env.as_cons(head).is_some() {
                 if !tail.is_nil() {
                     stack.push(tail);
                 }
@@ -120,7 +125,7 @@ fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bo
             }
         }
         if !iter.is_nil() {
-            if let Some(bytes) = iter.as_aligned_bytes() {
+            if let Some(bytes) = env.as_aligned_bytes(iter) {
                 if buf_len > 0 {
                     sink(&buf[..buf_len]);
                     buf_len = 0;
@@ -141,44 +146,47 @@ fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bo
     true
 }
 
-pub(crate) fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
-    if let Some(bytes) = root.as_aligned_bytes() {
-        return Some(bytes.into_owned());
+pub(crate) fn flatten_iodata_ref(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = env.as_aligned_bytes(root) {
+        return Some(bytes.into_vec());
     }
     if root.is_nil() {
         return Some(Vec::new());
     }
-    let _ = root.list_head_tail()?;
+    let _ = env.as_cons(root)?;
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         if cur.is_nil() {
             continue;
         }
-        if let Some(bytes) = cur.as_aligned_bytes() {
+        if let Some(bytes) = env.as_aligned_bytes(cur) {
             out.extend_from_slice(&bytes);
             continue;
         }
         let mut iter = cur;
-        while let Some((head, tail)) = iter.list_head_tail() {
+        while let Some((head, tail)) = env.as_cons(iter) {
             if !tail.is_nil() {
                 stack.push(tail);
             }
-            if let Some(byte) = head.as_u64().and_then(|v| u8::try_from(v).ok()) {
+            if let Some(byte) = env.as_u64(head).and_then(|v| u8::try_from(v).ok()) {
                 out.push(byte);
                 break;
-            } else if let Some(bytes) = head.as_aligned_bytes() {
+            } else if let Some(bytes) = env.as_aligned_bytes(head) {
                 out.extend_from_slice(&bytes);
                 break;
             } else if head.is_nil() {
                 break;
-            } else if head.list_head_tail().is_some() {
+            } else if env.as_cons(head).is_some() {
                 iter = head;
             } else {
                 return None;
             }
         }
-        if iter.list_head_tail().is_none() && !iter.is_nil() && iter.as_aligned_bytes().is_none() {
+        if env.as_cons(iter).is_none() && !iter.is_nil() && env.as_aligned_bytes(iter).is_none() {
             return None;
         }
     }
@@ -186,14 +194,14 @@ pub(crate) fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
 }
 
 /// Reads an Erlang string/chardata argument (for `os:getenv`, `os:putenv`, `re` charlists).
-fn read_os_string(term: CompatTermRef<'_>) -> Option<String> {
-    if let Some(bytes) = term.as_aligned_bytes() {
+fn read_os_string(env: &mut CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<String> {
+    if let Some(bytes) = env.as_aligned_bytes(term) {
         return std::str::from_utf8(&bytes).ok().map(str::to_owned);
     }
-    let cps = term
-        .try_fold_list(Vec::new(), |mut acc, item| {
-            let cp = item
-                .as_u64()
+    let cps = env
+        .try_fold_list(term, Vec::new(), |mut acc, item| {
+            let cp = env
+                .as_u64(item)
                 .and_then(|v| u32::try_from(v).ok())
                 .and_then(char::from_u32)
                 .ok_or(())?;
@@ -206,9 +214,13 @@ fn read_os_string(term: CompatTermRef<'_>) -> Option<String> {
 }
 
 /// Reads a regex subject or pattern (binary or Unicode/byte charlist).
-fn read_re_bytes(term: CompatTermRef<'_>, unicode: bool) -> Option<Vec<u8>> {
-    if let Some(bytes) = term.as_aligned_bytes() {
-        return Some(bytes.into_owned());
+fn read_re_bytes(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    term: RawWord,
+    unicode: bool,
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = env.as_aligned_bytes(term) {
+        return Some(bytes.into_vec());
     }
     if term.is_nil() {
         return Some(Vec::new());
@@ -220,15 +232,15 @@ fn read_re_bytes(term: CompatTermRef<'_>, unicode: bool) -> Option<Vec<u8>> {
             if cur.is_nil() {
                 continue;
             }
-            if let Some(bytes) = cur.as_aligned_bytes() {
+            if let Some(bytes) = env.as_aligned_bytes(cur) {
                 out.push_str(std::str::from_utf8(&bytes).ok()?);
                 continue;
             }
-            let (head, tail) = cur.list_head_tail()?;
+            let (head, tail) = env.as_cons(cur)?;
             if !tail.is_nil() {
                 stack.push(tail);
             }
-            if let Some(cp) = head.as_u64().and_then(|v| u32::try_from(v).ok()) {
+            if let Some(cp) = env.as_u64(head).and_then(|v| u32::try_from(v).ok()) {
                 out.push(char::from_u32(cp)?);
             } else {
                 stack.push(head);
@@ -236,15 +248,15 @@ fn read_re_bytes(term: CompatTermRef<'_>, unicode: bool) -> Option<Vec<u8>> {
         }
         Some(out.into_bytes())
     } else {
-        flatten_iodata_ref(term)
+        flatten_iodata_ref(env, term)
     }
 }
 
-fn read_u32_arg(term: CompatTermRef<'_>) -> Option<u32> {
-    if let Some(u) = term.as_u64() {
+fn read_u32_arg(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<u32> {
+    if let Some(u) = env.as_u64(term) {
         return u32::try_from(u).ok();
     }
-    let (neg, limbs) = term.as_integer_sign_magnitude()?;
+    let (neg, limbs) = env.as_integer_sign_magnitude(term)?;
     if neg {
         return None;
     }
@@ -255,8 +267,8 @@ fn read_u32_arg(term: CompatTermRef<'_>) -> Option<u32> {
     }
 }
 
-fn read_c_int_arg(term: CompatTermRef<'_>) -> Option<c_int> {
-    term.as_i64().and_then(|v| c_int::try_from(v).ok())
+fn read_c_int_arg(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<c_int> {
+    env.as_i64(term).and_then(|v| c_int::try_from(v).ok())
 }
 
 // ============================================================================
@@ -272,8 +284,8 @@ enum TimeUnitHz {
     Big(Vec<u64>),
 }
 
-fn parse_time_unit(term: CompatTermRef<'_>) -> Option<TimeUnitHz> {
-    if let Some(name) = term.as_atom_str() {
+fn parse_time_unit(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<TimeUnitHz> {
+    if let Some(name) = env.atom_str(term) {
         return match name.as_str() {
             "second" | "seconds" => Some(TimeUnitHz::Small(1)),
             "millisecond" | "milli_seconds" => Some(TimeUnitHz::Small(1_000)),
@@ -284,10 +296,10 @@ fn parse_time_unit(term: CompatTermRef<'_>) -> Option<TimeUnitHz> {
             _ => None,
         };
     }
-    if let Some(hz) = term.as_i64() {
+    if let Some(hz) = env.as_i64(term) {
         return (hz > 0).then_some(TimeUnitHz::Small(i128::from(hz)));
     }
-    match term.as_integer_sign_magnitude()? {
+    match env.as_integer_sign_magnitude(term)? {
         (false, limbs) if !limbs.is_empty() => Some(TimeUnitHz::Big(limbs)),
         _ => None,
     }
@@ -352,18 +364,22 @@ fn limbs_add_small(limbs: &mut Vec<u64>, addend: u64) {
 
 /// Return `ns` converted to `unit`, as a small integer when it fits.
 fn return_scaled_time<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     ns: i64,
     unit: &TimeUnitHz,
-) -> CompatOutcome<'call> {
+) -> BifRet<'call> {
     let (negative, limbs) = scale_ns_to_unit(ns, unit);
     match limbs.as_slice() {
-        [] => call.return_i64(0),
+        [] => env.ret_raw(RawWord::small(0)),
         [magnitude] if *magnitude <= i64::MAX as u64 => {
             let value = *magnitude as i64;
-            call.return_i64(if negative { -value } else { value })
+            let w = env.alloc_i64(if negative { -value } else { value });
+            env.ret_raw(w)
         }
-        _ => call.return_built(|b| b.bigint_from_limbs(negative, &limbs)),
+        _ => match env.alloc_bigint_from_limbs(negative, &limbs) {
+            Ok(w) => env.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        },
     }
 }
 
@@ -376,111 +392,119 @@ fn system_ns() -> i128 {
 }
 
 fn impl_erlang_monotonic_time_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_i64(monotonic_ns() as i64)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let w = env.alloc_i64(monotonic_ns() as i64);
+    env.ret_raw(w)
 }
 
 /// `os:perf_counter/0`: the OS performance counter in nanoseconds
 /// (`erts_sys_perf_counter`, `CLOCK_MONOTONIC` on Linux), not Erlang monotonic time.
 fn impl_os_perf_counter_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    call.return_i64(
+    let w = env.alloc_i64(
         now.tv_sec
             .saturating_mul(1_000_000_000)
             .saturating_add(now.tv_nsec),
-    )
+    );
+    env.ret_raw(w)
 }
 
 fn impl_erlang_monotonic_time_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(unit) = args.get(0).and_then(parse_time_unit) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(unit) = args.first().and_then(|v| parse_time_unit(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    return_scaled_time(call, monotonic_ns() as i64, &unit)
+    return_scaled_time(env, monotonic_ns() as i64, &unit)
 }
 
 fn impl_erlang_system_time_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_i64(system_ns() as i64)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let w = env.alloc_i64(system_ns() as i64);
+    env.ret_raw(w)
 }
 
 fn impl_erlang_system_time_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(unit) = args.get(0).and_then(parse_time_unit) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(unit) = args.first().and_then(|v| parse_time_unit(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    return_scaled_time(call, system_ns() as i64, &unit)
+    return_scaled_time(env, system_ns() as i64, &unit)
 }
 
 fn impl_erlang_time_offset_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_i64((system_ns() - monotonic_ns()) as i64)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let w = env.alloc_i64((system_ns() - monotonic_ns()) as i64);
+    env.ret_raw(w)
 }
 
 fn impl_erlang_time_offset_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(unit) = args.get(0).and_then(parse_time_unit) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(unit) = args.first().and_then(|v| parse_time_unit(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    return_scaled_time(call, (system_ns() - monotonic_ns()) as i64, &unit)
+    return_scaled_time(env, (system_ns() - monotonic_ns()) as i64, &unit)
 }
 
 fn impl_erts_internal_time_unit_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_i64(1_000_000_000)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let w = env.alloc_i64(1_000_000_000);
+    env.ret_raw(w)
 }
 
 fn impl_erlang_unique_integer_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let v = NEXT_UNIQUE_INT.fetch_add(1, Ordering::Relaxed) - (1_i64 << 46);
-    call.return_i64(v)
+    let w = env.alloc_i64(v);
+    env.ret_raw(w)
 }
 
 fn impl_erlang_unique_integer_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(opts) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [opts] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
     let mut positive = false;
     let mut monotonic = false;
-    let ok = opts
-        .try_fold_list((), |(), elem| match elem.as_atom_str().as_deref() {
-            Some("positive") => {
-                positive = true;
-                Ok(())
+    let ok = env
+        .try_fold_list(opts.raw(), (), |(), elem| {
+            match env.atom_str(elem).as_deref() {
+                Some("positive") => {
+                    positive = true;
+                    Ok(())
+                }
+                Some("monotonic") => {
+                    monotonic = true;
+                    Ok(())
+                }
+                _ => Err(()),
             }
-            Some("monotonic") => {
-                monotonic = true;
-                Ok(())
-            }
-            _ => Err(()),
         })
         .ok()
         .flatten()
         .is_some();
     if !ok {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let seq = if monotonic {
         dreamvm_core_heap::clock::next_monotonic_unique()
@@ -488,73 +512,74 @@ fn impl_erlang_unique_integer_1<'call>(
         NEXT_UNIQUE_INT.fetch_add(1, Ordering::Relaxed)
     };
     let v = if positive { seq } else { seq - (1_i64 << 46) };
-    call.return_i64(v)
+    let w = env.alloc_i64(v);
+    env.ret_raw(w)
 }
 
 fn impl_erlang_timestamp_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let (mega, secs, micro) = us_to_triple(os_system_time_us());
-    call.return_built(|b| {
-        let m = b.i64(mega)?;
-        let s = b.i64(secs)?;
-        let u = b.i64(micro)?;
-        b.tuple(&[m, s, u])
-    })
+    let m = env.alloc_i64(mega);
+    let s = env.alloc_i64(secs);
+    let u = env.alloc_i64(micro);
+    let tup = env.ctx.heap.alloc_tuple(&[m, s, u]);
+    env.ret_raw(tup)
 }
 
 fn impl_erlang_now_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let chosen = dreamvm_core_heap::clock::erlang_now_us();
     let (mega, secs, micro) = us_to_triple(chosen);
-    call.return_built(|b| {
-        let m = b.i64(mega)?;
-        let s = b.i64(secs)?;
-        let u = b.i64(micro)?;
-        b.tuple(&[m, s, u])
-    })
+    let m = env.alloc_i64(mega);
+    let s = env.alloc_i64(secs);
+    let u = env.alloc_i64(micro);
+    let tup = env.ctx.heap.alloc_tuple(&[m, s, u]);
+    env.ret_raw(tup)
 }
 
 fn build_datetime<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     y: i64,
     mo: u32,
     d: u32,
     h: u32,
     mi: u32,
     s: u32,
-) -> CompatOutcome<'call> {
-    call.return_built(|b| {
-        let yw = b.i64(y)?;
-        let mow = b.i64(i64::from(mo))?;
-        let dw = b.i64(i64::from(d))?;
-        let date = b.tuple(&[yw, mow, dw])?;
-        let hw = b.i64(i64::from(h))?;
-        let miw = b.i64(i64::from(mi))?;
-        let sw = b.i64(i64::from(s))?;
-        let time = b.tuple(&[hw, miw, sw])?;
-        b.tuple(&[date, time])
-    })
+) -> BifRet<'call> {
+    let yw = env.alloc_i64(y);
+    let mow = env.alloc_i64(i64::from(mo));
+    let dw = env.alloc_i64(i64::from(d));
+    let date = env.ctx.heap.alloc_tuple(&[yw, mow, dw]);
+    let hw = env.alloc_i64(i64::from(h));
+    let miw = env.alloc_i64(i64::from(mi));
+    let sw = env.alloc_i64(i64::from(s));
+    let time = env.ctx.heap.alloc_tuple(&[hw, miw, sw]);
+    let dt = env.ctx.heap.alloc_tuple2(date, time);
+    env.ret_raw(dt)
 }
 
-fn parse_datetime_arg(term: CompatTermRef<'_>) -> Option<(i64, u32, u32, u32, u32, u32)> {
-    if term.tuple_len() != Some(2) {
+fn parse_datetime_arg(
+    env: &CoreBifEnv<'_, '_, '_>,
+    term: RawWord,
+) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    if env.tuple_len(term) != Some(2) {
         return None;
     }
-    let dt = term.tuple_element(0)?;
-    let tm = term.tuple_element(1)?;
-    if dt.tuple_len() != Some(3) || tm.tuple_len() != Some(3) {
+    let dt = env.tuple_element(term, 0)?;
+    let tm = env.tuple_element(term, 1)?;
+    if env.tuple_len(dt) != Some(3) || env.tuple_len(tm) != Some(3) {
         return None;
     }
-    let y = dt.tuple_element(0)?.as_i64()?;
-    let mo = u32::try_from(dt.tuple_element(1)?.as_i64()?).ok()?;
-    let d = u32::try_from(dt.tuple_element(2)?.as_i64()?).ok()?;
-    let h = u32::try_from(tm.tuple_element(0)?.as_i64()?).ok()?;
-    let mi = u32::try_from(tm.tuple_element(1)?.as_i64()?).ok()?;
-    let s = u32::try_from(tm.tuple_element(2)?.as_i64()?).ok()?;
+    let y = env.as_i64(env.tuple_element(dt, 0)?)?;
+    let mo = u32::try_from(env.as_i64(env.tuple_element(dt, 1)?)?).ok()?;
+    let d = u32::try_from(env.as_i64(env.tuple_element(dt, 2)?)?).ok()?;
+    let h = u32::try_from(env.as_i64(env.tuple_element(tm, 0)?)?).ok()?;
+    let mi = u32::try_from(env.as_i64(env.tuple_element(tm, 1)?)?).ok()?;
+    let s = u32::try_from(env.as_i64(env.tuple_element(tm, 2)?)?).ok()?;
     if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || s > 59 {
         return None;
     }
@@ -601,38 +626,36 @@ fn universal_to_local(
 }
 
 fn impl_erlang_date_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let now = Local::now();
-    call.return_built(|b| {
-        let y = b.i64(i64::from(now.year()))?;
-        let m = b.i64(i64::from(now.month()))?;
-        let d = b.i64(i64::from(now.day()))?;
-        b.tuple(&[y, m, d])
-    })
+    let y = env.alloc_i64(i64::from(now.year()));
+    let m = env.alloc_i64(i64::from(now.month()));
+    let d = env.alloc_i64(i64::from(now.day()));
+    let tup = env.ctx.heap.alloc_tuple(&[y, m, d]);
+    env.ret_raw(tup)
 }
 
 fn impl_erlang_time_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let now = Local::now();
-    call.return_built(|b| {
-        let h = b.i64(i64::from(now.hour()))?;
-        let m = b.i64(i64::from(now.minute()))?;
-        let s = b.i64(i64::from(now.second()))?;
-        b.tuple(&[h, m, s])
-    })
+    let h = env.alloc_i64(i64::from(now.hour()));
+    let m = env.alloc_i64(i64::from(now.minute()));
+    let s = env.alloc_i64(i64::from(now.second()));
+    let tup = env.ctx.heap.alloc_tuple(&[h, m, s]);
+    env.ret_raw(tup)
 }
 
 fn impl_erlang_localtime_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let now = Local::now();
     build_datetime(
-        call,
+        env,
         i64::from(now.year()),
         now.month(),
         now.day(),
@@ -643,12 +666,12 @@ fn impl_erlang_localtime_0<'call>(
 }
 
 fn impl_erlang_universaltime_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let now = Utc::now();
     build_datetime(
-        call,
+        env,
         i64::from(now.year()),
         now.month(),
         now.day(),
@@ -659,17 +682,17 @@ fn impl_erlang_universaltime_0<'call>(
 }
 
 fn impl_erlang_posixtime_to_universaltime_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(secs) = args.get(0).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(secs) = args.first().and_then(|v| env.as_i64(v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let Some(dt) = Utc.timestamp_opt(secs, 0).single() else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     build_datetime(
-        call,
+        env,
         i64::from(dt.year()),
         dt.month(),
         dt.day(),
@@ -680,62 +703,64 @@ fn impl_erlang_posixtime_to_universaltime_1<'call>(
 }
 
 fn impl_erlang_universaltime_to_posixtime_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some((y, mo, d, h, mi, s)) = args.get(0).and_then(parse_datetime_arg) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some((y, mo, d, h, mi, s)) = args.first().and_then(|v| parse_datetime_arg(env, v.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_i64(calendar_to_posix(y, mo, d, h, mi, s))
+    let w = env.alloc_i64(calendar_to_posix(y, mo, d, h, mi, s));
+    env.ret_raw(w)
 }
 
 fn impl_erlang_universaltime_to_localtime_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some((y, mo, d, h, mi, s)) = args
-        .get(0)
-        .and_then(parse_datetime_arg)
+        .first()
+        .and_then(|v| parse_datetime_arg(env, v.raw()))
         .and_then(universal_to_local)
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    build_datetime(call, y, mo, d, h, mi, s)
+    build_datetime(env, y, mo, d, h, mi, s)
 }
 
 fn impl_erlang_localtime_to_universaltime_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    local_to_universaltime(call, args, None)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    local_to_universaltime(env, args, None)
 }
 
 fn impl_erlang_localtime_to_universaltime_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let isdst = match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let isdst = match args.get(1).and_then(|v| env.atom_str(v.raw())).as_deref() {
         Some("true") => Some(true),
         Some("false") => Some(false),
         Some("undefined") => None,
-        _ => return call.raise(CompatExceptionSpec::Badarg),
+        _ => return BifRet::err(BifErr::BadArg),
     };
-    local_to_universaltime(call, args, isdst)
+    local_to_universaltime(env, args, isdst)
 }
 
 fn local_to_universaltime<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
     isdst: Option<bool>,
-) -> CompatOutcome<'call> {
+) -> BifRet<'call> {
     let Some((y, mo, d, h, mi, s)) = args
-        .get(0)
-        .and_then(parse_datetime_arg)
+        .first()
+        .and_then(|v| parse_datetime_arg(env, v.raw()))
         .and_then(|local| local_to_universal(local, isdst))
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    build_datetime(call, y, mo, d, h, mi, s)
+    build_datetime(env, y, mo, d, h, mi, s)
 }
 
 // ============================================================================
@@ -747,9 +772,9 @@ fn local_to_universaltime<'call>(
 /// encoding): a possibly deep list of non-zero code points. A top-level atom,
 /// a binary, a NUL, an out-of-range code point, or an improper list is
 /// `badarg`.
-fn env_native_bytes(term: CompatTermRef<'_>) -> Option<Vec<u8>> {
+fn env_native_bytes(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<Vec<u8>> {
     use dreamvm_resources::vm_settings::{NativeNameEncoding, with_current_or_fallback};
-    if term.as_atom_str().is_some() {
+    if env.atom_str(term).is_some() {
         return None;
     }
     let latin1 = with_current_or_fallback(|settings| {
@@ -761,7 +786,7 @@ fn env_native_bytes(term: CompatTermRef<'_>) -> Option<Vec<u8>> {
         // Walk one flat level; nested lists are processed after the rest of
         // this level is queued, so the output keeps the term's order.
         let mut level = Vec::new();
-        list.try_fold_list((), |(), item| {
+        env.try_fold_list(list, (), |(), item| {
             level.push(item);
             Ok::<_, ()>(())
         })
@@ -769,8 +794,8 @@ fn env_native_bytes(term: CompatTermRef<'_>) -> Option<Vec<u8>> {
         for item in level.into_iter().rev() {
             pending.push(item);
         }
-        while let Some(item) = pending.last().copied() {
-            let Some(code) = item.as_i64() else {
+        while let Some(&item) = pending.last() {
+            let Some(code) = env.as_i64(item) else {
                 break;
             };
             pending.pop();
@@ -788,8 +813,8 @@ fn env_native_bytes(term: CompatTermRef<'_>) -> Option<Vec<u8>> {
 }
 
 /// An environment key: a native value with no `=` in it.
-fn env_key_bytes(term: CompatTermRef<'_>) -> Option<Vec<u8>> {
-    env_native_bytes(term).filter(|key| !key.contains(&b'='))
+fn env_key_bytes(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<Vec<u8>> {
+    env_native_bytes(env, term).filter(|key| !key.contains(&b'='))
 }
 
 #[cfg(unix)]
@@ -814,82 +839,84 @@ fn env_term_chars(value: &std::ffi::OsStr) -> Vec<u32> {
 }
 
 fn impl_os_env_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let vars = dreamvm_resources::env_store::with_current(|env| env.snapshot());
-    call.return_built(|b| {
-        // ERTS conses each pair onto the result in key order, so the list
-        // comes back in descending key order.
-        let mut items = Vec::with_capacity(vars.len());
-        for (k, v) in vars.iter().rev() {
-            let kl = char_list(b, &env_term_chars(k))?;
-            let vl = char_list(b, &env_term_chars(v))?;
-            items.push(b.tuple(&[kl, vl])?);
-        }
-        b.proper_list(&items)
-    })
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let vars = dreamvm_resources::env_store::with_current(|e| e.snapshot());
+    // ERTS conses each pair onto the result in key order, so the list
+    // comes back in descending key order.
+    let mut items = Vec::with_capacity(vars.len());
+    for (k, v) in vars.iter().rev() {
+        let Ok(kl) = char_list(env, &env_term_chars(k)) else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        let Ok(vl) = char_list(env, &env_term_chars(v)) else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        items.push(env.ctx.heap.alloc_tuple2(kl, vl));
+    }
+    match env.alloc_proper_list(&items) {
+        Ok(list) => env.ret_raw(list),
+        Err(e) => BifRet::err(e),
+    }
 }
 
-fn char_list<'call>(
-    b: &mut dreamvm_core_bif::compat_v1_shim::CompatNativeBuild<'_, 'call>,
-    chars: &[u32],
-) -> Result<CompatBuilt<'call>, dreamvm_core_bif::compat_v1_shim::CompatBuildErr> {
-    let items = chars
-        .iter()
-        .map(|&c| b.i64(i64::from(c)))
-        .collect::<Result<Vec<_>, _>>()?;
-    b.proper_list(&items)
+fn char_list(env: &mut CoreBifEnv<'_, '_, '_>, chars: &[u32]) -> Result<RawWord, BifErr> {
+    let items: Vec<RawWord> = chars.iter().map(|&c| env.alloc_i64(i64::from(c))).collect();
+    env.alloc_proper_list(&items)
 }
 
 fn impl_os_getenv_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(key) = args.get(0).and_then(env_key_bytes) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(key) = args.first().and_then(|v| env_key_bytes(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let key = os_string_from_bytes(key);
-    match dreamvm_resources::env_store::with_current(|env| env.get(&key)) {
+    match dreamvm_resources::env_store::with_current(|e| e.get(&key)) {
         Some(value) => {
             let chars = env_term_chars(&value);
-            call.return_built(|b| char_list(b, &chars))
+            match char_list(env, &chars) {
+                Ok(list) => env.ret_raw(list),
+                Err(e) => BifRet::err(e),
+            }
         }
-        None => call.return_atom_str("false"),
+        None => env.ret_atom_str("false"),
     }
 }
 
 fn impl_os_putenv_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let (Some(key), Some(value)) = (
-        args.get(0).and_then(env_key_bytes),
-        args.get(1).and_then(env_native_bytes),
+        args.first().and_then(|v| env_key_bytes(env, v.raw())),
+        args.get(1).and_then(|v| env_native_bytes(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let (key, value) = (os_string_from_bytes(key), os_string_from_bytes(value));
-    dreamvm_resources::env_store::with_current(|env| env.put(key, value));
-    call.return_atom_str("true")
+    dreamvm_resources::env_store::with_current(|e| e.put(key, value));
+    env.ret_atom_str("true")
 }
 
 fn impl_os_unsetenv_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(key) = args.get(0).and_then(env_key_bytes) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(key) = args.first().and_then(|v| env_key_bytes(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let key = os_string_from_bytes(key);
-    dreamvm_resources::env_store::with_current(|env| env.unset(&key));
-    call.return_atom_str("true")
+    dreamvm_resources::env_store::with_current(|e| e.unset(&key));
+    env.ret_atom_str("true")
 }
 
 fn impl_os_type_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let (family, osname) = if cfg!(target_os = "macos") {
         ("unix", "darwin")
     } else if cfg!(target_os = "freebsd") {
@@ -899,32 +926,33 @@ fn impl_os_type_0<'call>(
     } else {
         ("unix", "linux")
     };
-    call.return_built(|b| {
-        let f = b.atom_str(family)?;
-        let n = b.atom_str(osname)?;
-        b.tuple(&[f, n])
-    })
+    let f = RawWord::atom(env.atoms.intern(family));
+    let n = RawWord::atom(env.atoms.intern(osname));
+    let tup = env.ctx.heap.alloc_tuple2(f, n);
+    env.ret_raw(tup)
 }
 
 fn impl_os_version_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let (maj, min, rel) = crate::os_info::os_version_triple();
-    call.return_built(|b| {
-        let a = b.i64(maj)?;
-        let c = b.i64(min)?;
-        let d = b.i64(rel)?;
-        b.tuple(&[a, c, d])
-    })
+    let a = env.alloc_i64(maj);
+    let c = env.alloc_i64(min);
+    let d = env.alloc_i64(rel);
+    let tup = env.ctx.heap.alloc_tuple(&[a, c, d]);
+    env.ret_raw(tup)
 }
 
 fn impl_os_getpid_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let pid_str = std::process::id().to_string();
-    call.return_built(|b| b.string_charlist(&pid_str))
+    match env.alloc_charlist(&pid_str) {
+        Ok(list) => env.ret_raw(list),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 /// `os:set_signal/2` (`erts/emulator/beam/erl_bif_os.c::os_set_signal_2`).
@@ -937,27 +965,30 @@ fn impl_os_getpid_0<'call>(
 /// nothing: OTP never raises for a valid signal on Unix, and OTP's own
 /// `prim_tty_sighandler` relies on that. Such a VM receives no signals.
 fn impl_os_set_signal_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     use dreamvm_os_signal::{Disposition, OsSignal};
 
-    let disposition = match args.get(1).and_then(|t| t.as_atom_str()).as_deref() {
+    let disposition = match args.get(1).and_then(|v| env.atom_str(v.raw())).as_deref() {
         Some("default") => Disposition::Default,
         Some("ignore") => Disposition::Ignore,
         Some("handle") => Disposition::Handle,
-        _ => return call.raise(CompatExceptionSpec::BadOption),
+        _ => {
+            set_error_cause("badopt");
+            return BifRet::err(BifErr::BadArg);
+        }
     };
     let Some(signal) = args
-        .get(0)
-        .and_then(|t| t.as_atom_str())
+        .first()
+        .and_then(|v| env.atom_str(v.raw()))
         .and_then(|name| OsSignal::from_set_signal_name(&name))
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match dreamvm_os_signal::set_signal(signal, disposition) {
-        Ok(()) | Err(dreamvm_os_signal::SetError::NotOwner) => call.return_atom_str("ok"),
-        Err(_) => call.raise(CompatExceptionSpec::Badarg),
+        Ok(()) | Err(dreamvm_os_signal::SetError::NotOwner) => env.ret_atom_str("ok"),
+        Err(_) => BifRet::err(BifErr::BadArg),
     }
 }
 
@@ -966,197 +997,210 @@ fn impl_os_set_signal_2<'call>(
 // ============================================================================
 
 fn impl_erlang_md5_init_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_bytes(&Md5Context::new().to_bytes())
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    env.ret_bytes(&Md5Context::new().to_bytes())
 }
 
 fn impl_erlang_md5_update_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(mut ctx) = args
-        .get(0)
-        .and_then(|t| t.as_aligned_bytes())
+        .first()
+        .and_then(|v| env.as_aligned_bytes(v.raw()))
         .and_then(|b| Md5Context::from_bytes(&b))
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(data) = args.get(1).and_then(flatten_iodata_ref) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(data) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     ctx.feed(&data);
-    call.return_bytes(&ctx.to_bytes())
+    env.ret_bytes(&ctx.to_bytes())
 }
 
 fn impl_erlang_md5_final_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let Some(ctx) = args
-        .get(0)
-        .and_then(|t| t.as_aligned_bytes())
+        .first()
+        .and_then(|v| env.as_aligned_bytes(v.raw()))
         .and_then(|b| Md5Context::from_bytes(&b))
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_bytes(&ctx.finalize())
+    env.ret_bytes(&ctx.finalize())
 }
 
 fn impl_erlang_crc32_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(data) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(data) = args.first() else {
+        return BifRet::err(BifErr::BadArg);
     };
     let mut crc = 0u32;
-    if !stream_iodata_ref(data, |chunk| crc = crc32_bytes(crc, chunk)) {
-        return call.raise(CompatExceptionSpec::Badarg);
+    if !stream_iodata_ref(env, data.raw(), |chunk| crc = crc32_bytes(crc, chunk)) {
+        return BifRet::err(BifErr::BadArg);
     }
-    call.return_u64(u64::from(crc))
+    let w = env.alloc_u64(u64::from(crc));
+    env.ret_raw(w)
 }
 
 fn impl_erlang_crc32_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(old_crc) = args.get(0).and_then(read_u32_arg) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(old_crc) = args.first().and_then(|v| read_u32_arg(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let Some(data) = args.get(1) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let mut crc = old_crc;
-    if !stream_iodata_ref(data, |chunk| crc = crc32_bytes(crc, chunk)) {
-        return call.raise(CompatExceptionSpec::Badarg);
+    if !stream_iodata_ref(env, data.raw(), |chunk| crc = crc32_bytes(crc, chunk)) {
+        return BifRet::err(BifErr::BadArg);
     }
-    call.return_u64(u64::from(crc))
+    let w = env.alloc_u64(u64::from(crc));
+    env.ret_raw(w)
 }
 
 fn impl_erlang_crc32_combine_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let (Some(c1), Some(c2), Some(l2)) = (
-        args.get(0).and_then(read_u32_arg),
-        args.get(1).and_then(read_u32_arg),
-        args.get(2).and_then(read_u32_arg),
+        args.first().and_then(|v| read_u32_arg(env, v.raw())),
+        args.get(1).and_then(|v| read_u32_arg(env, v.raw())),
+        args.get(2).and_then(|v| read_u32_arg(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    call.return_u64(u64::from(crc32_combine(c1, c2, u64::from(l2))))
+    let w = env.alloc_u64(u64::from(crc32_combine(c1, c2, u64::from(l2))));
+    env.ret_raw(w)
 }
 
 fn impl_erlang_adler32_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(data) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(data) = args.first() else {
+        return BifRet::err(BifErr::BadArg);
     };
     let mut adler = 1u32;
-    if !stream_iodata_ref(data, |chunk| adler = adler32_update(adler, chunk)) {
-        return call.raise(CompatExceptionSpec::Badarg);
+    if !stream_iodata_ref(env, data.raw(), |chunk| {
+        adler = adler32_update(adler, chunk)
+    }) {
+        return BifRet::err(BifErr::BadArg);
     }
-    call.return_u64(u64::from(adler))
+    let w = env.alloc_u64(u64::from(adler));
+    env.ret_raw(w)
 }
 
 fn impl_erlang_adler32_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(old_adler) = args.get(0).and_then(read_u32_arg) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(old_adler) = args.first().and_then(|v| read_u32_arg(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let Some(data) = args.get(1) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let mut adler = old_adler;
-    if !stream_iodata_ref(data, |chunk| adler = adler32_update(adler, chunk)) {
-        return call.raise(CompatExceptionSpec::Badarg);
+    if !stream_iodata_ref(env, data.raw(), |chunk| {
+        adler = adler32_update(adler, chunk)
+    }) {
+        return BifRet::err(BifErr::BadArg);
     }
-    call.return_u64(u64::from(adler))
+    let w = env.alloc_u64(u64::from(adler));
+    env.ret_raw(w)
 }
 
 fn impl_erlang_adler32_combine_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let (Some(a1), Some(a2), Some(l2)) = (
-        args.get(0).and_then(read_u32_arg),
-        args.get(1).and_then(read_u32_arg),
-        args.get(2).and_then(read_u32_arg),
+        args.first().and_then(|v| read_u32_arg(env, v.raw())),
+        args.get(1).and_then(|v| read_u32_arg(env, v.raw())),
+        args.get(2).and_then(|v| read_u32_arg(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let res = if l2 == 0 {
         a1
     } else {
         adler32_combine(a1, a2, u64::from(l2))
     };
-    call.return_u64(u64::from(res))
+    let w = env.alloc_u64(u64::from(res));
+    env.ret_raw(w)
 }
 
 fn impl_erlang_iolist_to_iovec_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(root) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(root) = args.first().map(|v| v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if root.is_nil() {
-        return call.return_built(|b| b.proper_list(&[]));
+        return env.ret_raw(RawWord::nil());
     }
-    if root.as_aligned_bytes().is_some() {
-        return call.return_built(|b| {
-            let item = b.rehome(root)?;
-            b.proper_list(&[item])
-        });
+    if env.as_aligned_bytes(root).is_some() {
+        return match env.alloc_proper_list(&[root]) {
+            Ok(list) => env.ret_raw(list),
+            Err(e) => BifRet::err(e),
+        };
     }
-    let Some(bytes) = flatten_iodata_ref(root) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(bytes) = flatten_iodata_ref(env, root) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if bytes.is_empty() {
-        call.return_built(|b| b.proper_list(&[]))
+        env.ret_raw(RawWord::nil())
     } else {
-        call.return_built(|b| {
-            let bin = b.bytes(&bytes)?;
-            b.proper_list(&[bin])
-        })
+        let Ok(bin) = env.alloc_bytes(&bytes) else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        match env.alloc_proper_list(&[bin]) {
+            Ok(list) => env.ret_raw(list),
+            Err(e) => BifRet::err(e),
+        }
     }
 }
 
 fn impl_erlang_is_builtin_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     let (Some(m), Some(f), Some(a)) = (
-        args.get(0).and_then(|t| t.as_atom_str()),
-        args.get(1).and_then(|t| t.as_atom_str()),
-        args.get(2).and_then(|t| t.as_i64()),
+        args.first().and_then(|v| env.atom_str(v.raw())),
+        args.get(1).and_then(|v| env.atom_str(v.raw())),
+        args.get(2).and_then(|v| env.as_i64(v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     if a < 0 {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let yes = u32::try_from(a)
         .ok()
         .is_some_and(|arity| crate::canonical_bifs::is_canonical_bif(&m, &f, arity));
-    call.return_atom_str(if yes { "true" } else { "false" })
+    env.ret_atom_str(if yes { "true" } else { "false" })
 }
 
 fn impl_erlang_display_string_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(t) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(t) = args.first() else {
+        return BifRet::err(BifErr::BadArg);
     };
     // `display_string/1` is `display_string(stderr, String)` (erlang.erl).
-    display_string(call, DisplayDevice::Stderr, None, t)
+    display_string(env, DisplayDevice::Stderr, None, t.raw())
 }
 
 /// `erlang:display_string/2` (`display_string_2` in `bif.c`).
@@ -1167,14 +1211,14 @@ fn impl_erlang_display_string_1<'call>(
 /// scalars, written as UTF-8. Interrupted and blocked writes are retried; any
 /// other host failure raises `badarg` with its POSIX name as the error cause.
 fn impl_erlang_display_string_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let device = match args.get(0).and_then(|t| t.as_atom_str()).as_deref() {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let device = match args.first().and_then(|v| env.atom_str(v.raw())).as_deref() {
         Some("stdout") => DisplayDevice::Stdout,
         Some("stderr") => DisplayDevice::Stderr,
         Some("stdin") if crate::display_string_ffi::SUPPORTED => DisplayDevice::Stdin,
-        _ => return call.raise(CompatExceptionSpec::Badarg),
+        _ => return BifRet::err(BifErr::BadArg),
     };
     let terminal = if matches!(device, DisplayDevice::Stdin) {
         match std::fs::OpenOptions::new()
@@ -1189,16 +1233,16 @@ fn impl_erlang_display_string_2<'call>(
                     "failed to open /dev/tty ({})\r\n",
                     display_error_text(&error)
                 );
-                return display_failure(call, &error);
+                return display_failure(&error);
             }
         }
     } else {
         None
     };
     let Some(t) = args.get(1) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    display_string(call, device, terminal, t)
+    display_string(env, device, terminal, t.raw())
 }
 
 #[derive(Clone, Copy)]
@@ -1209,13 +1253,13 @@ enum DisplayDevice {
 }
 
 fn display_string<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     device: DisplayDevice,
     terminal: Option<std::fs::File>,
-    string: CompatTermRef<'_>,
-) -> CompatOutcome<'call> {
-    let Some(bytes) = display_string_bytes(string) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    string: RawWord,
+) -> BifRet<'call> {
+    let Some(bytes) = display_string_bytes(env, string) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let written = match (device, terminal) {
         (DisplayDevice::Stdout, _) => write_display_string(std::io::stdout(), &bytes),
@@ -1233,26 +1277,26 @@ to solve this you may need to enable legacy tiocsti\r\n\
             }
             result
         }
-        (DisplayDevice::Stdin, None) => return call.raise(CompatExceptionSpec::Badarg),
+        (DisplayDevice::Stdin, None) => return BifRet::err(BifErr::BadArg),
     };
     match written {
-        Ok(()) => call.return_atom_str("true"),
-        Err(error) => display_failure(call, &error),
+        Ok(()) => env.ret_atom_str("true"),
+        Err(error) => display_failure(&error),
     }
 }
 
 /// The bytes `display_string` writes: a binary of whole bytes as is, or a proper
 /// list of Unicode scalars as UTF-8. Nested lists and binaries in a list are not
 /// strings.
-fn display_string_bytes(string: CompatTermRef<'_>) -> Option<Vec<u8>> {
-    if let Some(bytes) = string.as_aligned_bytes() {
-        return Some(bytes.into_owned());
+fn display_string_bytes(env: &mut CoreBifEnv<'_, '_, '_>, string: RawWord) -> Option<Vec<u8>> {
+    if let Some(bytes) = env.as_aligned_bytes(string) {
+        return Some(bytes.into_vec());
     }
     let mut out = String::new();
     let mut cur = string;
     while !cur.is_nil() {
-        let (head, tail) = cur.list_head_tail()?;
-        let scalar = head.as_u64().and_then(|v| u32::try_from(v).ok())?;
+        let (head, tail) = env.as_cons(cur)?;
+        let scalar = env.as_u64(head).and_then(|v| u32::try_from(v).ok())?;
         out.push(char::from_u32(scalar)?);
         cur = tail;
     }
@@ -1260,18 +1304,15 @@ fn display_string_bytes(string: CompatTermRef<'_>) -> Option<Vec<u8>> {
 }
 
 /// `badarg` with the failure's POSIX name as the error cause.
-fn display_failure<'call>(
-    call: &mut CompatNativeCall<'call>,
-    error: &std::io::Error,
-) -> CompatOutcome<'call> {
+fn display_failure<'call>(error: &std::io::Error) -> BifRet<'call> {
     // `erl_errno_id`: an errno ERTS has no name for is `unknown`.
     let name = error
         .raw_os_error()
         .map(rustix::io::Errno::from_raw_os_error)
         .and_then(crate::prim_tty_nif::errno_atom)
         .unwrap_or("unknown");
-    dreamvm_core_bif::registry::set_error_cause(name);
-    call.raise(CompatExceptionSpec::Badarg)
+    set_error_cause(name);
+    BifRet::err(BifErr::BadArg)
 }
 
 fn display_error_text(error: &std::io::Error) -> String {
@@ -1319,17 +1360,17 @@ fn write_display_string(
 // as "badarg if the runtime system does not support coverage"). OTP's `cover`
 // module then falls back to its own instrumentation.
 fn impl_code_coverage_support_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_atom_str("false")
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    env.ret_atom_str("false")
 }
 
 fn impl_code_coverage_unsupported<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.raise(CompatExceptionSpec::Badarg)
+    _env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    BifRet::err(BifErr::BadArg)
 }
 
 // ============================================================================
@@ -2245,8 +2286,7 @@ fn cbif_counters_add_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_core_bif::BifErr;
-    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_bif::yielding::decline_call;
     use dreamvm_core_word::ATOM_OK;
 
     let [ref_v, ix_v, incr_v] = args else {
@@ -2267,8 +2307,7 @@ fn cbif_counters_sub_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_core_bif::BifErr;
-    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_bif::yielding::decline_call;
     use dreamvm_core_word::ATOM_OK;
 
     let [ref_v, ix_v, decr_v] = args else {
@@ -2292,8 +2331,7 @@ fn cbif_counters_get_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_core_bif::BifErr;
-    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_bif::yielding::decline_call;
     use dreamvm_core_heap::bigint::{from_i64, from_u64};
 
     let [ref_v, ix_v] = args else {
@@ -2335,8 +2373,7 @@ fn cbif_counters_put_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_core_bif::BifErr;
-    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_bif::yielding::decline_call;
     use dreamvm_core_word::ATOM_OK;
 
     let [ref_v, ix_v, val_v] = args else {
@@ -2405,8 +2442,12 @@ struct CoreRegexRes {
     program: Arc<CompiledRegex>,
 }
 
-fn parse_re_compile_opt(elem: CompatTermRef<'_>, flags: &mut CompileFlags) -> Result<bool, ()> {
-    if let Some(atom) = elem.as_atom_str() {
+fn parse_re_compile_opt(
+    env: &CoreBifEnv<'_, '_, '_>,
+    elem: RawWord,
+    flags: &mut CompileFlags,
+) -> Result<bool, ()> {
+    if let Some(atom) = env.atom_str(elem) {
         match atom.as_str() {
             "unicode" => flags.unicode = true,
             "anchored" => flags.anchored = true,
@@ -2428,14 +2469,14 @@ fn parse_re_compile_opt(elem: CompatTermRef<'_>, flags: &mut CompileFlags) -> Re
         }
         return Ok(true);
     }
-    if elem.tuple_len() == Some(2)
-        && elem
-            .tuple_element(0)
-            .is_some_and(|t| t.is_atom_str("newline"))
+    if env.tuple_len(elem) == Some(2)
+        && env
+            .tuple_element(elem, 0)
+            .is_some_and(|t| env.is_atom_str(t, "newline"))
     {
-        let nl = elem
-            .tuple_element(1)
-            .and_then(|t| t.as_atom_str())
+        let nl = env
+            .tuple_element(elem, 1)
+            .and_then(|t| env.atom_str(t))
             .and_then(|s| NewlineConvention::from_atom(&s))
             .ok_or(())?;
         flags.newline = nl;
@@ -2444,8 +2485,8 @@ fn parse_re_compile_opt(elem: CompatTermRef<'_>, flags: &mut CompileFlags) -> Re
     Ok(false)
 }
 
-fn parse_capture_spec(val: CompatTermRef<'_>) -> Option<CaptureSpec> {
-    if let Some(a) = val.as_atom_str() {
+fn parse_capture_spec(env: &mut CoreBifEnv<'_, '_, '_>, val: RawWord) -> Option<CaptureSpec> {
+    if let Some(a) = env.atom_str(val) {
         return match a.as_str() {
             "all" => Some(CaptureSpec::All),
             "first" => Some(CaptureSpec::First),
@@ -2455,37 +2496,40 @@ fn parse_capture_spec(val: CompatTermRef<'_>) -> Option<CaptureSpec> {
             _ => None,
         };
     }
-    let keys = val
-        .try_fold_list(Vec::new(), |mut acc, item| {
-            if let Some(idx) = item.as_i64() {
-                // A group number is a C `int` (`term_to_int` in erl_bif_re.c).
-                if idx >= 0 && idx <= i64::from(i32::MAX) {
-                    acc.push(CaptureKey::Index(idx as usize));
-                    return Ok(acc);
-                }
-                return Err(());
+    let mut keys = Vec::new();
+    let mut cur = val;
+    while !cur.is_nil() {
+        let (item, tail) = env.as_cons(cur)?;
+        cur = tail;
+        if let Some(idx) = env.as_i64(item) {
+            // A group number is a C `int` (`term_to_int` in erl_bif_re.c).
+            if idx >= 0 && idx <= i64::from(i32::MAX) {
+                keys.push(CaptureKey::Index(idx as usize));
+                continue;
             }
-            if let Some(a) = item.as_atom_str() {
-                acc.push(CaptureKey::Name(a));
-                return Ok(acc);
-            }
-            if let Some(s) = read_os_string(item) {
-                acc.push(CaptureKey::Name(s));
-                return Ok(acc);
-            }
-            Err(())
-        })
-        .ok()??;
+            return None;
+        }
+        if let Some(a) = env.atom_str(item) {
+            keys.push(CaptureKey::Name(a));
+            continue;
+        }
+        if let Some(s) = read_os_string(env, item) {
+            keys.push(CaptureKey::Name(s));
+            continue;
+        }
+        return None;
+    }
     Some(CaptureSpec::Named(keys))
 }
 
 fn parse_re_run_options(
-    opts_term: CompatTermRef<'_>,
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    opts_term: RawWord,
 ) -> Result<(CompileFlags, RunOptions), WorkerFailure> {
     let mut cflags = CompileFlags::default();
     let mut ropts = RunOptions::default();
-    let Some(elems) = opts_term
-        .try_fold_list(Vec::new(), |mut acc, elem| {
+    let Some(elems) = env
+        .try_fold_list(opts_term, Vec::new(), |mut acc, elem| {
             acc.push(elem);
             Ok::<_, ()>(acc)
         })
@@ -2495,26 +2539,26 @@ fn parse_re_run_options(
         return Err(WorkerFailure::Badarg);
     };
     for elem in elems {
-        match parse_re_compile_opt(elem, &mut cflags) {
+        match parse_re_compile_opt(env, elem, &mut cflags) {
             Ok(true) => {
-                let is_anchored = elem.is_atom_str("anchored");
-                let is_nl_or_bsr = elem.is_atom_str("bsr_anycrlf")
-                    || elem.is_atom_str("bsr_unicode")
-                    || (elem.tuple_len() == Some(2)
-                        && elem
-                            .tuple_element(0)
-                            .is_some_and(|t| t.is_atom_str("newline")));
+                let is_anchored = env.is_atom_str(elem, "anchored");
+                let is_nl_or_bsr = env.is_atom_str(elem, "bsr_anycrlf")
+                    || env.is_atom_str(elem, "bsr_unicode")
+                    || (env.tuple_len(elem) == Some(2)
+                        && env
+                            .tuple_element(elem, 0)
+                            .is_some_and(|t| env.is_atom_str(t, "newline")));
                 if is_anchored {
                     ropts.anchored = true;
                 } else if is_nl_or_bsr {
-                    if elem.is_atom_str("bsr_anycrlf") {
+                    if env.is_atom_str(elem, "bsr_anycrlf") {
                         ropts.bsr = Some(BsrMode::AnyCrLf);
-                    } else if elem.is_atom_str("bsr_unicode") {
+                    } else if env.is_atom_str(elem, "bsr_unicode") {
                         ropts.bsr = Some(BsrMode::Unicode);
                     } else {
                         ropts.newline = Some(cflags.newline);
                     }
-                } else if elem.is_atom_str("export") {
+                } else if env.is_atom_str(elem, "export") {
                     return Err(WorkerFailure::Badopt);
                 } else {
                     ropts.compile_only_opt = true;
@@ -2524,7 +2568,7 @@ fn parse_re_run_options(
             Ok(false) => {}
             Err(()) => return Err(WorkerFailure::Badopt),
         }
-        if let Some(a) = elem.as_atom_str() {
+        if let Some(a) = env.atom_str(elem) {
             match a.as_str() {
                 "global" => ropts.global = true,
                 "notbol" => ropts.notbol = true,
@@ -2536,25 +2580,25 @@ fn parse_re_run_options(
             }
             continue;
         }
-        if elem.tuple_len() == Some(2) {
-            let Some(k) = elem.tuple_element(0).and_then(|t| t.as_atom_str()) else {
+        if env.tuple_len(elem) == Some(2) {
+            let Some(k) = env.tuple_element(elem, 0).and_then(|t| env.atom_str(t)) else {
                 return Err(WorkerFailure::Badopt);
             };
-            let v = elem.tuple_element(1).ok_or(WorkerFailure::Badopt)?;
+            let v = env.tuple_element(elem, 1).ok_or(WorkerFailure::Badopt)?;
             match k.as_str() {
                 "offset" => {
-                    let off = v
-                        .as_i64()
+                    let off = env
+                        .as_i64(v)
                         .and_then(|n| usize::try_from(n).ok())
                         .ok_or(WorkerFailure::Badopt)?;
                     ropts.offset = off;
                 }
                 "capture" => {
-                    ropts.capture_spec = parse_capture_spec(v).ok_or(WorkerFailure::Badopt)?;
+                    ropts.capture_spec = parse_capture_spec(env, v).ok_or(WorkerFailure::Badopt)?;
                 }
                 "match_limit" | "match_limit_recursion" => {
                     // `term_to_int`: a C `int`, and not negative.
-                    let n = v.as_i64().ok_or(WorkerFailure::Badopt)?;
+                    let n = env.as_i64(v).ok_or(WorkerFailure::Badopt)?;
                     if n < 0 || n > i64::from(i32::MAX) {
                         return Err(WorkerFailure::Badopt);
                     }
@@ -2563,17 +2607,17 @@ fn parse_re_run_options(
             }
             continue;
         }
-        if elem.tuple_len() == Some(3)
-            && elem
-                .tuple_element(0)
-                .is_some_and(|t| t.is_atom_str("capture"))
+        if env.tuple_len(elem) == Some(3)
+            && env
+                .tuple_element(elem, 0)
+                .is_some_and(|t| env.is_atom_str(t, "capture"))
         {
-            let v1 = elem.tuple_element(1).ok_or(WorkerFailure::Badopt)?;
-            let v2 = elem
-                .tuple_element(2)
-                .and_then(|t| t.as_atom_str())
+            let v1 = env.tuple_element(elem, 1).ok_or(WorkerFailure::Badopt)?;
+            let v2 = env
+                .tuple_element(elem, 2)
+                .and_then(|t| env.atom_str(t))
                 .ok_or(WorkerFailure::Badopt)?;
-            ropts.capture_spec = parse_capture_spec(v1).ok_or(WorkerFailure::Badopt)?;
+            ropts.capture_spec = parse_capture_spec(env, v1).ok_or(WorkerFailure::Badopt)?;
             ropts.capture_type = match v2.as_str() {
                 "index" => CaptureType::Index,
                 "binary" => CaptureType::Binary,
@@ -2589,29 +2633,32 @@ fn parse_re_run_options(
 
 type InspectedMp = (Arc<CompiledRegex>, i64, bool);
 
-fn inspect_compiled_mp(pat_term: CompatTermRef<'_>) -> Option<Result<InspectedMp, ()>> {
-    let arity = pat_term.tuple_len()?;
+fn inspect_compiled_mp(
+    env: &CoreBifEnv<'_, '_, '_>,
+    pat_term: RawWord,
+) -> Option<Result<InspectedMp, ()>> {
+    let arity = env.tuple_len(pat_term)?;
     if arity != 5 {
         return Some(Err(()));
     }
-    if !pat_term
-        .tuple_element(0)
-        .is_some_and(|t| t.is_atom_str("re_pattern"))
+    if !env
+        .tuple_element(pat_term, 0)
+        .is_some_and(|t| env.is_atom_str(t, "re_pattern"))
     {
         return Some(Err(()));
     }
-    let Some(nsub) = pat_term.tuple_element(1).and_then(|t| t.as_i64()) else {
+    let Some(nsub) = env.tuple_element(pat_term, 1).and_then(|t| env.as_i64(t)) else {
         return Some(Err(()));
     };
-    let Some(uni) = pat_term.tuple_element(2).and_then(|t| t.as_i64()) else {
+    let Some(uni) = env.tuple_element(pat_term, 2).and_then(|t| env.as_i64(t)) else {
         return Some(Err(()));
     };
-    let Some(_crlf) = pat_term.tuple_element(3).and_then(|t| t.as_i64()) else {
+    let Some(_crlf) = env.tuple_element(pat_term, 3).and_then(|t| env.as_i64(t)) else {
         return Some(Err(()));
     };
-    let Some(prog) = pat_term
-        .tuple_element(4)
-        .and_then(|t| t.with_resource::<CoreRegexRes, _>(|r| r.program.clone()))
+    let Some(prog) = env
+        .tuple_element(pat_term, 4)
+        .and_then(|t| env.with_resource::<CoreRegexRes, _>(t, |r| r.program.clone()))
     else {
         return Some(Err(()));
     };
@@ -2619,56 +2666,56 @@ fn inspect_compiled_mp(pat_term: CompatTermRef<'_>) -> Option<Result<InspectedMp
 }
 
 /// `{re_pattern, Captures, Unicode, CRLF, Program}`, as `re:compile/2` returns it.
-fn build_mp<'call>(
-    b: &mut CompatNativeBuild<'_, 'call>,
+fn build_mp(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     program: Arc<CompiledRegex>,
-) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+) -> Result<RawWord, BifErr> {
     let nsub = program.engine.nsub();
     let uni = i64::from(program.flags.unicode);
     let crlf = i64::from(program.engine.crlf(program.flags.newline));
-    let tag = b.atom_str("re_pattern")?;
-    let ns = b.i64(nsub)?;
-    let uw = b.i64(uni)?;
-    let cw = b.i64(crlf)?;
-    let res = b.resource(CoreRegexRes { program })?;
-    b.tuple(&[tag, ns, uw, cw, res])
+    let tag = RawWord::atom(env.atoms.intern("re_pattern"));
+    let ns = env.alloc_i64(nsub);
+    let uw = env.alloc_i64(uni);
+    let cw = env.alloc_i64(crlf);
+    let res = env.alloc_resource(CoreRegexRes { program });
+    env.alloc_tuple(&[tag, ns, uw, cw, res])
 }
 
 fn build_mp_tuple<'call>(
-    call: &mut CompatNativeCall<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
     program: Arc<CompiledRegex>,
     wrap_ok: bool,
-) -> CompatOutcome<'call> {
-    call.return_built(|b| {
-        let mp = build_mp(b, program)?;
-        if wrap_ok {
-            let ok = b.atom_str("ok")?;
-            b.tuple(&[ok, mp])
-        } else {
-            Ok(mp)
-        }
-    })
+) -> BifRet<'call> {
+    let mp = match build_mp(env, program) {
+        Ok(m) => m,
+        Err(e) => return BifRet::err(e),
+    };
+    if wrap_ok {
+        env.ret_ok_tuple(mp)
+    } else {
+        env.ret_raw(mp)
+    }
 }
 
 fn impl_re_version_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_bytes(b"fancy-regex-0.18.0 (PCRE-subset/Rust)")
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    env.ret_bytes(b"fancy-regex-0.18.0 (PCRE-subset/Rust)")
 }
 
 fn impl_re_compile_common<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
     has_opts: bool,
-) -> CompatOutcome<'call> {
+) -> BifRet<'call> {
     let mut flags = CompileFlags::default();
     if has_opts {
         let Some(opts_t) = args.get(1) else {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         };
-        let Some(elems) = opts_t
-            .try_fold_list(Vec::new(), |mut acc, e| {
+        let Some(elems) = env
+            .try_fold_list(opts_t.raw(), Vec::new(), |mut acc, e| {
                 acc.push(e);
                 Ok::<_, ()>(acc)
             })
@@ -2676,254 +2723,270 @@ fn impl_re_compile_common<'call>(
             .flatten()
         else {
             // Options that are not a proper list are invalid options too.
-            return call.raise(CompatExceptionSpec::BadOption);
+            set_error_cause("badopt");
+            return BifRet::err(BifErr::BadArg);
         };
         for elem in elems {
-            if !matches!(parse_re_compile_opt(elem, &mut flags), Ok(true)) {
-                return call.raise(CompatExceptionSpec::BadOption);
+            if !matches!(parse_re_compile_opt(env, elem, &mut flags), Ok(true)) {
+                set_error_cause("badopt");
+                return BifRet::err(BifErr::BadArg);
             }
         }
     }
-    let Some(pat_t) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(pat_t) = args.first() else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(src_bytes) = read_re_bytes(pat_t, flags.unicode) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(src_bytes) = read_re_bytes(env, pat_t.raw(), flags.unicode) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if flags.unicode && std::str::from_utf8(&src_bytes).is_err() {
-        return call.return_built(|b| {
-            let err = b.atom_str("error")?;
-            let msg = b.string_charlist("UTF-8 error in pattern")?;
-            let pos = b.i64(0)?;
-            let inner = b.tuple(&[msg, pos])?;
-            b.tuple(&[err, inner])
-        });
+        let Ok(msg) = env.alloc_charlist("UTF-8 error in pattern") else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        let inner = env.ctx.heap.alloc_tuple2(msg, RawWord::small(0));
+        return env.ret_error_tuple(inner);
     }
     let Ok(text) = decode_pattern(&src_bytes, flags.unicode) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match compile_engine(&text, &flags) {
         Ok(engine) => {
             if flags.export {
                 let mut header = *b"re-PCRE2\0\0\0\0\0\0";
                 header[13] = u8::from(flags.unicode);
-                let opts_ref = args.get(1);
-                return call.return_built(|b| {
-                    let ok = b.atom_str("ok")?;
-                    let tag = b.atom_str("re_exported_pattern")?;
-                    let hdr = b.bytes(&header)?;
-                    let src = b.bytes(&src_bytes)?;
-                    let opts_w = match opts_ref {
-                        Some(r) => b.rehome(r)?,
-                        None => b.proper_list(&[])?,
-                    };
-                    let empty = b.bytes(&[])?;
-                    let exp = b.tuple(&[tag, hdr, src, opts_w, empty])?;
-                    b.tuple(&[ok, exp])
-                });
+                let opts_w = args.get(1).map(|v| v.raw()).unwrap_or_else(RawWord::nil);
+                let tag = RawWord::atom(env.atoms.intern("re_exported_pattern"));
+                let Ok(hdr) = env.alloc_bytes(&header) else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                let Ok(src) = env.alloc_bytes(&src_bytes) else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                let Ok(empty) = env.alloc_bytes(&[]) else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                let exp = env.ctx.heap.alloc_tuple(&[tag, hdr, src, opts_w, empty]);
+                return env.ret_ok_tuple(exp);
             }
-            build_mp_tuple(call, CompiledRegex::new(engine, text, flags), true)
+            build_mp_tuple(env, CompiledRegex::new(engine, text, flags), true)
         }
         Err(err) => {
             let (msg_s, pos_i) = error_message(&err);
-            call.return_built(|b| {
-                let err_a = b.atom_str("error")?;
-                let msg = b.string_charlist(&msg_s)?;
-                let pos = b.i64(pos_i)?;
-                let inner = b.tuple(&[msg, pos])?;
-                b.tuple(&[err_a, inner])
-            })
+            let Ok(msg) = env.alloc_charlist(&msg_s) else {
+                return BifRet::err(BifErr::SystemLimit);
+            };
+            let pos = env.alloc_i64(pos_i);
+            let inner = env.ctx.heap.alloc_tuple2(msg, pos);
+            env.ret_error_tuple(inner)
         }
     }
 }
 
 fn impl_re_compile_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    impl_re_compile_common(call, args, false)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    impl_re_compile_common(env, args, false)
 }
 
 fn impl_re_compile_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    impl_re_compile_common(call, args, true)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    impl_re_compile_common(env, args, true)
 }
 
 fn impl_re_import_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(exp) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(exp) = args.first().map(|v| v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    if exp.tuple_len() != Some(5)
-        || !exp
-            .tuple_element(0)
-            .is_some_and(|t| t.is_atom_str("re_exported_pattern"))
+    if env.tuple_len(exp) != Some(5)
+        || !env
+            .tuple_element(exp, 0)
+            .is_some_and(|t| env.is_atom_str(t, "re_exported_pattern"))
     {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     // `re_import_1`: a header of at least 14 bytes titled `re-PCRE2`. Encode version 1
     // carries PCRE2's serialized program, whose CRC32 the header holds; this engine
     // cannot load that, so it compiles the source, as OTP does for another version.
-    let Some(header) = exp.tuple_element(1).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(header) = env
+        .tuple_element(exp, 1)
+        .and_then(|t| env.as_aligned_bytes(t))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
     if header.len() < 14 || &header[..8] != b"re-PCRE2" {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     if header[12] == 1 {
-        let Some(encoded) = exp.tuple_element(4).and_then(|t| t.as_aligned_bytes()) else {
-            return call.raise(CompatExceptionSpec::Badarg);
+        let Some(encoded) = env
+            .tuple_element(exp, 4)
+            .and_then(|t| env.as_aligned_bytes(t))
+        else {
+            return BifRet::err(BifErr::BadArg);
         };
         let checksum = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
         if checksum != crate::checksum::crc32_bytes(0, &encoded) {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         }
     }
-    let Some(src_bytes) = exp.tuple_element(2).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(src_bytes) = env
+        .tuple_element(exp, 2)
+        .and_then(|t| env.as_aligned_bytes(t))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(opts_t) = exp.tuple_element(3) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(opts_t) = env.tuple_element(exp, 3) else {
+        return BifRet::err(BifErr::BadArg);
     };
     let mut flags = CompileFlags::default();
-    let Some(elems) = opts_t
-        .try_fold_list(Vec::new(), |mut acc, e| {
+    let Some(elems) = env
+        .try_fold_list(opts_t, Vec::new(), |mut acc, e| {
             acc.push(e);
             Ok::<_, ()>(acc)
         })
         .ok()
         .flatten()
     else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     for elem in elems {
-        if !matches!(parse_re_compile_opt(elem, &mut flags), Ok(true)) {
-            return call.raise(CompatExceptionSpec::Badarg);
+        if !matches!(parse_re_compile_opt(env, elem, &mut flags), Ok(true)) {
+            return BifRet::err(BifErr::BadArg);
         }
     }
     flags.export = false;
     let Ok(text) = decode_pattern(&src_bytes, flags.unicode) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let Ok(engine) = compile_engine(&text, &flags) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    build_mp_tuple(call, CompiledRegex::new(engine, text, flags), false)
+    build_mp_tuple(env, CompiledRegex::new(engine, text, flags), false)
 }
 
 fn impl_re_inspect_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    if !args.get(1).is_some_and(|t| t.is_atom_str("namelist")) {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    if !args
+        .get(1)
+        .is_some_and(|v| env.is_atom_str(v.raw(), "namelist"))
+    {
+        return BifRet::err(BifErr::BadArg);
     }
-    let Some(Some(Ok((program, _, _)))) = args.get(0).map(inspect_compiled_mp) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(Some(Ok((program, _, _)))) = args.first().map(|v| inspect_compiled_mp(env, v.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
     };
     let names = program.engine.sorted_names();
-    call.return_built(|b| {
-        let tag = b.atom_str("namelist")?;
-        let mut bins = Vec::with_capacity(names.len());
-        for n in &names {
-            bins.push(b.bytes(n.as_bytes())?);
-        }
-        let list = b.proper_list(&bins)?;
-        b.tuple(&[tag, list])
-    })
+    let tag = RawWord::atom(env.atoms.intern("namelist"));
+    let mut bins = Vec::with_capacity(names.len());
+    for n in &names {
+        let Ok(w) = env.alloc_bytes(n.as_bytes()) else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        bins.push(w);
+    }
+    let Ok(list) = env.alloc_proper_list(&bins) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    let tup = env.ctx.heap.alloc_tuple2(tag, list);
+    env.ret_raw(tup)
 }
 
-fn build_capture_val<'call>(
-    b: &mut CompatNativeCall<'call>,
+fn build_capture_val(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     subject: &[u8],
     unicode: bool,
     cap: &crate::re::selected::Capture,
-) -> Result<CompatBuilt<'call>, dreamvm_core_bif::compat_v1_shim::CompatBuildErr> {
-    let mut builder = b.builder();
+) -> Result<RawWord, BifErr> {
     match (cap.span, cap.ty) {
-        (None, CaptureType::Index) => {
-            let neg1 = builder.i64(-1)?;
-            let zero = builder.i64(0)?;
-            builder.tuple(&[neg1, zero])
-        }
-        (None, CaptureType::Binary) => builder.bytes(&[]),
-        (None, CaptureType::List) => builder.proper_list(&[]),
+        (None, CaptureType::Index) => Ok(env
+            .ctx
+            .heap
+            .alloc_tuple2(RawWord::small(-1), RawWord::small(0))),
+        (None, CaptureType::Binary) => env.alloc_bytes(&[]),
+        (None, CaptureType::List) => Ok(RawWord::nil()),
         (Some((start, end)), CaptureType::Index) => {
-            let st = builder.i64(start as i64)?;
-            let ln = builder.i64((end - start) as i64)?;
-            builder.tuple(&[st, ln])
+            let st = env.alloc_i64(start as i64);
+            let ln = env.alloc_i64((end - start) as i64);
+            Ok(env.ctx.heap.alloc_tuple2(st, ln))
         }
-        (Some((start, end)), CaptureType::Binary) => builder.bytes(&subject[start..end]),
+        (Some((start, end)), CaptureType::Binary) => env.alloc_bytes(&subject[start..end]),
         (Some((start, end)), CaptureType::List) => {
             if let Some(fail) = cap.list_failure {
-                let tag = builder.atom_str(if fail.incomplete {
+                let tag = RawWord::atom(env.atoms.intern(if fail.incomplete {
                     "incomplete"
                 } else {
                     "error"
-                })?;
+                }));
                 let prefix_str = std::str::from_utf8(&subject[start..fail.valid_end]).unwrap_or("");
-                let prefix = builder.string_charlist(prefix_str)?;
-                let rem = builder.bytes(&subject[fail.valid_end..end])?;
-                builder.tuple(&[tag, prefix, rem])
+                let prefix = env.alloc_charlist(prefix_str)?;
+                let rem = env.alloc_bytes(&subject[fail.valid_end..end])?;
+                env.alloc_tuple(&[tag, prefix, rem])
             } else if unicode {
                 let s = std::str::from_utf8(&subject[start..end]).unwrap_or("");
-                builder.string_charlist(s)
+                env.alloc_charlist(s)
             } else {
-                let mut cps = Vec::with_capacity(end - start);
-                for &byte in &subject[start..end] {
-                    cps.push(builder.i64(i64::from(byte))?);
-                }
-                builder.proper_list(&cps)
+                let cps: Vec<RawWord> = subject[start..end]
+                    .iter()
+                    .map(|&byte| RawWord::small(i64::from(byte)))
+                    .collect();
+                env.alloc_proper_list(&cps)
             }
         }
     }
 }
 
 fn run_single_or_global<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
     has_opts: bool,
     is_internal: bool,
-) -> CompatOutcome<'call> {
+) -> BifRet<'call> {
     if is_internal {
         let valid_bool = args
             .get(3)
-            .and_then(|t| t.as_atom_str())
+            .and_then(|v| env.atom_str(v.raw()))
             .is_some_and(|s| matches!(s.as_str(), "true" | "false"));
         if !valid_bool {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         }
     }
     let (mut cflags, ropts) = if has_opts {
         let Some(opts_t) = args.get(2) else {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         };
-        match parse_re_run_options(opts_t) {
+        match parse_re_run_options(env, opts_t.raw()) {
             Ok(pair) => pair,
             // Any options `re:run` cannot parse, a non-list included, are `badopt`.
-            Err(_) => return call.raise(CompatExceptionSpec::BadOption),
+            Err(_) => {
+                set_error_cause("badopt");
+                return BifRet::err(BifErr::BadArg);
+            }
         }
     } else {
         (CompileFlags::default(), RunOptions::default())
     };
 
-    let Some(subj_t) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(subj_t) = args.first() else {
+        return BifRet::err(BifErr::BadArg);
     };
     let Some(pat_t) = args.get(1) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
 
     let compiled_program: Arc<CompiledRegex>;
     let count_cap: Option<i64>;
     let unicode_mode: bool;
 
-    match inspect_compiled_mp(pat_t) {
-        Some(Err(())) => return call.raise(CompatExceptionSpec::Badarg),
+    match inspect_compiled_mp(env, pat_t.raw()) {
+        Some(Err(())) => return BifRet::err(BifErr::BadArg),
         Some(Ok((prog, nsub, uni))) => {
             if ropts.compile_only_opt
                 || ropts
@@ -2931,7 +2994,7 @@ fn run_single_or_global<'call>(
                     .is_some_and(|nl| Some(nl) != prog.engine.newline(prog.flags.newline))
                 || ropts.bsr.is_some_and(|b| b != prog.flags.bsr)
             {
-                return call.raise(CompatExceptionSpec::Badarg);
+                return BifRet::err(BifErr::BadArg);
             }
             compiled_program = prog;
             count_cap = Some(nsub);
@@ -2939,14 +3002,14 @@ fn run_single_or_global<'call>(
         }
         None => {
             unicode_mode = cflags.unicode;
-            let Some(pat_bytes) = read_re_bytes(pat_t, unicode_mode) else {
-                return call.raise(CompatExceptionSpec::Badarg);
+            let Some(pat_bytes) = read_re_bytes(env, pat_t.raw(), unicode_mode) else {
+                return BifRet::err(BifErr::BadArg);
             };
             if unicode_mode && std::str::from_utf8(&pat_bytes).is_err() {
-                return call.raise(CompatExceptionSpec::Badarg);
+                return BifRet::err(BifErr::BadArg);
             }
             let Ok(text) = decode_pattern(&pat_bytes, unicode_mode) else {
-                return call.raise(CompatExceptionSpec::Badarg);
+                return BifRet::err(BifErr::BadArg);
             };
             if !ropts.global {
                 cflags.notbol = ropts.notbol;
@@ -2959,17 +3022,18 @@ fn run_single_or_global<'call>(
                 }
                 Err(err) if ropts.report_errors => {
                     let (msg, pos) = error_message(&err);
-                    return call.return_built(|b| {
-                        let e_a = b.atom_str("error")?;
-                        let c_a = b.atom_str("compile")?;
-                        let m_w = b.string_charlist(&msg)?;
-                        let p_w = b.i64(pos)?;
-                        let inner = b.tuple(&[m_w, p_w])?;
-                        let comp = b.tuple(&[c_a, inner])?;
-                        b.tuple(&[e_a, comp])
-                    });
+                    let e_a = RawWord::atom(env.atoms.intern("error"));
+                    let c_a = RawWord::atom(env.atoms.intern("compile"));
+                    let Ok(m_w) = env.alloc_charlist(&msg) else {
+                        return BifRet::err(BifErr::SystemLimit);
+                    };
+                    let p_w = env.alloc_i64(pos);
+                    let inner = env.ctx.heap.alloc_tuple2(m_w, p_w);
+                    let comp = env.ctx.heap.alloc_tuple2(c_a, inner);
+                    let full = env.ctx.heap.alloc_tuple2(e_a, comp);
+                    return env.ret_raw(full);
                 }
-                Err(_) => return call.raise(CompatExceptionSpec::Badarg),
+                Err(_) => return BifRet::err(BifErr::BadArg),
             }
         }
     }
@@ -2980,45 +3044,38 @@ fn run_single_or_global<'call>(
         // precompiled pattern with `{Options, false}`, an inline one compiled
         // first, with `{Options, NeedClean, Pattern}` for its exceptions.
         let Some(opts_t) = args.get(2) else {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         };
         let precompiled = count_cap.is_some();
         let state = if precompiled {
-            call.build(|b| {
-                let need_clean = b.atom_str("false")?;
-                b.tuple(&[CompatBuilt::from_bif_val(opts_t.bif_val()), need_clean])
-            })
+            let need_clean = RawWord::atom(env.atoms.intern("false"));
+            env.ctx.heap.alloc_tuple2(opts_t.raw(), need_clean)
         } else {
-            call.build(|b| {
-                let need_clean = b.atom_str(if ropts.compile_only_opt {
-                    "true"
-                } else {
-                    "false"
-                })?;
-                b.tuple(&[
-                    CompatBuilt::from_bif_val(opts_t.bif_val()),
-                    need_clean,
-                    CompatBuilt::from_bif_val(pat_t.bif_val()),
-                ])
-            })
+            let need_clean = RawWord::atom(env.atoms.intern(if ropts.compile_only_opt {
+                "true"
+            } else {
+                "false"
+            }));
+            env.ctx
+                .heap
+                .alloc_tuple(&[opts_t.raw(), need_clean, pat_t.raw()])
         };
         let mp = if precompiled {
-            Ok(pat_t.raw())
+            pat_t.raw()
         } else {
-            call.build(|b| build_mp(b, compiled_program.clone()))
-                .map(CompatBuilt::raw)
+            match build_mp(env, compiled_program.clone()) {
+                Ok(m) => m,
+                Err(e) => return BifRet::err(e),
+            }
         };
-        let (Ok(state), Ok(mp)) = (state, mp) else {
-            return call.raise(CompatExceptionSpec::SystemLimit);
-        };
-        return call.trap_to("re", "grun", &[subj_t.raw(), mp, state.raw()]);
+        return trap_to("re", "grun", &[subj_t.raw(), mp, state]);
     }
 
-    let Some(subject) = read_re_bytes(subj_t, unicode_mode) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let Some(subject) = read_re_bytes(env, subj_t.raw(), unicode_mode) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if ropts.offset > subject.len() {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     // The program matches as it was compiled; the `{re_pattern, _, Unicode, _, _}`
     // element only says how a list subject and list captures convert, so a byte
@@ -3027,7 +3084,7 @@ fn run_single_or_global<'call>(
     let match_unicode = compiled_program.flags.unicode;
     let subject_str = if match_unicode {
         let Ok(s) = std::str::from_utf8(&subject) else {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         };
         Some(s)
     } else {
@@ -3073,34 +3130,35 @@ fn run_single_or_global<'call>(
     if let Ok(Ok(run)) = &single_res {
         let scanned = re_scan_reductions(run, &subject, ropts.offset);
         if scanned > 0 {
-            call.charge_extra_reductions(scanned);
+            env.ctx.charge_work(scanned);
         }
     }
     match single_res {
-        Ok(Ok(RunResult::Nomatch)) => call.return_atom_str("nomatch"),
-        Ok(Ok(RunResult::Match)) => call.return_atom_str("match"),
+        Ok(Ok(RunResult::Nomatch)) => env.ret_atom_str("nomatch"),
+        Ok(Ok(RunResult::Match)) => env.ret_atom_str("match"),
         Ok(Ok(mut run_res)) => {
             annotate_list_conversion(&mut run_res, &subject, unicode_mode);
             let RunResult::Captures { matches, .. } = run_res else {
-                return call.return_atom_str("match");
+                return env.ret_atom_str("match");
             };
             let Some(row) = matches.first() else {
-                return call.return_atom_str("match");
+                return env.ret_atom_str("match");
             };
             let mut built_caps = Vec::with_capacity(row.len());
             for cap in row {
-                let Ok(c_w) = build_capture_val(call, &subject, unicode_mode, cap) else {
-                    return call.raise(CompatExceptionSpec::SystemLimit);
+                let Ok(c_w) = build_capture_val(env, &subject, unicode_mode, cap) else {
+                    return BifRet::err(BifErr::SystemLimit);
                 };
                 built_caps.push(c_w);
             }
-            call.return_built(|b| {
-                let m_a = b.atom_str("match")?;
-                let list = b.proper_list(&built_caps)?;
-                b.tuple(&[m_a, list])
-            })
+            let m_a = RawWord::atom(env.atoms.intern("match"));
+            let Ok(list) = env.alloc_proper_list(&built_caps) else {
+                return BifRet::err(BifErr::SystemLimit);
+            };
+            let tup = env.ctx.heap.alloc_tuple2(m_a, list);
+            env.ret_raw(tup)
         }
-        _ => call.raise(CompatExceptionSpec::Badarg),
+        _ => BifRet::err(BifErr::BadArg),
     }
 }
 
@@ -3129,24 +3187,24 @@ fn re_scan_reductions(run: &RunResult, subject: &[u8], offset: usize) -> u32 {
 }
 
 fn impl_re_run_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    run_single_or_global(call, args, false, false)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    run_single_or_global(env, args, false, false)
 }
 
 fn impl_re_run_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    run_single_or_global(call, args, true, false)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    run_single_or_global(env, args, true, false)
 }
 
 fn impl_re_internal_run_4<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    run_single_or_global(call, args, true, true)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    run_single_or_global(env, args, true, true)
 }
 
 // ============================================================================
@@ -3179,45 +3237,69 @@ struct CoreZlibRes {
     stash: Mutex<Option<Arc<DetachedTermSlab>>>,
 }
 
-fn check_zlib_owner(res: &CoreZlibRes, caller: Option<RawWord>) -> Result<(), CompatExceptionSpec> {
+enum ZlibErr {
+    ErrorName(&'static str),
+}
+
+impl ZlibErr {
+    fn into_ret<'call>(self, env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+        match self {
+            Self::ErrorName(name) => raise_error_name(env, name),
+        }
+    }
+}
+
+fn check_zlib_owner(res: &CoreZlibRes, caller: Option<RawWord>) -> Result<(), ZlibErr> {
     let g = res.owner.lock().unwrap_or_else(|e| e.into_inner());
     if let (Some(owner), Some(c)) = (*g, caller)
         && !owner.is_nil()
         && !c.is_nil()
         && owner != c
     {
-        return Err(CompatExceptionSpec::ErrorName("not_on_controlling_process"));
+        return Err(ZlibErr::ErrorName("not_on_controlling_process"));
     }
     Ok(())
 }
 
+fn zlib_self_pid(env: &CoreBifEnv<'_, '_, '_>) -> Option<RawWord> {
+    (!env.self_pid.is_nil()).then_some(env.self_pid)
+}
+
+fn zlib_chunk_list(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> Result<RawWord, BifErr> {
+    if bytes.is_empty() {
+        Ok(RawWord::nil())
+    } else {
+        let bin = env.alloc_bytes(bytes)?;
+        env.alloc_proper_list(&[bin])
+    }
+}
+
 fn impl_zlib_open_nif_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let owner = call.self_pid();
-    call.return_built(|b| {
-        b.resource(CoreZlibRes {
-            owner: Mutex::new(owner),
-            state: Mutex::new(CoreZlibMode::Uninit),
-            queue: Mutex::new(VecDeque::new()),
-            stash: Mutex::new(None),
-        })
-    })
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let owner = zlib_self_pid(env);
+    let res = env.alloc_resource(CoreZlibRes {
+        owner: Mutex::new(owner),
+        state: Mutex::new(CoreZlibMode::Uninit),
+        queue: Mutex::new(VecDeque::new()),
+        stash: Mutex::new(None),
+    });
+    env.ret_raw(res)
 }
 
 fn impl_zlib_close_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             // `zlib_close`: the caller first, then `not_initialized` once closed.
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             }
             *st = CoreZlibMode::Closed;
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -3225,40 +3307,36 @@ fn impl_zlib_close_nif_1<'call>(
             Ok(())
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_set_controller_nif_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(new_pid) = args
-        .get(1)
-        .filter(|t| t.is_pid())
-        .map(|t| t.bif_val().raw())
-    else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(new_pid) = args.get(1).map(|v| v.raw()).filter(|&w| env.is_pid(w)) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = args.get(0).and_then(|t| {
+    let Some(res) = args.first().and_then(|v| {
         // `zlib_set_controller` checks only the stream and the caller: a
         // closed stream still changes hands.
-        t.with_resource::<CoreZlibRes, _>(|r| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             *r.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_pid);
-            Ok(())
+            Ok::<_, ZlibErr>(())
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
@@ -3267,10 +3345,10 @@ fn impl_zlib_set_stash_nif_2<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let [z_v, term_v] = args else {
-        return BifRet::err(dreamvm_core_bif::BifErr::BadArity);
+        return BifRet::err(BifErr::BadArity);
     };
     let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, term_v.raw()) else {
-        return BifRet::err(dreamvm_core_bif::BifErr::SystemLimit);
+        return BifRet::err(BifErr::SystemLimit);
     };
     let slab = Arc::new(slab);
     let mut out_spec = None;
@@ -3278,9 +3356,9 @@ fn impl_zlib_set_stash_nif_2<'call>(
         let Some(id) =
             dreamvm_core_heap::cold_resources::read_cold_handle_in_heap(&env.ctx.heap, z_v.raw())
         else {
-            return BifRet::err(dreamvm_core_bif::BifErr::BadArg);
+            return BifRet::err(BifErr::BadArg);
         };
-        let caller = (!env.self_pid.is_nil()).then_some(env.self_pid);
+        let caller = zlib_self_pid(env);
         env.resources
             .with_resource::<CoreZlibRes, bool>(id.slot_idx, id.generation, |r| {
                 // `zlib_setStash`: the caller, then `error` over an existing stash.
@@ -3299,28 +3377,22 @@ fn impl_zlib_set_stash_nif_2<'call>(
             .unwrap_or(false)
     };
     if let Some(name) = out_spec {
-        let reason = RawWord::atom(env.atoms.intern(name));
-        return dreamvm_core_bif::compat_v1_shim::raise_cold_raw(
-            dreamvm_core_bif::compat_v1_shim::ExcClass::Error,
-            reason,
-        );
+        return raise_error_name(env, name);
     }
     if ok {
-        BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(
-            dreamvm_core_word::ATOM_OK,
-        )))
+        env.ret_raw(RawWord::atom(dreamvm_core_word::ATOM_OK))
     } else {
-        BifRet::err(dreamvm_core_bif::BifErr::BadArg)
+        BifRet::err(BifErr::BadArg)
     }
 }
 
 fn impl_zlib_clear_stash_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             // `zlib_clearStash` raises `error` when nothing is stashed.
             r.stash
@@ -3328,64 +3400,65 @@ fn impl_zlib_clear_stash_nif_1<'call>(
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .map(drop)
-                .ok_or(CompatExceptionSpec::ErrorName("error"))
+                .ok_or(ZlibErr::ErrorName("error"))
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_get_stash_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
-            Ok(r.stash.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            Ok::<_, ZlibErr>(r.stash.lock().unwrap_or_else(|e| e.into_inner()).clone())
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(Some(slab)) => call.return_built(|b| {
-            let ok = b.atom_str("ok")?;
-            let v = b.rehome_slab(&slab)?;
-            b.tuple(&[ok, v])
-        }),
-        Ok(None) => call.return_atom_str("empty"),
-        Err(spec) => call.raise(spec),
+        Ok(Some(slab)) => {
+            let Ok(v) = slab.copy_into_heap(&mut env.ctx.heap) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            env.ret_ok_tuple(v)
+        }
+        Ok(None) => env.ret_atom_str("empty"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_deflate_init_nif_6<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
     let (Some(level), Some(method), Some(wbits), Some(mem_lvl), Some(strategy)) = (
-        args.get(1).and_then(read_c_int_arg),
-        args.get(2).and_then(read_c_int_arg),
-        args.get(3).and_then(read_c_int_arg),
-        args.get(4).and_then(read_c_int_arg),
-        args.get(5).and_then(read_c_int_arg),
+        args.get(1).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(2).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(3).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(4).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(5).and_then(|v| read_c_int_arg(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(&*st, CoreZlibMode::Uninit) {
-                return Err(CompatExceptionSpec::ErrorName("already_initialized"));
+                return Err(ZlibErr::ErrorName("already_initialized"));
             }
             if method != 8 {
-                return Err(CompatExceptionSpec::ErrorName("stream_error"));
+                return Err(ZlibErr::ErrorName("stream_error"));
             }
             let mode = if wbits < 0 {
                 ZlibMode::Raw
@@ -3399,46 +3472,44 @@ fn impl_zlib_deflate_init_nif_6<'call>(
                     *st = CoreZlibMode::Deflate { mode, enc };
                     Ok("ok")
                 }
-                Err(DeflateInitError::Stream) => {
-                    Err(CompatExceptionSpec::ErrorName("stream_error"))
-                }
+                Err(DeflateInitError::Stream) => Err(ZlibErr::ErrorName("stream_error")),
                 Err(DeflateInitError::Memory) => Ok("mem_error"),
                 Err(DeflateInitError::Version) => Ok("version_error"),
                 Err(DeflateInitError::Other) => Ok("unknown_error"),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(atom) => call.return_atom_str(atom),
-        Err(spec) => call.raise(spec),
+        Ok(atom) => env.ret_atom_str(atom),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_inflate_init_nif_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
     let (Some(wbits), Some(eos_i)) = (
-        args.get(1).and_then(read_c_int_arg),
-        args.get(2).and_then(read_c_int_arg),
+        args.get(1).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(2).and_then(|v| read_c_int_arg(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     let eos_behavior = match eos_i {
         0 => EosBehavior::Error,
         1 => EosBehavior::Reset,
         2 => EosBehavior::Cut,
-        _ => return call.raise(CompatExceptionSpec::Badarg),
+        _ => return BifRet::err(BifErr::BadArg),
     };
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(&*st, CoreZlibMode::Uninit) {
-                return Err(CompatExceptionSpec::ErrorName("already_initialized"));
+                return Err(ZlibErr::ErrorName("already_initialized"));
             }
             match RawInflate::new(wbits) {
                 Ok(dec) => {
@@ -3449,40 +3520,38 @@ fn impl_zlib_inflate_init_nif_3<'call>(
                     };
                     Ok("ok")
                 }
-                Err(InflateInitError::Stream) => {
-                    Err(CompatExceptionSpec::ErrorName("stream_error"))
-                }
+                Err(InflateInitError::Stream) => Err(ZlibErr::ErrorName("stream_error")),
                 Err(InflateInitError::Memory) => Ok("mem_error"),
                 Err(InflateInitError::Version) => Ok("version_error"),
                 Err(InflateInitError::Other) => Ok("unknown_error"),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(atom) => call.return_atom_str(atom),
-        Err(spec) => call.raise(spec),
+        Ok(atom) => env.ret_atom_str(atom),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_enqueue_nif_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(bytes) = args.get(1).and_then(flatten_iodata_ref) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(bytes) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(
                 &*st,
                 CoreZlibMode::Deflate { .. } | CoreZlibMode::Inflate { .. }
             ) {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             }
             if !bytes.is_empty() {
                 r.queue
@@ -3493,43 +3562,43 @@ fn impl_zlib_enqueue_nif_2<'call>(
             Ok(())
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_deflate_nif_4<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     const CHUNK: usize = 8 * 1024;
-    let caller = call.self_pid();
+    let caller = zlib_self_pid(env);
     let (Some(in_c), Some(out_c), Some(flush_i)) = (
-        args.get(1).and_then(read_c_int_arg),
-        args.get(2).and_then(read_c_int_arg),
-        args.get(3).and_then(read_c_int_arg),
+        args.get(1).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(2).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(3).and_then(|v| read_c_int_arg(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     if in_c != CHUNK as c_int || out_c != CHUNK as c_int {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let flush = match flush_i {
         0 => DeflateFlush::None,
         2 => DeflateFlush::Sync,
         3 => DeflateFlush::Full,
         4 => DeflateFlush::Finish,
-        _ => return call.raise(CompatExceptionSpec::ErrorName("stream_error")),
+        _ => return raise_error_name(env, "stream_error"),
     };
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             let mut queue = r.queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut output = vec![0u8; CHUNK];
@@ -3546,7 +3615,7 @@ fn impl_zlib_deflate_nif_4<'call>(
                 let take = avail.len().min(CHUNK - consumed);
                 let step = enc
                     .step(&avail[..take], &mut output[produced..], DeflateFlush::None)
-                    .map_err(|_| CompatExceptionSpec::ErrorName("stream_error"))?;
+                    .map_err(|_| ZlibErr::ErrorName("stream_error"))?;
                 consumed += step.consumed;
                 produced += step.produced;
                 status = step.status;
@@ -3562,72 +3631,72 @@ fn impl_zlib_deflate_nif_4<'call>(
             if status == DeflateStepStatus::Ok && queue.is_empty() && produced < CHUNK {
                 let step = enc
                     .step(&[], &mut output[produced..], flush)
-                    .map_err(|_| CompatExceptionSpec::ErrorName("stream_error"))?;
+                    .map_err(|_| ZlibErr::ErrorName("stream_error"))?;
                 produced += step.produced;
                 status = step.status;
             }
             let queue_rem = !queue.is_empty();
             output.truncate(produced);
             match status {
-                DeflateStepStatus::StreamError => {
-                    Err(CompatExceptionSpec::ErrorName("stream_error"))
-                }
-                DeflateStepStatus::DataError => Err(CompatExceptionSpec::ErrorName("data_error")),
+                DeflateStepStatus::StreamError => Err(ZlibErr::ErrorName("stream_error")),
+                DeflateStepStatus::DataError => Err(ZlibErr::ErrorName("data_error")),
                 DeflateStepStatus::MemoryError => Ok(Err("mem_error")),
                 DeflateStepStatus::VersionError => Ok(Err("version_error")),
                 DeflateStepStatus::Errno | DeflateStepStatus::Other => Ok(Err("unknown_error")),
                 _ if consumed == 0 && produced == 0 && queue_rem => {
-                    Err(CompatExceptionSpec::ErrorName("data_error"))
+                    Err(ZlibErr::ErrorName("data_error"))
                 }
                 _ => Ok(Ok((!queue_rem && produced < CHUNK, output))),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(Ok((finished, bytes))) => call.return_built(|b| {
-            let tag = b.atom_str(if finished { "finished" } else { "continue" })?;
-            let chunks = if bytes.is_empty() {
-                b.proper_list(&[])?
-            } else {
-                let bin = b.bytes(&bytes)?;
-                b.proper_list(&[bin])?
+        Ok(Ok((finished, bytes))) => {
+            let tag =
+                RawWord::atom(
+                    env.atoms
+                        .intern(if finished { "finished" } else { "continue" }),
+                );
+            let Ok(chunks) = zlib_chunk_list(env, &bytes) else {
+                return BifRet::err(BifErr::SystemLimit);
             };
-            b.tuple(&[tag, chunks])
-        }),
-        Ok(Err(atom)) => call.return_atom_str(atom),
-        Err(spec) => call.raise(spec),
+            let tup = env.ctx.heap.alloc_tuple2(tag, chunks);
+            env.ret_raw(tup)
+        }
+        Ok(Err(atom)) => env.ret_atom_str(atom),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_inflate_nif_4<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
     const IN_CHUNK: usize = 8 * 1024;
     const OUT_CHUNK: usize = 16 * 1024;
-    let caller = call.self_pid();
+    let caller = zlib_self_pid(env);
     let (Some(in_c), Some(out_c), Some(flush_i)) = (
-        args.get(1).and_then(read_c_int_arg),
-        args.get(2).and_then(read_c_int_arg),
-        args.get(3).and_then(read_c_int_arg),
+        args.get(1).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(2).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(3).and_then(|v| read_c_int_arg(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     if in_c != IN_CHUNK as c_int || out_c != OUT_CHUNK as c_int {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     if flush_i != 0 {
-        return call.raise(CompatExceptionSpec::ErrorName("stream_error"));
+        return raise_error_name(env, "stream_error");
     }
     enum InfOut {
         Chunk(bool, Vec<u8>),
         NeedDict(u32, Vec<u8>),
         Atom(&'static str),
     }
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate {
@@ -3637,17 +3706,17 @@ fn impl_zlib_inflate_nif_4<'call>(
                 ..
             } = &mut *st
             else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             let mut queue = r.queue.lock().unwrap_or_else(|e| e.into_inner());
             if *eos && !queue.is_empty() {
                 match eos_behavior {
                     EosBehavior::Error => {
-                        return Err(CompatExceptionSpec::ErrorName("data_error"));
+                        return Err(ZlibErr::ErrorName("data_error"));
                     }
                     EosBehavior::Reset => {
                         if dec.reset() != InflateStatus::Ok {
-                            return Err(CompatExceptionSpec::ErrorName("stream_error"));
+                            return Err(ZlibErr::ErrorName("stream_error"));
                         }
                         *eos = false;
                     }
@@ -3669,7 +3738,7 @@ fn impl_zlib_inflate_nif_4<'call>(
                 let take = avail.len().min(IN_CHUNK - consumed);
                 let step = dec
                     .step(&avail[..take], &mut output[produced..])
-                    .map_err(|_| CompatExceptionSpec::ErrorName("stream_error"))?;
+                    .map_err(|_| ZlibErr::ErrorName("stream_error"))?;
                 consumed += step.consumed;
                 produced += step.produced;
                 status = step.status;
@@ -3686,7 +3755,7 @@ fn impl_zlib_inflate_nif_4<'call>(
             if status == InflateStatus::Ok && queue.is_empty() && produced < OUT_CHUNK {
                 let step = dec
                     .step(&[], &mut output[produced..])
-                    .map_err(|_| CompatExceptionSpec::ErrorName("stream_error"))?;
+                    .map_err(|_| ZlibErr::ErrorName("stream_error"))?;
                 produced += step.produced;
                 status = step.status;
                 adler = step.adler;
@@ -3697,59 +3766,59 @@ fn impl_zlib_inflate_nif_4<'call>(
             let queue_rem = !queue.is_empty();
             output.truncate(produced);
             match status {
-                InflateStatus::StreamError => Err(CompatExceptionSpec::ErrorName("stream_error")),
-                InflateStatus::DataError => Err(CompatExceptionSpec::ErrorName("data_error")),
+                InflateStatus::StreamError => Err(ZlibErr::ErrorName("stream_error")),
+                InflateStatus::DataError => Err(ZlibErr::ErrorName("data_error")),
                 InflateStatus::MemoryError => Ok(InfOut::Atom("mem_error")),
                 InflateStatus::VersionError => Ok(InfOut::Atom("version_error")),
                 InflateStatus::Errno | InflateStatus::Other => Ok(InfOut::Atom("unknown_error")),
                 _ if consumed == 0 && produced == 0 && queue_rem => {
-                    Err(CompatExceptionSpec::ErrorName("data_error"))
+                    Err(ZlibErr::ErrorName("data_error"))
                 }
                 InflateStatus::NeedDictionary => Ok(InfOut::NeedDict(adler, output)),
                 _ => Ok(InfOut::Chunk(!queue_rem && produced < OUT_CHUNK, output)),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(InfOut::Chunk(finished, bytes)) => call.return_built(|b| {
-            let tag = b.atom_str(if finished { "finished" } else { "continue" })?;
-            let chunks = if bytes.is_empty() {
-                b.proper_list(&[])?
-            } else {
-                let bin = b.bytes(&bytes)?;
-                b.proper_list(&[bin])?
+        Ok(InfOut::Chunk(finished, bytes)) => {
+            let tag =
+                RawWord::atom(
+                    env.atoms
+                        .intern(if finished { "finished" } else { "continue" }),
+                );
+            let Ok(chunks) = zlib_chunk_list(env, &bytes) else {
+                return BifRet::err(BifErr::SystemLimit);
             };
-            b.tuple(&[tag, chunks])
-        }),
-        Ok(InfOut::NeedDict(adler, bytes)) => call.return_built(|b| {
-            let tag = b.atom_str("need_dictionary")?;
-            let ad = b.u64(u64::from(adler))?;
-            let chunks = if bytes.is_empty() {
-                b.proper_list(&[])?
-            } else {
-                let bin = b.bytes(&bytes)?;
-                b.proper_list(&[bin])?
+            let tup = env.ctx.heap.alloc_tuple2(tag, chunks);
+            env.ret_raw(tup)
+        }
+        Ok(InfOut::NeedDict(adler, bytes)) => {
+            let tag = RawWord::atom(env.atoms.intern("need_dictionary"));
+            let ad = env.alloc_u64(u64::from(adler));
+            let Ok(chunks) = zlib_chunk_list(env, &bytes) else {
+                return BifRet::err(BifErr::SystemLimit);
             };
-            b.tuple(&[tag, ad, chunks])
-        }),
-        Ok(InfOut::Atom(a)) => call.return_atom_str(a),
-        Err(spec) => call.raise(spec),
+            let tup = env.ctx.heap.alloc_tuple(&[tag, ad, chunks]);
+            env.ret_raw(tup)
+        }
+        Ok(InfOut::Atom(a)) => env.ret_atom_str(a),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_deflate_end_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(&*st, CoreZlibMode::Deflate { .. }) {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             }
             let CoreZlibMode::Deflate { enc, .. } =
                 std::mem::replace(&mut *st, CoreZlibMode::Uninit)
@@ -3760,119 +3829,116 @@ fn impl_zlib_deflate_end_nif_1<'call>(
             // zlib's `deflateEnd` reports a stream freed before it finished as
             // `Z_DATA_ERROR`, which `zlib_nif.c` raises as `data_error`.
             match enc.end() {
-                DeflateStepStatus::DataError => Err(CompatExceptionSpec::ErrorName("data_error")),
-                DeflateStepStatus::StreamError => {
-                    Err(CompatExceptionSpec::ErrorName("stream_error"))
-                }
+                DeflateStepStatus::DataError => Err(ZlibErr::ErrorName("data_error")),
+                DeflateStepStatus::StreamError => Err(ZlibErr::ErrorName("stream_error")),
                 _ => Ok(()),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_inflate_end_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { eos, .. } = &*st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             let was_eos = *eos;
             *st = CoreZlibMode::Uninit;
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
             if !was_eos {
-                return Err(CompatExceptionSpec::ErrorName("data_error"));
+                return Err(ZlibErr::ErrorName("data_error"));
             }
             Ok(())
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_deflate_reset_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            enc.reset()
-                .map_err(|_| CompatExceptionSpec::ErrorName("stream_error"))
+            enc.reset().map_err(|_| ZlibErr::ErrorName("stream_error"))
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_inflate_reset_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { dec, eos, .. } = &mut *st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
             *eos = false;
             if dec.reset() == InflateStatus::Ok {
                 Ok(())
             } else {
-                Err(CompatExceptionSpec::ErrorName("stream_error"))
+                Err(ZlibErr::ErrorName("stream_error"))
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => call.return_atom_str("ok"),
-        Err(spec) => call.raise(spec),
+        Ok(()) => env.ret_atom_str("ok"),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_deflate_set_dict_nif_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(dict) = args.get(1).and_then(flatten_iodata_ref) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(dict) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { mode, enc } = &mut *st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             match enc.set_dictionary(&dict) {
                 DeflateStepStatus::Ok => {
@@ -3886,61 +3952,64 @@ fn impl_zlib_deflate_set_dict_nif_2<'call>(
                     Ok(Ok(out_adler))
                 }
                 DeflateStepStatus::MemoryError => Ok(Err("mem_error")),
-                _ => Err(CompatExceptionSpec::ErrorName("stream_error")),
+                _ => Err(ZlibErr::ErrorName("stream_error")),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(Ok(adler)) => call.return_u64(u64::from(adler)),
-        Ok(Err(atom)) => call.return_atom_str(atom),
-        Err(spec) => call.raise(spec),
+        Ok(Ok(adler)) => {
+            let w = env.alloc_u64(u64::from(adler));
+            env.ret_raw(w)
+        }
+        Ok(Err(atom)) => env.ret_atom_str(atom),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_inflate_set_dict_nif_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(dict) = args.get(1).and_then(flatten_iodata_ref) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(dict) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { dec, .. } = &mut *st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             match dec.set_dictionary(&dict) {
                 InflateStatus::Ok => Ok("ok"),
                 InflateStatus::MemoryError => Ok("mem_error"),
-                InflateStatus::DataError => Err(CompatExceptionSpec::ErrorName("data_error")),
-                _ => Err(CompatExceptionSpec::ErrorName("stream_error")),
+                InflateStatus::DataError => Err(ZlibErr::ErrorName("data_error")),
+                _ => Err(ZlibErr::ErrorName("stream_error")),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(atom) => call.return_atom_str(atom),
-        Err(spec) => call.raise(spec),
+        Ok(atom) => env.ret_atom_str(atom),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_inflate_get_dict_nif_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { dec, .. } = &mut *st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             let mut bytes = vec![0u8; 32 * 1024];
             let window: &mut [u8; 32 * 1024] = bytes
@@ -3953,54 +4022,52 @@ fn impl_zlib_inflate_get_dict_nif_1<'call>(
                     Ok(Ok(bytes))
                 }
                 Err(InflateStatus::MemoryError) => Ok(Err("mem_error")),
-                Err(InflateStatus::DataError) => Err(CompatExceptionSpec::ErrorName("data_error")),
-                Err(InflateStatus::StreamError) => {
-                    Err(CompatExceptionSpec::ErrorName("stream_error"))
-                }
+                Err(InflateStatus::DataError) => Err(ZlibErr::ErrorName("data_error")),
+                Err(InflateStatus::StreamError) => Err(ZlibErr::ErrorName("stream_error")),
                 Err(_) => Ok(Err("unknown_error")),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(Ok(bytes)) => call.return_bytes(&bytes),
-        Ok(Err(atom)) => call.return_atom_str(atom),
-        Err(spec) => call.raise(spec),
+        Ok(Ok(bytes)) => env.ret_bytes(&bytes),
+        Ok(Err(atom)) => env.ret_atom_str(atom),
+        Err(e) => e.into_ret(env),
     }
 }
 
 fn impl_zlib_deflate_params_nif_3<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let caller = call.self_pid();
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let caller = zlib_self_pid(env);
     let (Some(level), Some(strategy)) = (
-        args.get(1).and_then(read_c_int_arg),
-        args.get(2).and_then(read_c_int_arg),
+        args.get(1).and_then(|v| read_c_int_arg(env, v.raw())),
+        args.get(2).and_then(|v| read_c_int_arg(env, v.raw())),
     ) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(res) = args.get(0).and_then(|t| {
-        t.with_resource::<CoreZlibRes, _>(|r| {
+    let Some(res) = args.first().and_then(|v| {
+        env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
-                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
+                return Err(ZlibErr::ErrorName("not_initialized"));
             };
             match enc.params(level, strategy) {
                 DeflateStepStatus::Ok => Ok("ok"),
                 DeflateStepStatus::Buffer => Ok("buf_error"),
                 DeflateStepStatus::MemoryError => Ok("mem_error"),
-                _ => Err(CompatExceptionSpec::ErrorName("stream_error")),
+                _ => Err(ZlibErr::ErrorName("stream_error")),
             }
         })
     }) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(atom) => call.return_atom_str(atom),
-        Err(spec) => call.raise(spec),
+        Ok(atom) => env.ret_atom_str(atom),
+        Err(e) => e.into_ret(env),
     }
 }
 
@@ -4009,94 +4076,97 @@ fn impl_zlib_deflate_params_nif_3<'call>(
 // ============================================================================
 
 fn impl_erts_beamfile_chunk_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(beam_val) = args.raw_arg(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [beam_v, id_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
+    let beam_raw = beam_v.raw();
     let chunk_range = {
-        let Some(bytes) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
-            return call.raise(CompatExceptionSpec::Badarg);
+        let Some(bytes) = env.as_aligned_bytes(beam_raw) else {
+            return BifRet::err(BifErr::BadArg);
         };
-        let Some(id_elems) = args
-            .get(1)
-            .and_then(|t| {
-                t.try_fold_list(Vec::with_capacity(4), |mut acc, item| {
-                    if acc.len() >= 4 {
-                        return Err(());
-                    }
-                    let b = item.as_i64().and_then(|v| u8::try_from(v).ok()).ok_or(())?;
-                    acc.push(b);
-                    Ok(acc)
-                })
-                .ok()
-                .flatten()
+        let Some(id_elems) = env
+            .try_fold_list(id_v.raw(), Vec::with_capacity(4), |mut acc, item| {
+                if acc.len() >= 4 {
+                    return Err(());
+                }
+                let b = env
+                    .as_i64(item)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or(())?;
+                acc.push(b);
+                Ok(acc)
             })
+            .ok()
+            .flatten()
             .filter(|v| v.len() == 4)
         else {
-            return call.raise(CompatExceptionSpec::Badarg);
+            return BifRet::err(BifErr::BadArg);
         };
         let chunk_id: [u8; 4] = [id_elems[0], id_elems[1], id_elems[2], id_elems[3]];
         let Ok(beam) = erly_beam_format::ParsedBeam::parse(&bytes) else {
             drop(bytes);
-            return call.return_atom_str("undefined");
+            return env.ret_atom_str("undefined");
         };
         match beam.chunk(&chunk_id) {
             Some(raw) if !raw.data.is_empty() => {
                 let Some(range) = bytes.subslice_range(raw.data) else {
                     let copied = raw.data.to_vec();
                     drop(bytes);
-                    return call.return_bytes(&copied);
+                    return env.ret_bytes(&copied);
                 };
                 range
             }
             _ => {
                 drop(bytes);
-                return call.return_atom_str("undefined");
+                return env.ret_atom_str("undefined");
             }
         }
     };
-    call.return_built(|b| {
-        b.extract_otp_sub_binary(
-            dreamvm_core_bif::compat_v1_shim::CompatBuilt::from_bif_val(beam_val),
-            chunk_range.start,
-            chunk_range.end.saturating_sub(chunk_range.start),
-        )
-    })
+    match env.alloc_extract_otp_sub_binary(
+        beam_raw,
+        chunk_range.start,
+        chunk_range.end.saturating_sub(chunk_range.start),
+    ) {
+        Ok(w) => env.ret_raw(w),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 fn impl_erts_beamfile_module_md5_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(bytes) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(bytes) = args.first().and_then(|v| env.as_aligned_bytes(v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
     match dreamvm_core_code::beam_loader::beamfile_module_md5(&bytes) {
-        Ok(md5) => call.return_bytes(&md5),
-        Err(_) => call.return_atom_str("undefined"),
+        Ok(md5) => env.ret_bytes(&md5),
+        Err(_) => env.ret_atom_str("undefined"),
     }
 }
 
 fn impl_erts_get_creation_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_i64(0)
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    env.ret_raw(RawWord::small(0))
 }
 
 fn impl_erlang_pre_loaded_0<'call>(
-    call: &mut CompatNativeCall<'call>,
-    _args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    call.return_built(|b| {
-        let mut items = Vec::with_capacity(dreamvm_core_code::OTP_PRELOADED_MODULES.len());
-        for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
-            items.push(b.atom_str(name)?);
-        }
-        b.proper_list(&items)
-    })
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let items: Vec<RawWord> = dreamvm_core_code::OTP_PRELOADED_MODULES
+        .iter()
+        .map(|&name| RawWord::atom(env.atoms.intern(name)))
+        .collect();
+    match env.alloc_proper_list(&items) {
+        Ok(list) => env.ret_raw(list),
+        Err(e) => BifRet::err(e),
+    }
 }
 
 fn build_core_packet_value<'call>(
@@ -4237,7 +4307,7 @@ macro_rules! register_erl_cbif {
             env: &mut CoreBifEnv<'_, 'call, '_>,
             args: &[BifVal<'call>],
         ) -> BifRet<'call> {
-            dispatch_v1_as_core_bif(env, args, CompatV1BifKind::Stateless($impl_fn), None)
+            $impl_fn(env, args)
         }
 
         inventory::submit! {
@@ -4266,7 +4336,7 @@ macro_rules! register_erl_process_cbif {
             env: &mut CoreBifEnv<'_, 'call, '_>,
             args: &[BifVal<'call>],
         ) -> BifRet<'call> {
-            dispatch_v1_as_core_bif(env, args, CompatV1BifKind::Process($impl_fn), None)
+            $impl_fn(env, args)
         }
 
         inventory::submit! {
