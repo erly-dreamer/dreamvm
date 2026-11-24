@@ -1,7 +1,7 @@
 //! Recursive calls preserve the original argument across resident construction and collection.
 
 use dreamvm::{CodePath, Vm};
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
@@ -12,7 +12,7 @@ fn check(len: i64) {
         otp.ebin_dirs().expect("pinned OTP code path"),
     ));
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("jit_heap_exit_call_args"),
+        dreamvm_test_support::fixtures::fixture_bytes("jit_heap_exit_call_args"),
         "jit_heap_exit_call_args",
     )
     .expect("jit_heap_exit_call_args.beam must load");

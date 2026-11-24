@@ -34,7 +34,7 @@ use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{ATOM_ERROR, AtomTable};
-use dreamvm_test_toolchain::{OtpOracleOutcome, OtpOraclePool};
+use dreamvm_test::toolchain::{OtpOracleOutcome, OtpOraclePool};
 use erly_etf::{BigInt, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
 

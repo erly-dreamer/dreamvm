@@ -73,7 +73,7 @@ impl HandleCall<GetReq> for CounterSvc {
 fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
     let cfg = VmConfig::new()
         .thread_ceiling(1)
-        .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes("fiber_beam_math").to_vec());
+        .with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes("fiber_beam_math").to_vec());
 
     let vm = Vm::start_blocking(cfg).expect("start VM");
     let node = vm.node();

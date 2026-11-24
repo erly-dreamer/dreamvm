@@ -115,12 +115,12 @@ impl GenServer for CounterServer {
 }
 
 fn boot() -> Vm {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
             .with_beam_bytes(
-                dreamvm_test_fixtures::fixture_bytes("raw_gen_server_contract").to_vec(),
+                dreamvm_test_support::fixtures::fixture_bytes("raw_gen_server_contract").to_vec(),
             ),
     )
     .expect("VM boots with OTP on the code path")

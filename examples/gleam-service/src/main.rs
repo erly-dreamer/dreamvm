@@ -171,7 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     #[test]
     fn gleam_application_owns_its_rust_service_and_start_errors() {
-        let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover().unwrap();
         super::run(otp.root().to_path_buf()).unwrap();
     }
 }

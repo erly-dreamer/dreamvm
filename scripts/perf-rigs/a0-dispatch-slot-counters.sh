@@ -33,7 +33,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-FIX="$ROOT/crates/dreamvm-test-fixtures/fixtures"
+FIX="$ROOT/crates/dreamvm-test-support/fixtures"
 BIN="${BIN:?set BIN to the JIT-enabled release dreamvm}"
 NOJIT_BIN="${NOJIT_BIN:-}"
 N="${N:-5000000}"

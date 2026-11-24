@@ -21,7 +21,7 @@ use crate::support;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
 
@@ -141,8 +141,11 @@ fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
         support::executable_tempfile("file-device-cwd-visibility", ".escript", VISIBILITY_DRIVER);
     let flip_dir = support::tempdir("file-device-cwd-flip");
     let flip_beam = flip_dir.join("d1c_stub.beam");
-    std::fs::write(&flip_beam, dreamvm_test_fixtures::fixture_bytes("d1c_stub"))
-        .expect("write code-index flip fixture");
+    std::fs::write(
+        &flip_beam,
+        dreamvm_test_support::fixtures::fixture_bytes("d1c_stub"),
+    )
+    .expect("write code-index flip fixture");
     let flip_root = flip_beam.with_extension("");
 
     let oracle_visibility = support::run_bounded(

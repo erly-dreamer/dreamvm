@@ -30,7 +30,7 @@ fn compare_entry(entry: &str) {
     let directory = support::tempdir("max-heap-flag");
     std::fs::write(
         directory.join(format!("{MODULE}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(MODULE),
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
     )
     .expect("stage the committed max_heap_size_flag fixture");
     // `report` needs the logger, so both engines boot the ordinary node.

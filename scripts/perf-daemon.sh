@@ -40,7 +40,7 @@ cd "$ROOT"
 
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
-FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
+FIXTURES="$ROOT/crates/dreamvm-test-support/fixtures"
 S_LEVELS="${S_LEVELS:-1 2 4}"
 
 # Defaults sized so no row trips the boot-share flag behind the `erl`

@@ -30,7 +30,7 @@ struct LoggerOracleEntry {
 
 #[derive(Debug, serde::Deserialize)]
 struct LoggerOracleFile {
-    provenance: dreamvm_test_harness::OracleProvenance,
+    provenance: dreamvm_test::harness::OracleProvenance,
     entries: Vec<LoggerOracleEntry>,
 }
 

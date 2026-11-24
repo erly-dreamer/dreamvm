@@ -10,12 +10,12 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::time::Duration;
 
-use erly_dist::pool::tokio::{
+use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
+use erly_dist_pool_tokio::{
     ConnectError, LocalCaller, PeerState, Pool, PoolConfig, PoolEvent, PoolLayout, ReconnectPolicy,
 };
-use erly_dist::tokio::{ConnectOptions, TcpDistConnection};
-use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
-use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
+use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist_tokio::{ConnectOptions, TcpDistConnection};
 use erly_symbols::NodeName;
 
 const TIMEOUT: Duration = Duration::from_secs(15);

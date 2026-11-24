@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
 const EXPECTED: &str = "[{schedulers,1},{garbage_collect,true},{check_process_code,true}]";
@@ -54,7 +54,7 @@ fn public_system_tasks_complete_for_every_visible_process() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("system_task_liveness");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("system_task_liveness");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
     let oracle = support::run_bounded(otp_command(&otp, fixture_dir), WALL);

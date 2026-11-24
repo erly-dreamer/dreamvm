@@ -11,12 +11,12 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use erly_dist::pool::blocking::Pool;
-use erly_dist::pool::blocking::{
+use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_local_caller};
+use erly_dist_pool_blocking::Pool;
+use erly_dist_pool_blocking::{
     ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerState, PoolConfig,
     PoolError, PoolEvent, ReconnectPolicy, SkipReason,
 };
-use erly_otp_harness::mock::{MockAdapter, mock_local_caller};
 use erly_symbols::NodeName;
 
 /// How long to wait for a worker to deliver an event.

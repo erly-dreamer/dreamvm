@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 mod harness;
 
 use dreamvm_acceptance::prerequisite::unavailable;
-use dreamvm_test_toolchain::free_port;
+use dreamvm_test::toolchain::free_port;
 
 struct TempProject(tempfile::TempDir);
 

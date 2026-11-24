@@ -8,7 +8,7 @@
 //! observable effects: boot completion, a remote file-server monitor, and a
 //! child `io:format` line arriving on the master's stdout.
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
@@ -319,7 +319,7 @@ fn erl_master_relays_work_through_a_custom_epmd_module_like_otp() {
     let directory = support::tempdir("master-custom-epmd");
     std::fs::write(
         directory.join("address_resolver_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("address_resolver_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("address_resolver_probe"),
     )
     .expect("write resolver probe");
 

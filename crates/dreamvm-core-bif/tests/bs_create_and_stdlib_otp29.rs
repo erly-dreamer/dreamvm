@@ -33,7 +33,7 @@ use dreamvm_core_word::{
 static BINARY_ACCOUNTING_GUARD: Mutex<()> = Mutex::new(());
 
 fn run_erl(expr: &str) -> String {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

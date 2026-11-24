@@ -64,7 +64,7 @@ fn dream_socket_structured_ip_options_match_otp() {
     let script = dir.join("driver.escript");
     // Both engines load this exact pinned BEAM body without compiling source.
     let mut bytes = b"#!/usr/bin/env escript\n%%\n%%! -noshell +S 2\n".to_vec();
-    bytes.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+    bytes.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
         "dream_socket_ip_structured_opts_probe",
     ));
     std::fs::write(&script, bytes).expect("write compiled structured IP option driver");

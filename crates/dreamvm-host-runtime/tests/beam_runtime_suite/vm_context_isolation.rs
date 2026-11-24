@@ -32,7 +32,7 @@ fn start(otp_lib: &std::path::Path, seed: &str) -> Vm {
 
 #[test]
 fn each_vm_owns_its_environment_and_hands_it_to_children() {
-    let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() else {
+    let Ok(otp) = dreamvm_test::toolchain::OtpInstallation::discover() else {
         eprintln!("skip: no OTP installation");
         return;
     };

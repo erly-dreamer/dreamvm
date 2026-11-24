@@ -155,7 +155,7 @@ fn purge_module_kill_phase_matches_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("purge_live_frame");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("purge_live_frame");
     let dir = fixture
         .parent()
         .expect("purge_live_frame fixture must have a parent");

@@ -101,7 +101,7 @@ bash "$repo_root/scripts/invalidate-relocated-cargo-package.sh" \
     "$slot_dir/Cargo.toml" \
     "$slot_target" \
     "$pending_relocation" \
-    dreamvm-test-fixtures
+    dreamvm-test-support
 
 # btrfs reflink seeding: a freshly-pruned slot target cold-builds 40-60G.
 # The host FS is btrfs, so seed an EMPTY slot target from the main
@@ -121,7 +121,7 @@ if [[ -z "$slot_artifact" && -d "$main_target/debug" ]]; then
     : >"$pending_relocation"
     if cp --reflink=always -a "$main_target/." "$slot_target/" 2>/dev/null; then
         echo "slot $slot: target reflink-seeded from main's warm cache"
-        # `dreamvm-test-fixtures` embeds CARGO_MANIFEST_DIR in its ordinary
+        # `dreamvm-test-support` embeds CARGO_MANIFEST_DIR in its ordinary
         # library artifact so fixture_path() can locate committed files.
         # Cargo's package fingerprint does not make that artifact miss after a
         # target is copied to a different worktree (or restored from another
@@ -136,8 +136,8 @@ if [[ -z "$slot_artifact" && -d "$main_target/debug" ]]; then
             "$slot_dir/Cargo.toml" \
             "$slot_target" \
             "$pending_relocation" \
-            dreamvm-test-fixtures
-        echo "slot $slot: invalidated relocated dreamvm-test-fixtures cache"
+            dreamvm-test-support
+        echo "slot $slot: invalidated relocated dreamvm-test-support cache"
     else
         # Not btrfs / cross-device: skip loudly rather than fall back to a
         # full physical copy (that would be slower than the cold build it

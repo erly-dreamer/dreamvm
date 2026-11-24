@@ -404,7 +404,7 @@ cross_loop(K, Seed, Acc) ->
     std::fs::write(&worker_path, jit_worker_src).unwrap();
     std::fs::write(&suite_path, jit_suite_src).unwrap();
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -546,7 +546,7 @@ overflow_guard_and_body(MaxSmall) ->
 
     let erl_path = scratch_dir.join("c10_loop.erl");
     std::fs::write(&erl_path, loop_src).unwrap();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -769,7 +769,7 @@ cross_node_pid_sort_tags() ->
     std::fs::write(&callee_path, callee_src).unwrap();
     std::fs::write(&suite_path, suite_src).unwrap();
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -1001,7 +1001,7 @@ run_all() ->
     let erl_path = scratch_dir.join("r2_guard_ssa.erl");
     std::fs::write(&erl_path, src).unwrap();
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -1147,7 +1147,7 @@ safe_all() ->
     let erl_path = scratch_dir.join("r2_large_try.erl");
     std::fs::write(&erl_path, src).unwrap();
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

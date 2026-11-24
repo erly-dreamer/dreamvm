@@ -1,5 +1,5 @@
 #!/usr/bin/env escript
-%%! -noshell +S 1 -pz crates/dreamvm-test-fixtures/fixtures
+%%! -noshell +S 1 -pz crates/dreamvm-test-support/fixtures
 %% Normal value-expression consumer for the committed compare.beam fixture.
 %% Append the fixture path after OTP libraries: this fixture includes
 %% global.beam and must not shadow OTP's kernel global module.

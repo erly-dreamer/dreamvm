@@ -13,7 +13,7 @@
 #[allow(unused_imports)]
 use crate::support;
 
-use dreamvm_test_toolchain::{OtpInstallation, SpawnedEpmd};
+use dreamvm_test::toolchain::{OtpInstallation, SpawnedEpmd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;

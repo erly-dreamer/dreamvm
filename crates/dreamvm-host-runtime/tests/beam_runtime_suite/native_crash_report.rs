@@ -125,7 +125,7 @@ fn application_dir() -> tempfile::TempDir {
     std::fs::create_dir_all(&ebin).expect("create ebin");
     std::fs::write(
         ebin.join(format!("{APPLICATION}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(APPLICATION),
+        dreamvm_test_support::fixtures::fixture_bytes(APPLICATION),
     )
     .expect("write the application module");
     std::fs::write(
@@ -142,7 +142,7 @@ fn application_dir() -> tempfile::TempDir {
 
 /// What `check` returns under pinned `erl`, printed with `~0p`.
 fn otp_reference(check: &str) -> String {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = application_dir();
     let oracle = std::process::Command::new(otp.executable("erl").expect("pinned erl"))
         .args(["-noshell", "-pa"])
@@ -197,7 +197,7 @@ fn assert_like_otp(check: &str) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     STARTED.store(0, Ordering::SeqCst);
     DROPPED.store(0, Ordering::SeqCst);
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = application_dir();
     let vm = boot(&otp.root().join("lib"), dir.path());
     let outcome: OwnedTerm =

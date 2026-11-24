@@ -17,7 +17,7 @@ use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::region::{RegionOwner, TurnRead};
 use dreamvm_core_word::{ATOM_OK, ATOM_TRUE, AtomTable, RawWord, TAG_CONS};
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 fn run_erl_eval(otp: &OtpInstallation, expr: &str) -> String {
     let erl = otp.executable("erl").expect("erl executable");

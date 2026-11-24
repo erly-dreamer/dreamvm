@@ -5,7 +5,7 @@
 //! callback wait and retained export-argument span on resumption.
 
 use dreamvm::{CodePath, Vm};
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
@@ -19,11 +19,14 @@ fn ets_foldl_zero_timeout_callback_returns_each_value() {
 
     // lists.beam is needed for lists:seq/2 and lists:foreach/2 called from
     // fold_with_after_zero/0 during table setup.
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"), "lists")
-        .expect("otp/lists must load");
+    vm.load_bytes(
+        dreamvm_test_support::fixtures::fixture_bytes("otp/lists"),
+        "lists",
+    )
+    .expect("otp/lists must load");
 
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("ets_foldl_receive_park_test"),
+        dreamvm_test_support::fixtures::fixture_bytes("ets_foldl_receive_park_test"),
         "ets_foldl_receive_park_test",
     )
     .expect("ets_foldl_receive_park_test.beam must load");

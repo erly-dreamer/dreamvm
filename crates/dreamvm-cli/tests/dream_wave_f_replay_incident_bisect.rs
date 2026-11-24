@@ -115,7 +115,7 @@ dap_spawning_entry() ->
 "#;
 
 fn compile_erl_to_dir(erl_src: &str, mod_name: &str, out_dir: &Path) -> std::path::PathBuf {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     std::fs::create_dir_all(out_dir).expect("mkdir");
     let erl_path = out_dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, erl_src).expect("write erl");

@@ -389,8 +389,8 @@ fn run_gleeunit(
             project.display()
         ));
     }
-    let gleam = dreamvm_test_toolchain::gleam_executable().map_err(|e| e.to_string())?;
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
+    let gleam = dreamvm_test::toolchain::gleam_executable().map_err(|e| e.to_string())?;
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
 
     // A home and cache inside the work tree: `gleam` writes package caches, and
     // a shared one would let two engines -- or two packages -- interfere.
@@ -577,7 +577,7 @@ fn cross_exunit_mix(
         ));
     }
     let elixir =
-        dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+        dreamvm_test::toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
     fetch_package_deps(package, &project, &elixir)?;
 
     // Precompile under both engines
@@ -686,8 +686,8 @@ fn cross_gleeunit(
             project.display()
         ));
     }
-    let gleam = dreamvm_test_toolchain::gleam_executable().map_err(|e| e.to_string())?;
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
+    let gleam = dreamvm_test::toolchain::gleam_executable().map_err(|e| e.to_string())?;
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
 
     let home = project.join(".dream-home");
     let cache = project.join(".dream-cache");
@@ -869,7 +869,7 @@ fn run_exunit_mix(
         ));
     }
     let elixir =
-        dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+        dreamvm_test::toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
 
     fetch_package_deps(package, &project, &elixir)?;
 
@@ -924,7 +924,7 @@ fn record_exunit_mix(
     root: &Path,
     package: &Package,
     project: &Path,
-    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    elixir: &dreamvm_test::toolchain::ElixirInstallation,
     selector: Option<&str>,
 ) -> Result<(), String> {
     let files = match selector {
@@ -1071,7 +1071,7 @@ pub(crate) fn run_package_file(
     root: &Path,
     package: &Package,
     project: &Path,
-    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    elixir: &dreamvm_test::toolchain::ElixirInstallation,
     compile_engine: &str,
     run_engine: &str,
     file: &str,
@@ -1133,7 +1133,7 @@ pub(crate) fn run_package_file(
 pub(crate) fn fetch_package_deps(
     package: &Package,
     project: &Path,
-    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    elixir: &dreamvm_test::toolchain::ElixirInstallation,
 ) -> Result<(), String> {
     let deps = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?)
         .arg("deps.get")
@@ -1182,7 +1182,7 @@ pub(crate) fn compile_package(
     root: &Path,
     package: &Package,
     project: &Path,
-    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    elixir: &dreamvm_test::toolchain::ElixirInstallation,
     engine: &str,
 ) -> Result<(), String> {
     let mut command = if engine == "cbeam" {
@@ -1241,7 +1241,7 @@ fn record_one_file(
     root: &Path,
     package: &Package,
     project: &Path,
-    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    elixir: &dreamvm_test::toolchain::ElixirInstallation,
     file: &str,
 ) -> Result<(), String> {
     let (otp, otp_took) = run_package_file(root, package, project, elixir, "cbeam", "cbeam", file)?;

@@ -73,8 +73,8 @@ impl Drop for Scratch {
     }
 }
 
-fn otp() -> dreamvm_test_toolchain::OtpInstallation {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+fn otp() -> dreamvm_test::toolchain::OtpInstallation {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -131,7 +131,7 @@ fn otp_outcomes(module: &str, code_dir: &Path, cases: &[(String, String)]) -> Ve
     ]);
     cmd.arg(code_dir);
     cmd.args(["-eval", &eval]);
-    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(60));
+    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(60));
     assert!(
         out.status.success(),
         "pinned OTP probe failed: stdout={} stderr={}",

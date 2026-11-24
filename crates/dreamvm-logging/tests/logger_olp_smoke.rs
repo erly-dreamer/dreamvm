@@ -31,12 +31,15 @@ fn run_probe(fun_name: &str) {
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let mut cs = CodeServer::new();
     cs.register_module(
-        load_beam_module(dreamvm_test_fixtures::fixture_bytes("otp/erlang"), &atoms)
-            .expect("otp/erlang loads"),
+        load_beam_module(
+            dreamvm_test_support::fixtures::fixture_bytes("otp/erlang"),
+            &atoms,
+        )
+        .expect("otp/erlang loads"),
     );
     cs.register_module(
         load_beam_module(
-            dreamvm_test_fixtures::fixture_bytes("logger_olp_probe"),
+            dreamvm_test_support::fixtures::fixture_bytes("logger_olp_probe"),
             &atoms,
         )
         .expect("logger_olp_probe loads"),
@@ -61,7 +64,7 @@ fn run_probe(fun_name: &str) {
 #[test]
 fn logger_olp_beam_loads_cleanly() {
     let atoms = AtomTable::with_bootstrap();
-    let bytes = dreamvm_test_fixtures::fixture_bytes("otp/logger_olp");
+    let bytes = dreamvm_test_support::fixtures::fixture_bytes("otp/logger_olp");
     load_beam_module(bytes, &atoms)
         .expect("otp/logger_olp.beam (OTP 29.0.5) must load into dreamvm-core-code cleanly");
 }

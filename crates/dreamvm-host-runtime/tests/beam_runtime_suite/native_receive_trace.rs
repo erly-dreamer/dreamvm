@@ -55,7 +55,8 @@ impl TraceReq {
 
 fn boot() -> Vm {
     Vm::start_blocking(
-        VmConfig::new().with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(MODULE).to_vec()),
+        VmConfig::new()
+            .with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(MODULE).to_vec()),
     )
     .expect("VM boots with the trace contract")
 }
@@ -106,11 +107,11 @@ fn assert_traced_like_beam(vm: Vm, target: &ProcessHandle) {
 
 #[test]
 fn otp_reference_passes_the_trace_contract() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let code_dir = tempfile::tempdir().expect("scratch code directory");
     std::fs::write(
         code_dir.path().join(format!("{MODULE}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(MODULE),
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
     )
     .expect("write the contract module");
     let oracle = std::process::Command::new(otp.executable("erl").expect("pinned erl"))

@@ -64,9 +64,9 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
 # Used by `doc_pages` doctests in `docs/guides/calling-beam-from-rust.md`.
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 stats_alloc = "0.1"
 trybuild = { workspace = true }
 

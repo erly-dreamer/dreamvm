@@ -16,7 +16,7 @@ fn compare(entry: &str, enabled: bool) {
     let directory = support::tempdir("debugger-inspection");
     std::fs::write(
         directory.join("debugger_inspection_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("debugger_inspection_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("debugger_inspection_probe"),
     )
     .expect("stage only the committed inspection probe");
     let run = |dream: bool| {

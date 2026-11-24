@@ -96,7 +96,7 @@ fn flat_copied_sizes_obey_immediate_compound_and_monotonic_invariants() {
     let directory = support::tempdir("flat-copied-sizes");
     std::fs::write(
         directory.join("debugger_inspection_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("debugger_inspection_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("debugger_inspection_probe"),
     )
     .expect("stage only the committed copied-size probe");
     let run = |dream: bool| {

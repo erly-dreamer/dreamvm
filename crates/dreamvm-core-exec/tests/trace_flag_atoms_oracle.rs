@@ -12,7 +12,7 @@
 use std::process::Command;
 
 use dreamvm_core_exec::trace_ops::flags;
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 /// Complete set of flag atoms OTP accepts in an `erlang:trace/3` flag list.
 const OTP_ACCEPTED_FLAG_ATOMS: &[&str] = &[

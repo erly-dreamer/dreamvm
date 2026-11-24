@@ -14,10 +14,10 @@ dreamvm-core-bif = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-beam = { workspace = true, features = ["disasm"] }
 erly-etf = { workspace = true }
+erly-inspect = { workspace = true }
 erly-release = { workspace = true }
 erly-symbols = { workspace = true }
 erly-syntax = { workspace = true, features = ["elixir", "gleam"] }
-erly-system-info = { workspace = true }
 erly-types = { workspace = true, features = ["spec-lower"] }
 flate2 = { workspace = true }
 inventory = { workspace = true }
@@ -28,7 +28,7 @@ tracing = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 toml = { workspace = true }
 
 [lints]

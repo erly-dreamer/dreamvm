@@ -45,7 +45,7 @@
 //! Skips (never fails the gate) when the pinned OTP is absent, or the private
 //! epmd / test node cannot start.
 
-use dreamvm_test_toolchain::free_port;
+use dreamvm_test::toolchain::free_port;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

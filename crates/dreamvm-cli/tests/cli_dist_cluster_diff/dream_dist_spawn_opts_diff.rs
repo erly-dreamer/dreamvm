@@ -59,7 +59,7 @@
 //! Skips (never fails the gate) when the pinned OTP is absent or the private
 //! epmd / peer cannot start.
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -433,7 +433,7 @@ fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
     let fixtures = tempfile::tempdir().expect("placement fixture directory");
     std::fs::write(
         fixtures.path().join("dist_spawn_placement_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dist_spawn_placement_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("dist_spawn_placement_probe"),
     )
     .unwrap();
     let port = free_port();

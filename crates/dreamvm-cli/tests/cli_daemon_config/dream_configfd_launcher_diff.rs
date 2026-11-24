@@ -101,8 +101,8 @@ fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[
     let directory = support::tempdir("kernel-config-launcher");
     let otp = otp_erl().expect("pinned OTP launcher");
     let root = otp.parent().unwrap().parent().unwrap();
-    let epmd_port = dreamvm_test_toolchain::free_port();
-    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, epmd_port)
+    let epmd_port = dreamvm_test::toolchain::free_port();
+    let _epmd = dreamvm_test::toolchain::SpawnedEpmd::start(root, epmd_port)
         .expect("start private epmd for synchronization");
     let mut command = Command::new(binary);
     command.args(prefix);
@@ -193,8 +193,8 @@ fn file_epmd_value_validation_precedes_init_argument_conflict() {
         return;
     };
     let root = otp.parent().unwrap().parent().unwrap();
-    let port = dreamvm_test_toolchain::free_port();
-    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, port)
+    let port = dreamvm_test::toolchain::free_port();
+    let _epmd = dreamvm_test::toolchain::SpawnedEpmd::start(root, port)
         .expect("start private epmd for kernel configuration");
     // Neither engine may fall back to erl_epmd and publish this named node.
     // The non-atom environment value wins over the simultaneous init option.
@@ -249,8 +249,8 @@ fn assert_unnamed_registrar(config: &str, flags: &[&str], expression: &str, expe
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
         let root = otp_erl().unwrap();
         let root = root.parent().unwrap().parent().unwrap();
-        let port = dreamvm_test_toolchain::free_port();
-        let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, port)
+        let port = dreamvm_test::toolchain::free_port();
+        let _epmd = dreamvm_test::toolchain::SpawnedEpmd::start(root, port)
             .expect("start private registrar probe epmd");
         let directory = support::tempdir("inert-epmd-config");
         let path = directory.join("kernel.config");
@@ -513,7 +513,7 @@ fn on_demand_custom_registrar_matches_otp_reference() {
     let directory = support::tempdir("on-demand-registrar");
     std::fs::write(
         directory.join("on_demand_registrar_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("on_demand_registrar_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("on_demand_registrar_probe"),
     )
     .unwrap();
     let common = concat!(
@@ -750,9 +750,9 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
                 .unwrap()
                 .to_string_lossy()
                 .replace('-', "_");
-            let port = dreamvm_test_toolchain::free_port();
+            let port = dreamvm_test::toolchain::free_port();
             let _epmd =
-                dreamvm_test_toolchain::SpawnedEpmd::start(root, port).expect("private EPMD");
+                dreamvm_test::toolchain::SpawnedEpmd::start(root, port).expect("private EPMD");
             let mut peer = Peer(
                 Command::new(&otp)
                     .args(["+S", "1:1", "-noshell", "-sname"])
@@ -850,15 +850,15 @@ fn bare_sync_readiness_with_peer(
 
     let directory = support::tempdir("bare-kernel-sync");
     let otp = otp_erl().expect("pinned OTP synchronization tools");
-    let epmd_port = dreamvm_test_toolchain::free_port();
-    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(
+    let epmd_port = dreamvm_test::toolchain::free_port();
+    let _epmd = dreamvm_test::toolchain::SpawnedEpmd::start(
         otp.parent().unwrap().parent().unwrap(),
         epmd_port,
     )
     .expect("private daemon epmd");
     let path = directory.join("sys.config");
     std::fs::write(&path, config).expect("write bare daemon environment");
-    let address: SocketAddr = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port())
+    let address: SocketAddr = format!("127.0.0.1:{}", dreamvm_test::toolchain::free_port())
         .parse()
         .unwrap();
     let name = format!(

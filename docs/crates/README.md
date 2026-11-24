@@ -185,17 +185,11 @@ same-layer peers, never upward. See the
   compatibility shim so an **unmodified** high-level Rustler 0.37.4 NIF crate
   compiles and runs on DREAM within the supported profile below.
 - [`dreamvm-test`](dreamvm-test.md) — the public test facade for code that
-  crosses the Rust and BEAM boundary.
-- [`dreamvm-test-epmd`](dreamvm-test-epmd.md) — `dreamvm-test-epmd` gives
-  distribution tests a private EPMD daemon.
-- [`dreamvm-test-fixtures`](dreamvm-test-fixtures.md) — `dreamvm-test-fixtures`
-  stores the committed `.beam` modules used throughout DREAM's tests.
-- [`dreamvm-test-harness`](dreamvm-test-harness.md) — shared integration-test
-  support for the DREAM workspace.
+  crosses the Rust and BEAM boundary (including embedded OTP/Elixir toolchain
+  discovery and the differential-oracle harness).
 - [`dreamvm-test-macro`](dreamvm-test-macro.md) — the `#[dreamvm_test::test]`
   attribute re-exported by `dreamvm-test`.
-- [`dreamvm-test-toolchain`](dreamvm-test-toolchain.md) —
-  `dreamvm-test-toolchain` gives workspace tests one way to find and inspect
-  installed OTP and Elixir toolchains.
+- `dreamvm-test-support` — internal workspace test fixtures, private EPMD
+  daemon guard, and live-OTP test harness (dev-only; not published).
 - [`xtask`](xtask.md) — binary-only: it has no `[lib]` target and no library
   consumers.

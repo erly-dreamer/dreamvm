@@ -67,7 +67,7 @@ fn dream_socket_sockaddr_validation_and_ctype_match_otp() {
     // OTP escript's beam body format: header followed by the committed module.
     // Both engines load these exact bytes without invoking a source compiler.
     let mut bytes = b"#!/usr/bin/env escript\n%%\n%%! -noshell +S 2\n".to_vec();
-    bytes.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+    bytes.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
         "dream_socket_sockaddr_ctype_probe",
     ));
     std::fs::write(&script, bytes).expect("write compiled sockaddr and ctype driver");

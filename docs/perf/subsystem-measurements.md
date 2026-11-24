@@ -95,7 +95,7 @@ the report marks rows whose boot share is too large for a useful comparison.
 | `counters_add` | Contended updates to one shared counter | `+S 1`, `+S 4` |
 
 The fixtures live in
-`crates/dreamvm-test-fixtures/sources/subsys_*.erl`. Each row prints one
+`crates/dreamvm-test-support/sources/subsys_*.erl`. Each row prints one
 comparable result before measurement, so a correctness difference fails the
 run instead of producing a misleading ratio.
 

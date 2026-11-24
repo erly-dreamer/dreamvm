@@ -161,7 +161,7 @@ nix = { version = "0.31", default-features = false, features = ["hostname", "sig
 signal-hook = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
 
 [lints]
 workspace = true

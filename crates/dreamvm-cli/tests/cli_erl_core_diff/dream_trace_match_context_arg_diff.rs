@@ -224,12 +224,12 @@ fn scalar_match_consumers_match_pinned_otp() {
     let dir = tempdir("scalar-match-consumer");
     std::fs::write(
         dir.join("binary_match_admission.beam"),
-        dreamvm_test_fixtures::fixture_bytes("binary_match_admission"),
+        dreamvm_test_support::fixtures::fixture_bytes("binary_match_admission"),
     )
     .expect("stage pinned binary-match fixture");
     std::fs::write(
         dir.join("bin_match.beam"),
-        dreamvm_test_fixtures::fixture_bytes("bin_match"),
+        dreamvm_test_support::fixtures::fixture_bytes("bin_match"),
     )
     .expect("stage pinned binary-match caller");
 

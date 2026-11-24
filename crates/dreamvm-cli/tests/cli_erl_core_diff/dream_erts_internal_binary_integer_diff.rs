@@ -65,8 +65,11 @@ fn rebuilt_integer_boxing_identity_matches_pinned_otp() {
     let directory = tempdir("integer-boxing-identity");
     let module = "erts_internal_integer_oracle";
     let fixture = directory.join(format!("{module}.beam"));
-    std::fs::write(&fixture, dreamvm_test_fixtures::fixture_bytes(module))
-        .expect("stage the committed integer fixture");
+    std::fs::write(
+        &fixture,
+        dreamvm_test_support::fixtures::fixture_bytes(module),
+    )
+    .expect("stage the committed integer fixture");
     let wall = Duration::from_secs(30);
     let mut reference = Command::new(otp.executable("erl").expect("pinned erl"));
     reference

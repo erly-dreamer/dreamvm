@@ -22,7 +22,7 @@ pub fn command_output_with_timeout(
     timeout: std::time::Duration,
     context: &str,
 ) -> CapturedOutput {
-    let run = dreamvm_test_toolchain::spawn_bounded(&mut command).wait(timeout);
+    let run = dreamvm_test::toolchain::spawn_bounded(&mut command).wait(timeout);
     if run.timed_out {
         panic!(
             "{context} did not exit within {timeout:?}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",

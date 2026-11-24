@@ -1069,10 +1069,10 @@ fn run_corpus_slave_cookie_control(engine: Engine) {
     use std::process::Command;
 
     let root = crate::workspace::workspace_root().unwrap();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().unwrap();
     otp.require_canonical_beam().unwrap();
     let dream = super::run::dream_binary(&root).unwrap();
-    let (epmd, port) = dreamvm_test_toolchain::SpawnedEpmd::start_on_free_port(&otp, 8)
+    let (epmd, port) = dreamvm_test::toolchain::SpawnedEpmd::start_on_free_port(&otp, 8)
         .expect("start the corpus control's retained private epmd");
     let _epmd = epmd;
     let label = super::run::engine_label(engine);
@@ -1100,7 +1100,7 @@ fn run_corpus_slave_cookie_control(engine: Engine) {
     fs::write(work.path().join("run.escript"), DRIVER).unwrap();
     fs::write(
         work.path().join("corpus_cookie_SUITE.beam"),
-        dreamvm_test_fixtures::fixture_bytes("corpus_cookie_SUITE"),
+        dreamvm_test_support::fixtures::fixture_bytes("corpus_cookie_SUITE"),
     )
     .unwrap();
     let mut command = match engine {

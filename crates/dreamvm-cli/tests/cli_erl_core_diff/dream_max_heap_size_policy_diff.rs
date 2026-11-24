@@ -218,8 +218,11 @@ fn compare_entry(entry: &str, expected: &str) {
     };
     let directory = support::tempdir("max-heap-policy");
     let fixture = directory.join(format!("{MODULE}.beam"));
-    std::fs::write(&fixture, dreamvm_test_fixtures::fixture_bytes(MODULE))
-        .expect("stage only the committed max-heap policy fixture");
+    std::fs::write(
+        &fixture,
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
+    )
+    .expect("stage only the committed max-heap policy fixture");
 
     let mut reference = Command::new(otp.executable("erl").expect("pinned erl"));
     reference
@@ -279,7 +282,7 @@ fn compare_behavioral(entry: &str, expected: &str) {
     let directory = support::tempdir("max-heap-behavioral");
     std::fs::write(
         directory.join(format!("{MODULE}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(MODULE),
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
     )
     .expect("stage fixture");
     support::erlc(

@@ -14,7 +14,7 @@ fn raw_file_table_diagnostics_match_pinned_otp() {
     let dir = tempdir("resource-table-diagnostics");
     let script = dir.join("driver.escript");
     let mut bytes = b"#!/usr/bin/env escript\n%%\n%%! -noshell +S 1\n".to_vec();
-    bytes.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+    bytes.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
         "resource_table_diagnostics",
     ));
     std::fs::write(&script, bytes).expect("write committed BEAM driver");

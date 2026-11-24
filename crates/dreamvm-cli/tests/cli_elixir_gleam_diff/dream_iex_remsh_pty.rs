@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 #[allow(unused_imports)]
 use crate::support;
 
-use dreamvm_test_toolchain::free_port;
+use dreamvm_test::toolchain::free_port;
 use support::{dream_bin, elixir_root, otp_root, python3, tempdir, tool_bin, toolchains_path};
 
 struct ChildGuard(Option<Child>);

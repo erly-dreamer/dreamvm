@@ -134,7 +134,7 @@ fn public_prim_tty_init_and_reinit_match_otp_termios_modes() {
     let dir = tempdir("prim-tty-init-diff");
     std::fs::write(
         dir.join("dream_prim_tty_init_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dream_prim_tty_init_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("dream_prim_tty_init_probe"),
     )
     .expect("stage committed prim_tty bytecode");
     let driver = support::tempfile("prim-tty-init-driver", ".py", PTY_DRIVER);

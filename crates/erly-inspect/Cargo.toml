@@ -1,0 +1,96 @@
+[package]
+name = "erly-inspect"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Read-only live BEAM node and cluster inspection codecs, remote trace/profiler sessions, and nanny-lease anchors"
+
+[features]
+default = []
+blocking = [
+    "dep:erly-erldist",
+    "dep:erly-erldist-blocking",
+    "dep:erly-rpc-blocking",
+    "dep:erly-cprof",
+    "dep:erly-eprof",
+    "dep:erly-fprof",
+    "dep:erly-msacc",
+    "dep:erly-instrument",
+    "dep:erly-cover-types",
+    "dep:erly-beam-format",
+    "dep:erly-erl-ast",
+    "dep:erly-erl-rewrite",
+]
+tokio = [
+    "dep:tokio",
+    "dep:erly-erldist",
+    "dep:erly-erldist-tokio",
+    "dep:erly-rpc-tokio",
+    "dep:erly-cprof",
+    "dep:erly-eprof",
+    "dep:erly-fprof",
+    "dep:erly-msacc",
+    "dep:erly-instrument",
+    "dep:erly-cover-types",
+    "dep:erly-beam-format",
+    "dep:erly-erl-ast",
+    "dep:erly-erl-rewrite",
+]
+anchor = [
+    "dep:erly-erldist",
+    "dep:erly-erldist-blocking",
+    "dep:erly-rpc-blocking",
+    "dep:erly-companion-beams",
+]
+cluster = [
+    "dep:erly-erldist",
+    "dep:erly-erldist-blocking",
+    "dep:erly-dist-pool-blocking",
+    "dep:erly-rpc-blocking",
+]
+
+[dependencies]
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-inet-opts = { path = "../erly-inet-opts", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }
+thiserror = { workspace = true }
+
+# Optional external dependencies centralized through `src/deps.rs`.
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0", optional = true }
+erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0", optional = true }
+erly-cover-types = { path = "../erly-cover-types", version = "0.1.0", optional = true }
+erly-cprof = { path = "../erly-cprof", version = "0.1.0", optional = true }
+erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking", version = "0.1.0", optional = true }
+erly-eprof = { path = "../erly-eprof", version = "0.1.0", optional = true }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0", optional = true }
+erly-erl-rewrite = { path = "../erly-erl-rewrite", version = "0.1.0", optional = true }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0", optional = true }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0", optional = true }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0", optional = true }
+erly-fprof = { path = "../erly-fprof", version = "0.1.0", optional = true }
+erly-instrument = { path = "../erly-instrument", version = "0.1.0", optional = true }
+erly-msacc = { path = "../erly-msacc", version = "0.1.0", optional = true }
+erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0", optional = true }
+erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0", optional = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"], optional = true }
+
+[dev-dependencies]
+dreamvm-test-support = { path = "../dreamvm-test-support", features = ["mock-tokio"] }
+erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
+erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
+proptest = "1"
+serde = { workspace = true, features = ["derive"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+toml = { workspace = true }
+
+[lints]

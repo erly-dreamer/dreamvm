@@ -25,7 +25,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 
 #[allow(unused_imports)]
 use crate::support;
@@ -87,7 +87,7 @@ fn remote_identities_classify_and_print_like_otp() {
     let fixtures = tempfile::tempdir().expect("fixture directory");
     std::fs::write(
         fixtures.path().join("remote_identity_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("remote_identity_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("remote_identity_probe"),
     )
     .expect("write the probe fixture");
 

@@ -27,7 +27,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(20);
 
@@ -82,7 +82,7 @@ fn suspend_resume_and_display_match_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("process_suspend_resume");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("process_suspend_resume");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
     for schedulers in ["1", "4"] {

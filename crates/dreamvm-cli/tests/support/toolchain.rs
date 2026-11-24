@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
+use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 
 /// The pinned C BEAM installation for an optional differential, or `None`
 /// (after one SKIP line) when no OTP is installed.

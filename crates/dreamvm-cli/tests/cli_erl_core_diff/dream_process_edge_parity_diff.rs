@@ -15,7 +15,7 @@ fn run_process_edge_fixture(otp_root: &std::path::Path, dream: bool) -> String {
     let directory = support::tempdir("process-edge-parity");
     std::fs::write(
         directory.join("process_edge_parity_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("process_edge_parity_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("process_edge_parity_probe"),
     )
     .expect("stage committed process-edge bytecode");
     let binary = if dream {
@@ -199,7 +199,7 @@ fn unlink_hides_the_callers_half_before_target_acknowledgement() {
     let directory = support::tempdir("unlink-local-half");
     std::fs::write(
         directory.join("process_edge_parity_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("process_edge_parity_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("process_edge_parity_probe"),
     )
     .expect("stage committed unlink visibility probe");
     let eval = "{Pid,Ref}=spawn_opt(fun()->process_edge_parity_probe:unlink_visibility() end,[{scheduler,1},monitor]), receive {'DOWN',Ref,process,Pid,normal}->halt(0); {'DOWN',Ref,process,Pid,Reason}->erlang:display({unlink_probe_failed,Reason}),halt(1) end.";
@@ -245,7 +245,7 @@ fn group_leader_changes_are_acknowledged_across_scheduler_homes() {
     let directory = support::tempdir("group-leader-cross-home");
     std::fs::write(
         directory.join("process_edge_parity_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("process_edge_parity_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("process_edge_parity_probe"),
     )
     .expect("stage committed group-leader visibility probe");
     let eval = "{Pid,Ref}=spawn_opt(fun()->process_edge_parity_probe:group_leader_visibility() end,[{scheduler,1},monitor]), receive {'DOWN',Ref,process,Pid,normal}->halt(0); {'DOWN',Ref,process,Pid,Reason}->erlang:display({group_leader_probe_failed,Reason}),halt(1) end.";

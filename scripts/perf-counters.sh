@@ -58,7 +58,7 @@ cd "$ROOT"
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
 WORKLOADS="${WORKLOADS:-fib mutual tailchain ring gen_server callext callext_bif}"
-FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
+FIXTURES="$ROOT/crates/dreamvm-test-support/fixtures"
 
 # Resolve the pinned OTP install through mise so an OTP bump does not require
 # hand-editing this path (mise reads the repo's erlang pin).

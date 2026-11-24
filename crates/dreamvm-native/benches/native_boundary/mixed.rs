@@ -202,11 +202,13 @@ pub(super) fn bench(c: &mut Criterion, runtime: &Runtime) {
                 .scheduler_topology(SchedulerTopology::new(count).unwrap())
                 .thread_ceiling(CALLERS);
             for name in project {
-                config = config.with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(name));
+                config =
+                    config.with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(name));
             }
             for name in otp {
-                config =
-                    config.with_beam_bytes(dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap());
+                config = config.with_beam_bytes(
+                    dreamvm_test_support::fixtures::otp_fixture_bytes(name).unwrap(),
+                );
             }
             let vm = Vm::start_blocking(config).unwrap();
             for name in otp.into_iter().chain(project) {

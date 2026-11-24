@@ -200,7 +200,7 @@ fn launcher_flag_names(help: &str) -> std::collections::BTreeSet<String> {
 fn compatibility_launchers_match_the_pinned_tools() {
     let otp_root = support::otp_root().expect("mise-selected OTP install is required");
     let elixir_root = support::elixir_root().expect("mise-selected Elixir install is required");
-    let gleam = dreamvm_test_toolchain::gleam_executable()
+    let gleam = dreamvm_test::toolchain::gleam_executable()
         .expect("mise-selected Gleam install is required");
     let symlinks = compat_path_symlink_dir();
     let path = path_with_prepended(symlinks.path());
@@ -754,7 +754,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
 
     for (tool, upstream_arg) in [("ct_run", "-help"), ("typer", "--help")] {
         let ct_epmd = (tool == "ct_run").then(|| {
-            dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
+            dreamvm_test::toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
                 .expect("start private epmd for pinned ct_run -help")
         });
         let mut expected_cmd = std::process::Command::new(otp_root.join("bin").join(tool));
@@ -931,7 +931,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
         "missing pinned launcher: {}",
         upstream.display()
     );
-    let expected_ct_epmd = dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
+    let expected_ct_epmd = dreamvm_test::toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
         .expect("start private epmd for pinned ct_run -help");
     let expected = output_with_open_stdin(
         std::process::Command::new(&upstream)
@@ -941,7 +941,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
     )
     .expect("run pinned ct_run -help");
     drop(expected_ct_epmd);
-    let actual_ct_epmd = dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
+    let actual_ct_epmd = dreamvm_test::toolchain::SpawnedEpmd::start(&otp_root, reserve_port())
         .expect("start private epmd for DREAM ct_run -help");
     let mut actual_command = dream_path_command("ct_run", &path);
     actual_command

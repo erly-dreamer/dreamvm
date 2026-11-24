@@ -1,0 +1,14 @@
+//! Internal workspace test fixtures, private EPMD guard, and OTP node harness.
+//!
+//! Test-only (`publish = false`); depend on this crate only in
+//! `[dev-dependencies]` (or workspace-internal `xtask`).
+
+#![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
+pub mod fixtures;
+
+#[cfg(feature = "epmd")]
+pub mod epmd;
+
+#[cfg(feature = "otp-harness")]
+pub mod otp_harness;

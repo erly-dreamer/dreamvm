@@ -41,9 +41,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 dreamvm-nif = { path = "../dreamvm-nif" }
-dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test-support = { path = "../dreamvm-test-support", features = ["epmd"] }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

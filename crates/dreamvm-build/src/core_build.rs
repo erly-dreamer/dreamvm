@@ -1405,7 +1405,7 @@ pub fn validate_unique_core_manifests(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_test_toolchain::OtpInstallation;
+    use dreamvm_test::toolchain::OtpInstallation;
 
     fn ensure_canonical_otp() {
         if let Ok(otp) = OtpInstallation::discover() {
@@ -1426,12 +1426,12 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.path().join("ebin/factorial.beam"),
-            dreamvm_test_fixtures::fixture_bytes("factorial"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
         )
         .unwrap();
         std::fs::write(
             root.path().join("ebin/arith.beam"),
-            dreamvm_test_fixtures::fixture_bytes("arith"),
+            dreamvm_test_support::fixtures::fixture_bytes("arith"),
         )
         .unwrap();
         std::fs::write(root.path().join("priv/config.txt"), b"core-priv").unwrap();
@@ -1481,7 +1481,8 @@ mod tests {
         assert!(validate_core_beam_bytes(b"FOR1\x00\x00\x00\x04BEAM").is_err());
 
         let valid =
-            validate_core_beam_bytes(dreamvm_test_fixtures::fixture_bytes("factorial")).unwrap();
+            validate_core_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
+                .unwrap();
         assert_eq!(valid.module_name, "factorial");
         assert!(valid.insn_count > 0);
         assert!(valid.export_count > 0);
@@ -1501,7 +1502,7 @@ mod tests {
         let root2 = real_app_tree();
         std::fs::write(
             root2.path().join("ebin/wrong_name.beam"),
-            dreamvm_test_fixtures::fixture_bytes("guards"),
+            dreamvm_test_support::fixtures::fixture_bytes("guards"),
         )
         .unwrap();
         let err2 = pack_core_archive("core_probe", "1.2.3", root2.path()).unwrap_err();
@@ -1513,7 +1514,7 @@ mod tests {
 
     #[test]
     fn core_build_header_probe_classifies_beam_and_gzip() {
-        let raw = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let raw = dreamvm_test_support::fixtures::fixture_bytes("factorial");
         let p = core_build_beam_header_probe(raw);
         assert_eq!(p.hi, 0b01);
         assert!(p.lo > 0);
@@ -1560,7 +1561,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("ebin/nested")).unwrap();
         std::fs::write(
             root.path().join("ebin/nested/factorial.beam"),
-            dreamvm_test_fixtures::fixture_bytes("factorial"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
         )
         .unwrap();
         let dup_err = pack_core_archive("core_probe", "1.2.3", root.path()).unwrap_err();
@@ -1583,7 +1584,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root_b.path().join("ebin/factorial.beam"),
-            dreamvm_test_fixtures::fixture_bytes("factorial"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
         )
         .unwrap();
         let bytes_b = pack_core_archive("other_app", "0.1.0", root_b.path()).unwrap();

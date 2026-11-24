@@ -28,7 +28,7 @@ fn compare_entry(entry: &str) {
     let directory = support::tempdir("system-flag-surface");
     std::fs::write(
         directory.join(format!("{MODULE}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(MODULE),
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
     )
     .expect("stage the committed system_flag_surface fixture");
     let eval = format!("io:format(\"~0p~n\", [{MODULE}:run({entry})]), halt(0).");

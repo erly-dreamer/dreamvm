@@ -45,7 +45,7 @@ fn compare(label: &str, vm_args: &[&str], eval: &str, min_lines: usize) {
     for (fixture, module) in FIXTURES {
         std::fs::write(
             code_dir.join(format!("{module}.beam")),
-            dreamvm_test_fixtures::fixture_bytes(fixture),
+            dreamvm_test_support::fixtures::fixture_bytes(fixture),
         )
         .expect("stage fixture");
     }

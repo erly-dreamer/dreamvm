@@ -65,7 +65,7 @@ fn match_spec_test_matches_otp() {
     let dir = support::tempdir("match-spec-test");
     std::fs::write(
         dir.join("match_spec_test_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("match_spec_test_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("match_spec_test_probe"),
     )
     .expect("stage committed match_spec_test probe bytecode");
 

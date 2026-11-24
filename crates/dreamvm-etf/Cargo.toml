@@ -15,7 +15,7 @@ erly-symbols = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 erly-symbols = { workspace = true }
 
 [lints]

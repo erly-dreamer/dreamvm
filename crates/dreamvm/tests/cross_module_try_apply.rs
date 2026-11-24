@@ -28,12 +28,12 @@ mod selected_value;
 fn load_pair() -> Vm {
     let mut vm = Vm::new();
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("cross_module_try_callee"),
+        dreamvm_test_support::fixtures::fixture_bytes("cross_module_try_callee"),
         "cross_module_try_callee",
     )
     .expect("load callee");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("cross_module_try_caller"),
+        dreamvm_test_support::fixtures::fixture_bytes("cross_module_try_caller"),
         "cross_module_try_caller",
     )
     .expect("load caller");

@@ -2102,7 +2102,7 @@ impl CoreClusterNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_test_toolchain::OtpInstallation;
+    use dreamvm_test::toolchain::OtpInstallation;
 
     fn ensure_canonical_otp() {
         if let Ok(otp) = OtpInstallation::discover() {
@@ -2113,12 +2113,12 @@ mod tests {
 
     fn v1_bytes() -> Vec<u8> {
         ensure_canonical_otp();
-        dreamvm_test_fixtures::fixture_bytes("delete_reload_target").to_vec()
+        dreamvm_test_support::fixtures::fixture_bytes("delete_reload_target").to_vec()
     }
 
     fn v2_bytes() -> Vec<u8> {
         ensure_canonical_otp();
-        dreamvm_test_fixtures::fixture_bytes("delete_reload_target_v2").to_vec()
+        dreamvm_test_support::fixtures::fixture_bytes("delete_reload_target_v2").to_vec()
     }
 
     fn wire_roundtrip(msg: &CoreClusterReloadMsg, atoms: &AtomTable) -> CoreClusterReloadMsg {
@@ -2691,8 +2691,8 @@ mod tests {
 
         // 1. Real `-on_load(init/0)` `.beam` fixture (`on_load_fail`) rejection leaves
         //    `CodeServer` `curr`/`old`/`pending` untouched via `DropGuard` + `abort_on_load`!
-        let on_load_fail_bytes = dreamvm_test_fixtures::fixture_bytes("on_load_fail");
-        let on_load_ok_bytes = dreamvm_test_fixtures::fixture_bytes("on_load_ok");
+        let on_load_fail_bytes = dreamvm_test_support::fixtures::fixture_bytes("on_load_fail");
+        let on_load_ok_bytes = dreamvm_test_support::fixtures::fixture_bytes("on_load_ok");
         let Err(err) = node.load_local_beam_with_on_load(on_load_fail_bytes, |staged| {
             assert!(
                 staged.on_load_entry_pc.is_some(),

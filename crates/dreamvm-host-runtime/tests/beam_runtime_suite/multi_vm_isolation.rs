@@ -17,7 +17,8 @@ const PROBE: &str = "per_vm_state_probe";
 
 fn boot() -> Vm {
     Vm::start_blocking(
-        VmConfig::new().with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(PROBE).to_vec()),
+        VmConfig::new()
+            .with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(PROBE).to_vec()),
     )
     .expect("VM boots with the probe fixture")
 }

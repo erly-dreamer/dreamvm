@@ -70,7 +70,7 @@ use super::{
 const INTERP_ORACLE_REL: &str = "crates/dreamvm-core-jit/tests/oracles/interp_oracle.toml";
 
 /// The committed fixtures directory, relative to the workspace root.
-const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
+const FIXTURES_REL: &str = "crates/dreamvm-test-support/fixtures";
 
 /// A parsed oracle entry (mirrors the test's `InterpOracleEntry` schema; only
 /// the fields the generator needs to drive OTP + re-author values).

@@ -237,13 +237,9 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::LocalCaller;
-    use crate::{DFlags, DistMessage, EnqueueError, MonitorTarget};
-    use erly_symbols::{Atom, NodeName, Pid, Ref};
-
-    fn test_local_caller() -> LocalCaller {
-        LocalCaller::try_from_raw(NodeName::parse("erly@127.0.0.1").unwrap(), 1).unwrap()
-    }
+    use dreamvm_test_support::otp_harness::mock_async::mock_local_caller;
+    use erly_erldist::{DFlags, DistMessage, EnqueueError, MonitorTarget};
+    use erly_symbols::{Atom, Pid, Ref};
 
     #[derive(Debug)]
     struct TestError;

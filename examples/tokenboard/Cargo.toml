@@ -12,6 +12,6 @@ dreamvm-liveview = { path = "../../crates/dreamvm-liveview" }
 
 [dev-dependencies]
 dreamvm-acceptance = { path = "../../crates/dreamvm-acceptance" }
-dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }
+dreamvm-test = { path = "../../crates/dreamvm-test", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }
 serde_json = "1"

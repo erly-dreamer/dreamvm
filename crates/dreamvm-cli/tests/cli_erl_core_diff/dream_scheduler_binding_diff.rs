@@ -32,7 +32,7 @@ fn code_dir() -> support::TempDir {
     let dir = tempdir("scheduler-binding");
     std::fs::write(
         dir.join("scheduler_binding.beam"),
-        dreamvm_test_fixtures::fixture_bytes("scheduler_binding"),
+        dreamvm_test_support::fixtures::fixture_bytes("scheduler_binding"),
     )
     .expect("stage fixture");
     dir

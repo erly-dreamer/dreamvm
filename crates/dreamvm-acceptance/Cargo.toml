@@ -52,8 +52,8 @@ erly-etf = { workspace = true }
 erly-dist = { workspace = true, features = ["tokio"] }
 erly-epmd = { workspace = true, default-features = false, features = ["blocking"] }
 thiserror = { workspace = true }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 
 [lints]
 workspace = true

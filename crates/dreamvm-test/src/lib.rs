@@ -130,57 +130,86 @@
 //! scheduler slot cannot be preempted; keep a test-runner timeout as a final
 //! bound for native code under test. Only [`SimVm`] has virtual time.
 
+#[cfg(feature = "runtime")]
 use std::collections::HashMap;
+#[cfg(feature = "runtime")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "runtime")]
 use std::sync::{Mutex, OnceLock, PoisonError};
+#[cfg(feature = "runtime")]
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(feature = "runtime")]
 use dreamvm_core_code::{CodePath, CodePathSources};
 
+pub mod harness;
+pub mod toolchain;
+
+#[cfg(feature = "runtime")]
 mod cluster;
+#[cfg(feature = "runtime")]
 mod live;
+#[cfg(feature = "runtime")]
 mod oracle;
+#[cfg(feature = "runtime")]
 mod sim;
+#[cfg(feature = "runtime")]
 mod source;
 
+#[cfg(feature = "runtime")]
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
 /// Embedded archive handle accepted by [`Vm::with_embedded_archives`].
+#[cfg(feature = "runtime")]
 pub use dreamvm_core_code::EmbeddedArchive;
 /// Cluster members and their configuration, as [`TestCluster`] exposes them.
+#[cfg(feature = "runtime")]
 pub use dreamvm_node::{CoreDreamNode, CoreNodesKind, LocalClusterNodeConfig};
+#[cfg(feature = "runtime")]
 pub use live::{LiveVm, StubServerError, stub_server};
+#[cfg(feature = "runtime")]
 pub use oracle::{DifferentialOutcome, OracleCallOutcome, OtpOracle};
+#[cfg(feature = "runtime")]
 pub use sim::{
     SimVm, assert_deterministic_across_seeds, assert_resource_live_count,
     assert_resource_live_delta, live_resource_count,
 };
+#[cfg(feature = "runtime")]
 pub use source::Compiled;
 
 /// Why the embedded runtime refused to start.
+#[cfg(feature = "runtime")]
 pub use dreamvm_host_runtime::BootError;
 /// Structured failure from evaluating a function on a running VM.
+#[cfg(feature = "runtime")]
 pub use dreamvm_host_runtime::EvalError;
 /// Outcome of stopping a [`LiveVm`].
+#[cfg(feature = "runtime")]
 pub use dreamvm_host_runtime::ShutdownOutcome;
 /// Host handles exposed by [`LiveVm`] and [`stub_server`].
+#[cfg(feature = "runtime")]
 pub use dreamvm_host_runtime::{Node, ProcessHandle};
 /// Exception class carried by [`OracleCallOutcome::Raised`] and [`EvalError::Raised`].
+#[cfg(feature = "runtime")]
 pub use dreamvm_nif::ExceptionClass;
 /// Process-independent BEAM value used for call inputs and results.
+#[cfg(feature = "runtime")]
 pub use dreamvm_nif::OwnedTerm;
 /// Codec traits and derives, and the request-to-reply association used by
 /// typed servers.
+#[cfg(feature = "runtime")]
 pub use dreamvm_nif::{Decode, DecodeError, Encode, EncodeError, Request};
-/// Structured TOML error returned when an oracle file cannot be decoded.
-pub use dreamvm_test_harness::OracleParseError;
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
+#[cfg(feature = "runtime")]
 pub use dreamvm_test_macro::test;
-/// Failure communicating with the canonical C-BEAM oracle pool.
-pub use dreamvm_test_toolchain::{OtpOracleError, OtpToolchainError};
 /// Atom, pid, and node-name identities used by the test facade.
 pub use erly_symbols::{Atom, NodeName, Pid};
+/// Structured TOML error returned when an oracle file cannot be decoded.
+pub use harness::OracleParseError;
+/// Failure communicating with the canonical C-BEAM oracle pool.
+pub use toolchain::{OtpOracleError, OtpToolchainError};
 
 /// Deadline applied by [`Vm::call`] and the stateless inline-source helpers.
+#[cfg(feature = "runtime")]
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
@@ -191,6 +220,7 @@ const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// [`replay`] returns these errors for setup failures. A replayed result that
 /// differs from its oracle is an assertion failure and panics.
+#[cfg(feature = "runtime")]
 #[derive(Debug, thiserror::Error)]
 pub enum TestVmError {
     /// The embedded runtime could not start.
@@ -353,6 +383,7 @@ pub enum TestVmError {
     Oracle(#[from] OtpOracleError),
 }
 
+#[cfg(feature = "runtime")]
 impl From<BootError> for TestVmError {
     fn from(error: BootError) -> Self {
         Self::Boot(Box::new(error))
@@ -370,6 +401,7 @@ impl From<BootError> for TestVmError {
 /// and stops the runtime again, so calls cannot observe each other's processes.
 /// Use [`LiveVm`] when processes must remain alive between operations, and
 /// [`LiveVm::start`] to carry this configuration into one.
+#[cfg(feature = "runtime")]
 #[derive(Clone, Default)]
 pub struct Vm {
     modules: Vec<(String, Vec<u8>)>,
@@ -378,6 +410,7 @@ pub struct Vm {
     applications: Vec<String>,
 }
 
+#[cfg(feature = "runtime")]
 impl Vm {
     /// Create a VM with no modules and no OTP code path.
     ///
@@ -450,37 +483,6 @@ impl Vm {
             embedded_archives: archives.into_iter().collect(),
             applications: Vec::new(),
         }
-    }
-
-    /// Create a hermetic VM backed by the build-time embedded OTP archive
-    /// (`feature = "embedded-otp"`), requiring no on-disk Erlang installation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `embedded-otp` archive is empty.
-    #[cfg(feature = "embedded-otp")]
-    #[must_use]
-    pub fn with_embedded_otp() -> Self {
-        let otp = dreamvm_embedded_bundles::embedded_otp()
-            .expect("`embedded-otp` feature must provide a non-empty OTP archive");
-        Self::with_embedded_archives([otp])
-    }
-
-    /// Create a hermetic VM backed by the build-time embedded OTP and Elixir
-    /// archives (`feature = "embedded-elixir"`), requiring no on-disk Erlang or
-    /// Elixir installation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if either embedded archive is empty.
-    #[cfg(feature = "embedded-elixir")]
-    #[must_use]
-    pub fn with_embedded_elixir() -> Self {
-        let otp = dreamvm_embedded_bundles::embedded_otp()
-            .expect("`embedded-elixir` feature must provide a non-empty OTP archive");
-        let elixir = dreamvm_embedded_bundles::embedded_elixir()
-            .expect("`embedded-elixir` feature must provide a non-empty Elixir archive");
-        Self::with_embedded_archives([otp, elixir])
     }
 
     /// Create a VM whose code path can resolve installed OTP and Elixir modules.
@@ -623,27 +625,6 @@ impl Vm {
     pub fn boot_test_elixir<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
         let mut vm = Vm::with_elixir().unwrap_or_else(|error| panic!("boot test VM: {error}"));
         f(&mut vm)
-    }
-
-    /// Create a hermetic OTP-backed VM via [`Vm::with_embedded_otp`], pass it to
-    /// `f`, and return the closure's result (`feature = "embedded-otp"`).
-    ///
-    /// This is the expansion target of `#[dreamvm_test::test(embedded_otp)]` on
-    /// `&mut Vm`.
-    #[cfg(feature = "embedded-otp")]
-    pub fn boot_test_embedded_otp<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
-        f(&mut Vm::with_embedded_otp())
-    }
-
-    /// Create a hermetic OTP + Elixir-backed VM via [`Vm::with_embedded_elixir`],
-    /// pass it to `f`, and return the closure's result
-    /// (`feature = "embedded-elixir"`).
-    ///
-    /// This is the expansion target of `#[dreamvm_test::test(embedded_elixir)]`
-    /// on `&mut Vm`.
-    #[cfg(feature = "embedded-elixir")]
-    pub fn boot_test_embedded_elixir<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
-        f(&mut Vm::with_embedded_elixir())
     }
 
     /// Construct `count` independent `Vm` configurations in one step.
@@ -930,7 +911,7 @@ impl Vm {
             buf.extend_from_slice(archive.sha256().as_bytes());
             buf.push(0);
         }
-        Some(dreamvm_test_toolchain::sha256_chunks(&[&buf]))
+        Some(toolchain::sha256_chunks(&[&buf]))
     }
 
     /// The runtime configuration this VM's modules and code path describe.
@@ -964,6 +945,7 @@ impl Vm {
 ///
 /// Implemented for `()` (0-arity), 1- through 12-element tuples of [`Encode`]
 /// values, and slices, arrays, or vectors of [`OwnedTerm`].
+#[cfg(feature = "runtime")]
 pub trait CallArgs {
     /// Encode this argument list into process-independent [`OwnedTerm`] values.
     ///
@@ -974,6 +956,7 @@ pub trait CallArgs {
     fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError>;
 }
 
+#[cfg(feature = "runtime")]
 impl CallArgs for () {
     #[inline]
     fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
@@ -981,6 +964,7 @@ impl CallArgs for () {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl CallArgs for &[OwnedTerm] {
     #[inline]
     fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
@@ -988,6 +972,7 @@ impl CallArgs for &[OwnedTerm] {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl CallArgs for Vec<OwnedTerm> {
     #[inline]
     fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
@@ -995,6 +980,7 @@ impl CallArgs for Vec<OwnedTerm> {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl CallArgs for &Vec<OwnedTerm> {
     #[inline]
     fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
@@ -1002,6 +988,7 @@ impl CallArgs for &Vec<OwnedTerm> {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl<const N: usize> CallArgs for [OwnedTerm; N] {
     #[inline]
     fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
@@ -1009,6 +996,7 @@ impl<const N: usize> CallArgs for [OwnedTerm; N] {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl<const N: usize> CallArgs for &[OwnedTerm; N] {
     #[inline]
     fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
@@ -1016,6 +1004,7 @@ impl<const N: usize> CallArgs for &[OwnedTerm; N] {
     }
 }
 
+#[cfg(feature = "runtime")]
 macro_rules! impl_call_args_tuples {
     ($(($cap:literal: $($idx:tt => $T:ident),+)),+ $(,)?) => {
         $(
@@ -1030,6 +1019,7 @@ macro_rules! impl_call_args_tuples {
     };
 }
 
+#[cfg(feature = "runtime")]
 impl_call_args_tuples!(
     (1: 0 => T0),
     (2: 0 => T0, 1 => T1),
@@ -1049,6 +1039,7 @@ impl_call_args_tuples!(
 /// `ExpT`, `ImpT`, `StrT`, and optional `LocT`) and extracts its module name
 /// without lowering bytecode or literals into a discarded `CodeModule` (`CoreVm`
 /// lowers each module once when the runtime boots).
+#[cfg(feature = "runtime")]
 fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmError> {
     if bytes.starts_with(b"\x1f\x8b") {
         use std::sync::{Arc, RwLock};
@@ -1214,19 +1205,22 @@ fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmE
     module_name.ok_or_else(|| TestVmError::BeamLoad("missing module atom".to_owned()))
 }
 
+#[cfg(feature = "runtime")]
 #[derive(Hash, PartialEq, Eq)]
 struct CodePathCacheKey {
     library_dirs: Vec<(PathBuf, Option<SystemTime>)>,
     archives: Vec<(String, String)>,
 }
 
+#[cfg(feature = "runtime")]
 fn code_path_cache() -> &'static Mutex<HashMap<CodePathCacheKey, CodePath>> {
     static CACHE: OnceLock<Mutex<HashMap<CodePathCacheKey, CodePath>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(feature = "runtime")]
 pub(crate) fn compile_erl_cache_key(code_path_fingerprint: [u8; 32], source: &str) -> [u8; 32] {
-    dreamvm_test_toolchain::sha256_chunks(&[
+    toolchain::sha256_chunks(&[
         env!("CARGO_PKG_VERSION").as_bytes(),
         b"\0",
         &code_path_fingerprint,
@@ -1235,11 +1229,13 @@ pub(crate) fn compile_erl_cache_key(code_path_fingerprint: [u8; 32], source: &st
     ])
 }
 
+#[cfg(feature = "runtime")]
 fn compile_erl_cache() -> &'static Mutex<HashMap<[u8; 32], Compiled>> {
     static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Compiled>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(feature = "runtime")]
 pub(crate) fn compile_erl_cache_get(key: &[u8; 32]) -> Option<Compiled> {
     compile_erl_cache()
         .lock()
@@ -1248,6 +1244,7 @@ pub(crate) fn compile_erl_cache_get(key: &[u8; 32]) -> Option<Compiled> {
         .cloned()
 }
 
+#[cfg(feature = "runtime")]
 pub(crate) fn compile_erl_cache_insert(key: [u8; 32], compiled: Compiled) {
     compile_erl_cache()
         .lock()
@@ -1257,6 +1254,7 @@ pub(crate) fn compile_erl_cache_insert(key: [u8; 32], compiled: Compiled) {
 
 /// The code path the OTP library directories in `library_dirs` and any
 /// [`EmbeddedArchive`]s produce, cached per `(library_dirs, mtimes, archives)`.
+#[cfg(feature = "runtime")]
 fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) -> CodePath {
     if library_dirs.is_empty() && embedded_archives.is_empty() {
         return CodePath::default();
@@ -1343,18 +1341,19 @@ fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) ->
 ///
 /// Panics when an actual value or exception differs from the oracle. Call this
 /// function from a test.
+#[cfg(feature = "runtime")]
 pub fn replay(
     vm: &Vm,
     module: &str,
     function: &str,
     oracle_path: impl AsRef<Path>,
 ) -> Result<(), TestVmError> {
-    use dreamvm_test_harness::HarnessError;
+    use harness::HarnessError;
 
-    let oracle = dreamvm_test_harness::load_oracle(oracle_path).map_err(|error| match error {
+    let oracle = harness::load_oracle(oracle_path).map_err(|error| match error {
         HarnessError::OracleIo(source) => TestVmError::OracleIo(source),
         HarnessError::OracleParse(source) => TestVmError::OracleParse(source),
-        HarnessError::FixtureNotFound(_) | HarnessError::VmError(_) => {
+        HarnessError::VmError(_) => {
             unreachable!("load_oracle only reads and decodes an oracle file")
         }
     })?;
@@ -1372,20 +1371,15 @@ pub fn replay(
             .args
             .iter()
             .map(|raw| {
-                dreamvm_test_harness::parse_term_notation(raw).map_err(|error| {
-                    TestVmError::OracleArg {
-                        entry: entry.name.clone(),
-                        arg: raw.clone(),
-                        msg: error.to_string(),
-                    }
+                harness::parse_term_notation(raw).map_err(|error| TestVmError::OracleArg {
+                    entry: entry.name.clone(),
+                    arg: raw.clone(),
+                    msg: error.to_string(),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let result = replay_vm.run_scheduled_etf(module, function, &args);
-        dreamvm_test_harness::assert_matches_oracle(
-            dreamvm_test_harness::CallResult { result },
-            entry,
-        );
+        harness::assert_matches_oracle(harness::CallResult { result }, entry);
     }
 
     Ok(())
@@ -1406,8 +1400,9 @@ pub fn replay(
 ///
 /// Returns [`TestVmError::NoOtpRoot`] when neither source identifies a usable
 /// OTP installation.
+#[cfg(feature = "runtime")]
 pub fn otp_root() -> Result<PathBuf, TestVmError> {
-    dreamvm_test_toolchain::OtpInstallation::discover()
+    toolchain::OtpInstallation::discover()
         .map(|installation| installation.root().to_path_buf())
         .map_err(|_| TestVmError::NoOtpRoot)
 }
@@ -1424,8 +1419,9 @@ pub fn otp_root() -> Result<PathBuf, TestVmError> {
 ///
 /// Returns [`TestVmError::NoElixirRoot`] when neither source identifies a
 /// usable Elixir installation.
+#[cfg(feature = "runtime")]
 pub fn elixir_root() -> Result<PathBuf, TestVmError> {
-    dreamvm_test_toolchain::ElixirInstallation::discover()
+    toolchain::ElixirInstallation::discover()
         .map(|installation| installation.root().to_path_buf())
         .map_err(|_| TestVmError::NoElixirRoot)
 }
@@ -1440,10 +1436,11 @@ pub fn elixir_root() -> Result<PathBuf, TestVmError> {
 ///
 /// Returns [`TestVmError::NoOtpRoot`] when no OTP installation is available,
 /// or [`TestVmError::NoOtpApplication`] when the named application is absent.
+#[cfg(feature = "runtime")]
 pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
     let root = otp_root()?;
-    let installation = dreamvm_test_toolchain::OtpInstallation::from_root(&root)
-        .map_err(|_| TestVmError::NoOtpRoot)?;
+    let installation =
+        toolchain::OtpInstallation::from_root(&root).map_err(|_| TestVmError::NoOtpRoot)?;
     installation
         .app_ebin(app)
         .map_err(|_| TestVmError::NoOtpApplication {
@@ -1457,7 +1454,7 @@ pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
 /// The page becomes one item whose documentation is the page, so rustdoc runs
 /// every `rust` block as a doctest. Filter it with
 /// `cargo test -p dreamvm-test --doc doc_pages`.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "runtime"))]
 mod doc_pages {
     #[doc = include_str!("../../../docs/guides/testing-from-rust.md")]
     pub struct GuideTestingFromRust;

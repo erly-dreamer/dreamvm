@@ -20,7 +20,7 @@ fn stage_generation(dir: &Path, fixture: &str) {
     std::fs::create_dir_all(dir).expect("create reload directory");
     std::fs::write(
         dir.join("delete_reload_target.beam"),
-        dreamvm_test_fixtures::fixture_bytes(fixture),
+        dreamvm_test_support::fixtures::fixture_bytes(fixture),
     )
     .expect("stage reload fixture");
 }

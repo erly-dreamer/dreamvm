@@ -41,13 +41,13 @@ impl FixtureLibrary {
         std::fs::create_dir_all(&ebin).expect("create fixture library");
         std::fs::write(
             ebin.join("ring.beam"),
-            dreamvm_test_fixtures::fixture_bytes("ring"),
+            dreamvm_test_support::fixtures::fixture_bytes("ring"),
         )
         .expect("write committed ring fixture");
         for module in ["erlang", "erts_internal"] {
             std::fs::write(
                 ebin.join(format!("{module}.beam")),
-                dreamvm_test_fixtures::fixture_bytes(&format!("otp/{module}")),
+                dreamvm_test_support::fixtures::fixture_bytes(&format!("otp/{module}")),
             )
             .expect("write committed preloaded wrapper");
         }

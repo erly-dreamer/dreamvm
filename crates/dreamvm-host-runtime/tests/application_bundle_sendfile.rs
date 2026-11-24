@@ -57,7 +57,7 @@ fn bundle() -> (ApplicationBundle, String) {
 }
 
 fn vm() -> (Vm, String) {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP required");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP required");
     let (applications, path) = bundle();
     let vm = Vm::start_blocking(
         VmConfig::new()
@@ -87,7 +87,7 @@ fn immutable_bundle_assets_use_standard_classic_sendfile() {
 
 #[test]
 fn immutable_and_host_sendfile_ranges_and_cursors_match_stock_otp() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     otp.require_canonical_beam()
         .expect("independent stock OTP oracle");
     let scratch = tempfile::tempdir().unwrap();

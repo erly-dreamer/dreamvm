@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 use erly_beam::ParsedBeam;
 
 use crate::bounded::{BoundedCommandError, run_command_bounded};

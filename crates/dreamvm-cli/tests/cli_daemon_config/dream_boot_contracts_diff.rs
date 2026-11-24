@@ -367,7 +367,7 @@ fn registered_init_argument_queries_keep_original_mailbox_order() {
     let scratch = tempdir("init-query-owner");
     std::fs::write(
         scratch.join("init_get_argument_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("init_get_argument_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("init_get_argument_probe"),
     )
     .unwrap();
     let expression = "erlang:display(init_get_argument_probe:queued_queries()),halt().";
@@ -403,7 +403,7 @@ fn original_init_pid_answers_queries_after_name_removal() {
     let scratch = tempdir("init-retained-pid");
     std::fs::write(
         scratch.join("init_get_argument_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("init_get_argument_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("init_get_argument_probe"),
     )
     .unwrap();
     for dream in [false, true] {
@@ -444,7 +444,7 @@ fn native_cookie_read_waits_for_original_auth_initialization() {
     std::fs::set_permissions(&cookie, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(
         scratch.join("auth_initialization_order.beam"),
-        dreamvm_test_fixtures::fixture_bytes("auth_initialization_order"),
+        dreamvm_test_support::fixtures::fixture_bytes("auth_initialization_order"),
     )
     .unwrap();
     let name = format!("dream_auth_init_owner_{}", std::process::id());

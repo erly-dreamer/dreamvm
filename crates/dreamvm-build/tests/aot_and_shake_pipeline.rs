@@ -23,7 +23,7 @@ fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str])
     std::fs::create_dir_all(ebin_dir).unwrap();
     let erl_path = src_dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).unwrap();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -43,7 +43,7 @@ fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str])
 }
 
 fn eval_otp(ebin: &Path, expr: &str) -> String {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     let erl = otp.executable("erl").expect("erl executable");
     let full = format!("io:format(\"~w\", [{expr}]), halt(0).");

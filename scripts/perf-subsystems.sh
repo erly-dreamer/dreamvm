@@ -50,7 +50,7 @@ DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
 DEFAULT_SUBSYSTEM_ROWS="socket_recv_binary socket_recv_list tls_record binary_parse zlib_codec etf_roundtrip timer_churn counters_add"
 SUBSYSTEM_ROWS="${SUBSYSTEM_ROWS:-$DEFAULT_SUBSYSTEM_ROWS}"
-FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
+FIXTURES="$ROOT/crates/dreamvm-test-support/fixtures"
 
 # Resolve the pinned OTP install through mise so an OTP bump does not require
 # hand-editing this path (mise reads the repo's erlang pin).

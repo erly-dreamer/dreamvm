@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 #[allow(unused_imports)]
 use crate::support;
 
-use dreamvm_test_toolchain::free_port;
+use dreamvm_test::toolchain::free_port;
 use support::{dream_bin, otp_root, python3, tempdir, tool_bin, toolchain_path};
 
 fn have_ptmx() -> bool {

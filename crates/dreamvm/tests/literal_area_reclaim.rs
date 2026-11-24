@@ -7,7 +7,7 @@
 //! growing by the module's literals each time.
 
 use dreamvm::{CodePath, Vm};
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 use erly_etf::Term;
 #[path = "support/selected_value.rs"]
 mod selected_value;
@@ -36,11 +36,11 @@ fn reload_cycles_reclaim_purged_module_literals() {
     vm.ensure_kernel_io()
         .expect("boot processes, the literal-area collector among them");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("literal_reload_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("literal_reload_probe"),
         "literal_reload_probe",
     )
     .expect("literal_reload_probe.beam must load");
-    let target = dreamvm_test_fixtures::fixture_bytes("literal_reload_target");
+    let target = dreamvm_test_support::fixtures::fixture_bytes("literal_reload_target");
 
     run_cycles(&mut vm, target, 2);
     let warm = vm_pool_stats(&vm);

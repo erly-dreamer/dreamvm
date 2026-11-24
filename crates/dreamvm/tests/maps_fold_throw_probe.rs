@@ -36,12 +36,13 @@ fn maps_fold_with_throwing_fun_returns_thrown_term() {
     // primitive. Preload the OTP module here so a code-path-free Vm
     // can still dispatch the call.
     vm.load_bytes(
-        dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        dreamvm_test_support::fixtures::otp_fixture_bytes("maps")
+            .expect("otp/maps fixture present"),
         "maps",
     )
     .expect("load otp/maps");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("maps_fold_throw_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("maps_fold_throw_probe"),
         "maps_fold_throw_probe",
     )
     .expect("load probe");

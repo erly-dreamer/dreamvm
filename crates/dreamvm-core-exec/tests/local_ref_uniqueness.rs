@@ -48,7 +48,7 @@ fn peer_beam() -> Vec<u8> {
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("local_ref_peer.erl");
     std::fs::write(&src, PEER_SRC).unwrap();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     let status = Command::new(otp.executable("erlc").expect("erlc executable"))
         .arg("-o")

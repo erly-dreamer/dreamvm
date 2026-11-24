@@ -182,10 +182,10 @@ fn compiler_compressed_binary_and_file_execute_on_both_runtimes() {
     let scratch = tempfile::tempdir().expect("on-disk loader scratch");
     std::fs::write(
         scratch.path().join("compressed_loader.beam"),
-        dreamvm_test_fixtures::fixture_bytes("compressed_loader"),
+        dreamvm_test_support::fixtures::fixture_bytes("compressed_loader"),
     )
     .expect("write original compiler gzip bytes");
-    let original = dreamvm_test_fixtures::fixture_bytes("compressed_loader");
+    let original = dreamvm_test_support::fixtures::fixture_bytes("compressed_loader");
     let mut bad_crc = original.to_vec();
     bad_crc[original.len() - 8] ^= 1;
     let mut bad_later_member = original.to_vec();
@@ -290,7 +290,7 @@ fn executable_chunk_admission_matches_pinned_otp() {
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk executable admission scratch");
-    let original = fixture_chunks(dreamvm_test_fixtures::fixture_bytes("factorial"));
+    let original = fixture_chunks(dreamvm_test_support::fixtures::fixture_bytes("factorial"));
     let mut cases = Vec::new();
     for (name, payload) in [
         ("compile_atom", b"\x83\x77\x0eaudit_metadata".as_slice()),
@@ -473,7 +473,7 @@ fn module_digest_query_matches_otp_structural_validation() {
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk module digest scratch");
-    let original = fixture_chunks(dreamvm_test_fixtures::fixture_bytes("factorial"));
+    let original = fixture_chunks(dreamvm_test_support::fixtures::fixture_bytes("factorial"));
     let replace = |id, payload| {
         let mut chunks = original.clone();
         chunks.retain(|(chunk, _)| *chunk != id);
@@ -583,7 +583,9 @@ fn module_digest_query_matches_otp_structural_validation() {
     inputs.push(("unused_strings_absent", fixture_form(&chunks), true, true));
     // This committed compiler output uses +beam_debug_info, whose DbgB is
     // structurally decoded by beamfile_read even for a digest-only query.
-    let debug = fixture_chunks(dreamvm_test_fixtures::fixture_bytes("debug_line_compiled"));
+    let debug = fixture_chunks(dreamvm_test_support::fixtures::fixture_bytes(
+        "debug_line_compiled",
+    ));
     inputs.push(("compiler_debug", fixture_form(&debug), true, true));
     let debug_payload = debug
         .iter()
@@ -632,7 +634,7 @@ fn module_digest_query_matches_otp_structural_validation() {
         chunks.push((*b"DbgB", payload));
         inputs.push((name, fixture_form(&chunks), succeeds, succeeds));
     }
-    let compressed = dreamvm_test_fixtures::fixture_bytes("compressed_loader").to_vec();
+    let compressed = dreamvm_test_support::fixtures::fixture_bytes("compressed_loader").to_vec();
     inputs.push(("compiler_gzip", compressed.clone(), true, false));
     let mut corrupt = compressed;
     let crc = corrupt.len() - 8;
@@ -729,8 +731,8 @@ fn local_native_record_creation_requires_its_definition_before_loading() {
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk record loader scratch");
-    let original = dreamvm_test_fixtures::fixture_bytes("native_records");
-    let parsed = erly_beam::ParsedBeam::parse(original).expect("valid BEAM container");
+    let original = dreamvm_test_support::fixtures::fixture_bytes("native_records");
+    let parsed = erly_beam_format::ParsedBeam::parse(original).expect("valid BEAM container");
     let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
     let module = dreamvm_core_code::beam_loader::load_beam_module(original, &atoms)
         .expect("valid record definitions");

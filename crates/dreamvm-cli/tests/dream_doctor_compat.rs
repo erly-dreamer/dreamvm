@@ -6,7 +6,7 @@ mod support;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use serde_json::Value;
 
 #[test]

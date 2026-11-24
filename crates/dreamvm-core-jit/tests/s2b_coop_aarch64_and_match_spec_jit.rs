@@ -42,7 +42,7 @@ use dreamvm_core_jit::{
 use dreamvm_core_word::{
     ATOM_BADARITH, ATOM_ERROR, AtomTable, FrozenAtomBase, RawWord, SMALL_MIN, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();

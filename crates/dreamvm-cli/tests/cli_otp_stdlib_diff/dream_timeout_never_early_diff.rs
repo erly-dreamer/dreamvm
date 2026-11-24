@@ -20,7 +20,7 @@ fn timeouts_wait_their_full_time_like_pinned_otp() {
     let code_dir = tempdir("timeout-never-early");
     std::fs::write(
         code_dir.join("timeout_never_early.beam"),
-        dreamvm_test_fixtures::fixture_bytes("timeout_never_early"),
+        dreamvm_test_support::fixtures::fixture_bytes("timeout_never_early"),
     )
     .expect("stage fixture");
     support::assert_erl_eval_matches_otp(

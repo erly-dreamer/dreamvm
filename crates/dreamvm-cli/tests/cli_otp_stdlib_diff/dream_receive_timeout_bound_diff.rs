@@ -21,7 +21,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
 const EXPECTED: &str = "[{negative,timeout_value},{noninteger,timeout_value},\
@@ -66,7 +66,7 @@ fn receive_timeout_domain_matches_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("wait_timeout_test");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("wait_timeout_test");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
     let oracle = support::run_bounded(otp_command(&otp, fixture_dir), WALL);

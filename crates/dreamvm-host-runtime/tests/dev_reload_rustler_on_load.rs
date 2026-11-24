@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig, atom};
 use dreamvm_nif::Bytes;
-use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use erly_symbols::Atom;
 
 #[rustler::nif]

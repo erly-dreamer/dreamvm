@@ -22,7 +22,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(20);
 
@@ -77,7 +77,7 @@ fn error_info_frames_match_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("error_info_frames");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("error_info_frames");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
     for schedulers in ["1", "4"] {

@@ -49,10 +49,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             HashSet::from([
                 ("dreamvm-native".to_owned(), DependencyKind::Normal),
                 ("dreamvm-build".to_owned(), DependencyKind::Build),
-                (
-                    "dreamvm-test-toolchain".to_owned(),
-                    DependencyKind::Development,
-                ),
+                ("dreamvm-test".to_owned(), DependencyKind::Development),
                 ("tempfile".to_owned(), DependencyKind::Development),
             ]),
         ),
@@ -62,13 +59,10 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             HashSet::from([
                 ("dreamvm-native".to_owned(), DependencyKind::Normal),
                 (
-                    "dreamvm-test-fixtures".to_owned(),
+                    "dreamvm-test-support".to_owned(),
                     DependencyKind::Development,
                 ),
-                (
-                    "dreamvm-test-toolchain".to_owned(),
-                    DependencyKind::Development,
-                ),
+                ("dreamvm-test".to_owned(), DependencyKind::Development),
                 ("tempfile".to_owned(), DependencyKind::Development),
             ]),
         ),
@@ -79,10 +73,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 ("dreamvm-native".to_owned(), DependencyKind::Normal),
                 ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
                 ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
-                (
-                    "dreamvm-test-toolchain".to_owned(),
-                    DependencyKind::Development,
-                ),
+                ("dreamvm-test".to_owned(), DependencyKind::Development),
                 ("tokio".to_owned(), DependencyKind::Development),
                 ("serde_json".to_owned(), DependencyKind::Development),
             ]),

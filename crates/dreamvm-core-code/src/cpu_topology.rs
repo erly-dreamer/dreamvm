@@ -1,6 +1,6 @@
 //! OTP 29 CPU-topology detection, external grammar validation (`cput_e2i`),
 //! canonical nested/internal term shaping (`cput_i2e`), and scheduler-binding
-//! order definitions over [`erly_system_info::cpu_topology`].
+//! order definitions over [`erly_inspect::system_info::cpu_topology`].
 
 use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::bigint::read_bigint_view;
@@ -10,7 +10,7 @@ use dreamvm_core_word::{
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 
-pub use erly_system_info::cpu_topology::{
+pub use erly_inspect::system_info::cpu_topology::{
     CpuCoord, CpuTermShape, CpuTopology, InvalidCpuTopology, SCHEDULER_BIND_TYPES,
     SchedulerBindType, SysfsCpuEntry, detect_cpu_topology as detect, detected_cpu_topology,
     parse_cpu_list, scheduler_bind_type_index, validate_cpu_topology_term,

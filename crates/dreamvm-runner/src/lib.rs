@@ -3156,7 +3156,7 @@ mod unit_tests {
     fn inspect_ir_lowering_retains_portable_function_identity() {
         let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
         let module = dreamvm_core_code::beam_loader::load_beam_module(
-            dreamvm_test_fixtures::fixture_bytes("factorial"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
             &atoms,
         )
         .expect("the fixture lowers into a CodeModule");

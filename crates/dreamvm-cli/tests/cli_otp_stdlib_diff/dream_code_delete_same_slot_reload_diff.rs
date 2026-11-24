@@ -53,12 +53,12 @@ fn code_delete_same_slot_reload_dispatches_new_version_like_otp() {
     std::fs::create_dir_all(scratch.path().join("code")).expect("create code directory");
     std::fs::write(
         scratch.path().join("v1.beam"),
-        dreamvm_test_fixtures::fixture_bytes("delete_reload_target"),
+        dreamvm_test_support::fixtures::fixture_bytes("delete_reload_target"),
     )
     .expect("stage generation 1");
     std::fs::write(
         scratch.path().join("v2.beam"),
-        dreamvm_test_fixtures::fixture_bytes("delete_reload_target_v2"),
+        dreamvm_test_support::fixtures::fixture_bytes("delete_reload_target_v2"),
     )
     .expect("stage generation 2");
     std::fs::write(scratch.path().join("probe.escript"), PROBE).expect("write probe");
@@ -130,7 +130,7 @@ fn self_code_check_observes_the_original_old_return_frame_like_otp() {
     ] {
         std::fs::write(
             scratch.join(file),
-            dreamvm_test_fixtures::fixture_bytes(fixture),
+            dreamvm_test_support::fixtures::fixture_bytes(fixture),
         )
         .expect("stage committed self-replacing code");
     }

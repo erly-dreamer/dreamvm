@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 #[allow(unused_imports)]
 use crate::support;
@@ -35,7 +35,7 @@ fn stage(directory: &Path, otp: &OtpInstallation) {
     for module in ["jit_callext_a", "jit_callext_b"] {
         std::fs::write(
             directory.join(format!("{module}.beam")),
-            dreamvm_test_fixtures::fixture_bytes(module),
+            dreamvm_test_support::fixtures::fixture_bytes(module),
         )
         .expect("stage cross-module fixture");
     }

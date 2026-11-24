@@ -95,8 +95,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 dreamvm-config = { path = "../dreamvm-config" }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 tempfile = { workspace = true }
 
 [lints]

@@ -21,7 +21,7 @@ use dreamvm_node::{
     CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeTypeOpt, CoreNodesKind,
     EpmdLease, EpmdStrategy,
 };
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 use erly_symbols::NodeName;
 
 struct NoopBody;

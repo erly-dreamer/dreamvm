@@ -6,7 +6,7 @@ use dreamvm_native::embed::{BeamEnvironment, SchedulerTopology};
 use dreamvm_native::imports::beam_module;
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{ProcessMonitor, Ref, ServiceStart};
-use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
+use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;

@@ -16,7 +16,7 @@
 //! Skips (never fails the gate) when the pinned OTP is absent or the private epmd or
 //! peer cannot start.
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;

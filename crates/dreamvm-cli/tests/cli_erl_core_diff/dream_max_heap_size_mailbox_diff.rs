@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
 const MODULE: &str = "max_heap_size_mailbox_behavioral";
@@ -236,7 +236,7 @@ fn compare_shared_child(entry: &str) {
     let directory = support::tempdir("shared-mailbox-child");
     std::fs::write(
         directory.join("max_heap_size_mailbox_accounting.beam"),
-        dreamvm_test_fixtures::fixture_bytes("max_heap_size_mailbox_accounting"),
+        dreamvm_test_support::fixtures::fixture_bytes("max_heap_size_mailbox_accounting"),
     )
     .expect("stage only the committed mailbox probe");
 

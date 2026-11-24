@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(20);
 
@@ -82,7 +82,7 @@ fn os_cmd_framing_and_status_match_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("os_cmd_trap_parity");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("os_cmd_trap_parity");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let directory = support::tempdir("os-cmd-surface");
     let otp_run = support::run_bounded(otp_command(&otp, fixture_dir, "surface", &directory), WALL);
@@ -103,7 +103,7 @@ fn os_cmd_wait_and_caller_lifecycle_match_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("os_cmd_trap_parity");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("os_cmd_trap_parity");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let otp_directory = support::tempdir("otp-os-cmd-lifecycle");
     let dream_directory = support::tempdir("dream-os-cmd-lifecycle");

@@ -10475,7 +10475,7 @@ mod embedded_archive_tests {
 
     #[test]
     fn embedded_archive_resolves_beam_modules_without_booting_profile_applications() {
-        let beam = dreamvm_test_fixtures::fixture_bytes("arith");
+        let beam = dreamvm_test_support::fixtures::fixture_bytes("arith");
         let mut zip_bytes = Vec::new();
         {
             let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));

@@ -13,7 +13,7 @@ use dreamvm::{
 };
 use dreamvm_core_code::Insn;
 use dreamvm_core_word::{HeaderSubtag, HeaderWord, RawWord};
-use dreamvm_test_toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
+use dreamvm_test::toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
 use erly_etf::Term;
 
 fn etf_int(n: i64) -> Term {

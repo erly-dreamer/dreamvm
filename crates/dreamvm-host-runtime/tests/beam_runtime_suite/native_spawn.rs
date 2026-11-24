@@ -202,11 +202,9 @@ impl Drop for GraphResource {
 }
 
 fn boot() -> Vm {
-    Vm::start_blocking(
-        VmConfig::new().with_beam_bytes(
-            dreamvm_test_fixtures::fixture_bytes("native_spawn_contract").to_vec(),
-        ),
-    )
+    Vm::start_blocking(VmConfig::new().with_beam_bytes(
+        dreamvm_test_support::fixtures::fixture_bytes("native_spawn_contract").to_vec(),
+    ))
     .expect("VM boots with the contract fixture")
 }
 
@@ -292,11 +290,10 @@ fn unknown_native_type_raises_and_registers_nothing() {
 fn initialization_runs_off_the_calling_scheduler() {
     let (release, released) = std::sync::mpsc::channel();
     *SLOW_RELEASE.lock().unwrap() = Some(released);
-    let vm =
-        Vm::start_blocking(VmConfig::new().schedulers(1).with_beam_bytes(
-            dreamvm_test_fixtures::fixture_bytes("native_spawn_contract").to_vec(),
-        ))
-        .expect("single-scheduler VM boots");
+    let vm = Vm::start_blocking(VmConfig::new().schedulers(1).with_beam_bytes(
+        dreamvm_test_support::fixtures::fixture_bytes("native_spawn_contract").to_vec(),
+    ))
+    .expect("single-scheduler VM boots");
     let node = vm.node().clone();
     let starter = std::thread::spawn(move || {
         let started: (Atom, RawWord) = node

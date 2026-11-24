@@ -272,10 +272,11 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
 
     // `worker_fanout_k = 1` forces each Worker to maintain ONLY 1 Core socket, exercising
     // both 2-hop (`W -> C -> W`) and inter-Core (`W -> C1 -> C2 -> W`) relays!
-    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("dist_closure_spawn_probe").to_vec();
+    let probe_bytes =
+        dreamvm_test_support::fixtures::fixture_bytes("dist_closure_spawn_probe").to_vec();
     let base_vm_cfg = || {
         let mut cfg = VmConfig::new().with_beam_bytes(probe_bytes.clone());
-        if let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() {
+        if let Ok(otp) = dreamvm_test::toolchain::OtpInstallation::discover() {
             cfg = cfg.library_dir(otp.root().join("lib"));
         }
         cfg
@@ -482,7 +483,7 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     //    (c) Real `.beam` `dist_closure_spawn_probe:verify_outbound_probes(w3, 53)` from `w1`
     //        (exercises remote `spawn` + `spawn_opt(..., [link, monitor])` normal AND abnormal
     //        crash propagation `{remote_closure_boom, ...}` across the 2-hop Core relay)!
-    if dreamvm_test_toolchain::OtpInstallation::discover().is_ok() {
+    if dreamvm_test::toolchain::OtpInstallation::discover().is_ok() {
         let probe_ok: Atom = vm_w1
             .node()
             .eval(

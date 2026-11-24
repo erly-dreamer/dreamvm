@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
 
@@ -51,7 +51,7 @@ fn dream_identity_messages_match_otp_copy_equality_and_monotonic_heap_growth() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("send_identity_message_sizes");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("send_identity_message_sizes");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let oracle = support::run_bounded(otp_command(&otp, fixture_dir), WALL);
     assert!(
@@ -102,7 +102,7 @@ fn run_send_copy_probe(function: &str) -> (Vec<String>, Vec<String>) {
     let Some(otp) = support::canonical_otp() else {
         return (Vec::new(), Vec::new());
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("send_identity_message_sizes");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("send_identity_message_sizes");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let mut oracle = Command::new(otp.executable("erl").expect("pinned erl"));
     oracle

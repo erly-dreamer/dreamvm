@@ -74,23 +74,23 @@ impl HandleCall<Ask> for LateReplier {
 }
 
 fn boot() -> Vm {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
-            .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(MODULE).to_vec()),
+            .with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(MODULE).to_vec()),
     )
     .expect("VM boots with OTP on the code path")
 }
 
 /// What the stock-`gen_server` control prints on the pinned OTP.
 fn otp_late_beam() -> String {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = std::env::temp_dir().join(format!("late-reply-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("fixture dir");
     std::fs::write(
         dir.join(format!("{MODULE}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(MODULE),
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
     )
     .expect("stage fixture");
     let output = Command::new(otp.executable("erl").expect("pinned erl"))

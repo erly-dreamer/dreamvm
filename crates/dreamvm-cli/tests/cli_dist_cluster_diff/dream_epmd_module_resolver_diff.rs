@@ -17,7 +17,7 @@
 //! starts distribution with the `address_resolver_probe` registrar, which never
 //! contacts EPMD, and pings the peer in each resolver mode.
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -189,7 +189,7 @@ fn custom_epmd_module_resolves_dials_like_otp() {
     let directory = support::tempdir("epmd-module-resolver");
     std::fs::write(
         directory.join("address_resolver_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("address_resolver_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("address_resolver_probe"),
     )
     .expect("write resolver probe");
 
@@ -257,7 +257,7 @@ fn net_kernel_killed_mid_start_releases_its_node_like_otp() {
     let directory = support::tempdir("epmd-module-killed-start");
     std::fs::write(
         directory.join("address_resolver_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("address_resolver_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("address_resolver_probe"),
     )
     .expect("write resolver probe");
     let script = "Me=self(), \

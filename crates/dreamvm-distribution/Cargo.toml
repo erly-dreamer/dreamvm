@@ -23,7 +23,7 @@ erly-epmd = { workspace = true, default-features = false, features = ["tokio"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 erly-etf = { workspace = true }
 
 [lints]

@@ -140,7 +140,7 @@ fn warm_package_builds(root: &Path, action: &str, queue: &[SuiteId]) -> Result<(
         &["dream"]
     };
     let elixir =
-        dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+        dreamvm_test::toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
     for package in wanted {
         let project = crate::ecosystem::package_project(root, package)?;
         crate::ecosystem::fetch_package_deps(package, &project, &elixir)?;

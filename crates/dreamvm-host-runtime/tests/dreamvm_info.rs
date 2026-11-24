@@ -140,7 +140,7 @@ fn blocking_pool_info_counts_the_thread_homes_that_hold_permits() {
 
 #[test]
 fn native_info_reports_a_served_nif_package() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = boot_with(VmConfig::new().library_dir(otp.root().join("lib")));
     let thread = vm
         .node()

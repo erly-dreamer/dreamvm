@@ -68,7 +68,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SCALE="${SCALE:-full}"
-FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-fixtures/fixtures}"
+FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-support/fixtures}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-300}"
 
 fail() { echo "soak: $*" >&2; exit 1; }

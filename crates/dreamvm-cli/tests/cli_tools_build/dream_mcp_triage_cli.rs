@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 #[test]
 fn dream_mcp_4_surfaces_and_7_call_triage_bar_within_32kib() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // 1. Compile a real `.beam` module reproducing a bad-payload crash on `-1` and clean recovery on `42`:

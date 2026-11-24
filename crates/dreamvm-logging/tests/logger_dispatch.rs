@@ -8,7 +8,7 @@
 //! bypassing OTP's `logger_config` allow-gate (the event has already been
 //! allowed by `logger_backend` before `dreamvm_log_handler:log/2` calls us).
 //!
-//! The fixture (`crates/dreamvm-test-fixtures/sources/logger_calls.erl`)
+//! The fixture (`crates/dreamvm-test-support/sources/logger_calls.erl`)
 //! is compiled against the `mise.toml`-pinned OTP.
 
 use std::sync::Arc;
@@ -26,9 +26,9 @@ fn emit_log_event_bif_reaches_ring_buffer() {
 
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let mut cs = CodeServer::new();
-    let erlang_bytes = dreamvm_test_fixtures::fixture_bytes("otp/erlang");
+    let erlang_bytes = dreamvm_test_support::fixtures::fixture_bytes("otp/erlang");
     cs.register_module(load_beam_module(erlang_bytes, &atoms).expect("otp/erlang loads"));
-    let fixture_bytes = dreamvm_test_fixtures::fixture_bytes("logger_calls");
+    let fixture_bytes = dreamvm_test_support::fixtures::fixture_bytes("logger_calls");
     cs.register_module(load_beam_module(fixture_bytes, &atoms).expect("logger_calls loads"));
 
     let before = dreamvm_logging::recent_events()

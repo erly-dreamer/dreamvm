@@ -79,7 +79,7 @@ fn dream_bif_error_info_maps_match_otp() {
     let dir = tempdir("error-info-enumeration");
     std::fs::write(
         dir.join("dream_error_info_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dream_error_info_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("dream_error_info_probe"),
     )
     .expect("write committed probe without exposing unrelated fixture modules");
 

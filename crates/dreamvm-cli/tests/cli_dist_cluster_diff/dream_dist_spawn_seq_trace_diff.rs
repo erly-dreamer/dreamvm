@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use support::{otp_root, tempdir, tool_bin};
 
 struct Peer(Child);
@@ -97,7 +97,7 @@ fn check(direction: &str) {
     let directory = tempdir("dist-spawn-seq-trace");
     std::fs::write(
         directory.join("dist_spawn_seq_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dist_spawn_seq_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("dist_spawn_seq_probe"),
     )
     .expect("write only original trace fixture");
     let port = free_port();

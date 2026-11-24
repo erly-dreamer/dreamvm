@@ -1713,7 +1713,7 @@ mod tests {
         std::fs::create_dir_all(&ebin).expect("create fixture code path");
         std::fs::copy(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../crates/dreamvm-test-fixtures/fixtures/native_spawn_contract.beam"),
+                .join("../../../crates/dreamvm-test-support/fixtures/native_spawn_contract.beam"),
             ebin.join("native_spawn_contract.beam"),
         )
         .expect("stage committed BEAM fixture");

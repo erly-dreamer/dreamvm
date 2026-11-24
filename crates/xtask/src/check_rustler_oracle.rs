@@ -121,7 +121,7 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
         .transpose()?;
     let metadata = workspace_metadata()?;
     let root = PathBuf::from(metadata.workspace_root.as_str());
-    let fixture_directory = root.join("crates/dreamvm-test-fixtures/fixtures");
+    let fixture_directory = root.join("crates/dreamvm-test-support/fixtures");
     let tracer_expr = tracer_expression(&fixture_directory);
 
     let stock = if let Some(reuse_path) = &parsed.reuse_stock {

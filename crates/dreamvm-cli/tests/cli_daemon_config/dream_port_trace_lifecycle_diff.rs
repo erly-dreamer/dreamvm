@@ -91,7 +91,7 @@ fn port_tracer_lifecycle_matches_pinned_otp() {
     );
     std::fs::write(
         code_dir.join("trace_port_lifecycle.beam"),
-        dreamvm_test_fixtures::fixture_bytes("trace_port_lifecycle"),
+        dreamvm_test_support::fixtures::fixture_bytes("trace_port_lifecycle"),
     )
     .expect("stage fixture");
     support::assert_erl_eval_matches_otp(

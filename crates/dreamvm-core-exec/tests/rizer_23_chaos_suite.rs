@@ -868,7 +868,7 @@ struct CompiledFixtures {
 fn fixtures() -> &'static CompiledFixtures {
     static FIXTURES: OnceLock<CompiledFixtures> = OnceLock::new();
     FIXTURES.get_or_init(|| {
-        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
         let erlc = otp.executable("erlc").expect("erlc");
         let tmp = std::env::temp_dir().join(format!("dreamvm-rizer-23-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

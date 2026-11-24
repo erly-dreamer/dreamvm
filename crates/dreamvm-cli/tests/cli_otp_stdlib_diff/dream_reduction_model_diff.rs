@@ -204,7 +204,7 @@ fn call_loops_scale_linearly_and_body_sequences_stay_constant_per_call() {
     let dir = tempdir("reduction-model");
     std::fs::write(
         dir.join("dream_reduction_model_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("dream_reduction_model_probe"),
     )
     .expect("write reduction probe");
     support::erlc(
@@ -285,7 +285,7 @@ fn nested_apply_error_frames_match_otp() {
     let dir = tempdir("nested-apply-error-frames");
     std::fs::write(
         dir.join("dream_reduction_model_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("dream_reduction_model_probe"),
     )
     .expect("write committed nested apply error fixture");
     let oracle = run_entry(

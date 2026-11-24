@@ -410,7 +410,7 @@ fn unsupported_driver_control_and_call_match_otp() {
         return;
     };
     let mut script = b"#!/usr/bin/env escript\n%%\n%%! -noshell\n".to_vec();
-    script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+    script.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
         "port_driver_callbacks_probe",
     ));
     assert_escript_matches(&otp_root, "driver_callbacks", script);

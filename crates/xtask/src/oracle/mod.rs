@@ -631,7 +631,7 @@ mod tests {
         );
         let rendered = String::from_utf8(output.stdout).expect("formatter output is UTF-8");
         assert_eq!(rendered, "#{outer=>[<<65>>,<<5:3>>]}");
-        dreamvm_test_harness::parse_term_notation(&rendered)
+        dreamvm_test::harness::parse_term_notation(&rendered)
             .expect("canonical nested map and partial-bit output must round-trip");
     }
 

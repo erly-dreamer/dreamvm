@@ -83,7 +83,7 @@ fn runtime_zip(lib: &std::path::Path, apps: &[&str]) -> Vec<u8> {
 }
 
 fn otp_lib() -> std::path::PathBuf {
-    dreamvm_test_toolchain::OtpInstallation::discover()
+    dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP")
         .root()
         .join("lib")
@@ -107,7 +107,7 @@ fn running_applications(vm: &Vm) -> Vec<String> {
 
 #[test]
 fn the_otp_profile_starts_kernel_and_stdlib_and_loads_bundled_code() {
-    let mod_bytes = dreamvm_test_fixtures::fixture_bytes("bundle_calc");
+    let mod_bytes = dreamvm_test_support::fixtures::fixture_bytes("bundle_calc");
     let app_file = br#"{application, bundle_app, [
         {description, "bundled test app"},
         {vsn, "0.1.0"},
@@ -149,7 +149,7 @@ fn the_otp_profile_starts_kernel_and_stdlib_and_loads_bundled_code() {
 
 #[test]
 fn the_elixir_profile_also_starts_elixir() {
-    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().expect("pinned Elixir");
+    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().expect("pinned Elixir");
     let runtime = RuntimeBundle::elixir(
         runtime_zip(&otp_lib(), &["erts", "kernel", "stdlib", "compiler"]),
         runtime_zip(&elixir.root().join("lib"), &["elixir"]),
@@ -184,8 +184,8 @@ fn the_minimal_profile_starts_nothing() {
 fn elixir_profile_boot_is_isolated_per_vm() {
     // One module name, `iso_probe`, whose `val/0` answers 101 in one and 202 in
     // the other.
-    let bytes_a = dreamvm_test_fixtures::fixture_bytes("iso_probe_a").to_vec();
-    let bytes_b = dreamvm_test_fixtures::fixture_bytes("iso_probe_b").to_vec();
+    let bytes_a = dreamvm_test_support::fixtures::fixture_bytes("iso_probe_a").to_vec();
+    let bytes_b = dreamvm_test_support::fixtures::fixture_bytes("iso_probe_b").to_vec();
 
     let vm_a = Vm::start_blocking(VmConfig::new().with_beam_bytes(bytes_a)).expect("boot vm_a");
     let vm_b = Vm::start_blocking(VmConfig::new().with_beam_bytes(bytes_b)).expect("boot vm_b");

@@ -25,7 +25,7 @@ from typing import Any, Mapping, NoReturn, Sequence
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = pathlib.Path(__file__).resolve()
-FIXTURE = ROOT / "crates/dreamvm-test-fixtures/fixtures/spawn_idle.beam"
+FIXTURE = ROOT / "crates/dreamvm-test-support/fixtures/spawn_idle.beam"
 MARKER = re.compile(
     rb"^\{dreamvm_process_density_ready,([0-9]+),([0-9]+),([0-9]+),"
     rb"([0-9]+),([0-9]+)\}$"

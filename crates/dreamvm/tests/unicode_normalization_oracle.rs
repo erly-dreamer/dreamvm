@@ -66,7 +66,7 @@ fn build_vm() -> TestVm {
         "string",
         "proplists",
     ] {
-        let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
+        let bytes = dreamvm_test_support::fixtures::otp_fixture_bytes(name)
             .unwrap_or_else(|| panic!("otp/{name} fixture present"));
         vm.load_bytes(bytes, name)
             .unwrap_or_else(|e| panic!("otp/{name} must load: {e:?}"));

@@ -17,7 +17,7 @@ use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_word::RawWord;
 use dreamvm_resources::in_caught_dispatch;
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 use rustler::core_rustler::runtime::{
     CoreModuleNifLoader, CoreOnLoadRejection, CoreResourceDomain, DirtyCallOpts, DirtyResumeStatus,

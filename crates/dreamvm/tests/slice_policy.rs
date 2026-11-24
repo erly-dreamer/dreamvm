@@ -11,7 +11,7 @@ use dreamvm::{
     CoreExecOutcome, CoreSlicePolicy, CoreSlicePolicyError, CoreVm, CoreVmConfig, CoreVmError,
     IsolateConfig, PrevalidatedBootImage, SnapshotDecodeError,
 };
-use dreamvm_test_toolchain::OtpOraclePool;
+use dreamvm_test::toolchain::OtpOraclePool;
 use erly_etf::Term;
 
 const SLICE_PROBE_ERL: &str = r#"

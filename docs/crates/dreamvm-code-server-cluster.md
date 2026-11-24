@@ -66,7 +66,7 @@ Submit -> Validate & Stage (Prepare) -> VoteYes / VoteNo
 - [`dreamvm-core-word`](dreamvm-core-word.md) (Layer 4),
   [`dreamvm-core-heap`](dreamvm-core-heap.md) (Layer 5), and
   [`dreamvm-core-code`](dreamvm-core-code.md) (Layer 6).
-- `erly-etf`, `erly-symbols`, and `thiserror` (`dreamvm-test-fixtures` in
+- `erly-etf`, `erly-symbols`, and `thiserror` (`dreamvm-test-support` in
   dev-dependencies).
 
 ## Verification

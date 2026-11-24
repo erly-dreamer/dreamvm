@@ -47,7 +47,7 @@ fn code_purge_after_delete_returns_like_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("arith");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("arith");
     let dir = fixture.parent().expect("arith fixture must have a parent");
 
     let eval = probe_eval(dir);

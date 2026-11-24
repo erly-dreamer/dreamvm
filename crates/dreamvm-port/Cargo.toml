@@ -24,7 +24,7 @@ rustix = { workspace = true, features = ["system"] }
 libc = "0.2"
 
 [dev-dependencies]
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 
 [lints]
 workspace = true

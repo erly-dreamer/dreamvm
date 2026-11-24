@@ -35,8 +35,11 @@ fn dream_cipher_table_and_aes_ofb_rejection_match_pinned_otp() {
     };
     let directory = tempdir("crypto-aes-ofb");
     let fixture = directory.join(format!("{MODULE}.beam"));
-    std::fs::write(&fixture, dreamvm_test_fixtures::fixture_bytes(MODULE))
-        .expect("stage the committed crypto fixture");
+    std::fs::write(
+        &fixture,
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
+    )
+    .expect("stage the committed crypto fixture");
     let wall = Duration::from_secs(60);
 
     let mut reference = Command::new(otp.executable("erl").expect("pinned erl"));

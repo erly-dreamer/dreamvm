@@ -628,7 +628,7 @@ fn run_descriptor_fixture(function: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for descriptor lifecycle controls");
     let code = tempfile::tempdir().expect("descriptor fixture code directory");
     std::fs::copy(
-        dreamvm_test_fixtures::fixture_path("classic_descriptor_lifecycle"),
+        dreamvm_test_support::fixtures::fixture_path("classic_descriptor_lifecycle"),
         code.path().join("classic_descriptor_lifecycle.beam"),
     )
     .expect("stage the original committed descriptor fixture");

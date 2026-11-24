@@ -80,7 +80,7 @@ fn run_package_suite(
     }
     let project = crate::ecosystem::package_project(root, package)?;
     let elixir =
-        dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+        dreamvm_test::toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
     // Resolve the package's own deps before compiling it. `corpus-regen-all`
     // does this in `warm_package_builds` before the fan-out, and ONE suite went
     // without: `cargo xtask corpus regen <package-suite>` reached
@@ -167,7 +167,7 @@ fn run_suite(
         .ok_or("otp-matrix.toml has no [canonical.corpus.otp]")?;
     let corpus = crate::upstream_corpus::materialize(root, corpus_entry)?;
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
     // The reference side must be the real C BEAM; DREAM ships an `erl` under
     // the same name and would otherwise be compared against itself.
     otp.require_canonical_beam().map_err(|e| e.to_string())?;
@@ -301,7 +301,7 @@ fn run_suite(
         // Retries its port: several suites harvesting at once can be handed the
         // same "free" port between choosing it and binding it.
         Some(
-            dreamvm_test_toolchain::SpawnedEpmd::start_on_free_port(&otp, 8)
+            dreamvm_test::toolchain::SpawnedEpmd::start_on_free_port(&otp, 8)
                 .map_err(|e| e.to_string())?,
         )
     } else {
@@ -560,7 +560,7 @@ fn suite_needs_distribution(source: &str) -> bool {
 #[cfg(test)]
 #[test]
 fn direct_slave_launches_require_distribution() {
-    let source = include_str!("../../../dreamvm-test-fixtures/sources/corpus_cookie_SUITE.erl");
+    let source = include_str!("../../../dreamvm-test-support/sources/corpus_cookie_SUITE.erl");
     assert!(suite_needs_distribution(source));
 }
 
@@ -1220,7 +1220,7 @@ fn run_elixir_suite(
 
     let mut command = match engine {
         Engine::CBeam => {
-            let elixir = dreamvm_test_toolchain::ElixirInstallation::discover()
+            let elixir = dreamvm_test::toolchain::ElixirInstallation::discover()
                 .map_err(|e| e.to_string())?;
             Command::new(elixir.executable("elixir").map_err(|e| e.to_string())?)
         }

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use dreamvm_test_toolchain::SpawnedEpmd;
-use dreamvm_test_toolchain::free_port;
+use dreamvm_test::toolchain::SpawnedEpmd;
+use dreamvm_test::toolchain::free_port;
 use support::{dream_bin, tempdir, tempfile, tool_bin, toolchain_path};
 
 const PROBE: &str = include_str!("../fixtures/identity_order_lifecycle.escript");

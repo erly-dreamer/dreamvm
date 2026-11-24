@@ -77,7 +77,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
     let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
     std::fs::write(
         suite_dir.path().join("trivial_SUITE.beam"),
-        dreamvm_test_fixtures::fixture_bytes("trivial_SUITE"),
+        dreamvm_test_support::fixtures::fixture_bytes("trivial_SUITE"),
     )
     .expect("write prebuilt trivial_SUITE.beam");
 
@@ -195,13 +195,16 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
     let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
     std::fs::write(
         suite_dir.path().join("deep_SUITE.beam"),
-        dreamvm_test_fixtures::fixture_bytes("deep_SUITE"),
+        dreamvm_test_support::fixtures::fixture_bytes("deep_SUITE"),
     )
     .expect("write prebuilt deep_SUITE.beam");
     // `ct:get_config(deep_key)` requires the config file; tc_config asserts it.
     let cfg_path = suite_dir.path().join("deep_SUITE.cfg");
-    std::fs::write(&cfg_path, dreamvm_test_fixtures::deep_suite_cfg_bytes())
-        .expect("write deep_SUITE.cfg");
+    std::fs::write(
+        &cfg_path,
+        dreamvm_test_support::fixtures::deep_suite_cfg_bytes(),
+    )
+    .expect("write deep_SUITE.cfg");
 
     let node = format!(
         "ctdeep{}{}",
@@ -316,7 +319,7 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
     let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
     std::fs::write(
         suite_dir.path().join("discovery_SUITE.beam"),
-        dreamvm_test_fixtures::fixture_bytes("discovery_SUITE"),
+        dreamvm_test_support::fixtures::fixture_bytes("discovery_SUITE"),
     )
     .expect("write prebuilt discovery_SUITE.beam");
     // The require in suite/0 makes ct:get_config(discovery_key) return
@@ -324,7 +327,7 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
     let cfg_path = suite_dir.path().join("discovery_SUITE.cfg");
     std::fs::write(
         &cfg_path,
-        dreamvm_test_fixtures::discovery_suite_cfg_bytes(),
+        dreamvm_test_support::fixtures::discovery_suite_cfg_bytes(),
     )
     .expect("write discovery_SUITE.cfg");
 
@@ -437,7 +440,7 @@ fn run_ct_suite(
     let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
     std::fs::write(
         suite_dir.path().join(format!("{suite}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(suite),
+        dreamvm_test_support::fixtures::fixture_bytes(suite),
     )
     .unwrap_or_else(|e| panic!("write {suite}.beam: {e}"));
     for (name, bytes) in extra_fixtures {
@@ -507,7 +510,7 @@ fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
         eprintln!("skipping ct hooks acceptance: mise OTP 29.0.5 not installed");
         return;
     };
-    let cth = dreamvm_test_fixtures::fixture_bytes("ct_hooks_cth");
+    let cth = dreamvm_test_support::fixtures::fixture_bytes("ct_hooks_cth");
     let (code, combined) = run_ct_suite(
         &otp_root,
         "hooks_SUITE",

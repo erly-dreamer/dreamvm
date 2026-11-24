@@ -39,7 +39,7 @@ fn dream_large_compound_key_maps_scale_like_otp() {
     let dir = tempdir("map-scaling");
     let script = dir.join("driver.escript");
     let mut bytes = b"#!/usr/bin/env escript\n%%\n%%! -noshell\n".to_vec();
-    bytes.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+    bytes.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
         "dream_map_scaling_probe",
     ));
     std::fs::write(&script, bytes).expect("write compiled map scaling driver");

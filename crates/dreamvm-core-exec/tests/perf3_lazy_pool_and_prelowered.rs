@@ -56,7 +56,7 @@ seq_port_entry(Port) ->
 
 fn compile_probe_beam(dir: &std::path::Path) -> Vec<u8> {
     std::fs::create_dir_all(dir).expect("mkdir");
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let erl_file = dir.join("perf3_probe.erl");
     std::fs::write(&erl_file, PERF3_ERL).expect("write erl");
     let status = Command::new(otp.executable("erlc").expect("erlc"))

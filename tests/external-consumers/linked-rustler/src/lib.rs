@@ -255,14 +255,14 @@ mod tests {
     use std::time::Duration;
 
     const WRAPPER: &[u8] = include_bytes!(
-        "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe.beam"
+        "../../../../crates/dreamvm-test-support/fixtures/linked_rustler_probe.beam"
     );
 
     fn vm() -> dreamvm_test::LiveVm {
         let mut configured = dreamvm_test::Vm::with_otp().expect("pinned OTP dependencies");
         configured
             .load_beam(include_bytes!(
-                "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_loader.beam"
+                "../../../../crates/dreamvm-test-support/fixtures/linked_rustler_loader.beam"
             ))
             .expect("load independent wrapper loader");
         let vm = dreamvm_test::LiveVm::start(configured).expect("start ordinary assembled runtime");
@@ -302,7 +302,7 @@ mod tests {
     fn retained_local_calls_and_external_current_calls_use_distinct_generations() {
         let vm = vm();
         let replacement = include_bytes!(
-            "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam"
+            "../../../../crates/dreamvm-test-support/fixtures/linked_rustler_probe_unloaded.beam"
         );
         let result: bool = vm
             .node()
@@ -321,7 +321,7 @@ mod tests {
         let vm = vm();
         let result: bool = vm.node().eval_blocking(
             "linked_rustler_loader", "resource_generation",
-            &[include_bytes!("../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam").to_vec()],
+            &[include_bytes!("../../../../crates/dreamvm-test-support/fixtures/linked_rustler_probe_unloaded.beam").to_vec()],
             Duration::from_secs(10),
         ).expect("independent resource monitors and callbacks retain old activation");
         assert!(result);
@@ -367,7 +367,7 @@ mod tests {
         let vm = vm();
         let result: bool = vm.node().eval_blocking(
             "linked_rustler_loader", "caller_death",
-            &[include_bytes!("../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam").to_vec()],
+            &[include_bytes!("../../../../crates/dreamvm-test-support/fixtures/linked_rustler_probe_unloaded.beam").to_vec()],
             Duration::from_secs(15),
         ).expect("killed original dirty caller retains its admitted body and final binary owner");
         assert!(result);
@@ -377,14 +377,14 @@ mod tests {
         let mut configured = dreamvm_test::Vm::with_otp().expect("pinned OTP dependencies");
         configured
             .load_beam(include_bytes!(
-                "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_loader.beam"
+                "../../../../crates/dreamvm-test-support/fixtures/linked_rustler_loader.beam"
             ))
             .expect("load independent wrapper loader");
         let vm = dreamvm_test::LiveVm::start(configured).expect("start ordinary runtime");
         let result: bool = vm.node().eval_blocking(
             "linked_rustler_loader", "load_rollback",
             &[WRAPPER.to_vec(), include_bytes!(
-                "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam"
+                "../../../../crates/dreamvm-test-support/fixtures/linked_rustler_probe_unloaded.beam"
             ).to_vec()],
             Duration::from_secs(10),
         ).expect("actual load callback veto preserves original fallback and allows retry");

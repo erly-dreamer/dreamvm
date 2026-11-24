@@ -8,7 +8,7 @@
 //! an unpinned OTP. Both failures are silent: the test passes and proves
 //! nothing.
 //!
-//! `dreamvm-test-toolchain` is the one place allowed to resolve an engine from
+//! `dreamvm-test::toolchain` is the one place allowed to resolve an engine from
 //! the environment, and it checks the release against the pin and (for oracles)
 //! `emu_flavor` against `jit`. Everything else must spawn an absolute path
 //! obtained from an `OtpInstallation` / `ElixirInstallation`.
@@ -30,7 +30,7 @@ const ENGINE_BINARIES: &[&str] = &[
 /// environment. A new test must not be added here.
 const AMBIENT_RESOLUTION_ALLOWED: &[(&str, &str)] = &[
     (
-        "crates/dreamvm-test-toolchain/src/lib.rs",
+        "crates/dreamvm-test/src/toolchain/mod.rs",
         "the resolver itself: this is the one sanctioned PATH query",
     ),
     (
@@ -135,7 +135,7 @@ pub(crate) fn cmd_check_toolchain_resolution() -> Result<(), String> {
          DREAM ships compatibility entries under these exact names and puts its own link \
          directory first on PATH, so a bare-name spawn can silently be DREAM -- a differential \
          that compares DREAM against itself passes while proving nothing.\n\
-         Resolve through dreamvm_test_toolchain (OtpInstallation::executable / \
+         Resolve through dreamvm_test::toolchain (OtpInstallation::executable / \
          ElixirInstallation) and spawn the absolute path instead. A test must not name \
          a path under .local/share/mise/installs/ either: use support::otp_root().",
         violations.join("\n")

@@ -53,8 +53,6 @@ Supported attribute options:
   `LiveVm::boot_test_otp`).
 - `elixir`: discovered OTP and Elixir code path (`Vm::boot_test_elixir` or
   `LiveVm::boot_test_elixir`).
-- `embedded_otp` / `embedded_elixir`: hermetic embedded archive constructors
-  when enabled by the consumer's `dreamvm-test` features.
 - `sim`, `schedulers = N`, `seeds = K` (positive integers `>= 1`):
   deterministic multi-seed execution on `&mut SimVm`. Bodies returning `()`
   expand to `SimVm::boot_test`; bodies returning `Result<T, E>` expand to
@@ -82,6 +80,6 @@ does not depend on a DREAM runtime crate. Its only dependencies are `syn`,
 
 Unit tests cover accepted qualified paths, all environment and simulation
 options, return-type shapes, and rejected parameter and option combinations.
-`crates/dreamvm-test/tests/embedded_vm.rs` and
-`crates/dreamvm-test/tests/oracle_and_macros.rs` exercise the public attribute
+`crates/dreamvm-test/tests/suite/embedded_vm.rs` and
+`crates/dreamvm-test/tests/suite/oracle_and_macros.rs` (plus `tests/realotp/`) exercise the public attribute
 end to end with real `.beam` fixtures and OTP-backed tests.

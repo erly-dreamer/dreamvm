@@ -1,0 +1,66 @@
+[package]
+name = "dreamvm-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "Internal workspace test fixtures, private EPMD guard, and OTP node harness"
+
+[features]
+default = []
+epmd = [
+    "dep:erly-epmd",
+    "erly-epmd/host",
+    "erly-epmd/tokio",
+    "dep:erly-dist",
+    "erly-dist/tokio",
+    "dep:erly-symbols",
+    "dep:tokio",
+]
+otp-harness = [
+    "dep:erly-symbols",
+    "dep:erly-dist",
+    "erly-dist/blocking",
+    "dep:erly-epmd",
+    "erly-epmd/blocking",
+    "dep:erly-inspect",
+    "dep:erly-etf",
+    "dep:erly-beam",
+    "dep:tempfile",
+]
+mock = ["otp-harness"]
+mock-tokio = ["mock", "dep:tokio"]
+
+[dependencies]
+erly-beam = { workspace = true, features = ["companion"], optional = true }
+erly-dist = { workspace = true, optional = true }
+erly-epmd = { workspace = true, default-features = false, optional = true }
+erly-etf = { workspace = true, optional = true }
+erly-inspect = { workspace = true, features = ["blocking"], optional = true }
+erly-symbols = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+erly-dist = { workspace = true, features = ["blocking", "tls"] }
+erly-etf = { workspace = true, features = ["consult"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-pki-types = { workspace = true }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(dreamvm_dev_reload)',
+    'cfg(loom)',
+] }
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

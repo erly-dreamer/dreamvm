@@ -22,7 +22,7 @@ use dreamvm_test::{LiveVm, TestVmError, Vm as TestVm, replay};
 
 const CHECKOUT_GUARD: &str = include_str!("../beam/checkout_guard.erl");
 const FACTORIAL_BEAM: &[u8] =
-    include_bytes!("../../../crates/dreamvm-test-fixtures/fixtures/factorial.beam");
+    include_bytes!("../../../crates/dreamvm-test-support/fixtures/factorial.beam");
 
 /// How long to wait for `load_erl`. This runs the Erlang compiler inside the
 /// VM, so it is seconds of real work rather than milliseconds, and it is the

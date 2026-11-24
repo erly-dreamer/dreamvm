@@ -17,7 +17,7 @@
 //! - `check-rustler-oracle`: validate the Rustler NIF oracle on stock BEAM.
 //! - `check-layers`      : enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`      : recompile `.beam` fixtures from sources under
-//!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
+//!   `crates/dreamvm-test-support/sources/` via the mise-pinned OTP toolchain
 //!   and write provenance.
 //! - `gen-bif-oracle`    : FULL regenerator: drive `apply(erlang,'F',[Args])`
 //!   per entry through the pinned OTP and rewrite the committed BIF oracle from
@@ -460,6 +460,13 @@ pub(crate) fn usage() {
         "  check-preflight-prerequisites verify pinned tools, offline Hex fixtures, nextest, and PTY support"
     );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
+    eprintln!("  check-gleam-cache-oracle run the isolated gleam-core .cache differential suite");
+    eprintln!("  gen-types-stdlib   regenerate erly-types-stdlib from pinned OTP Dbgi specs");
+    eprintln!("  check-types-stdlib verify erly-types-stdlib matches pinned OTP Dbgi specs");
+    eprintln!("  check-types-stdlib-coverage verify erly-types-stdlib module coverage");
+    eprintln!("  gen-companion-beams compile erly_companion.erl across supported OTP majors");
+    eprintln!("  check-companion-beams verify committed erly_companion .beam matrix");
+    eprintln!("  test-companion-beams run EUnit tests on erly_companion.erl");
     eprintln!(
         "  check-rustler-oracle [--dream-executable PATH] compare Rustler probes with stock BEAM"
     );

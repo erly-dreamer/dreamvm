@@ -7,10 +7,10 @@
 
 use std::time::Duration;
 
-use erly_dist::rpc::{PendingId, Rpc};
-use erly_dist::{Adapter, DistEvent, DistMessage};
+use dreamvm_test_support::otp_harness::mock::{MockAdapter, MockWaker, atom, atom_term, mock_rpc};
+use erly_erldist::{Adapter, DistEvent, DistMessage};
 use erly_etf::Term;
-use erly_otp_harness::mock::{MockAdapter, MockWaker, atom, atom_term, mock_rpc};
+use erly_rpc::{PendingId, Rpc};
 
 use erly_dist::blocking::rpc::{DriveError, drive};
 
@@ -213,7 +213,7 @@ fn reply_wins_over_close_in_same_batch() {
         fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
             // Capture the alias from the outgoing $gen_call so we can address
             // the synthetic reply back to it (same plumbing as MockAdapter).
-            self.alias = erly_otp_harness::mock::extract_alias(&msg);
+            self.alias = dreamvm_test_support::otp_harness::mock::extract_alias(&msg);
             Ok(())
         }
         fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, Self::Error> {
@@ -314,7 +314,7 @@ fn reply_wins_over_deadline_after_outbound_drain() {
             // Capture the alias from the initial $gen_call. The auto-
             // MONITOR_P_EXIT send (second call) is what burns the deadline.
             if self.rpc_alias.is_none() {
-                self.rpc_alias = erly_otp_harness::mock::extract_alias(&msg);
+                self.rpc_alias = dreamvm_test_support::otp_harness::mock::extract_alias(&msg);
                 return Ok(());
             }
             // Second send (auto-reply): the peer's reply arrives in the OS

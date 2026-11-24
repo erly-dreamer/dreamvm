@@ -16,7 +16,7 @@ use dreamvm_port::core_port_host::{
     CorePortErr, CorePortFraming, CorePortHost, CorePortOpenName, CorePortOpenOpts,
     core_port_packet_header_probe,
 };
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 struct NoopBody;
 impl AsyncActorBody for NoopBody {

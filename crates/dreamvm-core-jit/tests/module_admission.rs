@@ -22,7 +22,7 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 fn compile_beam_src(tag: &str, filename: &str, src: &str) -> Vec<u8> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover pinned OTP");
     otp.require_canonical_beam()
         .expect("canonical C BEAM installation");
     let erlc = otp.executable("erlc").expect("locate pinned erlc");
@@ -31,7 +31,7 @@ fn compile_beam_src(tag: &str, filename: &str, src: &str) -> Vec<u8> {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let src_path = dir.join(filename);
     std::fs::write(&src_path, src).expect("write source");
-    let output = dreamvm_test_toolchain::output_bounded(
+    let output = dreamvm_test::toolchain::output_bounded(
         std::process::Command::new(&erlc)
             .arg("-o")
             .arg(&dir)

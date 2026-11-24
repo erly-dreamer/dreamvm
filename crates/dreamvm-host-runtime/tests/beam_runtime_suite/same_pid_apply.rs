@@ -15,7 +15,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A VM with the pinned OTP libraries on its code path, as `erl` has.
 fn otp_vm() -> Vm {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib")))
         .expect("VM boots with OTP on the code path")
 }

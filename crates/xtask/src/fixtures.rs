@@ -57,14 +57,14 @@ struct FixtureLocation {
 fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
     vec![
         FixtureLocation {
-            label: "dreamvm-test-fixtures",
+            label: "dreamvm-test-support",
             sources_dir: workspace_root
                 .join("crates")
-                .join("dreamvm-test-fixtures")
+                .join("dreamvm-test-support")
                 .join("sources"),
             fixtures_dir: workspace_root
                 .join("crates")
-                .join("dreamvm-test-fixtures")
+                .join("dreamvm-test-support")
                 .join("fixtures"),
         },
         FixtureLocation {
@@ -702,7 +702,7 @@ pub fn cmd_verify_otp_fixtures() -> Result<(), String> {
     let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let otp_dir = workspace_root
         .join("crates")
-        .join("dreamvm-test-fixtures")
+        .join("dreamvm-test-support")
         .join("fixtures")
         .join("otp");
 
@@ -1983,7 +1983,7 @@ fn source_hashes_changed(
 ) -> bool {
     computed
         .iter()
-        .any(|(stem, hash)| existing.get(stem.as_str()).map(String::as_str) != Some(hash))
+        .any(|(stem, hash)| existing.get(stem.as_str()).map(String::as_str) != Some(hash.as_str()))
         || existing.len() != computed.len()
 }
 

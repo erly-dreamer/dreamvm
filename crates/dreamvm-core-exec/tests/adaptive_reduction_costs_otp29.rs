@@ -13,7 +13,7 @@ use dreamvm_core_bif::{
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::cluster::{ClusterFuelStep, SimCluster};
 use dreamvm_core_word::{ATOM_OK, RawWord};
-use dreamvm_test_toolchain::OtpOraclePool;
+use dreamvm_test::toolchain::OtpOraclePool;
 
 fn burn_cpu_micros(us: u64) {
     if us == 0 {

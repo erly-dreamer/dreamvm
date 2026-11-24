@@ -6,9 +6,9 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 
 `dreamvm-bif-file` implements DREAM's native `prim_file`,
 `erl_prim_loader`, and `file:native_name_encoding/0` BIF surface on
-`dreamvm-core-bif` (`src/core_file.rs`), backed by `erly-file` and
-`erly-file-host-core` in safe Rust, apart from one necessary-FFI module (see
-[Unsafe code](#unsafe-code)).
+`dreamvm-core-bif` (`src/core_file.rs`), backed by `erly_inspect::file` shapes and
+in-crate host `std::fs` / `posix` handlers (`src/fs_ops.rs`, `src/posix.rs`) in
+safe Rust, apart from one necessary-FFI module (see [Unsafe code](#unsafe-code)).
 
 Application code calls Erlang's `file`, `prim_file`, and `io` modules; VM
 composition roots attach a per-VM `CoreFileRegistry` onto `BifCtx::file_subsystem`
@@ -33,13 +33,13 @@ locks) and retain static BIF registrations via
   encoding (`NativeNameEncoding`) and `+fn{u,l}{w,i,e}` undecodable-filename
   warning modes (`FilenameWarningMode`), plus `prim_file:internal_name2native/1`
   and `internal_native2name/1` conversions with embedded-NUL rejection.
-- **`src/errno.rs`**: maps OS `errno` values and `erly_file::PosixError`
+- **`src/errno.rs`**: maps OS `errno` values and `erly_inspect::file::PosixError`
   variants to exact `erl_errno_id()` atoms (`enoent`, `eacces`, `eisdir`,
   `enotdir`, `eexist`, `ebadf`, `einval`, `enospc`, `enotsup`, and `errno_<N>`
   fallbacks).
-- **`erly-file` and `erly-file-host-core`**: own host filesystem syscalls,
+- **`src/fs_ops.rs` and `src/posix.rs`**: own host filesystem operations,
   handle metadata (`fstat`), directory reading, symlink resolution, and
-  platform allocation/advice primitives via safe `rustix` wrappers.
+  `std::io::Error -> PosixError` mapping over `erly_inspect::file` shapes.
 
 ## Supported surface and OTP compatibility
 
@@ -104,7 +104,7 @@ a descriptor from a number only through `BorrowedFd::borrow_raw` and
   `dreamvm-core-bif` (layer 5): term words, region builders, cold handles, and
   `CoreBifRegistration`.
 - `dreamvm-resources` (layer 5): `prim_buffer` and per-VM file encoding state.
-- `erly-file`, `erly-file-host-core`, `erly-symbols`, `rustix`, and `inventory`.
+- `erly-inspect`, `erly-symbols`, `libc`, `rustix`, and `inventory`.
 
 ## Verification
 
@@ -112,7 +112,7 @@ a descriptor from a number only through `BorrowedFd::borrow_raw` and
   modes, sequential and positioned I/O, `read_line`, `truncate`, `advise`,
   `allocate`, `ipread_s32bu_p32bu`, `read_file_info` time modes, symlinks,
   controlling-process enforcement, NUL-byte rejection, and `+fn` encoding rules.
-- `benches/dirty_offload.rs` benchmarks `erly-file-host-core` raw read/write
+- `benches/dirty_offload.rs` benchmarks `fs_ops` raw read/write
   throughput.
 
 ```bash

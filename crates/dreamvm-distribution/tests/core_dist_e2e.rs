@@ -19,7 +19,7 @@ use dreamvm_distribution::core_dist::{
     DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID, RemoteWireRef,
     core_dist_ctrl_opcode_probe,
 };
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 use erly_dist::{DFlag, DFlags, NodeDownReason};
 
 struct NoopBody;

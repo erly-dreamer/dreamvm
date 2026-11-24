@@ -47,10 +47,6 @@ time.
 - `Vm::with_elixir_roots` selects both installations explicitly.
 - `Vm::with_embedded_archives` configures one or more in-memory
   `EmbeddedArchive` bundles for stateless calls, `LiveVm`, and oracle replay.
-- `Vm::with_embedded_otp` and `Vm::with_embedded_elixir` (behind the optional,
-  default-off `embedded-otp` and `embedded-elixir` Cargo features) build
-  hermetic VMs backed by `dreamvm-embedded-bundles`, requiring no on-disk Erlang
-  or Elixir installation.
 - `Vm::boot_many` builds multiple independent `Vm` configurations in one step.
 - `load` and `load_beam` add an existing module.
 - `load_erl` compiles and loads a short Erlang module in memory.
@@ -132,10 +128,10 @@ scenario twice per seed and fails when any two runs disagree.
 rule to tests that need an installed application resource, and `elixir_root`
 exposes the Elixir rule.
 
-OTP discovery itself lives in the dependency-free `dreamvm-test-toolchain`
-crate. Low-level workspace tests use that leaf directly when depending on this
-facade would create a cycle; external tests normally use the facade functions
-above.
+OTP discovery and the bounded process helpers live in `dreamvm_test::toolchain`
+(available without the VM runtime when `default-features = false` is set).
+Low-level workspace tests enable `default-features = false` so depending on
+the toolchain/oracle modules avoids pulling the runtime graph.
 
 Use `with_otp_root` when the build system already knows the OTP installation.
 Use `with_elixir_roots(otp_root, elixir_root)` when it knows both. The explicit
@@ -239,8 +235,7 @@ monitoring, and replies use the normal runtime paths. The closure may keep
 small state between calls and must be `Send + 'static`.
 
 `#[dreamvm_test::test]` supports `&mut Vm`, `&mut LiveVm`, and `&mut SimVm`
-parameters with optional environment (`otp`, `elixir`, `embedded_otp`,
-`embedded_elixir`) and deterministic simulation (`sim`, `schedulers = N`,
+parameters with optional environment (`otp`, `elixir`) and deterministic simulation (`sim`, `schedulers = N`,
 `seeds = K`) arguments. Tests that need an async body or custom construction
 use an ordinary `#[test]` or `#[tokio::test]`.
 
@@ -252,7 +247,7 @@ redundant filesystem walks and compilations.
 
 ## Differential replay and live C-BEAM oracle
 
-`replay` reads the shared TOML oracle format from `dreamvm-test-harness`. One
+`replay` reads the shared TOML oracle format from `dreamvm_test::harness`. One
 file describes arguments and expected values or exceptions for one function;
 the caller supplies that module and function because the format does not store
 them. Replay does not start C BEAM or compare the recorded OTP version with the
@@ -260,7 +255,7 @@ project's pin. Generate and review oracle data with the selected reference OTP,
 then check its provenance in the project CI.
 
 For live differential checks against the pinned canonical C BEAM, `OtpOracle`
-wraps `dreamvm-test-toolchain`'s persistent loopback worker pool:
+wraps `dreamvm_test::toolchain`'s persistent loopback worker pool:
 
 - `OtpOracle::compile_erl_fixture` compiles inline Erlang source through C
   BEAM's own `compile:forms/2` (cached by OTP version and source hash),
@@ -304,9 +299,10 @@ so explicitly.
 `Vm` is synchronous and starts a host-runtime `Vm` for each call. `LiveVm`
 owns one host-runtime `Vm` for its lifetime; dropping it stops that runtime.
 
-The shared oracle parser comes from `dreamvm-test-harness`, which also depends
-on DREAM's committed fixture crate. This keeps one oracle format, at the cost of
-a larger development-dependency graph.
+The shared oracle parser and term-notation parser live in `dreamvm_test::harness`,
+keeping one oracle format across the public facade and internal workspace
+tests (with `default-features = false`). Internal `.beam` fixtures and private
+EPMD helpers live in the unpublished `dreamvm-test-support` crate.
 
 ## Current limitations
 
@@ -325,7 +321,7 @@ a larger development-dependency graph.
   frame-level `drop_messages`/`reorder_messages`/`duplicate_messages`. It does
   not cover TLS members, a time-based message `delay`, byte-level corruption, or
   a TCP-free in-memory transport. Raw-`DreamNode` and real-daemon cluster
-  acceptance still live in `dreamvm-acceptance` and `dreamvm-test-epmd`.
+  acceptance still live in `dreamvm-acceptance` and `dreamvm-test-support`.
 - There is no BEAM-visible `dreamvm_test` module. Calls to `dreamvm_test:*`
   raise `undef`, as on any VM; the facade is driven from Rust only.
 - Oracle replay applies one module and function to every entry. A richer format

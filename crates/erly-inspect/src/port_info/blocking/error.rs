@@ -1,0 +1,222 @@
+//! Error type for the blocking `port_info` wrapper.
+//!
+//! Wraps `erly_inspect::port_info::PortInfoError` (the sans-io codec error) and
+//! adds the blocking-drive-loop failure modes: `Connect`, `Adapter`,
+//! `RpcTimeout`, `NodeDown`. Additionally carries `PortDead` for the
+//! `info` method, the typed signal that `port_info/1` returned
+//! `undefined`. `BadRpc` is a top-level variant rather than nesting
+//! under `Codec` so callers can match remote-failure shapes directly.
+
+use std::error::Error as StdError;
+
+use crate::deps::erly_erldist_blocking::DistBlockingError;
+use crate::port_info::PortInfoError;
+use erly_etf::Term;
+use erly_symbols::Port;
+
+// ---------------------------------------------------------------------------
+// PortInfoClientError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`PortInfoClient`](crate::port_info::blocking::PortInfoClient).
+#[derive(Debug, thiserror::Error)]
+pub enum PortInfoClientError {
+    /// Connect / dist-handshake failure during
+    /// [`PortInfoClient::connect`](crate::port_info::blocking::PortInfoClient::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    ///
+    /// [`Adapter`]: erly_dist::blocking::Adapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape. Propagated from `erly_inspect::port_info::PortInfoError::BadRpc`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call we were waiting for.
+        call: &'static str,
+        /// The exit reason term from the `{badrpc, _}` envelope.
+        reason: Box<Term>,
+    },
+
+    /// Codec error from the sans-io decoder (unexpected reply shape,
+    /// malformed property list, wrong value type, etc.). `BadRpc` is
+    /// lifted to its own top-level variant and does NOT flow through
+    /// here.
+    #[error(transparent)]
+    Codec(PortInfoError),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// The port is not open; `erlang:port_info/1` returned `undefined`.
+    ///
+    /// Returned by [`PortInfoClient::info`](crate::port_info::blocking::PortInfoClient::info) when the
+    /// port is dead. The `info_item` method returns `Ok(None)` for the same
+    /// condition because a missing key's answer is the natural `None`.
+    #[error("port {port} is dead (port_info returned undefined)")]
+    PortDead {
+        /// The port that was queried.
+        port: Port,
+    },
+
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not a valid distribution-tier caller identity.
+    ///
+    /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
+    #[error("handshake identity has zero creation: {0}")]
+    ZeroCreation(crate::deps::erly_rpc::ZeroCreation),
+}
+
+impl From<PortInfoError> for PortInfoClientError {
+    fn from(e: PortInfoError) -> Self {
+        match e {
+            PortInfoError::BadRpc { call, reason } => Self::BadRpc { call, reason },
+            other => Self::Codec(other),
+        }
+    }
+}
+
+impl crate::deps::erly_rpc_blocking::BlockingError for PortInfoClientError {
+    fn from_connect(err: DistBlockingError) -> Self {
+        Self::Connect(err)
+    }
+    fn from_adapter(err: Box<dyn StdError + Send + Sync>) -> Self {
+        Self::Adapter(err)
+    }
+    fn from_rpc_timeout(call: &'static str) -> Self {
+        Self::RpcTimeout { call }
+    }
+    fn from_node_down(call: &'static str) -> Self {
+        Self::NodeDown { call }
+    }
+    fn from_zero_creation(source: crate::deps::erly_rpc::ZeroCreation) -> Self {
+        Self::ZeroCreation(source)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_symbols::Atom;
+
+    fn make_port() -> Port {
+        Port::new(Atom::known("nonode@nohost"), 1, 1)
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = PortInfoClientError::RpcTimeout {
+            call: "erlang:ports",
+        };
+        assert!(err.to_string().contains("erlang:ports"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = PortInfoClientError::NodeDown {
+            call: "erlang:port_info/1",
+        };
+        assert!(err.to_string().contains("erlang:port_info/1"));
+    }
+
+    #[test]
+    fn port_dead_displays_port() {
+        let err = PortInfoClientError::PortDead { port: make_port() };
+        let msg = err.to_string();
+        assert!(msg.contains("dead"), "{msg}");
+        assert!(msg.contains("nonode@nohost"), "{msg}");
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter failure")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = PortInfoClientError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        let err = PortInfoClientError::Connect(DistBlockingError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+
+    #[test]
+    fn codec_error_is_transparent() {
+        use erly_etf::TermDescription;
+        let codec_err = PortInfoError::UnexpectedReply {
+            call: "erlang:ports",
+            got: TermDescription::Atom("badrpc".to_owned()),
+        };
+        let live_err: PortInfoClientError = codec_err.into();
+        let msg = live_err.to_string();
+        assert!(msg.contains("erlang:ports"), "{msg}");
+    }
+
+    #[test]
+    fn from_port_info_error_lifts_bad_rpc() {
+        use dreamvm_test_support::otp_harness::mock::atom_term;
+        let codec_err = PortInfoError::BadRpc {
+            call: "erlang:ports",
+            reason: Box::new(atom_term("nodedown")),
+        };
+        let live_err: PortInfoClientError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                PortInfoClientError::BadRpc {
+                    call: "erlang:ports",
+                    ..
+                }
+            ),
+            "expected top-level BadRpc, got {live_err:?}"
+        );
+        assert!(
+            live_err.to_string().contains("badrpc"),
+            "error message should mention badrpc, got {live_err}"
+        );
+    }
+
+    #[test]
+    fn from_port_info_error_non_badrpc_goes_to_codec() {
+        use erly_etf::TermDescription;
+        let codec_err = PortInfoError::UnexpectedReply {
+            call: "erlang:ports",
+            got: TermDescription::Atom("garbage".to_owned()),
+        };
+        let live_err: PortInfoClientError = codec_err.into();
+        assert!(
+            matches!(live_err, PortInfoClientError::Codec(_)),
+            "expected Codec(UnexpectedReply), got {live_err:?}"
+        );
+    }
+}

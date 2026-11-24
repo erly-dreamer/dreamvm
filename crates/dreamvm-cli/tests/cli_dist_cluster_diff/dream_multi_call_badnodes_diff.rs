@@ -70,7 +70,7 @@ use crate::support;
 use std::path::Path;
 use std::process::Command;
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use support::{TempFile, executable_tempfile};
 
 /// A private `epmd` from the pinned OTP, killed on drop so no daemon leaks.

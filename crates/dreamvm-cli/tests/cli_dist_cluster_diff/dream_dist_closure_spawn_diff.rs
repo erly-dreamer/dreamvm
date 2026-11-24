@@ -4,7 +4,7 @@
 //! `DREAM -> OTP`, `OTP -> DREAM`, and `DREAM -> DREAM`, plus dynamic
 //! `net_kernel:start` `NodeIdentityTable::set_local` cross-node PID ordering.
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

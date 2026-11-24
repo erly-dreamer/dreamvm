@@ -1373,8 +1373,8 @@ dependencies = [
  "dreamvm-os-signal",
  "dreamvm-port",
  "dreamvm-resources",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
+ "dreamvm-test-support",
  "erly-etf",
  "erly-symbols",
  "ring",
@@ -1394,8 +1394,8 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-distribution",
  "dreamvm-node",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
+ "dreamvm-test-support",
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-tokio",
@@ -1450,7 +1450,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "ed25519-dalek",
  "erly-etf",
  "erly-symbols",
@@ -1527,8 +1527,8 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
- "erly-file",
+ "dreamvm-test",
+ "erly-inspect",
  "erly-symbols",
  "inventory",
  "libc",
@@ -1546,7 +1546,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "erly-symbols",
  "inventory",
  "libc",
@@ -1653,9 +1653,13 @@ dependencies = [
  "dreamvm-core-exec",
  "dreamvm-core-jit",
  "dreamvm-core-word",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
- "erly-beam",
+ "dreamvm-test",
+ "dreamvm-test-support",
+ "erly-app-resource",
+ "erly-beam-disasm",
+ "erly-beam-format",
+ "erly-boot-script",
+ "erly-elixir-dbgi",
  "erly-etf",
  "erly-release",
  "erly-symbols",
@@ -1689,9 +1693,10 @@ dependencies = [
  "dreamvm-logging",
  "dreamvm-resources",
  "dreamvm-runner",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
- "erly-beam",
+ "dreamvm-test",
+ "dreamvm-test-support",
+ "erly-app-resource",
+ "erly-beam-format",
  "erly-epmd-tokio",
  "erly-erldist-tokio",
  "erly-etf",
@@ -1727,8 +1732,8 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
+ "dreamvm-test-support",
  "erly-etf",
  "num-bigint",
  "num-traits",
@@ -1758,7 +1763,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
 ]
 
 [[package]]
@@ -1767,8 +1772,8 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test-toolchain",
- "erly-symbols",
+ "dreamvm-test",
+ "erly-term-hash",
  "flate2",
  "inventory",
  "libm",
@@ -1783,13 +1788,22 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
- "erly-beam",
+ "dreamvm-test",
+ "erly-app-resource",
+ "erly-beam-disasm",
+ "erly-beam-format",
+ "erly-behaviours",
+ "erly-boot-script",
+ "erly-config",
+ "erly-elixir-dbgi",
+ "erly-elixir-spec",
+ "erly-erl-ast",
  "erly-etf",
- "erly-release",
+ "erly-gleam-cache",
+ "erly-inspect",
+ "erly-spec",
+ "erly-spec-lower",
  "erly-symbols",
- "erly-syntax",
- "erly-system-info",
  "erly-types",
  "flate2",
  "inventory",
@@ -1814,7 +1828,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-logging",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "rustix",
  "tracing",
 ]
@@ -1824,8 +1838,8 @@ name = "dreamvm-core-heap"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-word",
- "dreamvm-test-toolchain",
- "erly-symbols",
+ "dreamvm-test",
+ "erly-term-hash",
  "num-bigint",
  "num-traits",
 ]
@@ -1855,7 +1869,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-logging",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "erly-etf",
  "erly-symbols",
  "libc",
@@ -1903,7 +1917,7 @@ dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "erly-epmd-tokio",
  "erly-erldist",
  "erly-erldist-quic",
@@ -1932,7 +1946,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "erly-etf",
  "erly-symbols",
  "flate2",
@@ -1946,7 +1960,7 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "inventory",
 ]
 
@@ -1998,8 +2012,8 @@ dependencies = [
  "dreamvm-os-signal",
  "dreamvm-port",
  "dreamvm-resources",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
+ "dreamvm-test-support",
  "erly-etf",
  "erly-genserver-core",
  "erly-node-substrate",
@@ -2050,8 +2064,8 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "dreamvm-test-fixtures",
- "dreamvm-test-harness",
+ "dreamvm-test",
+ "dreamvm-test-support",
  "erly-crashdump",
  "erly-crashdump-encode",
  "erly-etf",
@@ -2082,8 +2096,8 @@ dependencies = [
  "dreamvm-nif-derive",
  "dreamvm-node",
  "dreamvm-resources",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
+ "dreamvm-test-support",
  "erly-symbols",
  "inventory",
  "stats_alloc",
@@ -2130,9 +2144,8 @@ dependencies = [
  "dreamvm-distribution",
  "dreamvm-host-runtime",
  "dreamvm-nif",
- "dreamvm-test-epmd",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
+ "dreamvm-test-support",
  "erly-epmd-host-tokio",
  "erly-epmd-tokio",
  "erly-erldist",
@@ -2168,8 +2181,8 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-etf",
  "dreamvm-resources",
- "dreamvm-test-toolchain",
- "erly-etf",
+ "dreamvm-test",
+ "erly-packet",
  "libc",
  "rustix",
 ]
@@ -2212,8 +2225,10 @@ dependencies = [
  "dreamvm-os-signal",
  "dreamvm-port",
  "dreamvm-resources",
- "dreamvm-test-fixtures",
- "erly-beam",
+ "dreamvm-test-support",
+ "erly-app-resource",
+ "erly-beam-format",
+ "erly-config",
  "erly-cookie",
  "erly-crashdump",
  "erly-erldist-tokio",
@@ -2260,52 +2275,25 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
- "dreamvm-embedded-bundles",
  "dreamvm-host-runtime",
+ "dreamvm-logging",
  "dreamvm-nif",
  "dreamvm-node",
  "dreamvm-resources",
- "dreamvm-test-fixtures",
- "dreamvm-test-harness",
  "dreamvm-test-macro",
- "dreamvm-test-toolchain",
- "erly-etf",
- "erly-symbols",
- "thiserror",
- "tokio",
- "zip",
-]
-
-[[package]]
-name = "dreamvm-test-epmd"
-version = "0.1.0-dev"
-dependencies = [
- "erly-epmd-host-tokio",
- "erly-epmd-tokio",
- "erly-erldist-tokio",
- "erly-symbols",
- "tokio",
-]
-
-[[package]]
-name = "dreamvm-test-fixtures"
-version = "0.1.0-dev"
-
-[[package]]
-name = "dreamvm-test-harness"
-version = "0.1.0-dev"
-dependencies = [
- "dreamvm",
- "dreamvm-logging",
- "dreamvm-test-fixtures",
+ "dreamvm-test-support",
  "erly-etf",
  "erly-symbols",
  "num-bigint",
+ "rustix",
  "serde",
+ "tempfile",
  "thiserror",
+ "tokio",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "zip",
 ]
 
 [[package]]
@@ -2318,12 +2306,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-test-toolchain"
+name = "dreamvm-test-support"
 version = "0.1.0-dev"
 dependencies = [
- "rustix",
+ "erly-companion-beams",
+ "erly-epmd-blocking",
+ "erly-epmd-host-tokio",
+ "erly-epmd-tokio",
+ "erly-erl-term",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tls-blocking",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-inspect",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-symbols",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
  "tempfile",
- "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2426,45 +2430,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-anchor"
+name = "erly-app-resource"
 version = "0.1.0"
 dependencies = [
- "erly-beam",
- "erly-erldist",
- "erly-erldist-blocking",
+ "erly-erl-term",
  "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
  "erly-symbols",
+ "proptest",
  "thiserror",
 ]
 
 [[package]]
-name = "erly-anchor-tokio"
+name = "erly-appup"
 version = "0.1.0"
 dependencies = [
- "erly-anchor",
- "erly-beam",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-erldist-tokio",
+ "erly-erl-term",
  "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-app-runtime"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
  "erly-symbols",
  "proptest",
  "serde",
@@ -2473,39 +2454,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-app-runtime-blocking"
+name = "erly-beam-diff"
 version = "0.1.0"
 dependencies = [
- "erly-app-runtime",
- "erly-erldist",
- "erly-erldist-blocking",
+ "erly-beam-format",
+ "erly-erl-ast",
  "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
  "erly-symbols",
- "thiserror",
+ "proptest",
 ]
 
 [[package]]
-name = "erly-app-runtime-tokio"
+name = "erly-beam-disasm"
 version = "0.1.0"
-dependencies = [
- "erly-app-runtime",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-beam"
-version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
  "erly-etf",
@@ -2518,124 +2479,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-cluster"
+name = "erly-companion-beams"
 version = "0.1.0"
 dependencies = [
- "erly-app-runtime",
- "erly-beam",
- "erly-code",
- "erly-erldist",
- "erly-erldist-blocking",
+ "erly-beam-format",
  "erly-etf",
- "erly-global",
- "erly-net-kernel",
- "erly-otp-harness",
- "erly-process-info",
- "erly-rpc",
  "erly-symbols",
- "erly-system-info",
- "serde",
- "toml 0.8.23",
 ]
 
 [[package]]
-name = "erly-cluster-blocking"
+name = "erly-config"
 version = "0.1.0"
 dependencies = [
- "erly-cluster",
- "erly-erldist",
- "erly-erldist-blocking",
+ "erly-erl-term",
  "erly-etf",
- "erly-net-kernel",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-cluster-fanout"
-version = "0.1.0"
-dependencies = [
- "erly-cluster",
- "erly-dist-pool-blocking",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "proptest",
-]
-
-[[package]]
-name = "erly-cluster-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-cluster",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-global",
- "erly-net-kernel",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-code"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
  "erly-symbols",
  "proptest",
  "serde",
  "thiserror",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-code-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-code",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-code-server-model"
-version = "0.1.0"
-dependencies = [
- "erly-symbols",
- "proptest",
-]
-
-[[package]]
-name = "erly-code-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-code",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -2663,43 +2525,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-cover-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-anchor",
- "erly-beam",
- "erly-cluster-fanout",
- "erly-cover-types",
- "erly-dist-pool-blocking",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "erly-syntax",
- "thiserror",
-]
-
-[[package]]
-name = "erly-cover-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-cover-blocking",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "futures-util",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-cover-types"
 version = "0.1.0"
 dependencies = [
@@ -2717,38 +2542,6 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-cprof-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-cprof",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-cprof-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-cprof",
- "erly-cprof-blocking",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -2804,10 +2597,10 @@ name = "erly-dist-pool-blocking"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "dreamvm-test-support",
  "erly-dist-pool-types",
  "erly-erldist",
  "erly-erldist-blocking",
- "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
  "rand 0.9.4",
@@ -2818,11 +2611,11 @@ name = "erly-dist-pool-tokio"
 version = "0.1.0"
 dependencies = [
  "console-subscriber",
+ "dreamvm-test-support",
  "erly-dist-pool-types",
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
- "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
  "futures-util",
@@ -2894,37 +2687,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-eprof-blocking"
+name = "erly-erl-ast"
 version = "0.1.0"
 dependencies = [
- "erly-eprof",
- "erly-erldist",
- "erly-erldist-blocking",
+ "erly-beam-format",
  "erly-etf",
- "erly-file",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
  "erly-symbols",
- "thiserror",
+ "num-bigint",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
-name = "erly-eprof-tokio"
+name = "erly-erl-rewrite"
 version = "0.1.0"
 dependencies = [
- "erly-eprof",
- "erly-eprof-blocking",
- "erly-erldist",
- "erly-erldist-tokio",
+ "erly-beam-format",
+ "erly-erl-ast",
  "erly-etf",
- "erly-file",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
  "erly-symbols",
+]
+
+[[package]]
+name = "erly-erl-term"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "num-bigint",
+ "proptest",
+ "serde",
  "thiserror",
- "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -2982,11 +2777,11 @@ dependencies = [
 name = "erly-erldist-tls-blocking"
 version = "0.1.0"
 dependencies = [
+ "dreamvm-test-support",
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
- "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
  "md-5",
@@ -3024,11 +2819,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion 0.8.2",
+ "dreamvm-test-support",
  "erly-epmd-tokio",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
- "erly-otp-harness",
  "erly-symbols",
  "thiserror",
  "tokio",
@@ -3065,48 +2860,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-file"
+name = "erly-exdoc"
 version = "0.1.0"
 dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-file-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-file",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "erly-file-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-file",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
+ "erly-source",
+ "tree-sitter",
+ "tree-sitter-elixir",
 ]
 
 [[package]]
@@ -3121,38 +2880,6 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-fprof-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-fprof",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-fprof-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-fprof",
- "erly-fprof-blocking",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3179,51 +2906,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-global"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-global-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-global",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-global-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-global",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-inet-opts"
 version = "0.1.0"
 dependencies = [
@@ -3231,6 +2913,40 @@ dependencies = [
  "erly-symbols",
  "proptest",
  "thiserror",
+]
+
+[[package]]
+name = "erly-inspect"
+version = "0.1.0"
+dependencies = [
+ "dreamvm-test-support",
+ "erly-beam-format",
+ "erly-companion-beams",
+ "erly-cover-types",
+ "erly-cprof",
+ "erly-dist-pool-blocking",
+ "erly-eprof",
+ "erly-erl-ast",
+ "erly-erl-rewrite",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-fprof",
+ "erly-inet-opts",
+ "erly-instrument",
+ "erly-msacc",
+ "erly-rpc",
+ "erly-rpc-blocking",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "erly-trace-events",
+ "proptest",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -3243,38 +2959,6 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-instrument-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-instrument",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-instrument-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-instrument",
- "erly-instrument-blocking",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3316,83 +3000,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-msacc-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-msacc",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-msacc-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-msacc",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-net-kernel"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-inet-opts",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-net-kernel-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-net-kernel",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-net-kernel-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-net-kernel",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-node-substrate"
 version = "0.1.0"
 dependencies = [
@@ -3412,203 +3019,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-otp-harness"
+name = "erly-packet"
+version = "0.1.0-dev"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "erly-project"
 version = "0.1.0"
 dependencies = [
- "erly-app-runtime-blocking",
- "erly-beam",
- "erly-epmd-blocking",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-erldist-tls-blocking",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "libc",
- "rustls",
- "rustls-pki-types",
  "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "erly-persistent-term"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "proptest",
- "serde",
  "thiserror",
  "toml 0.8.23",
 ]
 
 [[package]]
-name = "erly-persistent-term-blocking"
+name = "erly-project-lock"
 version = "0.1.0"
 dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
+ "erly-erl-term",
  "erly-etf",
- "erly-otp-harness",
- "erly-persistent-term",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
+ "erly-source",
  "thiserror",
+ "tree-sitter",
 ]
 
 [[package]]
-name = "erly-persistent-term-tokio"
+name = "erly-project-probe"
 version = "0.1.0"
 dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-persistent-term",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
+ "erly-project",
  "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-pg"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-pg-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-pg",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-pg-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-pg",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-port-info"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-port-info-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-port-info",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-port-info-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-port-info",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-process-info"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-process-info-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-process-info",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-process-info-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-process-info",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3644,10 +3090,10 @@ dependencies = [
 name = "erly-rpc-blocking"
 version = "0.1.0"
 dependencies = [
+ "dreamvm-test-support",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
- "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
  "thiserror",
@@ -3657,9 +3103,9 @@ dependencies = [
 name = "erly-rpc-tokio"
 version = "0.1.0"
 dependencies = [
+ "dreamvm-test-support",
  "erly-erldist",
  "erly-etf",
- "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
  "thiserror",
@@ -3679,32 +3125,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-supervisor"
+name = "erly-spec"
 version = "0.1.0"
 dependencies = [
+ "erly-erl-ast",
  "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
  "erly-symbols",
  "proptest",
  "serde",
- "thiserror",
  "toml 0.8.23",
 ]
 
 [[package]]
-name = "erly-supervisor-blocking"
+name = "erly-spec-lower"
 version = "0.1.0"
 dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
+ "criterion 0.8.2",
+ "erly-beam-format",
+ "erly-erl-ast",
  "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-supervisor",
+ "erly-spec",
  "erly-symbols",
- "thiserror",
+ "erly-types",
+ "proptest",
 ]
 
 [[package]]
@@ -3719,22 +3162,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-supervisor-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-supervisor",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-symbols"
 version = "0.1.0-dev"
 dependencies = [
@@ -3745,127 +3172,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-syntax"
-version = "0.1.0-dev"
-dependencies = [
- "bimap",
- "bitcode",
- "erly-beam",
- "erly-etf",
- "erly-symbols",
- "imbl",
- "num-bigint",
- "proptest",
- "serde",
- "serde_json",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-sys"
+name = "erly-term-hash"
 version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-sys-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "erly-sys",
- "thiserror",
-]
-
-[[package]]
-name = "erly-sys-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "erly-sys",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-system-info"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-symbols",
- "proptest",
- "serde",
- "thiserror",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-system-info-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "erly-system-info",
- "thiserror",
-]
-
-[[package]]
-name = "erly-system-info-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "erly-system-info",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-trace-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "erly-trace-events",
- "erly-tracer-client",
- "thiserror",
-]
 
 [[package]]
 name = "erly-trace-events"
@@ -3876,32 +3184,6 @@ dependencies = [
  "proptest",
  "serde",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "erly-trace-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-otp-harness",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "erly-trace-blocking",
- "erly-trace-events",
- "erly-tracer-client",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-tracer-client"
-version = "0.1.0"
-dependencies = [
- "erly-trace-events",
- "thiserror",
 ]
 
 [[package]]
@@ -6077,7 +5359,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-resources",
  "dreamvm-rustler-macros",
- "dreamvm-test-toolchain",
+ "dreamvm-test",
  "erly-symbols",
  "inventory",
  "num-bigint",
@@ -7829,10 +7111,10 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-ets",
  "dreamvm-logging",
- "dreamvm-test-fixtures",
- "dreamvm-test-harness",
- "dreamvm-test-toolchain",
- "erly-beam",
+ "dreamvm-test",
+ "dreamvm-test-support",
+ "erly-beam-format",
+ "erly-erl-ast",
  "erly-etf",
  "erly-symbols",
  "erly-syntax",

@@ -29,7 +29,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm::{CodePath, Vm};
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile, compiled_runtime_bundle};
 use dreamvm_core_code::EMBEDDED_OTP_ROOT;
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 fn embedded_otp_bundle() -> RuntimeBundle {
     compiled_runtime_bundle(RuntimeProfile::Otp, ApplicationBundle::empty())

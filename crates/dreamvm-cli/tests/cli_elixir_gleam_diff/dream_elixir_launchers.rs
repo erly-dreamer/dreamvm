@@ -707,7 +707,7 @@ fn compare_elixir_cohort_path_override(emulator_path: bool) {
     let dir = support::tempdir("elixir-cohort-path");
     std::fs::write(
         dir.join("Elixir.URI.beam"),
-        dreamvm_test_fixtures::fixture_bytes("elixir_uri_path_override"),
+        dreamvm_test_support::fixtures::fixture_bytes("elixir_uri_path_override"),
     )
     .unwrap();
     let expression = "Code.ensure_loaded!(URI); IO.puts(if function_exported?(URI, :dream_path_marker, 0), do: apply(URI, :dream_path_marker, []), else: :stock_path)";

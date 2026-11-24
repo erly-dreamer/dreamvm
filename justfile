@@ -490,7 +490,7 @@ release-pgo: _guard-cargo-target
     SYSROOT=$(rustc --print sysroot)
     PROFDATA=$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata
     [ -x "$PROFDATA" ] || { echo "error: llvm-profdata missing -- run: rustup component add llvm-tools" >&2; exit 1; }
-    FIX=crates/dreamvm-test-fixtures/fixtures
+    FIX=crates/dreamvm-test-support/fixtures
     echo "== PGO 1/3: instrumented build =="
     RUSTFLAGS="-Cprofile-generate=$PROFDIR" cargo build --release -p dreamvm-cli
     echo "== PGO 2/3: training (the gate-basket shapes) =="

@@ -418,7 +418,7 @@ impl AsyncHandleCall<ReadCallCount> for QuotesService {
     }
 }
 
-fn compile_erl(otp: &dreamvm_test_toolchain::OtpInstallation, name: &str, src: &str) -> Vec<u8> {
+fn compile_erl(otp: &dreamvm_test::toolchain::OtpInstallation, name: &str, src: &str) -> Vec<u8> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let erl_path = tmp.path().join(format!("{name}.erl"));
     std::fs::write(&erl_path, src).expect("write .erl");
@@ -435,7 +435,7 @@ fn compile_erl(otp: &dreamvm_test_toolchain::OtpInstallation, name: &str, src: &
 
 #[tokio::test]
 async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let probe_beam = compile_erl(&otp, "f1_probe", F1_PROBE_ERL);
     let mismatch_beam = compile_erl(&otp, "f1_probe", F1_PROBE_ARITY_MISMATCH_ERL);
 
@@ -699,7 +699,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
 
 #[tokio::test]
 async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let probe_beam = compile_erl(&otp, "f1_probe", F1_PROBE_ERL);
     let make_cfg = || {
         VmConfig::new()
@@ -1073,7 +1073,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
         TypedBifNodeCtx, in_flight_dirty_bif_count, make_typed_bif_decoder,
     };
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let probe_beam = compile_erl(&otp, "f1_probe", F1_PROBE_ERL);
 
     // Part 1 (`[P0-1]` Bug A): killed caller while Running AND while Finished(outcome) in `vm.in_flight`
@@ -1321,7 +1321,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
 
 #[tokio::test]
 async fn typed_bif_preserves_named_local_and_remote_identities_normal_and_dirty() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let probe_beam = compile_erl(&otp, "f1_probe", F1_PROBE_ERL);
 
     let vm = Vm::start(
@@ -1537,7 +1537,7 @@ impl AsyncHandleCall<AsyncVaultCall> for VaultAsyncService {
 async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_sensitive_state() {
     use dreamvm_host_runtime::HibernateAfter;
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let probe_beam = compile_erl(&otp, "f1_probe", F1_PROBE_ERL);
     let vm = Vm::start(
         VmConfig::new()

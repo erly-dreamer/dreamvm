@@ -1,6 +1,6 @@
 # `dreamvm-core-code`
 
-Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, and `erly-{symbols,etf,beam-format,beam-disasm,erl-ast,types,spec,spec-lower,elixir-dbgi,elixir-spec,gleam-cache,behaviours,app-resource,boot-script,config,system-info}`).
+Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, `erly-inspect`, and `erly-{symbols,etf,beam-format,beam-disasm,erl-ast,types,spec,spec-lower,elixir-dbgi,elixir-spec,gleam-cache,behaviours,app-resource,boot-script,config}`).
 
 ## Purpose
 
@@ -22,7 +22,7 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   keys tuple, `HAMT` for `> 32` keys, native records, and external fun
   descriptors) directly into `SPACE_LITERAL` with zero per-turn deserialization.
   `cpu_topology` delegates pure host CPU-topology detection, `cput_e2i` grammar
-  validation, and `cput_i2e` shaping to `erly-system-info`, wrapping only the
+  validation, and `cput_i2e` shaping to `erly_inspect::system_info`, wrapping only the
   `TurnRead` entry points for `erlang:system_flag/2`.
   `beamfile_module_md5` validates executable framing and `Recs`/`DbgB` chunks
   for `erts_internal:beamfile_module_md5/1`. Like OTP's loader it admits X

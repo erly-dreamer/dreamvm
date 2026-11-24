@@ -7,7 +7,7 @@ use std::time::Duration;
 use dreamvm::CoreExecOutcome;
 use dreamvm_build::{capture_bundle_snapshot, capture_bundle_snapshot_rodata, pack_application};
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
-use dreamvm_test_toolchain::OtpOraclePool;
+use dreamvm_test::toolchain::OtpOraclePool;
 use erly_etf::Term;
 
 const BUNDLE_SNAP_ERL: &str = r#"

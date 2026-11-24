@@ -42,7 +42,7 @@ use dreamvm_core_word::{
     NIL_RAW, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_SMALL,
     TAG_TUPLE,
 };
-use erly_file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
+use erly_inspect::file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 
 use crate::encoding::FilenameWarningMode;
 use crate::fs_ops;

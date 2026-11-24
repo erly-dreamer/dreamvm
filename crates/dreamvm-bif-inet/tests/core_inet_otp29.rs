@@ -28,7 +28,7 @@ use dreamvm_core_word::{
     ATOM_DOWN, ATOM_OK, ATOM_TRUE, AtomTable, HDR_COLD_HANDLE, HDR_HEAP_BIN, HDR_LOCAL_REF,
     HDR_REFC_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 struct DummyAsyncBody;
 impl AsyncActorBody for DummyAsyncBody {

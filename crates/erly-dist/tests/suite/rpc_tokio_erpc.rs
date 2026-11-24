@@ -6,16 +6,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use erly_dist::rpc::{ErpcOptions, ErpcReply, Rpc};
-use erly_dist::tokio::rpc::{
-    AsyncClient, AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, drive_loop,
-};
-use erly_dist::{
+use dreamvm_test_support::otp_harness::mock::atom;
+use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
+use erly_erldist::{
     AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, SpawnReplyFlags, SpawnResult,
 };
 use erly_etf::Term;
-use erly_otp_harness::mock::atom;
-use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
+use erly_rpc::{ErpcOptions, ErpcReply, Rpc};
+use erly_rpc_tokio::{AsyncClient, AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, drive_loop};
 use erly_symbols::{Atom, MonitorTarget, Pid};
 use tokio::sync::{mpsc, oneshot};
 
@@ -31,8 +29,8 @@ impl fmt::Display for TestError {
     }
 }
 impl std::error::Error for TestError {}
-impl From<DriveError<erly_otp_harness::mock_async::MockAsyncError>> for TestError {
-    fn from(e: DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self {
+impl From<DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>> for TestError {
+    fn from(e: DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>) -> Self {
         TestError(format!("{e:?}"))
     }
 }
@@ -64,7 +62,7 @@ impl ErpcRoundTripAdapter {
     fn record_send(
         &mut self,
         msg: DistMessage,
-    ) -> Result<(), erly_otp_harness::mock_async::MockAsyncError> {
+    ) -> Result<(), dreamvm_test_support::otp_harness::mock_async::MockAsyncError> {
         if let DistMessage::SpawnRequest {
             request_id,
             from,
@@ -104,7 +102,7 @@ impl ErpcRoundTripAdapter {
 }
 
 impl AsyncAdapter for ErpcRoundTripAdapter {
-    type Error = erly_otp_harness::mock_async::MockAsyncError;
+    type Error = dreamvm_test_support::otp_harness::mock_async::MockAsyncError;
 
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
         self.record_send(msg)

@@ -17,15 +17,15 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use erly_dist::blocking::tls::{
-    AddressFamily, TlsConnectOptions, connect, tls_config_mutual_auth_from_pem_files,
-};
-use erly_dist::rpc::{LocalCaller, Rpc, Status};
-use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
-use erly_otp_harness::{
+use dreamvm_test_support::otp_harness::{
     OtpFixture, OtpNodeSpec,
     otp_tls::{OtpTlsConfig, TlsVersion},
 };
+use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist_tls_blocking::{
+    AddressFamily, TlsConnectOptions, connect, tls_config_mutual_auth_from_pem_files,
+};
+use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------

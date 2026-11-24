@@ -10,7 +10,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn failed_on_load_answers_ensure_loaded_and_calls_once() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let apps = tempfile::tempdir().expect("application directory");
     let ebin = apps.path().join("on_load_refused-0/ebin");
     std::fs::create_dir_all(&ebin).expect("create code path");

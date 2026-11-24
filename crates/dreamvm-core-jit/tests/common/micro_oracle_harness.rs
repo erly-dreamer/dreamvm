@@ -58,7 +58,7 @@ pub fn bucket_c_fixture_dir() -> PathBuf {
 pub fn otp_stdlib_ebin_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
             .expect("pinned OTP installation required");
         otp.require_canonical_beam()
             .expect("canonical C BEAM required");

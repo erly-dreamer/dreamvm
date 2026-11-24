@@ -17,12 +17,12 @@ use crate::support;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use dreamvm_test_toolchain::{OtpInstallation, SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{OtpInstallation, SpawnedEpmd, free_port};
 
 const WALL: Duration = Duration::from_secs(60);
 
 fn fixture_dir() -> std::path::PathBuf {
-    let probe = dreamvm_test_fixtures::fixture_path("undefined_lambda_probe");
+    let probe = dreamvm_test_support::fixtures::fixture_path("undefined_lambda_probe");
     probe
         .parent()
         .expect("fixture has a parent directory")

@@ -122,7 +122,7 @@ const ORACLE_GENERATORS: &[&str] = &[
     "gen-zstd-oracle",
 ];
 
-/// Every test-fixture escript generator under `crates/dreamvm-test-fixtures/sources/`.
+/// Every test-fixture escript generator under `crates/dreamvm-test-support/sources/`.
 /// Alphabetical for stable, reviewable diff.
 const FIXTURE_ESCRIPT_GENERATORS: &[&str] = &[
     "dist_exit_link_make_oracle.escript",
@@ -137,7 +137,7 @@ const FIXTURE_ESCRIPT_GENERATORS: &[&str] = &[
 fn run_fixture_escripts(root: &Path) -> Result<(), String> {
     for script_name in FIXTURE_ESCRIPT_GENERATORS {
         let escript = root
-            .join("crates/dreamvm-test-fixtures/sources")
+            .join("crates/dreamvm-test-support/sources")
             .join(script_name);
         run_external_preflight_stage(
             script_name,
@@ -172,12 +172,12 @@ mod tests {
         assert_eq!(dispatched, ORACLE_GENERATORS);
     }
 
-    /// Every `*_make_*.escript` generator under `crates/dreamvm-test-fixtures/sources/`
+    /// Every `*_make_*.escript` generator under `crates/dreamvm-test-support/sources/`
     /// must be listed in `FIXTURE_ESCRIPT_GENERATORS` so `regen-canonical` runs it.
     #[test]
     fn every_fixture_make_escript_is_regenerated() {
         let root = crate::workspace::workspace_root().unwrap();
-        let sources_dir = root.join("crates/dreamvm-test-fixtures/sources");
+        let sources_dir = root.join("crates/dreamvm-test-support/sources");
         let mut found = Vec::new();
         if let Ok(entries) = std::fs::read_dir(sources_dir) {
             for entry in entries.flatten() {

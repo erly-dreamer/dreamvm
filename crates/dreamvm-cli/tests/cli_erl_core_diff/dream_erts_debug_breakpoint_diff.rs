@@ -26,7 +26,7 @@ use crate::support;
 use support::{otp_root, tempdir};
 
 const TARGET_SOURCE: &str =
-    include_str!("../../../dreamvm-test-fixtures/sources/erts_debug_breakpoint_target.erl");
+    include_str!("../../../dreamvm-test-support/sources/erts_debug_breakpoint_target.erl");
 
 /// A code directory with both fixtures and the target's source, which
 /// `int:i/1` looks for beside the `.beam`.
@@ -35,7 +35,7 @@ fn code_dir() -> support::TempDir {
     for module in ["erts_debug_breakpoint_test", "erts_debug_breakpoint_target"] {
         std::fs::write(
             dir.join(format!("{module}.beam")),
-            dreamvm_test_fixtures::fixture_bytes(module),
+            dreamvm_test_support::fixtures::fixture_bytes(module),
         )
         .expect("stage fixture");
     }

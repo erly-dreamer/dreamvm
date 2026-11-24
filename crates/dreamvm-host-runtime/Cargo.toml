@@ -76,8 +76,8 @@ dreamvm-os-signal = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 zip = { workspace = true }

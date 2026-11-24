@@ -572,6 +572,6 @@ cargo test --manifest-path examples/process-homes/Cargo.toml
   reach the VM's implementation rather than the stub.
 
 Probe modules are committed `.beam` fixtures from
-[`dreamvm-test-fixtures`](dreamvm-test-fixtures.md). Tests that need the
-pinned OTP installation find it through `dreamvm-test-toolchain`. Broader
+`dreamvm-test-support`. Tests that need the
+pinned OTP installation find it through `dreamvm-test` (`toolchain`). Broader
 validation cadence follows the [working loop](../process/loop.md).

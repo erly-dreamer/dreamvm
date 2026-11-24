@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_acceptance::port::TcpPortReservation;
 use dreamvm_acceptance::prerequisite::{require, unavailable};
-use dreamvm_test_toolchain::SpawnedEpmd;
-use dreamvm_test_toolchain::{OtpInstallation, free_port};
+use dreamvm_test::toolchain::SpawnedEpmd;
+use dreamvm_test::toolchain::{OtpInstallation, free_port};
 
 /// Run a child with captured output and a wall-clock budget.
 ///
@@ -128,7 +128,7 @@ pub fn build_dist_app_ebin(dir: &Path, description: &str) -> PathBuf {
     let ebin = dir.join("r5_dist_app").join("ebin");
     std::fs::create_dir_all(&ebin).expect("create app ebin");
     for stem in ["r5_dist_app", "r5_dist_app_sup", "r5_dist_app_server"] {
-        let bytes = dreamvm_test_fixtures::fixture_bytes(stem);
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes(stem);
         std::fs::write(ebin.join(format!("{stem}.beam")), bytes).expect("write app .beam");
     }
     let app_resource = format!(
@@ -1272,7 +1272,7 @@ fn discover_elixir_root() -> Option<PathBuf> {
 
     // One resolver for the fallback, so this cannot pick up DREAM's own
     // `elixir` compatibility entry from PATH.
-    let root = dreamvm_test_toolchain::ElixirInstallation::discover()
+    let root = dreamvm_test::toolchain::ElixirInstallation::discover()
         .ok()?
         .root()
         .to_path_buf();

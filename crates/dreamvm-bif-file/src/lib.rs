@@ -19,8 +19,8 @@ mod adopt_fd;
 pub mod core_file;
 mod encoding;
 mod errno;
-pub mod fs_ops;
-pub mod posix;
+pub(crate) mod fs_ops;
+pub(crate) mod posix;
 
 pub use core_file::*;
 pub use encoding::{

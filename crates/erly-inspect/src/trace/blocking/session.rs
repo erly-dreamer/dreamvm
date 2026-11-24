@@ -1,0 +1,1501 @@
+//! `TraceClient` and `TraceSession` runtime.
+
+use std::io::BufReader;
+use std::net::TcpStream;
+use std::time::Duration;
+
+use crate::deps::erly_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use crate::deps::erly_erldist_blocking::{ConnectOptions, DistConnection};
+use crate::deps::erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
+use crate::deps::erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
+use crate::tracer_client::{TraceEvent, TracerClient, TracerError, is_idle_timeout};
+use erly_etf::Term;
+use erly_symbols::{Atom, NodeName};
+
+use crate::deps::erly_erldist_blocking::Adapter;
+
+use crate::trace::blocking::error::TraceClientError;
+use crate::trace::blocking::limits::{LimitDecision, LimitTracker};
+use crate::trace::blocking::recipe::{
+    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
+    encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
+};
+
+type TraceStream = BufReader<TcpStream>;
+
+/// A live tracer attached to a remote BEAM node.
+///
+/// Owns the dist control plane (an [`Adapter`]) and an [`Rpc`] state
+/// machine. Allows at most one [`TraceSession`] at a time; the
+/// borrow on `&'a mut self` enforces this at compile time.
+///
+/// Generic over the control-plane adapter so tests can substitute a
+/// recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`TraceClient::connect`].
+pub struct TraceClient<A: Adapter = DistConnection> {
+    adapter: A,
+    rpc: Rpc,
+    peer_info: PeerInfo,
+    rpc_timeout: Duration,
+}
+
+impl TraceClient<DistConnection> {
+    /// Connect to a remote BEAM node and prepare for tracing.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_dist::blocking::connect`], then synthesises the local
+    /// caller identity for the [`Rpc`] state machine.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, TraceClientError> {
+        let conn = crate::deps::erly_erldist_blocking::connect(local, peer, cookie, options)
+            .map_err(TraceClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(TraceClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        Ok(Self {
+            adapter: conn,
+            rpc,
+            peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+        })
+    }
+}
+
+impl<A: Adapter> TraceClient<A> {
+    /// Build a `TraceClient` from caller-supplied parts.
+    ///
+    /// Constructor for sharing an existing adapter across multiple
+    /// BIF families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`TraceClient::connect`] when the caller already
+    /// holds an authenticated `(adapter, rpc, peer_info)` triple,
+    /// letting several client constructors share a single connection
+    /// without re-running EPMD lookup + dist handshake. Also the
+    /// entry point tests use to drive the lifecycle through a
+    /// recording `dreamvm_test_support::otp_harness::mock::MockAdapter`.
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            adapter,
+            rpc,
+            peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+        }
+    }
+
+    /// Borrow the underlying adapter.
+    ///
+    /// Test-only access used to inspect the recording mock.
+    /// Production callers should not depend on this.
+    #[doc(hidden)]
+    pub fn _adapter_for_test(&self) -> &A {
+        &self.adapter
+    }
+
+    /// Construct a [`TraceSession`] without performing any RPC
+    /// setup.
+    ///
+    /// Test-only helper for exercising the cleanup-on-`Drop` and
+    /// cleanup-on-`stop` paths through a recording mock adapter.
+    /// Production code obtains a `TraceSession` via
+    /// [`TraceClient::trace`].
+    #[doc(hidden)]
+    pub fn _test_session(&mut self, limits: crate::trace::blocking::Limits) -> TraceSession<'_, A> {
+        TraceSession {
+            parent: self,
+            tracer: None,
+            limits: LimitTracker::new(limits),
+            stopped: true,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: false,
+        }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// The deadline applied to each control-plane RPC round trip.
+    ///
+    /// Defaults to [`DEFAULT_RPC_TIMEOUT`].
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+
+    /// Set the deadline applied to every subsequent control-plane RPC.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.rpc_timeout = timeout;
+    }
+
+    /// Explicit close. Equivalent to letting `TraceClient` drop;
+    /// surfaced for symmetry with `erly-erldist-blocking::DistConnection`.
+    pub fn close(self) {
+        // Drop ordering on `self` runs the adapter's Drop
+        // (`DistConnection::drop` performs the dist socket
+        // shutdown). No explicit work needed here.
+        drop(self);
+    }
+
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Useful as a no-op sentinel for callers that need to check
+    /// liveness without starting a trace, and as the sentinel for
+    /// `dreamvm_test_support::otp_harness::OtpFixture::connect_live_with_retry` in
+    /// realotp tests (TraceClient has no other read-only RPC).
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub fn probe(&mut self) -> Result<Atom, TraceClientError> {
+        let mut term = self.run_rpc(RpcEnvelope {
+            module: Atom::known("erlang"),
+            function: Atom::known("node"),
+            args: Term::Nil,
+            label: "erlang:node",
+        })?;
+        if let Some(reason) = take_badrpc_reason(&mut term) {
+            return Err(TraceClientError::BadRpc {
+                call: "erlang:node",
+                reason: Box::new(reason),
+            });
+        }
+        match &term {
+            Term::Atom(a) => Ok(a.clone()),
+            _ => Err(TraceClientError::UnexpectedReply {
+                call: "erlang:node",
+                term: Box::new(term),
+            }),
+        }
+    }
+
+    /// Start a trace session per `recipe`.
+    ///
+    /// Issues the setup RPCs (`dbg:trace_port`, `dbg:tracer`, one
+    /// `dbg:tp` / `dbg:tpl` per pattern, one `dbg:p` per process
+    /// selector entry) and connects to the remote tracer port.
+    ///
+    /// Returns a [`TraceSession`] that yields typed events.
+    pub fn trace(&mut self, recipe: &Recipe) -> Result<TraceSession<'_, A>, TraceClientError> {
+        recipe.validate()?;
+
+        // Step 1: ask the remote node for an ip-port spec fun.
+        let mut port_fun = self.run_rpc(encode_trace_port_spec_call())?;
+        // Guard before step 2: a {badrpc, Reason} from dbg:trace_port/2
+        // (e.g. nodedown during the call, system_limit on spawn) must not
+        // be forwarded as the fun argument to dbg:tracer/2.  Without this
+        // check the badrpc tuple reaches encode_tracer_call and the failure
+        // surfaces as an incorrect "dbg:tracer" call label rather than the
+        // true "dbg:trace_port" origin.
+        if let Some(reason) = take_badrpc_reason(&mut port_fun) {
+            return Err(TraceClientError::BadRpc {
+                call: "dbg:trace_port",
+                reason: Box::new(reason),
+            });
+        }
+
+        // Step 2: install the tracer using the spec fun. Errors
+        // surface as RemoteRefused.
+        let mut tracer_reply = self.run_rpc(encode_tracer_call(port_fun))?;
+        if let Some(reason) = take_badrpc_reason(&mut tracer_reply) {
+            return Err(TraceClientError::BadRpc {
+                call: "dbg:tracer",
+                reason: Box::new(reason),
+            });
+        }
+        match &tracer_reply {
+            Term::Tuple(elements)
+                if elements.len() == 2 && atom_eq(&elements[0], "ok") && is_pid(&elements[1]) =>
+            {
+                // ok
+            }
+            Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+                return Err(TraceClientError::RemoteRefused {
+                    call: "dbg:tracer",
+                    reason: Box::new(elements[1].clone()),
+                });
+            }
+            _ => {
+                return Err(TraceClientError::UnexpectedReply {
+                    call: "dbg:tracer",
+                    term: Box::new(tracer_reply),
+                });
+            }
+        }
+
+        // Steps 3-5 run after the remote tracer is installed. Any error
+        // here must trigger a best-effort cleanup before propagating,
+        // because the tracer process is already alive on the remote node
+        // and would otherwise leak.
+        let setup_result = self.setup_after_tracer(recipe);
+        match setup_result {
+            Ok(tracer_client) => Ok(TraceSession {
+                parent: self,
+                tracer: Some(tracer_client),
+                limits: LimitTracker::new(recipe.limits),
+                stopped: false,
+                stop_reason: StopReason::UserStop, // updated when the session ends
+                cleanup_done: false,
+            }),
+            Err(setup_err) => {
+                // Best-effort: send dbg:stop() and discard the result.
+                // The original setup error is what the caller needs to see.
+                let _ = self.run_one_shot_cleanup();
+                Err(setup_err)
+            }
+        }
+    }
+
+    /// Steps 3-5 of trace setup, executed after the remote tracer is
+    /// already running.
+    ///
+    /// Extracted so `trace()` can wrap the call and run cleanup on any
+    /// error without a nested closure borrowing `self` mutably twice.
+    fn setup_after_tracer(
+        &mut self,
+        recipe: &Recipe,
+    ) -> Result<TracerClient<TraceStream>, TraceClientError> {
+        // Step 3: ask for the listen port.
+        let listen_port = {
+            let node_atom = node_atom(&self.peer_info.name)?;
+            let reply = self.run_rpc(encode_trace_port_control_call(node_atom))?;
+            parse_listen_port_reply(&reply)?
+        };
+
+        // Step 4a: install the sender-discriminator receive match spec for
+        // every session that enables the 'receive' flag. `dbg:stop()` clears
+        // send/receive patterns, so a cached per-client success would be stale
+        // after the first session. The operation is idempotent.
+        if recipe.flags.recv {
+            let env = encode_receive_match_spec_call();
+            let reply = self.run_rpc(env)?;
+            check_trace_pattern_reply(&reply)?;
+        }
+
+        // Step 4b: install patterns and process flags.
+        let envelopes = encode_recipe_envelopes(recipe)?;
+        for env in envelopes {
+            let label = env.label;
+            let reply = self.run_rpc(env)?;
+            check_setup_reply(label, &reply)?;
+        }
+
+        // Step 5: connect to the tracer port.
+        let host = self.peer_info.name.host();
+        connect_tracer_port(host, listen_port, recipe.limits.read_timeout)
+    }
+
+    /// Send `dbg:stop()` and drive it to completion, ignoring the
+    /// reply.
+    ///
+    /// Used as best-effort cleanup when setup fails after the remote
+    /// tracer is already running. Errors are swallowed; the caller
+    /// holds the real error to surface.
+    fn run_one_shot_cleanup(&mut self) -> Result<(), TraceClientError> {
+        let env = encode_stop_call();
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        send_msg(&mut self.adapter, msg)?;
+        drive_pending(
+            &mut self.adapter,
+            &mut self.rpc,
+            pending_id,
+            label,
+            self.rpc_timeout,
+        )?;
+        Ok(())
+    }
+
+    /// Drive one RPC round-trip through the adapter.
+    ///
+    /// Sends the envelope, polls until the reply lands, and returns
+    /// the reply term. Maps adapter / RPC errors into
+    /// [`TraceClientError`].
+    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, TraceClientError> {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        send_msg(&mut self.adapter, msg)?;
+        drive_pending(
+            &mut self.adapter,
+            &mut self.rpc,
+            pending_id,
+            label,
+            self.rpc_timeout,
+        )
+    }
+}
+
+/// A live trace session.
+///
+/// Yields typed events from the remote tracer port until a limit is
+/// reached, the caller calls [`TraceSession::stop`], or the remote
+/// closes. Dropping the session issues a best-effort
+/// `dbg:stop()` cleanup RPC.
+pub struct TraceSession<'a, A: Adapter = DistConnection> {
+    parent: &'a mut TraceClient<A>,
+    tracer: Option<TracerClient<TraceStream>>,
+    limits: LimitTracker,
+    stopped: bool,
+    stop_reason: StopReason,
+    cleanup_done: bool,
+}
+
+/// Outcome of a trace-session read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionPoll {
+    /// A complete trace event was received.
+    Event(Box<TraceEvent>),
+    /// The read timed out; the session can still receive events.
+    Idle,
+    /// A limit was reached, the session was stopped, or the tracer closed.
+    Stopped,
+}
+
+impl<'a, A: Adapter> TraceSession<'a, A> {
+    /// Pull the next typed event, waiting across idle read timeouts.
+    ///
+    /// Returns `Ok(None)` on clean stop (limit reached, time up, or
+    /// remote tracer closed); `Err(_)` on framing, transport, or RPC
+    /// failure. Use [`Self::poll_event`] to handle controls between idle
+    /// reads instead of waiting for an event or stop.
+    pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceClientError> {
+        loop {
+            match self.poll_event()? {
+                SessionPoll::Event(event) => return Ok(Some(*event)),
+                SessionPoll::Idle => {}
+                SessionPoll::Stopped => return Ok(None),
+            }
+        }
+    }
+
+    /// Read until an event, an idle timeout, or a clean stop.
+    ///
+    /// Each blocking read uses the shorter of the recipe's `read_timeout`
+    /// and remaining `max_duration`. An idle timeout returns
+    /// [`SessionPoll::Idle`] unless the duration cap has elapsed, in which
+    /// case it returns [`SessionPoll::Stopped`]. Partial frame bytes are
+    /// retained for the next call. Idle ticks do not count as events.
+    ///
+    /// This method blocks on the socket. With neither timeout nor duration
+    /// configured, it can wait indefinitely. Framing, transport, and RPC
+    /// failures return `Err(_)` and end the session.
+    pub fn poll_event(&mut self) -> Result<SessionPoll, TraceClientError> {
+        if self.stopped {
+            return Ok(SessionPoll::Stopped);
+        }
+
+        if let LimitDecision::StopMaxDuration = self.limits.check_duration() {
+            self.stopped = true;
+            self.stop_reason = StopReason::MaxDuration;
+            return Ok(SessionPoll::Stopped);
+        }
+
+        let read_timeout = self.limits.effective_read_timeout();
+        if read_timeout.is_some_and(|timeout| timeout.is_zero()) {
+            self.stopped = true;
+            self.stop_reason = StopReason::MaxDuration;
+            return Ok(SessionPoll::Stopped);
+        }
+
+        let tracer = match self.tracer.as_mut() {
+            Some(t) => t,
+            None => {
+                self.stopped = true;
+                self.stop_reason = StopReason::RemoteClosed;
+                return Ok(SessionPoll::Stopped);
+            }
+        };
+
+        if let Err(error) = configure_tracer_read_timeout(tracer, read_timeout) {
+            self.stopped = true;
+            self.stop_reason = StopReason::Error;
+            return Err(TraceClientError::TraceStream(TracerError::Io(error)));
+        }
+
+        match tracer.next_event_resumable() {
+            Ok(Some(event)) => {
+                match self.limits.record_event() {
+                    LimitDecision::Continue => {}
+                    LimitDecision::StopMaxEvents => {
+                        self.stopped = true;
+                        self.stop_reason = StopReason::MaxEvents;
+                    }
+                    LimitDecision::StopMaxDuration => {
+                        self.stopped = true;
+                        self.stop_reason = StopReason::MaxDuration;
+                    }
+                }
+                Ok(SessionPoll::Event(Box::new(event)))
+            }
+            Ok(None) => {
+                self.stopped = true;
+                self.stop_reason = StopReason::RemoteClosed;
+                Ok(SessionPoll::Stopped)
+            }
+            Err(TracerError::Io(error)) if is_idle_timeout(&error) => {
+                if let LimitDecision::StopMaxDuration = self.limits.check_duration() {
+                    self.stopped = true;
+                    self.stop_reason = StopReason::MaxDuration;
+                    Ok(SessionPoll::Stopped)
+                } else {
+                    Ok(SessionPoll::Idle)
+                }
+            }
+            Err(e) => {
+                self.stopped = true;
+                self.stop_reason = StopReason::Error;
+                Err(TraceClientError::TraceStream(e))
+            }
+        }
+    }
+
+    /// Stop the session early, surfacing the cleanup result.
+    ///
+    /// Sends `dbg:stop()` over RPC, waits for the reply, and
+    /// returns a [`TraceSummary`]. The [`Drop`] impl then runs as a
+    /// no-op because `cleanup_done` is set on success.
+    pub fn stop(mut self) -> Result<TraceSummary, TraceClientError> {
+        let prior_stopped = self.stopped;
+        self.stopped = true;
+        if !prior_stopped {
+            // Caller-driven stop -- the natural reason is UserStop.
+            self.stop_reason = StopReason::UserStop;
+        }
+        let result = self.run_cleanup_rpc_full();
+        self.cleanup_done = true;
+        // Closing the tracer TCP unblocks any future read.
+        drop(self.tracer.take());
+        let summary = TraceSummary {
+            events_seen: self.limits.events_seen(),
+            stop_reason: self.stop_reason,
+            duration: self.limits.duration(),
+        };
+        result.map(|()| summary)
+    }
+
+    /// Send `dbg:stop()` and drive the round-trip to
+    /// completion. Used by [`TraceSession::stop`] which surfaces
+    /// errors.
+    fn run_cleanup_rpc_full(&mut self) -> Result<(), TraceClientError> {
+        let (pending_id, label) = self.send_cleanup_rpc()?;
+        let mut reply = drive_pending(
+            &mut self.parent.adapter,
+            &mut self.parent.rpc,
+            pending_id,
+            label,
+            self.parent.rpc_timeout,
+        )?;
+        if let Some(reason) = take_badrpc_reason(&mut reply) {
+            return Err(TraceClientError::BadRpc {
+                call: label,
+                reason: Box::new(reason),
+            });
+        }
+        // dbg:stop/0 returns `ok` on success.
+        match &reply {
+            Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+            _ => Err(TraceClientError::UnexpectedReply {
+                call: label,
+                term: Box::new(reply),
+            }),
+        }
+    }
+
+    /// Send `dbg:stop()` without waiting for the reply.
+    ///
+    /// Used by [`Drop`]: a destructor cannot block on a peer that
+    /// may already be unhealthy. The sent bytes still drain to the
+    /// remote rex server through the kernel socket buffer; the
+    /// server processes the request even if our process exits
+    /// immediately afterwards.
+    fn send_cleanup_rpc(&mut self) -> Result<(PendingId, &'static str), TraceClientError> {
+        let env = encode_stop_call();
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.parent.rpc.call(module, function, args);
+        send_msg(&mut self.parent.adapter, msg)?;
+        Ok((pending_id, label))
+    }
+}
+
+impl<'a, A: Adapter> Iterator for TraceSession<'a, A> {
+    type Item = Result<TraceEvent, TraceClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // No iter-level `if self.stopped { return None; }` guard:
+        // `next_event` short-circuits on `self.stopped` itself, and
+        // every terminal path in `next_event` sets `self.stopped =
+        // true` before returning, so subsequent calls fall through
+        // the short-circuit and return `Ok(None)` here. Adding the
+        // guard at this layer too is defensive duplication of the
+        // caller's safe arm -- see the "defensive belt-and-
+        // suspenders state as load-bearing without checking the
+        // caller's safety arm" pitfall in AGENTS.md.
+        match self.next_event() {
+            Ok(Some(event)) => Some(Ok(event)),
+            Ok(None) => None,
+            Err(e) => {
+                // next_event already set stopped + stop_reason.
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+impl<'a, A: Adapter> Drop for TraceSession<'a, A> {
+    fn drop(&mut self) {
+        if self.cleanup_done {
+            return;
+        }
+        // Best-effort: send the cleanup envelope and swallow any
+        // error. We deliberately do not wait for the reply -- a
+        // destructor cannot block the caller's exit path on a
+        // potentially-unhealthy peer. See scope doc *Behavioural
+        // guarantee #1*.
+        let _ = self.send_cleanup_rpc();
+        self.cleanup_done = true;
+    }
+}
+
+/// Outcome of a [`TraceSession`].
+#[derive(Debug, Clone)]
+pub struct TraceSummary {
+    /// Total events delivered to the caller (including events
+    /// returned from the most recent `next_event` call).
+    pub events_seen: u64,
+    /// Why the session ended.
+    pub stop_reason: StopReason,
+    /// Wall-clock duration from session start to stop.
+    pub duration: Duration,
+}
+
+/// Reason a [`TraceSession`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// `Limits::max_events` reached.
+    MaxEvents,
+    /// `Limits::max_duration` elapsed.
+    MaxDuration,
+    /// Remote tracer closed the TCP socket (orderly).
+    RemoteClosed,
+    /// Caller invoked [`TraceSession::stop`].
+    UserStop,
+    /// Transport or RPC error; see the propagated [`TraceClientError`].
+    Error,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), TraceClientError> {
+    adapter
+        .send(msg)
+        .map_err(|e| TraceClientError::Adapter(Box::new(e)))
+}
+
+/// Drive a pending RPC to completion or timeout.
+fn drive_pending<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    label: &'static str,
+    timeout: Duration,
+) -> Result<Term, TraceClientError> {
+    crate::deps::erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        crate::deps::erly_rpc_blocking::DriveError::Timeout => {
+            TraceClientError::RpcTimeout { call: label }
+        }
+        crate::deps::erly_rpc_blocking::DriveError::NodeDown => {
+            TraceClientError::NodeDown { call: label }
+        }
+        crate::deps::erly_rpc_blocking::DriveError::Adapter(e) => {
+            TraceClientError::Adapter(Box::new(e))
+        }
+    })
+}
+
+/// Check the reply from `erlang:trace_pattern/3`.
+///
+/// A successful call returns a non-negative integer (the count of
+/// matching modules / function patterns updated; for `'receive'` the
+/// OTP 28 implementation returns `1`). An error reply is a 2-tuple
+/// `{error, Reason}`. Any other shape is unexpected.
+fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceClientError> {
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceClientError::BadRpc {
+            call: "erlang:trace_pattern",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        // OTP returns a non-negative count. SmallInteger is u8, so
+        // always non-negative. Integer is i32; guard against negatives.
+        Term::SmallInteger(_) => Ok(()),
+        Term::Integer(n) if *n >= 0 => Ok(()),
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceClientError::RemoteRefused {
+                call: "erlang:trace_pattern",
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        _ => Err(TraceClientError::UnexpectedReply {
+            call: "erlang:trace_pattern",
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceClientError> {
+    // dbg:tp / dbg:tpl reply: `{ok, [{matched, _Node, N}]}` or
+    //   `{error, Reason}` or `{ok, []}` for no-match.
+    // dbg:p reply: `{ok, [{matched, _Node, N}]}` or `{error, Reason}`.
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceClientError::BadRpc {
+            call: label,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceClientError::RemoteRefused {
+                call: label,
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            // The second element must be a list (possibly empty/Nil).
+            // Walk the match list: a {matched, Node, 0, Else} 4-tuple signals a
+            // per-node failure from dbg:do_tp_on_nodes (dbg.erl lines 656-665).
+            // The 3-tuple {matched, Node, N} is the success shape.
+            match &elements[1] {
+                Term::Nil => Ok(()),
+                Term::List {
+                    elements: items,
+                    tail,
+                } if matches!(tail.as_ref(), Term::Nil) => {
+                    for item in items {
+                        match item {
+                            Term::Tuple(t)
+                                if t.len() == 3
+                                    && atom_eq(&t[0], "matched")
+                                    && matches!(&t[1], Term::Atom(_))
+                                    && is_nonnegative_integer(&t[2]) => {}
+                            Term::Tuple(t)
+                                if t.len() == 4
+                                    && atom_eq(&t[0], "matched")
+                                    && matches!(&t[1], Term::Atom(_))
+                                    && is_integer_zero(&t[2]) =>
+                            {
+                                return Err(TraceClientError::TracePatternRefused {
+                                    call: label,
+                                    node: Box::new(t[1].clone()),
+                                    rpc_error: Box::new(t[3].clone()),
+                                });
+                            }
+                            Term::Tuple(t)
+                                if t.len() == 2
+                                    && atom_eq(&t[0], "saved")
+                                    && is_pattern_id(&t[1]) => {}
+                            _ => {
+                                return Err(TraceClientError::UnexpectedReply {
+                                    call: label,
+                                    term: Box::new(item.clone()),
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                other => Err(TraceClientError::UnexpectedReply {
+                    call: label,
+                    term: Box::new(other.clone()),
+                }),
+            }
+        }
+        _ => Err(TraceClientError::UnexpectedReply {
+            call: label,
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn is_nonnegative_integer(term: &Term) -> bool {
+    match term {
+        Term::SmallInteger(_) => true,
+        Term::Integer(value) => *value >= 0,
+        Term::BigInt(value) => value.sign == erly_etf::Sign::Positive,
+        _ => false,
+    }
+}
+
+fn is_integer_zero(term: &Term) -> bool {
+    match term {
+        Term::SmallInteger(value) => *value == 0,
+        Term::Integer(value) => *value == 0,
+        Term::BigInt(value) => {
+            value.sign == erly_etf::Sign::Positive && value.digits.iter().all(|digit| *digit == 0)
+        }
+        _ => false,
+    }
+}
+
+fn is_pattern_id(term: &Term) -> bool {
+    match term {
+        Term::Atom(_) => true,
+        Term::SmallInteger(value) => *value > 0,
+        Term::Integer(value) => *value > 0,
+        Term::BigInt(value) => {
+            value.sign == erly_etf::Sign::Positive && value.digits.iter().any(|digit| *digit != 0)
+        }
+        _ => false,
+    }
+}
+
+fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceClientError> {
+    // dbg:trace_port_control(Node, get_listen_port) returns
+    // `{ok, Port}` or `{error, Reason}`.
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceClientError::BadRpc {
+            call: "dbg:trace_port_control",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            match &elements[1] {
+                Term::SmallInteger(n) => Ok(*n as u16),
+                Term::Integer(n) if (0..=u16::MAX as i32).contains(n) => Ok(*n as u16),
+                _ => Err(TraceClientError::UnexpectedReply {
+                    call: "dbg:trace_port_control",
+                    term: Box::new(reply.clone()),
+                }),
+            }
+        }
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceClientError::RemoteRefused {
+                call: "dbg:trace_port_control",
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        _ => Err(TraceClientError::UnexpectedReply {
+            call: "dbg:trace_port_control",
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn connect_tracer_port(
+    host: &str,
+    port: u16,
+    read_timeout: Option<Duration>,
+) -> Result<TracerClient<TraceStream>, TraceClientError> {
+    connect_tracer_stream(host, port, read_timeout).map(TracerClient::new)
+}
+
+fn connect_tracer_stream(
+    host: &str,
+    port: u16,
+    read_timeout: Option<Duration>,
+) -> Result<TraceStream, TraceClientError> {
+    // The remote node reports its hostname in `peer.name`. We
+    // connect there directly; v0.1 does not silently rewrite the
+    // host to localhost on failure, since on remote-node deployments
+    // that would mask a misconfiguration by connecting to a
+    // potentially-unrelated local port.
+    let stream = TcpStream::connect((host, port)).map_err(TraceClientError::TracerListen)?;
+    configure_read_timeout(&stream, read_timeout).map_err(TraceClientError::TracerListen)?;
+    Ok(BufReader::new(stream))
+}
+
+fn configure_read_timeout(
+    stream: &TcpStream,
+    read_timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(read_timeout)
+}
+
+fn configure_tracer_read_timeout(
+    tracer: &mut TracerClient<TraceStream>,
+    read_timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    configure_read_timeout(tracer.get_mut().get_mut(), read_timeout)
+}
+
+fn node_atom(node_name: &NodeName) -> Result<Atom, TraceClientError> {
+    Atom::from_utf8(node_name.as_str().as_bytes())
+        .map_err(|_| TraceClientError::InvalidRecipe("peer node name does not fit in an OTP atom"))
+}
+
+fn atom_eq(t: &Term, name: &str) -> bool {
+    matches!(t, Term::Atom(a) if a.as_str() == name)
+}
+
+fn is_pid(t: &Term) -> bool {
+    matches!(t, Term::Pid(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected_tracer_stream(read_timeout: Option<Duration>) -> TraceStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let stream =
+            connect_tracer_stream("127.0.0.1", port, read_timeout).expect("connect tracer stream");
+        let (_peer, _) = listener.accept().expect("accept tracer client");
+        stream
+    }
+
+    #[test]
+    fn tracer_port_uses_default_read_timeout() {
+        let read_timeout = crate::trace::blocking::Limits::default().read_timeout;
+        let stream = connected_tracer_stream(read_timeout);
+
+        assert_eq!(
+            stream.get_ref().read_timeout().expect("read timeout"),
+            read_timeout
+        );
+    }
+
+    #[test]
+    fn tracer_port_uses_custom_read_timeout() {
+        let read_timeout = Some(Duration::from_secs(2));
+        let stream = connected_tracer_stream(read_timeout);
+
+        assert_eq!(
+            stream.get_ref().read_timeout().expect("read timeout"),
+            read_timeout
+        );
+    }
+
+    #[test]
+    fn quiet_stream_stops_at_remaining_max_duration() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("listener address");
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept tracer client");
+            let _ = wait_for_release.recv_timeout(Duration::from_secs(2));
+        });
+        let stream = TcpStream::connect(addr).expect("connect tracer stream");
+        let tracer = TracerClient::new(BufReader::new(stream));
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(tracer),
+            limits: LimitTracker::new(crate::trace::blocking::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_millis(50)),
+                read_timeout: None,
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        let started = std::time::Instant::now();
+        let event = session.next_event().expect("duration stop is clean");
+
+        assert!(event.is_none());
+        assert_eq!(session.stop_reason, StopReason::MaxDuration);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "remaining max_duration must tighten an otherwise unbounded read"
+        );
+        release.send(()).expect("release server");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn idle_read_timeouts_poll_until_max_duration() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::trace::blocking::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_secs(1)),
+                read_timeout: Some(Duration::from_millis(100)),
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        assert!(
+            session
+                .next_event()
+                .expect("idle timeout is not fatal")
+                .is_none()
+        );
+        assert_eq!(session.stop_reason, StopReason::MaxDuration);
+        assert_eq!(session.limits.events_seen(), 0);
+        assert!(session.limits.duration() >= Duration::from_secs(1));
+        assert!(session.limits.duration() < Duration::from_secs(2));
+        assert!(session.next_event().unwrap().is_none());
+    }
+
+    fn assert_frame_survives_idle_timeout(split: usize) {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+        use std::io::Write;
+
+        let bytes = include_bytes!("../../../../erly-trace/tests/fixtures/events/call-return.trc");
+        let expected: Vec<_> = crate::deps::erly_trace_events::events(bytes)
+            .map(Result::unwrap)
+            .collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(&bytes[..split]).unwrap();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            // Return write errors to the caller so it can join before asserting.
+            peer.write_all(&bytes[split..])
+        });
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::trace::blocking::Limits {
+                max_events: Some(expected.len() as u64),
+                max_duration: Some(Duration::from_secs(2)),
+                read_timeout: Some(Duration::from_millis(30)),
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        let result: Result<Vec<_>, _> = session.by_ref().collect();
+        server.join().unwrap().unwrap();
+        assert_eq!(result.expect("frame survives idle timeout"), expected);
+        assert_eq!(session.stop_reason, StopReason::MaxEvents);
+    }
+
+    #[test]
+    fn partial_header_survives_idle_timeout() {
+        assert_frame_survives_idle_timeout(2);
+    }
+
+    #[test]
+    fn partial_body_survives_idle_timeout() {
+        assert_frame_survives_idle_timeout(6);
+    }
+
+    #[test]
+    fn truncated_socket_frame_is_still_a_transport_error() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+        use std::io::{ErrorKind, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(&[0, 0, 0, 0, 3, 131]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::trace::blocking::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_secs(1)),
+                read_timeout: Some(Duration::from_millis(100)),
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        assert!(matches!(
+            session.next_event(),
+            Err(TraceClientError::TraceStream(TracerError::Io(error)))
+                if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(session.stop_reason, StopReason::Error);
+        assert!(session.next_event().unwrap().is_none());
+    }
+
+    #[test]
+    fn truncated_socket_frame_after_max_duration_is_still_an_error() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+        use std::io::{ErrorKind, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(&[0, 0, 0, 0, 20]).unwrap();
+        let (start, wait_for_start) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            wait_for_start.recv().unwrap();
+            // Each byte arrives within the initial socket timeout, while
+            // the incomplete frame spans the session's duration cap.
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(50));
+                peer.write_all(&[131])?;
+            }
+            peer.shutdown(std::net::Shutdown::Write)
+        });
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::trace::blocking::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_millis(200)),
+                read_timeout: None,
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        start.send(()).unwrap();
+        let result = session.next_event();
+        server.join().unwrap().unwrap();
+        assert!(session.limits.duration() >= Duration::from_millis(200));
+        assert!(matches!(
+            result,
+            Err(TraceClientError::TraceStream(TracerError::Io(error)))
+                if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(session.stop_reason, StopReason::Error);
+        assert!(session.next_event().unwrap().is_none());
+    }
+
+    #[test]
+    fn poll_event_yields_idle_then_whole_split_frames() {
+        use crate::trace::blocking::SessionPoll;
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+        use std::io::Write;
+
+        let bytes = include_bytes!("../../../../erly-trace/tests/fixtures/events/call-return.trc");
+        let expected: Vec<_> = crate::deps::erly_trace_events::events(bytes)
+            .map(Result::unwrap)
+            .collect();
+        for split in [2, 6] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(&bytes[..split]).unwrap();
+            let (adapter, _sent) = MockAdapter::new(vec![]);
+            let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+            let mut session = TraceSession {
+                parent: &mut parent,
+                tracer: Some(TracerClient::new(BufReader::new(stream))),
+                limits: LimitTracker::new(crate::trace::blocking::Limits {
+                    max_events: Some(expected.len() as u64),
+                    max_duration: None,
+                    read_timeout: Some(Duration::from_millis(20)),
+                }),
+                stopped: false,
+                stop_reason: StopReason::UserStop,
+                cleanup_done: true,
+            };
+
+            assert_eq!(session.poll_event().unwrap(), SessionPoll::Idle);
+            assert_eq!(session.poll_event().unwrap(), SessionPoll::Idle);
+            assert!(!session.stopped);
+            assert_eq!(session.limits.events_seen(), 0);
+            // The caller regains control even without a duration limit.
+            peer.write_all(&bytes[split..]).unwrap();
+            for event in &expected {
+                assert_eq!(
+                    session.poll_event().unwrap(),
+                    SessionPoll::Event(Box::new(event.clone()))
+                );
+            }
+            assert_eq!(session.poll_event().unwrap(), SessionPoll::Stopped);
+            assert_eq!(session.stop_reason, StopReason::MaxEvents);
+        }
+    }
+
+    #[test]
+    fn poll_event_yields_idle_until_max_duration_then_stopped() {
+        use crate::trace::blocking::SessionPoll;
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::trace::blocking::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_millis(100)),
+                read_timeout: Some(Duration::from_millis(20)),
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        assert_eq!(session.poll_event().unwrap(), SessionPoll::Idle);
+        loop {
+            match session.poll_event().unwrap() {
+                SessionPoll::Idle => {}
+                SessionPoll::Stopped => break,
+                SessionPoll::Event(event) => panic!("quiet peer sent an event: {event:?}"),
+            }
+        }
+        assert_eq!(session.stop_reason, StopReason::MaxDuration);
+        assert_eq!(session.limits.events_seen(), 0);
+        assert!(session.limits.duration() >= Duration::from_millis(100));
+        assert!(session.limits.duration() < Duration::from_secs(1));
+        assert_eq!(session.poll_event().unwrap(), SessionPoll::Stopped);
+        assert!(session.next_event().unwrap().is_none());
+    }
+
+    // --- is_badrpc detection across all parsers ---
+
+    #[test]
+    fn check_trace_pattern_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
+        ]);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceClientError::BadRpc {
+                    call: "erlang:trace_pattern",
+                    ..
+                }
+            ),
+            "expected BadRpc for erlang:trace_pattern, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_setup_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(err, TraceClientError::BadRpc { call: "dbg:tp", .. }),
+            "expected BadRpc for dbg:tp, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_listen_port_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
+        ]);
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceClientError::BadRpc {
+                    call: "dbg:trace_port_control",
+                    ..
+                }
+            ),
+            "expected BadRpc for dbg:trace_port_control, got {err:?}"
+        );
+    }
+
+    // --- TracePatternRefused detection ---
+
+    #[test]
+    fn check_setup_reply_detects_four_tuple_failure() {
+        // {ok, [{matched, 'node@host', 0, {error, some_reason}}]}
+        // models the shape dbg:do_tp_on_nodes emits when per-node tp fails.
+        let rpc_error = Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("some_reason")),
+        ]);
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(Atom::known("matched")),
+                    Term::Atom(Atom::known("node@host")),
+                    Term::SmallInteger(0),
+                    rpc_error.clone(),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        match err {
+            TraceClientError::TracePatternRefused { call, .. } => {
+                assert_eq!(call, "dbg:tp");
+            }
+            other => panic!("expected TracePatternRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_accepts_small_integer() {
+        // erlang:trace_pattern('receive', ..., []) returns 1 on OTP 28.
+        assert!(check_trace_pattern_reply(&Term::SmallInteger(1)).is_ok());
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_accepts_integer() {
+        assert!(check_trace_pattern_reply(&Term::Integer(42)).is_ok());
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_surfaces_error_tuple() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("badarg")),
+        ]);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::RemoteRefused {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_unexpected_shape() {
+        let reply = Term::Atom(Atom::known("wat"));
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_setup_reply_accepts_ok_match_list() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(Atom::known("matched")),
+                    Term::Atom(Atom::known("node@host")),
+                    Term::SmallInteger(3),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_accepts_saved_pattern() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(Atom::known("saved")),
+                    Term::SmallInteger(1),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+
+        assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_rejects_malformed_match_items() {
+        let malformed_items = [
+            Term::Atom(Atom::known("matched")),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("unknown")),
+                Term::Atom(Atom::known("node@host")),
+                Term::SmallInteger(1),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::SmallInteger(7),
+                Term::SmallInteger(1),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::Atom(Atom::known("node@host")),
+                Term::Atom(Atom::known("one")),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::Atom(Atom::known("node@host")),
+                Term::SmallInteger(1),
+                Term::Atom(Atom::known("not_a_zero_count_failure")),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("saved")),
+                Term::SmallInteger(0),
+            ]),
+        ];
+
+        for item in malformed_items {
+            let reply = Term::Tuple(vec![
+                Term::Atom(Atom::known("ok")),
+                Term::List {
+                    elements: vec![item.clone()],
+                    tail: Box::new(Term::Nil),
+                },
+            ]);
+            let error = check_setup_reply("dbg:tp", &reply).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    TraceClientError::UnexpectedReply {
+                        call: "dbg:tp",
+                        term,
+                    } if **term == item
+                ),
+                "expected UnexpectedReply for {item:?}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_setup_reply_surfaces_error() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("badarg")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        match &err {
+            TraceClientError::RemoteRefused { call, reason } => {
+                assert_eq!(*call, "dbg:tp");
+                assert!(matches!(reason.as_ref(), Term::Atom(a) if a.as_str() == "badarg"));
+            }
+            other => panic!("expected RemoteRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_setup_reply_unexpected_shape() {
+        let reply = Term::Atom(Atom::known("yolo"));
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply { call: "dbg:tp", .. }
+        ));
+    }
+
+    #[test]
+    fn parse_listen_port_reply_ok() {
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::Integer(54321)]);
+        assert_eq!(parse_listen_port_reply(&reply).unwrap(), 54321);
+    }
+
+    #[test]
+    fn parse_listen_port_reply_small_integer() {
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(42)]);
+        assert_eq!(parse_listen_port_reply(&reply).unwrap(), 42);
+    }
+
+    #[test]
+    fn parse_listen_port_reply_error_term() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("not_a_port")),
+        ]);
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::RemoteRefused {
+                call: "dbg:trace_port_control",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_listen_port_reply_unexpected_shape() {
+        let reply = Term::Atom(Atom::known("nope"));
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(matches!(err, TraceClientError::UnexpectedReply { .. }));
+    }
+
+    #[test]
+    fn check_setup_reply_non_list_second_element_is_unexpected() {
+        // {ok, not_a_list} -- second element must be a list or Nil.
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::Atom(Atom::known("not_a_list")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply { call: "dbg:tp", .. }
+        ));
+    }
+
+    #[test]
+    fn check_setup_reply_improper_list_is_unexpected() {
+        let payload = Term::List {
+            elements: vec![Term::Tuple(vec![
+                Term::Atom(Atom::known("matched")),
+                Term::Atom(Atom::known("node@host")),
+                Term::SmallInteger(1),
+            ])],
+            tail: Box::new(Term::Atom(Atom::known("improper_tail"))),
+        };
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), payload.clone()]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                TraceClientError::UnexpectedReply {
+                    call: "dbg:tp",
+                    term,
+                } if **term == payload
+            ),
+            "expected UnexpectedReply for an improper match list, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_rejects_negative_integer() {
+        // erlang:trace_pattern/3 returns a non-negative count;
+        // a negative Integer is malformed / unexpected.
+        let err = check_trace_pattern_reply(&Term::Integer(-1)).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceClientError::UnexpectedReply {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
+    }
+}

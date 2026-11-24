@@ -8,7 +8,7 @@ use std::time::Duration;
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_node::CoreDreamNode;
-use dreamvm_test_epmd::{EpmdGuard, initiator_identity};
+use dreamvm_test_support::epmd::{EpmdGuard, initiator_identity};
 use erly_dist::tokio::{ConnectOptions, connect};
 use erly_epmd::tokio::PortResponse;
 use erly_symbols::NodeName;

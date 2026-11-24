@@ -5,7 +5,7 @@ set -u
 A=${A:-$HOME/dream-slot-1-disk/dreamvm-baseline}
 B=${B:-$HOME/dream-slot-1-disk/release/dreamvm}
 REPS=${REPS:-5}
-D=crates/dreamvm-test-fixtures/fixtures
+D=crates/dreamvm-test-support/fixtures
 
 run_ins() { # $1=binary, rest=args to `run`
   local bin=$1; shift

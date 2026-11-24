@@ -8,7 +8,7 @@ use support::cli::{dream_toml_file, dreamvm_cli};
 
 /// Return the path to a fixture `.beam` file.
 fn fixture_path(name: &str) -> std::path::PathBuf {
-    dreamvm_test_fixtures::fixture_path(name)
+    dreamvm_test_support::fixtures::fixture_path(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +321,7 @@ fn inspect_ir_factorial_fact_1_exits_0() {
 /// code path can search; the fixture bytes are real, loadable bytecode.
 fn ebin_dir_with(module: &str, fixture: &str) -> support::TempDir {
     let dir = support::tempdir("cli-pa");
-    let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
+    let bytes = dreamvm_test_support::fixtures::fixture_bytes(fixture);
     std::fs::write(dir.join(format!("{module}.beam")), bytes).unwrap();
     dir
 }

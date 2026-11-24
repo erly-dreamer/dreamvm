@@ -288,9 +288,8 @@ fn should_skip_path(path: &Path) -> bool {
             || s == "benches"
             || s == "dreamvm-bif-macro"
             || s == "xtask"
-            || s == "dreamvm-test-harness"
-            || s == "dreamvm-test-fixtures"
-            || s == "dreamvm-test-toolchain"
+            || s == "dreamvm-test-support"
+            || s == "dreamvm-test"
             || s == "dreamvm-acceptance"
     })
 }

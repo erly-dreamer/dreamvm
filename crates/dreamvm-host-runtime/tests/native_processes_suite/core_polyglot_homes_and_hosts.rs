@@ -796,8 +796,8 @@ impl CoreTypedService for BeamDelegatingService {
 #[cfg(feature = "beam")]
 #[test]
 fn core_same_pid_rust_to_beam_apply_across_homes() {
-    let arith_bytes = dreamvm_test_fixtures::fixture_bytes("arith");
-    let bif0_bytes = dreamvm_test_fixtures::fixture_bytes("bif0_dispatch_perf");
+    let arith_bytes = dreamvm_test_support::fixtures::fixture_bytes("arith");
+    let bif0_bytes = dreamvm_test_support::fixtures::fixture_bytes("bif0_dispatch_perf");
 
     let vm = CoreVm::builder()
         .node_name("polyglot_beam@localhost")

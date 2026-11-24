@@ -58,7 +58,7 @@ compiler.
 Every `.beam` in the fixture locations is compiled by `erlc`
 against the pinned OTP:
 
-- `crates/dreamvm-test-fixtures/fixtures/` (~80+ modules)
+- `crates/dreamvm-test-support/fixtures/` (~80+ modules)
 - `crates/dreamvm/fixtures/` and `crates/dreamvm-core-exec/fixtures/` (boot and runtime support modules)
 - `crates/dreamvm-logging/fixtures/` (log handler)
 
@@ -75,7 +75,7 @@ read.
 
 ### 2. OTP-module copies in fixtures/otp/ (exact-byte drift)
 
-`crates/dreamvm-test-fixtures/fixtures/otp/` holds verbatim copies
+`crates/dreamvm-test-support/fixtures/otp/` holds verbatim copies
 of 19 OTP behaviour modules (gen_server, supervisor, lists, logger,
 ...).  These are copied byte-for-byte from the pinned OTP install.
 `cargo xtask verify-otp-fixtures` detects drift by byte-comparing
@@ -237,7 +237,7 @@ Both must pass before continuing.
 
 ### Step 3: Re-copy OTP module fixtures
 
-For each module in `crates/dreamvm-test-fixtures/fixtures/otp/`:
+For each module in `crates/dreamvm-test-support/fixtures/otp/`:
 
 ```
 # Find the path in the new OTP install:
@@ -247,7 +247,7 @@ mise exec -- erl -noshell -eval \
 # Copy:
 cp "$(mise exec -- erl -noshell -eval \
   'io:put_chars(code:which(gen_server)), halt().')" \
-  crates/dreamvm-test-fixtures/fixtures/otp/gen_server.beam
+  crates/dreamvm-test-support/fixtures/otp/gen_server.beam
 ```
 
 Repeat for all 19 modules.  Then verify:

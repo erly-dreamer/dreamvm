@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use dreamvm_test_toolchain::free_port;
+use dreamvm_test::toolchain::free_port;
 use erly_epmd::tokio::EpmdClient;
 
 /// Path to the built `dreamvm-cli` binary (assert_cmd resolves the target dir).

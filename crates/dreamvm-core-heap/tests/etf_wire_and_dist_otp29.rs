@@ -27,7 +27,7 @@ use dreamvm_core_word::{
 };
 
 fn erl_executable() -> Option<std::path::PathBuf> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().ok()?;
     otp.require_canonical_beam().ok()?;
     otp.executable("erl").ok()
 }

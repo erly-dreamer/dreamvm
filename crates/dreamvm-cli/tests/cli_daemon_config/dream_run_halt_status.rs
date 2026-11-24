@@ -8,7 +8,7 @@ use std::time::Duration;
 
 fn compare_halt(function: &str, status: i32) {
     let otp = support::otp_root().expect("pinned OTP is required for halt status");
-    let fixture = dreamvm_test_fixtures::fixture_path("standalone_entry_status");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("standalone_entry_status");
     let code = support::tempdir("standalone-halt");
     std::fs::copy(&fixture, code.join("standalone_entry_status.beam"))
         .expect("stage only the original entry fixture");
@@ -62,7 +62,7 @@ fn standalone_nonzero_halt_matches_otp() {
 #[test]
 fn standalone_integer_process_exit_is_not_a_halt_status() {
     let otp = support::otp_root().expect("pinned OTP is required for exit status");
-    let fixture = dreamvm_test_fixtures::fixture_path("standalone_entry_status");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("standalone_entry_status");
     let code = support::tempdir("standalone-exit");
     std::fs::copy(&fixture, code.join("standalone_entry_status.beam"))
         .expect("stage only the original entry fixture");
@@ -79,7 +79,7 @@ fn standalone_integer_process_exit_is_not_a_halt_status() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
     command
         .arg("run")
-        .arg(dreamvm_test_fixtures::fixture_path(
+        .arg(dreamvm_test_support::fixtures::fixture_path(
             "standalone_entry_status",
         ))
         .arg("standalone_entry_status:integer_exit/0")

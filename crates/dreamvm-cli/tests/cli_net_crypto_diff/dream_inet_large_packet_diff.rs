@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::output_bounded;
+use dreamvm_test::toolchain::output_bounded;
 use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
 const PROBE: &str = r#"#!/usr/bin/env escript

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::output_bounded;
+use dreamvm_test::toolchain::output_bounded;
 use support::{dream_bin, otp_root, tool_bin};
 
 const PROBE: &str = "\

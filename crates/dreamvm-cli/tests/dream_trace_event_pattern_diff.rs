@@ -515,7 +515,7 @@ fn committed_trace_control(entry: &str, expected: &str) {
     let evaluation = format!("trace_events:{entry}(), halt(0).");
     std::fs::write(
         directory.join("trace_events.beam"),
-        dreamvm_test_fixtures::fixture_bytes("trace_events"),
+        dreamvm_test_support::fixtures::fixture_bytes("trace_events"),
     )
     .expect("stage committed trace event bytecode");
     let run_checked = |command: &mut Command| {

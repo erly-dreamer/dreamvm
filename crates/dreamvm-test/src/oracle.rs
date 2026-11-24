@@ -1,4 +1,4 @@
-//! Live differential oracle backed by `dreamvm-test-toolchain`'s persistent
+//! Live differential oracle backed by [`crate::toolchain`]'s persistent
 //! canonical C-BEAM worker pool ([`OtpOraclePool`]).
 //!
 //! Unlike [`crate::replay`], which compares against pre-recorded TOML fixtures,
@@ -18,10 +18,10 @@ use dreamvm_host_runtime::EvalError;
 use dreamvm_nif::{
     ExceptionClass, OwnedTerm, TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
 };
-use dreamvm_test_toolchain::{OtpOracleOutcome, OtpOraclePool};
 use erly_symbols::Atom;
 
 use crate::source::Compiled;
+use crate::toolchain::{OtpOracleOutcome, OtpOraclePool};
 use crate::{DEFAULT_CALL_TIMEOUT, TestVmError, Vm};
 
 /// Result of one call or expression evaluated on DREAM or on the canonical
@@ -97,7 +97,7 @@ impl OtpOracle {
     /// Returns [`TestVmError::Oracle`] when the pinned canonical C-BEAM
     /// installation cannot be discovered or verified.
     pub fn global() -> Result<Self, TestVmError> {
-        let pool = OtpOraclePool::global().map_err(dreamvm_test_toolchain::OtpOracleError::from)?;
+        let pool = OtpOraclePool::global().map_err(crate::toolchain::OtpOracleError::from)?;
         Ok(Self {
             pool: Arc::new(OraclePoolRef::Global(pool)),
         })
@@ -111,8 +111,8 @@ impl OtpOracle {
     /// Returns [`TestVmError::Oracle`] when the pinned canonical C-BEAM
     /// installation cannot be discovered or verified.
     pub fn new(max_workers: usize) -> Result<Self, TestVmError> {
-        let pool = OtpOraclePool::new(max_workers)
-            .map_err(dreamvm_test_toolchain::OtpOracleError::from)?;
+        let pool =
+            OtpOraclePool::new(max_workers).map_err(crate::toolchain::OtpOracleError::from)?;
         Ok(Self {
             pool: Arc::new(OraclePoolRef::Owned(Arc::new(pool))),
         })
@@ -348,7 +348,7 @@ fn decode_oracle_outcome(raw: OtpOracleOutcome) -> Result<OracleCallOutcome, Tes
                 "throw" => ExceptionClass::Throw,
                 other => {
                     return Err(TestVmError::Oracle(
-                        dreamvm_test_toolchain::OtpOracleError::Protocol(format!(
+                        crate::toolchain::OtpOracleError::Protocol(format!(
                             "unexpected exception class `{other}`"
                         )),
                     ));
@@ -432,7 +432,7 @@ fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
         )
     })
     .map_err(|err| {
-        TestVmError::Oracle(dreamvm_test_toolchain::OtpOracleError::Protocol(format!(
+        TestVmError::Oracle(crate::toolchain::OtpOracleError::Protocol(format!(
             "encode argument to ETF: {err:?}"
         )))
     })
@@ -449,7 +449,7 @@ fn etf_to_owned_term(bytes: &[u8]) -> Result<OwnedTerm, TestVmError> {
         EtfDecodeOpts::default(),
     )
     .map_err(|err| {
-        TestVmError::Oracle(dreamvm_test_toolchain::OtpOracleError::Protocol(format!(
+        TestVmError::Oracle(crate::toolchain::OtpOracleError::Protocol(format!(
             "decode oracle ETF reply: {err:?}"
         )))
     })?;

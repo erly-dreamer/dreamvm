@@ -16,7 +16,7 @@ use support::{
 const BOUND: Duration = Duration::from_secs(30);
 
 fn pinned_gleam() -> Option<PathBuf> {
-    dreamvm_test_toolchain::gleam_executable().ok()
+    dreamvm_test::toolchain::gleam_executable().ok()
 }
 
 #[test]

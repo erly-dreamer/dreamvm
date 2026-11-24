@@ -1,7 +1,7 @@
 [provenance]
 otp_version = "29.1.2"
 generated_at = "2026-07-13T00:00:00Z"
-xtask_command = "mise exec -- erl -noshell -boot no_dot_erlang -pa crates/dreamvm-test-fixtures/fixtures -eval 'io:format(\"~p~n\", [[factorial:fact(N) || N <- [0,5,10,20]]]), halt(0).'"
+xtask_command = "mise exec -- erl -noshell -boot no_dot_erlang -pa crates/dreamvm-test-support/fixtures -eval 'io:format(\"~p~n\", [[factorial:fact(N) || N <- [0,5,10,20]]]), halt(0).'"
 
 [[entries]]
 name = "fact_0"

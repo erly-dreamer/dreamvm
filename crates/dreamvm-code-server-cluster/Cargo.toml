@@ -17,8 +17,8 @@ num-traits = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 
 [lints]
 workspace = true

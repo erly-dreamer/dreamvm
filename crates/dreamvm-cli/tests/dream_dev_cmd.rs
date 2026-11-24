@@ -24,7 +24,7 @@ use dreamvm_cli::dev_cmd::{
 use dreamvm_dev_reload::DevCompileDiagnostic;
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
-use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use erly_symbols::Atom;
 
 #[test]

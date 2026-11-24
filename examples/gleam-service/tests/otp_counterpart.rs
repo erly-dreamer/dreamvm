@@ -2,7 +2,7 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn gleam_service_state_and_application_shutdown_match_otp() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().unwrap();
     let ebin = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/otp/gleam_counter_otp.erl");
     let compiled = Command::new("timeout")

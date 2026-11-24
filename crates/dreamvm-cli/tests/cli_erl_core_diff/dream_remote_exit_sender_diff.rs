@@ -27,7 +27,7 @@
 //! runs each arm in its own trapping process and reports only whether each
 //! sender is the expected remote pid, never a pid itself.
 
-use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;

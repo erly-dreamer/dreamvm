@@ -39,8 +39,6 @@
 //!   `LiveVm::boot_test_otp`).
 //! - `elixir`: discovered OTP and Elixir code path (`Vm::boot_test_elixir` /
 //!   `LiveVm::boot_test_elixir`).
-//! - `embedded_otp` / `embedded_elixir`: hermetic embedded archive constructors
-//!   (when enabled by the consumer's `dreamvm-test` features).
 //! - `sim`, `schedulers = N`, `seeds = K`: deterministic multi-seed execution
 //!   on `&mut SimVm`. Return `()` for assertion-only bodies, any
 //!   `T: PartialEq + Debug` to assert cross-seed value equality, or
@@ -85,8 +83,6 @@ const DEFAULT_SIM_SEEDS: usize = 4;
 /// - `#[dreamvm_test::test]` on `&mut Vm`, `&mut LiveVm`, or `&mut SimVm`
 /// - `#[dreamvm_test::test(otp)]` on `&mut Vm` or `&mut LiveVm`
 /// - `#[dreamvm_test::test(elixir)]` on `&mut Vm` or `&mut LiveVm`
-/// - `#[dreamvm_test::test(embedded_otp)]` / `#[dreamvm_test::test(embedded_elixir)]`
-///   on `&mut Vm` or `&mut LiveVm`
 /// - `#[dreamvm_test::test(sim)]`, `#[dreamvm_test::test(sim, schedulers = N, seeds = K)]`
 ///   (or `schedulers = N` / `seeds = K` directly) on `&mut SimVm`
 ///
@@ -105,8 +101,6 @@ pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
 enum EnvMode {
     Otp,
     Elixir,
-    EmbeddedOtp,
-    EmbeddedElixir,
     Sim,
 }
 
@@ -163,16 +157,13 @@ impl Parse for TestArgItem {
             let mode = match name.as_str() {
                 "otp" => EnvMode::Otp,
                 "elixir" => EnvMode::Elixir,
-                "embedded_otp" => EnvMode::EmbeddedOtp,
-                "embedded_elixir" => EnvMode::EmbeddedElixir,
                 "sim" => EnvMode::Sim,
                 _ => {
                     return Err(syn::Error::new(
                         ident.span(),
                         format!(
                             "unknown #[dreamvm_test::test] option `{name}`; expected one of \
-                             `otp`, `elixir`, `embedded_otp`, `embedded_elixir`, `sim`, \
-                             `schedulers = N`, or `seeds = K`"
+                             `otp`, `elixir`, `sim`, `schedulers = N`, or `seeds = K`"
                         ),
                     ));
                 }
@@ -305,8 +296,6 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
                 None => quote! { boot_test },
                 Some((EnvMode::Otp, _)) => quote! { boot_test_otp },
                 Some((EnvMode::Elixir, _)) => quote! { boot_test_elixir },
-                Some((EnvMode::EmbeddedOtp, _)) => quote! { boot_test_embedded_otp },
-                Some((EnvMode::EmbeddedElixir, _)) => quote! { boot_test_embedded_elixir },
                 Some((EnvMode::Sim, span)) => {
                     return Err(syn::Error::new(
                         span,
@@ -476,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn expands_otp_elixir_and_embedded_modes_for_vm_and_live_vm() {
+    fn expands_otp_and_elixir_modes_for_vm_and_live_vm() {
         let cases: &[(TestArgs, ItemFn, &str)] = &[
             (
                 parse_quote!(otp),
@@ -495,24 +484,6 @@ mod tests {
                     }
                 ),
                 "LiveVm :: boot_test_elixir",
-            ),
-            (
-                parse_quote!(embedded_otp),
-                parse_quote!(
-                    fn t(vm: &mut Vm) {
-                        let _ = vm;
-                    }
-                ),
-                "Vm :: boot_test_embedded_otp",
-            ),
-            (
-                parse_quote!(embedded_elixir),
-                parse_quote!(
-                    fn t(vm: &mut LiveVm) {
-                        let _ = vm;
-                    }
-                ),
-                "LiveVm :: boot_test_embedded_elixir",
             ),
         ];
         for (args, item, expected) in cases {

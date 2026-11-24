@@ -369,7 +369,7 @@ fn daemon_start_reports_readiness_after_the_application_starts() {
     );
     let entered = work.join("entered");
 
-    let probe = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port());
+    let probe = format!("127.0.0.1:{}", dreamvm_test::toolchain::free_port());
     let mut cmd = Command::new(support::dream_bin());
     cmd.args([
         "daemon",
@@ -454,7 +454,7 @@ fn daemon_boots_then_shuts_down_cleanly_on_sigterm() {
     // No node name -> non-distributed mode: boots the substrate and idles until
     // signalled, with no EPMD dependency (keeps the test hermetic). The seeders
     // and config resolution still run on this path.
-    let probe = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port());
+    let probe = format!("127.0.0.1:{}", dreamvm_test::toolchain::free_port());
     let mut child = Command::new(&bin)
         .args(["daemon", "--healthz-addr", &probe])
         .stdout(Stdio::piped())
@@ -737,7 +737,7 @@ fn daemon_sync_nodes_optional_unreachable_boots_cleanly() {
     );
 
     let node_name = format!("dream_syncopt{}@127.0.0.1", std::process::id());
-    let probe = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port());
+    let probe = format!("127.0.0.1:{}", dreamvm_test::toolchain::free_port());
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args([
@@ -961,8 +961,8 @@ fn kernel_less_named_daemons_connect_to_each_other() {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
-    let epmd_port = dreamvm_test_toolchain::free_port();
-    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, epmd_port)
+    let epmd_port = dreamvm_test::toolchain::free_port();
+    let _epmd = dreamvm_test::toolchain::SpawnedEpmd::start(&otp_root, epmd_port)
         .expect("start private epmd");
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let pid = std::process::id();
@@ -973,7 +973,7 @@ fn kernel_less_named_daemons_connect_to_each_other() {
     let mut daemons: Vec<_> = names
         .iter()
         .map(|name| {
-            let probe = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port());
+            let probe = format!("127.0.0.1:{}", dreamvm_test::toolchain::free_port());
             let child = Command::new(&bin)
                 .args(["daemon", "--name", name, "--cookie", "klesscookie"])
                 .args(["--healthz-addr", &probe])
@@ -1020,7 +1020,7 @@ fn kernel_less_named_daemons_connect_to_each_other() {
 /// `dream.toml [code] paths` reach OTP's code server, below the command line's `-pa`.
 #[test]
 fn dream_toml_code_paths_reach_the_code_server_below_pa() {
-    let beam = dreamvm_test_fixtures::fixture_bytes("process_edge_parity_probe");
+    let beam = dreamvm_test_support::fixtures::fixture_bytes("process_edge_parity_probe");
     let toml_dir = support::tempdir("toml-code-path");
     let pa_dir = support::tempdir("pa-code-path");
     for dir in [&toml_dir, &pa_dir] {

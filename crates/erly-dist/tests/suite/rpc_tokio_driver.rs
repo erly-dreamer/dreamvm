@@ -18,7 +18,10 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use erly_dist::tokio::rpc::{
+use dreamvm_test_support::otp_harness::mock::atom;
+use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
+use erly_etf::Term;
+use erly_rpc_tokio::{
     AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, DriverConfig, ProactiveCancel, StepResult,
     drive_loop,
 };
@@ -182,9 +185,9 @@ async fn closed_event_drains_all_wakers() {
 
 #[tokio::test]
 async fn closed_event_carries_real_reason() {
-    use erly_dist::NodeDownReason;
-    use erly_dist::tokio::rpc::ClosedReason;
-    use erly_otp_harness::mock_async::MockAsyncAdapter;
+    use dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter;
+    use erly_erldist::NodeDownReason;
+    use erly_rpc_tokio::ClosedReason;
 
     // The peer closes on the first poll with NetTickTimeout; the waker should
     // receive that reason, not the ConnectionClosed default.
@@ -221,7 +224,7 @@ async fn closed_event_carries_real_reason() {
 
 #[tokio::test]
 async fn reply_wins_over_simultaneous_close() {
-    use erly_otp_harness::mock_async::MockAsyncAdapter;
+    use dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter;
 
     // replies_then_drop: the call's reply is delivered, then the next poll
     // emits Closed. The reply must win.
@@ -383,8 +386,10 @@ async fn async_client_run_rpc_returns_reply() {
         }
     }
     impl std::error::Error for TestError {}
-    impl From<DriveError<erly_otp_harness::mock_async::MockAsyncError>> for TestError {
-        fn from(e: DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self {
+    impl From<DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>> for TestError {
+        fn from(
+            e: DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>,
+        ) -> Self {
             TestError(format!("{e:?}"))
         }
     }
@@ -424,8 +429,10 @@ async fn async_client_try_rpc_cast_queues_legacy_rex_cast() {
         }
     }
     impl std::error::Error for TestError {}
-    impl From<DriveError<erly_otp_harness::mock_async::MockAsyncError>> for TestError {
-        fn from(error: DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self {
+    impl From<DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>> for TestError {
+        fn from(
+            error: DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>,
+        ) -> Self {
             Self(format!("{error:?}"))
         }
     }
@@ -483,8 +490,10 @@ async fn async_client_timeout_returns_drive_error() {
         }
     }
     impl std::error::Error for TestError {}
-    impl From<DriveError<erly_otp_harness::mock_async::MockAsyncError>> for TestError {
-        fn from(e: DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self {
+    impl From<DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>> for TestError {
+        fn from(
+            e: DriveError<dreamvm_test_support::otp_harness::mock_async::MockAsyncError>,
+        ) -> Self {
             TestError(format!("{e:?}"))
         }
     }
@@ -522,9 +531,9 @@ async fn async_client_timeout_returns_drive_error() {
 
 #[tokio::test]
 async fn driver_panic_produces_driver_gone() {
-    use erly_dist::rpc::RpcEnvelope;
-    use erly_dist::tokio::rpc::AsyncClient;
-    use erly_otp_harness::mock_async::MockAsyncError;
+    use dreamvm_test_support::otp_harness::mock_async::MockAsyncError;
+    use erly_rpc::RpcEnvelope;
+    use erly_rpc_tokio::AsyncClient;
 
     #[derive(Debug)]
     struct TestError(String);
@@ -579,11 +588,13 @@ mod stalled_peer {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use erly_dist::tokio::rpc::{AsyncRpcDriver, StepResult};
-    use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason};
+    use dreamvm_test_support::otp_harness::mock::atom;
+    use dreamvm_test_support::otp_harness::mock_async::{MockAsyncError, mock_rpc};
+    use erly_erldist::{
+        AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, NodeDownReason,
+    };
     use erly_etf::Term;
-    use erly_otp_harness::mock::atom;
-    use erly_otp_harness::mock_async::{MockAsyncError, mock_rpc};
+    use erly_rpc_tokio::{AsyncRpcDriver, StepResult};
     use tokio::sync::oneshot;
 
     /// A peer that has stopped reading: the socket accepts nothing, so

@@ -95,7 +95,7 @@ fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String
 fn run_elixir_sanity_check() -> Option<String> {
     // Absolute path: DREAM ships its own `elixir` entry, and this is the
     // reference side of a differential.
-    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().ok()?;
+    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().ok()?;
     let out = Command::new(elixir.executable("elixir").ok()?)
         .args([
             "-e",

@@ -86,7 +86,7 @@ DREAM_BIN="${DREAM_CLI_BIN:-$DEFAULT_TARGET_DIR/release/dreamvm}"
 
 [ -d "$FIXTURE_ROOT" ] || fail "plug_bandit fixture not found: $FIXTURE_ROOT"
 
-FACTORIAL_BEAM="$ROOT/crates/dreamvm-test-fixtures/fixtures/factorial.beam"
+FACTORIAL_BEAM="$ROOT/crates/dreamvm-test-support/fixtures/factorial.beam"
 [ -f "$FACTORIAL_BEAM" ] || fail "factorial.beam fixture not found: $FACTORIAL_BEAM"
 
 VM_OPTIONS="+fnu +S ${SCHEDULERS}:${SCHEDULERS}"

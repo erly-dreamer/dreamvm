@@ -2678,7 +2678,7 @@ pub trait AdapterWaker: Send + Sync {
 /// implementations live in the I/O adapter crates:
 /// `erly-erldist-blocking::DistConnection` (plaintext TCP) and
 /// `erly-erldist-tls-blocking::TlsDistConnection` (rustls). Test mocks
-/// (e.g. `erly_otp_harness::mock::MockAdapter`) implement the trait
+/// (e.g. `dreamvm_test_support::otp_harness::mock::MockAdapter`) implement the trait
 /// directly so unit tests do not need real sockets.
 ///
 /// # Closure contract

@@ -656,7 +656,7 @@ class PerfProcessDensityTest(unittest.TestCase):
 
     def test_fixture_uses_exact_count_topology_and_park_proofs(self) -> None:
         source = (
-            HARNESS.ROOT / "crates/dreamvm-test-fixtures/sources/spawn_idle.erl"
+            HARNESS.ROOT / "crates/dreamvm-test-support/sources/spawn_idle.erl"
         ).read_text(encoding="ascii")
         executable = "\n".join(
             line for line in source.splitlines() if not line.lstrip().startswith("%%")

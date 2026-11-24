@@ -71,7 +71,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPS="${REPS:-7}"
 WARMUP="${WARMUP:-1}"
 BAR="${BAR:-1.5}"
-FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-fixtures/fixtures}"
+FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-support/fixtures}"
 
 # ---------------------------------------------------------------------------
 # Tooling preflight.

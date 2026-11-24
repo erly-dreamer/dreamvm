@@ -5,7 +5,7 @@
 
 use std::io;
 
-use erly_file::PosixError;
+use erly_inspect::file::PosixError;
 
 /// Convert a `std::io::Error` to the closest `PosixError`.
 ///

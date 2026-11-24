@@ -97,7 +97,9 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
     };
     let input = support::tempfile("maps-original-input", ".etf", []);
     let mut script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
-    script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
+    script.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
+        "maps_yielding",
+    ));
     let script = support::executable_tempfile("maps-yielding", ".escript", script);
     let run = |leg: &str, wall: std::time::Duration, command: &mut Command| {
         let output = support::output_bounded(command, wall);
@@ -148,7 +150,9 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
     };
     let input = support::tempfile(&format!("maps-schedule-{operation}"), ".etf", []);
     let mut prep_script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
-    prep_script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
+    prep_script.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
+        "maps_yielding",
+    ));
     let prep_script = support::executable_tempfile("maps-yielding", ".escript", prep_script);
     let observer = support::executable_tempfile("maps-observer", ".escript", OBSERVER_ESCRIPT);
     let run = |leg: &str, wall: std::time::Duration, command: &mut Command| {

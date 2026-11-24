@@ -25,7 +25,7 @@ fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
     let erl_path = dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, erl_src).unwrap();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
@@ -41,7 +41,7 @@ fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
 }
 
 fn eval_otp_oracle(code_paths: &[&Path], expr: &str) -> i64 {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

@@ -55,7 +55,7 @@ fn dream_socket_option_table_matches_otp() {
     let script = dir.join("driver.escript");
     // Both engines load this exact pinned BEAM body without compiling source.
     let mut bytes = b"#!/usr/bin/env escript\n%%\n%%! -noshell +S 2\n".to_vec();
-    bytes.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+    bytes.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
         "dream_socket_option_table_probe",
     ));
     std::fs::write(&script, bytes).expect("write compiled option table driver");

@@ -41,7 +41,7 @@
 //!   % [180,120,60]
 
 use dreamvm::{CodePath, Vm};
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
@@ -54,11 +54,14 @@ fn nested_foldl_inner_outer_both_complete() {
     ));
 
     // lists.beam is needed for lists:foreach/2 used in table setup.
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"), "lists")
-        .expect("otp/lists must load");
+    vm.load_bytes(
+        dreamvm_test_support::fixtures::fixture_bytes("otp/lists"),
+        "lists",
+    )
+    .expect("otp/lists must load");
 
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("nested_ho_bif_test"),
+        dreamvm_test_support::fixtures::fixture_bytes("nested_ho_bif_test"),
         "nested_ho_bif_test",
     )
     .expect("nested_ho_bif_test.beam must load");
@@ -89,10 +92,13 @@ fn foldr_uses_the_selected_parked_call_fun_continuation() {
         otp.ebin_dirs().expect("OTP ebin directories"),
     ));
 
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"), "lists")
-        .expect("otp/lists must load");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("nested_ho_bif_test"),
+        dreamvm_test_support::fixtures::fixture_bytes("otp/lists"),
+        "lists",
+    )
+    .expect("otp/lists must load");
+    vm.load_bytes(
+        dreamvm_test_support::fixtures::fixture_bytes("nested_ho_bif_test"),
         "nested_ho_bif_test",
     )
     .expect("nested_ho_bif_test.beam must load");

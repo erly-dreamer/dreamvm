@@ -247,7 +247,7 @@ resource_leaked_count(Label) ->
     dreamvm_native:resource_info(Label).
 "#;
 
-fn compile_probe(otp: &dreamvm_test_toolchain::OtpInstallation) -> Vec<u8> {
+fn compile_probe(otp: &dreamvm_test::toolchain::OtpInstallation) -> Vec<u8> {
     let dir = tempfile::tempdir().expect("tempdir");
     let erl_path = dir.path().join("dbg1_probe.erl");
     std::fs::write(&erl_path, PROBE_ERL).expect("write erl");
@@ -269,7 +269,7 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         dreamvm_alloc::is_global_observed(),
         "test binary installs dreamvm_alloc::Allocator as #[global_allocator]"
     );
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let beam = compile_probe(&otp);
     let vm = Vm::start_blocking(
         VmConfig::new()

@@ -22,7 +22,7 @@ use dreamvm_ets::core_rehost::{
     CoreEtsOwnerTransfer, CoreEtsRegistry, TableType, bind_core_ets_registry,
     with_active_core_ets_registry,
 };
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 static TEST_MEM_RWLOCK: RwLock<()> = RwLock::new(());
 

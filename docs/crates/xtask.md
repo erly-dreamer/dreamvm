@@ -563,7 +563,7 @@ it, and closing that would need `PR_SET_PDEATHSIG` through an `unsafe`
   (`dreamvm-bif-lists`, `-maps`, `-asn1`, `-jiffy`): linked so the registry
   integrity checks walk the `CoreBifRegistration` inventory alongside source
   AST `#[bif]` scanning.
-- `dreamvm-test-toolchain`: resolve pinned OTP, Elixir, and Gleam toolchain
+- `dreamvm-test` (`default-features = false`): resolve pinned OTP, Elixir, and Gleam toolchain
   installations for oracle verification, fixture generation, and preflight.
 - `erly-beam`: parse, chunk-rewrite, and re-emit `.beam` fixtures in
   `normalize-fixture-paths`.

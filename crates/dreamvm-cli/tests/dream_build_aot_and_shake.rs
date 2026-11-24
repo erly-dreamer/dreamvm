@@ -24,7 +24,7 @@ fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str) {
     std::fs::create_dir_all(ebin_dir).unwrap();
     let erl_path = src_dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).unwrap();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     let erlc = otp.executable("erlc").expect("erlc executable");
     let status = Command::new(erlc)
@@ -117,7 +117,7 @@ unused() -> <<"unreachable_dead_module_payload">>.
     )
     .unwrap();
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().unwrap();
     let erl = otp.executable("erl").unwrap();
     let otp_out = Command::new(erl)
         .args([

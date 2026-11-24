@@ -22,9 +22,9 @@ fn mail_from_on_load_leaves_the_loading_call_waiting_for_its_answer() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("code_load_caller_mail");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("code_load_caller_mail");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
-    let target = dreamvm_test_fixtures::fixture_path("code_load_caller_mail_target");
+    let target = dreamvm_test_support::fixtures::fixture_path("code_load_caller_mail_target");
     let probe = format!(
         "ok = logger:set_primary_config(level, none), \
          {{ok, Bin}} = file:read_file({:?}), \

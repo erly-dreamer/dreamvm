@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dreamvm_acceptance::https as tls_client;
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_acceptance::ws::{WsClient, WsOpcode, open_tls};
-use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
+use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 use serde_json::{Value, json};
 
 mod host_contract;

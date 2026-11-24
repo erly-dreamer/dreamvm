@@ -76,7 +76,7 @@ fn compare_module_entry(module: &str, entry: &str, eval: &str) {
     let directory = support::tempdir("erts-debug-surface");
     std::fs::write(
         directory.join(format!("{MODULE}.beam")),
-        dreamvm_test_fixtures::fixture_bytes(MODULE),
+        dreamvm_test_support::fixtures::fixture_bytes(MODULE),
     )
     .expect("stage the committed erts_debug_surface fixture");
     if module == NORMALIZED_MODULE {

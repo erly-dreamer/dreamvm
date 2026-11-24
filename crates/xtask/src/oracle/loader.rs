@@ -24,7 +24,7 @@ use super::{
 };
 
 const LOADER_ORACLE_REL: &str = "crates/dreamvm-core-code/tests/oracles/loader_oracle.toml";
-const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
+const FIXTURES_REL: &str = "crates/dreamvm-test-support/fixtures";
 const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "factorial",

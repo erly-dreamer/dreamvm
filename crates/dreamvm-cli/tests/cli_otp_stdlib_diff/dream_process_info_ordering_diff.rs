@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(20);
 
@@ -74,7 +74,7 @@ fn cross_process_info_is_signal_ordered_like_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("process_info_ordering");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("process_info_ordering");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
     for schedulers in ["1", "4"] {

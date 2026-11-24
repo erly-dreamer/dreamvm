@@ -61,7 +61,7 @@ use std::path::Path;
 const ORACLE_REL: &str = "crates/dreamvm-core-jit/tests/oracles/trace_oracle.toml";
 
 /// The fixtures directory holding the committed `.beam` files the escript loads.
-const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
+const FIXTURES_REL: &str = "crates/dreamvm-test-support/fixtures";
 
 /// Capture the trace-scenario sequences from the pinned OTP and compare them
 /// against the committed trace oracle TOML.

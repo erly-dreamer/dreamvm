@@ -67,17 +67,19 @@ mod selected_value;
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
     vm.load_bytes(
-        dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
+        dreamvm_test_support::fixtures::otp_fixture_bytes("lists")
+            .expect("otp/lists fixture present"),
         "lists",
     )
     .expect("otp/lists must load");
     vm.load_bytes(
-        dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        dreamvm_test_support::fixtures::otp_fixture_bytes("maps")
+            .expect("otp/maps fixture present"),
         "maps",
     )
     .expect("otp/maps must load");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("ho_bif_oracle"),
+        dreamvm_test_support::fixtures::fixture_bytes("ho_bif_oracle"),
         "ho_bif_oracle",
     )
     .expect("ho_bif_oracle.beam must load");
@@ -654,17 +656,19 @@ fn maps_iterator2_fun_keys() {
 fn build_vm_ext() -> Vm {
     let mut vm = Vm::new();
     vm.load_bytes(
-        dreamvm_test_fixtures::otp_fixture_bytes("lists").expect("otp/lists fixture present"),
+        dreamvm_test_support::fixtures::otp_fixture_bytes("lists")
+            .expect("otp/lists fixture present"),
         "lists",
     )
     .expect("otp/lists must load");
     vm.load_bytes(
-        dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        dreamvm_test_support::fixtures::otp_fixture_bytes("maps")
+            .expect("otp/maps fixture present"),
         "maps",
     )
     .expect("otp/maps must load");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("ho_bif_oracle_ext"),
+        dreamvm_test_support::fixtures::fixture_bytes("ho_bif_oracle_ext"),
         "ho_bif_oracle_ext",
     )
     .expect("ho_bif_oracle_ext.beam must load");

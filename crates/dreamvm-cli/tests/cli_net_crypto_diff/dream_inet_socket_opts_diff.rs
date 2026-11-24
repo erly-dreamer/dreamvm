@@ -18,7 +18,7 @@ use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 /// Wrap the committed BEAM driver in the standard executable escript header.
 fn write_driver() -> TempFile {
     let mut bytes = b"#!/usr/bin/env escript\n%%\n%%! -noshell\n".to_vec();
-    bytes.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+    bytes.extend_from_slice(dreamvm_test_support::fixtures::fixture_bytes(
         "dream_inet_socket_opts_probe",
     ));
     executable_tempfile("inet-sockopts", ".escript", bytes)

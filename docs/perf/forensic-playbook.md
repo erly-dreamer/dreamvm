@@ -142,7 +142,7 @@ comparison with `llvm-objdump -d --demangle` and Cranelift lowering in
   clock initialization in `dreamvm-timer` can fault under Valgrind emulation and
   leave `vgcore.*` files behind. Prefer hardware `perf record` and scripted
   `gdb` allocation censuses.
-- **OTP `erl -pa "$FIXTURES"` startup crash:** `crates/dreamvm-test-fixtures/fixtures`
+- **OTP `erl -pa "$FIXTURES"` startup crash:** `crates/dreamvm-test-support/fixtures`
   contains test modules (such as `global.beam`) whose names collide with OTP
   `kernel` modules. Always pass `-pz "$FIXTURES"` (append to code path), never
   `-pa`, when invoking `erl`.

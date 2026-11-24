@@ -7,7 +7,7 @@ use serde_json::Value;
 
 #[test]
 fn dream_test_sim_cli_seeds_shrink_and_cbor_replay() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     let erl_src = tmp.path().join("cli_sim_suite.erl");

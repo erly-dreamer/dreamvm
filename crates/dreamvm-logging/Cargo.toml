@@ -30,8 +30,8 @@ erly-crashdump = { workspace = true, default-features = false, features = ["enco
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-core-actor = { workspace = true }
 dreamvm-core-exec = { workspace = true }
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
+dreamvm-test-support = { path = "../dreamvm-test-support" }
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 erly-crashdump = { workspace = true, features = ["reader", "encode"] }
 toml = { workspace = true }
 

@@ -37,17 +37,18 @@ mod selected_value;
 fn load_pair() -> Vm {
     let mut vm = Vm::new();
     vm.load_bytes(
-        dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
+        dreamvm_test_support::fixtures::otp_fixture_bytes("maps")
+            .expect("otp/maps fixture present"),
         "maps",
     )
     .expect("load OTP maps wrapper");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("cross_module_ho_fun_callee"),
+        dreamvm_test_support::fixtures::fixture_bytes("cross_module_ho_fun_callee"),
         "cross_module_ho_fun_callee",
     )
     .expect("load callee");
     vm.load_bytes(
-        dreamvm_test_fixtures::fixture_bytes("cross_module_ho_fun_caller"),
+        dreamvm_test_support::fixtures::fixture_bytes("cross_module_ho_fun_caller"),
         "cross_module_ho_fun_caller",
     )
     .expect("load caller");

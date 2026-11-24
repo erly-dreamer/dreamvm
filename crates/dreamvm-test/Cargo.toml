@@ -3,56 +3,56 @@ name = "dreamvm-test"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Test BEAM modules and native services inside an embedded DREAM VM"
 
 [features]
-# Default-off so SDK consumers and examples never pull embedded archives unless
-# explicitly requested.
-default = []
-# Provide hermetic zero-disk-install OTP code paths via `Vm::with_embedded_otp`
-# and `#[dreamvm_test::test(embedded_otp)]`.
-embedded-otp = ["dep:dreamvm-embedded-bundles", "dreamvm-embedded-bundles/embedded-otp"]
-# Provide hermetic zero-disk-install OTP + Elixir code paths via
-# `Vm::with_embedded_elixir` and `#[dreamvm_test::test(embedded_elixir)]`.
-embedded-elixir = ["embedded-otp", "dreamvm-embedded-bundles/embedded-elixir"]
+default = ["runtime"]
+runtime = [
+    "dep:dreamvm",
+    "dep:dreamvm-core-word",
+    "dep:dreamvm-core-heap",
+    "dep:dreamvm-core-actor",
+    "dep:dreamvm-core-code",
+    "dep:dreamvm-nif",
+    "dep:dreamvm-resources",
+    "dep:dreamvm-test-macro",
+    "dep:dreamvm-host-runtime",
+    "dep:dreamvm-node",
+    "dep:dreamvm-logging",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
 
 [dependencies]
-# The core VM that replays committed oracles with exact portable terms.
-dreamvm = { path = "../dreamvm", default-features = false }
-dreamvm-core-word = { workspace = true }
-dreamvm-core-heap = { workspace = true }
-dreamvm-core-actor = { workspace = true }
-dreamvm-core-code = { workspace = true }
-dreamvm-embedded-bundles = { workspace = true, optional = true }
-# The production codec. Re-exporting its traits lets a test use the same term
-# boundary without adding the component crate separately.
-dreamvm-nif = { path = "../dreamvm-nif" }
-dreamvm-resources = { path = "../dreamvm-resources" }
-# The `#[dreamvm_test::test]` attribute (re-exported as `dreamvm_test::test`).
-dreamvm-test-macro = { path = "../dreamvm-test-macro" }
-# Owns the committed-oracle format, term parser, and assertion behavior.
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
-# Shared OTP discovery is a leaf so low-level crates can use the same rule
-# without depending back on this facade.
-dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-# The embedded runtime, node handle, typed services, and native processes that
-# `Vm` and `LiveVm` drive. Test-support crates are excluded from the production
-# layer graph.
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-# The in-process cluster substrate (LocalCluster + member kill/restart) that
-# `TestCluster` wraps. dreamvm-test is a layer-excluded test facade, so this
-# dependency on the node coordinator does not violate the layer graph.
-dreamvm-node = { path = "../dreamvm-node" }
+# Always-on sans-VM toolchain discovery and oracle/term-notation harness.
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+num-bigint = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
+
+# Optional embedded VM runtime surface (`feature = "runtime"`, default on).
+dreamvm = { path = "../dreamvm", default-features = false, optional = true }
+dreamvm-core-actor = { workspace = true, optional = true }
+dreamvm-core-code = { workspace = true, optional = true }
+dreamvm-core-heap = { workspace = true, optional = true }
+dreamvm-core-word = { workspace = true, optional = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", optional = true }
+dreamvm-logging = { path = "../dreamvm-logging", optional = true }
+dreamvm-nif = { path = "../dreamvm-nif", optional = true }
+dreamvm-node = { path = "../dreamvm-node", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", optional = true }
+dreamvm-test-macro = { path = "../dreamvm-test-macro", optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Committed .beam bytes (factorial, arith, ...) for the crate's own tests.
-dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-# Cluster tests drive the async `TestCluster` surface.
+dreamvm-test-support = { path = "../dreamvm-test-support" }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 zip = { workspace = true }
 

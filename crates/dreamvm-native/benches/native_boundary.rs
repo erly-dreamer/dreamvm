@@ -573,8 +573,8 @@ mod same_pid_apply {
                 VmConfig::new()
                     .schedulers(1)
                     .thread_ceiling(1)
-                    .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(IDENTITY))
-                    .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(MAILBOX)),
+                    .with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(IDENTITY))
+                    .with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(MAILBOX)),
             )
             .expect("apply benchmark VM starts");
             // Isolated eval checks the loaded modules only during untimed setup.

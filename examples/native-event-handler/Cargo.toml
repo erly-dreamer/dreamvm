@@ -12,5 +12,5 @@ dreamvm-native = { path = "../../crates/dreamvm-native" }
 
 [dev-dependencies]
 tempfile = "3"
-dreamvm-test-fixtures = { path = "../../crates/dreamvm-test-fixtures" }
-dreamvm-test-toolchain = { path = "../../crates/dreamvm-test-toolchain" }
+dreamvm-test-support = { path = "../../crates/dreamvm-test-support" }
+dreamvm-test = { path = "../../crates/dreamvm-test", default-features = false }

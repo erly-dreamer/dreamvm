@@ -43,7 +43,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-fixtures/fixtures}"
+FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-support/fixtures}"
 ROUNDS="${ROUNDS:-60}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-300}"
 # Ladder capped at 2000 rows: via_wrapper(N) holds an N-entry dict + N-element

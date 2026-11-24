@@ -107,7 +107,7 @@ fn trace_profile_validation_and_publication_match_otp() {
     let directory = support::tempdir("trace-profile-diff");
     std::fs::write(
         directory.join("dream_trace_pattern_profile_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dream_trace_pattern_profile_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("dream_trace_pattern_profile_probe"),
     )
     .expect("stage committed trace-profile probe");
 

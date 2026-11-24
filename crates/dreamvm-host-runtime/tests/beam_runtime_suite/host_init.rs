@@ -9,7 +9,7 @@ use erly_symbols::Atom;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn boot(config: VmConfig) -> Vm {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(config.library_dir(otp.root().join("lib"))).expect("VM boots")
 }
 
@@ -114,7 +114,7 @@ fn an_unconfigured_vm_answers_like_erl_with_no_arguments() {
         vec!["root", "bindir", "progname", "user"]
     };
     assert_eq!(flags, expected);
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let (tag, root): (Atom, Vec<Vec<Vec<i64>>>) =
         init(&vm, "get_argument", &[OwnedTerm::from_atom(atom("root"))]);
     assert_eq!(tag, atom("ok"));
@@ -170,7 +170,7 @@ run() ->
 
 #[test]
 fn stalled_booted_application_shutdown_reports_timed_out() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))

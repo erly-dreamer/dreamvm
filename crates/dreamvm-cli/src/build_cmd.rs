@@ -5505,12 +5505,12 @@ mod tests {
         .expect("write .app");
         std::fs::write(
             app_root.join("ebin/factorial.beam"),
-            dreamvm_test_fixtures::fixture_bytes("factorial"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
         )
         .expect("write factorial.beam");
         std::fs::write(
             app_root.join("ebin/arith.beam"),
-            dreamvm_test_fixtures::fixture_bytes("arith"),
+            dreamvm_test_support::fixtures::fixture_bytes("arith"),
         )
         .expect("write arith.beam");
 

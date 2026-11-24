@@ -34,7 +34,7 @@
 //! The observable is definitionally the same `noconnection` link-exit that
 //! `erts_do_net_exits` delivers on ANY connection loss, so it reuses the
 //! committed C BEAM oracle
-//! `crates/dreamvm-test-fixtures/fixtures/dist_exit_link/exit_link.oracle`'s
+//! `crates/dreamvm-test-support/fixtures/dist_exit_link/exit_link.oracle`'s
 //! `nodedown` step (`noconnection`). The test asserts DREAM's live
 //! disconnect_node observable equals that oracle atom.
 //!
@@ -72,7 +72,7 @@ const COOKIE: &str = "discnodecookie";
 fn build_drv_ebin(dir: &Path) -> PathBuf {
     let ebin = dir.join("drv").join("ebin");
     std::fs::create_dir_all(&ebin).expect("create drv ebin");
-    let bytes = dreamvm_test_fixtures::fixture_bytes("dist_exit_link_drv");
+    let bytes = dreamvm_test_support::fixtures::fixture_bytes("dist_exit_link_drv");
     std::fs::write(ebin.join("dist_exit_link_drv.beam"), bytes).expect("write driver .beam");
     ebin
 }

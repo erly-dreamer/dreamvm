@@ -86,7 +86,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
     let config = VmConfig::new();
     #[cfg(feature = "beam")]
     let config = if mixed {
-        config.with_beam_bytes(dreamvm_test_fixtures::fixture_bytes(
+        config.with_beam_bytes(dreamvm_test_support::fixtures::fixture_bytes(
             "convergence_apply_identity",
         ))
     } else {

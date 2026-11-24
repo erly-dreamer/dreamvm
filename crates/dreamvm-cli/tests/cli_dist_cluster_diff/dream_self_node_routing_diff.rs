@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::{OtpInstallation, SpawnedEpmd};
+use dreamvm_test::toolchain::{OtpInstallation, SpawnedEpmd};
 
 const WALL: Duration = Duration::from_secs(30);
 const CONNECT_EXPECTED: &str = "[{connect_self,true},\
@@ -109,7 +109,7 @@ fn assert_case(function: &str, expected: &str, otp_name: &str, dream_name: &str)
     };
     let (epmd, epmd_port) = SpawnedEpmd::start_on_free_port(&otp, 5)
         .expect("start private EPMD for self-node differential");
-    let fixture = dreamvm_test_fixtures::fixture_path("self_node_routing");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("self_node_routing");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
     let oracle = support::run_bounded(

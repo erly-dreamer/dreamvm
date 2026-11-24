@@ -123,11 +123,12 @@ async fn two_named_vms_form_a_mesh_and_deliver_across_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_named_vms_spawn_captured_closures_with_literals_across_the_mesh() {
-    let Some(otp) = dreamvm_test_toolchain::OtpInstallation::discover().ok() else {
+    let Some(otp) = dreamvm_test::toolchain::OtpInstallation::discover().ok() else {
         return;
     };
     let otp_lib = otp.root().join("lib");
-    let probe_bytes = dreamvm_test_fixtures::fixture_bytes("dist_closure_spawn_probe").to_vec();
+    let probe_bytes =
+        dreamvm_test_support::fixtures::fixture_bytes("dist_closure_spawn_probe").to_vec();
     let a = name("embedded_cls_a@127.0.0.1");
     let b = name("embedded_cls_b@127.0.0.1");
     let cluster = VmCluster::start(

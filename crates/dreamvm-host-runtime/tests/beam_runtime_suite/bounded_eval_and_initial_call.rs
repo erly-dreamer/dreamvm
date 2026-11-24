@@ -90,7 +90,7 @@ impl HandleCall<Ping> for ProbeSvc {
 }
 
 fn boot_with_probe() -> Vm {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib")))
         .expect("VM starts with OTP lib");
     vm.node()

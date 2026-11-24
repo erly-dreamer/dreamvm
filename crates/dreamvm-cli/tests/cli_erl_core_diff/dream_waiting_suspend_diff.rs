@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
 const EXPECTED: &str = "{waiting,suspended,suspended,held,true,suspended,held,suspended,held,\
@@ -95,7 +95,7 @@ fn parked_receive_suspend_matches_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
     let oracle = support::run_bounded(otp_command(&otp, fixture_dir, "run", "1:1"), WALL);
@@ -118,7 +118,7 @@ fn suspended_recipient_timer_refs_match_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let expected = "{true,true,true,true,true,suspended,true,true,delivered,true,delivered}";
     let oracle = support::run_bounded(
@@ -144,7 +144,7 @@ fn suspended_receive_remaining_duration_matches_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let expected =
         "{{held,suspended,continued,true,normal},{held,suspended,continued,true,normal}}";
@@ -171,7 +171,7 @@ fn moved_recipient_timer_refs_match_canonical_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
+    let fixture = dreamvm_test_support::fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let expected = "{true,true,true,true,delivered,true,true}";
     let oracle = support::run_bounded(

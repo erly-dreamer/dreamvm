@@ -28,7 +28,7 @@ fn run_nesting_fixture(otp_root: &std::path::Path, dream: bool, entry: &str) -> 
     let directory = support::tempdir("match-spec nesting-parity");
     std::fs::write(
         directory.join("ets_match_spec_nesting_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("ets_match_spec_nesting_probe"),
+        dreamvm_test_support::fixtures::fixture_bytes("ets_match_spec_nesting_probe"),
     )
     .expect("stage committed match-spec nesting bytecode");
     let binary = if dream {

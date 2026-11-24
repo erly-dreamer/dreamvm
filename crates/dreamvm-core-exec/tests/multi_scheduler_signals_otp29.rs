@@ -205,7 +205,7 @@ trapping_victim(Sup) ->
     let erl_path = scratch_dir.join("c11_conc_suite.erl");
     std::fs::write(&erl_path, erl_src).unwrap();
 
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");

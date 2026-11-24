@@ -41,4 +41,4 @@ fixture_dir() ->
     Script = filename:absname(escript:script_name()),
     ScriptDir = filename:dirname(Script),
     Root = filename:absname(filename:join([ScriptDir, "..", ".."])),
-    filename:join([Root, "crates", "dreamvm-test-fixtures", "fixtures"]).
+    filename:join([Root, "crates", "dreamvm-test-support", "fixtures"]).

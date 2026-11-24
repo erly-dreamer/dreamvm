@@ -58,11 +58,13 @@ impl HandleCall<Finish> for Finisher {
 }
 
 fn boot() -> Vm {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
-            .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes("typed_stop_contract").to_vec()),
+            .with_beam_bytes(
+                dreamvm_test_support::fixtures::fixture_bytes("typed_stop_contract").to_vec(),
+            ),
     )
     .expect("VM boots with OTP on the code path")
 }
@@ -170,12 +172,12 @@ impl HandleCall<FinishFor> for ReportingFinisher {
 /// Runs `contract` against the OTP reference server `reference` under pinned
 /// `erl` and returns what it printed with `~0p`.
 fn otp_reference(contract: &str) -> String {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
     // Only this module joins OTP's code path; the fixture directory shadows OTP.
     let code_dir = tempfile::tempdir().expect("scratch code directory");
     std::fs::write(
         code_dir.path().join("typed_stop_contract.beam"),
-        dreamvm_test_fixtures::fixture_bytes("typed_stop_contract"),
+        dreamvm_test_support::fixtures::fixture_bytes("typed_stop_contract"),
     )
     .expect("write the contract module");
     let oracle = std::process::Command::new(otp.executable("erl").expect("pinned erl"))

@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use dreamvm_bif_crypto::decode_otp_certificate_deep_etf;
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test::toolchain::OtpInstallation;
 use erly_etf::Term;
 use std::process::Command;
 use std::time::Duration;
@@ -82,7 +82,7 @@ fn host_deep_rsa_certificate_matches_full_pinned_otp_value() {
             eval,
         ])
         .current_dir(scratch.path());
-    let output = dreamvm_test_toolchain::output_bounded(&mut command, Duration::from_secs(25));
+    let output = dreamvm_test::toolchain::output_bounded(&mut command, Duration::from_secs(25));
     assert!(
         output.status.success(),
         "OTP status={:?}\nstdout={}\nstderr={}",
