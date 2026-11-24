@@ -59,6 +59,7 @@ use dreamvm_core_word::{
     RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 #[cfg(any(feature = "beam-core", feature = "fiber"))]
+#[allow(unused_imports)]
 use dreamvm_core_word::{ATOM_FALSE, ATOM_NORMAL, ATOM_TRUE};
 #[cfg(feature = "fiber")]
 use dreamvm_fiber::{

@@ -67,6 +67,7 @@ asn1 = ["beam-core", "dreamvm-host-runtime/asn1"]
 json = ["beam-core", "dreamvm-host-runtime/json"]
 logging = ["beam-core", "dreamvm-host-runtime/logging"]
 config = ["dreamvm-host-runtime/config"]
+grains = ["dreamvm-host-runtime/grains", "dreamvm-cluster?/grains"]
 rustler-compat = ["beam-core", "dreamvm-host-runtime/rustler-compat"]
 dev-reload = ["dreamvm-host-runtime/dev-reload"]
 
@@ -102,6 +103,7 @@ full = [
     "zstd",
     "rustler-compat",
     "cluster",
+    "grains",
     "tls",
     "dev-reload",
     "native-processes",

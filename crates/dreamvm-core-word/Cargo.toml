@@ -3,7 +3,7 @@ name = "dreamvm-core-word"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Canonical 64-bit tagged word, space identifiers, atom table, and erly-symbols identity bridge"
 

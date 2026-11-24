@@ -3,7 +3,7 @@ name = "dreamvm-liveview-macro"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Checked flat templates and event decoding for Rust LiveViews"
 

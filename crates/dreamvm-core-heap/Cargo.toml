@@ -3,7 +3,7 @@ name = "dreamvm-core-heap"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Generational per-actor memory regions, origin-accounted allocation, maps, binaries, ETS, and streaming ETF"
 

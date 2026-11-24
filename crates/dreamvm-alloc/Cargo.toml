@@ -3,7 +3,7 @@ name = "dreamvm-alloc"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = true
 license.workspace = true
 description = "Exact allocation-origin observation for DREAM"
 

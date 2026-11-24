@@ -49,6 +49,8 @@ pub mod distribution;
 pub mod embedded_node;
 #[cfg(feature = "runtime-base")]
 pub mod errors;
+#[cfg(feature = "grains")]
+pub mod grain_host;
 #[cfg(feature = "beam-core")]
 pub mod isolate;
 #[cfg(feature = "logging")]
@@ -69,6 +71,8 @@ pub mod raw_gen_server;
 pub mod scheduler_topology;
 #[cfg(feature = "runtime-base")]
 pub mod sdk;
+#[cfg(feature = "beam-core")]
+pub mod script_sandbox;
 #[cfg(feature = "beam-core")]
 pub mod snapshot;
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]

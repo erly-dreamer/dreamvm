@@ -26,6 +26,9 @@ beam-reload = [
     "dep:num-bigint",
     "dep:num-traits",
 ]
+grains = [
+    "dep:erly-etf",
+]
 # Compatibility aliases for feature forwarding across workspace consumers.
 dist-tls = ["tls"]
 dist-quic = ["quic"]

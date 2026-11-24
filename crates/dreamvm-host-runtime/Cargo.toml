@@ -105,6 +105,10 @@ cluster = [
     "dep:dreamvm-cluster",
     "dreamvm-cluster/distribution",
 ]
+grains = [
+    "runtime-base",
+    "dreamvm-cluster?/grains",
+]
 tls = ["dreamvm-cluster?/tls"]
 quic = ["tls", "dreamvm-cluster?/quic"]
 
@@ -146,6 +150,7 @@ full = [
     "zstd",
     "rustler-compat",
     "cluster",
+    "grains",
     "tls",
     "dev-reload",
     "native-processes",
