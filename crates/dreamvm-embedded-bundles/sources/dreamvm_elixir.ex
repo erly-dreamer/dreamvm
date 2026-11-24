@@ -169,7 +169,7 @@ defmodule DreamVm.Sim do
   Idiomatic Elixir facade over DREAM's deterministic `:dreamvm_sim` cluster and fault simulator.
   """
 
-  @compile {:no_warn_undefined, [:dreamvm_sim]}
+  @compile {:no_warn_undefined, [:dreamvm_sim, {:dreamvm_sim, :clear_fs_faults, 0}]}
 
   @doc """
   Returns `true` when running inside deterministic simulation mode.
@@ -237,4 +237,10 @@ defmodule DreamVm.Sim do
   """
   @spec check_fs_fault(term()) :: term()
   def check_fs_fault(target), do: :dreamvm_sim.check_fs_fault(target)
+
+  @doc """
+  Clears all injected simulated filesystem faults.
+  """
+  @spec clear_fs_faults() :: :ok
+  def clear_fs_faults, do: :dreamvm_sim.clear_fs_faults()
 end

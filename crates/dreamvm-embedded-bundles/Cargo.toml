@@ -29,6 +29,7 @@ zip = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+dreamvm-test = { path = "../dreamvm-test", default-features = false }
 flate2 = { workspace = true }
 tempfile = { workspace = true }
 zip = { workspace = true }

@@ -1639,6 +1639,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-word",
+ "dreamvm-test",
  "flate2",
  "sha2",
  "tempfile",
@@ -2015,6 +2016,7 @@ name = "erly-beam"
 version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
+ "dreamvm-test",
  "erly-etf",
  "erly-symbols",
  "flate2",
@@ -2222,6 +2224,7 @@ dependencies = [
 name = "erly-types-stdlib"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-test",
  "erly-beam",
  "erly-symbols",
  "erly-syntax",

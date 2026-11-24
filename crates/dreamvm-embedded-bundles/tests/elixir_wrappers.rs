@@ -8,10 +8,12 @@
 use std::fs;
 use std::io::Read;
 use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_word::AtomTable;
 use dreamvm_embedded_bundles::{embedded_elixir, embedded_elixir_zip};
+use dreamvm_test::toolchain::{ElixirInstallation, ElixirToolchainError, output_bounded};
 
 #[test]
 fn embedded_elixir_archive_contains_valid_dreamvm_wrapper_beams_and_executes_on_elixir() {
@@ -109,6 +111,7 @@ defmodule :dreamvm_sim do
   def advance_time(ms), do: {:adv, ms}
   def inject_fs_fault(t, o, a), do: {:fs, t, o, a}
   def check_fs_fault(t), do: {:chk, t}
+  def clear_fs_faults(), do: :ok
 end
 """)
 
@@ -151,17 +154,34 @@ true = DreamVm.Sim.is_active()
 {:adv, 500} = DreamVm.Sim.advance_time(500)
 {:fs, :shard, :write, :io} = DreamVm.Sim.inject_fs_fault(:shard, :write, :io)
 {:chk, :shard} = DreamVm.Sim.check_fs_fault(:shard)
+:ok = DreamVm.Sim.clear_fs_faults()
 
 IO.puts("ELIXIR_WRAPPERS_OK")
 "#;
 
-    let elixir = std::env::var("ELIXIR").unwrap_or_else(|_| String::from("elixir"));
-    let out = Command::new(elixir)
-        .arg("-e")
-        .arg(script)
-        .env("WRAPPER_EBIN", tmp.path())
-        .output()
-        .expect("run elixir");
+    let install = match ElixirInstallation::discover() {
+        Ok(install) => install,
+        Err(ElixirToolchainError::Discovery { .. })
+            if std::env::var_os("DREAM_EMBED_ELIXIR_ARCHIVE").is_some() =>
+        {
+            eprintln!(
+                "skipping live elixir wrapper execution: DREAM_EMBED_ELIXIR_ARCHIVE is set and no Elixir installation is present"
+            );
+            return;
+        }
+        Err(err) => panic!("resolve pinned Elixir installation: {err}"),
+    };
+    let elixir_name = if cfg!(windows) {
+        "elixir.bat"
+    } else {
+        "elixir"
+    };
+    let elixir = install
+        .executable(elixir_name)
+        .expect("resolve elixir executable");
+    let mut cmd = Command::new(&elixir);
+    cmd.arg("-e").arg(script).env("WRAPPER_EBIN", tmp.path());
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
     assert!(
         out.status.success(),
         "elixir failed: stdout={} stderr={}",

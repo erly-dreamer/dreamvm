@@ -890,24 +890,74 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
         }
     };
 
-    let output = std::process::Command::new(&elixirc_bin)
-        .arg("-o")
+    let mut cmd = std::process::Command::new(&elixirc_bin);
+    cmd.arg("-o")
         .arg(&ebin_out)
         .arg(&source)
-        .output()
-        .unwrap_or_else(|err| {
-            panic!(
-                "dreamvm-embedded-bundles: failed to run {} on {}: {err}",
-                elixirc_bin.display(),
-                source.display()
-            )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap_or_else(|err| {
+        panic!(
+            "dreamvm-embedded-bundles: failed to run {} on {}: {err}",
+            elixirc_bin.display(),
+            source.display()
+        )
+    });
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            }
+            buf
         });
+        let err_handle = scope.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            }
+            buf
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let out = out_handle.join().unwrap_or_default();
+                        let err = err_handle.join().unwrap_or_default();
+                        panic!(
+                            "dreamvm-embedded-bundles: elixirc timed out after 20s on {}:\nstdout: {}\nstderr: {}",
+                            source.display(),
+                            String::from_utf8_lossy(&out),
+                            String::from_utf8_lossy(&err)
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => {
+                    panic!(
+                        "dreamvm-embedded-bundles: waiting on {} failed: {err}",
+                        elixirc_bin.display()
+                    );
+                }
+            }
+        };
+        let out = out_handle.join().unwrap_or_default();
+        let err = err_handle.join().unwrap_or_default();
+        (status, out, err)
+    });
     assert!(
-        output.status.success(),
-        "dreamvm-embedded-bundles: elixirc failed on {}:\nstdout: {}\nstderr: {}",
+        status.success(),
+        "dreamvm-embedded-bundles: elixirc failed on {} ({status}):\nstdout: {}\nstderr: {}",
         source.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stdout_bytes),
+        String::from_utf8_lossy(&stderr_bytes)
     );
 
     let mut entries = Vec::new();

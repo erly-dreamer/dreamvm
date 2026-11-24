@@ -7,7 +7,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
 use erly_beam::is_spec_verified;
 use erly_symbols::Atom;
 use erly_types_stdlib::beam_check::{
@@ -39,14 +41,11 @@ impl Drop for TempDirGuard {
 fn compile_erlang(dir: &std::path::Path, file_name: &str, src: &str) -> Vec<u8> {
     let erl_path = dir.join(file_name);
     fs::write(&erl_path, src).expect("write erl");
-    let erlc = std::env::var("ERLC").unwrap_or_else(|_| String::from("erlc"));
-    let out = Command::new(erlc)
-        .arg("+debug_info")
-        .arg("-o")
-        .arg(dir)
-        .arg(&erl_path)
-        .output()
-        .expect("spawn erlc");
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let erlc = otp.executable("erlc").expect("resolve erlc executable");
+    let mut cmd = Command::new(erlc);
+    cmd.arg("+debug_info").arg("-o").arg(dir).arg(&erl_path);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
     assert!(
         out.status.success(),
         "erlc failed on {file_name}: {}",
@@ -59,13 +58,18 @@ fn compile_erlang(dir: &std::path::Path, file_name: &str, src: &str) -> Vec<u8> 
 fn compile_elixir(dir: &std::path::Path, file_name: &str, src: &str, beam_mod: &str) -> Vec<u8> {
     let ex_path = dir.join(file_name);
     fs::write(&ex_path, src).expect("write ex");
-    let elixirc = std::env::var("ELIXIRC").unwrap_or_else(|_| String::from("elixirc"));
-    let out = Command::new(elixirc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&ex_path)
-        .output()
-        .expect("spawn elixirc");
+    let elixir = ElixirInstallation::discover().expect("pinned Elixir installation");
+    let elixirc_name = if cfg!(windows) {
+        "elixirc.bat"
+    } else {
+        "elixirc"
+    };
+    let elixirc = elixir
+        .executable(elixirc_name)
+        .expect("resolve elixirc executable");
+    let mut cmd = Command::new(elixirc);
+    cmd.arg("-o").arg(dir).arg(&ex_path);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
     assert!(
         out.status.success(),
         "elixirc failed on {file_name}: stderr={} stdout={}",

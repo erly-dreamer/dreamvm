@@ -6,7 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use erly_beam::{
     Atom, CompanionFnStub, CompanionStubSpec, CompanionSynthError, ParsedBeam, Term,
     is_spec_verified, stamp_spec_verified, synthesize_companion_stub,
@@ -34,12 +36,25 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn otp_installation() -> OtpInstallation {
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    otp.require_canonical_beam()
+        .expect("canonical C BEAM installation");
+    otp
+}
+
 fn erl_cmd() -> Command {
-    Command::new(std::env::var("ERL").unwrap_or_else(|_| String::from("erl")))
+    let erl = otp_installation()
+        .executable("erl")
+        .expect("resolve erl executable");
+    Command::new(erl)
 }
 
 fn erlc_cmd() -> Command {
-    Command::new(std::env::var("ERLC").unwrap_or_else(|_| String::from("erlc")))
+    let erlc = otp_installation()
+        .executable("erlc")
+        .expect("resolve erlc executable");
+    Command::new(erlc)
 }
 
 #[test]
@@ -132,13 +147,12 @@ fn synthesized_companion_stub_loads_and_executes_on_pinned_otp() {
         halt().
     "#;
 
-    let out = erl_cmd()
-        .arg("-noshell")
+    let mut cmd = erl_cmd();
+    cmd.arg("-noshell")
         .arg("-eval")
         .arg(eval)
-        .env("STUB_BEAM", &beam_path)
-        .output()
-        .expect("spawn erl");
+        .env("STUB_BEAM", &beam_path);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
     assert!(
         out.status.success(),
         "erl failed: stdout={} stderr={}",
@@ -158,13 +172,13 @@ fn stamp_spec_verified_preserves_erlc_beam_execution_on_otp() {
     )
     .expect("write erl");
 
-    let compile_out = erlc_cmd()
+    let mut compile_cmd = erlc_cmd();
+    compile_cmd
         .arg("+debug_info")
         .arg("-o")
         .arg(&dir.0)
-        .arg(&erl_path)
-        .output()
-        .expect("spawn erlc");
+        .arg(&erl_path);
+    let compile_out = output_bounded(&mut compile_cmd, Duration::from_secs(15));
     assert!(
         compile_out.status.success(),
         "erlc failed: {}",
@@ -193,13 +207,13 @@ fn stamp_spec_verified_preserves_erlc_beam_execution_on_otp() {
         io:format("OTP_STAMP_OK~n"),
         halt().
     "#;
-    let run_out = erl_cmd()
+    let mut run_cmd = erl_cmd();
+    run_cmd
         .arg("-noshell")
         .arg("-eval")
         .arg(eval)
-        .env("STAMPED_BEAM", &stamped_path)
-        .output()
-        .expect("spawn erl");
+        .env("STAMPED_BEAM", &stamped_path);
+    let run_out = output_bounded(&mut run_cmd, Duration::from_secs(15));
     assert!(
         run_out.status.success(),
         "erl failed: stdout={} stderr={}",
@@ -261,13 +275,12 @@ fn stub_synth_handles_high_arity_compact_encoding_and_rejects_duplicate_exports(
         io:format("OTP_WIDE_OK~n"),
         halt().
     "#;
-    let out = erl_cmd()
-        .arg("-noshell")
+    let mut cmd = erl_cmd();
+    cmd.arg("-noshell")
         .arg("-eval")
         .arg(eval)
-        .env("WIDE_BEAM", &beam_path)
-        .output()
-        .expect("spawn erl");
+        .env("WIDE_BEAM", &beam_path);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
     assert!(
         out.status.success(),
         "erl failed: stdout={} stderr={}",
